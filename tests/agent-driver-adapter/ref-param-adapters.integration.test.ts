@@ -185,7 +185,7 @@ export default createApp({
             expect(nativeTool).toBeDefined();
             const nativeSchema = nativeTool!.inputSchema as { jsonSchema: Record<string, any> };
             expect(nativeSchema.jsonSchema.properties.item).toEqual({
-                type: 'string', pattern: expect.any(String),
+                type: 'string',
                 description: expect.stringMatching(/WorkItem.*\$ref\.app_id\.view_id\.ref_id/),
             });
 
@@ -194,7 +194,8 @@ export default createApp({
                 typeof message.content === 'string' && message.content.startsWith('## Console bindings for this request'));
             expect(bindings).toHaveLength(1);
             const declaration = bindings[0]!.content;
-            expect(declaration).toContain('readonly item: AppRefAddress');
+            expect(declaration).toContain('readonly item: string');
+            expect(declaration).toContain('"item" require a published "WorkItem" address.');
             expect(declaration).toContain('readonly body: JsonValue');
             expect(declaration).toContain('work_item');
 
@@ -274,7 +275,7 @@ console.log(JSON.stringify({ literalError, inlineError, ok, roundTrips }));
             const choiceInput = (address: string) => ({ view_id: 'board_1', choices: [address] });
             const projected = (current.tools[choiceName]!.inputSchema as { jsonSchema: Record<string, unknown> }).jsonSchema;
             expect(projected).toMatchObject({ properties: { choices: { anyOf: [
-                { type: 'array', items: { type: 'string' } }, { type: 'string', pattern: expect.any(String) },
+                { type: 'array', items: { type: 'string' } }, { type: 'string', description: expect.stringContaining('$ref.') },
             ] } } });
             expect(BoardType.tools.choices.inputSchema.properties.choices.enum).toEqual([['fast']]);
             const rejectedChoice = await current.executeTool!(choiceName, choiceInput(turbo), 'choice-turbo');
@@ -303,7 +304,7 @@ console.log(JSON.stringify({ rejected, ok }));
             const writeTool = appId + '-Board-write_text';
             const writeSchema = current.tools[writeTool]!.inputSchema as { jsonSchema: Record<string, any> };
             expect(writeSchema.jsonSchema.properties.value).toMatchObject({ anyOf: [
-                { enum: spellings }, { type: 'string', pattern: expect.any(String) },
+                { enum: spellings }, { type: 'string', description: expect.stringContaining('$ref.') },
             ] });
             expect(declaration).toContain(JSON.stringify(spellings[1]));
             const rejectedText = await current.executeTool!(writeTool, { view_id: 'board_1', value: 'turbo' }, 'native-bad-text');
@@ -317,10 +318,37 @@ for (const value of ${JSON.stringify(spellings)}) {
     await tools[${JSON.stringify(writeTool)}]({ view_id: 'board_1', value });
 }
 ` }, 'console-edit');
-            expect(writeFromConsole).toMatchObject({ outcomeStatus: 'succeeded' });
+            expect(writeFromConsole, JSON.stringify(writeFromConsole)).toMatchObject({ outcomeStatus: 'succeeded' });
             for (const [index, expected] of [...originals, ...originals].entries())
                 expect(await readFile(join(folder, 'text-' + (index + 1)))).toEqual(Buffer.from(expected));
             await expect(readFile(join(folder, 'text-9'))).rejects.toHaveProperty('code', 'ENOENT');
+            // The first App filled its retained receipt budget. Run these cases on an independent instance.
+            await current.release?.();
+            const firstInstance = desktop.listApps().find(a => a.appId === appId)!.appInstanceId!;
+            expect((await desktop.beginCloseApp(appId, firstInstance).completion).resourcesReleased).toBe(true);
+            const nextInstance = await desktop.openApp(installationId);
+            expect(nextInstance.appId).toBe(appId);
+            expect(nextInstance.instanceId).not.toBe(firstInstance);
+            current = await source.getContext();
+            await current.adopt!();
+            const assign = appId + '-Board-assign';
+            const refusals = [
+                ['malformed', '$ref.incomplete', 'TOOL_INVALID_ARGS'],
+                ['wrong-kind', '$ref.' + appId + '.board_1.fast', 'REF_TYPE_MISMATCH'],
+                ['absent-source', '$ref.absent.board_1.work_item', 'REF_NOT_VISIBLE'],
+            ] as const;
+            for (const [id, item, code] of refusals) {
+                const refused = await current.executeTool!(assign, { view_id: 'board_1', item }, id);
+                expect(refused, JSON.stringify({ id, refused })).toMatchObject({ outcomeStatus: 'rejected', error: { code } });
+            }
+            const denied = await current.executeTool!('run_code', { code:
+                'const codes = []; for (const item of ' + JSON.stringify(refusals.map(entry => entry[1])) + ') {'
+                + 'try { await tools[' + JSON.stringify(assign) + ']({ view_id: "board_1", item }); }'
+                + 'catch (error) { codes.push(error.code); }} console.log(JSON.stringify(codes));' }, 'ref-checks');
+            expect(denied).toMatchObject({ outcomeStatus: 'succeeded' });
+            expect(JSON.parse(String((denied!.result as { output: string[] }).output[0]))).toEqual(refusals.map(entry => entry[2]));
+            expect(await current.executeTool!(assign, { view_id: 'board_1', item: '$ref.' + appId + '.board_1.work_item' }, 'after-ref-checks'))
+                .toMatchObject({ outcomeStatus: 'succeeded', result: { calls: 1, received: workItem } });
         } finally {
             await current?.release?.();
             source?.dispose();

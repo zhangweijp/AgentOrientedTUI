@@ -95,9 +95,9 @@ tools['cinema-Desk-lookup_at']({ seat: refs.cinema.hall.seat, view_id: 'west', l
 const seat0: string = refs.cinema.hall.seat[0];
 const seat1: number = refs.cinema.hall.seat[1];
 // @ts-expect-error Wrong type at the seat position.
-tools['cinema-Hall-lookup']({ seat: ['A', '12'] });
-// @ts-expect-error A whole-seat address must use the reserved prefix.
-tools['cinema-Hall-lookup']({ seat: '$HOME' });
+tools['cinema-Hall-lookup']({ seat: ['A', true] });
+// @ts-expect-error A whole seat must be a tuple or a string address.
+tools['cinema-Hall-lookup']({ seat: 12 });
 // @ts-expect-error Multiple View tool requires its receiving view_id.
 tools['cinema-Desk-lookup_at']({ seat: ['A', 12], label: 'wrong', tags: [] });
 // @ts-expect-error Nominal selection requires an address.

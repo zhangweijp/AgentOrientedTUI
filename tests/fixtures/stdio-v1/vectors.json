@@ -22,8 +22,7 @@
           },
           {
             "type": "string",
-            "description": "A complete $ref.app_id.view_id.ref_id address.",
-            "pattern": "^\\$ref\\.[A-Za-z0-9_]+\\.[A-Za-z0-9_]+\\.[A-Za-z_][A-Za-z0-9_]*([.\\[][\\s\\S]*)?$"
+            "description": "A complete $ref.app_id.view_id.ref_id address."
           }
         ],
         "description": "A compatible $ref.app_id.view_id.ref_id address is also accepted."

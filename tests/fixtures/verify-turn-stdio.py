@@ -110,7 +110,7 @@ def verify_numeric_ref(example, executable, consumer):
                     tool = next(item["function"] for item in body["tools"] if item["function"]["name"] == echo)
                     parameter = tool["parameters"]["properties"]["value"]
                     assert [branch["type"] for branch in parameter["anyOf"]] == ["integer", "string"]
-                    assert "$ref." in parameter["description"] and parameter["anyOf"][1]["pattern"].startswith(r"^\$ref\.")
+                    assert "$ref." in parameter["description"] and "pattern" not in parameter["anyOf"][1]
                     return [(echo, installation_id, {"value": address if compatible else 7})]
 
                 decision, = ask(installation_id, choose, prepared)

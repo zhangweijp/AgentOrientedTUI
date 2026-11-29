@@ -68,15 +68,15 @@ it('distinguishes ordinary, whole refParam and refParam array slots', () => {
     const result = props(compile(original));
     expect(result).toMatchObject({
         ordinary: { anyOf: [{ type: 'array', items: { anyOf: [{ type: 'integer' }, address] } }, address] },
-        whole: { type: 'string', pattern: address.pattern },
-        parts: { type: 'array', maxItems: 3, items: { type: 'string', pattern: address.pattern } },
+        whole: { type: 'string', description: expect.stringContaining('File Ref') },
+        parts: { type: 'array', maxItems: 3, items: { type: 'string', description: expect.stringContaining('File Ref') } },
     });
     expect(result.whole).not.toHaveProperty('anyOf');
     expect(result.parts).not.toHaveProperty('anyOf');
     expect(JSON.stringify(result)).not.toContain('x-aotui-ref-');
-    const regex = new RegExp(address.pattern);
-    expect(regex.test('$ref.app.list.items["mode.name"]')).toBe(true);
-    for (const invalid of ['turbo', '$ref.app.list', '$ref.app.list.2fa', '$$ref.app.list.items']) expect(regex.test(invalid)).toBe(false);
+    expect(address).toEqual({ type: 'string', description: 'A complete $ref.app_id.view_id.ref_id address.' });
+    expect(JSON.stringify(result)).not.toContain('"pattern"');
+    expect(Check(result.whole as XSchema, 'ordinary string')).toBe(true);
 });
 
 it('admits direct element addresses for array enum/const without weakening business choices or object literals', () => {

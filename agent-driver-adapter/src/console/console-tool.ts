@@ -47,7 +47,7 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
         'Read the Console bindings message in this request for its refs and tools.',
         ...(scoped ? ['Use JavaScript for code. Get tools again each run; saved tool handles expire. Set reset: true to start empty. A lost scope requires recreating local values.'] : []),
         'Use inspect(value) or console.log(value) for bounded output. Use only the declared App tools through tools[name](args).',
-        'refs contains public values from this request. Use imports to select a subset. Pass compatible $ref. addresses to ordinary or published-Ref parameters, and add one leading $ to literal text starting with dollar signs followed by ref.',
+        'refs contains public values from this request. Use imports to select a subset. For a non-string business value, a string alternative must be a compatible $ref. address. Parameters marked as requiring a published Ref need a matching address. Add one leading $ to literal text starting with dollar signs followed by ref.',
         'Only the tools already published in this request are callable. Check child receipts before retrying.',
         'A tool failure rejects with ToolCallError. Catch it to read toolName, code and message and continue.',
     ].join('\n');

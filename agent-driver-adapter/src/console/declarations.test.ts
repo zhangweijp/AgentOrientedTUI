@@ -27,27 +27,23 @@ const standard = projectNativeToolSchema({ multiplicity: 'multiple', viewType: '
 const json = <T>(value: T): T => JSON.parse(JSON.stringify(value));
 const declaration = (schema: Schema) => consoleDeclarations([{ name, input: programToolInput(schema, business) }], []);
 
-it('recognizes only the exact generated address structure, also after a JSON round trip', () => {
+it('carries nominal hints from the business schema across a JSON round trip', () => {
     const original = declaration(standard);
     expect(declaration(json(standard))).toEqual(original);
     expect(consoleDeclarations([{ name, input: programToolInput(json(standard), json(business)) }], [])).toEqual(original);
     expect(original.names).toEqual([name]);
     expect(original.issues).toEqual([]);
-    expect(original.declaration).toContain('readonly item: AppRefAddress');
-    expect(original.declaration).toContain('readonly parts: ReadonlyArray<AppRefAddress>');
+    expect(original.declaration).toContain('readonly item: string');
+    expect(original.declaration).toContain('readonly parts: ReadonlyArray<string>');
     expect(original.declaration).toContain('readonly ordinary: string');
-    expect(original.declaration).toContain('readonly choices: ReadonlyArray<string> | AppRefAddress');
+    expect(original.declaration).toContain('readonly choices: ReadonlyArray<string> | string');
 
-    for (const similar of [
-        { ...NATIVE_RESTRICTED_REF_ADDRESS_SCHEMA, pattern: '^\\$ref\\.' },
-        { ...NATIVE_RESTRICTED_REF_ADDRESS_SCHEMA, maxLength: 10 },
-    ]) {
-        const schema = { ...standard, properties: { ...standard.properties as Schema, item: similar } };
-        const output = declaration(schema);
-        expect(output.names).toEqual([]);
-        expect(output.issues).toMatchObject([{ tool: name, path: '$.properties.item.pattern' }]);
-        expect(declaration(json(schema))).toEqual(output);
-    }
+    expect(original.declaration).toContain('"item" require a published "Choice" address');
+    expect(original.declaration).toContain('"parts" elements require a published "Choice" address');
+    const schema = { ...standard, properties: { ...standard.properties as Schema,
+        item: { ...NATIVE_RESTRICTED_REF_ADDRESS_SCHEMA, pattern: '^x' } } };
+    expect(declaration(schema).issues).toMatchObject([{ tool: name, path: '$.properties.item.pattern' }]);
+    expect(declaration(json(schema))).toEqual(declaration(schema));
 });
 
 it('strictly compiles actual generated declarations and rejects each illegal input independently', () => {
@@ -63,7 +59,7 @@ it('strictly compiles actual generated declarations and rejects each illegal inp
     const negative = [
         'tools["workspace-Editor-save"]({ choices: ["fast"], item: "$ref.x", parts: [], ordinary: "plain" });',
         'tools["workspace-Editor-save"]({ view_id: "editor_1", choices: [true], item: "$ref.x", parts: [], ordinary: "plain" });',
-        'tools["workspace-Editor-save"]({ view_id: "editor_1", choices: ["fast"], item: "plain", parts: [], ordinary: "plain" });',
+        'tools["workspace-Editor-save"]({ view_id: "editor_1", choices: ["fast"], item: 4, parts: [], ordinary: "plain" });',
         'tools["workspace-Editor-save"]({ view_id: "editor_1", choices: ["fast"], item: "$ref.x", parts: "$ref.x", ordinary: "plain" });',
         'tools["workspace-Editor-save"]({ view_id: "editor_1", choices: ["fast"], item: "$ref.x", parts: [], ordinary: "plain", optional: undefined });',
     ];
