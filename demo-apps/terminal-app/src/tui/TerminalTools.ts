@@ -10,7 +10,7 @@ export interface TerminalActions {
 }
 
 type TerminalContext = Pick<TerminalActions, 'onCloseTerminal' | 'onSendCommand' | 'onLoadMoreOutput'>
-    & { readonly terminal: TerminalSession };
+    & { readonly terminal: Readonly<Pick<TerminalSession, 'id' | 'status'>> };
 
 const newTerminalInput = Type.Object({
     command: Type.String({ description: 'Shell command' }),

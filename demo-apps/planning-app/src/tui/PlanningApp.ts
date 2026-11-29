@@ -118,11 +118,14 @@ export default createApp({
             return exists;
         };
 
-        const closePlan = () => selectPlan(null);
+        const closePlan = async (planId: string) => {
+            if (activePlanId !== planId) return false;
+            await selectPlan(null);
+            return true;
+        };
 
-        const addPhase = async (title: string, description?: string, tasks: TaskInput[] = []) => {
-            const planId = activePlanId;
-            if (!planId) {
+        const addPhase = async (planId: string, title: string, description?: string, tasks: TaskInput[] = []) => {
+            if (activePlanId !== planId) {
                 return null;
             }
             const phase = await planningService.addPhase(desktopId, planId, title, description ?? '', tasks);

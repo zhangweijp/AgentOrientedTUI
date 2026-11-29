@@ -228,12 +228,27 @@ try {
         await invoke(a, 'multi_close_file', { filePaths: [second, second] });
     });
     await runCase('shutdown, actual resource release, fresh Worker and managed restoration', async () => {
-        const data = a.data, oldViews = snapshot(a).views.map(view => view.viewInstanceId);
-        await close(a); await close(b);
-        const restarted = await start(root, 'restored', { data, sessionKey: 'a', historyPath });
+        const oldView = fileView(a, file), original = scope(a), observed = await original.prepare();
+        assert.equal(observed.status, 'prepared', JSON.stringify(observed.issue));
+        const { observation } = observed.candidate;
+        const closeFile = observation.tools.find(tool => tool.viewType === oldView.type && tool.name === 'close_file_detail');
+        assert.ok(closeFile);
+        const oldTurn = original.adopt(observed.candidate);
+        try { await close(a); } finally { oldTurn.release(); }
+        await close(b);
+        const restarted = await start(root, a.id, { data: a.data, sessionKey: 'a', historyPath });
         assert.notEqual(restarted.worker, a.worker);
+        assert.notEqual(snapshot(restarted).instanceId, observation.source.instanceId);
+        const current = scope(restarted), prepared = await current.prepare();
+        assert.equal(prepared.status, 'prepared', JSON.stringify(prepared.issue));
+        const turn = current.adopt(prepared.candidate);
+        try {
+            const stale = await turn.invoke(restarted.id, { invocationId: 'stale-before-restart', observationId: observation.observationId,
+                toolId: closeFile.id, viewId: oldView.id, input: {} });
+            assert.equal(stale.kind, 'refused');
+            assert.equal(stale.code, 'TURN_SELECTION_INVALID');
+        } finally { turn.release(); }
         assert.ok(fileView(restarted, file)); assert.ok(!fileView(restarted, second));
-        assert.ok(snapshot(restarted).views.every(view => !oldViews.includes(view.viewInstanceId)));
         await close(restarted);
     });
     facts.passed = true;

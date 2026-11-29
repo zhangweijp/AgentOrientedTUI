@@ -91,7 +91,7 @@ async function start(root, id, options = {}) {
             ideHistoryPath: options.historyPath ?? path.join(working, 'history', id + '.json'),
             enableDiagnosticsRead: options.slices !== false, enableWorkspaceCreate: options.slices !== false, AOTUI_DATA_DIR: data },
     });
-    host.startExecution = emit => connectNodeWorker(worker, emit);
+    host.startExecution = emit => connectNodeWorker(worker, host.executionOptions, emit, host.acceptFrame, host.kindOf, host.name);
     const x = { id: appId, host, worker, logs, messages, data, turns: createTurnCoordinator(), closed: false }; apps.push(x);
     await host.start(); await host.open();
     try { await eventuallyProjected(x, () => toolNames(x).includes('multi_open_file'), id + ' ready'); }
@@ -124,7 +124,10 @@ async function invoke(x, name, args, { view = 'workspace', status = 'succeeded',
         turn = client.adopt(prepared.candidate);
     }
     try {
-        const tool = observation.tools.find(tool => tool.name === name); assert.ok(tool, 'Tool exists: ' + name);
+        const receiver = observation.views.find(page => page.id === view);
+        const tool = observation.tools.find(tool => tool.name === name && tool.viewType === receiver?.type &&
+            (!tool.eligibleViewIds || tool.eligibleViewIds.includes(view)));
+        assert.ok(tool, 'Tool ' + name + ' is available on ' + view);
         const beforeRevision = snapshot(x).revision, started = performance.now();
         const reply = await turn.invoke(x.id, { invocationId: 'ide-' + ++sequence, observationId: observation.observationId, toolId: tool.id,
             ...(tool.multiplicity === 'multiple' ? { viewId: view } : {}), input: args });

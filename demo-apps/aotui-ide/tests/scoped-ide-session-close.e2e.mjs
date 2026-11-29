@@ -69,7 +69,7 @@ async function settleAfterWorkerExit(app, pending, locator) {
     assert.equal(opened.status, 'ready');
     assert.deepEqual(await opened.interaction.readReceipt(locator), reply);
 
-    await app.host.close();
+    await assert.rejects(app.host.close(), { code: 'APP_CLOSE_FAILED' });
     const report = await app.host.waitForResourceRelease();
     assert.equal(report.worker, 'exited');
     assert.equal(app.worker.threadId, -1);

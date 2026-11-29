@@ -77,12 +77,12 @@ type PlanListActions = {
     updatePlan: (planId: string, updates: { title?: string; description?: string }) => Promise<boolean>;
     deletePlan: (planId: string) => Promise<DeletePlanOutcome>;
     openPlan: (planId: string) => Promise<boolean>;
-    closePlan: () => Promise<void>;
+    closePlan: (planId: string) => Promise<boolean>;
 };
 
 type PlanDetailActions = {
     activePlan: Plan | null;
-    addPhase: (title: string, description?: string, tasks?: TaskInput[]) => Promise<string | null>;
+    addPhase: (planId: string, title: string, description?: string, tasks?: TaskInput[]) => Promise<string | null>;
     deletePhase: (phaseId: string) => Promise<boolean>;
     completePhase: (phaseId: string) => Promise<(PhaseCompletion & { projectionWarning?: string }) | null>;
     addTask: (phaseId: string, title: string, description?: string) => Promise<string | null>;
@@ -238,7 +238,9 @@ export const PlanListType = defineViewType<PlanListActions>()({ name: 'PlanList'
             async execute({ context: actions }) {
                 if (!actions.activePlan) return { success: false, error: { code: 'PLAN_NOT_FOUND', message: 'There is no active plan to close.' } };
                 try {
-                    await actions.closePlan();
+                    if (!await actions.closePlan(actions.activePlan.id)) {
+                        return { success: false, error: { code: 'PLAN_NOT_ACTIVE', message: 'The active plan changed. Observe PlanList again before closing.' } };
+                    }
                     return { success: true, data: { message: 'Active plan closed.' } };
                 } catch (error) {
                     const failure = dbToolFailure(error);
@@ -262,7 +264,9 @@ export const PlanDetailType = defineViewType<PlanDetailActions>()({ name: 'PlanD
                 if (!findActivePlan(actions.activePlan, args.plan.id)) return inactivePlan();
                 const tasks = [...(args.tasks ?? [])];
                 try {
-                    if (!await actions.addPhase(args.title, args.description, tasks)) return { success: false, error: { code: 'PHASE_ADD_FAILED', message: 'Add phase failed' } };
+                    if (!await actions.addPhase(args.plan.id, args.title, args.description, tasks)) {
+                        return { success: false, error: { code: 'PHASE_ADD_FAILED', message: 'Could not add a phase to the selected Plan. Check the current PlanDetail.' } };
+                    }
                 } catch (error) {
                     const failure = dbToolFailure(error);
                     if (failure) return failure;

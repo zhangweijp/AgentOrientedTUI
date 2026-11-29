@@ -4,7 +4,7 @@ import { appendFileSync, closeSync, constants, existsSync, fstatSync, ftruncateS
 import { join } from 'node:path';
 import { createApp, createView, defineViewType, formatRef, ref, type ToolResult, type ViewHandle } from '@aotui/sdk';
 
-type OpenFile = { value: string; writable: boolean; view: ViewHandle<typeof File> };
+type OpenFile = Readonly<{ value: string; writable: boolean; view: ViewHandle<typeof File> }>;
 type Edit = { text: string; expected: string };
 const text = { type: 'string' } as const;
 const done = { success: true as const };
@@ -13,6 +13,11 @@ const unavailable = { success: false, error: {
 } } as const;
 const faultName = '.fail-file-view';
 const journalName = 'edits.jsonl';
+
+function rejectedPageChange({ code, message, path }: { code: string; message: string; path?: string }): ToolResult {
+  return { success: false, error: { code, message, ...(path === undefined ? {} : { context: { path } }) } };
+}
+
 const Directory = defineViewType<{
   open(name: string): ToolResult;
   setWritable(name: string, writable: boolean): ToolResult;
@@ -83,24 +88,20 @@ export default createApp({
           if (value === undefined) return unavailable;
           const existing = files.get(name);
           if (existing) {
-            existing.value = value;
-            publish();
-          } else {
-            const next = new Map(files).set(name, { value, writable: true, view: createView(File) });
-            const result = commit(() => frames(next), { mode: 'candidate' });
-            if (!result.ok) return { success: false, error: {
-              code: result.issue.code, message: 'Close an open File page before opening this file.',
-            } };
-            files = next;
+            files.set(name, { ...existing, value });
+            return publishChange();
           }
+          const next = new Map(files).set(name, { value, writable: true, view: createView(File) });
+          const result = commit(() => frames(next), { mode: 'candidate' });
+          if (!result.ok) return rejectedPageChange(result.issue);
+          files = next;
           return done;
         },
         setWritable(name, writable) {
           const entry = files.get(name);
           if (!entry) return { success: false, error: { code: 'FILE_NOT_OPEN', message: 'Open the file first.' } };
-          entry.writable = writable;
-          publish();
-          return done;
+          files.set(name, { ...entry, writable });
+          return publishChange();
         },
       },
     }), ...Array.from(open, ([name, entry]) => {
@@ -112,9 +113,11 @@ export default createApp({
             context: { writable: entry.writable, close() {
               const next = new Map(files); next.delete(name);
               const result = commit(() => frames(next), { mode: 'candidate' });
-              if (!result.ok) return { success: false, error: result.issue };
+              if (!result.ok) return rejectedPageChange(result.issue);
               files = next; return done;
             }, edit(input) {
+              const live = files.get(name);
+              if (!live) return unavailable;
               const saved = withFile(name, constants.O_RDWR, fd => {
                 if (readFileSync(fd, 'utf8') !== input.expected) return false;
                 const bytes = Buffer.from(input.text);
@@ -131,17 +134,17 @@ export default createApp({
               if (!saved) return { success: false,
                 error: { code: 'FILE_CHANGED', message: 'The file changed on disk. Refresh this page before editing.' } } as const;
               if (testTrace) appendFileSync(join(folder, journalName), JSON.stringify({ name, text: input.text }) + '\n');
-              entry.value = input.text;
-              const result = publish();
-              if (!result.ok) {
-                projectionFailed = true;
-                return { success: true as const, data: { saved: true, projection: result.issue.code } };
-              }
-              return done;
+              files.set(name, { ...live, value: input.text });
+              return publishChange({ saved: true });
             } },
           });
     })]; }
     function publish() { return commit(() => frames(files)); }
+    function publishChange(data?: { saved: true }): ToolResult {
+      const result = publish();
+      projectionFailed = !result.ok;
+      return result.ok ? done : { success: true, data: { ...data, projection: result.issue.code } };
+    }
     if (testTrace) {
       let watcher: ReturnType<typeof watch> | undefined;
       registerLifecycle({ close: () => watcher?.close() });
@@ -150,6 +153,7 @@ export default createApp({
         projectionFailed = !publish().ok;
       });
     }
-    publish();
+    const first = publish();
+    if (!first.ok) throw first.cause ?? new Error(first.issue.message);
   },
 });

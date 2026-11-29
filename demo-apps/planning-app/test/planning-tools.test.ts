@@ -18,6 +18,21 @@ const pageTools = (type: typeof PlanListType | typeof PlanDetailType, context: o
     Object.fromEntries(captureViewBindings(captureViewTypes([type]).values().next().value!, 'plan', context).map(tool => [tool.name, tool]));
 
 describe('planning app type-level tool handlers', () => {
+    it('passes the sampled plan ID to live operations after the selection changes', async () => {
+        const activePlan = plan('plan-a', 'phase-a', 'task-a');
+        let selected = activePlan.id;
+        const closePlan = vi.fn(async (id: string) => id === selected);
+        const addPhase = vi.fn(async (id: string) => id === selected ? 'new-phase' : null);
+        const list = pageTools(PlanListType, { activePlan, closePlan });
+        const detail = pageTools(PlanDetailType, { activePlan, addPhase });
+        selected = 'plan-b';
+
+        expect(await list.close_plan.execute({})).toMatchObject({ success: false, error: { code: 'PLAN_NOT_ACTIVE' } });
+        expect(closePlan).toHaveBeenCalledWith('plan-a');
+        expect(await detail.add_phase.execute({ plan: activePlan, title: 'Next' })).toMatchObject({ success: false });
+        expect(addPhase).toHaveBeenCalledWith('plan-a', 'Next', undefined, []);
+    });
+
     it('rejects stale PlanDetail calls after the active plan changes', async () => {
         const activePlan = plan('plan-b', 'phase-b', 'task-b');
         const previousPlan = plan('plan-a', 'phase-a', 'task-a');
