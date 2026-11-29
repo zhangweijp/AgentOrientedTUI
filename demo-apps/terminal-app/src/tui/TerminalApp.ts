@@ -58,7 +58,8 @@ export default createApp({
                 context: { onSendCommandNewTerminal: sendCommandNewTerminal },
             }),
             ...entries.map(({view,session}) => view.frame({ name: session.id, body: terminalBody(session),
-                bindingKey: session.id, context: { terminal: session, onSendCommand: sendCommand, onLoadMoreOutput: setOutputTail, onCloseTerminal: closeTerminal },
+                bindingKey: session.id, context: { terminal: { id: session.id, status: session.status },
+                    onSendCommand: sendCommand, onLoadMoreOutput: setOutputTail, onCloseTerminal: closeTerminal },
             })),
         ];
         const publish = () => commit(() => frames(terminals));

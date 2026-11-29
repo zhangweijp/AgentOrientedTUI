@@ -20,7 +20,6 @@ interface CatalogEntry {
     windows?: PresentedAppWindows;
     note?: string;
     issue?: InteractionIssue;
-    toolIssues?: readonly (InteractionIssue & { readonly toolId?: string })[];
 }
 export interface CloseViewRoute {
     readonly appId: string;
@@ -70,7 +69,7 @@ export function projectDesktop(input: {
         const { app, windows } = entry;
         if (!windows) return entry;
         if (windows.appId !== app.appId || windows.instanceId !== app.appInstanceId)
-            return { app, ...(entry.issue ? { issue: entry.issue } : {}), ...(entry.toolIssues ? { toolIssues: entry.toolIssues } : {}) };
+            return { app, ...(entry.issue ? { issue: entry.issue } : {}) };
         const captured = byApp.get(windows.appId);
         if (captured?.observation.source.instanceId !== windows.instanceId) return entry;
         const mounts = new Set(captured.observation.views.map(view => view.viewInstanceId));
@@ -95,10 +94,6 @@ export function projectDesktop(input: {
             .map(view => ({ appId, instanceId, observationId, viewId: view.id, viewInstanceId: view.viewInstanceId }));
     });
     const blocked = new Set<string>();
-    const exclusions = new Map<string, Set<string>>();
-    const exclude = (appId: string, toolId: string) => {
-        const ids = exclusions.get(appId) ?? new Set<string>(); ids.add(toolId); exclusions.set(appId, ids);
-    };
     const issues: { observationId: string; appId: string; issue: InteractionIssue & { readonly toolId?: string } }[] = [];
     const names = projectNativeToolNames(observed.map(({ observation }) => observation));
     const active = observed.flatMap(({ observation, windows }, index) => {
@@ -114,18 +109,16 @@ export function projectDesktop(input: {
             view, presentation: windows?.get(view.viewInstanceId) ?? { kind: 'body' } as const,
         }));
         // Report every failing name even when another Tool also fails compilation.
-        for (const issue of named.excluded) { issues.push({ observationId, appId, issue }); exclude(appId, issue.toolId); }
+        for (const issue of named.excluded) issues.push({ observationId, appId, issue });
         const bodies = views.filter(({ presentation }) => presentation.kind === 'body').map(({ view }) => view);
         const refs = observation.refs.filter(ref => bodies.some(view => view.viewInstanceId === ref.viewInstanceId && view.id === ref.viewId));
         return [{ observation, views, bodies, refs, named: named.tools }];
     });
 
-    const denied = new Set(blocked);
     const business: NativeTool[] = [];
     for (const { observation, bodies, named } of active) {
         const { observationId, source } = observation;
         const { appId, instanceId } = source;
-        const appTools: NativeTool[] = [];
         for (const [name, tool] of named) {
             if (!bodies.some(view => view.type === tool.viewType &&
                 (!tool.eligibleViewIds || tool.eligibleViewIds.includes(view.id)))) continue;
@@ -133,7 +126,7 @@ export function projectDesktop(input: {
             try {
                 const inputSchema = projectNativeToolSchema(tool);
                 issue = input.checkTool?.(name, inputSchema, source);
-                if (!issue) appTools.push({ name, description: tool.description + '\nApp ID ' + appId +
+                if (!issue) business.push({ name, description: tool.description + '\nApp ID ' + appId +
                     ', view_type ' + tool.viewType + ' (' + tool.multiplicity + ').', inputSchema,
                     route: { appId, instanceId, observationId, toolId: tool.id, multiplicity: tool.multiplicity, businessSchema: tool.inputSchema } });
             } catch (error) {
@@ -142,13 +135,10 @@ export function projectDesktop(input: {
             }
             if (issue) {
                 issues.push({ observationId, appId, issue: { ...issue, toolId: tool.id } });
-                exclude(appId, tool.id);
             }
         }
-        if (exclusions.has(appId)) denied.add(appId);
-        if (!denied.has(appId)) business.push(...appTools);
     }
-    const refs: PresentedRef[] = active.filter(({ observation }) => !denied.has(observation.source.appId))
+    const refs: PresentedRef[] = active
         .flatMap(({ observation, refs }) => refs.map(ref => ({ source: observation.source, ref })));
 
     const systemIssues: { name: string; issue: InteractionIssue; required: boolean }[] = [];
@@ -156,7 +146,7 @@ export function projectDesktop(input: {
     const capabilities = new Set(input.capabilities);
     if (capabilities.size || entries.length || observed.length) { capabilities.add('open'); capabilities.add('close'); }
     const required = new Set<DesktopCapability>(['open', 'close', ...input.requiredCapabilities ?? []]);
-    const allowedCloses = closeCandidates.filter(route => !denied.has(route.appId));
+    const allowedCloses = closeCandidates.filter(route => !blocked.has(route.appId));
     for (const tool of systemTools(entries, [...capabilities], refs.length > 0, allowedCloses.length > 0)) {
         const issue = input.checkTool?.(tool.name, tool.inputSchema);
         if (issue) systemIssues.push({ name: tool.name, issue, required: [...required].some(key => DESKTOP_TOOL_NAMES[key] === tool.name) });
@@ -167,18 +157,19 @@ export function projectDesktop(input: {
     const appSelections = observed.flatMap(({ observation }) => {
         const { observationId, source: { appId } } = observation;
         const body = active.find(item => item.observation === observation);
-        const activeViews = !body || denied.has(appId) ? [] : body.bodies.map(view => ({
+        const activeViews = !body ? [] : body.bodies.map(view => ({
             viewId: view.id, viewInstanceId: view.viewInstanceId,
         }));
         const closeViews = closeRoutes.filter(route => route.observationId === observationId && route.appId === appId)
             .map(({ viewId, viewInstanceId }) => ({ viewId, viewInstanceId }));
         const windows: ObservationWindowSelection = { activeViews, closeViews };
-        return activeViews.length || closeViews.length ? [{ observationId, appId, windows }] : [];
+        const toolIds = business.flatMap(({ route }) =>
+            route?.appId === appId && route.observationId === observationId ? [route.toolId] : []);
+        return activeViews.length || closeViews.length ? [{ observationId, appId, windows, toolIds }] : [];
     });
     const views = [];
     for (const { observation, views: pages, refs } of active) {
         const { source: { appId } } = observation;
-        if (denied.has(appId)) continue;
         const appName = catalog.get(appId)?.app.name ?? appId;
         for (const { view, presentation } of pages) {
             if (presentation.kind === 'omitted') continue;
@@ -195,7 +186,7 @@ export function projectDesktop(input: {
     const directory = entries.map((entry, index) => {
         const { app, windows, note } = entry;
         const appStatus = status(entry);
-        const diagnostics = [...(entry.issue ? [entry.issue] : []), ...(entry.toolIssues ?? []),
+        const diagnostics = [...(entry.issue ? [entry.issue] : []),
             ...issues.filter(item => item.appId === app.appId).map(item => item.issue)];
         const esc = (value: string, field: string) => {
             const path = '$.catalog[' + index + '].' + field;
@@ -237,8 +228,7 @@ export function projectDesktop(input: {
         (input.desktopSuffix === undefined ? '' : escapeXmlText(input.desktopSuffix, '$.desktopSuffix')) + '\n\n</desktop>';
     return { views, desktop, instruction: input.compact || input.includeInstruction === false ? undefined : DEFAULT_AOTUI_SYSTEM_INSTRUCTION,
         appSelections, closeRoutes, tools, issues, systemIssues, refs,
-        exclusions: [...exclusions].map(([appId, ids]) => ({ appId, excludeToolIds: [...ids] })),
-        status: blocked.size || systemIssues.some(issue => issue.required) ? 'rejected' as const : exclusions.size ? 'reprepare' as const : 'ready' as const };
+        status: blocked.size || systemIssues.some(issue => issue.required) ? 'rejected' as const : 'ready' as const };
 }
 
 function systemTools(catalog: readonly CatalogEntry[], capabilities: readonly DesktopCapability[], hasRefs: boolean, hasCloses: boolean): NativeTool[] {

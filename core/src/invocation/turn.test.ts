@@ -31,12 +31,16 @@ function fixture(coordinator: Coordinator, appId: string, copyReads = false) {
                 refType: 'String', continuity, scope: mode === 'narrow' ? 'private' : 'public', target: { kind: 'snapshot-value', payload: value } } } : {},
             tools: enabled ? { [toolId]: { id: toolId, name: 'update', viewType: 'File', description: 'Record selected text',
                 multiplicity: 'single',  inputSchema: toolSchema } } : {},
-        }).status).toBe('published');
+        }, 'authoritative', seq === 1 ? [{ name: 'File', multiplicity: 'single' }] : undefined).status).toBe('published');
         if (!open) mount = '';
     }
     publish();
-    const control = { read: () => {}, release: () => {}, dispatch: async () => {}, authorize: (): boolean | Promise<boolean> => true };
+    const control = {
+        read: () => {}, release: () => {}, dispatch: async () => {},
+        authorize: (): boolean | Promise<boolean> => true, project: projectCompleteViews,
+    };
     const values: unknown[] = [];
+    let acquisitions = 0;
     const store = {
         ...core.store,
         readLatest(id: string) {
@@ -46,6 +50,7 @@ function fixture(coordinator: Coordinator, appId: string, copyReads = false) {
                 ? Object.freeze({ ...read, snapshot: Object.freeze({ ...read.snapshot }) }) : read;
         },
         acquire(id: string) {
+            acquisitions++;
             const result = core.store.acquire(id);
             if (result.status === 'rejected') return result;
             return { ...result, hold: { ...result.hold, release() { result.hold.release(); control.release(); } } };
@@ -57,8 +62,8 @@ function fixture(coordinator: Coordinator, appId: string, copyReads = false) {
         return { kind: 'tool-result' as const, phase: 'entered-returned' as const, result: { success: true } };
     } };
     const client = createAppInteraction(store, { namespace: appId, now: Date.now, appId, instanceId,
-        policy: { project: projectCompleteViews, authorize: () => control.authorize(), canReadReceipt: () => true }, execution: { resolve: () => binding } });
-    return { client, control, values, publish, fault: () => core.lifecycle.invalidatePublication({ code: 'SNAPSHOT_UNAVAILABLE', message: 'Receiver fault' }), holds: () => core.store.inspect().activeHolds,
+        policy: { project: input => control.project(input), authorize: () => control.authorize(), canReadReceipt: () => true }, execution: { resolve: () => binding } });
+    return { client, control, values, publish, acquisitions: () => acquisitions, fault: () => core.lifecycle.invalidatePublication({ code: 'SNAPSHOT_UNAVAILABLE', message: 'Receiver fault' }), holds: () => core.store.inspect().activeHolds,
         async prepare() {
             const result = await coordinator.prepareObservation(client, () => true);
             if (result.status !== 'prepared') throw new Error(result.issue.code);
@@ -75,6 +80,29 @@ function adopted(result: ReturnType<Coordinator['adoptTurn']>) {
     return result;
 }
 const succeeded = { kind: 'receipt', receipt: { outcome: { status: 'succeeded' } } };
+
+it('rejects extra JavaScript observation arguments before sampling and preserves a retained candidate', async () => {
+    const coordinator = createTurnCoordinator(), app = fixture(coordinator, 'a');
+    const options = { excludeToolIds: [JSON.stringify(['a', 'File', 'update'])] };
+    let projections = 0, livenessChecks = 0;
+    app.control.project = input => { projections++; return projectCompleteViews(input); };
+    const isLive = () => { livenessChecks++; return true; };
+    const expected = { status: 'rejected', issue: { code: 'OBSERVATION_INVALID' } };
+
+    async function rejectOldCalls() {
+        expect(await Reflect.apply(app.client.observe, app.client, [options])).toMatchObject(expected);
+        expect(await Reflect.apply(coordinator.prepareObservation, coordinator, [app.client, isLive, options])).toMatchObject(expected);
+    }
+    await rejectOldCalls();
+    expect([app.acquisitions(), projections, livenessChecks]).toEqual([0, 0, 0]);
+
+    const candidate = await app.prepare();
+    await rejectOldCalls();
+    expect([app.acquisitions(), projections, livenessChecks, app.holds()]).toEqual([1, 1, 0, 1]);
+    const turn = adopted(coordinator.adoptTurn(selection(candidate))).turn;
+    turn.release();
+    expect(app.holds()).toBe(0);
+});
 
 it.each([false, true])('adopts standalone and request-level observations with copyReads=%s', async copyReads => {
     const coordinator = createTurnCoordinator(), app = fixture(coordinator, 'a', copyReads);
@@ -288,7 +316,7 @@ function multiViewFixture(coordinator: Coordinator, appId: string, options: {
             tools: nextViews.length ? {
                 [toolId]: { id: toolId, name: 'edit', viewType: 'File', description: 'Edit', multiplicity: 'multiple', inputSchema: toolSchema },
             } : {},
-        }).status).toBe('published');
+        }, 'authoritative', seq === 1 ? [{ name: 'File', multiplicity: 'multiple' }] : undefined).status).toBe('published');
     }
     publish();
     const edits: Array<{ viewId: string; text: unknown }> = [];
@@ -730,5 +758,120 @@ it('B1 invalidates adopted and unadopted observations across identical-content R
     next.release();
     app.client.close();
     await app.client.whenClosed();
+    expect(app.holds()).toBe(0);
+});
+
+it('03.2 adopts the original candidates atomically with no additional acquisition, and reuses their locked grants', async () => {
+    const coordinator = createTurnCoordinator();
+    const a = fixture(coordinator, 'a'), b = fixture(coordinator, 'b');
+    const oldA = await a.prepare(), oldB = await b.prepare();
+    const old = adopted(coordinator.adoptTurn(selection(oldA, oldB))).turn;
+    const nextA = await a.prepare(), nextB = await b.prepare();
+    const idA = nextA.observation.tools[0]!.id, idB = nextB.observation.tools[0]!.id;
+    const counts = () => [a.acquisitions(), b.acquisitions()];
+    const before = counts();
+    for (const wrong of [[idA], [idB, idB], null, undefined, ['system-close_view'], [42]]) {
+        const result = coordinator.adoptTurn({ apps: [{ candidate: nextA, toolIds: [] },
+            { candidate: nextB, toolIds: wrong as never }] });
+        expect(result.status).toBe('rejected');
+        expect(old.isCurrent).toBe(true);
+    }
+    expect(coordinator.adoptTurn({ apps: [{ candidate: {...nextA}, toolIds: [] }] }).status).toBe('rejected');
+    expect(counts()).toEqual(before);
+    expect(await old.invoke('a', a.request(oldA, 'still-allowed'))).toMatchObject(succeeded);
+    const atCommit = counts();
+    const next = adopted(coordinator.adoptTurn({ apps: [{ candidate: nextA, toolIds: [] }, { candidate: nextB }] })).turn;
+    expect(counts()).toEqual(atCommit);
+    expect([a.holds(), b.holds()]).toEqual([1, 1]);
+    expect(old.isCurrent).toBe(false);
+    expect(await next.invoke('a', a.request(nextA, 'not-granted'))).toMatchObject({ kind: 'refused', code: 'TOOL_UNAVAILABLE' });
+    expect(await next.invoke('b', b.request(nextB, 'cross-ref', '$ref.a.file.text'))).toMatchObject(succeeded);
+    expect(b.values).toEqual(['a']);
+    const reused = adopted(coordinator.adoptTurn(selection(nextA, nextB))).turn;
+    expect(await reused.invoke('a', a.request(nextA, 'still-denied'))).toMatchObject({kind: 'refused', code: 'TOOL_UNAVAILABLE'});
+    expect(coordinator.adoptTurn({apps: [{candidate: nextA, toolIds: [idA]}, {candidate: nextB}]}).status).toBe('rejected');
+    expect(coordinator.adoptTurn({apps: [{candidate: nextA}, {candidate: nextB, toolIds: []}]}).status).toBe('rejected');
+    expect(reused.isCurrent).toBe(true);
+    expect(reused.release()).toEqual([]);
+    nextA.discard(); nextB.discard();
+    expect([a.holds(), b.holds()]).toEqual([0, 0]);
+});
+
+it('03.2 distinguishes omitted, explicit undefined, null and [] on fresh and reused public Core entry points', async () => {
+    const coordinator = createTurnCoordinator(), app = fixture(coordinator, 'presence');
+    const standalone = await app.client.observe();
+    if (standalone.status !== 'observed') throw Error(standalone.issue.code);
+    const {observationId} = standalone.observation;
+    const invalid = {status:'rejected',issue:{code:'OBSERVATION_INVALID',path:'$.toolIds'}};
+    for (const value of [undefined, null])
+        expect(app.client.adoptObservation(observationId, undefined, value as never)).toMatchObject(invalid);
+    expect(app.client.adoptObservation(observationId, undefined, []).status).toBe('adopted');
+    expect(app.client.adoptObservation(observationId).status).toBe('adopted');
+    for (const value of [undefined, null])
+        expect(app.client.adoptObservation(observationId, undefined, value as never)).toMatchObject(invalid);
+    app.client.releaseObservation(observationId);
+    const candidate = await app.prepare();
+    const select = (value: unknown) => coordinator.adoptTurn({apps:[{candidate,toolIds:value as never}]});
+    for (const value of [undefined, null]) expect(select(value)).toMatchObject(invalid);
+    const first = adopted(select([])).turn;
+    for (const value of [undefined, null]) expect(select(value)).toMatchObject(invalid);
+    expect(first.isCurrent).toBe(true);
+    const reused = adopted(coordinator.adoptTurn(selection(candidate))).turn;
+    expect(await reused.invoke('presence',app.request(candidate,'still-empty'))).toMatchObject({kind:'refused',code:'TOOL_UNAVAILABLE'});
+    expect(reused.release()).toEqual([]);
+    expect(app.holds()).toBe(0);
+});
+
+it('03.2 rejects an invalid policy.project grant before the Host can select zero tools', async () => {
+    const coordinator = createTurnCoordinator(), app = fixture(coordinator, 'policy');
+    const original = await app.prepare();
+    const old = adopted(coordinator.adoptTurn(selection(original))).turn;
+    app.control.project = input => {
+        const grant = projectCompleteViews(input);
+        return { ...grant, toolIds: [...grant.toolIds, JSON.stringify(['policy', 'File', 'absent'])] };
+    };
+
+    const failed = await coordinator.prepareObservation(app.client, () => true);
+    expect(failed).toMatchObject({ status: 'rejected', issue: { code: 'OBSERVATION_PROJECTION_INVALID' } });
+    expect(failed).not.toHaveProperty('candidate');
+    expect(app.holds()).toBe(1);
+    expect(old.isCurrent).toBe(true);
+    expect(await old.invoke('policy', app.request(original, 'old-still-usable'))).toMatchObject(succeeded);
+
+    app.control.project = projectCompleteViews;
+    const repaired = await app.prepare();
+    const next = adopted(coordinator.adoptTurn({ apps: [{ candidate: repaired, toolIds: [] }] })).turn;
+    expect(await next.invoke('policy', app.request(repaired, 'empty-grant')))
+        .toMatchObject({ kind: 'refused', code: 'TOOL_UNAVAILABLE' });
+    expect(next.release()).toEqual([]);
+    expect(app.holds()).toBe(0);
+});
+
+it('03.2 preserves missing, null and empty toolIds when decoded JSON selections enter Core', async () => {
+    const coordinator = createTurnCoordinator(), app = fixture(coordinator, 'json');
+    function adoptLine(candidate: ObservationCandidate, fields: { toolIds?: null | string[] }) {
+        const { id: viewId, viewInstanceId } = candidate.observation.views[0]!;
+        const line = JSON.stringify({ apps: [{
+            candidate: candidate.observation.observationId, windows: { activeViews: [{ viewId, viewInstanceId }] }, ...fields,
+        }] }) + '\n';
+        const [choice] = JSON.parse(line).apps;
+        expect(choice.candidate).toBe(candidate.observation.observationId);
+        return coordinator.adoptTurn({ apps: [{ ...choice, candidate }] });
+    }
+
+    const invalid = { status: 'rejected', issue: { code: 'OBSERVATION_INVALID', path: '$.toolIds' } };
+    const full = await app.prepare();
+    expect(adoptLine(full, { toolIds: null })).toMatchObject(invalid);
+    const all = adopted(adoptLine(full, {})).turn;
+    expect(await all.invoke('json', app.request(full, 'default'))).toMatchObject(succeeded);
+
+    const candidate = await app.prepare();
+    const empty = adopted(adoptLine(candidate, { toolIds: [] })).turn;
+    expect(adoptLine(candidate, { toolIds: null })).toMatchObject(invalid);
+    expect(empty.isCurrent).toBe(true);
+    const reused = adopted(adoptLine(candidate, {})).turn;
+    expect(await reused.invoke('json', app.request(candidate, 'empty-after-reuse')))
+        .toMatchObject({ kind: 'refused', code: 'TOOL_UNAVAILABLE' });
+    expect(reused.release()).toEqual([]);
     expect(app.holds()).toBe(0);
 });

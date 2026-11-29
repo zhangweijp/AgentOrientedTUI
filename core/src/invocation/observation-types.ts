@@ -53,9 +53,6 @@ export interface Observation {
     readonly refs: readonly ObservedRef[];
     readonly tools: readonly ObservedTool[];
 }
-export interface ObservationOptions {
-    readonly excludeToolIds?: readonly string[];
-}
 export interface ObservationGrant {
     readonly refs: readonly RefGrant[];
     readonly toolIds: readonly string[];

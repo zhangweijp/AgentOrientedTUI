@@ -8,6 +8,11 @@ overrides:
   picomatch@4.0.3: 4.0.4
   rollup: ^4.60.1
 
+patchedDependencies:
+  typebox@1.4.3:
+    hash: 3637030176799790ff122a5024489bfef2c07a7ec79b586c8fa36d0afac447bd
+    path: patches/typebox-1.4.3.patch
+
 importers:
 
   .:
@@ -17,7 +22,7 @@ importers:
         version: 8.19.0
       typebox:
         specifier: 1.4.3
-        version: 1.4.3
+        version: 1.4.3(patch_hash=3637030176799790ff122a5024489bfef2c07a7ec79b586c8fa36d0afac447bd)
     devDependencies:
       typescript:
         specifier: 7.0.2
@@ -929,7 +934,7 @@ snapshots:
   tslib@2.9.1:
     optional: true
 
-  typebox@1.4.3: {}
+  typebox@1.4.3(patch_hash=3637030176799790ff122a5024489bfef2c07a7ec79b586c8fa36d0afac447bd): {}
 
   typescript@7.0.2:
     optionalDependencies:

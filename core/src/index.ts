@@ -39,7 +39,7 @@ export type {
     ObservationJsonLimits, ProjectionLimits,
     ProjectionLimitOverrides, ViewIdentity, RefIdentity, ObservationSource,
     ObservationWindowSelection, ObservedView, ObservedTool, ObservedRef,
-    RefConsumer, RefGrant, Observation, ObservationOptions, ObservationGrant, ObservationIssueCode,
+    RefConsumer, RefGrant, Observation, ObservationGrant, ObservationIssueCode,
     ObservationIssue, ObservationRegistryStats,
 } from './invocation/observation-types.js';
 export type {

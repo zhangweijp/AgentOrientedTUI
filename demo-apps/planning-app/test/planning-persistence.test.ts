@@ -337,12 +337,14 @@ export default appFactory;
             expect(adopted1.status).toBe('adopted');
             if (adopted1.status !== 'adopted') throw new Error('Expected adopted turn');
 
+            // Wait through the forced-close grace so this test observes actual
+            // Worker termination independently of the caller's wait timeout.
             const pendingCreatePlan = adopted1.turn.invoke(app1.appId, {
                 observationId: observed1.candidate.observation.observationId,
                 invocationId: 'create-hang-1',
                 toolId: createTool1!.id,
                 input: { title: 'Interrupted Plan' },
-            });
+            }, 12000);
 
             const pauseDeadline = Date.now() + 5000;
             while (!existsSync(pausedFlagPath)) {

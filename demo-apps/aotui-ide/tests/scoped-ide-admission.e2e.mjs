@@ -92,7 +92,11 @@ try {
         assert.equal(acceptedSearch.id, searchView.id);
         assert.notEqual(acceptedSearch.viewInstanceId, searchView.viewInstanceId);
         assert.match(acceptedSearch.content.value, /b\.txt/);
-        const stale = await invoke(app, 'close_search_view', {}, { view: searchView.id, status: 'rejected', turn, observation: previous });
+        const closeSearch = previous.tools.find(tool => tool.viewType === searchView.type && tool.name === 'close_search_view');
+        assert.ok(closeSearch);
+        const stale = await turn.invoke(app.id, { invocationId: 'stale-search-close', observationId: previous.observationId,
+            toolId: closeSearch.id, input: {} });
+        assert.equal(stale.kind, 'refused');
         assert.equal(stale.code, 'VIEW_INSTANCE_REVOKED');
         turn.release();
         await invoke(app, 'close_search_view', {}, { view: acceptedSearch.id });

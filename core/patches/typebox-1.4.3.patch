@@ -1,0 +1,22 @@
+diff --git a/build/guard/emit.mjs b/build/guard/emit.mjs
+--- a/build/guard/emit.mjs
++++ b/build/guard/emit.mjs
+@@ -97,7 +97,7 @@
+ // String
+ // --------------------------------------------------------------------------
+ export function IsMinLength(value, length) {
+-    return `(${value}.length >= ${(+length) << 1} || (${value}.length >= ${length} && Guard.CodePointCount(${value}) >= ${length}))`;
++    return `(${value}.length >= ${Number(length) * 2} || (${value}.length >= ${length} && Guard.CodePointCount(${value}) >= ${length}))`;
+ }
+ export function IsMaxLength(value, length) {
+     return `(${value}.length <= ${length} || (${value}.length <= ${(+length) << 1} && Guard.CodePointCount(${value}) <= ${length}))`;
+diff --git a/build/guard/unicode/unicode.mjs b/build/guard/unicode/unicode.mjs
+--- a/build/guard/unicode/unicode.mjs
++++ b/build/guard/unicode/unicode.mjs
+@@ -31,5 +31,5 @@
+ // ------------------------------------------------------------------
+ /** Returns true if the string length in Unicode code points is greater than or equal to minLength */
+ export function IsMinLength(value, minLength) {
+-    return value.length >= (minLength << 1) || (value.length >= minLength && CodePointCount(value) >= minLength);
++    return value.length >= minLength * 2 || (value.length >= minLength && CodePointCount(value) >= minLength);
+ }

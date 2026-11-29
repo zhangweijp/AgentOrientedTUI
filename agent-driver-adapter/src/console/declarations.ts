@@ -1,7 +1,7 @@
 /* Adapted from DeepSeek Harness ts-types.ts at 2e39e70496aa02986ca6a820c5d497e816b69d7e.
  * Copyright (c) 2026 DeepSeek. See LICENSE.deepseek-harness. */
 import type { JsonValue } from '@aotui/core';
-import { NATIVE_RESTRICTED_REF_ADDRESS_SCHEMA, type PresentedRef } from '@aotui/runtime/adapters';
+import type { PresentedRef } from '@aotui/runtime/adapters';
 
 type JsonObject = Readonly<Record<string, JsonValue>>;
 export interface ProgramToolInput {
@@ -47,9 +47,6 @@ function scalar(value: unknown, path: string): string {
 function schemaType(schema: unknown, path: string, untyped: string): string {
     if (schema === undefined) return untyped;
     if (!object(schema)) throw new UnsupportedSchema(path);
-    if (schema.type === 'string' && schema.pattern === NATIVE_RESTRICTED_REF_ADDRESS_SCHEMA.pattern &&
-        Object.keys(schema).every(name => ['type', 'pattern', 'description'].includes(name)) &&
-        (schema.description === undefined || typeof schema.description === 'string')) return 'AppRefAddress';
     for (const name of Object.keys(schema)) if (!schemaKeys.has(name)) throw new UnsupportedSchema(field(path, name));
     const constraints: string[] = [];
     if (Object.hasOwn(schema, 'const')) constraints.push(scalar(schema.const, path + '.const'));
@@ -123,7 +120,6 @@ function refsType(refs: readonly PresentedRef[]): string {
 export const RUN_CODE = 'run_code';
 const types = [
     'type JsonValue = null | boolean | number | string | readonly JsonValue[] | { readonly [key: string]: JsonValue };',
-    'type AppRefAddress = `$ref.${string}`;',
     'declare function inspect(...values: unknown[]): void;',
     'declare class ToolCallError extends Error {',
     '  private constructor();',

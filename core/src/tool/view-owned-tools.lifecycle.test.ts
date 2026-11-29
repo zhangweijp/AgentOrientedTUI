@@ -65,6 +65,38 @@ describe('View instances and bounded committed Tool bindings', () => {
         expect(receiver(reopened.instances[1]!)).toEqual(y);
     });
 
+    it('uses the retained tool and close callbacks while the current activations still qualify', async () => {
+        const registry = fixture();
+        const originalTool = vi.fn(execute), laterTool = vi.fn(execute);
+        const originalClose = vi.fn(execute), laterClose = vi.fn(execute);
+        const first = registry.prepareFrame([{ ...bind(a, true, originalTool), onClose: originalClose }]);
+        first.accept();
+        const held = registry.retainExecution();
+        const additional = registry.retainExecution();
+        const firstMount = first.instances[0]!;
+        const later = registry.prepareFrame([{ ...bind(a, true, laterTool), onClose: laterClose }]);
+        later.accept();
+        const currentBytes = registry.inspect().retainedBytes;
+        additional.release();
+        additional.release();
+        expect(registry.inspect().retainedBytes).toBeLessThan(currentBytes);
+        await held.invokeTypeTool(first.tools[0]!, receiver(firstMount), { amount: 1 });
+        await held.closeView(firstMount.viewId, firstMount.viewInstanceId, firstMount.closeActivationId!);
+        expect(originalTool).toHaveBeenCalledWith({ amount: 1 });
+        expect(originalClose).toHaveBeenCalledOnce();
+        expect(laterTool).not.toHaveBeenCalled();
+        expect(laterClose).not.toHaveBeenCalled();
+        registry.prepareFrame([bind(a, false)]).accept();
+        expect(await held.invokeTypeTool(first.tools[0]!, receiver(firstMount), { amount: 1 }))
+            .toMatchObject({ phase: 'not-entered', result: { error: { code: 'TOOL_SOURCE_STALE' } } });
+        expect(await held.closeView(firstMount.viewId, firstMount.viewInstanceId, firstMount.closeActivationId!))
+            .toMatchObject({ phase: 'not-entered', result: { error: { code: 'VIEW_CLOSE_SOURCE_STALE' } } });
+        held.release();
+        const baseline = registry.inspect();
+        for (let i = 0; i < 100; i++) registry.retainExecution().release();
+        expect(registry.inspect()).toEqual(baseline);
+    });
+
     it('counts every candidate binding and retains only successful inventories', () => {
         const registry=fixture({maxBindings:1});
         const plan=registry.prepareFrame([bind(a)]);
@@ -89,6 +121,24 @@ describe('View instances and bounded committed Tool bindings', () => {
         probe.dispose();
         expect(probe.inspect()).toMatchObject({state:'disposed',views:0,bindings:0,retainedBytes:0});
         expect(() => probe.prepareFrame([bind(a)])).toThrow(/VIEW_REGISTRY_CLOSED/);
+    });
+
+    it('charges a retained table once and blocks an oversized replacement until its last owner releases', () => {
+        const measure = fixture();
+        measure.prepareFrame([bind(a)]).accept();
+        const startingBytes = measure.inspect().retainedBytes;
+        const sample = measure.retainExecution();
+        const limit = measure.inspect().retainedBytes;
+        sample.release();
+        const registry = fixture({ maxRetainedBytes: limit });
+        registry.prepareFrame([bind(a)]).accept();
+        const retained = registry.retainExecution();
+        expect(registry.inspect().retainedBytes).toBe(limit);
+        expect(() => registry.retainExecution()).toThrow(/TOOL_CAPACITY/);
+        expect(() => registry.prepareFrame([bind(a)])).toThrow(/TOOL_CAPACITY/);
+        retained.release();
+        expect(registry.inspect().retainedBytes).toBe(startingBytes);
+        expect(() => registry.prepareFrame([bind(a)]).accept()).not.toThrow();
     });
 
     it('keeps the old owner live until a same-ID replacement is accepted', () => {

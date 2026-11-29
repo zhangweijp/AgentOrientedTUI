@@ -13,7 +13,8 @@ import type { AppInteractionPolicy, AppInvocation, ObservationCandidate } from '
 let directory: string, workerPath: string, appPath: string;
 const hosts: AppWorkerHost[] = [];
 const policy: AppInteractionPolicy = {
-    project: projectCompleteViews,
+    project: input => ({ ...projectCompleteViews(input), closeViews: input.source.views.filter(view => view.closeActivationId)
+        .map(view => ({ viewId: view.id, viewInstanceId: view.viewInstanceId })) }),
     authorize: () => true, canReadReceipt: () => true,
 };
 
@@ -45,7 +46,9 @@ beforeAll(async () => {
                 execute: () => ({ success: true, data: { calls } }),
             },
         } });
-        const FileType = defineViewType()({ multiplicity: 'multiple', name: 'File', tools: {
+        const FileType = defineViewType()({ multiplicity: 'multiple', name: 'File',
+            onClose: { execute: ({ context }) => ({ success: true, data: { observedVersion: context.version, currentVersion: context.currentVersion() } }) },
+            tools: {
             edit: {
                 description: 'Edit the current file', inputSchema: Type.Object({}),
                 enabled: ({ value }) => value > 0,
@@ -54,7 +57,8 @@ beforeAll(async () => {
             read: {
                 description: 'Read observed data',
                 inputSchema: Type.Object({ record: refParam('Record', Type.Object({ value: Type.Number() })) }),
-                execute: ({ input }) => ({ success: true, data: { value: input.record.value } }),
+                execute: ({ input, context }) => ({ success: true, data: { value: input.record.value,
+                    observedVersion: context.version, currentVersion: context.currentVersion() } }),
             },
         } });
         const OtherType = defineViewType({ multiplicity: 'multiple', name: 'Other' });
@@ -62,12 +66,13 @@ beforeAll(async () => {
         let calls = 0;
         export default createApp({ viewTypes: [WorkspaceType, FileType, OtherType], app_name: 'refresh_fixture',
             initialize({ publish: publishAuthorFrame, registerLifecycle }) {
-                let state = { value: 0, invalid: false }, otherValue = 0, liveValue = 0;
+                let state = { value: 0, invalid: false }, otherValue = 0, liveValue = 0, version = 0;
                 const workspace = (() => { const handle = createView(WorkspaceType, { idPrefix: 'workspace', region: 'dynamic' }); return { handle, frame: () => handle.frame({ body: 'workspace:' + state.value, context: { set } }) }; })();
                 const file = (() => { const handle = createView(FileType, { idPrefix: 'file', region: 'dynamic' }); return { handle, frame: () => {
                     const data = state.invalid ? { value: () => state.value } : { value: state.value };
                     const selected = ref('selected', data, { schema: { type: 'object' }, scope: 'protected', refType: 'Record' });
-                    return handle.frame({ body: 'file:' + state.value + ' ' + formatRef('Selection', selected), refs: [selected], context: state });
+                    return handle.frame({ body: 'file:' + state.value + ' ' + formatRef('Selection', selected), refs: [selected],
+                        context: { ...state, version, currentVersion: () => version } });
                 } }; })();
                 const other = (() => { const handle = createView(OtherType, { idPrefix: 'other', region: 'dynamic' }); return { handle, frame: () => handle.frame({ body: 'other:' + otherValue }) }; })();
                 function publish() {
@@ -81,6 +86,7 @@ beforeAll(async () => {
                     if (message.command === 'mutate-live') liveValue = 9;
                     if (message.command === 'redraw-file') { state = { ...state, value: liveValue }; publish(); }
                     if (message.command === 'redraw-other') { otherValue++; publish(); }
+                    if (message.command === 'context-only') { version++; publish(); }
                 };
                 parentPort.on('message', receive);
                 registerLifecycle({ stop() { parentPort.off('message', receive); } });
@@ -104,7 +110,11 @@ async function start() {
 }
 type WorkerTurns = ReturnType<typeof workerTurns>;
 function adopt(turns: WorkerTurns, candidate: ObservationCandidate) {
-    return { observation: candidate.observation, turn: turns.adopt(candidate) };
+    const { observation } = candidate;
+    const target = (view: typeof observation.views[number]) => ({ viewId: view.id, viewInstanceId: view.viewInstanceId });
+    return { observation, turn: turns.adopt(candidate, {
+        activeViews: observation.views.map(target), closeViews: observation.views.filter(view => view.canClose).map(target),
+    }) };
 }
 async function observe(turns: WorkerTurns) {
     const prepared = await turns.prepare();
@@ -165,14 +175,69 @@ describe('real SDK Worker observation refresh', () => {
         expect(preparedFrames()).toBe(received);
         const messagesBeforeConfirmation = messages.length;
         const confirmed = await observe(turns);
-        expect(preparedFrames()).toBe(received);
-        expect(messages.slice(messagesBeforeConfirmation).filter(message => message.type === 'PROJECTION_CURRENT')).toEqual([
-            expect.objectContaining({ requestId: expect.any(String) }),
-        ]);
+        expect(preparedFrames()).toBe(received + 1);
+        expect(messages.slice(messagesBeforeConfirmation).filter(message => message.type === 'PROJECTION_CURRENT')).toHaveLength(0);
         expect(confirmed.observation.source).toEqual(next.observation.source);
         confirmed.turn.release();
         expect(host.getResourceReport().interactions.retainedOperations).toBe(0);
     });
+
+    it('executes original Tool and close contexts after a healthy publish with identical snapshot bytes', async () => {
+        const { host, turns } = await start();
+        const initial = await observe(turns);
+        expect(await invoke(initial, 'change', { value: 1 })).toMatchObject({ receipt: { outcome: { status: 'succeeded' } } });
+        const first = await observe(turns);
+        fixtureWorker(host)!.postMessage({ type: 'TEST_COMMAND', command: 'context-only' });
+        expect(await host.preview()).toMatchObject({ status: 'previewed' });
+        const viaRef = { record: '$ref.refresh_app.file_1.selected' };
+        expect(await invoke(first, 'read', viaRef)).toMatchObject({ receipt: { outcome: { status: 'succeeded',
+            value: { data: { value: 1, observedVersion: 0, currentVersion: 1 } } } } });
+        const view = first.observation.views.find(view => view.type === 'File')!;
+        expect(await first.turn.invoke(host.appId, { kind: 'closeView', invocationId: 'close-old-context',
+            observationId: first.observation.observationId, viewId: view.id, viewInstanceId: view.viewInstanceId }))
+            .toMatchObject({ receipt: { outcome: { status: 'succeeded',
+                value: { data: { observedVersion: 0, currentVersion: 1 } } } } });
+        const next = await observe(turns);
+        expect(next.observation.source.snapshotId).toBe(first.observation.source.snapshotId);
+        expect(await invoke(next, 'read', viaRef)).toMatchObject({ receipt: { outcome: { status: 'succeeded',
+            value: { data: { value: 1, observedVersion: 1, currentVersion: 1 } } } } });
+    });
+
+    it('releases 100 discarded Worker samples while the same App is still running', async () => {
+        const { host, turns } = await start();
+        const worker = fixtureWorker(host)!;
+        const send = vi.spyOn(worker, 'postMessage');
+        for (let index = 0; index < 100; index++) {
+            const result = await turns.prepare();
+            expect(result.status).toBe('prepared');
+            if (result.status === 'prepared') result.candidate.discard();
+        }
+        const ids = send.mock.calls.filter(([message]) => message.type === 'FLUSH_PROJECTION' && message.retain)
+            .map(([message]) => message.requestId);
+        expect(ids).toHaveLength(100);
+        expect(send.mock.calls.filter(([message]) => message.type === 'RELEASE_PROJECTION').map(([message]) => message.requestId)).toEqual(ids);
+        expect(host['snapshotReceiver']['core'].store.inspect().activeHolds).toBe(0);
+        expect(host['pendingRequests'].size).toBe(0);
+        const snapshot = host['snapshotReceiver']['core'].store.readLatest(host.appId);
+        if (snapshot.status !== 'ready') throw Error(snapshot.status);
+        const view = snapshot.snapshot.views.find(view => view.type === 'Workspace')!;
+        const { id, name, viewType } = Object.values(snapshot.snapshot.tools).find(tool => tool.name === 'stats')!;
+        const activationId = view.toolBindings.find(binding => binding.toolId === id)!.activationId;
+        const refusals = new Map<string, unknown>();
+        const collect = (message: { requestId?: string; terminal?: unknown }) => {
+            if (message.requestId?.startsWith('released-')) refusals.set(message.requestId, message.terminal);
+        };
+        worker.on('message', collect);
+        try {
+            for (const sampleId of ids) worker.postMessage({ type: 'VIEW_TOOL_INVOKE', requestId: 'released-' + sampleId,
+                appId: host.appId, instanceId: host.appInstanceId, sampleId, tool: { id, name, viewType },
+                receiver: { viewId: view.id, viewInstanceId: view.viewInstanceId, activationId }, effectiveArgs: {}, localRefs: [] });
+            await vi.waitFor(() => expect(refusals.size).toBe(100));
+            for (const terminal of refusals.values()) expect(terminal).toMatchObject({ phase: 'not-entered' });
+        } finally { worker.off('message', collect); }
+        expect((await host.preview()).status).toBe('previewed');
+        expect(host.getResourceReport().worker).toBe('owned');
+    }, 15000);
 
     it('reuses confirmed content when nothing changes', async () => {
         const { host, turns } = await start();
@@ -199,7 +264,7 @@ describe('real SDK Worker observation refresh', () => {
                 };
                 worker.on('message', receive);
             });
-            worker.postMessage({ type: 'FLUSH_PROJECTION', requestId, ...(invalid ? { known: invalid } : {}) });
+            worker.postMessage({ type: 'FLUSH_PROJECTION', requestId, retain: false, ...(invalid ? { known: invalid } : {}) });
             expect(await reply).toMatchObject({ type: 'SNAPSHOT_PREPARED', requestId });
         }
         expect((await host.preview()).status).toBe('previewed');

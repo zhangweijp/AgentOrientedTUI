@@ -238,8 +238,8 @@ export interface PreparedSnapshotFailure {
 }
 
 export interface SnapshotCommitter {
-    /** Fused candidate rejection preserves the accepted inventory and health. */
-    accept(input: unknown, mode?: 'authoritative' | 'candidate', seal?: ViewTypeSeal): CommitResult;
+    /** The first accepted full frame declares all ViewTypes. Later frames omit the declarations. */
+    accept(input: unknown, mode?: 'authoritative' | 'candidate', viewTypes?: readonly MinimalViewType[]): CommitResult;
     /** Trusted bound transport rejects an untranslatable Frame; this is not a Producer fault. */
     rejectPrepared(envelope: SnapshotDraftEnvelope | undefined, issue: SnapshotIssue, mode: 'authoritative' | 'candidate'): CommitResult;
     /** Trusted transport reports a Producer failure before a Draft could be created. */

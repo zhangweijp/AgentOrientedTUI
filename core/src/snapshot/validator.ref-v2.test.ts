@@ -10,7 +10,7 @@ describe('R01 qualified Ref Snapshot admission', () => {
         const schema: any = JSON.parse(JSON.stringify(c.contract.schema));if (kind === 'unknown-marker') schema['x-aotui-parameter-contract'] = 'UNKNOWN';if (kind === 'malformed-profile') delete schema.additionalProperties;
         const result = core.committer.accept({ healthySince: 1,  schemaVersion: 9, appId: 'app', instanceId: 'run', producerSeq: 1, sourceEpoch: 1, capturedAt: 1,
             views: [{ toolBindings: [{ toolId: id, activationId: 'a:1' }], id: 'aa', viewInstanceId: 'm:1', type: 'File', name: 'File', region: 'dynamic', content: { format: 'markdown-v1', value: 'File' } }], refs: {},
-            tools: { [id]: { multiplicity: 'multiple', id, name: 'read', viewType: 'File',  description: 'Read', inputSchema: schema } } });
+            tools: { [id]: { multiplicity: 'multiple', id, name: 'read', viewType: 'File',  description: 'Read', inputSchema: schema } } }, 'authoritative', [{ name: 'File', multiplicity: 'multiple' }]);
         expect(result.status).toBe(kind === 'valid' || kind === 'mutating' ? 'published' : 'rejected');
     });
 
@@ -24,7 +24,7 @@ describe('R01 qualified Ref Snapshot admission', () => {
                     region: 'dynamic', content: { format: 'markdown-v1', value: 'File' } }],
                 refs: { [key]: { continuity: [1,1,1] as const,  id, ownerViewId: 'aa', ownerViewInstanceId: 'm:1', refType: 'string', scope: 'public',
                     target: { kind: 'snapshot-value', payload: 'value' }, valueSchema: { type: 'string' } } },
-            });
+            }, 'authoritative', [{ name: 'File', multiplicity: 'multiple' }]);
             expect(result).toMatchObject({ status: 'rejected',
                 issue: { code: 'SNAPSHOT_INVALID', path: '$.refs[' + JSON.stringify(key) + '].id' } });
         } finally { core.lifecycle.dispose(); }

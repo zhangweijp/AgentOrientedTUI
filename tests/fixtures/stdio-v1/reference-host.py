@@ -1,4 +1,4 @@
-"""Frozen Host v2 wire fixture. Uses the executable and inert App files passed on the command line."""
+"""Host major 3 wire fixture. Uses the executable and inert App files passed on the command line."""
 
 import argparse
 from collections import deque
@@ -100,7 +100,7 @@ def wait_file(file):
 
 
 def initialize(host, *, required=(), optional=()):
-    return host.call("initialize", protocol=PROTOCOL, majorVersion=2,
+    return host.call("initialize", protocol=PROTOCOL, majorVersion=3,
                      capabilities={"required": list(required), "optional": list(optional)})
 
 
@@ -137,16 +137,17 @@ def present(host, scope, layout, catalog):
 
 
 def adopt(host, scope, presentation):
-    result = host.call("adoptTurn", scopeId=scope, presentation=presentation["presentation"])
+    result = host.call("adoptTurn", scopeId=scope, apps=presentation["apps"])
     assert result["status"] == "adopted", result
     assert result["cleanupIssues"] == []
     assert host.call("discardScope", scopeId=scope) == {"cleanupIssues": []}
     return result["turn"]
 
 
-def route(app, turn, view, invocation, **args):
-    return {"turn": turn, "name": f"{app['appId']}-File-edit", "invocationId": invocation,
-            "input": {"view_id": view["id"], **args}}
+def route(presentation, app, turn, view, invocation, **args):
+    tool = next(tool for tool in presentation["tools"] if tool["name"] == f"{app['appId']}-File-edit")
+    return {"turn": turn, "observationId": tool["observationId"], "toolId": tool["toolId"],
+            "invocationId": invocation, "viewId": view["id"], "input": args}
 
 
 def wire_view(presented, app, view):
@@ -156,17 +157,17 @@ def wire_view(presented, app, view):
 def version_errors(executable):
     with Host(executable) as host:
         before = host.request("desktop")
-        wrong_identity = host.request("initialize", protocol="aotui-app", majorVersion=2)
+        wrong_identity = host.request("initialize", protocol="aotui-app", majorVersion=3)
         wrong_version = host.request("initialize", protocol=PROTOCOL, majorVersion=77)
-        required = host.request("initialize", protocol=PROTOCOL, majorVersion=2,
+        required = host.request("initialize", protocol=PROTOCOL, majorVersion=3,
                                 capabilities={"required": ["future-required"]})
         for frame in (before, wrong_identity, wrong_version, required):
             assert frame["error"]["code"] == "PROTOCOL_UNSUPPORTED", frame
         assert "aotui-app" in wrong_identity["error"]["message"]
-        assert "77" in wrong_version["error"]["message"] and "major 2" in wrong_version["error"]["message"]
+        assert "77" in wrong_version["error"]["message"] and "major 3" in wrong_version["error"]["message"]
         assert "future-required" in required["error"]["message"]
         hello = initialize(host, optional=["future-optional"])
-        assert hello == {"protocol": PROTOCOL, "majorVersion": 2, "capabilities": []}, hello
+        assert hello == {"protocol": PROTOCOL, "majorVersion": 3, "capabilities": []}, hello
         assert host.request("subscribeOutput", apps=[])["error"]["code"] == "PROTOCOL_UNSUPPORTED"
         assert host.call("listApps") == []
         return host.trace()
@@ -199,19 +200,17 @@ def baseline(executable, app_path, work):
         edit = next(tool for tool in hint["tools"] if tool["name"] == f"{alpha['appId']}-File-edit")
         assert edit["schema"] == VECTORS["editSchema"]
 
-        # The final presentation must be re-measured and adopted, never a previous trial.
-        trial = host.request("adoptTurn", scopeId=scope, presentation=body["presentation"])
-        assert trial["error"]["code"] == "PRESENTATION_UNAVAILABLE"
-        final = present(host, scope, [(a, {first["id"]: {"kind": "hint"}})], ["alpha"])
-        turn = adopt(host, scope, final)
-        denied = host.call("invokeNative", **route(alpha, turn, first, "hinted", text="no write"))
+        # The chosen measured layout is independent of the last call to the Presenter.
+        assert "presentation" not in hint
+        turn = adopt(host, scope, hint)
+        denied = host.call("invoke", **route(hint, alpha, turn, first, "hinted", text="no write"))
         assert denied["kind"] == "refused" or (denied["kind"] == "receipt" and
                denied["receipt"]["executionPhase"] == "not-dispatched" and denied["receipt"]["outcome"]["status"] == "rejected"), denied
         if denied["kind"] == "refused":
             assert "locator" not in denied
         source = f"$ref.{alpha['appId']}.{first['id']}.people[0][\"display.name\"]"
         assert host.call("inspectRef", turn=turn, address=source, mode="value")["status"] == "rejected"
-        accepted = host.call("invokeNative", **route(alpha, turn, second, "write-b", text="Only B changed"))
+        accepted = host.call("invoke", **route(hint, alpha, turn, second, "write-b", text="Only B changed"))
         assert accepted["receipt"]["executionPhase"] == "entered-returned"
         assert host.call("readDesktopReceipt", **accepted["locator"])["receipt"] == accepted["receipt"]
         assert (alpha_files / "A.txt").read_bytes() == VECTORS["source"].encode()
@@ -248,9 +247,10 @@ def asynchronous(executable, app_path, work):
         scope = host.call("beginCandidateScope")["scopeId"]
         a, b = prepare(host, scope, alpha), prepare(host, scope, beta)
         first, other = mount(a, "A.txt"), mount(b, "B.txt")
-        turn = adopt(host, scope, present(host, scope, [(a, {}), (b, {})], ["alpha", "beta"]))
+        projected = present(host, scope, [(a, {}), (b, {})], ["alpha", "beta"])
+        turn = adopt(host, scope, projected)
 
-        host.send(42, "invokeNative", **route(alpha, turn, first, "slow-a", text="A settled", wait=True))
+        host.send(42, "invoke", **route(projected, alpha, turn, first, "slow-a", text="A settled", wait=True))
         wait_file(alpha_files / "edit-entered")
         host.send(42, "desktop")
         host.send("42", "revokeWindowAccess", turn=turn, app=beta["app"],
@@ -258,9 +258,9 @@ def asynchronous(executable, app_path, work):
         assert host.reply("42", 2)["result"] is None
         assert host.reply(None)["error"]["code"] == "REQUEST_ID_IN_USE"
         assert not any(frame.get("id") == 42 for frame in host.received)
-        busy = host.call("invokeNative", **route(alpha, turn, first, "parallel-a", text="no write"))
+        busy = host.call("invoke", **route(projected, alpha, turn, first, "parallel-a", text="no write"))
         assert busy["kind"] == "refused" and busy["code"] == "INVOCATION_CAPACITY", busy
-        denied = host.call("invokeNative", **route(beta, turn, other, "revoked-b", text="no write"))
+        denied = host.call("invoke", **route(projected, beta, turn, other, "revoked-b", text="no write"))
         assert denied["kind"] == "refused" or (denied["kind"] == "receipt" and
                denied["receipt"]["executionPhase"] == "not-dispatched" and denied["receipt"]["outcome"]["status"] == "rejected"), denied
         if denied["kind"] == "refused":
@@ -314,10 +314,11 @@ def eof(executable, app_path, work):
         scope = host.call("beginCandidateScope")["scopeId"]
         a = prepare(host, scope, alpha)
         first = mount(a, "A.txt")
-        turn = adopt(host, scope, present(host, scope, [(a, {})], ["alpha"]))
+        projected = present(host, scope, [(a, {})], ["alpha"])
+        turn = adopt(host, scope, projected)
         unadopted = host.call("beginCandidateScope")["scopeId"]
         prepare(host, unadopted, alpha)
-        host.send("write", "invokeNative", **route(alpha, turn, first, "slow-eof", text="EOF preserved", wait=True))
+        host.send("write", "invoke", **route(projected, alpha, turn, first, "slow-eof", text="EOF preserved", wait=True))
         wait_file(folder / "edit-entered")
         host.child.stdin.close()
         (folder / "edit-release").touch()
@@ -336,7 +337,7 @@ def broken_output(executable, app_path, work):
             child.stdin.flush()
         try:
             for identifier, method, params in (
-                (1, "initialize", {"protocol": PROTOCOL, "majorVersion": 2}),
+                (1, "initialize", {"protocol": PROTOCOL, "majorVersion": 3}),
                 (2, "registerApp", {"installationId": "alpha", "localPath": str(app_path),
                                     "config": {"folder": str(folder)}}),
                 (3, "openApp", {"installationId": "alpha"}),

@@ -10,7 +10,6 @@ import { createRuntime, type AppExecutionBackend, type AppExecutionProjection, t
 import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator } from '@aotui/core/producer';
 import { compileToolParameters } from '@aotui/core';
 import type { AppDiscoveryInfo, IDesktop } from '../../runtime/src/spi/runtime/kernel.interface.js';
-import type { ExecutionBinding, InvocationContext } from '@aotui/core';
 import type { ViewToolInvocationTerminal } from '@aotui/core';
 import type { SnapshotCore } from '@aotui/core';
 import { fixtureProvider, watchUntil } from '../fixtures/batch-two-support.mjs';
@@ -41,20 +40,27 @@ function createApp(appId: string, name: string, instanceId: string, viewType: st
     };
 
     const receiver = new SemanticSnapshotReceiver(appId, instanceId, () => 100);
-    const binding: ExecutionBinding = {
-        identity: {},
-        isLive: source => registry.validateTypeToolBinding(source.tool, source.receiver).success,
-        execute: async (context: InvocationContext) => {
-            const terminal: ViewToolInvocationTerminal = await registry.invokeTypeTool(
-                context.source.tool, context.source.receiver, context.effectiveInput);
-            return { kind: 'tool-result', phase: terminal.phase, result: terminal.result };
+    const projection = new SemanticProjectionCoordinator({ identity: () => ({ appId, instanceId }) });
+    const execution: NonNullable<Parameters<SemanticSnapshotReceiver['interaction']>[1]['execution']> = {
+        retain({ sourceEpoch }) {
+            if (!projection.healthy || projection.token().epoch !== sourceEpoch) throw new Error('Publication changed.');
+            const held = registry.retainExecution();
+            const healthySince = projection.healthySince;
+            return { execution: { resolve: () => ({
+                identity: held,
+                isLive: source => source.kind === 'tool' && projection.healthy &&
+                    projection.healthySince === healthySince && registry.validateTypeToolBinding(source.tool, source.receiver).success,
+                async execute(context) {
+                    if (context.source.kind !== 'tool') return { kind: 'unknown' };
+                    const terminal: ViewToolInvocationTerminal = await held.invokeTypeTool(
+                        context.source.tool, context.source.receiver, context.effectiveInput);
+                    return { kind: 'tool-result', phase: terminal.phase, result: terminal.result };
+                },
+            }) }, retainExecution: held.retainExecution, release: held.release };
         },
     };
-    const execution = {
-        resolve: () => binding,
-    };
 
-    const projection = new SemanticProjectionCoordinator({ identity: () => ({ appId, instanceId }) });
+    let first = true;
     const publish = (nextBody = body, visible = true) => {
         commitAppFrame(projection, registry, () => ({ views: visible ? [{
             idPrefix: 'workspace', type, name: viewName, region: 'dynamic', owner,
@@ -63,11 +69,12 @@ function createApp(appId: string, name: string, instanceId: string, viewType: st
         }] : [] }));
         const publication = projection.nextPublication();
         const accepted = 'draft' in publication
-            ? receiver.acceptPrepared(publication.draft)
+            ? receiver.acceptPrepared(publication.draft, 'authoritative', first ? registry.viewTypes() : undefined)
             : receiver.acceptPrepareFailure(publication.failure);
         if (accepted.status !== 'published' && accepted.status !== 'unchanged') {
             throw new Error(`The real Snapshot Receiver rejected ${appId}: ${accepted.issue.code}`);
         }
+        first = false;
     };
     publish();
 
@@ -99,9 +106,9 @@ it('uses real Registries and Receivers to isolate, recover and release Semantic 
         getRunningApp: (appId: string, instanceId: string) => {
             const assembly = assemblies.find(item => item.app.appId === appId && item.app.appInstanceId === instanceId);
             if (!assembly) return { status: 'rejected', issue: { code: 'APP_INTERACTION_UNAVAILABLE', message: 'App not found.' } };
-            const interaction = assembly.receiver.interaction(policy, assembly.execution);
-            return { status: 'ready', app: { observe: options =>
-                turns.prepareObservation(interaction, () => assemblies.includes(assembly), options) } };
+            const interaction = assembly.receiver.interaction(policy, { execution: assembly.execution });
+            return { status: 'ready', app: { observe: () =>
+                turns.prepareObservation(interaction, () => assemblies.includes(assembly)) } };
         },
         listApps: () => assemblies.map(assembly => assembly.app),
         getAppWindows: () => undefined,
@@ -223,7 +230,7 @@ it('sends no candidate HTTP when A closes or remounts inside B verification', as
             getRunningApp(appId: string) {
                 const found = receivers.find(item => item.app.appId === appId)!;
                 return { status: 'ready', app: { observe: () =>
-                    turns.prepareObservation(found.receiver.interaction(policy, found.execution), () => true) } };
+                    turns.prepareObservation(found.receiver.interaction(policy, { execution: found.execution }), () => true) } };
             },
             output: { subscribe() {}, unsubscribe() {} },
         } as unknown as IDesktop;
@@ -284,20 +291,23 @@ it('uses the Host App limit even when an adopted request contains more than 128 
     const observations: string[] = [];
     const backend: AppExecutionBackend = {
         start({ instanceId, acceptProjection }, emit) {
-            let publication: import('@aotui/core/host').SnapshotDraftEnvelope;
+            let producerSeq = 0;
+            function publish(id: string, open: boolean) {
+                const accepted = acceptProjection({ ...frame, producerSeq: ++producerSeq, ...(open ? {
+                    viewTypes: [{ name: 'Workspace', multiplicity: 'single' }],
+                } : {}) }, 'authoritative', id);
+                if (accepted.status !== 'accepted') throw Error(accepted.issue.code);
+                emit({ kind: 'reply', id, status: 'done', publication: accepted.publication });
+            }
             return {
                 send({ kind, id }) {
                     switch (kind) {
                         case 'initialize': return emit({ kind: 'reply', id, status: 'ready' });
-                        case 'open': {
-                            const accepted = acceptProjection(frame, 'authoritative');
-                            if (accepted.status !== 'accepted') throw Error(accepted.issue.code);
-                            publication = accepted.publication;
-                            return emit({ kind: 'reply', id, status: 'done', publication });
-                        }
+                        case 'open': return publish(id, true);
                         case 'observe':
                             observations.push(instanceId);
-                            return emit({ kind: 'reply', id, status: 'done', publication });
+                            return publish(id, false);
+                        case 'releaseSample': return;
                         case 'stop':
                             return emit({ kind: 'reply', id, status: 'done', cleanup: { state: 'stopped', issues: [] } });
                         case 'close':

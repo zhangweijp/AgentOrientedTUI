@@ -91,7 +91,7 @@ export function diagnosticDigest(bytes) {
             stats.bytes = 0;
             TextEncoder.prototype.encode = function (value) {
                 const result = encode.call(this, value);
-                if (value?.startsWith('{"refs":{},"schemaVersion":')) canonicalEncodes.push(result.byteLength);
+                if (value?.startsWith('{"healthySince":1,"refs":{},"schemaVersion":')) canonicalEncodes.push(result.byteLength);
                 return result;
             };
             try { verify(run()); }
@@ -116,13 +116,13 @@ async function digestPaths(measure, importSuffix = '') {
         const projection = new SemanticProjectionCoordinator({ identity: () => identity });
         const core = createSnapshotCore(identity);
         const views = Array.from({ length: Math.ceil(kib / 128) }, (_, index) => ({
-            id: 'v' + index, viewInstanceId: 'vi' + index, type: 'Detail', name: 'View', region: 'dynamic', toolBindings: [],
+            id: 'v' + index, viewInstanceId: 'm:' + (index + 1), type: 'Detail', name: 'View', region: 'dynamic', toolBindings: [],
             content: { format: 'markdown-v1', value: 'a'.repeat(Math.min(bodyBytes, 128 * 1024)) },
         }));
         const frame = { views, refs: [], tools: [] };
         try {
             const prepare = measure(() => projection.commit(() => frame), result => {
-                assert.equal(result.status, 'prepared');
+                assert.equal(result.ok, true);
             });
             const publication = projection.nextPublication();
             assert.ok('draft' in publication);
@@ -130,7 +130,7 @@ async function digestPaths(measure, importSuffix = '') {
             const alternate = { ...draft, views: [{ ...views[0], content: {
                 ...views[0].content, value: 'b' + views[0].content.value.slice(1),
             } }, ...views.slice(1)] };
-            const seeded = core.committer.accept(draft);
+            const seeded = core.committer.accept(draft, 'authoritative', [{ name: 'Detail', multiplicity: 'multiple' }]);
             assert.equal(seeded.status, 'published');
             let sequence = draft.producerSeq, epoch = draft.sourceEpoch, last = seeded.snapshot, next = draft;
             const publish = () => core.committer.accept({ ...next, producerSeq: ++sequence, sourceEpoch: ++epoch });

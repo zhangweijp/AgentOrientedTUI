@@ -9,7 +9,7 @@ import type { ActiveTurn, IDesktop, AppDiscoveryInfo, ObservationCandidate, Turn
 import type { AppWindows } from '@aotui/runtime';
 import { createCandidateScope } from '../../runtime/src/engine/core/candidate-scope.js';
 import { createProviderToolSchemaPolicy, type MeasureModelRequest } from '@aotui/agent-driver-v2';
-import type { Observation, ObservationOptions } from '@aotui/core';
+import type { Observation } from '@aotui/core';
 import type { InvocationOutcome, InvocationReceipt, InvokeResult, AppInvocation } from '@aotui/core';
 
 const app = (id: string, status: AppDiscoveryInfo['status'] = 'running', appInstanceId: string | null =
@@ -41,11 +41,8 @@ function harness(installed = [app('one')], options: SemanticAOTUIDrivenSourceOpt
         const results = new Map<string, InvocationReceipt>();
         const release = vi.fn();
         return {
-            observe: vi.fn(async (options?: ObservationOptions) => {
-                const captured = observations.get(appId)!;
-                const observation = options?.excludeToolIds?.length
-                    ? { ...captured, observationId: captured.observationId + '-narrow',
-                        tools: captured.tools.filter(tool => !options.excludeToolIds!.includes(tool.id)) } : captured;
+            observe: vi.fn(async () => {
+                const observation = observations.get(appId)!;
                 let removed = false;
                 const discard = () => { if (!removed) { removed = true; release(observation.observationId); } return []; };
                 const candidate: ObservationCandidate = { observation, discard: () => adoptedCandidates.has(candidate) ? [] : discard() };
@@ -214,7 +211,7 @@ describe('SemanticAOTUIDrivenSource', () => {
         expect(context.tools.aotui_read_receipt).toBeUndefined();
         expect(context.messages.filter(message => String(message.content).startsWith('<view '))).toHaveLength(2);
         expect(context.messages.some(message => String(message.content).includes('installation_id: pending'))).toBe(true);
-        for (const entry of h.clients) expect(entry.client.observe).toHaveBeenCalledWith(undefined);
+        for (const entry of h.clients) expect(entry.client.observe).toHaveBeenCalledWith();
         await context.executeTool!(one, {}, 'one-call');
         await context.executeTool!(two, {}, 'two-call');
         expect(h.clients[0].client.invoke).toHaveBeenCalledWith(expect.objectContaining({ observationId: 'one-observation-1', toolId: 'tool' }), undefined, undefined);
@@ -574,10 +571,13 @@ describe('SemanticAOTUIDrivenSource', () => {
         expect(invalid.messages.some(message => String(message.content).includes('current bad revision 1'))).toBe(true);
         expect(invalid.messages.some(message => String(message.content).includes('AOTUI_TOOL_NAME_INVALID'))).toBe(true);
         await invalid.adopt?.();
-        expect(h.clients.find(entry => entry.appId === 'bad')!.client.release).toHaveBeenCalledWith('bad-observation-1');
+        const badClient = h.clients.find(entry => entry.appId === 'bad')!.client;
+        expect(badClient.release).not.toHaveBeenCalled();
+        expect(h.desktop.adoptTurn.mock.calls[0]![0].apps.find(item => item.candidate.observation.source.appId === 'bad')?.toolIds).toEqual([]);
 
         h.observations.set('bad', observation('bad', 2, 'read'));
         await invalid.release!();
+        expect(badClient.release).toHaveBeenCalledWith('bad-observation-1');
         const recovered = await consume(h.source);
         expect(recovered.tools['bad-AnyView-read']).toBeDefined();
         await invalid.release!(); await recovered.release!();
@@ -1016,7 +1016,7 @@ describe('model-visible presentation contract', () => {
         h.source.dispose();
     });
 
-    it('preserves the original binding after a candidate projection fails', async () => {
+    it('preserves the previous binding while planning with a newly unrepresentable Tool', async () => {
         const h = harness([app('healthy'), app('bad')]);
         const previous = await consume(h.source);
         const badClient = h.clients.find(entry => entry.appId === 'bad')!.client;
@@ -1026,7 +1026,7 @@ describe('model-visible presentation contract', () => {
         const current = await h.source.getContext();
         expect(current.tools['healthy-AnyView-multi_open_file']).toBeDefined();
         expect(current.tools['bad-AnyView-bad-tool']).toBeUndefined();
-        expect(badClient.release).toHaveBeenCalledWith('bad-observation-2');
+        expect(badClient.release).not.toHaveBeenCalledWith('bad-observation-2');
 
         await previous.executeTool!('bad-AnyView-multi_open_file', {}, 'prior-binding');
         expect(badClient.invoke).toHaveBeenCalledOnce();
@@ -1092,7 +1092,7 @@ it('B4-T04 rejects a required system schema before adopting, and validates actua
     } finally { await h.source.dispose(); }
 });
 
-it('B4-T02 measures multiple layouts without another observation after exactly one narrow preparation', async () => {
+it('measures multiple layouts and adopts the selected Tools from a single original observation', async () => {
     const h = harness([app('one')], { includeInstruction: false });
     const source = h.observations.get('one')!;
     h.observations.set('one', { ...source, views: [{ ...source.views[0]!,
@@ -1103,17 +1103,18 @@ it('B4-T02 measures multiple layouts without another observation after exactly o
     try {
         const prepared = await h.source.getContext();
         const client = h.clients[0]!.client;
-        expect(client.observe).toHaveBeenCalledTimes(2);
-        expect(client.observe).toHaveBeenLastCalledWith({ excludeToolIds: ['bad'] });
-        expect(client.release).toHaveBeenCalledWith(source.observationId);
+        expect(client.observe).toHaveBeenCalledTimes(1);
+        expect(client.release).not.toHaveBeenCalled();
+        expect(prepared.tools).not.toHaveProperty(`one-AnyView-${'x'.repeat(80)}`);
+        expect(prepared.messages.some(message => String(message.content).includes('AOTUI_TOOL_NAME_INVALID'))).toBe(true);
         const trial = await prepared.fitModelBudget!(async context => {
             const inputBytes = Buffer.byteLength(JSON.stringify(context.messages));
             return { method: 'utf8-bytes', inputBytes, estimated: inputBytes, safety: 0, inputLimit: 2800, outputReserved: 500 };
         }, false);
         expect(trial.context!.messages.some(message => String(message.content).includes('This View is open.'))).toBe(true);
-        expect(client.observe).toHaveBeenCalledTimes(2);
+        expect(client.observe).toHaveBeenCalledTimes(1);
         await trial.context!.adopt!();
-        expect(client.observe).toHaveBeenCalledTimes(2);
+        expect(client.observe).toHaveBeenCalledTimes(1);
         expect(h.desktop.adoptTurn).toHaveBeenCalledTimes(1);
         await prepared.release!();
     } finally { await h.source.dispose(); }

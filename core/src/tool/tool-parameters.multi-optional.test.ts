@@ -44,24 +44,23 @@ function fixture(fields: Record<string, any> = { a: ref(), b: ref() }, required 
             refs: Object.fromEntries(Object.entries(next).map(([id, payload]) => [refKey(view.viewId, view.viewInstanceId, id), { continuity: [1,1,0] as const,  scope: 'protected',
                 id, ownerViewId: view.viewId, ownerViewInstanceId: view.viewInstanceId, valueSchema: Array.isArray(payload) ? { type: 'array', items: {} } : { type: 'object' },
                 refType: kinds[id] ?? fields[id]?.['x-aotui-ref-kind'] ?? 'Note', target: { kind: 'snapshot-value', payload },
-            }])), tools: { [tool.id]: tool } });
+            }])), tools: { [tool.id]: tool } }, 'authoritative', n === 1 ? registry.viewTypes() : undefined);
         expect(result.status, JSON.stringify(result)).toBe('published');
         if (result.status !== 'published') throw Error('Publication failed'); return result.snapshot;
     }
     const original = publish();
-    const bindings = new WeakMap<object, any>();
+    const registration = {};
     const client = createAppInteraction(core.store, { namespace: 'multi-optional', now: () => 0, appId: 'app', instanceId: 'run', policy: {
         project: ({ source }) => ({
             refs: Object.values(source.refs).map(r => ({ viewId: r.ownerViewId, viewInstanceId: r.ownerViewInstanceId, refId: r.id })),
             toolIds: Object.keys(source.tools) }),
         authorize: () => true, canReadReceipt: () => true,
-    }, execution: { resolve: source => {
-        if (bindings.has(source)) return bindings.get(source);
-        const binding = { identity: source,
+    }, execution: { resolve: source => ({
+        identity: registration,
         isLive: () => registry.validateTypeToolBinding(source.tool, source.receiver).success,
         execute: async context => { dispatches.push(context); const terminal = await registry.invokeTypeTool(source.tool, source.receiver, context.effectiveInput);
             return { kind: 'tool-result', phase: terminal.phase, result: terminal.result }; },
-    }; bindings.set(source, binding); return binding; } } });
+    }) } });
     cleanup.push(async () => {
         client.close(); await client.whenClosed(); registry.dispose(); core.lifecycle.dispose();
         expect(client.inspect()).toMatchObject({ closed: true });

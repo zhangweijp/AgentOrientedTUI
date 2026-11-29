@@ -2,7 +2,7 @@ import { isSnapshotDataError, SnapshotDataError } from '../snapshot/json.js';
 import { captureSnapshotPrepareIssue, DEFAULT_SNAPSHOT_LIMITS as limits, isSnapshotPrepareIssueCode, refKey, nextRefContinuity } from '../snapshot/snapshot-support.js';
 import {
     SNAPSHOT_SCHEMA_VERSION,
-    type JsonValue, type PreparedAppSnapshotDraft, type PreparedSnapshotFailure,
+    type JsonValue, type MinimalViewType, type PreparedAppSnapshotDraft, type PreparedSnapshotFailure,
     type RefDescriptor, type RefScope, type SnapshotCommitter, type SnapshotDraftEnvelope, type SnapshotIssue,
     type ToolDescriptor, type ViewSnapshot,
 } from '../snapshot/types.js';
@@ -262,14 +262,15 @@ export class SemanticProjectionCoordinator {
             issue: this.fault ?? { code: 'SNAPSHOT_INVALID', message: 'Projection has no successful commit' } } };
     }
 
-    publishTo(committer: SnapshotCommitter) {
+    publishTo(committer: SnapshotCommitter, viewTypes?: readonly MinimalViewType[]) {
         const publication = this.nextPublication();
-        return 'draft' in publication ? committer.accept(publication.draft) : committer.reportPrepareFailure(publication.failure);
+        return 'draft' in publication ? committer.accept(publication.draft, 'authoritative', viewTypes) : committer.reportPrepareFailure(publication.failure);
     }
 
     get failure(): SnapshotIssue | undefined { return this.fault; }
     get failed(): boolean { return this.fault !== undefined || this.poisoned; }
     get healthy(): boolean { return !this.stopped && !this.committing && !this.fault && !!this.prepared; }
+    get healthySince(): number | undefined { return this.healthy ? this.prepared?.healthySince : undefined; }
 
     close(): void {
         this.closed = true;

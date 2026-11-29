@@ -93,7 +93,7 @@ export async function runViewPipeline(appURL, outputFile, resolutions = {}) {
         { toolBindings: [], id: fileView.viewId, viewInstanceId: fileView.viewInstanceId, type: fileView.viewType, region: 'dynamic', name: 'A > B & "C"\nnext', content: { format: 'markdown-v1', value: expectedBody } },
     ], tools: frame.tools, refs: [], accept: frame.accept }));
     assert.equal(prepared.ok, true);
-    const published = projection.publishTo(core.committer);
+    const published = projection.publishTo(core.committer, registry.viewTypes());
     assert.equal(published.status, 'published');
     const authority = createAppInteraction(core.store, { namespace: 'plain-pipeline', now: Date.now, appId: 'pipeline', instanceId: 'plain-run',
       policy: { project: () => ({ refs: [], toolIds: [] }), authorize: () => true, canReadReceipt: () => true }, execution: { resolve: () => null } });

@@ -19,6 +19,7 @@ function controlled(behavior: Behavior, timeoutMs = 1000) {
     const backend: AppExecutionBackend = {
         start(launch, emit) {
             peer = { launch, emit, sent: [] };
+            let producerSeq = 1;
             return { terminate, send(request) {
                 peer.sent.push(request);
                 if (behavior(peer, request)) return;
@@ -28,6 +29,11 @@ function controlled(behavior: Behavior, timeoutMs = 1000) {
                     expect(launch.acceptProjection(empty(1, true), 'authoritative', id).status).toBe('accepted');
                     emit({ kind: 'reply', id, status: 'done', publication: stamp(launch, 1) });
                 } else if (request.kind === 'observe' && request.known) emit({ kind: 'projectionCurrent', id, publication: request.known });
+                else if (request.kind === 'observe' && request.retain) {
+                    const result = launch.acceptProjection({ ...empty(1), producerSeq: ++producerSeq }, 'authoritative', id);
+                    expect(result.status).toBe('accepted');
+                    if (result.status === 'accepted') emit({ kind: 'reply', id, status: 'done', publication: result.publication });
+                }
                 else if (request.kind === 'stop' || request.kind === 'close')
                     emit({ kind: 'reply', id, status: 'done', cleanup: { state: request.kind === 'stop' ? 'stopped' : 'completed', issues: [] } });
             } };
@@ -162,6 +168,13 @@ it('custom invokes and closes with original Ref, actual terminal and original Re
             expect(launch.acceptProjection(frame,'authoritative',r.id).status).toBe('accepted');
             emit({kind:'reply',id:r.id,status:'done',publication:stamp(launch,1)});return true;
         }
+        if (r.kind === 'observe' && r.retain) {
+            const { viewTypes: _, ...data } = frame;
+            const accepted = launch.acceptProjection({ ...data, producerSeq: 2 }, 'authoritative', r.id);
+            expect(accepted.status).toBe('accepted');
+            if (accepted.status === 'accepted') emit({kind:'reply',id:r.id,status:'done',publication:accepted.publication});
+            return true;
+        }
         if(r.kind==='invoke'){
             expect(r.input).toEqual({value:'seed'});
             expect(r.localRefs).toEqual([{param:'value',viewId:'file',viewInstanceId:'m:1',refId:'text',since:1}]);
@@ -215,7 +228,7 @@ it('public directory reads and exact closing identity retain the original owner 
         expect(host.snapshotReceiver.getInteractionStats()).toEqual(stats);
         expect(f.peer.sent).toHaveLength(calls);
         expect(notices).toHaveLength(0);
-        f.peer.emit({kind:'projectionCurrent',id:prior.id,publication:stamp(f.peer.launch,1)});
+        f.peer.emit({kind:'projectionCurrent',id:prior.id,publication:{...stamp(f.peer.launch,1),producerSeq:2}});
         expect((await preview).status).toBe('previewed');
         prepared.candidate.discard();holdObserve=false;
 

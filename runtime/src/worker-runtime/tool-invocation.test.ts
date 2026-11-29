@@ -21,7 +21,7 @@ function setup() {
   const tool = { id, viewType, name };
   const receiver = viewToolReceiver({ id: plan.instances[0]!.viewId, toolBindings: plan.instances[0]!.toolBindings,
     viewInstanceId: plan.instances[0]!.viewInstanceId } as any, tool.id)!;
-  const message = { type: 'VIEW_TOOL_INVOKE', requestId: 'r', appId: 'app', instanceId: 'run',
+  const message = { type: 'VIEW_TOOL_INVOKE', requestId: 'r', appId: 'app', instanceId: 'run', sampleId: 'sample',
     tool, receiver, effectiveArgs: { e: '1' }, localRefs: [] };
   const context = { appId: 'app', instanceId: 'run', toolsEnabled: true,
     validateBinding: (t: any, execution: any) => registry.validateTypeToolBinding(t, execution),

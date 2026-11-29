@@ -390,15 +390,12 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                 displayCatalog.set(expansion.appId, mount === undefined ? { ...window, expanded: true } : { ...window,
                     views: window.views.map(view => view.viewInstanceId === mount ? { ...view, expanded: true } : view) });
             }
-            // Compile the initial actual candidates before any model measurement or adoption.
-            // A failed ordinary Tool is not merely hidden: its candidate must first be released.
             const toolCheck = (name: string, schema: NativeTool['inputSchema']) => {
                 const rejected = toolSchema?.check?.(schema);
                 if (!rejected) return;
                 const error = new ProviderToolSchemaError(toolSchema!.label, name, rejected.path, rejected.reason);
                 return boundedIssue(error.code, error.message, error.path);
             };
-            const excludedDiagnostics = new Map<string, (InteractionIssue & { readonly toolId?: string })[]>();
             const projectionFor = ({ hints, managementOnly }: WindowPresentation, capabilities: readonly DesktopCapability[],
                 notice?: BudgetNotice, desktopSuffix?: string, requiredCapabilities: readonly DesktopCapability[] = []) => projectDesktop({
                 apps: projections.map(({ observation }) => ({
@@ -416,7 +413,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                 catalog: apps.map(app => {
                     const windows = app.appId ? displayCatalog.get(app.appId) : undefined;
                     const note = windows?.expanded === false ? this.windowNotes.get(windows.instanceId)?.get('') ?? '' : undefined;
-                    return { app, windows, note, issue: issues.get(app.installationId), toolIssues: excludedDiagnostics.get(app.installationId) };
+                    return { app, windows, note, issue: issues.get(app.installationId) };
                 }),
                 capabilities, requiredCapabilities, includeInstruction: false, compact: managementOnly,
                 desktopSuffix, emptyCatalogText: installedApps.length ? '- No applications enabled for this context.' : '- No applications installed.',
@@ -429,47 +426,6 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                     throw new AppProjectionError(issue?.code ?? 'MODEL_TOOL_SCHEMA_UNSUPPORTED',
                         issue?.message ?? 'The final presentation could not be prepared.', issue?.path);
             };
-            const initialLayout = { hints: new Set<string>(), managementOnly: false };
-            const initial = projectionFor(initialLayout, appsEnabled ? ['open', 'close'] : []);
-            if (initial.status === 'rejected') assertPlan(initial);
-            for (const { appId, excludeToolIds } of initial.exclusions) {
-                const index = projections.findIndex(item => item.observation.source.appId === appId);
-                const old = projections[index];
-                if (!old) throw new AppProjectionError('OBSERVATION_UNAVAILABLE', 'The original candidate is unavailable.');
-                const cleanup = old.candidate.discard();
-                if (cleanup.length) throw cleanupFailure(cleanup);
-                // The same scope owns all remaining candidates; the old adopted Turn is untouched.
-                const next = await candidateScope.observe(this.runningApp(old.app), { excludeToolIds });
-                if (next.status !== 'prepared')
-                    throw new AppProjectionError(next.issue.code, next.issue.message, next.issue.path);
-                const { candidate } = next;
-                const current = this.listApps().find(app => app.installationId === old.app.installationId);
-                const expected = catalog.get(appId);
-                const live = this.currentWindows(old.app.appId!, old.app.appInstanceId!);
-                if (released || this.generation !== generation || this.windowRevision !== windowRevision ||
-                    current?.appId !== appId || current.appInstanceId !== old.app.appInstanceId || current.status !== 'running' ||
-                    current.run && current.run.phase !== 'opened' ||
-                    candidate.observation.source.appId !== appId || candidate.observation.source.instanceId !== old.observation.source.instanceId ||
-                    !sameWindowEligibility(expected, live) ||
-                    old.observation.views.length !== candidate.observation.views.length ||
-                    old.observation.views.some(view => !candidate.observation.views.some(next =>
-                        next.id === view.id && next.viewInstanceId === view.viewInstanceId)) ||
-                    candidate.observation.tools.some(tool => excludeToolIds.includes(tool.id)))
-                    throw new AppProjectionError('SEMANTIC_WINDOW_CHANGED', 'The App or Window changed during narrow observation preparation.');
-                // No previous observation payload or route is retained for this App.
-                projections[index] = { app: current, candidate, observation: candidate.observation };
-                apps[apps.indexOf(old.app)] = current;
-                if (live) {
-                    catalog.set(appId, live);
-                    if (!expansion || expansion.appId !== appId) displayCatalog.set(appId, live);
-                }
-                const diagnostics = initial.issues.filter(item => item.appId === appId).map(item => item.issue);
-                if (diagnostics.length) excludedDiagnostics.set(old.app.installationId, diagnostics);
-            }
-            if (initial.exclusions.length) {
-                // A second incompatible declaration is a failed plan, not another retry.
-                assertPlan(projectionFor(initialLayout, appsEnabled ? ['open', 'close'] : []));
-            }
             const displayApp = (app: AppDiscoveryInfo): DisplayedApp =>
                 ({ ...app, status: displayedStatus(app, app.appId ? displayCatalog.get(app.appId) : undefined) });
             const displayed = apps.map(displayApp);
@@ -590,8 +546,8 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                             if (!sameWindowEligibility(expected, current))
                                 throw Object.assign(new Error('A Window changed while preparing the model request.'), { code: 'SEMANTIC_WINDOW_CHANGED' });
                         }
-                        const selected = projected.appSelections.map(({ observationId, windows }) =>
-                            ({ candidate: candidates.get(observationId)!, windows }));
+                        const selected = projected.appSelections.map(({ observationId, windows, toolIds }) =>
+                            ({ candidate: candidates.get(observationId)!, windows, toolIds }));
                         const result = this.desktop.adoptTurn({ apps: selected });
                         if (result.status === 'rejected') {
                             const error = Object.assign(new Error('The prepared context could not be adopted.'), {

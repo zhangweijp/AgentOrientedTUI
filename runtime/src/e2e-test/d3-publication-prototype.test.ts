@@ -123,7 +123,7 @@ function receiver() {
                 }
             }
         }
-        const result = core.committer.accept(frame.draft, frame.mode);
+        const result = core.committer.accept(frame.draft, frame.mode, accepted ? undefined : [{ name: 'File', multiplicity: 'single' }, { name: 'Reader', multiplicity: 'single' }, { name: 'Extra', multiplicity: 'single' }]);
         if (result.status === 'rejected') { request!.issue = result.issue; return result; }
         // Only after the real accept may the companion test-only witness be installed.
         accepted = frame;

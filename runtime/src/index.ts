@@ -42,7 +42,7 @@ export type {
     CancellationSignal,
     PublicRefValue,
     ReadPublicRefsResult,
-    ObservationCandidate, ObservationOptions,
+    ObservationCandidate,
     PrepareObservationResult,
     InspectRefMode, InspectRefResult,
     TurnSelection,

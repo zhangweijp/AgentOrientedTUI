@@ -1,4 +1,4 @@
-export const WORKER_PROTOCOL = 'app-worker/v12' as const;
+export const WORKER_PROTOCOL = 'app-worker/v13' as const;
 
 /**
  * Worker Protocol - Type Definitions

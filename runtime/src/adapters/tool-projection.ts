@@ -10,10 +10,9 @@ export interface PresentedRef {
 
 const REF_KIND = 'x-aotui-ref-kind';
 const hint = 'A compatible $ref.app_id.view_id.ref_id address is also accepted.';
-/** All generated address branches use this pattern, never an observed Ref shape. */
+/** Model input hint. Core resolves addresses against the adopted observation. */
 export const NATIVE_RESTRICTED_REF_ADDRESS_SCHEMA = Object.freeze({
     type: 'string', description: 'A complete $ref.app_id.view_id.ref_id address.',
-    pattern: '^\\$ref\\.[A-Za-z0-9_]+\\.[A-Za-z0-9_]+\\.[A-Za-z_][A-Za-z0-9_]*([.\\[][\\s\\S]*)?$',
 });
 const budgets = {
     maxDepth: DEFAULT_SNAPSHOT_LIMITS.maxDepth,
@@ -54,8 +53,7 @@ function reduce(branches: readonly JsonObject[]): JsonObject[] {
 }
 
 function alternatives(branches: readonly JsonObject[], field: JsonObject, description?: string): JsonObject {
-    const reduced = reduce(branches);
-    return { ...(reduced.length === 1 ? reduced[0]! : { anyOf: reduced }),
+    return { ...(branches.length === 1 ? branches[0]! : { anyOf: branches }),
         ...(description === undefined ? {} : { description }),
         ...(Object.hasOwn(field, 'default') ? { default: field.default! } : {}) };
 }
@@ -72,7 +70,11 @@ function addressSlot(field: JsonObject): JsonObject {
     if (unconstrained(field) || unconstrained(field, 'string')) return field;
     const description = (typeof field.description === 'string' ? field.description + ' ' : '') + hint;
     const branches = pureUnion(field) ? field.anyOf as readonly JsonObject[] : [field];
-    return alternatives([...branches, NATIVE_RESTRICTED_REF_ADDRESS_SCHEMA], field, description);
+    const literals = reduce(branches);
+    if (!literals.some(branch => unconstrained(branch) || unconstrained(branch, 'string'))) {
+        literals.push(NATIVE_RESTRICTED_REF_ADDRESS_SCHEMA);
+    }
+    return alternatives(literals, field, description);
 }
 
 /** Compile literal spellings at exactly the decoded positions. Nested business JSON is untouched. */

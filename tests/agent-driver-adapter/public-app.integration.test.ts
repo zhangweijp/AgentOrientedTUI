@@ -865,18 +865,24 @@ export default createApp({ app_name: ${JSON.stringify(name)}, viewTypes:[Item], 
     }
 }, 15_000);
 
-it('lists registered pending Apps while hiding a Worker whose first install is still in progress', async () => {
+it('lists an owned starting App while withholding its Tools until it opens', async () => {
     const name = 'install_visibility', log = join(consumer, name + '.trace'), release = log + '.release';
     const folder = await appFolder(name, `import { appendFileSync, existsSync } from 'node:fs';
-import { createApp } from '@aotui/sdk';
-export default createApp({ app_name: ${JSON.stringify(name)}, viewTypes:[], async initialize({ publish: publishAuthorFrame }) {
+import { createApp, createView, defineViewType } from '@aotui/sdk';
+const Workspace = defineViewType()({ name: 'Workspace', multiplicity: 'single', region: 'static',
+    tools: { ping: { description: 'Check readiness', execute: () => ({ success: true }) } },
+});
+export default createApp({ app_name: ${JSON.stringify(name)}, viewTypes: [Workspace], async initialize({ publish }) {
     appendFileSync(${JSON.stringify(log)}, 'initializing');
     while (!existsSync(${JSON.stringify(release)})) await new Promise(resolve => setTimeout(resolve, 5));
-    publishAuthorFrame(() => ([]).map(page => page.frame()));
+    const workspace = createView(Workspace);
+    const first = publish(() => [workspace.frame({ body: 'Ready', context: {} })]);
+    if (!first.ok) throw first.cause ?? new Error(first.issue.message);
 }});
 `);
     const runtime = createRuntime();
     let installing: Promise<unknown> | undefined;
+    let source: SemanticAOTUIDrivenSource | undefined;
     try {
         const desktopId = (await runtime.createDesktop(createDesktopId(name))).id;
         const desktop = runtime.getDesktop(desktopId);
@@ -884,22 +890,46 @@ export default createApp({ app_name: ${JSON.stringify(name)}, viewTypes:[], asyn
             localPath: join(folder, 'entry.mjs'), config: { projectPath: folder } });
         installing = desktop.installDynamicWorkerApp(join(folder, 'entry.mjs'), { installationId: name, name });
         await waitFor(log, 'initializing');
-        const during = [{ installationId: pending, name, status: 'pending' }];
+        const registered = { installationId: pending, name, status: 'pending' };
+        const during = [registered, {
+            installationId: name, appId: name, name, status: 'pending', appInstanceId: expect.any(String),
+            run: { phase: 'starting', execution: { resource: 'owned' }, availability: { status: 'unavailable' } },
+        }];
         const first = desktop.listApps();
         expect(first).toMatchObject(during);
-        for (const key of ['appId', 'appInstanceId', 'modulePath', 'config', 'toolsEnabled', 'installedAt']) {
+        for (const key of ['appId', 'appInstanceId', 'run', 'modulePath', 'config', 'toolsEnabled', 'installedAt']) {
             expect(first[0]).not.toHaveProperty(key);
         }
         Object.assign(first[0]!, { name: 'changed' });
         expect(desktop.listApps()).toMatchObject(during);
+        const instanceId = first[1]!.appInstanceId!;
+        expect(desktop.getRunningApp(name, instanceId)).toMatchObject({
+            status: 'rejected', issue: { code: 'APP_INTERACTION_UNAVAILABLE' },
+        });
+        source = new SemanticAOTUIDrivenSource(desktop, { includeInstruction: false });
+        const toolName = name + '-Workspace-ping';
+        const before = await source.getContext();
+        try {
+            await before.adopt();
+            expect(before.tools).not.toHaveProperty(toolName);
+            expect(await before.executeTool(toolName, {}, 'starting-ping')).toBeUndefined();
+        } finally { await before.release(); }
         await writeFile(release, '');
         await installing;
-        expect(desktop.listApps()).toMatchObject([...during, {
-            appId: name, name, status: 'running', appInstanceId: expect.any(String),
+        expect(desktop.listApps()).toMatchObject([registered, {
+            installationId: name, appId: name, name, status: 'running', appInstanceId: instanceId,
+            run: { phase: 'opened', availability: { status: 'ready' } },
         }]);
+        const opened = await source.getContext();
+        try {
+            await opened.adopt();
+            expect(opened.tools).toHaveProperty(toolName);
+            expect(await opened.executeTool(toolName, {}, 'opened-ping')).toMatchObject({ outcomeStatus: 'succeeded' });
+        } finally { await opened.release(); }
     } finally {
         await writeFile(release, '');
         await installing?.catch(() => {});
+        await source?.dispose();
         await runtime.beginClose().completion;
     }
 }, 15_000);

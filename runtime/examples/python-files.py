@@ -11,6 +11,7 @@ import sys
 
 PROTOCOL = "aotui-app"
 MAJOR = 2
+RETAINED_OBSERVATION = "retained-observation"
 TEXT = {"type": "string"}
 
 
@@ -117,6 +118,8 @@ class FilesApp:
         self.active_bindings = {}
         self.ref_continuity = {}
         self.publication = None
+        self.current_frame = None
+        self.samples = {}
         self.fault = None
         self.a_writable = True
         self.stopping = False
@@ -205,6 +208,7 @@ class FilesApp:
             self.healthy_since = frame["healthySince"]
             self.active_bindings, self.ref_continuity, self.activation_counter = bindings, refs, counter
             self.publication = stamp
+            self.current_frame = frame
             self.fault = None
 
         if not opening:
@@ -244,6 +248,27 @@ class FilesApp:
 
     def refresh(self):
         pass
+
+    def sample(self, request):
+        id_ = request["id"]
+        retain = request.get("retain")
+        if type(retain) is not bool or retain and ("known" in request or id_ in self.samples):
+            return {"status": "failed", "issue": {"code": "SNAPSHOT_INVALID", "message": "Invalid observation request."}}
+        if self.stopping or self.fault is not None or self.current_frame is None:
+            return {"status": "failed", "issue": self.fault or {"code": "SNAPSHOT_UNAVAILABLE", "message": "No healthy Frame."}}
+        if not retain and request.get("known") == self.publication:
+            self.connection.send({"type": "projectionCurrent", "id": id_, "publication": self.publication})
+            return None
+        if retain:
+            self.samples[id_] = (self.healthy_since, self.files, self.active_bindings)
+        self.publications += 1
+        self.publication_attempts += 1
+        frame = {**self.current_frame, "producerSeq": self.publications}
+        stamp = {**self.publication, "producerSeq": self.publications}
+        self.publication = stamp
+        self.connection.send({"type": "publish", "id": "frame-" + str(self.publication_attempts),
+                              "requestId": id_, "mode": "authoritative", "frame": frame})
+        return {"status": "done", "publication": stamp}
 
     def open_regular_file(self, name, mode):
         unavailable = f"{name!r} is not an available regular file in this directory."
@@ -303,6 +328,17 @@ class FilesApp:
     def owns_request(self, request):
         return request.get("appId") == self.app_id and request.get("instanceId") == self.instance_id
 
+    def sampled_binding(self, request, page, mount, name, activation):
+        sample_id = request.get("sampleId")
+        sample = self.samples.get(sample_id) if isinstance(sample_id, str) else None
+        if sample is None:
+            return None, False
+        healthy_since, files, bindings = sample
+        original = files.get(page.name) if page is not None else None
+        return original, (healthy_since == self.healthy_since
+                          and (page is None or original is not None and original.mount == mount)
+                          and bindings.get(mount, {}).get(name) == activation)
+
     def invoke(self, request):
         if not self.owns_request(request):
             return refuse("APP_INSTANCE_MISMATCH", "The request belongs to another App instance.")
@@ -321,13 +357,16 @@ class FilesApp:
         if (not isinstance(name, str) or route.get("viewType") != ("directory" if directory else "file")
                 or name == "close" or name not in active or active[name] != receiver.get("activationId")):
             return refuse("TOOL_SOURCE_STALE", "This Tool activation is no longer current.")
+        observed, retained = self.sampled_binding(request, page, mount, name, receiver["activationId"])
+        if not retained:
+            return refuse("TOOL_SOURCE_STALE", "This Tool's original binding is unavailable.")
         declared = next(item["inputSchema"] for item in TOOLS if item["name"] == name)
         if set(inputs) != set(declared["required"]) or any(not isinstance(item, str) for item in inputs.values()):
             return refuse("E_INVALID_ARGS", "The final business parameters do not match the Tool Schema.")
         if (failure := self.check_refs(request.get("localRefs"), inputs, mount)) is not None:
             return failure
         try:
-            return {"phase": "entered-returned", "result": self.perform(name, page, inputs)}
+            return {"phase": "entered-returned", "result": self.perform(name, observed, inputs)}
         except FileUnavailable as failure:
             return {"phase": "entered-returned", "result": error("FILE_UNAVAILABLE", str(failure))}
         except (OSError, EOFError, UnicodeError):
@@ -373,7 +412,7 @@ class FilesApp:
                 self.write_file(page.name, inputs["text"])
             except UnicodeEncodeError:
                 return error("E_INVALID_ARGS", "The text must be valid UTF-8.", '$["text"]')
-            self.files = {**self.files, page.name: replace(page, text=inputs["text"])}
+            self.files = {**self.files, page.name: replace(self.files[page.name], text=inputs["text"])}
             result = self.publish(self.files)
             if result["status"] != "accepted":
                 return {"success": True, "data": {"saved": True, "projection": result["issue"]["code"]}}
@@ -391,14 +430,18 @@ class FilesApp:
             return refuse("VIEW_INSTANCE_REVOKED", "The receiving file page closed or was replaced.")
         if self.bindings(page).get("close") != request.get("closeActivationId"):
             return refuse("VIEW_CLOSE_SOURCE_STALE", "The close activation is no longer current.")
+        observed, retained = self.sampled_binding(request, page, page.mount, "close", request["closeActivationId"])
+        if not retained:
+            return refuse("VIEW_CLOSE_SOURCE_STALE", "The original close binding is unavailable.")
         files = self.files.copy()
-        del files[page.name]
+        del files[observed.name]
         result = self.publish(files)
         outcome = {"success": True} if result["status"] == "accepted" else error(result["issue"]["code"], result["issue"]["message"])
         return {"phase": "entered-returned", "result": outcome}
 
 
-def run(app_type=FilesApp, connection=None, protocol=PROTOCOL, major=MAJOR, capabilities=("attention",), requires=()):
+def run(app_type=FilesApp, connection=None, protocol=PROTOCOL, major=MAJOR,
+        capabilities=("attention", RETAINED_OBSERVATION), requires=(RETAINED_OBSERVATION,)):
     peer = connection or Connection()
 
     def reply(id_, status, **data):
@@ -409,6 +452,8 @@ def run(app_type=FilesApp, connection=None, protocol=PROTOCOL, major=MAJOR, capa
         return
     peer.send({"type": "hello", "protocol": protocol, "major": major, "capabilities": capabilities, "requires": requires})
     if hello.get("type") != "hello" or hello.get("protocol") != protocol or hello.get("major") != major:
+        return
+    if any(name not in capabilities for name in hello.get("requires", ())) or any(name not in hello.get("capabilities", ()) for name in requires):
         return
     request = peer.read()
     if request is None or request.get("type") != "initialize":
@@ -440,6 +485,10 @@ def run(app_type=FilesApp, connection=None, protocol=PROTOCOL, major=MAJOR, capa
         id_ = request.get("id")
         if not isinstance(id_, str):
             return
+        if kind == "releaseSample":
+            if app:
+                app.samples.pop(id_, None)
+            return
         if kind == "stop":
             stopped = True
             if app:
@@ -468,7 +517,7 @@ def run(app_type=FilesApp, connection=None, protocol=PROTOCOL, major=MAJOR, capa
         if interleaved and kind in ("open", "observe"):
             # Sample the *old committed* publication, never the candidate
             # waiting for its ACK. A different full commit is not safe here.
-            if kind == "observe" and app.fault is None and app.publication and request.get("known") == app.publication:
+            if kind == "observe" and request.get("retain") is False and app.fault is None and app.publication and request.get("known") == app.publication:
                 peer.send({"type": "projectionCurrent", "id": id_, "publication": app.publication})
             else:
                 reply(id_, "failed", issue={"code": "SNAPSHOT_UNAVAILABLE", "message": "A candidate is awaiting confirmation"})
@@ -485,18 +534,19 @@ def run(app_type=FilesApp, connection=None, protocol=PROTOCOL, major=MAJOR, capa
                 else:
                     reply(id_, "failed", issue=result.get("issue") or {"code": "APP_STOPPED", "message": "OPEN was stopped"})
             elif kind == "observe":
-                app.sampling_request = id_
+                # An unretained refresh can also publish its current Frame.
+                # The retained path always associates exactly one sample.
+                if request.get("retain") is False:
+                    app.sampling_request = id_
                 before = app.publication
                 app.refresh()
-                if app.fault is None and app.publication == before and request.get("known") == app.publication and app.publication is not None and not stopped:
-                    peer.send({"type": "projectionCurrent", "id": id_, "publication": app.publication})
-                    return
-                if app.fault is None and app.publication == before and not stopped:
-                    app.publish(app.files)
-                if app.fault is None and app.publication is not None and not stopped:
+                if (app.sampling_request and not stopped and app.fault is None
+                        and app.publication is not None and app.publication != before):
                     reply(id_, "done", publication=app.publication)
-                else:
-                    reply(id_, "failed", issue=app.fault or {"code": "SNAPSHOT_UNAVAILABLE", "message": "No healthy Frame"})
+                    return
+                response = app.sample(request)
+                if response:
+                    reply(id_, **response)
             elif kind in ("invoke", "closeView"):
                 terminal = app.invoke(request) if kind == "invoke" else app.close_view(request)
                 reply(id_, "tool", appId=app.app_id, instanceId=app.instance_id, terminal=terminal)

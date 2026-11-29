@@ -23,7 +23,7 @@ function fixture(checkCapacity?: typeof hostedObservationCapacityIssue) {
     const core = createSnapshotCore(identity());
     const frame = (views = [view(), view(bb)], refs: CompleteProjectionFrame['refs'] = [], accept?: () => void) =>
         ({ views, tools: [], refs, ...(accept ? { accept } : {}) });
-    return { c, frame, core, publish: () => c.publishTo(core.committer) };
+    return { c, frame, core, publish: () => c.publishTo(core.committer, core.store.inspect().currentSnapshots ? undefined : [{ name: 'File', multiplicity: 'multiple' }]) };
 }
 
 const preparedRefs = (projection: SemanticProjectionCoordinator) => Object.values(projection['prepared']?.refs ?? {});
@@ -58,7 +58,7 @@ describe('shared complete projection frame', () => {
         const publish = () => {
             const publication = c.nextPublication();
             if (!('draft' in publication)) throw new Error('Expected a prepared projection');
-            return core.committer.accept(publication.draft);
+            return core.committer.accept(publication.draft, 'authoritative', core.store.inspect().currentSnapshots ? undefined : [{ name: 'File', multiplicity: 'multiple' }]);
         };
         expect(core.currentPublication()).toBeUndefined();
         c.commit(() => frame());

@@ -22,7 +22,7 @@ function fixture(instanceId = 'run', namespace = 'close:run') {
     const [view] = plan.instances, [tool] = plan.tools;
     const committed = core.committer.accept({ healthySince: 1,  schemaVersion: 9, appId: 'app', instanceId, producerSeq: 1, sourceEpoch: 1, capturedAt: 10,
         views: [{ toolBindings: view!.toolBindings, id: view!.viewId, viewInstanceId: view.viewInstanceId, type: 'Detail', name: 'Detail', region: 'dynamic', content: { format: 'markdown-v1', value: 'value' } }], refs: {},
-        tools: { [tool.id]: tool } });
+        tools: { [tool.id]: tool } }, 'authoritative', registry.viewTypes());
     if (committed.status !== 'published' || committed.snapshot.schemaVersion !== 9) throw Error('Fixture source');
     const grant = (source: AppSnapshot) => ({refs:[],toolIds:Object.keys(source.tools)});
     const controls = {

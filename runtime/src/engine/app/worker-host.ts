@@ -7,15 +7,14 @@ import { appInteractionUnavailable, type AppInteractionResult } from '../../spi/
 import { checkWireJson, copyWireJson } from '@aotui/core';
 import { captureSnapshotDraftEnvelope, captureSnapshotPrepareIssue, projectCompleteViews,
     type Issue, type SnapshotDraftEnvelope } from '@aotui/core/host';
-import type { AppPreviewResult, InstanceInteraction, PrepareObservationResult, ProjectionLimits } from '@aotui/core';
+import type { AppPreviewResult, InstanceInteraction, PrepareObservationResult, ProjectionLimits, SnapshotHold } from '@aotui/core';
 import type { AppWindows } from '../../spi/runtime/windows.js';
 import type { CapturedAppInteractionOptions } from './interaction-config.js';
 import { TOOL_REQUEST_LIMITS } from '@aotui/core/producer';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { SemanticSnapshotReceiver } from '../../adapters/snapshot/receiver.js';
-import type { CancellationSignal, ExecutionBinding, ExecutionFact, InteractionStats,
-    InvocationContext, InvocationSource, AppInteractionPolicy } from '@aotui/core';
+import type { CancellationSignal, ExecutionFact, ExecutionResolver, InteractionStats, InvocationContext, AppInteractionPolicy } from '@aotui/core';
 import { captureExecutionTerminal } from '../../adapters/worker-message-capture.js';
 import type { WorkerCapacity } from './worker-capacity.js';
 import { closeError } from '../core/close-handle.js';
@@ -32,7 +31,8 @@ import { WORKER_DEFAULTS, type WorkerConfig } from '../../spi/config/index.js';
 type RequestID = string;
 type WorkerLifecycle = { worker: ExecutionTransport; version: number };
 type BusinessRequest = Extract<AppExecutionRequest, { kind: 'invoke' | 'closeView' }>;
-type ControlRequest = Exclude<AppExecutionRequest, BusinessRequest>;
+type ControlRequest = Exclude<AppExecutionRequest, BusinessRequest | { kind: 'releaseSample' }>;
+type SampleFact = { publication: SnapshotDraftEnvelope; admission: number };
 type ControlPending = WorkerLifecycle & {
     request: ControlRequest;
     actual: Promise<void>;
@@ -40,7 +40,10 @@ type ControlPending = WorkerLifecycle & {
     wait: Promise<void>;
     rejectWait: (error: Error) => void;
     timer: ReturnType<typeof setTimeout>;
-    sample?: SnapshotDraftEnvelope;
+    knownAdmission?: number;
+    abandoned?: true;
+    sample?: SampleFact;
+    hold?: SnapshotHold;
     issue?: Issue;
 };
 type BusinessPending = WorkerLifecycle & {
@@ -111,7 +114,6 @@ export class AppWorkerHost {
     private interactionsClosed = false;
     private readonly interaction: InstanceInteraction;
     private observing = false;
-    private readonly interactionBindings = new WeakMap<InvocationSource, ExecutionBinding>();
     private closePromise: Promise<void> | null = null;
     private readonly workerCapacity?: WorkerCapacity;
     private releaseCapacity?: () => void;
@@ -275,8 +277,6 @@ export class AppWorkerHost {
         if (this.observing) return { status: 'rejected', issue: { code: 'OBSERVATION_BUSY', message: 'An observation is already being prepared.' } };
         this.observing = true;
         try {
-            await this.refreshProjection();
-            if (!this.interactionAvailable()) return appInteractionUnavailable();
             return await prepare(this.interaction);
         } catch (error) { return projectionRejection(error); }
         finally { this.observing = false; }
@@ -286,58 +286,121 @@ export class AppWorkerHost {
         if (this.channelFailure && !this.interactionsClosed) return projectionRejection(this.channelFailure);
         if (!this.interactionAvailable()) return appInteractionUnavailable();
         try {
-            await this.refreshProjection();
+            await this.confirmProjection(this.projectionRefresh ?? this.requestProjection(false));
             return this.interactionAvailable() ? this.interaction.preview() : appInteractionUnavailable();
         } catch (error) { return projectionRejection(error); }
     }
 
-    private refreshProjection(): Promise<void> {
-        if (!this.interactionAvailable()) return Promise.reject(closeError('PROJECTION_CLOSED'));
-        try {
-            const known = this.snapshotReceiver.currentPublication();
-            const pending = this.projectionRefresh ?? this.registerRequest({ kind: 'observe', id: randomUUID(), ...(known ? { known } : {}) });
-            return pending.wait.then(() => {
-                if (!this.interactionAvailable()) throw closeError('PROJECTION_CLOSED');
-                if (!pending.sample || !this.currentSample(pending.sample))
-                    throw new ProjectionRefreshFailure(this.snapshotReceiver.currentFailure()
-                        ?? { code: 'SNAPSHOT_UNAVAILABLE', message: 'The original observation sample is no longer current' });
-            });
-        } catch (error) { return Promise.reject(error); }
+    private requestProjection(retain: boolean): ControlPending {
+        if (!this.interactionAvailable()) throw this.channelFailure ?? closeError('PROJECTION_CLOSED');
+        const id = randomUUID();
+        if (retain) return this.registerRequest({ kind: 'observe', id, retain: true });
+        const known = this.snapshotReceiver.currentPublication();
+        return this.registerRequest({ kind: 'observe', id, retain: false, ...(known ? { known } : {}) });
+    }
+
+    private async awaitProjectionSlot(): Promise<void> {
+        const prior = this.projectionRefresh;
+        if (prior) await prior.wait.catch(() => {});
+        if (this.projectionRefresh) throw closeError('PROJECTION_TIMEOUT');
+    }
+
+    private async confirmProjection(pending: ControlPending): Promise<void> {
+        await pending.wait;
+        this.checkProjectionAdmission(pending);
+    }
+
+    private checkProjectionAdmission(pending: ControlPending): void {
+        if (!this.interactionAvailable() || pending.worker !== this.worker || pending.version !== this.lifecycleContextVersion)
+            throw this.channelFailure ?? closeError('PROJECTION_CLOSED');
+        if (!this.sameAdmission(pending.sample))
+            throw new ProjectionRefreshFailure(this.snapshotReceiver.currentFailure()
+                ?? { code: 'SNAPSHOT_UNAVAILABLE', message: 'The sampled projection admission period has ended' });
+    }
+
+    private sameAdmission(sample: SampleFact | undefined): boolean {
+        return !!sample && sample.admission === this.snapshotReceiver.currentAdmission();
     }
 
     private async refreshAuthority(): Promise<void> {
-        // An earlier caller may already have sampled. Retain the actual slot
-        // across waiter timeout, and confirm again only after actual settlement.
-        const prior = this.projectionRefresh;
-        if (prior) await prior.wait.catch(() => {});
-        return this.refreshProjection();
+        // A prior request may already have sampled. After it settles, get a
+        // fresh confirmation for this particular admission check.
+        if (this.projectionRefresh) await this.awaitProjectionSlot();
+        return this.confirmProjection(this.requestProjection(false));
     }
 
-    private readonly resolveInteractionSource = (source: InvocationSource): ExecutionBinding | null => {
-        if (!this.interactionAvailable() || source.appId !== String(this.appId) || source.instanceId !== this.appInstanceId) return null;
-        const existing = this.interactionBindings.get(source);
-        if (existing) return existing;
-        if (!this.canExecuteTools()) return null;
-        const worker = this.worker!, version = this.lifecycleContextVersion;
-        const binding: ExecutionBinding = Object.freeze({ identity: Object.freeze({}),
-            isLive: () => this.interactionAvailable() && this.worker === worker &&
-                this.lifecycleContextVersion === version && this.canExecuteTools(),
-            execute: (context: InvocationContext) => {
-                const common = { id: randomUUID() };
-                const message = source.kind === 'closeView'
-                    ? { ...common, kind: 'closeView' as const, ...source.receiver }
-                    : { ...common, kind: 'invoke' as const,
-                        tool: { name: source.tool.name, viewType: source.tool.viewType },
-                        receiver: source.receiver, input: context.effectiveInput,
-                        localRefs: context.refSources.filter(ref => ref.appId === source.appId && ref.instanceId === source.instanceId)
-                            .map(({param,index,viewId,viewInstanceId,refId,since}) =>
-                                ({param, ...(index === undefined ? {} : {index}), viewId, viewInstanceId, refId, since})) };
-                return this.dispatchTool(message, { worker, version, signal: context.signal });
+    private async sampleProjection() {
+        try {
+            if (this.projectionRefresh) await this.awaitProjectionSlot();
+            const pending = this.requestProjection(true);
+            await pending.wait;
+            const hold = pending.hold!;
+            delete pending.hold;
+            const retained = this.retainedExecution(pending.request.id, pending.worker, pending.version);
+            let transferred = false;
+            try {
+                this.checkProjectionAdmission(pending);
+                transferred = true;
+                return { status: 'sampled' as const, hold, ...retained };
+            } finally {
+                if (!transferred) {
+                    hold.release();
+                    retained.release();
+                }
+            }
+        } catch (error) { return projectionRejection(error); }
+    }
+
+    private retainedExecution(sampleId: string, worker: ExecutionTransport, version: number) {
+        let holders = 1;
+        const releaseOnce = () => {
+            let held = true;
+            return () => {
+                if (!held) return;
+                held = false;
+                if (--holders === 0) this.releaseSample(sampleId, worker);
+            };
+        };
+        const isLive = () => holders > 0 && this.interactionAvailable() && this.worker === worker &&
+            this.lifecycleContextVersion === version && this.canExecuteTools();
+        const execution: ExecutionResolver = {
+            resolve: source => {
+                if (!isLive() || source.appId !== String(this.appId) || source.instanceId !== this.appInstanceId) return null;
+                return Object.freeze({ identity: Object.freeze({}), isLive,
+                    execute: (context: InvocationContext) => {
+                        const common = { id: randomUUID(), sampleId };
+                        const message = source.kind === 'closeView'
+                            ? { ...common, kind: 'closeView' as const, ...source.receiver }
+                            : { ...common, kind: 'invoke' as const,
+                                tool: { name: source.tool.name, viewType: source.tool.viewType },
+                                receiver: source.receiver, input: context.effectiveInput,
+                                localRefs: context.refSources.filter(ref => ref.appId === source.appId && ref.instanceId === source.instanceId)
+                                    .map(({param,index,viewId,viewInstanceId,refId,since}) =>
+                                        ({param, ...(index === undefined ? {} : {index}), viewId, viewInstanceId, refId, since})) };
+                        return this.dispatchTool(message, { worker, version, signal: context.signal });
+                    },
+                });
             },
-        });
-        this.interactionBindings.set(source, binding);
-        return binding;
-    };
+        };
+        return { execution,
+            retainExecution() {
+                if (holders === 0) throw closeError('SNAPSHOT_UNAVAILABLE');
+                holders++;
+                return releaseOnce();
+            },
+            release: releaseOnce(),
+        };
+    }
+
+    private releaseSample(id: string, worker: ExecutionTransport): void {
+        if (worker !== this.worker || this.channelFailure || this.terminationRequested) return;
+        try { worker.send({ kind: 'releaseSample', id }); }
+        catch (error) {
+            // Delivery is unknown. Keep the execution owned and stop accepting
+            // new work until its existing close/termination path releases it.
+            this.handleError(error instanceof Error ? error : closeError('EXECUTION_SEND_FAILED'));
+        }
+    }
 
     private dispatchTool(message: BusinessRequest,
         expected: WorkerLifecycle & { signal: CancellationSignal }): ExecutionFact | Promise<ExecutionFact> {
@@ -404,10 +467,11 @@ export class AppWorkerHost {
                 return startNodeWorker(this.executionOptions, emit, this.acceptFrame, this.kindOf, this.name);
             };
         }
-        this.interaction = this.snapshotReceiver.interaction(policy, { resolve: this.resolveInteractionSource }, {
+        this.interaction = this.snapshotReceiver.interaction(policy, {
             observationLimits: this.projectionLimits,
             limits: config.interactionLimits,
             refreshProjection: () => this.refreshAuthority(),
+            sampleProjection: () => this.sampleProjection(),
             canExposeTools: () => this.canExecuteTools(),
         });
     }
@@ -422,6 +486,12 @@ export class AppWorkerHost {
         const sampled = pending && !('tool' in pending) && pending.worker === this.worker &&
             pending.version === this.lifecycleContextVersion &&
             (pending.request.kind === 'open' || pending.request.kind === 'observe') ? pending : undefined;
+        if (sampled && (sampled.sample || sampled.issue ||
+            sampled.request.kind === 'observe' && sampled.request.retain && mode !== 'authoritative')) {
+            const issue = { code: 'SNAPSHOT_INVALID' as const, message: 'A request must answer with one complete sample' };
+            sampled.issue ??= issue;
+            return { status: 'rejected', issue };
+        }
         let result: ReturnType<SemanticSnapshotReceiver['acceptPrepared']>;
         try {
             result = 'draft' in intake ? this.snapshotReceiver.acceptPrepared(intake.draft, mode, intake.viewTypes)
@@ -433,11 +503,18 @@ export class AppWorkerHost {
         }
         let acceptance: AppExecutionAcceptance;
         if (result.status === 'rejected') {
-            if (sampled) { sampled.issue = result.issue; delete sampled.sample; }
+            if (sampled) sampled.issue = result.issue;
             acceptance = { status: 'rejected', issue: result.issue };
         } else {
             const publication = this.snapshotReceiver.currentPublication()!;
-            if (sampled) { sampled.sample = publication; delete sampled.issue; }
+            if (sampled) {
+                sampled.sample = { publication, admission: result.snapshot.admissionSinceRevision };
+                if (sampled.request.kind === 'observe' && sampled.request.retain && !sampled.abandoned) {
+                    const acquired = this.snapshotReceiver.holdSnapshot(result.snapshot.id);
+                    if (acquired.status === 'acquired') sampled.hold = acquired.hold;
+                    else sampled.issue = acquired.issue;
+                }
+            }
             acceptance = { status: 'accepted', publication };
         }
         if (result.healthChanged) {
@@ -525,7 +602,8 @@ export class AppWorkerHost {
             await pending.wait;
             if (this.worker !== worker || version !== this.lifecycleContextVersion || this.interactionsClosed || this.channelFailure)
                 throw closeError('APP_STOPPED');
-            if (!pending.sample || !this.currentSample(pending.sample)) throw new ProjectionRefreshFailure(this.snapshotReceiver.currentFailure()
+            if (!this.sameAdmission(pending.sample) || !isDeepStrictEqual(pending.sample?.publication, this.snapshotReceiver.currentPublication()))
+                throw new ProjectionRefreshFailure(this.snapshotReceiver.currentFailure()
                 ?? { code: 'SNAPSHOT_UNAVAILABLE', message: 'OPEN projection is not healthy' });
         } catch (error) {
             this.executionIssue ??= boundedIssue(error instanceof ProjectionRefreshFailure ? error.issue : error instanceof Error ? { code: 'code' in error ? error.code : 'E_OPEN_FAILED', message: error.message } : undefined,
@@ -653,14 +731,24 @@ export class AppWorkerHost {
         const worker = this.worker;
         if (!worker || this.channelFailure || this.terminationRequested ||
             !cleanup && (this.interactionsClosed || this.closePromise)) throw this.channelFailure ?? closeError('APP_STOPPED');
+        if (request.kind === 'observe' && this.projectionRefresh) throw closeError('PROJECTION_TIMEOUT');
         const actual = deferred<void>(), waiter = deferred<void>();
         void actual.promise.catch(() => {});
         void waiter.promise.catch(() => {});
-        const timer = setTimeout(() => waiter.reject(closeError(request.kind === 'observe' ? 'PROJECTION_TIMEOUT'
+        const timer = setTimeout(() => pending.rejectWait(closeError(request.kind === 'observe' ? 'PROJECTION_TIMEOUT'
             : request.kind === 'initialize' ? 'E_INIT_TIMEOUT' : request.kind === 'open' ? 'E_OPEN_TIMEOUT' : 'APP_CLOSE_DEADLINE_EXCEEDED')), this.timeout);
+        const knownAdmission = request.kind === 'observe' && request.known ? this.snapshotReceiver.currentAdmission() : undefined;
         const pending: ControlPending = { request, worker, version: this.lifecycleContextVersion, actual: actual.promise,
-            complete: error => { if (error) { actual.reject(error); waiter.reject(error); } else { actual.resolve(); waiter.resolve(); } },
-            wait: waiter.promise, rejectWait: error => waiter.reject(error), timer };
+            ...(knownAdmission === undefined ? {} : { knownAdmission }),
+            complete: error => { if (error) { actual.reject(error); pending.rejectWait(error); } else { actual.resolve(); waiter.resolve(); } },
+            wait: waiter.promise, timer,
+            rejectWait(error) {
+                pending.abandoned = true;
+                pending.hold?.release();
+                delete pending.hold;
+                waiter.reject(error);
+            },
+        };
         this.pendingRequests.set(request.id, pending);
         if (request.kind === 'observe') this.projectionRefresh = pending;
         if (request.kind === 'initialize') this.initializeSent = true;
@@ -682,20 +770,22 @@ export class AppWorkerHost {
         clearTimeout(pending.timer);
         if (this.projectionRefresh === pending) this.projectionRefresh = undefined;
         pending.complete(error);
+        if ((error || pending.abandoned) && pending.request.kind === 'observe' && pending.request.retain)
+            this.releaseSample(pending.request.id, pending.worker);
     }
 
     private cleanupPendingRequests(error: Error): void {
         for (const pending of this.pendingRequests.values()) if (!('tool' in pending)) this.finishRequest(pending, error);
     }
 
-    private currentSample(publication: unknown, expected?: SnapshotDraftEnvelope): SnapshotDraftEnvelope | undefined {
+    private matchingPublication(publication: unknown, expected: SnapshotDraftEnvelope): SnapshotDraftEnvelope | undefined {
         try {
             const captured = copyWireJson(publication, { maxDepth: 1, maxNodes: 5, maxCanonicalBytes: 2048 });
             if (!captured || typeof captured !== 'object' || Array.isArray(captured) || Object.keys(captured).length !== 4) return;
             const stamp = captureSnapshotDraftEnvelope(captured);
             if (stamp && stamp.appId === this.appId && stamp.instanceId === this.appInstanceId &&
-                (!expected || isDeepStrictEqual(stamp, expected)) && isDeepStrictEqual(stamp, this.snapshotReceiver.currentPublication())) return stamp;
-        } catch { /* No current accepted sample. */ }
+                isDeepStrictEqual(stamp, expected)) return stamp;
+        } catch { /* No matching publication stamp. */ }
     }
 
     private handleEvent(event: Exclude<TransportEvent, { kind: 'channelEnded' | 'exited' | 'error' }>): void {
@@ -712,7 +802,7 @@ export class AppWorkerHost {
             const result = this.snapshotReceiver.acceptPrepareFailure({ appId: this.appId, instanceId: this.appInstanceId,
                 producerSeq: event.producerSeq, sourceEpoch: event.sourceEpoch, issue: captureSnapshotPrepareIssue(event.issue) });
             if (pending && !('tool' in pending) && (pending.request.kind === 'open' || pending.request.kind === 'observe') && result.status === 'rejected') {
-                pending.issue = result.issue; delete pending.sample;
+                pending.issue ??= result.issue;
             }
             if (result.healthChanged) { this.onUpdate?.('app_runtime_changed'); this.onUpdate?.('projection_failed'); }
             return;
@@ -735,13 +825,13 @@ export class AppWorkerHost {
         };
         if (event.kind === 'projectionCurrent') {
             if (kind === 'observe') {
-                const known = pending.request.kind === 'observe' ? pending.request.known : undefined;
-                const sample = current && known && !pending.issue && this.currentSample(event.publication, known);
-                if (sample) pending.sample = sample;
-                this.finishRequest(pending, sample ? undefined : current ? closeError('OBSERVATION_REFRESH_FAILED') : closeError('PROJECTION_CLOSED'));
-            } else if (kind === 'open' && current && !pending.issue) {
-                const sample = this.currentSample(event.publication);
-                if (sample) pending.sample = sample;
+                const known = pending.request.known, admission = pending.knownAdmission;
+                const publication = current && known && !pending.sample && !pending.issue &&
+                    this.matchingPublication(event.publication, known);
+                const sample = publication && admission !== undefined && { publication, admission };
+                const confirmed = sample && this.sameAdmission(sample);
+                if (confirmed) pending.sample = sample;
+                this.finishRequest(pending, confirmed ? undefined : current ? closeError('OBSERVATION_REFRESH_FAILED') : closeError('PROJECTION_CLOSED'));
             }
             return;
         }
@@ -786,7 +876,10 @@ export class AppWorkerHost {
             return;
         }
         if (kind === 'open' || kind === 'observe') {
-            const sample = current && !pending.issue && pending.sample && this.currentSample(event.publication, pending.sample);
+            const sample = current && !pending.issue && pending.sample && this.sameAdmission(pending.sample) &&
+                this.matchingPublication(event.publication, pending.sample.publication) &&
+                (kind !== 'open' || isDeepStrictEqual(pending.sample.publication, this.snapshotReceiver.currentPublication())) &&
+                (pending.request.kind !== 'observe' || !pending.request.retain || !!pending.hold);
             this.finishRequest(pending, sample ? undefined : current ? sampleError() : closeError('APP_STOPPED'));
             return;
         }

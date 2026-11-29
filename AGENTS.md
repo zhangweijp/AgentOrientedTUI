@@ -10,6 +10,7 @@
 - 项目面向可被不同 Agent 系统复用的 Infra。价值在于稳定的应用交互语义、可靠的运行行为，以及 Agent 编写正确应用的能力。
 - AOTUI 之于 Agent，类似 GUI 之于人类：维护当前工作对象、可见状态和适用操作。具体渲染技术服务这些交互语义，不以模仿 GUI 或 DOM 机制作为目标。
 - 内核应简单、强大、稳定。每种状态有一个所有者，每条状态转换有一处权威判断；不以减少表面代码为由转移必要责任，也不为未来可能的需求添加实体和抽象。
+- 长期主义：以未来 50 年的发展审视问题与改动；只有问题会损害长期发展，或优化能带来长期收益，才值得推进。重点判断交互语义、公共契约、职责边界和持续维护成本，不把“未来可能需要”本身当作新增概念、实体或兜底机制的理由。
 - 优先复用已有机制和成熟第三方实现。采用新依赖、公共 API 或 Breaking Change 时，说明它解决的实际问题、职责归属、影响和验证方式。
 
 ## 核心交互模型
@@ -35,6 +36,7 @@
 
 - `view_type` 仅使用 ASCII 字母、数字和下划线，区分大小写，且至少包含一个 ASCII 字母。SDK 和 Core 按同一规则校验。
 - ViewType 声明 `multiplicity`。单实例默认以类型名作为 `view_id`，挂载时可显式指定 `id`。多实例默认使用类型名加编号，例如 `file_detail_1`、`file_detail_2`，编号从 1 开始。
+- 每个 App 实例在 Core 首次成功接受完整 Frame 时一并封存 ViewType 声明。首次失败可以修正后重新提交。关完所有页面或投影恢复后仍遵守原声明。SDK 校验作者声明和用法，Transport 暂存首次尚未成功交付的声明。
 - 多实例页面的最终 `view_id` 由框架分配，作者可提供 `idPrefix`。分配编号时跳过同一 App 实例中已占用的 ID，提交前仍校验整组页面的 ID 唯一。页面更新或重排时沿用原 ID，关闭后重开会获得新的内部 `viewInstanceId`。App 若要在收据中附上路由 ID，用 `readViewId(handle)` 从最近健康提交读取该挂载的 ID。
 - Tool 定义按 **App + ViewType** 共享；每个 View 实例拥有自己的 `context`、状态和局部行为。同类型的多个页面共享一组 Tool Schema，不共享同一个执行上下文。
 - 名称、说明、业务参数 Schema 和实现声明在一处，供类型推导、注册、校验与工具目录复用。当前作者入口为 `defineViewType`，页面提供实例 `context`。模型 Tool 固定采用 `appId-viewType-toolName`，名称及标准 Schema 不随挂载数量或 Ref 值变化。
@@ -50,6 +52,7 @@
 - Ref 表达当前观察中可选择的只读 JSON 值；ArrayRef 支持整数组及其元素。它们是数据引用，不是独立工具类别，也不是永久业务身份。
 - 对已通过 Ref 呈现的业务对象，模型无需再抄写 `plan_id`、`phase_id`、`task_id` 等内部 ID。ID 可以留在 App 状态或 Ref payload 中，由 handler 使用。
 - 页面正文可使用局部标记，例如 `[设计](completed_phases[0])`。调用时提供完整 Ref 地址，带点号的键写成 `["display.name"]`。Native Tool、Console（`run_code`）和 `system-inspect_ref` 统一使用 `"$ref.<app_id>.<view_id>.<ref_id>[...path]"`。`"$HOME"`、`"$100"`、`"$.user.name"`、普通对象 `{"$ref": "#/defs/User"}` 和正文中间的地址按原文接收。完整业务参数或直接数组元素的字面值如果以一个或多个 `$` 紧跟 `ref.` 开头，就在前面再加一个 `$`。字面量 `$ref.x` 发送为 `$$ref.x`，字面量 `$$ref.x` 发送为 `$$$ref.x`。
+- 点号路径使用 ASCII 标识符，中文等其他键用 JSON 方括号表示，例如 `["标题"]`。地址和解码后的键须为良构 Unicode。模型侧以字符串和说明呈现地址，Core 统一解析地址、校验可见范围、名义类型与解析后的业务值。[Ref 地址规范](core/REF-ADDRESS.md)
 - 顶层 `view_id` 选择执行页面，Ref 地址选择来源页及其 JSON 路径。`private` 限发布它的 View 实例使用，`protected` 限同一 App 实例使用，`public` 可以跨 App 使用。Runtime 根据本轮来源、声明范围及 Host 对接收挂载的许可判断能否传值。路径选择数据。
 - 普通参数接受字面值或获准路径上的兼容 JSON 值。显式 `refParam` 要求真实的已发布整项或有标签的 ArrayRef 元素。Ref 发布必须声明 Schema 并校验值。本轮可见的 Ref 可查看完整声明结构，只有可见的 `public` Ref 可由 Agent 直接读值。
 - Runtime 从调用绑定的原 Observation 解析值。主线程解引用并校验最终参数，Worker 在进入 handler 前核对当前页面挂载、工具激活和本地 Ref 范围，并用本地业务 Schema 复验参数。App 检查对象是否仍存在、归属是否正确，以及业务状态和权限是否允许操作。
@@ -57,10 +60,13 @@
 
 ### Observation、调用与操作收据
 
-- 一次 Observation 将兼容的已提交 View、Ref 与工具能力绑定为调用来源。Host 可用一个候选作用域准备并比较多个布局。普通 Tool 不能被最终模型请求表达时，先丢弃原未采用候选，每 App 最多一次用 `excludeToolIds` 收窄重准备；Core 完整校验原 grant 后减去 Tool ID。最终消息、Native/Console、Ref、关闭资格与采用同源。每次改选都重新生成、测量实际请求，采用成功才发给模型。作用域结束时清理未采用候选并报告清理问题。
-- Desktop 通过 `adoptTurn` 一次采用整轮的完整来源和页面名单。采用成功后，只有新名单内的来源具有本轮调用与 Ref 资格。即使沿用某个 App 的 Observation，也须通过新返回的 `ActiveTurn` 调用。采用失败时保留旧名单，已关闭的页继续失效。后台发布与诊断预览均不触发采用。
-- 有效 Observation 和已分发未终结的调用各自持有原快照。SnapshotStore 对同一份快照计量一次，观察和调用释放真实持有者。新数据按各自边界检查上限。
-- Runtime 固定原观察选中的实例和 Ref 来源；执行端保留页面当前状态、函数及服务。框架不分析、序列化或冻结任意业务闭包。
+- 一次 Observation 固定同一次发布的 View、Ref、工具函数和实例 context。App 持续发布时，Agent 仍按原观察行动。Runtime 在调用前及授权后校验原实例、挂载、激活、Ref 范围和健康连续期。业务服务可在当前状态上执行，冲突由 App 判定。
+- Host 在同一份 Candidate 上比较布局、选择正文、关闭资格和普通工具，并按最终模型请求测量预算。无法表达的普通工具留下诊断，必需系统工具须满足 Host 合同。Core 先验证完整原授权，再通过 `adoptTurn` 原子安装整轮选择。采用失败保留旧轮，采用成功才发送请求。候选作用域负责清理未采用的候选并报告清理问题。
+- 新候选省略 `toolIds` 时选中所有原授权且可由所选正文挂载接收的普通工具。显式空数组授予零个普通工具，正文、Ref 与关闭资格仍按各自的选择校验。沿用已采用候选时保持原集合，改选需要新候选。Native、Console 和直接调用均服从同一选择。采用后即使复用旧观察，也须使用新返回的 `ActiveTurn`。
+- 正式托管采样请求完整 Frame，Producer 持有同次发布的执行表，Receiver 接受关联帧时同步取得 SnapshotHold。无持有预览和资格刷新可用 `known` 与 `PROJECTION_CURRENT` 确认原请求及健康连续期。页面内容相同可复用一个 Snapshot，执行仍可区分这些发布。
+- 采样等待方取得结果后先接管本地持有与 Producer 关联，再检查当前资格。成功时移交给 Reservation，其他路径释放未移交的持有。观察、调用与读取按实际使用期持有原来源，最后一个使用者退出时清理关联。等待超时或通道断开时，资源所有者仍需确认执行终结或物理退出。快照按实际持有者计量，当前快照、App 自有数据和操作收据各有自己的生命周期。
+- SDK 和 Runtime 保留原函数与 context 引用。App 保证其中作为观察依据的数据稳定，含嵌套数据与闭包捕获值。变化时发布新对象，稳定值可复用。Handler 从原 context 读取所选对象或版本，由业务服务检查当前权限、冲突及外部状态。
+- 自定义 Host 可以直接采用和调用，标准 Presenter 可以生成同一入口所需的选择。Host 保证最终消息、工具与采用一致。stdio 的每个 App 必须显式提供 `windows.activeViews`。`readPublicRefs` 省略地址时选取原采用正文页的全部 public Ref，空数组选取零项。任一选中项当前失权或整批超限时，整批拒绝。
 - 当前先做好单 Agent 串行 Tool Call 主路径，不扩展并发观察、并发执行或通用调度器。
 - Tool 发起操作，返回结果、提示和恢复所需信息；主要业务数据及变化通过 View 呈现。保持类似 CQRS 的职责分离，不维护 Tool Result 与 View 两份独立的当前数据真相。
 - 操作受理、业务完成、本地投影准备和下一次成功观察是不同事实。业务已成功而投影失败时，应保留真实业务结果并报告呈现故障，不能重复执行写入来掩盖它。
@@ -94,21 +100,21 @@
 ### SDK：作者合同
 
 - 从纯 TypeScript 的 `@aotui/sdk` 根入口导入 `createApp`、`createView` 和 `defineViewType`。App 声明稳定的 View 句柄，提交由当前业务状态生成的完整 Markdown、Ref 和工具绑定。给工厂传入 `app_name`，与 `package.json` 的 `aotui.app_name` 一致。`generate-aoapp` 从 `aotui` 读取 App 名及可选的 `whatItIs`、`whenToUse`，从包顶层读取标准的 `version`、`description`、`main` 和 `types`。
-- 使用纯 Handle 的 `frame` 提供正文、实例 context 与 Ref，通过 `app.publish(builder)` 提交完整 Frame，使用 `{ mode: "candidate" }` 处理候选。检查结构化 PublishResult；候选失败保留上一份状态，权威失败降级后只能权威修复。App 负责业务状态，Host 负责观察采用。
-- 参数值域使用 JSON。SDK 支持直接声明 JSON Schema、可导出 draft-2020-12 的 Standard JSON Schema v1，以及可选的 TypeBox。Core 按 JSON Schema 2020-12 的受支持子集校验。Tool 参数根是对象，具名业务字段中的 `{}` 或 `Type.Unknown()` 接受有界 JSON。Ref 值 Schema 和 `refParam` 值结构需要有明确的根形状，并校验实际值。Provider 能否表达这一声明由 Host 选定的模式与适配器决定。
+- 使用纯 Handle 的 `frame` 提供正文、实例 context 与 Ref，通过 `app.publish(builder)` 提交完整 Frame，使用 `{ mode: "candidate" }` 处理候选。检查结构化 PublishResult；初始化以首次发布成功为条件。候选失败保留原导航状态，权威发布失败后通过权威发布修复。业务写入已经完成时，收据保留真实写入结果并报告投影故障。
+- 参数值域使用 JSON。SDK 支持直接声明 JSON Schema、可导出 draft-2020-12 的 Standard JSON Schema v1，以及可选的 TypeBox。Core 按 JSON Schema 2020-12 的受支持子集校验。Tool 参数根是对象，具名业务字段中的 `{}` 或 `Type.Unknown()` 接受有界 JSON。Ref 值 Schema 和 `refParam` 值结构需要有明确的根形状，并校验实际值。Standard JSON Schema 可在完整 Tool 输入根、Ref 值和 `refParam` 值 Schema 处导出。作为普通子属性时先显式导出 JSON Schema。Provider 能否表达这一声明由 Host 选定的模式与适配器决定。Core 执行实际导出的约束，第三方回调中未导出的业务检查由 App 执行。
 - 当前公共 Schema 不支持 `pattern` 关键字；声明期给出明确诊断。App 普通业务参数可以名为 `pattern`，业务格式验证仍归 App，不因同名而禁用。
 - 公共文档、类型、示例和错误提示构成同一作者合同。评价 SDK 要看 Agent 能否只靠公开入口生成正确 App、修复成本与私有 API 依赖，而非仅看代码行数。
 
 ### Runtime：身份、执行与资源生命周期
 
-- 每个 App 实例拥有自己的状态与资源。Snapshot、Observation、View 挂载和在途调用按真实所有权关联；同名页面重开不能把旧调用重定向给新实例。
+- 每个 App 实例拥有自己的状态与资源。Snapshot、Observation、View 挂载和在途调用按真实所有权关联；同名页面重开不能把旧调用重定向给新实例。宿主按不透明标识比较、保存和传递框架生成的 `snapshotId`、`observationId` 等值。
 - Host 启动 App 时取得与实际实例绑定的 `RunningApp`。可以在桌面创建时设置默认策略，在打开 App 时为该实例指定策略。TypeScript Host 与本地 stdio 入口共用同一套页面、目录、工具呈现和选页规则。模型给出的顶层 `view_id` 由适配器拆出，业务参数交给 Runtime 校验。
 - 删除多余公开标识或作者包装，不等于删除内部执行绑定、发布者所有权、参数校验、授权后复查及跨 Worker 来源校验。
 - 真实序列化和初始化边界保留协议识别；公共名称按当前职责表达，不携带无意义的历史代号，也不新增全局版本协商或兼容回退体系。
 - 按 App 隔离声明、命名和投影错误，保留健康 App 的工作能力；错误不能被静默丢弃或伪装成成功快照。
 - 关闭时停接新工作并撤销新调用资格，等待已受理的工作，执行 App 清理并收尾托管资源，最后确认 Worker 退出与资源释放。调用方的等待超时只结束这次等待。已派发工作到关闭宽限期结束仍无法确认结果时，记录为未知。App 报告自身清理结果，资源所有者确认实际释放，Desktop 和 Runtime 汇总子结果并报告自己负责的失败。
 - 运行实例、Desktop、Runtime 通过各自的 `beginClose()` 关闭。已结算的关闭若仍持有资源，可从原所有者或仍在关闭的上级重试释放，保留首次错误。冷重启由 Host 关闭后再打开，永久删除业务数据由 App 或 Host 单独处理。
-- 默认 Node Worker 托管可信 App 代码，提供执行线程和生命周期边界，不宣称文件系统、网络或权限沙箱。固定命令 App 与可信自定义 backend 共用实际执行/接受/调用/释放机制。App 侧 `aotui-app` 与 Host 侧 `aotui-stdio` 分别使用 major 2；Node 私有 wire 不作为 Host 或作者 API。目录 run 和通知来自原 owner，channel end、物理退出和资源交还分别确认。更强隔离由有明确需求的执行环境承担。
+- 默认 Node Worker 托管可信 App 代码，提供执行线程和生命周期边界，不宣称文件系统、网络或权限沙箱。固定命令 App 与可信自定义 backend 共用实际执行/接受/调用/释放机制。App 侧使用 `aotui-app` major 2，外部 App 须在握手时声明 `retained-observation`。Host 侧使用 `aotui-stdio` major 3。Node Worker wire 属于 Runtime 内部实现。目录 run 和通知来自原 owner，channel end、物理退出和资源交还分别确认。更强隔离由有明确需求的执行环境承担。
 - 当前默认 `worker.maxWorkers = Number.POSITIVE_INFINITY`。这是 App Worker 数量默认不限，不是 LLM 上下文无限；显式有限配置仍按现有校验执行。
 - Worker 限额的完整策略留待讨论。保留真实计数、退出与清理，不新增配额平台、自动回收、队列或后台重试机制；暂停或切换话题不自动等于销毁 App。
 
@@ -122,7 +128,7 @@
 
 - Host 将完整应用投影、历史、指令、其他来源、Tools 和预留输出纳入实际模型请求预算，预算检查先于采用对应候选。单 App 的 JSON 字节量不能冒充最终模型 token 量。
 - 页面更新通知供已打开的预览按需刷新。App 在后台任务结束等值得关注的时刻，用零参数 `requestAttention()` 提醒 Host。Host 核对发出提醒的实例和会话启用范围，再决定是否发起模型请求。刷新预览与正式观察独立安排，模型从下一轮正式采用的完整页面读取业务结果。
-- 现有 `projectionLimits` 由 Host 在安装时捕获为固定实例配置，只能收紧现有上限；Worker 准入和 Host 观察使用同一有效值，SDK 作者只读取得。配置不由 App 业务参数覆盖，不增加运行中动态 setter。
+- 现有 `projectionLimits` 由 Host 在安装时捕获为固定实例配置，只能收紧现有上限；Node Worker 和外部 App 收到相同的完整有效值，外部 App 从 `initialize.extensions.projectionLimits` 读取。Core 在接收端校验容量，SDK 作者只读取得配置。配置不由 App 业务参数覆盖，不增加运行中动态 setter。
 - 不用自动隐藏已打开页面来绕过容量约束。分页、正文范围和导航由 App 设计；复杂全局配额、自动摘要和回收策略不因现有限额而获准。
 - 系统提示、Ref 地址说明、App 流程说明和真实 Tools 必须一致。应用过滤也应作用于诊断，不能借日志暴露被禁用的应用信息。
 - 按实际资源所有权判断能力和释放状态。页面从预览中消失不证明底层进程或在途调用已经释放。

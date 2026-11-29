@@ -25,8 +25,8 @@ process.stdout.write(JSON.stringify({
     desktop: projected.desktop,
     instruction: projected.instruction,
     tools: projected.tools.map(({ name, description, inputSchema: schema, route }) => ({
-        name, description, schema, ...(route && { toolId: route.toolId, observationId: route.observationId }),
+        name, description, schema, ...(route && { toolId: route.toolId, observationId: route.observationId, multiplicity: route.multiplicity }),
     })),
-    apps: projected.appSelections.map(({ observationId: candidate, windows }) => ({ candidate, windows })),
+    apps: projected.appSelections.map(({ observationId: candidate, windows, toolIds }) => ({ candidate, windows, toolIds })),
     issues: projected.issues,
 }));

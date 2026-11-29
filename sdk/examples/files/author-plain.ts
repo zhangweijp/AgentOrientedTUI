@@ -7,6 +7,10 @@ type Workspace = { readonly files: ReadonlyMap<string, OpenFile>; readonly aWrit
 const success = { success: true } as const;
 const directory = createView(Directory);
 
+function rejectedPageChange({ code, message, path }: { code: string; message: string; path?: string }): ToolResult {
+    return { success: false, error: { code, message, ...(path === undefined ? {} : { context: { path } }) } };
+}
+
 export default createApp({
     app_name: 'delivered_files', viewTypes: [Directory, File],
     initialize(app) {
@@ -41,7 +45,7 @@ export default createApp({
             const file = { view: createView(File, { idPrefix: 'doc' }), text };
             const next = { ...current, files: new Map(current.files).set(name, file) };
             const result = app.publish(() => frames(next), { mode: 'candidate' });
-            if (!result.ok) return { success: false, error: { code: result.issue.code, message: 'Close one file before opening another.' } };
+            if (!result.ok) return rejectedPageChange(result.issue);
             current = next;
             const id = result.viewId(file.view);
             return id === undefined ? success : { success: true, data: { view_id: id } };
@@ -73,10 +77,11 @@ export default createApp({
             files.delete(name);
             const next = { ...current, files };
             const result = app.publish(() => frames(next), { mode: 'candidate' });
-            if (!result.ok) return { success: false, error: result.issue };
+            if (!result.ok) return rejectedPageChange(result.issue);
             current = next;
             return success;
         }
-        refresh();
+        const first = app.publish(() => frames(current));
+        if (!first.ok) throw first.cause ?? new Error(first.issue.message);
     },
 });

@@ -110,6 +110,38 @@ export function createViewOwnedTools(appId: string, appInstanceId: string, limit
     let activationSequence = 0;
     let bindingCount = 0;
     let liveBytes = 0;
+    let liveBindingBytes = 0;
+    type HeldTable = { table: ReadonlyMap<string, Mounted> | undefined; users: number; bytes: number };
+    const held = new Map<ReadonlyMap<string, Mounted>, HeldTable>();
+    // Account for each independent handle as well as each distinct retained table.
+    const holdBytes = 64;
+    let handles = 0;
+
+    function retainedBytes(exclude: ReadonlyMap<string, Mounted> | undefined): number {
+        let bytes = handles * holdBytes;
+        for (const [table, hold] of held) if (table !== exclude) bytes += hold.bytes;
+        return bytes;
+    }
+
+    function retainTable(record: HeldTable): () => void {
+        assertActive();
+        if (!record.table) fail('VIEW_REGISTRY_CLOSED', 'View Tool bindings have been released');
+        if (staticBytes + liveBytes + retainedBytes(mounted) + holdBytes > maxRetainedBytes)
+            fail('TOOL_CAPACITY', 'No capacity to retain the current View Tool bindings');
+        if (record.users++ === 0) held.set(record.table, record);
+        handles++;
+        let released = false;
+        return () => {
+            if (released) return;
+            released = true;
+            if (!record.table) return;
+            if (--record.users === 0) {
+                held.delete(record.table);
+                record.table = undefined;
+            }
+            handles--;
+        };
+    }
 
     function assertActive(): void {
         if (disposed) fail('VIEW_REGISTRY_CLOSED', 'View registry is closed');
@@ -133,6 +165,36 @@ export function createViewOwnedTools(appId: string, appInstanceId: string, limit
         if (!declaration || declaration.descriptor.id !== tool.id)
             return { error: rejected('TOOL_SOURCE_CONFLICT', 'Tool definition does not match the current ViewType') };
         return { binding, contract: declaration.contract };
+    }
+
+    async function closeFrom(table: ReadonlyMap<string, Mounted> | undefined,
+        viewId: string, viewInstanceId: string, closeActivationId: string): Promise<ViewToolInvocationTerminal> {
+        const live = mounted.get(viewId);
+        if (live?.view.viewInstanceId !== viewInstanceId)
+            return { phase: 'not-entered', result: rejected('VIEW_INSTANCE_REVOKED', 'The selected View closed or was replaced.') };
+        const original = table?.get(viewId);
+        const close = original?.onClose;
+        if (!close || original.view.viewInstanceId !== viewInstanceId || original.closeActivationId !== closeActivationId ||
+            live.closeActivationId !== closeActivationId)
+            return { phase: 'not-entered', result: rejected('VIEW_CLOSE_SOURCE_STALE', 'The original close activation is no longer current.') };
+        return { phase: 'entered-returned', result: await close() };
+    }
+
+    async function invokeFrom(readTable: () => ReadonlyMap<string, Mounted> | undefined, tool: ToolRoute, receiver: ViewToolReceiver,
+        args: Readonly<Record<string, unknown>>): Promise<ViewToolInvocationTerminal> {
+        const initial = current(tool, receiver);
+        if (initial.error) return { phase: 'not-entered', result: initial.error };
+        const validated = initial.contract!.validateResolvedInput(args);
+        if (!validated.ok || Object.hasOwn(validated.value, 'view_id'))
+            return { phase: 'not-entered', result: rejected('E_INVALID_ARGS', 'Expected only valid business arguments') };
+        const selected = current(tool, receiver);
+        if (selected.error) return { phase: 'not-entered', result: selected.error };
+        const view = readTable()?.get(receiver.viewId);
+        const binding = view?.bindings.get(tool.id);
+        if (view?.view.viewInstanceId !== receiver.viewInstanceId || binding?.activationId !== receiver.activationId)
+            return { phase: 'not-entered', result: rejected('TOOL_SOURCE_STALE', 'The original Tool activation is unavailable.') };
+        const result = await binding.execute(validated.value);
+        return { phase: 'entered-returned', result };
     }
 
     return Object.freeze({
@@ -300,23 +362,31 @@ export function createViewOwnedTools(appId: string, appInstanceId: string, limit
                     ...(onClose ? { onClose, closeActivationId: closeActivationId! } : {}) });
                 return { ...view, toolBindings: Object.freeze(toolBindings), ...(closeActivationId ? { closeActivationId } : {}) };
             });
+            const bindingBytes = bytes;
             // Prefix counters survive unmounts. Charge every retained pair, including
             // counter digit growth, before the inventory and its accounting are installed.
             for (const entry of nextSequences) {
                 bytes += utf8Size(canonicalJson(entry));
                 if (bytes + staticBytes > maxRetainedBytes) fail('TOOL_CAPACITY', 'View Tool retention limit exceeded');
             }
+            function checkRetention() {
+                if (staticBytes + bytes + retainedBytes(undefined) > maxRetainedBytes)
+                    fail('TOOL_CAPACITY', 'View Tool retention limit exceeded');
+            }
+            checkRetention();
             return {
                 instances,
                 tools: [...tools.values()].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
                 accept() {
                     assertActive();
                     if (mounted !== previous) fail('VIEW_INVALID', 'Prepared View inventory was superseded');
+                    checkRetention();
                     mounted = next;
                     sequences = nextSequences;
                     mountSequence = nextMountSequence;
                     activationSequence = nextActivationSequence;
                     liveBytes = bytes;
+                    liveBindingBytes = bindingBytes;
                     bindingCount = count;
                 },
             };
@@ -329,33 +399,39 @@ export function createViewOwnedTools(appId: string, appInstanceId: string, limit
         readViewId(owner: object): string | undefined {
             for (const entry of mounted.values()) if (entry.owner === owner) return entry.view.viewId;
         },
-        async closeView(viewId: string, viewInstanceId: string, closeActivationId: string): Promise<ViewToolInvocationTerminal> {
-            const selected = mounted.get(viewId);
-            if (selected?.view.viewInstanceId !== viewInstanceId)
-                return { phase: 'not-entered', result: rejected('VIEW_INSTANCE_REVOKED', 'The selected View closed or was replaced.') };
-            const close = selected.onClose;
-            if (!close || selected.closeActivationId !== closeActivationId) return { phase: 'not-entered', result: rejected('VIEW_CLOSE_SOURCE_STALE', 'The original close activation is no longer current.') };
-            return { phase: 'entered-returned', result: await close() };
+        closeView(viewId: string, viewInstanceId: string, closeActivationId: string): Promise<ViewToolInvocationTerminal> {
+            return closeFrom(mounted, viewId, viewInstanceId, closeActivationId);
         },
         inspect(): ViewOwnedToolsStats {
-            return { state: disposed ? 'disposed' : 'active', views: mounted.size, bindings: bindingCount, retainedBytes: staticBytes + liveBytes };
+            return { state: disposed ? 'disposed' : 'active', views: mounted.size, bindings: bindingCount,
+                retainedBytes: staticBytes + liveBytes + retainedBytes(mounted) };
         },
         validateTypeToolBinding(tool: ToolRoute, receiver: ViewToolReceiver): ToolResultData {
             return current(tool, receiver).error ?? { success: true };
         },
-        async invokeTypeTool(tool: ToolRoute, receiver: ViewToolReceiver,
+        invokeTypeTool(tool: ToolRoute, receiver: ViewToolReceiver,
             args: Readonly<Record<string, unknown>>): Promise<ViewToolInvocationTerminal> {
-            const initial = current(tool, receiver);
-            if (initial.error) return { phase: 'not-entered', result: initial.error };
-            const validated = initial.contract!.validateResolvedInput(args);
-            if (!validated.ok || Object.hasOwn(validated.value, 'view_id'))
-                return { phase: 'not-entered', result: rejected('E_INVALID_ARGS', 'Expected only valid business arguments') };
-            const selected = current(tool, receiver);
-            if (selected.error) return { phase: 'not-entered', result: selected.error };
-            // Call synchronously after checking the current instance and activation.
-            const execute = selected.binding!.execute;
-            const result = await execute(validated.value);
-            return { phase: 'entered-returned', result };
+            return invokeFrom(() => mounted, tool, receiver, args);
+        },
+        retainExecution() {
+            assertActive();
+            const record = held.get(mounted) ?? { table: mounted, users: 0, bytes: liveBindingBytes };
+            const release = retainTable(record);
+            let released = false;
+            return Object.freeze({
+                invokeTypeTool: (tool: ToolRoute, receiver: ViewToolReceiver, args: Readonly<Record<string, unknown>>) =>
+                    invokeFrom(() => record.table, tool, receiver, args),
+                closeView: (viewId: string, viewInstanceId: string, closeActivationId: string) =>
+                    closeFrom(record.table, viewId, viewInstanceId, closeActivationId),
+                retainExecution() {
+                    if (released) fail('VIEW_REGISTRY_CLOSED', 'View Tool bindings have been released');
+                    return retainTable(record);
+                },
+                release() {
+                    released = true;
+                    release();
+                },
+            });
         },
         dispose(): void {
             if (disposed) return;
@@ -363,7 +439,9 @@ export function createViewOwnedTools(appId: string, appInstanceId: string, limit
             mounted = new Map();
             declared.clear();
             sequences.clear();
-            staticBytes = liveBytes = bindingCount = 0;
+            for (const record of held.values()) record.table = undefined;
+            held.clear();
+            staticBytes = liveBytes = liveBindingBytes = bindingCount = handles = 0;
             appId = appInstanceId = '';
         },
     });

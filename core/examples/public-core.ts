@@ -41,31 +41,36 @@ async function add(args: Readonly<Record<string, unknown>>): Promise<ToolResult>
   handlerEntries++; count += args.n; publish(noteText);
   return { success: true, data: { completed: true } };
 }
-async function read(args: Readonly<Record<string, unknown>>): Promise<ToolResult> {
+async function read(args: Readonly<Record<string, unknown>>, publishedText: string): Promise<ToolResult> {
   const note = args.note;
   check(note !== null && typeof note === 'object' && 'text' in note && typeof note.text === 'string', 'Resolved Note');
   check(typeof args.suffix === 'string' && Object.isFrozen(note), 'Validated frozen Ref');
+  check(note.text === publishedText, 'Ref and handler context belong to the same publication');
   handlerEntries++; witness.push({ text: note.text + args.suffix, frozen: Object.isFrozen(note) });
   // Business text is already in the View; the receipt does not duplicate it.
   return { success: true, data: { completed: true } };
 }
 registry.defineViewTypes([{ name: "Note", multiplicity: 'multiple', tools: [{ name: 'add', description: 'Add to the counter', inputSchema: addSchema }, { name: 'read', description: 'Inspect a displayed Note', inputSchema: readSchema }] }]);
-const binding: ExecutionBinding = {
-  identity: {},
-  isLive: source => source.kind === "tool" && registry.validateTypeToolBinding(source.tool, source.receiver).success,
-  execute: async context => {
-    check(context.source.kind === "tool", "Only Tool operations are granted by this example");
-    const terminal = await registry.invokeTypeTool(context.source.tool, context.source.receiver, context.effectiveInput);
-    if (terminal.result.success) check(terminal.result.data?.completed === true, 'Expected a concise completion receipt');
-    return { kind: 'tool-result', ...terminal } satisfies ExecutionFact;
-  },
-};
-function publish(text: string) {
+const registration = {};
+function bindingFor(target: Pick<typeof registry, 'invokeTypeTool'>, healthySince: number | undefined): ExecutionBinding {
+  return {
+    identity: registration,
+    isLive: source => healthySince !== undefined && projection.healthySince === healthySince &&
+      source.kind === "tool" && registry.validateTypeToolBinding(source.tool, source.receiver).success,
+    execute: async context => {
+      check(context.source.kind === "tool", "Only Tool operations are granted by this example");
+      const terminal = await target.invokeTypeTool(context.source.tool, context.source.receiver, context.effectiveInput);
+      if (terminal.result.success) check(terminal.result.data?.completed === true, 'Expected a concise completion receipt');
+      return { kind: 'tool-result', ...terminal } satisfies ExecutionFact;
+    },
+  };
+}
+function publish(text: string, declarations?: ReturnType<typeof registry.viewTypes>) {
   const prepared = projection.commit(() => {
     noteText = text;
     const candidate = registry.prepareFrame([{ idPrefix: view.idPrefix, type: view.viewType, owner, bindings: [
       { name: 'add', enabled: addEnabled, execute: add },
-      { name: 'read', enabled: true, execute: read },
+      { name: 'read', enabled: true, execute: args => read(args, text) },
     ] }]);
     const published = candidate.instances[0]; check(published, 'Expected the Note View');
     const { viewId, viewInstanceId, toolBindings } = published;
@@ -77,16 +82,16 @@ function publish(text: string) {
     };
   });
   check(prepared.ok, 'Expected a complete View, Ref and Tool frame');
-  const result = projection.publishTo(snapshots.committer);
+  const result = projection.publishTo(snapshots.committer, declarations);
   check(result.status === 'published', 'Expected a new source version');
 }
-publish('old');
+publish('old', registry.viewTypes());
 const sample = snapshots.store.readLatest(appId);
 check(sample.status === 'ready', 'Expected a published Note');
 try {
   const { views, refs, tools } = sample.snapshot;
   const result = preview.committer.accept({ healthySince: 1,  schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId, instanceId: previewInstanceId,
-    producerSeq: 1, sourceEpoch: 1, capturedAt: 0, views, refs, tools });
+    producerSeq: 1, sourceEpoch: 1, capturedAt: 0, views, refs, tools }, 'authoritative', registry.viewTypes());
   check(result.status === 'rejected' && result.issue.path === '$.views', 'The Core retained maxViews: 0');
 } finally { preview.lifecycle.dispose(); }
 
@@ -97,7 +102,15 @@ const authority = createAppInteraction(snapshots.store, { namespace: 'tutorial:t
     toolIds: Object.keys(source.tools),
   }),
   authorize: () => { authorizations++; return true; }, canReadReceipt: () => true,
-}, execution: { resolve: () => binding } });
+}, execution: {
+  retain({ sourceEpoch }) {
+    const healthySince = projection.healthySince;
+    check(healthySince !== undefined && projection.token().epoch === sourceEpoch, 'Producer has not delivered the accepted epoch');
+    const held = registry.retainExecution();
+    const originalBinding = bindingFor(held, healthySince);
+    return { execution: { resolve: () => originalBinding }, retainExecution: held.retainExecution, release: held.release };
+  },
+} });
 const client = authority;
 async function observe() {
   const result = await client.observe();

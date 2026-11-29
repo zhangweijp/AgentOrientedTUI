@@ -4,6 +4,11 @@ import type { RefConsumer } from '../invocation/observation-types.js';
 
 export const REF_ADDRESS_PREFIX = '$ref.';
 const refLiteralPrefix = /^\$+ref\./;
+const dotProperty = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+export function isRefDotProperty(key: string): boolean {
+    return dotProperty.test(key);
+}
 
 export function encodeRefLiteral(value: string): string {
     return refLiteralPrefix.test(value) ? '$' + value : value;
@@ -34,7 +39,7 @@ export interface LocalRefUse {
 }
 
 export function formatRefPath(path: RefPath): string {
-    return path.map(segment => typeof segment === 'string' && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(segment)
+    return path.map(segment => typeof segment === 'string' && isRefDotProperty(segment)
         ? '.' + segment : '[' + JSON.stringify(segment) + ']').join('');
 }
 
@@ -66,7 +71,7 @@ export function isArrayElementPath(path: RefPath): boolean {
 }
 
 export function refPath(param: string, index?: number): string {
-    const key = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(param) ? '.' + param : '[' + JSON.stringify(param) + ']';
+    const key = isRefDotProperty(param) ? '.' + param : '[' + JSON.stringify(param) + ']';
     return ('$' + key + (index === undefined ? '' : '[' + index + ']')).slice(0, 512);
 }
 

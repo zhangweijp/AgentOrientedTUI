@@ -296,7 +296,7 @@ try {
     assert.ok(outbound.some(item => item.kind === 'final' && item.text === 'im editing B.'));
     assert.doesNotMatch(JSON.stringify(outbound), /fixture-usage-only|inputTokenDetails/);
     assert.doesNotMatch(JSON.stringify(provider.requests.map(request => request.body)), /fixture-usage-only|inputTokenDetails/);
-    assert.deepEqual(wire.filter(message => message.type === 'INIT').map(message => message.protocol), ['app-worker/v12', 'app-worker/v12']);
+    assert.deepEqual(wire.filter(message => message.type === 'INIT').map(message => message.protocol), ['app-worker/v13', 'app-worker/v13']);
     assert.equal(wire.filter(message => message.direction === 'toWorker' && message.type === 'VIEW_TOOL_INVOKE').length, 4);
     assert.ok(!wire.some(message => /LLM_USAGE|LLM_OUTPUT/.test(message.type)));
 

@@ -91,7 +91,7 @@ it('real Python handles old sample, business guard and STOP while the original c
         const desktop=await runtime.createDesktop();
         await desktop.registerPendingApp({installationId:'python',name:'files',backend:'raw',config:{folder:dir}});
         const app=await desktop.openApp('python'),state=await observe(desktop,app);
-        const old=packets.find(p=>p.type==='reply'&&p.publication)?.publication;
+        const old=packets.filter(p=>p.type==='reply'&&p.publication).at(-1)?.publication;
         expect(old).toBeDefined();
         hold=true;
         const invoking=call(app,state,'open_file',{name:'A.txt'},'candidate');
@@ -100,8 +100,9 @@ it('real Python handles old sample, business guard and STOP while the original c
         expect(ack!.publication.sourceEpoch).toBeGreaterThan(old.sourceEpoch);
         // Deliberately exercise the Producer's independent ingress guard. These
         // packets do not claim to be Controller-owned requests.
-        write({type:'observe',id:'probe-observe',known:old});
-        write({type:'invoke',id:'probe-invoke',appId:app.appId,instanceId:app.instanceId,tool:{viewType:'directory',name:'open_file'},receiver:{viewId:'directory',viewInstanceId:'m:1',activationId:'a:1'},input:{name:'B.txt'},localRefs:[]});
+        write({type:'observe',id:'probe-observe',retain:false,known:old});
+        write({type:'invoke',id:'probe-invoke',appId:app.appId,instanceId:app.instanceId,sampleId:sent.find(p=>p.type==='observe'&&p.retain)!.id,
+            tool:{viewType:'directory',name:'open_file'},receiver:{viewId:'directory',viewInstanceId:'m:1',activationId:'a:1'},input:{name:'B.txt'},localRefs:[]});
         await expect.poll(()=>packets.find(p=>p.id==='probe-observe')).toMatchObject({type:'projectionCurrent',publication:old});
         await expect.poll(()=>packets.find(p=>p.id==='probe-invoke')).toMatchObject({status:'tool',terminal:{phase:'not-entered'}});
         expect((await app.preview()).status).toBe('rejected');
@@ -123,7 +124,103 @@ it('real Python handles old sample, business guard and STOP while the original c
 
 const rawProbe=fileURLToPath(new URL('./fixtures/neutral-raw.py',import.meta.url));
 
-it.each(['wrong-protocol','init-failed','long-message','long-path','forged'] as const)('real raw startup %s preserves cause separately from cleanup',async mode=>{
+it('releases both sides of a confirmed JSONL sample when health changes before the waiter resumes', async () => {
+    const dir = await folder(), runtime = createRuntime({ worker: { timeoutMs: 3000 } });
+    const trace = join(dir, 'held-samples.json');
+    try {
+        const desktop = await runtime.createDesktop();
+        await desktop.registerPendingApp({ installationId: 'handoff', name: 'handoff',
+            command: ['python3', '-u', rawProbe, 'handoff'], config: { trace } });
+        const app = await desktop.openApp('handoff');
+        expect(await app.observe()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_UNAVAILABLE' } });
+        const host = (desktop as any).appManager.getManagedApp(app.appId).host;
+        expect(host.snapshotReceiver.core.store.inspect().activeHolds).toBe(0);
+        expect((await app.preview()).status).toBe('previewed');
+        expect(JSON.parse(await readFile(trace, 'utf8'))).toEqual([]);
+        const next = await app.observe();
+        expect(next.status).toBe('prepared');
+        if (next.status === 'prepared') next.candidate.discard();
+        expect((await app.preview()).status).toBe('previewed');
+        expect(JSON.parse(await readFile(trace, 'utf8'))).toEqual([]);
+    } finally {
+        expect((await runtime.beginClose().completion).resourcesReleased).toBe(true);
+        await rm(dir, { recursive: true, force: true });
+    }
+}, 15000);
+
+it.each([undefined, { maxViews: 7, maxRefs: 9, maxTools: 11, metadata: { maxNodes: 1024 },
+    observation: { maxCanonicalBytes: 32768 } }])('provides exactly the same effective projection limits to real Node and JSONL Apps (%j)', async projectionLimits => {
+    const dir = await folder(), runtime = createRuntime({ worker: { timeoutMs: 3000 } });
+    const sdk = new URL('../../../sdk/dist/index.js', import.meta.url).href;
+    const modulePath = join(dir, 'limits.mjs'), nodeTrace = join(dir, 'node.json'), pythonTrace = join(dir, 'python.json');
+    try {
+        await writeFile(modulePath, `
+import { createApp } from ${JSON.stringify(sdk)};
+import { writeFileSync } from 'node:fs';
+export default createApp({ app_name: 'limits_node', viewTypes: [], initialize(app) {
+    writeFileSync(app.launchConfig.trace, JSON.stringify(app.projectionLimits));
+    const result = app.publish(() => []);
+    if (!result.ok) throw result.cause ?? new Error(result.issue.message);
+} });`);
+        const desktop = await runtime.createDesktop();
+        const options = projectionLimits ? { projectionLimits: structuredClone(projectionLimits) } : {};
+        await desktop.installDynamicWorkerApp(modulePath, { name: 'limits_node', config: { trace: nodeTrace }, ...options });
+        await desktop.registerPendingApp({ installationId: 'limits_python', name: 'limits_python',
+            command: ['python3', '-u', rawProbe, 'record-limits'], config: { trace: pythonTrace }, ...options });
+        if (options.projectionLimits) {
+            options.projectionLimits.maxViews = 8;
+            options.projectionLimits.observation.maxCanonicalBytes = 16384;
+        }
+        await desktop.openApp('limits_python');
+        const python = JSON.parse(await readFile(pythonTrace, 'utf8'));
+        const node = JSON.parse(await readFile(nodeTrace, 'utf8'));
+        expect(python.config).toEqual({ trace: pythonTrace });
+        expect(Object.keys(node).sort()).toEqual(['maxRefs', 'maxTools', 'maxViews', 'metadata', 'observation']);
+        expect(python.extensions.projectionLimits).toEqual(node);
+        if (projectionLimits) expect(node).toMatchObject(projectionLimits);
+    } finally {
+        expect((await runtime.beginClose().completion).resourcesReleased).toBe(true);
+        await rm(dir, { recursive: true, force: true });
+    }
+}, 15000);
+
+it('retains the original JSONL sample across an interleaved push and both invocation refreshes, then clears 100 associations', async () => {
+    const dir = await folder(), runtime = createRuntime({ worker: { timeoutMs: 3000 } });
+    const probe = fileURLToPath(new URL('../../../tests/fixtures/external-app-behavior.py', import.meta.url));
+    const vectors = fileURLToPath(new URL('../../examples/app-protocol-v2-vectors.json', import.meta.url));
+    try {
+        const desktop = await runtime.createDesktop();
+        await desktop.registerPendingApp({ installationId: 'retained_python', name: 'files',
+            command: ['python3', '-u', probe, program, vectors, 'retained-race'], config: { folder: dir } });
+        const app = await desktop.openApp('retained_python');
+        let state = await observe(desktop, app);
+        expect(await call(app, state, 'open_file', { name: 'A.txt' }, 'open-a')).toMatchObject(succeeded);
+        state = await observe(desktop, app);
+        expect(await call(app, state, 'open_file', { name: 'B.txt' }, 'open-b')).toMatchObject(succeeded);
+        state = await observe(desktop, app);
+        const original = state.o.views.find(view => view.name === 'A.txt')!;
+        expect(original.content.value).toContain('original A');
+        const response = await call(app, state, 'inspect_text', { text: '$ref.' + app.appId + '.' + original.id + '.content' }, 'read-original', original.id);
+        expect(response).toMatchObject({ kind: 'receipt', receipt: { outcome: { status: 'succeeded',
+            value: { data: { text: 'original A', observed: 'original A', live: 'qualification refresh 2' } } } } });
+        state.turn.release();
+        for (let index = 0; index < 100; index++) {
+            const result = await app.observe();
+            expect(result.status).toBe('prepared');
+            if (result.status === 'prepared') result.candidate.discard();
+        }
+        expect((await app.preview()).status).toBe('previewed');
+        const log = await readFile(join(dir, 'retentions.jsonl'), 'utf8');
+        const samples = log.trim().split('\n').map(line => JSON.parse(line)).slice(-101);
+        expect(samples.filter(sample => sample.retain)).toHaveLength(100);
+        expect(samples.every(sample => sample.samples === 0)).toBe(true);
+    } finally {
+        expect((await runtime.beginClose().completion).resourcesReleased).toBe(true);
+        await rm(dir, { recursive: true, force: true });
+    }
+}, 15000);
+
+it.each(['wrong-protocol','missing-retained','init-failed','long-message','long-path','forged'] as const)('real raw startup %s preserves cause separately from cleanup',async mode=>{
     const runtime=createRuntime({worker:{timeoutMs:3000}});
     try{
         const desktop=await runtime.createDesktop();
@@ -132,6 +229,8 @@ it.each(['wrong-protocol','init-failed','long-message','long-path','forged'] as 
         expect(error).toMatchObject({code:'INSTALL_FAILED',closeReport:{resourcesReleased:true}});
         if(mode==='wrong-protocol'){
             expect(readRuntimeProtocolIssue(error)).toMatchObject({code:'PROTOCOL_UNSUPPORTED'});
+        }else if(mode==='missing-retained'){
+            expect(readRuntimeProtocolIssue(error)).toMatchObject({code:'CAPABILITY_REQUIRED',path:'$.capabilities'});
         }else{
             expect(readRuntimeProtocolIssue(error)).toBeUndefined();
             expect(error.cause).toMatchObject({code:mode==='forged'?'PROTOCOL_UNSUPPORTED':'APP_INIT_PROBE'});
@@ -281,7 +380,7 @@ it('joint public stdio directory retains a real Python closing owner and sends i
     });
     const call=async(method:string,params:object={})=>{const r=await request(method,params);if(r.error)throw Error(JSON.stringify(r.error));return r.result;};
     try{
-        await call('initialize',{protocol:'aotui-stdio',majorVersion:2,capabilities:{required:['command-apps','output-events']}});
+        await call('initialize',{protocol:'aotui-stdio',majorVersion:3,capabilities:{required:['command-apps','output-events']}});
         // The same real public wire distinguishes a Runtime handshake rejection
         // from an App-provided identical code and preserves cleanup alongside it.
         for(const mode of ['wrong-protocol','forged'] as const){
@@ -299,10 +398,11 @@ it('joint public stdio directory retains a real Python closing owner and sends i
         expect(observed.status).toBe('prepared');
         const presented=await call('presentTurn',{scopeId,apps:[{candidate:observed.candidate,views:observed.observation.views.map((v:any)=>({viewInstanceId:v.viewInstanceId,kind:'body'}))}],catalog:['operations'],capabilities:['open','close','closeView','inspectRef','collapse']});
         expect(presented.status).toBe('ready');
-        const adopted=await call('adoptTurn',{scopeId,presentation:presented.presentation});
+        const adopted=await call('adoptTurn',{scopeId,apps:presented.apps});
         expect(adopted.status).toBe('adopted');
         await call('discardScope',{scopeId});
-        const rawResult=await call('invokeNative',{turn:adopted.turn,name:operations.appId+'-directory-open_file',invocationId:'raw-open',input:{name:'A.txt'}});
+        const { observationId, toolId }=presented.tools.find((tool:any)=>tool.name===operations.appId+'-directory-open_file');
+        const rawResult=await call('invoke',{turn:adopted.turn,observationId,toolId,invocationId:'raw-open',input:{name:'A.txt'}});
         expect(rawResult).toMatchObject({kind:'receipt',receipt:{outcome:{status:'succeeded'}},locator:{appId:operations.appId,instanceId:operations.instanceId,observationId:observed.observation.observationId}});
         await call('releaseTurn',{turn:adopted.turn});
         expect(await call('closeApp',{appId:operations.appId,instanceId:operations.instanceId})).toMatchObject({resourcesReleased:true});

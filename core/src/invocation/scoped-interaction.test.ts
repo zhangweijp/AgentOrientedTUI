@@ -4,10 +4,10 @@ import { refKey } from '../snapshot/snapshot-support.js';
 import { canonicalJson, copyJson, utf8Size } from '../snapshot/json.js';
 import type { AppSnapshot, JsonValue, PreparedAppSnapshotDraft, SnapshotStoreOptions, ToolDescriptor } from '../snapshot/types.js';
 import { createViewOwnedTools } from '../tool/view-owned-tools.js';
-import { createAppInteraction } from './app-interaction.js';
+import { createAppInteraction, createHostedAppInteraction } from './app-interaction.js';
 import { normalizeInteractionLimits, RECEIPT_BYTES } from './interaction-limits.js';
 import * as wire from '../snapshot/json.js';
-import type { CancellationSignal, ExecutionBinding, ExecutionFact, InteractionLimitOverrides, InvocationContext, ReceiptMetadata, ReceiptQuery, InstanceInteraction, AppInvocation } from './app-interaction-types.js';
+import type { CancellationSignal, ExecutionBinding, ExecutionFact, InteractionLimitOverrides, InvocationContext, ReceiptMetadata, ReceiptQuery, InstanceInteraction, AppInvocation, ObservationSample } from './app-interaction-types.js';
 import type { Observation, ObservationGrant, ProjectionLimitOverrides } from './observation-types.js';
 import { compileToolParameters } from '../tool/tool-parameters.js';
 
@@ -299,7 +299,7 @@ function fixture(options: { withRef?: boolean; limits?: InteractionLimitOverride
         const result = core.committer.accept({ healthySince: 1,  schemaVersion: 9, ...context, producerSeq: seq, sourceEpoch: seq, capturedAt: time,
             views: owners.map(v => ({ toolBindings: v.toolBindings, id: v.viewId, viewInstanceId: v.viewInstanceId, type: 'File', name: v.viewId, region: 'dynamic',
                 content: { format: 'markdown-v1', value: 'content-secret-' + v.viewId } })), refs: refs(),
-            tools: Object.fromEntries(available.map(t => [t.id, t])), ...patch });
+            tools: Object.fromEntries(available.map(t => [t.id, t])), ...patch }, 'authoritative', seq === 1 ? tools.viewTypes() : undefined);
         expect(['published', 'unchanged']).toContain(result.status);
         if (result.status === 'rejected' || result.snapshot.schemaVersion !== 9) throw new Error('Expected a published Snapshot fixture'); return result.snapshot;
     }
@@ -556,7 +556,25 @@ describe('B2-T06: post-await original source and callable revalidation', () => {
         }
         expect(f.core.store.inspect().activeHolds).toBe(1); f.zero();
     });
-    it.each(['release', 'disable', 'remount', 'schema', 'identity', 'function', 'live', 'null', 'getter'] as const)('blocks %s after authorization without entering business', async change => {
+    it('executes the captured binding when the registered operation publishes a new callback', async () => {
+        const f = fixture({ withRef: true }), client = f.open(), observation = await f.observe(client);
+        const later = vi.fn(() => success('later'));
+        f.binding = { ...f.binding!, execute: later };
+        f.publish({ refs: f.refs({ version: 'S2' }) });
+        const authorized = deferred<void>(), proceed = deferred<boolean>();
+        f.controls.authorize = () => { authorized.resolve(); return proceed.promise; };
+        const operation = client.invoke(f.request(observation));
+        await authorized.promise;
+        f.binding = { ...f.binding!, execute: () => success('even later') };
+        f.publish({ refs: f.refs({ version: 'S3' }) });
+        proceed.resolve(true);
+        expect(receipt(await operation).outcome.status).toBe('succeeded');
+        expect(f.seen.execute?.effectiveInput.file).toEqual({ version: 'S1' });
+        expect(f.calls.handler).toBe(1);
+        expect(later).not.toHaveBeenCalled();
+        f.zero();
+    });
+    it.each(['release', 'disable', 'remount', 'schema', 'identity', 'live', 'null', 'getter'] as const)('blocks %s after authorization without entering business', async change => {
         const f = fixture(), client = f.open(), observation = await f.observe(client), gate = deferred<unknown>(), started = deferred<void>();
         f.controls.authorize = () => { started.resolve(); return gate.promise; };
         const pending = client.invoke(f.request(observation)); await started.promise;
@@ -568,7 +586,6 @@ describe('B2-T06: post-await original source and callable revalidation', () => {
             const changed = compileToolParameters({ type: 'object', properties: { x: { type: 'string' } } }); if (!changed.ok) throw new Error('Changed Tool schema must compile');
             f.publish({ tools: { [tool.id]: { ...tool, inputSchema: changed.contract.schema } } });
         } else if (change === 'identity') f.binding = { ...f.binding!, identity: {} };
-        else if (change === 'function') f.binding = { ...f.binding!, execute: () => success('must-not-run') };
         else if (change === 'live') f.controls.live = () => false;
         else if (change === 'null') f.binding = null;
         else if (change === 'getter') f.binding = { ...f.binding!, get execute() { throw new Error('secret'); } };
@@ -909,7 +926,7 @@ describe('B2-Q01: stopped and successor instance authority', () => {
             views: [{ toolBindings: mounted.toolBindings, id: mounted.viewId, viewInstanceId: mounted.viewInstanceId,
                 type: 'File', name: 'new', region: 'dynamic', content: { format: 'markdown-v1', value: 'new' } }],
             refs: {}, tools: { [tool.id]: tool },
-        }).status).toBe('published');
+        }, 'authoritative', next.viewTypes()).status).toBe('published');
         const observation = await f.observe(replacement);
         expect(code(await replacement.invoke(originalRequest))).toBe('OBSERVATION_UNAVAILABLE');
         expect(receipt(await replacement.invoke(f.request(observation, 'new'))).source?.instanceId).toBe('run-2');
@@ -949,5 +966,93 @@ it('B1 rejects an authorization waiter when the Receiver recovers identical cont
     const next = await f.observe(client);
     expect(receipt(await client.invoke(f.request(next, 'new-period'))).outcome.status).toBe('succeeded');
     expect(f.calls.handler).toBe(1);
+    f.zero();
+});
+
+it('captures different functions for observations sharing one deduplicated data snapshot', async () => {
+    const f = fixture(), old = await f.observe(f.authority);
+    const later = vi.fn(() => success('later'));
+    f.binding = { ...f.binding!, execute: later };
+    expect(f.publish()).toBe(f.source);
+    expect(receipt(await f.authority.invoke(f.request(old, 'old-binding'))).outcome.status).toBe('succeeded');
+    expect(f.calls.handler).toBe(1);
+    expect(later).not.toHaveBeenCalled();
+    const newObservation = await f.observe(f.authority);
+    expect(newObservation.source.snapshotId).toBe(old.source.snapshotId);
+    expect(receipt(await f.authority.invoke(f.request(newObservation, 'new-binding'))).outcome.status).toBe('succeeded');
+    expect(later).toHaveBeenCalledOnce();
+    f.zero();
+});
+
+it('rejects a trusted resolver that reenters publication while capturing the registered functions', async () => {
+    const f = fixture();
+    const client = createAppInteraction(f.store, { ...f.input, namespace: 'sync-reentry', now: f.now,
+        execution: { resolve: () => {
+            if (f.core.currentPublication()?.sourceEpoch === 1) expect(f.publish()).toBe(f.source);
+            return f.binding;
+        } } });
+    expect(await client.observe()).toMatchObject({ status: 'rejected', issue: { code: 'OBSERVATION_WINDOW_CHANGED' } });
+    expect(f.core.store.inspect().activeHolds).toBe(0);
+    expect((await client.observe()).status).toBe('observed');
+    client.close();
+    await client.whenClosed();
+    f.zero();
+});
+
+it('prevents a synchronously replaced local snapshot from pairing with a later resolver table', async () => {
+    const f = fixture();
+    const store = { ...f.store, acquire(id: string) {
+        const held = f.store.acquire(id);
+        if (id === f.source.id) f.publish({ refs: f.refs({ version: 'S2' }) });
+        return held;
+    } };
+    const client = createAppInteraction(store, { ...f.input, namespace: 'store-reentry', now: f.now });
+    expect(await client.observe()).toMatchObject({ status: 'rejected', issue: { code: 'OBSERVATION_WINDOW_CHANGED' } });
+    expect(f.core.store.inspect().activeHolds).toBe(0);
+    expect((await client.observe()).status).toBe('observed');
+    client.close();
+    await client.whenClosed();
+    f.zero();
+});
+
+it.each([false, true])('hands off the exact hosted sample across a normal update or a health break (%s)', async degraded => {
+    const f = fixture();
+    const held = f.core.store.acquire(f.source.id);
+    if (held.status !== 'acquired') throw Error(held.issue.code);
+    const ready = deferred<ObservationSample>(), release = vi.fn();
+    const { interaction: client } = createHostedAppInteraction(f.store, { appId: f.input.appId, instanceId: f.input.instanceId,
+        policy: f.input.policy, namespace: 'hosted-handoff', now: f.now,
+        sampleProjection: () => ready.promise });
+    const observation = client.observe();
+    expect(await client.observe()).toMatchObject({ status: 'rejected', issue: { code: 'OBSERVATION_CAPACITY' } });
+    ready.resolve({ status: 'sampled', hold: held.hold, execution: { resolve: () => f.binding },
+        retainExecution: () => () => {}, release });
+    if (degraded) f.core.lifecycle.invalidatePublication({ code: 'SNAPSHOT_UNAVAILABLE', message: 'Receiver fault' });
+    f.publish({ refs: f.refs({ version: 'S2' }) });
+    const result = await observation;
+    if (degraded) {
+        expect(result).toMatchObject({ status: 'rejected', issue: { code: 'OBSERVATION_WINDOW_CHANGED' } });
+        expect(release).toHaveBeenCalledOnce();
+        expect(f.core.store.inspect().activeHolds).toBe(0);
+    } else {
+        expect(result).toMatchObject({ status: 'observed', observation: { source: { snapshotId: f.source.id } } });
+        expect(release).not.toHaveBeenCalled();
+    }
+    client.close();
+    await client.whenClosed();
+    expect(release).toHaveBeenCalledOnce();
+    f.zero();
+});
+
+it('requires exactly one configured source of original execution bindings', () => {
+    const f = fixture();
+    const { execution, ...options } = f.input;
+    const config = { ...options, namespace: 'choose-execution', now: f.now };
+    const sampleProjection = async () => ({ status: 'rejected', issue: { code: 'SNAPSHOT_UNAVAILABLE', message: 'No frame' } } as const);
+    expect(() => createHostedAppInteraction(f.store, config as never)).toThrow('Invalid App interaction configuration');
+    expect(() => createHostedAppInteraction(f.store, { ...config, execution, sampleProjection } as never))
+        .toThrow('Invalid App interaction configuration');
+    expect(() => createAppInteraction(f.store, { ...config, execution: { ...execution, retain: () => {} } } as never))
+        .toThrow('Invalid App interaction configuration');
     f.zero();
 });

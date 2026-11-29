@@ -109,7 +109,7 @@ function fixture(options: { views?: number; refs?: number; tools?: number; conte
             tools: Object.fromEntries(available.map(t => [t.id, t])), ...patch };
     }
     function publish(patch: Partial<PreparedAppSnapshotDraft> = {}): AppSnapshot {
-        const result = core.committer.accept(draft(patch));
+        const result = core.committer.accept(draft(patch), 'authoritative', core.store.inspect().currentSnapshots ? undefined : [{ name: 'File', multiplicity: 'multiple' }]);
         expect(result.status).toBe('published');
         if (result.status !== 'published' || result.snapshot.schemaVersion !== 9) throw new Error('Expected a published Snapshot fixture');
         return result.snapshot;
@@ -529,7 +529,7 @@ describe('Observation data limits', () => {
         const initial = f.draft();
         const views = [initial.views[0]!, { ...initial.views[1]!, toolBindings: [] }];
         const draft = { ...initial, views };
-        const published = f.core.committer.accept(draft);
+        const published = f.core.committer.accept(draft, 'authoritative', [{ name: 'File', multiplicity: 'multiple' }]);
         if (published.status !== 'published') throw Error('Expected a published reference frame');
         const observation = f.observe(f.grant(published.snapshot));
         expect(observation.tools[0]?.eligibleViewIds).toEqual(['v_1']);
@@ -778,49 +778,45 @@ describe('MOD-01 activeViews window eligibility', () => {
 });
 
 
-it('B4-T01 validates the whole original grant before applying per-observation Tool exclusions', () => {
+it('rejects invalid complete policy grants before any Tool selection', () => {
     const f = fixture({views:2,tools:2,refs:2});
     const full = f.grant(), old = f.observe(full);
     const [first, second] = full.toolIds;
     const unknown = JSON.stringify(['app','File','unknown']);
-    const capture = f.registry.captureOptions({excludeToolIds:[first,unknown]});
-    expect(capture.status).toBe('ready');
-    if(capture.status!=='ready')throw Error(capture.issue.code);
-    for(const invalid of [
+    for (const invalid of [
         {...full,toolIds:[first,first,second]},
         {...full,toolIds:[first,unknown]},
         {...full,refs:[...full.refs,{...full.refs[0],consumers:[{appId:'broken-id'}]}]},
         {...full,closeViews:[{viewId:'v_1',viewInstanceId:'fake'}]},
     ]) {
-        const token=f.begin();
-        expect(f.registry.complete(token.reservation,invalid,undefined,capture.options))
+        const token = f.begin();
+        expect(f.registry.complete(token.reservation, invalid))
             .toMatchObject({status:'rejected',issue:{code:'OBSERVATION_PROJECTION_INVALID'}});
         expect(f.registry.resolveTool(key(old)).status).toBe('found');
     }
-    const token=f.begin(), next=f.registry.complete(token.reservation,full,undefined,capture.options);
-    expect(next.status).toBe('observed');if(next.status!=='observed')throw Error(next.issue.code);
-    expect(next.observation.refs).toEqual(old.refs);
-    expect(next.observation.views).toEqual(old.views);
-    expect(next.observation.tools.map(t=>t.id)).toEqual([second]);
-    expect(f.registry.resolveTool(key(old)).status).toBe('found');
-    expect(f.registry.adoptObservation(next.observation.observationId)).toEqual({status:'adopted'});
-    expect(f.registry.resolveTool({observationId:next.observation.observationId,toolId:first!,viewId:'v_1'}).status).not.toBe('found');
-    expect(f.registry.resolveTool(key(next.observation)).status).toBe('found');
     zero(f);
 });
-it('B4-T01 exact options diagnostics and immutable capture', () => {
-    const f=fixture({views:1,refs:0,tools:1,limits:{maxTools:2}});
-    const id=f.grant().toolIds[0]!, cases=[
-        [{unknown:true},'$.unknown'],
-        [{excludeToolIds:[id,id]},'$.excludeToolIds[1]'],
-        [{excludeToolIds:[1]},'$.excludeToolIds[0]'],
-        [{excludeToolIds:['not a canonical ID']},'$.excludeToolIds[0]'],
-        [{excludeToolIds:[id,id,id]},'$.excludeToolIds'],
-        [{excludeToolIds:undefined},'$.excludeToolIds'],
-    ] as const;
-    for(const [input,path] of cases)expect(f.registry.captureOptions(input)).toMatchObject({status:'rejected',issue:{code:'OBSERVATION_INVALID',path}});
-    const ids=[id], result=f.registry.captureOptions({excludeToolIds:ids}); ids[0]='mutated';
-    expect(result).toEqual({status:'ready',options:{excludeToolIds:[id]}});
-    if(result.status==='ready')expect(Object.isFrozen(result.options.excludeToolIds)).toBe(true);
-    zero(f);
+
+it('03.2 validates original grants against selected mounts and fixes a copied, order-independent Tool set', () => {
+    const f = fixture({views:2, tools:3, refs:0, ready:false});
+    const draft = f.draft();
+    const [a,b,hidden] = Object.keys(draft.tools);
+    const snapshot = f.publish({ ...draft, views: draft.views.map((view,i) =>
+        i ? view : {...view, toolBindings:view.toolBindings.filter(binding=>binding.toolId !== b)}) });
+    const obs = f.observe({ ...f.grant(snapshot), toolIds:[a!,b!] }, false);
+    const {observationId} = obs;
+    const windows = {activeViews:[{viewId:'v_1',viewInstanceId:snapshot.views[0]!.viewInstanceId}]};
+    const {registry} = f;
+    expect(registry.adoptObservation(observationId,windows,[b])).toMatchObject({status:'rejected',issue:{path:'$.toolIds[0]'}});
+    expect(registry.adoptObservation(observationId,undefined,[hidden])).toMatchObject({status:'rejected'});
+    const ids=[b!,a!];
+    expect(registry.adoptObservation(observationId,undefined,ids).status).toBe('adopted');
+    ids.length=0;
+    expect(registry.adoptObservation(observationId,undefined,[a,b]).status).toBe('adopted');
+    expect(registry.adoptObservation(observationId,undefined,[]).status).toBe('rejected');
+    expect(registry.resolveTool({observationId,toolId:b!,viewId:'v_1'}).status).toBe('rejected');
+    expect(registry.resolveTool({observationId,toolId:b!,viewId:'v_2'}).status).toBe('found');
+    expect(obs.tools.map(tool=>tool.id)).toEqual([a,b]);
+    registry.releaseObservation(observationId);
+    expect(f.core.store.inspect().activeHolds).toBe(0);
 });

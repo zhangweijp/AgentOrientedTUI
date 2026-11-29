@@ -36,7 +36,7 @@ function fixture(limits: InteractionLimitOverrides = {}) {
         plan.accept(); seq++;
         const result = snapshots.committer.accept({ ...id, healthySince:1,schemaVersion:SNAPSHOT_SCHEMA_VERSION,sourceEpoch:seq,producerSeq:seq,capturedAt:time,
             views:plan.instances.map(v=>({id:v.viewId,viewInstanceId:v.viewInstanceId,type:'Detail',name:'Detail',region:'dynamic',content:{format:'markdown-v1',value:key},
-                toolBindings:v.toolBindings,closeActivationId:v.closeActivationId!})),refs:{},tools:Object.fromEntries(plan.tools.map(t=>[t.id,t]))});
+                toolBindings:v.toolBindings,closeActivationId:v.closeActivationId!})),refs:{},tools:Object.fromEntries(plan.tools.map(t=>[t.id,t]))}, 'authoritative', seq === 1 ? registry.viewTypes() : undefined);
         if(result.status === 'rejected') throw Error(result.issue.code);
     }
     publish();

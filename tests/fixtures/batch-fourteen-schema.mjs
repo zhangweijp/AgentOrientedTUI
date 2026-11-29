@@ -118,9 +118,9 @@ export async function exerciseCinema(turn, manifest, cinemaClient, captured) {
     assert.ok(westId);
     assert.equal(first.tools['cinema-Desk-lookup_at'].parameters.required[0], 'view_id');
     const declaration = consoleDeclaration(first.body);
-    assert.match(declaration, /"cinema-Hall-lookup"\(args: .*readonly \[string, number(?: \| AppRefAddress)?\]/);
+    assert.match(declaration, /"cinema-Hall-lookup"\(args: .*readonly \[string, number(?: \| string)?\]/);
     assert.match(declaration, /"cinema-Desk-lookup_at"\(args: .*\bview_id: string/);
-    assert.match(declaration, /"cinema-Hall-selection"\(args: .*AppRefAddress/);
+    assert.match(declaration, /"cinema-Hall-selection"\(args: .*readonly seat: string/);
     codes.declaration = declaration;
 
     const snapshot = await compare('seat-original-ref', [native('old-ref', address)], async () => {

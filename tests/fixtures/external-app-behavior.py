@@ -33,8 +33,12 @@ def append(folder, name, value):
 class ProbeConnection(files.Connection):
     edit_id = None
     folder = None
+    sample_packets = None
 
     def send(self, message):
+        if self.sample_packets is not None:
+            self.sample_packets.append(message)
+            return
         if message.get("id") == self.edit_id and message.get("status") == "tool":
             if scenario == "hold-receipt":
                 (self.folder / "withholding").touch()
@@ -63,6 +67,8 @@ class ProbeApp(files.FilesApp):
         super().__init__(connection, request)
         self.connection.folder = self.folder
         self.disable_b_edit = False
+        self.raced = False
+        self.authority_refreshes = 0
         append(self.folder, "launches", {"pid": os.getpid(), "instanceId": self.instance_id,
                                          "capabilities": self.capabilities, "argv": sys.argv})
         if scenario == "optional-attention" and "attention" in self.capabilities:
@@ -95,6 +101,34 @@ class ProbeApp(files.FilesApp):
     def refresh(self):
         self.change("change-at-refresh")
 
+    def sample(self, request):
+        if scenario != "retained-race":
+            return super().sample(request)
+        retain = request["retain"]
+        append(self.folder, "retentions", {"retain": retain, "samples": len(self.samples)})
+        can_race = not retain and self.raced and request.get("known") == self.publication
+        if can_race:
+            self.connection.sample_packets = []
+        result = super().sample(request)
+        if retain and not self.raced and set(self.files) == {"A.txt", "B.txt"}:
+            self.raced = True
+            self.publish({**self.files, "A.txt": files.replace(self.files["A.txt"], text="published after sample")})
+        if can_race:
+            self.authority_refreshes += 1
+            self.sampling_request = None
+            self.publish({**self.files, "A.txt": files.replace(self.files["A.txt"], text=f"qualification refresh {self.authority_refreshes}")})
+            packets, self.connection.sample_packets = self.connection.sample_packets, None
+            assert [packet["type"] for packet in packets] == ["projectionCurrent", "publish"], packets
+            self.connection.stdout.write("".join(json.dumps(packet) + "\n" for packet in packets).encode("utf-8"))
+            self.connection.stdout.flush()
+        return result
+
+    def perform(self, name, page, inputs):
+        result = super().perform(name, page, inputs)
+        if scenario == "retained-race" and name == "inspect_text":
+            result["data"].update(observed=page.text, live=self.files[page.name].text)
+        return result
+
     def invoke(self, request):
         if request["tool"]["name"] == "edit":
             self.connection.edit_id = request["id"]
@@ -116,5 +150,5 @@ class ProbeApp(files.FilesApp):
 
 files.run(ProbeApp, ProbeConnection(), major=vectors["incompatibleMajor"] if scenario == "wrong-major" else vectors["hello"]["major"],
           protocol="aotui-stdio" if scenario == "wrong-identity" else vectors["hello"]["protocol"],
-          capabilities=("attention", vectors["unknownOptional"]),
-          requires=(vectors["unknownRequired"],) if scenario == "missing-capability" else ())
+          capabilities=("attention", files.RETAINED_OBSERVATION, vectors["unknownOptional"]),
+          requires=(vectors["unknownRequired"],) if scenario == "missing-capability" else (files.RETAINED_OBSERVATION,))

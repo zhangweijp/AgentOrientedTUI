@@ -178,10 +178,10 @@ export async function refStrategy(folder, strategy, explicit = false) {
         for (const field of ['mode', 'exact']) {
             assert.equal(Check(schema(field), localMode), true);
             assert.equal(Check(schema(field), 'fast'), true);
-            assert.equal(Check(schema(field), 'turbo'), false);
+            assert.equal(Check(schema(field), 'turbo'), true);
         }
         assert.equal(Check(schema('mode'), 'accurate'), true);
-        assert.equal(Check(schema('exact'), 'accurate'), false);
+        assert.equal(Check(schema('exact'), 'accurate'), true);
 
         const facts = {};
         facts.whole = { path: 'one native address', extraTools: 0, edit: await expectWrite('send whole address', 'to', whole, emails) };
