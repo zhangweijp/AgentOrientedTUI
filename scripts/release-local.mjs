@@ -95,8 +95,8 @@ function inventory(folder, ignoredRoot) {
     return entries;
 }
 
-function recordInventory(folder, file) {
-    const entries = inventory(folder);
+function recordInventory(folder, file, ignoredRoot) {
+    const entries = inventory(folder, ignoredRoot);
     json(file, entries);
     return { file: relative(file), sha256: hashFile(file), count: Object.keys(entries).length };
 }
@@ -178,7 +178,18 @@ function build(name) {
                     if (typeof spec === 'string') assert.doesNotMatch(spec, /^(?:file:|link:|workspace:|[./])/);
                 }
             }
-            const payload = recordInventory(extracted, path.join(target, 'payload.json'));
+            const payload = recordInventory(extracted, path.join(target, 'payload.json'), 'node_modules');
+            let typebox;
+            if (pkg === 'core') {
+                assert.deepEqual(metadata.bundleDependencies, ['typebox']);
+                const bundle = path.join(extracted, 'node_modules/typebox');
+                assert.equal(packageJson(bundle).version, metadata.dependencies.typebox);
+                assert.ok(fs.existsSync(path.join(bundle, 'license')));
+                typebox = recordInventory(bundle, path.join(target, 'typebox.json'));
+                const files = read(path.join(out, payload.file));
+                for (const file of ['REF-ADDRESS.md', 'src/tool/ref-conformance-vectors.json', 'src/tool/schema-contract-vectors.json'])
+                    assert.ok(Object.hasOwn(files, file), 'Missing Core contract asset ' + file);
+            }
             if (pkg === 'runtime') {
                 assert.deepEqual(metadata.bin, { 'aotui-stdio': 'dist/stdio.js' });
                 const files = read(path.join(out, payload.file));
@@ -187,7 +198,8 @@ function build(name) {
                 assert.ok(!Object.keys(files).some(file => /^dist\/cli(?:\/|[.-])/.test(file)));
             }
             built[pkg] = { name: metadata.name, version: metadata.version, tar: relative(tar), sha256: hashFile(tar), payload, compiler: tsc,
-                dependencies: metadata.dependencies, peerDependencies: metadata.peerDependencies, optionalDependencies: metadata.optionalDependencies };
+                dependencies: metadata.dependencies, peerDependencies: metadata.peerDependencies, optionalDependencies: metadata.optionalDependencies,
+                ...(typebox ? { typebox } : {}) };
         }, failed && `Requires ${name}-${failed}`);
     }
 }
@@ -196,6 +208,7 @@ function selectArtifacts() {
     const a = evidence.builds['build-a'];
     const b = evidence.builds['build-b'];
     assert.equal(a.core.dependencies.typebox, '1.4.3');
+    assert.equal(a.core.typebox.sha256, b.core.typebox.sha256, 'Bundled TypeBox differs across independent builds');
     for (const pkg of ['sdk', 'runtime', 'agent-driver-adapter']) assert.equal(a[pkg].dependencies[a.core.name], a.core.version);
     assert.deepEqual(a.sdk.dependencies, { [a.core.name]: a.core.version });
     assert.equal(a.sdk.peerDependencies, undefined);
@@ -287,6 +300,8 @@ function verifyResolution(label, folder, profile) {
         const parent = parents[id];
         result.entries[id] = realpathSync(fileURLToPath(import.meta.resolve(name, parent ? pathToFileURL(parent).href : undefined)));
       }
+      const core = result.entries.core ?? result.entries.sdkCore;
+      result.entries.coreTypebox = realpathSync(fileURLToPath(import.meta.resolve('typebox/schema', pathToFileURL(core).href)));
       for (const name of forbidden) {
         try { import.meta.resolve(name); }
         catch (error) { if (error.code === 'ERR_MODULE_NOT_FOUND') { result.absent.push(name); continue; } throw error; }
@@ -309,6 +324,39 @@ function verifyResolution(label, folder, profile) {
         JSON.stringify([parents, entries, forbidden])], consumerEnvironment(folder)));
     for (const value of Object.values(resolution.entries)) assert.ok(inside(modules, value), `Resolution escaped consumer: ${value}`);
     const expectedCore = read(path.join(out, evidence.packages.core.payload.file));
+    const coreRoot = path.dirname(path.dirname(resolution.entries.core ?? resolution.entries.sdkCore));
+    const typeboxRoot = path.join(coreRoot, 'node_modules/typebox');
+    assert.ok(inside(typeboxRoot, resolution.entries.coreTypebox), 'Core did not resolve its bundled TypeBox');
+    assert.deepEqual(inventory(typeboxRoot), read(path.join(out, evidence.packages.core.typebox.file)),
+        'Installed TypeBox differs from the selected bundle');
+    if (host) {
+        const authorTypeBox = fs.realpathSync(path.join(modules, 'typebox'));
+        assert.notEqual(authorTypeBox, typeboxRoot, 'The Host author dependency must remain independent of the Core bundle');
+    }
+    const verifyLength = `
+      import assert from 'node:assert/strict';
+      import { pathToFileURL } from 'node:url';
+      const [corePath, typeboxPath] = process.argv.slice(1).map(file => pathToFileURL(file).href);
+      const { compileToolParameters, compileValueSchema } = await import(corePath);
+      const { Check, Compile } = await import(typeboxPath);
+      for (const minLength of [0, 1, 2, 2 ** 30 - 1, 2 ** 30, 2 ** 31, 2 ** 32]) {
+        const schema = { type: 'string', minLength };
+        const compiled = Compile(schema);
+        const ref = compileValueSchema(schema);
+        const tool = compileToolParameters({ type: 'object', properties: { text: schema }, required: ['text'] });
+        assert.ok(ref.ok && tool.ok);
+        for (const value of ['', 'a', '😀', 'a\\u0301']) {
+          const expected = [...value].length >= minLength;
+          assert.equal(Check(schema, value), expected);
+          assert.equal(compiled.Check(value), expected);
+          assert.equal(ref.validate(value) === undefined, expected);
+          assert.equal(tool.contract.validateResolvedInput({ text: value }).ok, expected);
+        }
+      }
+      console.log('28 length cases passed through both Core validators and both TypeBox paths');
+    `;
+    run(`${label}-typebox-length`, folder, process.execPath, ['--input-type=module', '--eval', verifyLength,
+        resolution.entries.core ?? resolution.entries.sdkCore, resolution.entries.coreTypebox], consumerEnvironment(folder));
     for (const name of ['sdkCore', 'runtimeCore']) {
         if (!resolution.entries[name]) continue;
         const root = path.dirname(path.dirname(resolution.entries[name]));

@@ -18,18 +18,20 @@
       "types": "./dist/host.d.ts",
       "import": "./dist/host.js"
     },
-    "./schema-contract-vectors.json": "./src/tool/schema-contract-vectors.json"
+    "./schema-contract-vectors.json": "./src/tool/schema-contract-vectors.json",
+    "./ref-conformance-vectors.json": "./src/tool/ref-conformance-vectors.json"
   },
   "scripts": {
-    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc",
+    "build": "node scripts/verify-typebox.mjs && node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc",
     "test": "vitest",
     "test:run": "vitest run",
     "prepack": "npm run build 1>&2"
   },
-  "files": ["dist", "examples/public-core.ts", "src/tool/schema-contract-vectors.json"],
+  "files": ["dist", "examples/public-core.ts", "patches/typebox-1.4.3.patch", "REF-ADDRESS.md", "src/tool/schema-contract-vectors.json", "src/tool/ref-conformance-vectors.json"],
   "license": "Apache-2.0",
   "publishConfig": { "access": "public" },
   "dependencies": { "acorn": "8.19.0", "typebox": "1.4.3" },
+  "bundleDependencies": ["typebox"],
   "devDependencies": {
     "typescript": "7.0.2",
     "vitest": "^4.1.12"
@@ -38,6 +40,9 @@
     "overrides": {
       "picomatch@4.0.3": "4.0.4",
       "rollup": "^4.60.1"
+    },
+    "patchedDependencies": {
+      "typebox@1.4.3": "patches/typebox-1.4.3.patch"
     }
   }
 }

@@ -1,5 +1,7 @@
 {
   "toolSchemas": [
+    {"name": "lower-string-limit-1073741823", "schema": {"type": "object", "properties": {"label": {"type": "string", "minLength": 1073741823}}, "required": ["label"], "additionalProperties": false}, "expect": "valid", "validInputs": [], "invalidInputs": [{"label": ""}, {"label": "😀"}]},
+    {"name": "lower-string-limit-1073741824", "schema": {"type": "object", "properties": {"label": {"type": "string", "minLength": 1073741824}}, "required": ["label"], "additionalProperties": false}, "expect": "valid", "validInputs": [], "invalidInputs": [{"label": ""}, {"label": "😀"}]},
     {
       "name": "unconstrained-empty-field",
       "schema": { "type": "object", "properties": { "any": {} }, "required": ["any"], "additionalProperties": false },
@@ -175,6 +177,10 @@
     }
   ],
   "valueSchemas": [
+    {"name": "lower-string-limit-1073741823", "schema": {"type": "string", "minLength": 1073741823}, "expect": "valid", "validValues": [], "invalidValues": ["", "😀"]},
+    {"name": "lower-string-limit-1073741824", "schema": {"type": "string", "minLength": 1073741824}, "expect": "valid", "validValues": [], "invalidValues": ["", "😀"]},
+    {"name": "empty-default-below-large-minimum", "schema": {"type": "string", "minLength": 1073741824, "default": ""}, "expect": "invalid", "issuePath": "$.default"},
+    {"name": "length-counts-unicode-code-points", "schema": {"type": "string", "minLength": 2}, "expect": "valid", "validValues": ["á"], "invalidValues": ["😀"]},
     {
       "name": "unconstrained-empty-value",
       "schema": {},
