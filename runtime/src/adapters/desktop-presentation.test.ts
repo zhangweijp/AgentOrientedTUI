@@ -43,7 +43,7 @@ describe('shared Desktop projection', () => {
         expect(hinted.views[0]?.content).not.toMatch(/original|Available references|input tokens/);
         expect(hinted.views[1]?.content).toContain('Collapsed · Agent note\n\nKeep&#13;&amp;&lt;this&gt;');
         expect(hinted.refs).toEqual([]);
-        expect(hinted.appSelections).toEqual([{appId:'notes',observationId:'notes-observation',
+        expect(hinted.appSelections).toEqual([{appId:'notes',observationId:'notes-observation',toolIds:[],
             windows:{activeViews:[],closeViews:[{viewId:'a',viewInstanceId:'mount-a'},{viewId:'b',viewInstanceId:'mount-b'}]}}]);
         expect(hinted.tools.map(tool => tool.name)).toEqual([
             'system-open_app', 'system-close_app', 'system-collapse_view', 'system-expand_view', 'system-close_view',
@@ -54,6 +54,7 @@ describe('shared Desktop projection', () => {
             status: 'rejected', issue: { code: 'TOOL_UNAVAILABLE' },
         });
         const restored = project('body');
+        expect(restored.appSelections[0]?.toolIds).toEqual(['write']);
         expect(restored.views[0]?.content).toContain('A&#13;\n&lt;original&gt;\n\nAvailable references\n- public $ref.notes.a.number');
         expect(restored.appSelections[0]?.windows.activeViews).toEqual([{ viewId: 'a', viewInstanceId: 'mount-a' }]);
         expect(restored.tools.map(tool => tool.name)).toContain(DESKTOP_TOOL_NAMES.inspectRef);
@@ -129,7 +130,7 @@ it('keeps canonical Schema and original route across Ref shape, scope and receiv
     }
 });
 
-it('rejects the whole affected App plan, not just the display list, for a standard compiler error', () => {
+it('03.2 preserves both Apps and filters the incompatible original Tool route', () => {
     const bad = appFixture('bad'), good = appFixture('good');
     const invalid = { ...bad.observation, tools: [...bad.observation.tools, {
         ...bad.observation.tools[0]!, id: 'exact-bad-tool-id', name: 'bad',
@@ -143,10 +144,10 @@ it('rejects the whole affected App plan, not just the display list, for a standa
         code: 'MODEL_TOOL_SCHEMA_UNSUPPORTED', toolId: 'exact-bad-tool-id', path: '$.properties.choice.anyOf',
         message: expect.stringContaining('bad-File-bad'),
     } })]);
-    expect(projection.appSelections.map(value => value.appId)).toEqual(['good']);
-    expect(projection.views.map(value => value.appId)).toEqual(['good', 'good']);
-    expect(projection.refs.map(value => value.source.appId)).toEqual(['good']);
-    expect(projection.tools.map(value => value.name)).toEqual(['good-File-write', 'system-open_app', 'system-close_app']);
+    expect(projection.appSelections.map(({ appId, toolIds }) => [appId, toolIds])).toEqual([['bad', ['write']], ['good', ['write']]]);
+    expect(projection.views.map(value => value.appId)).toEqual(['bad', 'bad', 'good', 'good']);
+    expect(projection.refs.map(value => value.source.appId)).toEqual(['bad', 'good']);
+    expect(projection.tools.map(value => value.name)).toEqual(['bad-File-write', 'good-File-write', 'system-open_app', 'system-close_app']);
     expect(bad.app.status).toBe('running');
 });
 
@@ -173,7 +174,7 @@ it('keeps only the final original close grants in routes, directory and close-on
     const projected=projectDesktop(input);
     expect(projected.closeRoutes).toEqual(['a','b'].map(viewId=>({appId:'yes',instanceId:'yes-instance',
         observationId:'yes-observation',viewId,viewInstanceId:'mount-'+viewId})));
-    expect(projected.appSelections).toEqual([{appId:'yes',observationId:'yes-observation',windows:{
+    expect(projected.appSelections).toEqual([{appId:'yes',observationId:'yes-observation',toolIds:[],windows:{
         activeViews:[],closeViews:[{viewId:'a',viewInstanceId:'mount-a'},{viewId:'b',viewInstanceId:'mount-b'}]}}]);
     expect(projected.desktop.match(/view_id: a \[open; close\]/g)).toHaveLength(1);
     expect(projected.views).toEqual([]);
@@ -182,15 +183,14 @@ it('keeps only the final original close grants in routes, directory and close-on
     expect(filtered.desktop).not.toMatch(/\[open; close\]|\[collapsed; close\]/);
     const bad={...yes.observation,tools:yes.observation.tools.map(t=>({...t,name:'bad-tool-name'}))};
     const broken=projectDesktop({...input,apps:[{observation:bad}],compact:false});
-    expect(broken.issues).toHaveLength(1);expect(broken.views).toEqual([]);expect(broken.refs).toEqual([]);
-    expect(broken.status).toBe('reprepare');
-    expect(broken.exclusions).toEqual([{appId:'yes',excludeToolIds:['write']}]);
-    expect(broken.closeRoutes).toEqual([]);
-    expect(broken.appSelections).toEqual([]);
-    const narrowed = projectDesktop({...input,apps:[{observation:{...bad,tools:[]}}],compact:false});
-    expect(narrowed.status).toBe('ready');
-    expect(narrowed.closeRoutes).toEqual(projected.closeRoutes);
-    expect(narrowed.appSelections[0]!.windows.closeViews).toEqual(projected.appSelections[0]!.windows.closeViews);
+    expect(broken.status).toBe('ready');
+    expect(broken.issues[0]?.issue.toolId).toBe('write');
+    expect(broken.views).toHaveLength(2);
+    expect(broken.refs).toHaveLength(1);
+    expect(broken.closeRoutes).toEqual(projected.closeRoutes);
+    expect(broken.appSelections[0]?.toolIds).toEqual([]);
+    expect(broken.appSelections[0]?.windows.activeViews).toHaveLength(2);
+    expect(broken.appSelections[0]?.windows.closeViews).toEqual(projected.appSelections[0]?.windows.closeViews);
 });
 
 it('B4-T04 required system controls cannot disappear and optional close/inspect removes its exact qualification',()=>{

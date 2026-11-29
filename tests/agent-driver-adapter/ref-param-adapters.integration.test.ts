@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { AgentDriverV2 } from '@aotui/agent-driver-v2';
 import { fixtureProvider } from '../fixtures/batch-two-support.mjs';
-import type { ActiveTurn, ObservationCandidate, ObservationOptions } from '@aotui/runtime';
+import type { ActiveTurn, ObservationCandidate } from '@aotui/runtime';
 import { compileToolParameters } from '@aotui/core';
 import { createRuntime } from '@aotui/runtime';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
@@ -461,137 +461,213 @@ export default createApp({ app_name: 'compiler_fault', viewTypes: [Invalid], ini
     }
 }, 15_000);
 
-it.each([{budget:false,mode:'ok'},{budget:true,mode:'ok'},{budget:true,mode:'second'},{budget:false,mode:'xml'},{budget:false,mode:'occupied'},{budget:false,mode:'after'}])('B4-T02/03/05/06 actual final request and narrow adopted grant ($budget / $mode)', async ({budget,mode}) => {
-    const folder=await mkdtemp(join(tmpdir(),'b4-narrow-'));
-    const runtime=createRuntime({worker:{timeoutMs:5000}});
-    const provider=await fixtureProvider({captureRaw:true});
-    let source:SemanticAOTUIDrivenSource|undefined, driver:AgentDriverV2|undefined;
-    const sdk=pathToFileURL(resolve('sdk/dist/index.js')).href;
-    try{
-        const entry=join(folder,'app.mjs');
-        await writeFile(entry,`
+it.each(['content', 'filtered', 'all-filtered', 'budget-hint', 'v2-xml', 'v1-xml', 'revoke-tool', 'revoke-ref', 'close-view', 'unreceived-revocation'])(
+    '03.2 sends and adopts a selection from one Worker observation (%s)', async mode => {
+    const folder = await mkdtemp(join(tmpdir(), 'aotui-selection-'));
+    const runtime = createRuntime({ worker: { timeoutMs: 5000 } });
+    const provider = await fixtureProvider({ captureRaw: true });
+    let source: SemanticAOTUIDrivenSource | undefined, driver: AgentDriverV2 | undefined;
+    try {
+        const sdk = pathToFileURL(resolve('sdk/dist/index.js')).href;
+        const entry = join(folder, 'app.mjs');
+        await writeFile(entry, `
 import {createApp,createView,defineViewType,ref} from ${JSON.stringify(sdk)};
-const empty={type:'object',properties:{}};
-const D=defineViewType()({name:'Detail',multiplicity:'single',region:'dynamic',tools:{
- advance:{description:'Advance original data',inputSchema:empty,execute:({context})=>context.advance()},
- read:{description:'Read a number',inputSchema:{type:'object',properties:{number:{type:'integer'}},required:['number']},execute:({input})=>({success:true,data:input})},
- revise:{description:'Unsupported model compiler',inputSchema:{type:'object',properties:{choice:{type:'array',items:{type:'string'},anyOf:[{const:['fast']}]}},required:['choice']},execute:()=>{throw Error('must not dispatch revise')}},
- late:{description:'New unsupported declaration after narrow',enabled:({isLate})=>isLate(),inputSchema:{type:'object',properties:{choice:{type:'array',items:{type:'string'},anyOf:[{const:['late']}]}},required:['choice']},execute:()=>{throw Error('must not dispatch late')}},
- echo:{description:'Echo JSON data',inputSchema:{type:'object',properties:{value:{type:'string'}},required:['value']},execute:({input})=>({success:true,data:input})},
- another:{description:'Second unsupported declaration',inputSchema:{type:'object',properties:{choice:{type:'array',items:{type:'string'},anyOf:[{const:['slow']}]}},required:['choice']},execute:()=>{throw Error('must not dispatch another')}}
-},onClose:{execute:()=>({success:true,data:{removed:false}})}});
-const page=createView(D,{id:'detail',region:'dynamic'});
-export default createApp({app_name:'narrow',viewTypes:[D],initialize({publish}){
- let version=1;const context={isLate(){return ${JSON.stringify(mode==='second')}&&version===2;},advance(){version++;show();return {success:true,data:{version}};}};
- function show(){publish(()=>[page.frame({body:'version-'+version+(${JSON.stringify(mode==='xml')}&&version===2?'\\0':''),context,refs:[ref('value',version,{scope:'public',refType:'Number',schema:{type:'integer'}})]})]);}show();
+const mode = ${JSON.stringify(mode)};
+const empty = {type:'object',properties:{}};
+const numeric = {type:'object',properties:{number:{type:'integer'}},required:['number']};
+const unsupported = {type:'object',properties:{choice:{type:'array',items:{type:'string'},anyOf:[{const:['fast']}]}},required:['choice']};
+const detail = defineViewType()({name:'Detail',multiplicity:'single',region:'dynamic',tools:{
+    advance:{description:'Advance',inputSchema:mode==='all-filtered'?unsupported:empty,execute:({context})=>context.advance()},
+    read:{description:'Read a number',inputSchema:mode==='all-filtered'?unsupported:numeric,
+        enabled:({version})=>!['revoke-tool','unreceived-revocation'].includes(mode)||version===1,execute:({input})=>({success:true,data:input})},
+    revise:{description:'Incompatible',inputSchema:unsupported,enabled:({version})=>mode!=='filtered'||version===1,
+        execute:()=>{throw Error('must not dispatch an excluded tool')}},
+    late:{description:'New incompatible tool',inputSchema:unsupported,enabled:({version})=>mode==='filtered'&&version===2,
+        execute:()=>{throw Error('must not dispatch a new tool')}}
+},onClose:{execute:()=>({success:true,data:{closeCalled:true}})}});
+const page=createView(detail,{id:'detail',region:'dynamic'});
+export default createApp({app_name:'narrow',viewTypes:[detail],initialize({publish}){
+    let version=1;
+    function show() {
+        const suffix=mode==='budget-hint'?' document'.repeat(4400):
+            (mode==='v1-xml'&&version===1||mode==='v2-xml'&&version===2)?'\\0':'';
+        const result=publish(()=>mode==='close-view'&&version===2?[]:[page.frame({
+            body:'version-'+version+suffix,context:{version,advance},refs:[ref('value',version,{
+                scope:mode==='revoke-ref'&&version===2?'private':'public',refType:'Number',schema:{type:'integer'}
+            })]})]);
+        if(!result.ok)throw Error(JSON.stringify(result));
+    }
+    function advance(){version++;show();return {success:true,data:{version}};}
+    show();
 }});
 `);
-        const desktop=await runtime.createDesktop('narrow');
-        const app=await desktop.installDynamicWorkerApp(entry,{name:'narrow'});
-        const original=await app.observe(); if(original.status!=='prepared')throw Error(original.issue.code);
-        const old=desktop.adoptTurn({apps:[{candidate:original.candidate}]});if(old.status!=='adopted')throw Error(old.issue.code);
-        const prior=original.candidate.observation;
-        const advance=prior.tools.find(t=>t.name==='advance')!;
-        const excluded=prior.tools.filter(t=>['revise','another'].includes(t.name)).map(t=>t.id);
-        const echo=prior.tools.find(t=>t.name==='echo')!;
-        expect(await old.turn.invoke(app.appId,{observationId:prior.observationId,toolId:echo.id,invocationId:'non-xml-json',input:{value:'A\0B'}}))
-            .toMatchObject({kind:'receipt',receipt:{outcome:{status:'succeeded',value:{success:true,data:{value:'A\0B'}}}}});
-
-        const preparations:{options:ObservationOptions|undefined;candidate:ObservationCandidate}[]=[];
-        let competing:ObservationCandidate|undefined;
-        const lookup=desktop.getRunningApp.bind(desktop);
+        const desktop = await runtime.createDesktop('narrow');
+        const app = await desktop.installDynamicWorkerApp(entry, { name:'narrow' });
+        const original = await app.observe();
+        if (original.status !== 'prepared') throw Error(original.issue.code);
+        const old = desktop.adoptTurn({ apps: [{ candidate:original.candidate }] });
+        if (old.status !== 'adopted') throw Error(old.issue.code);
+        const prior = original.candidate.observation;
+        const advance = prior.tools.find(t=>t.name==='advance')!;
+        const candidates: ObservationCandidate[] = [];
+        const lookup = desktop.getRunningApp.bind(desktop);
+        const { AppWorkerHost } = await import('../../runtime/dist/engine/app/worker-host.js');
+        const samples = vi.spyOn(AppWorkerHost.prototype, 'prepareObservation');
         vi.spyOn(desktop,'getRunningApp').mockImplementation((id,instance)=>{
-            const access=lookup(id,instance);
-            if(access.status!=='ready')return access;
-            return {...access,app:{...access.app,observe:async options=>{
-                if(options?.excludeToolIds?.length) {
-                    expect([...options.excludeToolIds].sort()).toEqual([...excluded].sort());
-                    expect(preparations).toHaveLength(1);
-                    expect(old.turn.isCurrent).toBe(true);
-                    expect(await old.turn.invoke(app.appId,{observationId:prior.observationId,toolId:advance.id,invocationId:'old-advance',input:{}}))
-                        .toMatchObject({kind:'receipt',receipt:{outcome:{status:'succeeded'}}});
-                    if(mode==='occupied'){
-                        const other=await app.observe();
-                        expect(other.status).toBe('prepared');
-                        if(other.status==='prepared')competing=other.candidate;
-                    }
-                }
-                const result=await access.app.observe(options);
-                if(result.status==='prepared')preparations.push({options,candidate:result.candidate});
+            const access = lookup(id,instance);
+            if (access.status !== 'ready') return access;
+            return {...access,app:{...access.app,async observe(){
+                expect(arguments).toHaveLength(0);
+                const result = await access.app.observe();
+                if (result.status !== 'prepared') throw Error(result.issue.code);
+                candidates.push(result.candidate);
+                expect(candidates).toHaveLength(1);
+                expect(old.turn.isCurrent).toBe(true);
+                expect(await old.turn.invoke(app.appId,{observationId:prior.observationId,toolId:advance.id,
+                    invocationId:'advance-world',input:mode==='all-filtered'?{choice:['fast']}:{}}))
+                    .toMatchObject({kind:'receipt',receipt:{outcome:{status:'succeeded',value:{data:{version:2}}}}});
+                if (mode === 'unreceived-revocation') return result;
+                // Observe real acceptance of v2 independently of the tool receipt and the formal candidate.
+                const latest = await access.app.preview();
+                expect(latest.status).toBe('previewed');
+                if (latest.status !== 'previewed') throw Error(latest.issue.code);
+                expect(latest.source.revision).toBeGreaterThan(result.candidate.observation.source.revision);
+                if (mode === 'close-view') expect(latest.views).toHaveLength(0);
+                else expect(latest.views[0]?.content.value).toContain('version-2');
                 return result;
             }}};
         });
-        let adopted:ActiveTurn|undefined;
-        const actualAdopt=desktop.adoptTurn.bind(desktop);
-        const adoptedSelections:ObservationCandidate[]=[];
+        let current: ActiveTurn | undefined;
+        const adopt = desktop.adoptTurn.bind(desktop);
+        let selection: Parameters<typeof adopt>[0]['apps'][number] | undefined;
         vi.spyOn(desktop,'adoptTurn').mockImplementation(input=>{
-            adoptedSelections.push(...input.apps.map(app=>app.candidate));
-            const result=actualAdopt(input);
-            if(result.status==='adopted')adopted=result.turn;
+            const result = adopt(input);
+            if (result.status === 'adopted') {
+                current = result.turn;
+                expect(input.apps).toHaveLength(1);
+                selection = input.apps[0];
+            }
             return result;
         });
-        source=new SemanticAOTUIDrivenSource(desktop);
-        const errors:unknown[]=[];
-        const originalContext=source.getContext.bind(source);
-        let capturedContext:Awaited<ReturnType<typeof originalContext>>|undefined;
-        vi.spyOn(source,'getContext').mockImplementation(async policy=>capturedContext=await originalContext(policy));
-        let budgetReads=0;
-        driver=new AgentDriverV2({sources:[source],llm:{model:'b4-local',provider:{id:'b4-fixture',baseURL:provider.url},apiKey:'test-only',
-            ...(budget?{inputBudget:()=>{budgetReads++;return {contextWindow:100000,maxOutputTokens:2048}}}:{})},
+        source = new SemanticAOTUIDrivenSource(desktop);
+        const getContext = source.getContext.bind(source);
+        let finalContext: Awaited<ReturnType<typeof getContext>> | undefined;
+        const trials: string[][] = [];
+        vi.spyOn(source,'getContext').mockImplementation(async policy=>{
+            const full = await getContext(policy);
+            finalContext = full;
+            if (!full.fitModelBudget) return full;
+            return {...full,fitModelBudget:async (measure,feedback)=>{
+                const fit = await full.fitModelBudget!(async (layout, notice)=>{
+                    trials.push(Object.keys(layout.tools).filter(name=>name.startsWith('narrow-')));
+                    return measure(layout, notice);
+                },feedback);
+                finalContext = fit.context ?? full;
+                return fit;
+            }};
+        });
+        const errors: unknown[] = [];
+        driver = new AgentDriverV2({sources:[source],llm:{model:'b4-local',provider:{id:'local',baseURL:provider.url},
+            apiKey:'test-only',inputBudget:()=>({contextWindow:mode==='budget-hint'?12000:100000,maxOutputTokens:2048})},
             onRunError:error=>errors.push(error)});
-        if(mode==='ok'||mode==='after')provider.replyNext({label:'narrow-final',...(mode==='after'?{errorStatus:400}:{}),beforeReply:async body=>{
-            expect(preparations).toHaveLength(2);
-            const [c,narrow]=preparations;
-            expect(narrow!.candidate.observation.source.revision).toBeGreaterThan(c!.candidate.observation.source.revision);
-            expect(adoptedSelections).toEqual([narrow!.candidate]);
+        const shouldSend = ['content','filtered','all-filtered','budget-hint','v2-xml','unreceived-revocation'].includes(mode);
+        if (shouldSend) provider.replyNext({label:'one-observation',beforeReply:async body=>{
+            const candidate = candidates[0]!;
+            expect(selection!.candidate).toBe(candidate);
             expect(old.turn.isCurrent).toBe(false);
-            expect(JSON.stringify(body.messages)).toContain('version-2');
-            expect(JSON.stringify(body.messages)).not.toContain('version-1');
-            expect(JSON.stringify(body.messages)).toContain('$ref.narrow.detail.value');
-            const names=body.tools.map(t=>t.function.name);
-            expect(names).toContain('narrow-Detail-read');
+            const { observationId, tools } = candidate.observation;
+            const names = body.tools.map(tool=>tool.function.name);
+            const sent = names.filter(name=>name.startsWith('narrow-')).sort();
+            const granted = tools.filter(tool=>selection!.toolIds!.includes(tool.id));
+            expect(selection!.toolIds).toHaveLength(granted.length);
+            expect(granted.map(tool=>'narrow-Detail-'+tool.name).sort()).toEqual(sent);
+            const none = mode==='all-filtered'||mode==='budget-hint';
+            expect(sent).toEqual(none?[]:['narrow-Detail-advance','narrow-Detail-read']);
             expect(names).toContain('system-close_view');
-            expect(names).toContain('run_code');
-            expect(names).not.toContain('narrow-Detail-revise');
-            expect(names).not.toContain('narrow-Detail-another');
-            const selected=narrow!.candidate.observation;
-            const values=await adopted!.readPublicRefs(['$ref.narrow.detail.value']);
-            expect(values).toMatchObject({status:'ready',refs:[{value:2}]});
-            for(const toolId of excluded) {
-                const rejected=await adopted!.invoke(app.appId,{observationId:selected.observationId,toolId,invocationId:'excluded-'+toolId,input:{choice:['fast']}});
-                expect(rejected).toMatchObject({kind:'refused'});
+            expect(names).not.toContain('narrow-Detail-late');
+            const bodyText = JSON.stringify(body.messages);
+            expect(bodyText).not.toContain('version-2');
+            const ref = '$ref.narrow.detail.value';
+            if (mode==='unreceived-revocation') {
+                const read = tools.find(tool=>tool.name==='read')!;
+                const stale = await current!.invoke(app.appId,{observationId,toolId:read.id,
+                    invocationId:'recheck-live-tool',input:{number:1}});
+                expect(stale, JSON.stringify(stale)).toMatchObject({kind:'receipt',receipt:{
+                    executionPhase:'not-dispatched',outcome:{status:'rejected',code:'TOOL_SOURCE_STALE'}
+                }});
+                return;
             }
-            expect(selected.views[0]?.canClose).toBe(true);
-            const declaration=body.messages.flatMap(m=>typeof m.content==='string'?[m.content]:m.content.map(p=>p.text??'')).find(t=>t.startsWith('## Console bindings'));
-            expect(declaration).toBeDefined();
-            expect(declaration).not.toContain('narrow-Detail-revise');expect(declaration).not.toContain('narrow-Detail-another');
-            expect(await capturedContext!.executeTool!('narrow-Detail-revise',{},'excluded-native')).toBeUndefined();
-            const code=await capturedContext!.executeTool!('run_code',{code:
-                'console.log(typeof tools["narrow-Detail-revise"]);console.log(await tools["narrow-Detail-read"]({number:"$ref.narrow.detail.value"}));'},'narrow-console');
-            expect(code).toMatchObject({outcomeStatus:'succeeded'});
-            expect(JSON.stringify(code?.result)).toContain('undefined');expect(JSON.stringify(code?.result)).toContain('2');
+            if (mode==='budget-hint') {
+                expect(trials.some(trial=>trial.length>0)).toBe(true);
+                expect(trials.at(-1)).toEqual([]);
+                expect(bodyText).not.toContain('version-1');
+                expect(selection!.windows!.activeViews).toEqual([]);
+                expect(await current!.readPublicRefs([ref])).toMatchObject({status:'rejected'});
+            } else {
+                expect(bodyText).toContain('version-1');
+                expect(await current!.readPublicRefs([ref])).toMatchObject({status:'ready',refs:[{value:1}]});
+            }
+            const read = tools.find(tool=>tool.name==='read')!;
+            const denied = tools.filter(tool=>!selection!.toolIds!.includes(tool.id));
+            expect(denied.map(tool=>tool.name)).toContain('revise');
+            const bindings = body.messages.flatMap(msg=>typeof msg.content==='string'?[msg.content]:
+                msg.content.map(part=>part.text??'')).find(text=>text.startsWith('## Console bindings'));
+            if (mode!=='budget-hint') expect(bindings).toBeDefined();
+            for (const tool of denied) {
+                const name = 'narrow-Detail-'+tool.name;
+                if (bindings) expect(bindings).not.toContain(name);
+                expect(finalContext!.tools[name]).toBeUndefined();
+                expect(await finalContext!.executeTool!(name,{},'native-'+tool.name)).toBeUndefined();
+                expect(await current!.invoke(app.appId,{observationId,toolId:tool.id,invocationId:'direct-'+tool.name,input:{}}))
+                    .toMatchObject({kind:'refused',code:'TOOL_UNAVAILABLE'});
+            }
+            if (mode!=='budget-hint') {
+                expect(names).toContain('run_code');
+                const printed = await finalContext!.executeTool!('run_code',{code:denied.map(tool=>
+                    'console.log(typeof tools['+JSON.stringify('narrow-Detail-'+tool.name)+']);').join('\n')},'console-denied');
+                expect(printed, JSON.stringify(printed)).toMatchObject({outcomeStatus:'succeeded'});
+                expect(printed?.result).toMatchObject({output:denied.map(()=>'undefined'),subcalls:[]});
+            }
+            if (!none) {
+                const native = await finalContext!.executeTool!('narrow-Detail-read',{number:ref},'read-native');
+                expect(native).toMatchObject({outcomeStatus:'succeeded',result:{number:1}});
+                const direct = await current!.invoke(app.appId,{observationId,toolId:read.id,invocationId:'read-direct',input:{number:ref}});
+                expect(direct).toMatchObject({kind:'receipt',receipt:{outcome:{value:{data:{number:1}}}}});
+                const consoleRead = await finalContext!.executeTool!('run_code',{code:
+                    'console.log((await tools["narrow-Detail-read"]({number:"$ref.narrow.detail.value"})).number);'},'read-console');
+                expect(consoleRead, JSON.stringify(consoleRead)).toMatchObject({outcomeStatus:'succeeded'});
+                expect(consoleRead?.result).toMatchObject({output:['1'],subcalls:[{toolName:'narrow-Detail-read',status:'succeeded'}]});
+            }
+            if (none) {
+                const {id:viewId,viewInstanceId} = candidate.observation.views[0]!;
+                expect(selection!.windows!.closeViews).toContainEqual({viewId,viewInstanceId});
+                const closed = await desktop.closeView({turn:current!,target:{appId:app.appId,instanceId:app.instanceId,viewId,viewInstanceId},
+                    invocationId:'close-independent'});
+                expect(closed).toMatchObject({kind:'receipt',receipt:{outcome:{value:{data:{closeCalled:true}}}}});
+            }
         }});
-        await driver.trigger(); await (driver as unknown as {runInFlight?:Promise<void>}).runInFlight;
+        await driver.trigger();
+        await (driver as unknown as {runInFlight:Promise<void>}).runInFlight;
+        expect(candidates).toHaveLength(1);
+        expect(samples).toHaveBeenCalledTimes(1);
         expect(provider.failures).toEqual([]);
-        expect(preparations).toHaveLength(mode==='occupied'?1:2);
-        if(mode==='ok') {
-            expect(errors).toEqual([]);expect(provider.requests).toHaveLength(1);
-            expect(budgetReads>0).toBe(budget);
-        }else if(mode==='after'){
-            expect(errors).toHaveLength(1);expect(provider.requests).toHaveLength(1);
-            expect(adoptedSelections).toHaveLength(1);expect(old.turn.isCurrent).toBe(false);
-        }else{
-            expect(errors).toHaveLength(1);expect(provider.requests).toHaveLength(0);expect(adoptedSelections).toEqual([]);
+        if (shouldSend) {
+            expect(errors).toEqual([]);
+            expect(provider.requests).toHaveLength(1);
+        } else {
+            expect(errors).toHaveLength(1);
+            if (mode === 'v1-xml') expect(errors[0]).toMatchObject({code:'AOTUI_XML_UNSUPPORTED'});
+            else expect(errors[0]).toMatchObject({code:'SEMANTIC_ADOPTION_FAILED',cause:{code:'OBSERVATION_WINDOW_CHANGED'}});
+            expect(provider.requests).toHaveLength(0);
             expect(old.turn.isCurrent).toBe(true);
-            expect(errors[0]).toMatchObject({code:mode==='xml'?'AOTUI_XML_UNSUPPORTED':mode==='occupied'?'OBSERVATION_CAPACITY':'MODEL_TOOL_SCHEMA_UNSUPPORTED'});
-            expect(await old.turn.readPublicRefs(['$ref.narrow.detail.value'])).toMatchObject({status:'ready',refs:[{value:1}]});
-            if(mode==='occupied'){
-                expect(competing).toBeDefined();
-                expect(await app.observe()).toMatchObject({status:'rejected',issue:{code:'OBSERVATION_CAPACITY'}});
-                expect(competing!.discard()).toEqual([]);
-            }
-            const verifySlot=await app.observe();expect(verifySlot.status).toBe('prepared');
-            if(verifySlot.status==='prepared')expect(verifySlot.candidate.discard()).toEqual([]);
         }
-    }finally{driver?.dispose();await source?.dispose();await provider.close();const report=await runtime.beginClose().completion;expect(report.resourcesReleased).toBe(true);await rm(folder,{recursive:true,force:true});}
+    } finally {
+        vi.restoreAllMocks();
+        driver?.dispose();
+        await source?.dispose();
+        await provider.close();
+        const report=await runtime.beginClose().completion;
+        expect(report.resourcesReleased).toBe(true);
+        await rm(folder,{recursive:true,force:true});
+    }
 },15000);

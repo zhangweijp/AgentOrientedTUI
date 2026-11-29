@@ -48,7 +48,7 @@ function start(options: Omit<Parameters<typeof createSnapshotCore>[0], 'appId' |
     return createSnapshotCore({ appId, instanceId, ...options });
 }
 function publish(core: SnapshotCore, input = draft()) {
-    const result = core.committer.accept(input);
+    const result = core.committer.accept(input, 'authoritative', core.store.inspect().currentSnapshots ? undefined : [{ name: 'FileDetail', multiplicity: 'multiple' }]);
     expect(result.status).toBe('published');
     if (result.status !== 'published' || result.snapshot.schemaVersion !== 9) throw new Error('Expected a committed snapshot');
     return result.snapshot;

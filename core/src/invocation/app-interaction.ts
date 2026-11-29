@@ -4,19 +4,19 @@ import { canonicalJson, checkWireJson, copyWireJson, isSnapshotDataError, utf8Si
 import { plainConfigObject } from '../snapshot/projection-limits.js';
 import { normalizeInteractionLimits, RECEIPT_BYTES } from './interaction-limits.js';
 import { RAW_TOOL_ARGUMENT_LIMITS } from '../snapshot/snapshot-support.js';
-import type { AppIdentityReader, JsonValue, SnapshotStore } from '../snapshot/types.js';
+import type { AppIdentityReader, AppSnapshot, JsonValue, SnapshotStore } from '../snapshot/types.js';
 import { getCapturedToolParameters } from '../tool/tool-parameters.js';
 import { prepareViewTypeParameters, type SnapshotValueRefSource } from '../tool/snapshot-value-arguments.js';
 import { createObservationOperations, previewCommittedApp, type ObservationState } from './observation-registry.js';
 import { acquireRequestSource, registerRequestSource, requestAppIsAvailable, requestSourcesFor,
     type BoundRequestSources, type RefSourceHold, type RequestSourceAuthority } from './request-sources.js';
 import { checkCurrentRefScopes, checkRefViews, refPath } from '../tool/ref-path.js';
-import type { ObservationWindowSelection, ObservationOptions } from './observation-types.js';
+import type { ObservationWindowSelection } from './observation-types.js';
 import { exactFields, jsonObject, mapExecutionFact, unknownOutcome, type ExecutionMapping } from './invocation-outcome.js';
 import type {
     AppInteractionSource, InvocationRequest, ReceiptOperation, ExecutionBinding, InstanceInteraction, InteractionLimits, InteractionLimitOverrides, InteractionStats,
     CancellationSignal, InvocationContext, InvocationJsonLimits, InvocationReceipt, InvocationSource, Issue, ObserveResult,
-    ReceiptAccess, ReceiptMetadata, ReceiptQuery, AppInteractionPolicy, ActiveTurn,
+    ReceiptAccess, ReceiptMetadata, ReceiptQuery, AppInteractionPolicy, ActiveTurn, ObservationSample, ExecutionResolver,
 } from './app-interaction-types.js';
 
 const KiB = 1024;
@@ -70,9 +70,6 @@ function binding(raw: unknown, kind: InvocationSource['kind']): ExecutionBinding
         return Object.freeze(data) as unknown as ExecutionBinding;
     } catch { return fail('EXECUTION_BINDING_FAILED'); }
 }
-function sameBinding(a: ExecutionBinding, b: ExecutionBinding): boolean {
-    return a.identity === b.identity && a.isLive === b.isLive && a.execute === b.execute;
-}
 interface Entry {
     readonly fingerprint: string;
     readonly requestSourcesId: symbol | undefined;
@@ -110,24 +107,38 @@ type CapturedInvocation = InvocationRequest;
 const EMPTY_INPUT = Object.freeze({});
 const EMPTY_REFS = Object.freeze([]) as readonly SnapshotValueRefSource[];
 
-function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, options: Readonly<AppInteractionSource & {
+type InteractionConfig = Readonly<AppInteractionSource & {
     namespace: string; now: () => number;
     observationLimits?: import('./observation-types.js').ProjectionLimitOverrides;
     limits?: InteractionLimitOverrides;
     refreshProjection?: () => Promise<void>;
     canExposeTools?: () => boolean;
-}>) {
+}>;
+type HostedInteractionConfig = (InteractionConfig & { sampleProjection?: never }) |
+    (Omit<InteractionConfig, 'execution'> & { execution?: never; sampleProjection: () => Promise<ObservationSample> });
+
+function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, options: HostedInteractionConfig) {
     let config: Record<string, unknown>, limits: InteractionLimits, policy: AppInteractionPolicy, resolver: State['resolve'];
+    type Retain = NonNullable<AppInteractionSource['execution']['retain']>;
+    let retain: Retain | undefined;
     try {
-        config = dataProperties(options, ['namespace', 'now', 'appId', 'instanceId', 'policy', 'execution'],
-            ['observationLimits', 'limits', 'refreshProjection', 'canExposeTools']);
+        config = dataProperties(options, ['namespace', 'now', 'appId', 'instanceId', 'policy'],
+            ['execution', 'observationLimits', 'limits', 'refreshProjection', 'sampleProjection', 'canExposeTools']);
         if (config.refreshProjection !== undefined && typeof config.refreshProjection !== 'function') throw 0;
         if (config.canExposeTools !== undefined && typeof config.canExposeTools !== 'function') throw 0;
         if (!nonEmpty(config.namespace) || utf8Size(config.namespace) > 128 || typeof config.now !== 'function' ||
             !nonEmpty(config.appId) || !nonEmpty(config.instanceId)) throw 0;
         const p = dataProperties(config.policy, ['project', 'authorize', 'canReadReceipt']);
-        const e = dataProperties(config.execution, ['resolve']);
-        if (Object.values(p).some(value => typeof value !== 'function') || typeof e.resolve !== 'function') throw 0;
+        if (Object.values(p).some(value => typeof value !== 'function')) throw 0;
+        if (Object.hasOwn(config, 'sampleProjection')) {
+            if (typeof config.sampleProjection !== 'function' || Object.hasOwn(config, 'execution')) throw 0;
+        } else {
+            const e = dataProperties(config.execution, [], ['resolve', 'retain']);
+            if (Object.keys(e).length !== 1) throw 0;
+            if (typeof e.retain === 'function') retain = (e.retain as Retain).bind(config.execution);
+            else if (typeof e.resolve === 'function') resolver = e.resolve as State['resolve'];
+            else throw 0;
+        }
         const service = config.policy as AppInteractionPolicy;
         const project = p.project as AppInteractionPolicy['project'];
         const authorize = p.authorize as AppInteractionPolicy['authorize'];
@@ -137,11 +148,11 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
             authorize: context => authorize.call(service, context),
             canReadReceipt: (metadata, signal) => canReadReceipt.call(service, metadata, signal),
         };
-        resolver = e.resolve as State['resolve'];
     } catch { throw new TypeError('Invalid App interaction configuration'); }
     limits = normalizeInteractionLimits(config.limits);
     const now = config.now as () => number;
     const refreshProjection = config.refreshProjection as typeof options.refreshProjection;
+    const sampleProjection = config.sampleProjection as typeof options.sampleProjection;
     const canExposeTools = config.canExposeTools as typeof options.canExposeTools;
     let lastNow = -1;
     function clock(): number {
@@ -247,11 +258,15 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
             const { source } = found.value;
             const acquired = store.acquire(source.id);
             if (acquired.status === 'rejected') return { issue: acquired.issue };
+            let releaseExecution: (() => void) | undefined;
+            try { releaseExecution = found.value.retention?.retainExecution(); }
+            catch (error) { acquired.hold.release(); return { issue: problem(error) }; }
             const held = {
                 dispatched: false,
                 release() {
                     if (!externalHolds.delete(held)) return;
-                    try { acquired.hold.release(); } finally { settleClosed(); }
+                    try { acquired.hold.release(); }
+                    finally { try { releaseExecution?.(); } finally { settleClosed(); } }
                 },
             };
             externalHolds.add(held);
@@ -274,17 +289,60 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
             };
         },
     };
-    function resolve(state: State, source: InvocationSource): ExecutionBinding {
+    function resolve(state: State, source: InvocationSource, retained?: ExecutionResolver): ExecutionBinding {
         let value: unknown;
-        try { value = state.resolve!(source); } catch { return fail('EXECUTION_BINDING_FAILED'); }
+        try { value = retained ? retained.resolve(source) : state.resolve!(source); }
+        catch (error) {
+            if (error instanceof InteractionFailure) throw error;
+            return fail('EXECUTION_BINDING_FAILED');
+        }
         return binding(value, source.kind);
     }
     function live(current: ExecutionBinding, source: InvocationSource): void {
         let value: unknown;
         try { value = current.isLive(source); }
-        catch { return fail('LIVE_BINDING_CHECK_FAILED'); }
+        catch (error) {
+            if (error instanceof InteractionFailure) throw error;
+            return fail('LIVE_BINDING_CHECK_FAILED');
+        }
         if (typeof value !== 'boolean') fail('LIVE_BINDING_CHECK_FAILED');
         if (!value) fail(source.kind === 'closeView' ? 'VIEW_CLOSE_SOURCE_STALE' : 'TOOL_SOURCE_STALE');
+    }
+    function captureBindings(snapshot: AppSnapshot): ExecutionResolver {
+        const { appId, instanceId, id: snapshotId, revision, admissionSinceRevision } = snapshot;
+        const origin = { appId, instanceId, snapshotId, revision, admissionSinceRevision };
+        const captured = new Map<string, ExecutionBinding | InteractionFailure>();
+        function remember(activationId: string, source: InvocationSource): void {
+            try { captured.set(activationId, resolve(state, Object.freeze(source))); }
+            catch (error) {
+                if (!(error instanceof InteractionFailure)) throw error;
+                captured.set(activationId, error);
+            }
+        }
+        for (const view of snapshot.views) {
+            for (const { toolId, activationId } of view.toolBindings) {
+                const receiver = Object.freeze({ viewId: view.id, viewInstanceId: view.viewInstanceId, activationId });
+                remember(activationId, { ...origin, kind: 'tool', tool: snapshot.tools[toolId]!, receiver });
+            }
+            if (view.closeActivationId) {
+                remember(view.closeActivationId, { ...origin, kind: 'closeView', viewType: view.type,
+                    receiver: Object.freeze({ viewId: view.id, viewInstanceId: view.viewInstanceId, closeActivationId: view.closeActivationId }) });
+            }
+        }
+        return {
+            resolve(source) {
+                const activationId = source.kind === 'tool' ? source.receiver.activationId : source.receiver.closeActivationId;
+                const original = captured.get(activationId);
+                if (!original) return null;
+                if (original instanceof InteractionFailure) throw original;
+                return { identity: original.identity, execute: original.execute,
+                    isLive(target) {
+                        const latest = resolve(state, target);
+                        if (latest.identity !== original.identity) return false;
+                        return latest.isLive(target);
+                    } };
+            },
+        };
     }
     function captureSource(request: CapturedInvocation) {
         const result = 'kind' in request ? observations.captureClose(request.observationId, request)
@@ -413,6 +471,7 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
     async function run(state: State, entry: Entry, request: CapturedInvocation, source: InvocationSource, controller: AbortController,
         requestSources: BoundRequestSources | undefined): Promise<void> {
         let release: (() => void) | undefined;
+        let releaseExecution: (() => void) | undefined;
         const foreign = new Map<string, RefSourceHold>();
         let mapping: ExecutionMapping = { executionPhase: 'not-dispatched', outcome: unknownOutcome() };
         try {
@@ -427,9 +486,13 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
             const acquired = store.acquire(source.snapshotId);
             if (acquired.status === 'rejected') fail(acquired.issue.code);
             const snapshot = acquired.hold.snapshot;
-            if (snapshot.schemaVersion !== SNAPSHOT_SCHEMA_VERSION) { acquired.hold.release(); fail('SNAPSHOT_INVALID'); }
             release = acquired.hold.release;
-            const initial = resolve(state, source);
+            if (snapshot.schemaVersion !== SNAPSHOT_SCHEMA_VERSION) fail('SNAPSHOT_INVALID');
+            const observed = state.observations.get(request.observationId);
+            if (!observed?.execution || state.adoptedObservationId !== request.observationId) fail('OBSERVATION_NOT_ADOPTED');
+            const retention = observed.retention;
+            releaseExecution = retention?.retainExecution();
+            const initial = resolve(state, source, observed.execution);
             let effectiveInput: Readonly<Record<string, JsonValue>> = EMPTY_INPUT;
             let refSources: readonly SnapshotValueRefSource[] = EMPTY_REFS;
             if (source.kind === 'tool') {
@@ -488,9 +551,7 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
                     const scope = checkCurrentRefScopes(refs, source.receiver, latest, !external);
                     if (scope) fail(scope.code, scope.message, scope.path);
                 }
-                const latest = resolve(state, source);
-                if (!sameBinding(initial, latest)) fail(source.kind === 'closeView' ? 'VIEW_CLOSE_SOURCE_STALE' : 'TOOL_SOURCE_STALE');
-                live(latest, source);
+                live(initial, source);
             }
             async function refreshAll() {
                 await Promise.allSettled(refreshes.map(async check => {
@@ -544,6 +605,7 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
             }
             for (const source of foreign.values()) try { source.release(); } catch { /* Other holds still need release. */ }
             try { release?.(); } catch { /* Preserve the original operation's settlement. */ }
+            try { releaseExecution?.(); } catch { /* Preserve the original operation's settlement. */ }
             let completedAt: number | undefined;
             try { completedAt = clock(); } catch { /* No fabricated expiry on an invalid clock. */ }
             finishEntry(entry, mapping, completedAt);
@@ -789,19 +851,22 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
         } catch (error) { return Promise.resolve(Object.freeze({ kind: 'refused', ...problem(error) })); }
     }
 
-    async function observe(options?: ObservationOptions): Promise<ObserveResult> {
+    async function observe(): Promise<ObserveResult> {
         let controller: AbortController | undefined, token: import('./observation-types.js').ReservationHandle | undefined;
         try {
+            if (arguments.length) fail('OBSERVATION_INVALID', 'Observe takes no options. Select ordinary tools at adoption.');
             active(state);
             if (state.projects || state.observations.size > (state.adoptedObservationId ? 1 : 0))
                 fail('OBSERVATION_CAPACITY', 'Release or adopt the prepared observation before preparing another.');
-            const captured = observations.captureOptions(options);
-            if (captured.status === 'rejected') return captured;
-            const reserved = observations.begin();
+            controller = new AbortController(); state.controllers.add(controller); state.projects++;
+            const sample = sampleProjection ? await sampleProjection() : undefined;
+            if (sample?.status === 'rejected') return sample;
+            const reserved = observations.begin(sample, (snapshot, sourceEpoch) =>
+                retain ? retain(Object.freeze({ snapshot, sourceEpoch })) : captureBindings(snapshot));
             if (reserved.status === 'rejected') return reserved;
-            token = reserved.reservation; controller = new AbortController(); state.controllers.add(controller); state.projects++;
+            token = reserved.reservation;
             const grant = await state.policy!.project(Object.freeze({ source: reserved.source, signal: controller.signal }));
-            return observations.complete(token, grant, canExposeTools, captured.options);
+            return observations.complete(token, grant, canExposeTools);
         } catch (error) { return Object.freeze({ status: 'rejected', issue: problem(error) }); }
         finally {
             if (token) observations.abandon(token);
@@ -828,8 +893,8 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
             try { active(state); return previewCommittedApp(store, state.appId, state.instanceId); }
             catch (error) { return Object.freeze({ status: 'rejected' as const, issue: problem(error) }); }
         },
-        adoptObservation(observationId: string, windows?: ObservationWindowSelection) {
-            const result = observations.adoptObservation(observationId, windows);
+        adoptObservation(observationId: string, windows?: ObservationWindowSelection, ...tools: [] | [toolIds: readonly string[]]) {
+            const result = observations.adoptObservation(observationId, windows, ...tools);
             if (result.status === 'adopted') expireReceipts(lastNow);
             return result;
         },
@@ -850,11 +915,11 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
 }
 
 export function createAppInteraction(store: Parameters<typeof assembleAppInteraction>[0],
-    options: Parameters<typeof assembleAppInteraction>[1]): InstanceInteraction {
+    options: InteractionConfig): InstanceInteraction {
     return assembleAppInteraction(store, options).interaction;
 }
 
 export function createHostedAppInteraction(store: Parameters<typeof assembleAppInteraction>[0],
-    options: Parameters<typeof assembleAppInteraction>[1]) {
+    options: HostedInteractionConfig) {
     return assembleAppInteraction(store, options);
 }

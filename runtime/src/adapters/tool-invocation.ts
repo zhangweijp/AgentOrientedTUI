@@ -6,9 +6,9 @@ import type { ViewToolInvokeMessage, ViewToolInvokeResponse } from '../spi/worke
 /** The transport already detached this message. Validate and freeze that received copy. */
 export function captureToolInvocation(input: unknown): ViewToolInvokeMessage {
     checkWireJson(input, TOOL_REQUEST_LIMITS, true);
-    if (!invocationObject(input) || !exact(input, ['type', 'requestId', 'appId', 'instanceId', 'tool',
+    if (!invocationObject(input) || !exact(input, ['type', 'requestId', 'appId', 'instanceId', 'sampleId', 'tool',
         'receiver', 'effectiveArgs', 'localRefs']) || input.type !== 'VIEW_TOOL_INVOKE' ||
-        !['requestId', 'appId', 'instanceId'].every(key => text(input[key])) ||
+        !['requestId', 'appId', 'instanceId', 'sampleId'].every(key => text(input[key])) ||
         !invocationObject(input.tool) || !exact(input.tool, ['id', 'name', 'viewType']) ||
         !['id', 'name', 'viewType'].every(key => text((input.tool as Record<string, unknown>)[key])) ||
         !invocationReceiver(input.receiver) || !invocationObject(input.effectiveArgs) || !Array.isArray(input.localRefs))

@@ -1,8 +1,11 @@
-import type { InteractionIssue, ObservationCandidate, ObservationOptions, PrepareObservationResult } from '@aotui/core';
+import type { InteractionIssue, ObservationCandidate, PrepareObservationResult } from '@aotui/core';
 import type { CandidateScope, RunningApp } from '../../spi/runtime/kernel.interface.js';
 
 const closedScope = Object.freeze({ status: 'rejected', issue: Object.freeze({
     code: 'CANDIDATE_SCOPE_CLOSED', message: 'The observation candidate scope is closed.',
+}) } as const);
+export const invalidObservationArguments = Object.freeze({ status: 'rejected', issue: Object.freeze({
+    code: 'OBSERVATION_INVALID', message: 'Observe without options. Select Tool IDs when adopting the turn.',
 }) } as const);
 
 function discardCandidate(candidate: ObservationCandidate): readonly InteractionIssue[] {
@@ -41,9 +44,10 @@ export function createCandidateScope(): CandidateScope {
     }
 
     return Object.freeze({
-        async observe(app: Pick<RunningApp, 'observe'>, options?: ObservationOptions): Promise<PrepareObservationResult> {
+        async observe(app: Pick<RunningApp, 'observe'>): Promise<PrepareObservationResult> {
+            if (arguments.length > 1) return invalidObservationArguments;
             if (closed) return closedScope;
-            const result = await app.observe(options);
+            const result = await app.observe();
             if (result.status === 'rejected') return result;
             if (closed) {
                 throwCleanupIssues(discardCandidate(result.candidate));

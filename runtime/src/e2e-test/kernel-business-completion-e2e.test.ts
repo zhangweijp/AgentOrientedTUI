@@ -69,6 +69,7 @@ it.each(['tool', 'close'] as const)('joins actual %s and captures its terminal b
         const response = (id: string) => received(m => m.requestId === id && m.type !== 'SNAPSHOT_PREPARED' && m.type !== 'SNAPSHOT_PREPARE_FAILED');
         const event = (name: string) => received(m => m.type === 'TEST_EVENT' && m.event === name);
         const identity = { appId: 'completion', instanceId: 'instance-completion' };
+        const sampleId = 'retained';
         send({ type: 'INIT', requestId: 'init', appId: identity.appId, desktopId: 'desk',
             appInstanceId: identity.instanceId, appName: 'completion', appModulePath: pathToFileURL(app).href,
             protocol: WORKER_PROTOCOL, toolsEnabled: true, projectionLimits: DEFAULT_PROJECTION_LIMITS,
@@ -76,18 +77,22 @@ it.each(['tool', 'close'] as const)('joins actual %s and captures its terminal b
         expect(await response('init')).toMatchObject({ type: 'INIT_RESPONSE', success: true });
         send({ type: 'APP_OPEN', requestId: 'open' });
         expect(await response('open')).toMatchObject({ type: 'LIFECYCLE_RESPONSE', success: true });
-        const draft = (await received(m => m.type === 'SNAPSHOT_PREPARED')).draft as PreparedAppSnapshotDraft;
+        send({ type: 'FLUSH_PROJECTION', requestId: sampleId, retain: true });
+        const draft = (await received(m => m.type === 'SNAPSHOT_PREPARED' && m.requestId === sampleId)).draft as PreparedAppSnapshotDraft;
         const view = draft.views[0]!;
         const binding = view.toolBindings[0]!;
         const { id, name, viewType } = draft.tools[binding.toolId]!;
-        const tool = { type: 'VIEW_TOOL_INVOKE', ...identity, tool: { id, name, viewType },
+        const tool = { type: 'VIEW_TOOL_INVOKE', ...identity, sampleId, tool: { id, name, viewType },
             receiver: { viewId: view.id, viewInstanceId: view.viewInstanceId, activationId: binding.activationId },
             effectiveArgs: {}, localRefs: [] };
-        const close = { type: 'VIEW_CLOSE', ...identity, viewId: view.id, viewInstanceId: view.viewInstanceId, closeActivationId: view.closeActivationId };
+        const close = { type: 'VIEW_CLOSE', ...identity, sampleId, viewId: view.id, viewInstanceId: view.viewInstanceId, closeActivationId: view.closeActivationId };
         send({ ...(operation === 'tool' ? tool : close), requestId: 'business' });
         await event('entered');
         send({ ...(operation === 'tool' ? close : tool), requestId: 'overlap' });
         expect(await response('overlap')).toMatchObject({ terminal: { phase: 'not-entered' } });
+        send({ type: 'RELEASE_PROJECTION', requestId: sampleId });
+        send({ ...(operation === 'tool' ? close : tool), requestId: 'released' });
+        expect(await response('released')).toMatchObject({ terminal: { phase: 'not-entered' } });
         send({ type: 'APP_STOP', requestId: 'stop' });
         expect(await response('stop')).toMatchObject({ success: true });
         await event('stopped');

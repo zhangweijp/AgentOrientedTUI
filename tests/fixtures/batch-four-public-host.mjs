@@ -127,10 +127,11 @@ async function prepare(label, upcoming = history, receiptIndex, expansion) {
             });
             assert.deepEqual(projection.issues, []);
             const selections = inputs.flatMap(({ item, hints, notesByMount }) => {
-                const selection = projection.appSelections.find(entry => entry.observationId === item.observation.observationId)?.windows;
+                const selection = projection.appSelections.find(entry => entry.observationId === item.observation.observationId);
                 // The published single-App example must produce the same pages and active mounts.
                 const example = presentWindows(item.name, item.observation, item.windows, { ...layout, hints }, hint, notesByMount);
-                assert.deepEqual(example.selection, selection ?? { activeViews: [], closeViews: [] });
+                assert.deepEqual(example.selection, selection?.windows ?? { activeViews: [], closeViews: [] });
+                assert.deepEqual(example.toolIds, selection?.toolIds ?? []);
                 assert.deepEqual(example.pages, projection.views.filter(view => view.appId === item.windows.appId)
                     .map(({ region, content }) => ({ role: 'user', region, content })));
                 return selection ? [{ ...item, selection }] : [];
@@ -203,8 +204,9 @@ async function step(label, calls, { addUser = true, saveText = true } = {}) {
         assert.ok(turn.measurement.estimated <= inputLimit, JSON.stringify(turn.measurement));
         const encoded = JSON.stringify(turn.body);
         if (encoded === lastInput) return;
-        const selected = turn.selections.filter(item => item.selection.activeViews.length || item.selection.closeViews.length);
-        const adopted = desktop.adoptTurn({ apps: selected.map(({ candidate, selection }) => ({ candidate, windows: selection })) });
+        const selected = turn.selections;
+        const adopted = desktop.adoptTurn({ apps: selected.map(({ candidate, selection: { windows, toolIds } }) =>
+            ({ candidate, windows, toolIds })) });
         assert.equal(adopted.status, 'adopted', JSON.stringify(adopted));
         assert.deepEqual(adopted.cleanupIssues, []);
         active = adopted.turn;

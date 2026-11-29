@@ -37,7 +37,7 @@ it('exports the portable thin root and two specialized sub-entries', () => {
         'RAW_TOOL_ARGUMENT_LIMITS', 'REF_VALUE_LIMITS',
         'RESOLVED_TOOL_ARGUMENT_LIMITS', 'TOOL_REQUEST_LIMITS',
         'captureSnapshotDraftEnvelope', 'captureSnapshotPrepareIssue',
-        'captureObservationOptions', 'createAppInteraction', 'createHostedAppInteraction', 'createSnapshotCore', 'createTurnCoordinator', 'encodeRefLiteral', 'formatRefPath',
+        'createAppInteraction', 'createHostedAppInteraction', 'createSnapshotCore', 'createTurnCoordinator', 'encodeRefLiteral', 'formatRefPath',
         'hostedObservationCapacityIssue', 'hostedObservationNamespace', 'normalizeInteractionLimits',
         'parseRefAddress', 'prepareViewTypeParameters',
         'projectCompleteViews', 'REF_ADDRESS_PREFIX', 'refPath', 'refConsumerAllowed', 'scopeAllows',
@@ -82,7 +82,7 @@ it('C18 runs actual Core, Registry and instance dispatch through the explicit en
     const snapshots = host.createSnapshotCore({ appId: 'app', instanceId: 'instance', now: () => 0 });
     expect(snapshots.committer.accept({ healthySince: 1,  schemaVersion: 9, appId: 'app', instanceId: 'instance', producerSeq: 1, sourceEpoch: 1, capturedAt: 0,
         views: [{ toolBindings: view.toolBindings, id: view.viewId, viewInstanceId: view.viewInstanceId, type: 'Detail', name: 'Detail', region: 'dynamic', content: { format: 'markdown-v1', value: 'state' } }],
-        refs: {}, tools: { [tool.id]: tool } }).status).toBe('published');
+        refs: {}, tools: { [tool.id]: tool } }, 'authoritative', [{ name: 'Detail', multiplicity: 'multiple' }]).status).toBe('published');
     const binding: core.ExecutionBinding = { identity: {},
         isLive: source => registry.validateTypeToolBinding(tool, source.receiver).success, execute: async context => {
             const terminal = await registry.invokeTypeTool(tool, context.source.receiver, context.effectiveInput);

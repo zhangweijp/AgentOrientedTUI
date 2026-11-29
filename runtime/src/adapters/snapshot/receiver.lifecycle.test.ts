@@ -27,7 +27,7 @@ function fixture(instance = 'i', stage?: 'authorize' | 'execute', now?: () => nu
             return { kind: 'tool-result', phase: 'entered-returned', result: { success: true, data: { value: 19 } } }; } };
     const policy: AppInteractionPolicy = { project: () => ({ refs: [], toolIds: [tool.id] }),
         authorize: async () => { if (stage === 'authorize') { entered.resolve(); await gate.promise; } return true; }, canReadReceipt: () => true };
-    const client = r.interaction(policy, { resolve: () => binding });
+    const client = r.interaction(policy, { execution: { resolve: () => binding } });
     async function observe() { const o = await client.observe(); if (o.status !== 'observed') throw Error(JSON.stringify(o));
         expect(client.adoptObservation(o.observation.observationId)).toEqual({ status: 'adopted' });
         return { invocationId: 'call', observationId: o.observation.observationId, toolId: o.observation.tools[0]!.id, viewId: 'v_1', input: {  } }; }

@@ -148,11 +148,14 @@ describe('R07–R24 actual SDK / emitted Host / Node Worker Ref invocation', () 
         const result = await s.invoke(s.request(o, 'inspect', input));expect(result.kind === 'receipt' ? result.receipt.outcome.status : result.code).not.toBe('succeeded');
         expect(s.authorizations).toHaveLength(0);expect(x.posts()).toHaveLength(0);expect(x.entries()).toHaveLength(0);expect(x.handlerEntries()).toHaveLength(0);expect(reads).toBe(0);expect(JSON.stringify([x.sent, x.logs])).not.toContain('REF_V2_PRIVATE_INPUT');
     });
-    it('R09/R13 uses historical A while the current committed handler observes revision2 without rebind', async () => {
+    it('R09/R13 executes the original handler context and Ref while the current binding remains active', async () => {
         const x = await start(), s = scope(x), o = await s.observe();const request = s.request(o);const tool = o.tools.find((tool:any)=>tool.id===request.toolId); const expected=activation(x.snapshot(),tool);
         await change(x, { text: 'B', revision: 2 }, d => Object.values(d.refs).some((r: any) => r.ownerViewId === 'aa_1' && r.id === 'alpha' && r.target.payload.label === 'B'));
-        const output = value(await s.invoke(request));expect(output.data.args.file.label).toBe('A');expect(output.data.revision).toBe(2);
+        const output = value(await s.invoke(request));expect(output.data.args.file.label).toBe('A');expect(output.data.revision).toBe(1);
         expect(x.posts().find((m: any) => m.type === 'VIEW_TOOL_INVOKE').receiver.activationId).toBe(expected);
+        const next = await s.observe();
+        const current = value(await s.invoke(s.request(next)));
+        expect(current.data).toMatchObject({ args: { file: { label: 'B' } }, revision: 2 });
     });
     it('R21 preserves open ordinary literals and whitespace without treating data as Schema markers', async () => {
         const x = await start(), s = scope(x), o = await s.observe();const extra = { 'x-aotui-ref': { kind: 'DATA' }, 'x-aotui-parameter-contract': 'DATA', refSource: 'DATA', text: '  unchanged  ' };

@@ -34,7 +34,7 @@ function fixture(projectionLimits?: ConstructorParameters<typeof AppWorkerHost>[
     worker.emit('message',{type:'SNAPSHOT_PREPARED',draft:draft(host.appInstanceId,1),viewTypes:[{name:'File',multiplicity:'single'}]});
     cleanup.push(() => { host.terminate();internals.snapshotReceiver.close(); rmSync(directory, { recursive: true, force: true }); });
     const opened = host.getAppInteraction(); if (opened.status !== 'ready') throw new Error(opened.issue.code);
-    const sent = () => worker.postMessage.mock.calls.at(-1)![0];
+    const sent = () => worker.postMessage.mock.calls.findLast(([packet]) => packet.type === 'FLUSH_PROJECTION')![0];
     const send = (message: object) => worker.emit('message',message);
     const publish = (seq: number, value = 'updated', correlated = true) => send({ type: 'SNAPSHOT_PREPARED',
         ...(correlated ? { requestId: sent().requestId } : {}),
@@ -54,7 +54,7 @@ describe('refresh before the existing Scope observation', () => {
         const receiver = new SemanticSnapshotReceiver('app', 'instance');
         try {
             receiver.acceptPrepared(draft('instance', 1),'authoritative',[{name:'File',multiplicity:'single'}]);
-            const interaction = receiver.interaction(policy, { resolve: () => null });
+            const interaction = receiver.interaction(policy, { execution: { resolve: () => null } });
             receiver.acceptPrepared(draft('instance', 2, 'latest TS commit'));
             const observed = await interaction.observe();
             expect(observed.status).toBe('observed'); expect(JSON.stringify(observed)).toContain('latest TS commit');
@@ -91,7 +91,7 @@ describe('refresh before the existing Scope observation', () => {
         try {
             expect(prepare()).toMatchObject({ ok: true });
             expect(publish().status).toBe('published');
-            const interaction = receiver.interaction(fullPolicy, { resolve: () => binding });
+            const interaction = receiver.interaction(fullPolicy, { execution: { resolve: () => binding } });
             const initial = await interaction.observe();
             if (initial.status !== 'observed') throw new Error(initial.issue.code);
             expect(interaction.adoptObservation(initial.observation.observationId)).toEqual({ status: 'adopted' });
@@ -127,7 +127,7 @@ describe('refresh before the existing Scope observation', () => {
     it('joins reception of a correlated fresh snapshot instead of reading old data or waiting for a notification', async () => {
         const x = fixture(); x.host.onUpdate = vi.fn();
         const observing = x.turns.prepare();
-        expect(x.worker.postMessage).toHaveBeenCalledWith({ type: 'FLUSH_PROJECTION', requestId: expect.any(String), known: expect.objectContaining({producerSeq:1}) });
+        expect(x.worker.postMessage).toHaveBeenCalledWith({ type: 'FLUSH_PROJECTION', requestId: expect.any(String), retain: true });
         x.publish(2); const observed = await observing;
         expect(observed.status).toBe('prepared'); expect(JSON.stringify(observed)).toContain('updated');
         expect(x.host.onUpdate).not.toHaveBeenCalled();
@@ -139,6 +139,37 @@ describe('refresh before the existing Scope observation', () => {
         expect(x.host.getResourceReport().interactions).toEqual({ closed: true, retainedOperations: 0 });
     });
 
+    it('takes ownership of a confirmed sample even if a fault recovers before the waiter resumes', async () => {
+        const x = fixture();
+        const observation = x.turns.prepare();
+        const store = x.internals.snapshotReceiver.core.store;
+        const original = x.sent().requestId;
+        x.publish(2);
+        expect(store.inspect().activeHolds).toBe(1);
+        x.send({ type: 'SNAPSHOT_PREPARE_FAILED', appId: 'app', instanceId: x.host.appInstanceId,
+            producerSeq: 3, sourceEpoch: 2, error: { code: 'SNAPSHOT_INVALID', message: 'failed publication' } });
+        x.send({ type: 'SNAPSHOT_PREPARED', draft: { ...draft(x.host.appInstanceId, 4, 'recovered'), healthySince: 4 } });
+        expect(await observation).toMatchObject({ status: 'rejected' });
+        expect(store.inspect().activeHolds).toBe(0);
+        expect(x.internals.pendingRequests.size).toBe(0);
+        expect(x.worker.postMessage).toHaveBeenLastCalledWith({ type: 'RELEASE_PROJECTION', requestId: original });
+    });
+
+    it('preserves a confirmed sample when only normal publication reaches the receiver before the waiter', async () => {
+        const x = fixture();
+        const observation = x.turns.prepare();
+        x.publish(2, 'the exact sample');
+        x.publish(3, 'latest only', false);
+        const result = await observation;
+        expect(result).toMatchObject({ status: 'prepared', candidate: { observation: {
+            views: [{ content: { value: 'the exact sample' } }],
+        } } });
+        if (result.status === 'prepared') result.candidate.discard();
+        expect(committedState(x.host)).toMatchObject({ status: 'ready', snapshot: {
+            views: [{ content: { value: 'latest only' } }],
+        } });
+    });
+
     it('applies the installed byte limit at the Host even for a complete Worker snapshot', async () => {
         const x = fixture({ observation: { maxCanonicalBytes: 4096 } });
         const over = x.turns.prepare(); x.publish(2, 'x'.repeat(5000));
@@ -148,6 +179,22 @@ describe('refresh before the existing Scope observation', () => {
         expect(await fits).toMatchObject({ status: 'prepared', candidate: { observation: { views: [{ content: { value: 'fits the limit' } }] } } });
     });
 
+    it('releases the Producer association when a successfully accepted Frame cannot be held', async () => {
+        const x = fixture();
+        const receiver = x.internals.snapshotReceiver as SemanticSnapshotReceiver;
+        const acquire = vi.spyOn(receiver, 'holdSnapshot').mockReturnValueOnce({
+            status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY', message: 'Original Frame exceeded hold capacity' },
+        });
+        const observing = x.turns.prepare();
+        const id = x.sent().requestId;
+        x.publish(2);
+        expect(await observing).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
+        expect(acquire).toHaveBeenCalledTimes(1);
+        expect(committedState(x.host)).toMatchObject({ status: 'ready' });
+        expect(x.worker.postMessage).toHaveBeenLastCalledWith({ type: 'RELEASE_PROJECTION', requestId: id });
+        expect(x.internals.pendingRequests.size).toBe(0);
+    });
+
     it('keeps the App wait slot after timeout; retries do not accumulate work, and a late terminal permits recovery', async () => {
         vi.useFakeTimers(); const x = fixture();
         const observing = x.turns.prepare();
@@ -155,9 +202,11 @@ describe('refresh before the existing Scope observation', () => {
         expect(await observing).toMatchObject({ status: 'rejected', issue: { code: 'PROJECTION_TIMEOUT' } });
         for (let i = 0; i < 5; i++) expect(await x.turns.prepare()).toMatchObject({ status: 'rejected' });
         expect(x.worker.postMessage).toHaveBeenCalledTimes(1); expect(x.internals.pendingRequests.size).toBe(1);
+        const expired = x.sent().requestId;
         x.publish(2); expect(x.internals.pendingRequests.size).toBe(0);
+        expect(x.worker.postMessage).toHaveBeenLastCalledWith({ type: 'RELEASE_PROJECTION', requestId: expired });
         const recovered = x.turns.prepare(); x.publish(3); expect((await recovered).status).toBe('prepared');
-        expect(x.worker.postMessage).toHaveBeenCalledTimes(2);
+        expect(x.worker.postMessage.mock.calls.filter(([message]) => message.type === 'FLUSH_PROJECTION')).toHaveLength(2);
     });
 
     it('App close rejects the pending refresh waiter but retains the actual request until channel drain', async () => {
@@ -184,33 +233,36 @@ describe('refresh before the existing Scope observation', () => {
         expect(x.host.getResourceReport().interactions.retainedOperations).toBe(1);
     });
 
-    it('uses the newest accepted publication, including an unchanged push, without publishing or equating the observations', async () => {
+    it('waits for an unretained preview to settle, then samples a full Frame and reuses its identical content', async () => {
         const x = fixture();
         await x.prime();
         const report = committedState(x.host);
         x.publish(3, 'updated', false);
         expect(snapshotId(x.host)).toBe(report.status === 'ready' ? report.snapshot.id : undefined);
         x.host.onUpdate = vi.fn();
-        const before = committedState(x.host);
-        const first = x.turns.prepare();
         const preview = x.host.preview();
+        const first = x.turns.prepare();
         expect(x.sent().known).toEqual({ appId: 'app', instanceId: x.host.appInstanceId, sourceEpoch: 3, producerSeq: 3 });
+        expect(x.sent().retain).toBe(false);
         expect(x.worker.postMessage).toHaveBeenCalledTimes(2);
         x.confirm({ requestId: 'unowned' });
         expect(x.internals.pendingRequests.size).toBe(1);
         x.confirm();
         expect((await preview).status).toBe('previewed');
+        await vi.waitFor(() => expect(x.sent()).toMatchObject({ retain: true }));
+        expect(x.sent()).not.toHaveProperty('known');
+        x.publish(4);
         const a = await first;
         if (a.status !== 'prepared') throw new Error(a.issue.code);
         x.turns.adopt(a.candidate);
         const next = x.turns.prepare();
-        x.confirm();
+        x.publish(5);
         const b = await next;
         if (b.status !== 'prepared') throw new Error(b.issue.code);
         x.turns.adopt(b.candidate);
         expect(b.candidate.observation.source).toEqual(a.candidate.observation.source);
         expect(b.candidate.observation.observationId).not.toBe(a.candidate.observation.observationId);
-        expect(committedState(x.host)).toEqual(before);
+        expect(snapshotId(x.host)).toBe(a.candidate.observation.source.snapshotId);
         expect(x.host.onUpdate).not.toHaveBeenCalled();
     });
 
@@ -224,60 +276,69 @@ describe('refresh before the existing Scope observation', () => {
     ])('rejects an active confirmation with %s and requires a new actual refresh', async (_name, prime, fields) => {
         const x = fixture();
         if (prime) await x.prime();
-        const waiting = x.turns.prepare();
+        const waiting = x.host.preview();
         x.confirm(fields);
         expect(await waiting).toMatchObject({ status: 'rejected', issue: { code: 'OBSERVATION_REFRESH_FAILED' } });
-        const next = x.turns.prepare();
+        const next = x.host.preview();
         expect(x.sent().known).toEqual(x.internals.snapshotReceiver.currentPublication());
         x.publish(3);
-        expect((await next).status).toBe('prepared');
+        expect((await next).status).toBe('previewed');
     });
 
-    it.each(['advanced', 'degraded'])('rejects an answer whose resident publication has %s', async (mode) => {
+    it('requires a full Frame for a retained request, even when a shortcut stamp matches the current publication', async () => {
+        const x = fixture();
+        const waiting = x.turns.prepare();
+        x.confirm(x.internals.snapshotReceiver.currentPublication());
+        expect(await waiting).toMatchObject({ status: 'rejected', issue: { code: 'OBSERVATION_REFRESH_FAILED' } });
+        expect(x.worker.postMessage).toHaveBeenLastCalledWith({ type: 'RELEASE_PROJECTION', requestId: x.sent().requestId });
+    });
+
+    it.each(['advanced', 'degraded'])('checks the original preview admission when the resident publication has %s', async (mode) => {
         const x = fixture();
         await x.prime();
-        const waiting = x.turns.prepare();
+        const waiting = x.host.preview();
         if (mode === 'advanced') x.publish(3, 'new body', false);
         else x.send({ type: 'SNAPSHOT_PREPARE_FAILED', ...x.sent().known, producerSeq: 3,
             error: { code: 'SNAPSHOT_INVALID', message: 'source fault', path: '$.views' } });
         x.confirm();
-        expect(await waiting).toMatchObject({ status: 'rejected', issue: { code: 'OBSERVATION_REFRESH_FAILED' } });
-        const recovered = x.turns.prepare();
+        if (mode === 'advanced') expect(await waiting).toMatchObject({ status: 'previewed', views: [{ content: { value: 'new body' } }] });
+        else expect(await waiting).toMatchObject({ status: 'rejected', issue: { code: 'OBSERVATION_REFRESH_FAILED' } });
+        const recovered = x.host.preview();
         expect(x.sent().known).toEqual(x.internals.snapshotReceiver.currentPublication());
         if (mode === 'degraded') x.send({ type: 'SNAPSHOT_PREPARED', requestId: x.sent().requestId, draft: { ...draft(x.host.appInstanceId, 4, 'updated'), healthySince: 4 } });
         else x.publish(4);
-        expect((await recovered).status).toBe('prepared');
+        expect((await recovered).status).toBe('previewed');
     });
 
     it('consumes only the original slot for a late confirmation, without clearing a healthy basis or completing a later slot', async () => {
         vi.useFakeTimers();
         const x = fixture();
         await x.prime();
-        const waiting = x.turns.prepare();
+        const waiting = x.host.preview();
         const expired = x.sent();
         await vi.advanceTimersByTimeAsync(50);
         expect(await waiting).toMatchObject({ status: 'rejected', issue: { code: 'PROJECTION_TIMEOUT' } });
         x.confirm({ producerSeq: 999 });
         expect(x.internals.pendingRequests.size).toBe(0);
-        const next = x.turns.prepare();
+        const next = x.host.preview();
         expect(x.sent().known).toEqual(expired.known);
         x.confirm({ requestId: expired.requestId });
         expect(x.internals.pendingRequests.size).toBe(1);
         x.confirm();
-        expect((await next).status).toBe('prepared');
+        expect((await next).status).toBe('previewed');
     });
 
     it('discards a previous lifecycle response and requires a full refresh for the successor', async () => {
         const x = fixture();
         await x.prime();
-        const waiting = x.turns.prepare();
+        const waiting = x.host.preview();
         x.internals.lifecycleContextVersion++;
         x.confirm();
         expect(await waiting).toMatchObject({ status: 'rejected', issue: { code: 'PROJECTION_CLOSED' } });
-        const next = x.turns.prepare();
+        const next = x.host.preview();
         expect(x.sent().known).toEqual(x.internals.snapshotReceiver.currentPublication());
         x.publish(3);
-        expect((await next).status).toBe('prepared');
+        expect((await next).status).toBe('previewed');
     });
 
     it('does not treat a generic response as a fresh Snapshot and releases its failed request for an explicit retry', async () => {

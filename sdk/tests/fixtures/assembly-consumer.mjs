@@ -18,7 +18,7 @@ async function openLocalWorkItems(factory, desktopId, projectionLimits, appId) {
     const registry = createViewOwnedTools(identity.appId, identity.instanceId);
     const projection = new SemanticProjectionCoordinator({ identity: () => identity });
     const controller = new AbortController();
-    let cleanup, cleanupCompletion;
+    let cleanup, cleanupCompletion, pendingViewTypes;
     let cleanupStopped = false;
     function stopCleanup() {
         if (cleanupStopped) return;
@@ -38,33 +38,45 @@ async function openLocalWorkItems(factory, desktopId, projectionLimits, appId) {
             assert.equal(cleanup, undefined);
             cleanup = owner;
         } },
-        defineViewTypes: definitions => { projection.assertWritable(); registry.defineViewTypes(definitions); },
+        defineViewTypes(definitions) {
+            projection.assertWritable();
+            registry.defineViewTypes(definitions);
+            pendingViewTypes = registry.viewTypes();
+        },
         readViewId: owner => projection.readViewId(owner, registry),
         requestAttention() {},
         publishFrame(build, options) {
             assert.equal(options, undefined, 'Work Items only uses ordinary commits in this scenario');
             const result = commitAppFrame(projection, registry, build);
-            const publication = projection.publishTo(core.committer);
+            const publication = projection.publishTo(core.committer, pendingViewTypes);
+            if (publication.status !== 'rejected') pendingViewTypes = undefined;
             if (result.ok) assert.ok(['published', 'unchanged'].includes(publication.status));
             return result;
         },
     };
     assert.equal(await factory.initialize(context), undefined);
-    const binding = {
-        identity: {},
-        isLive: ({ tool, receiver }) => !controller.signal.aborted && !projection.failed &&
-            registry.validateTypeToolBinding(tool, receiver).success,
-        execute: async ({ source, effectiveInput }) => ({
-            kind: 'tool-result', ...await registry.invokeTypeTool(source.tool, source.receiver, effectiveInput),
-        }),
-    };
     const authority = createAppInteraction(core.store, { ...identity, namespace: identity.instanceId, now: Date.now,
         observationLimits: projectionLimits,
         policy: { project: ({ source }) => ({
             refs: Object.values(source.refs).map(ref => ({ viewId: ref.ownerViewId, viewInstanceId: ref.ownerViewInstanceId, refId: ref.id })),
             toolIds: Object.keys(source.tools),
         }), authorize: () => true, canReadReceipt: () => true },
-        execution: { resolve: source => source.appId === identity.appId && source.instanceId === identity.instanceId ? binding : null },
+        execution: {
+            retain({ sourceEpoch }) {
+                assert.ok(projection.healthy && projection.token().epoch === sourceEpoch);
+                const held = registry.retainExecution();
+                const healthySince = projection.healthySince;
+                const original = {
+                    identity: held,
+                    isLive: ({ tool, receiver }) => !controller.signal.aborted && projection.healthy &&
+                        projection.healthySince === healthySince && registry.validateTypeToolBinding(tool, receiver).success,
+                    execute: async ({ source, effectiveInput }) => ({
+                        kind: 'tool-result', ...await held.invokeTypeTool(source.tool, source.receiver, effectiveInput),
+                    }),
+                };
+                return { execution: { resolve: () => original }, retainExecution: held.retainExecution, release: held.release };
+            },
+        },
     });
     return {
         app: { installationId: appId + '_installation', appId: identity.appId, appInstanceId: identity.instanceId, name: appId, status: 'running' },

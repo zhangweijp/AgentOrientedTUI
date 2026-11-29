@@ -26,7 +26,8 @@ it('stops admission and joins the accepted App before cleaning the Desktop', asy
                 send({ kind, id }) {
                     if (kind === 'initialize') { emit({ kind: 'reply', id, status: 'ready' });return; }
                     if (kind === 'open') {
-                        const accepted = launch.acceptProjection({ sourceEpoch: 1, producerSeq: 1, healthySince: 1, views: [], refs: [], tools: [] }, 'authoritative');
+                        const accepted = launch.acceptProjection({ sourceEpoch: 1, producerSeq: 1, healthySince: 1,
+                            views: [], refs: [], tools: [], viewTypes: [] }, 'authoritative', id);
                         if (accepted.status !== 'accepted') throw Error(accepted.issue.code);
                         emit({ kind: 'reply', id, status: 'done', publication: accepted.publication }); return;
                     }

@@ -3,7 +3,7 @@ import type { AppSnapshot } from '../snapshot/types.js';
 import type { RefArgumentSource } from '../tool/snapshot-value-arguments.js';
 import type { ActiveTurn, AdoptTurnResult, AppInteraction, InvocationRequest, CancellationSignal, InvokeResult,
     Issue, ObservationCandidate, PrepareObservationResult, InspectRefMode, InspectRefResult, ReadPublicRefsResult, TurnSelection } from './app-interaction-types.js';
-import type { ObservedRef, ViewIdentity, ObservationOptions } from './observation-types.js';
+import type { ObservedRef, ViewIdentity } from './observation-types.js';
 import { installObservationAdoptions, noObservationCleanupIssues, releaseObservationHolds, type ObservationAdoption } from './observation-registry.js';
 import { inspectTurnRef, readTurnPublicRefs } from './public-refs.js';
 
@@ -21,7 +21,7 @@ export interface RefSourceHold {
 export interface RequestSourceAuthority {
     readonly appId: string;
     acquire(observationId: string): RefSourceHold | { issue: Issue };
-    prepare(observationId: string, windows: unknown): { status: 'ready'; plan: ObservationAdoption } | { status: 'rejected'; issue: Issue };
+    prepare(observationId: string, windows: unknown, ...tools: [] | [unknown]): { status: 'ready'; plan: ObservationAdoption } | { status: 'rejected'; issue: Issue };
     revokeWindows(target?: ViewIdentity, channel?: 'body' | 'close' | 'all'): void;
     detach(observationId: string): (() => void) | undefined;
 }
@@ -107,9 +107,12 @@ export function createTurnCoordinator() {
         return retire(binding);
     }
 
-    async function prepareObservation(client: RequestSourceClient, isLive: () => boolean, options?: ObservationOptions): Promise<PrepareObservationResult> {
+    async function prepareObservation(client: RequestSourceClient, isLive: () => boolean): Promise<PrepareObservationResult> {
+        if (arguments.length > 2) return rejectTurn(Object.freeze({
+            code: 'OBSERVATION_INVALID', message: 'Prepare observation takes no options. Select ordinary tools at adoption.',
+        }));
         if (closed || !isLive()) return rejectTurn(unavailable);
-        const result = await client.observe(options);
+        const result = await client.observe();
         if (result.status === 'rejected') return result;
         const authority = authorities.get(client);
         if (!authority) return rejectTurn(unavailable);
@@ -140,14 +143,16 @@ export function createTurnCoordinator() {
                 const element = Object.getOwnPropertyDescriptor(supplied, String(index));
                 const selection = plainConfigObject(
                     element?.enumerable && 'value' in element ? element.value : undefined,
-                    ['candidate', 'windows'],
+                    ['candidate', 'windows', 'toolIds'],
                     `$.apps[${index}]`,
                 );
                 const entry = candidates.get(selection.candidate as ObservationCandidate);
                 const authority = entry?.authority.deref();
                 if (!entry || !authority || apps.has(authority.appId)) return rejectTurn(invalidTurn);
                 if (!entry.client.deref() || !entry.isLive()) return rejectTurn(unavailable);
-                const selected = authority.prepare(entry.observationId, selection.windows);
+                const selected = Object.hasOwn(selection, 'toolIds')
+                    ? authority.prepare(entry.observationId, selection.windows, selection.toolIds)
+                    : authority.prepare(entry.observationId, selection.windows);
                 if (selected.status === 'rejected') return selected;
                 plans.push(selected.plan);
                 apps.set(authority.appId, { ...entry, visibleRefs: selected.plan.visibleRefs });

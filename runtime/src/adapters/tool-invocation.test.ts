@@ -6,7 +6,7 @@ import { captureToolInvocationTerminal } from './worker-message-capture.js';
 
 const receiver = { viewId: 'file', viewInstanceId: 'mount', activationId: 'entry' };
 const source = { requestId: 'op', appId: 'app', instanceId: 'run' };
-const packet = () => ({ ...source, type: 'VIEW_TOOL_INVOKE', receiver: { ...receiver },
+const packet = () => ({ ...source, type: 'VIEW_TOOL_INVOKE', sampleId: 'sample', receiver: { ...receiver },
     tool: { id: 'tool', name: 'write', viewType: 'file' },
     effectiveArgs: { lines: [{ value: '中文\n' }] },
     localRefs: [{ param: 'lines', index: 0, refId: 'line', viewId: 'file', viewInstanceId: 'mount', since: 1 }],

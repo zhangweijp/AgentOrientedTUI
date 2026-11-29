@@ -151,7 +151,7 @@ describe('Snapshot metadata boundary', () => {
     it('preserves unchanged identity, degraded lastGood, and recovery revision', () => {
         const core = createSnapshotCore({ appId: 'app', instanceId: 'instance', now: () => 7 });
         try {
-            const first = core.committer.accept(fixture());
+            const first = core.committer.accept(fixture(), 'authoritative', [{ name: 'Type', multiplicity: 'multiple' }]);
             if (first.status !== 'published') throw new Error('Expected publication');
             expect(Object.getOwnPropertyDescriptor(first.snapshot, 'contentDigest')).toEqual({
                 value: expected.contentDigest, writable: false, enumerable: true, configurable: false,
@@ -187,7 +187,7 @@ it('retains complete metadata for a legal empty Snapshot application', () => {
     frozenData(checked.value.draft);
     const core = createSnapshotCore({ appId: input.appId, instanceId: input.instanceId });
     try {
-        expect(core.committer.accept(input)).toMatchObject({ status: 'published', snapshot: { contentDigest: expected.emptyContentDigest } });
+        expect(core.committer.accept(input, 'authoritative', [])).toMatchObject({ status: 'published', snapshot: { contentDigest: expected.emptyContentDigest } });
     } finally { core.lifecycle.dispose(); }
 });
 

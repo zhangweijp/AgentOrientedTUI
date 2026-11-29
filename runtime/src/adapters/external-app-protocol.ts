@@ -9,7 +9,8 @@ import type {
 
 const protocol = 'aotui-app';
 const major = 2;
-const supported: readonly string[] = ['attention'];
+const retainedObservation = 'retained-observation';
+const supported: readonly string[] = ['attention', retainedObservation];
 type Packet = Readonly<Record<string, JsonValue>>;
 
 const invalid = (message: string, path: string): AppExecutionIssue => ({ code: 'APP_PROTOCOL_INVALID', message, path });
@@ -49,12 +50,13 @@ export function externalAppProtocol(launch: AppExecutionLaunch, write: (packet: 
 
     function send(request: AppExecutionRequest) {
         const { kind, id, ...details } = request;
+        if (kind === 'releaseSample') { write({ type: kind, id }); return; }
         pending.set(id, kind);
         try {
             if (kind === 'initialize') {
                 if (startupSealed) throw new Error('Startup is sealed');
                 greeting = id;
-                write({ type: 'hello', protocol, major, capabilities: supported, requires: [] });
+                write({ type: 'hello', protocol, major, capabilities: supported, requires: [retainedObservation] });
             } else if (kind === 'invoke' || kind === 'closeView') {
                 write({ type: kind, id, appId: launch.appId, instanceId: launch.instanceId, ...details });
             } else {
@@ -90,12 +92,17 @@ export function externalAppProtocol(launch: AppExecutionLaunch, write: (packet: 
             fail(id, runtimeProtocolError({ code: 'CAPABILITY_REQUIRED', message: `App requires unsupported capability ${missing}.`, path: '$.requires' }));
             return;
         }
+        if (!offered.includes(retainedObservation)) {
+            fail(id, runtimeProtocolError({ code: 'CAPABILITY_REQUIRED', message: `App must offer capability ${retainedObservation}.`, path: '$.capabilities' }));
+            return;
+        }
         capabilities = supported.filter(name => offered.includes(name));
         const { appId, instanceId, desktopId, name, config, toolsEnabled } = launch;
         if (startupSealed) return;
         // Even a thrown write does not prove the App did not acquire resources.
         initializeAttempted = true;
-        try { write({ type: 'initialize', id, appId, instanceId, desktopId, name, ...(config === undefined ? {} : { config }), toolsEnabled, capabilities }); }
+        try { write({ type: 'initialize', id, appId, instanceId, desktopId, name, ...(config === undefined ? {} : { config }),
+            toolsEnabled, capabilities, extensions: { projectionLimits: launch.projectionLimits } }); }
         catch (error) {
             emit({ kind: 'waitFailed', id, error: error instanceof Error ? error : new Error('Initialize delivery failed') });
         }

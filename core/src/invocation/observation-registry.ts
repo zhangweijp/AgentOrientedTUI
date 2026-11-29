@@ -1,9 +1,9 @@
-import { isInstanceName, isViewTypeName, SNAPSHOT_SCHEMA_VERSION } from '../snapshot/types.js';
-import { utf8Size, copyJson, checkWireJson, isSnapshotDataError } from '../snapshot/json.js';
+import { isInstanceName, SNAPSHOT_SCHEMA_VERSION } from '../snapshot/types.js';
+import { utf8Size } from '../snapshot/json.js';
 import type { AppIdentityReader, AppSnapshot, SnapshotHold, SnapshotStore } from '../snapshot/types.js';
-import { currentPublishedSnapshot } from '../snapshot/store.js';
+import { currentPublishedEpoch, currentPublishedSnapshot } from '../snapshot/store.js';
 import { sameToolDefinition, viewToolReceiver } from '../tool/source-binding.js';
-import type { AppPreviewResult, Issue, InvocationSource, ViewCloseReceiver } from './app-interaction-types.js';
+import type { AppPreviewResult, ExecutionResolver, Issue, InvocationSource, ObservationSample, RetainedExecution, ViewCloseReceiver } from './app-interaction-types.js';
 import { refKey as rawRefKey } from '../snapshot/snapshot-support.js';
 import { DEFAULT_PROJECTION_LIMITS, normalizeProjectionLimits,
     plainConfigObject as configuration } from '../snapshot/projection-limits.js';
@@ -21,7 +21,7 @@ import {
     RegistryFailure,
 } from './observation-projection.js';
 import type {
-    Observation, ObservationGrant, ObservationOptions,
+    Observation, ObservationGrant,
     ObservationRegistryOptions, ObservationRegistryStats, ObservationRejected, ObservationSource, ObservationIssue,
     ObservedRef, ProjectionLimits, RefGrant, RefIdentity, ReservationHandle, ViewIdentity,
 } from './observation-types.js';
@@ -72,48 +72,8 @@ function validateRefGrant(ref: RefGrant): void {
     }
 }
 
-/** Capture before asynchronous sampling. Effective instance limits are checked again at Core admission. */
-export function captureObservationOptions(input: unknown, limits: ProjectionLimits = DEFAULT_PROJECTION_LIMITS):
-    Readonly<{ status: 'ready'; options: ObservationOptions }> | ObservationRejected {
-    try {
-        if (input === undefined) return Object.freeze({ status: 'ready', options: Object.freeze({}) });
-        let captured: Record<string, unknown>;
-        try { captured = configuration(input, ['excludeToolIds'], '$'); }
-        catch (error) {
-            const path = error instanceof Error && 'path' in error && typeof error.path === 'string' ? error.path : '$';
-            fail('OBSERVATION_INVALID', path, 'Expected observation options.');
-        }
-        if (!Object.hasOwn(captured, 'excludeToolIds')) return Object.freeze({ status: 'ready', options: Object.freeze({}) });
-        const ids = captured.excludeToolIds;
-        const field = '$.excludeToolIds';
-        if (!Array.isArray(ids) || ids.length > limits.maxTools) fail('OBSERVATION_INVALID', field, 'Expected a bounded list of Tool IDs.');
-        let list: unknown;
-        try {
-            list = copyJson(ids, limits.metadata);
-            checkWireJson(list, limits.metadata);
-        } catch (error) {
-            const suffix = isSnapshotDataError(error) ? error.path.slice(1) : '';
-            fail('OBSERVATION_INVALID', field + suffix, 'Expected bounded JSON Tool IDs.');
-        }
-        const seen = new Set<string>();
-        for (const [index, value] of (list as readonly unknown[]).entries()) {
-            const path = field + '[' + index + ']';
-            if (typeof value !== 'string' || !value.length) fail('OBSERVATION_INVALID', path, 'Expected a canonical Tool ID.');
-            let parts: unknown;
-            try { parts = JSON.parse(value); } catch { fail('OBSERVATION_INVALID', path, 'Expected a canonical Tool ID.'); }
-            if (!Array.isArray(parts) || parts.length !== 3 || !isInstanceName(parts[0]) || !isViewTypeName(parts[1]) ||
-                typeof parts[2] !== 'string' || !parts[2].trim() || JSON.stringify(parts) !== value || seen.has(value))
-                fail('OBSERVATION_INVALID', path, 'Expected each canonical Tool ID once.');
-            seen.add(value);
-        }
-        try { checkWireJson({ excludeToolIds: list }, limits.metadata); }
-        catch { fail('OBSERVATION_INVALID', field, 'Tool exclusions exceed the metadata limit.'); }
-        return Object.freeze({ status: 'ready', options: Object.freeze({ excludeToolIds: list as readonly string[] }) });
-    } catch (error) { return rejected(error); }
-}
-
 function projectObservation(frame: ObservationFrame, source: ObservationSource, id: string,
-    grant: ObservationGrant, limits: ProjectionLimits, canExposeTools?: () => boolean, options?: ObservationOptions) {
+    grant: ObservationGrant, limits: ProjectionLimits, canExposeTools?: () => boolean) {
     const invalid = 'OBSERVATION_PROJECTION_INVALID';
     object(grant, ['refs', 'toolIds'], invalid, ['closeViews']);
     if (!Array.isArray(grant.refs) || !Array.isArray(grant.toolIds)) fail(invalid);
@@ -146,8 +106,6 @@ function projectObservation(frame: ObservationFrame, source: ObservationSource, 
             closeViews.add(view.viewInstanceId);
         }
     }
-    // Validate every original grant field before subtracting ordinary Tools.
-    for (const id of options?.excludeToolIds ?? []) toolIds.delete(id);
     const exposeTools = canExposeTools === undefined || canExposeTools();
     const tools = exposeTools ? projectObservedTools(frame, toolIds) : [];
     const projectedRefs: ObservedRef[] = sourceRefs.flatMap(ref => {
@@ -164,6 +122,8 @@ function projectObservation(frame: ObservationFrame, source: ObservationSource, 
 interface Hold {
     readonly source: AppSnapshot;
     readonly hold: SnapshotHold;
+    readonly execution?: ExecutionResolver;
+    readonly retention?: RetainedExecution;
     readonly revokedViews: Set<string>;
     readonly revokedCloseViews: Set<string>;
 }
@@ -175,7 +135,7 @@ export interface Reservation extends Hold {
 export interface RegisteredObservation extends Hold {
     readonly observation: Observation;
     readonly metadata: ObservationGrant;
-    selected?: SelectedWindows;
+    selected?: SelectedWindows & { readonly toolIds: ReadonlySet<string> };
 }
 export interface ObservationState {
     readonly appId: string;
@@ -214,6 +174,10 @@ export function releaseObservationHolds(releases: readonly ((() => void) | undef
     const issues: Issue[] = [];
     for (const release of releases) try { release?.(); } catch { issues.push(releaseFailure); }
     return issues.length ? Object.freeze(issues) : noObservationCleanupIssues;
+}
+
+function releaseHold(hold: SnapshotHold | undefined, retention: RetainedExecution | undefined): void {
+    try { hold?.release(); } finally { retention?.release(); }
 }
 
 export function createObservationOperations(store: SnapshotStore & AppIdentityReader, options: ObservationRegistryOptions,
@@ -315,17 +279,45 @@ export function createObservationOperations(store: SnapshotStore & AppIdentityRe
         return { body: select(selection.activeViews, 'activeViews'),
             close: select(Object.hasOwn(selection, 'closeViews') ? selection.closeViews : [], 'closeViews') };
     }
-    function prepareAdoption(observationId: string, windows?: unknown): { status: 'ready'; plan: ObservationAdoption } | ObservationRejected {
+    function selectTools(candidate: RegisteredObservation, body: ReadonlySet<string>, ...tools: [] | [unknown]): ReadonlySet<string> {
+        if (!tools.length && candidate.selected) return candidate.selected.toolIds;
+        const granted = new Set(candidate.observation.tools.map(tool => tool.id));
+        const eligible = new Set<string>();
+        for (const view of candidate.source.views) {
+            if (!body.has(view.viewInstanceId)) continue;
+            for (const { toolId } of view.toolBindings) {
+                if (granted.has(toolId)) eligible.add(toolId);
+            }
+        }
+        if (!tools.length) return eligible;
+        const [input] = tools;
+        if (!Array.isArray(input) || input.length > limits.maxTools)
+            fail('OBSERVATION_INVALID', '$.toolIds', 'Expected a bounded array of original ordinary Tool IDs.');
+        const ids = bounded<unknown[]>(input, limits.metadata, 'OBSERVATION_INVALID', '$.toolIds').value;
+        const selected = new Set<string>();
+        for (const [index, id] of ids.entries()) {
+            if (!text(id) || !eligible.has(id) || selected.has(id))
+                fail('OBSERVATION_INVALID', '$.toolIds[' + index + ']', 'Select each granted Tool once from the selected body mounts.');
+            selected.add(id);
+        }
+        return selected;
+    }
+    function prepareAdoption(observationId: string, windows?: unknown, ...tools: [] | [unknown]): { status: 'ready'; plan: ObservationAdoption } | ObservationRejected {
         try {
             refresh(); requireActive();
             if (!text(observationId) || utf8Size(observationId) > 256) fail('OBSERVATION_INVALID');
             const candidate = state.observations.get(observationId);
             if (!candidate) fail('OBSERVATION_UNAVAILABLE');
             const previous = state.adoptedObservationId;
-            const selected = windows === undefined && candidate.selected ? candidate.selected : selectWindows(candidate, windows);
-            if (candidate.selected && (['body','close'] as const).some(key => candidate.selected![key].size !== selected[key].size ||
-                [...selected[key]].some(id => !candidate.selected![key].has(id)))) {
-                fail('OBSERVATION_INVALID', '$.windows', 'Prepare a new observation to change its Window selection.');
+            const mounts = windows === undefined && candidate.selected ? candidate.selected : selectWindows(candidate, windows);
+            const selected = { body: mounts.body, close: mounts.close, toolIds: selectTools(candidate, mounts.body, ...tools) };
+            if (candidate.selected) {
+                for (const key of ['body', 'close', 'toolIds'] as const) {
+                    const prior = candidate.selected[key];
+                    if (prior.size !== selected[key].size || [...selected[key]].some(id => !prior.has(id)))
+                        fail('OBSERVATION_INVALID', key === 'toolIds' ? '$.toolIds' : '$.windows',
+                            'Prepare a new observation to change its adopted selection.');
+                }
             }
             const isRetained = () => !state.closing && state.adoptedObservationId === previous &&
                 state.observations.get(observationId) === candidate;
@@ -348,12 +340,11 @@ export function createObservationOperations(store: SnapshotStore & AppIdentityRe
                         closes.some(view => candidate.revokedCloseViews.has(view.viewInstanceId))) changed();
                     if (latest === candidate.source) return;
                     const live = new Map(latest.views.map(view => [view.viewInstanceId, view]));
-                    const grantedTools = new Set(candidate.metadata.toolIds);
                     for (const view of views) {
                         const mount = live.get(view.viewInstanceId);
                         if (!mount || mount.id !== view.id) return changed();
                         for (const { toolId, activationId } of view.toolBindings) {
-                            if (!grantedTools.has(toolId)) continue;
+                            if (!selected.toolIds.has(toolId)) continue;
                             const tool = latest.tools[toolId];
                             if (!tool || !sameToolDefinition(candidate.source.tools[toolId]!, tool) ||
                                 !mount.toolBindings.some(binding => binding.toolId === toolId && binding.activationId === activationId)) changed();
@@ -393,7 +384,7 @@ export function createObservationOperations(store: SnapshotStore & AppIdentityRe
     }
     function captureTool(observationId: string, toolId: string, viewId: unknown) {
         const value = original(observationId);
-        const tool = value.metadata.toolIds.includes(toolId) ? value.source.tools[toolId] : undefined;
+        const tool = value.selected?.toolIds.has(toolId) ? value.source.tools[toolId] : undefined;
         if (!tool) fail('TOOL_UNAVAILABLE', undefined, 'The original observation did not grant this Tool.');
         const single = tool.multiplicity === 'single';
         if (single ? viewId !== undefined : !isInstanceName(viewId)) fail('TOOL_INVALID_ARGS', '$.view_id',
@@ -452,7 +443,6 @@ export function createObservationOperations(store: SnapshotStore & AppIdentityRe
     }
     return Object.freeze({
         isCurrent, releaseAll, stats, visibleRefs, prepareAdoption, detach, revokeWindows,
-        captureOptions: (input: unknown) => captureObservationOptions(input, limits),
         stillEligible(observationId: string, view: ViewIdentity): boolean {
             const value = state.observations.get(observationId);
             return !state.closing && state.adoptedObservationId === observationId && !!value && eligible(value, view);
@@ -460,31 +450,53 @@ export function createObservationOperations(store: SnapshotStore & AppIdentityRe
         isRefView(observationId: string, view: ViewIdentity): boolean {
             try { return eligible(adopted(observationId), view); } catch { return false; }
         },
-        begin() {
-            let hold: SnapshotHold | undefined;
+        begin(sample?: Extract<ObservationSample, { status: 'sampled' }>,
+            capture?: (snapshot: AppSnapshot, sourceEpoch: number) => ExecutionResolver | RetainedExecution) {
+            let hold = sample?.hold;
+            let retention: RetainedExecution | undefined = sample;
             try {
                 refresh(); requireActive();
                 if (state.reservations.size || state.observations.size > (state.adoptedObservationId ? 1 : 0))
                     fail('OBSERVATION_CAPACITY');
-                const { id } = ready();
-                const acquired = store.acquire(id);
-                if (acquired.status === 'rejected') fail(acquired.issue.code);
-                hold = acquired.hold;
+                const latest = ready();
+                if (!hold) {
+                    const acquired = store.acquire(latest.id);
+                    if (acquired.status === 'rejected') fail(acquired.issue.code);
+                    hold = acquired.hold;
+                    if (hold.snapshot.id !== latest.id) fail('SNAPSHOT_UNAVAILABLE');
+                }
                 // The read adapter can copy a snapshot. The hold supplies the actual publication.
                 const source = hold.snapshot;
-                if (source.id !== id) fail('SNAPSHOT_UNAVAILABLE');
                 if (source.appId !== state.appId || source.instanceId !== state.instanceId) fail('APP_INSTANCE_MISMATCH');
                 if (source.schemaVersion !== SNAPSHOT_SCHEMA_VERSION) fail('SNAPSHOT_INVALID');
+                const published = currentPublishedSnapshot(source);
+                if (published?.admissionSinceRevision !== source.admissionSinceRevision || (!sample && published !== source))
+                    fail('OBSERVATION_WINDOW_CHANGED');
+                const epoch = currentPublishedEpoch(source);
+                if (epoch === undefined) fail('OBSERVATION_WINDOW_CHANGED');
                 checkViewCount(source, limits);
+                const captured = retention ?? capture?.(source, epoch);
+                if (captured && 'execution' in captured) retention = captured;
+                const execution = retention?.execution ?? (captured && 'resolve' in captured ? captured : undefined);
+                requireActive();
+                if (state.closing) fail('RESERVATION_UNAVAILABLE');
+                if (!sample && currentPublishedEpoch(source) !== epoch) fail('OBSERVATION_WINDOW_CHANGED');
+                const acquiredHold = hold, retainedExecution = retention;
+                const owned = retainedExecution
+                    ? Object.freeze({ snapshot: source, release: () => releaseHold(acquiredHold, retainedExecution) })
+                    : acquiredHold;
                 const token = Object.freeze({ reservation: true as const });
-                const value = { source, hold, revokedViews: new Set<string>(), revokedCloseViews: new Set<string>(), observationId: nextObservationId(), cancelled: false };
+                const value: Reservation = { source, hold: owned, ...(retainedExecution ? { retention: retainedExecution } : {}),
+                    ...(execution ? { execution } : {}),
+                    revokedViews: new Set<string>(), revokedCloseViews: new Set<string>(), observationId: nextObservationId(), cancelled: false };
                 state.reservations.set(token, value);
                 hold = undefined;
+                retention = undefined;
                 return Object.freeze({ status: 'reserved' as const, reservation: token, source });
             } catch (error) { return rejected(error); }
-            finally { hold?.release(); }
+            finally { releaseObservationHolds([hold || retention ? () => releaseHold(hold, retention) : undefined]); }
         },
-        complete(token: ReservationHandle, input: unknown, canExposeTools?: () => boolean, options?: ObservationOptions) {
+        complete(token: ReservationHandle, input: unknown, canExposeTools?: () => boolean) {
             const value = state.reservations.get(token);
             let transferred = false;
             try {
@@ -494,11 +506,13 @@ export function createObservationOperations(store: SnapshotStore & AppIdentityRe
                 const grant = bounded<ObservationGrant>(input, limits.metadata, 'OBSERVATION_PROJECTION_INVALID', '$.metadata').value;
                 const { appId, instanceId, id: snapshotId, revision } = value.source;
                 const source = { appId, instanceId, snapshotId, revision };
-                const projected = projectObservation(value.source, source, value.observationId, grant, limits, canExposeTools, options);
+                const projected = projectObservation(value.source, source, value.observationId, grant, limits, canExposeTools);
                 if (state.closing || value.cancelled) fail('RESERVATION_UNAVAILABLE');
                 const latest = currentPublishedSnapshot(value.source);
                 if (!latest || latest.admissionSinceRevision !== value.source.admissionSinceRevision) fail('OBSERVATION_WINDOW_CHANGED');
                 state.observations.set(value.observationId, { ...projected, source: value.source, hold: value.hold,
+                    ...(value.retention ? { retention: value.retention } : {}),
+                    ...(value.execution ? { execution: value.execution } : {}),
                     revokedViews: value.revokedViews, revokedCloseViews: value.revokedCloseViews });
                 transferred = true;
                 return Object.freeze({ status: 'observed' as const, observation: projected.observation });
@@ -541,9 +555,9 @@ export function createObservationOperations(store: SnapshotStore & AppIdentityRe
         verifyOperation(observationId: string, source: InvocationSource, latest: AppSnapshot | undefined): ObservationIssue | undefined {
             try { verifyOperation(observationId, source, latest); } catch (error) { return issue(error); }
         },
-        adoptObservation(observationId: string, windows?: unknown) {
+        adoptObservation(observationId: string, windows?: unknown, ...tools: [] | [unknown]) {
             const reuse = state.adoptedObservationId === observationId;
-            const prepared = prepareAdoption(observationId, windows);
+            const prepared = prepareAdoption(observationId, windows, ...tools);
             if (prepared.status === 'rejected') return prepared;
             const failure = installObservationAdoptions([prepared.plan], () => true);
             if (failure) return Object.freeze({ status: 'rejected' as const, issue: failure });

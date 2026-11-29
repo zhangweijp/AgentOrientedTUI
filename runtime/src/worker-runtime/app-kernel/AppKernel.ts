@@ -2,7 +2,7 @@ import type { ToolResultData } from '@aotui/core';
 import type { AppContext, AppLaunchConfig, RuntimeContext, TUIAppFactory } from '@aotui/core';
 import type { ViewToolInvocationTerminal } from '../../spi/worker-protocol/index.js';
 
-import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator, hostedObservationCapacityIssue } from '@aotui/core/producer';
+import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator, hostedObservationCapacityIssue, ViewToolContractError } from '@aotui/core/producer';
 import type { ProjectionLimits, ToolRoute, ViewToolReceiver } from '@aotui/core';
 import { createAppLifecycle } from '../app-lifecycle.js';
 import { SnapshotDataError } from '@aotui/core';
@@ -41,6 +41,21 @@ export class AppKernel {
         return this.projection;
     }
 
+    retainExecution() {
+        const healthySince = this.projection.healthySince;
+        if (healthySince === undefined) throw closeError('SNAPSHOT_UNAVAILABLE');
+        const bindings = this.viewOwnedTools.retainExecution();
+        const unavailable = (): ViewToolInvocationTerminal => ({ phase: 'not-entered', result: this.failedProjectionResult() });
+        return {
+            invokeTypeTool: (route: ToolRoute, receiver: ViewToolReceiver, args: Readonly<Record<string, unknown>>) =>
+                this.projection.healthySince === healthySince ? bindings.invokeTypeTool(route, receiver, args) : unavailable(),
+            closeView: (viewId: string, viewInstanceId: string, closeActivationId: string) =>
+                this.projection.healthySince === healthySince ? bindings.closeView(viewId, viewInstanceId, closeActivationId) : unavailable(),
+            retainExecution: bindings.retainExecution,
+            release: bindings.release,
+        };
+    }
+
     /** Check the current execution binding without invoking its handler. */
     validateBoundTypeTool(source: ToolRoute, receiver: ViewToolReceiver): ToolResultData {
         if (this.stopped) return this.closedToolResult();
@@ -50,18 +65,25 @@ export class AppKernel {
 
     // Own the actual callback AND its terminal capture, not a Host wait or IPC acknowledgement.
     private runBusiness<T>(run: () => ViewToolInvocationTerminal | Promise<ViewToolInvocationTerminal>,
-        capture: (terminal: ViewToolInvocationTerminal) => T, busyCode: string): T | Promise<T> {
+        capture: (terminal: ViewToolInvocationTerminal) => T, busyCode: string, retain?: () => () => void): T | Promise<T> {
         const refused: ToolResultData | undefined = this.stopped ? this.closedToolResult()
             : !this.projection.healthy ? this.failedProjectionResult()
             : this.activeBusiness ? { success: false, error: { code: busyCode, message: 'Another business callback is still completing' } }
             : undefined;
         if (refused) return capture({ phase: 'not-entered', result: refused });
+        let release: (() => void) | undefined;
+        try { release = retain?.(); }
+        catch (error) {
+            if (!(error instanceof ViewToolContractError)) throw error;
+            return capture({ phase: 'not-entered', result: { success: false, error: { code: error.code, message: error.message } } });
+        }
         let complete!: () => void;
         const completion = new Promise<void>(resolve => { complete = resolve; });
         this.activeBusiness = completion;
         return (async () => {
             try { return capture(await run()); }
             finally {
+                release?.();
                 this.activeBusiness = undefined;
                 complete();
             }
@@ -69,9 +91,10 @@ export class AppKernel {
     }
 
     invokeBoundTypeTool<T>(source: ToolRoute, receiver: ViewToolReceiver,
-        args: Readonly<Record<string, unknown>>, capture: (terminal: ViewToolInvocationTerminal) => T): T | Promise<T> {
-        return this.runBusiness(() => this.viewOwnedTools.invokeTypeTool(source, receiver, args),
-            capture, 'TOOL_EXECUTION_UNAVAILABLE');
+        args: Readonly<Record<string, unknown>>, capture: (terminal: ViewToolInvocationTerminal) => T,
+        binding?: ReturnType<AppKernel['retainExecution']>): T | Promise<T> {
+        return this.runBusiness(() => (binding ?? this.viewOwnedTools).invokeTypeTool(source, receiver, args),
+            capture, 'TOOL_EXECUTION_UNAVAILABLE', binding?.retainExecution);
     }
 
     isRefViewLive(viewId: string, viewInstanceId: string): boolean {
@@ -79,8 +102,10 @@ export class AppKernel {
             this.viewOwnedTools.getView(viewId)?.viewInstanceId === viewInstanceId;
     }
 
-    closeView<T>(viewId: string, viewInstanceId: string, closeActivationId: string, capture: (terminal: ViewToolInvocationTerminal) => T): T | Promise<T> {
-        return this.runBusiness(() => this.viewOwnedTools.closeView(viewId, viewInstanceId, closeActivationId), capture, 'VIEW_CLOSE_UNAVAILABLE');
+    closeView<T>(viewId: string, viewInstanceId: string, closeActivationId: string, capture: (terminal: ViewToolInvocationTerminal) => T,
+        binding?: ReturnType<AppKernel['retainExecution']>): T | Promise<T> {
+        return this.runBusiness(() => (binding ?? this.viewOwnedTools).closeView(viewId, viewInstanceId, closeActivationId),
+            capture, 'VIEW_CLOSE_UNAVAILABLE', binding?.retainExecution);
     }
 
     refDescriptor(viewId: string, viewInstanceId: string, refId: string) {

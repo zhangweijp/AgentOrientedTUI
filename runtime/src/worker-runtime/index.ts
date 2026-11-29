@@ -19,7 +19,7 @@ import type {
 } from '../spi/worker-protocol/index.js';
 
 import { createAppId } from '../spi/core/id-factory.js';
-import { captureSnapshotDraftEnvelope, captureSnapshotPrepareIssue, type SnapshotDraftEnvelope } from '@aotui/core/producer';
+import { captureSnapshotDraftEnvelope, captureSnapshotPrepareIssue, ViewToolContractError, type SnapshotDraftEnvelope } from '@aotui/core/producer';
 
 import { AppKernel } from './app-kernel/AppKernel.js';
 import { invokeViewTool } from './tool-invocation.js';
@@ -35,6 +35,14 @@ type WorkerApp = Readonly<{
 let app: WorkerApp | undefined;
 let initAttempted = false;
 let lifecycleGeneration = 0;
+const retainedSamples = new Map<RequestID, ReturnType<AppKernel['retainExecution']>>();
+
+function releaseSample(id: RequestID): void {
+    const sample = retainedSamples.get(id);
+    if (!sample) return;
+    retainedSamples.delete(id);
+    sample.release();
+}
 
 const appUnmountFailure = { code: 'APP_UNMOUNT_FAILED', message: 'App cleanup did not complete successfully' };
 
@@ -56,41 +64,53 @@ parentPort?.on('message', async (msg: MainToWorkerMessage) => {
         const current = app;
         try {
             if (!current || current.generation !== lifecycleGeneration) throw new Error('Projection source unavailable');
+            if (typeof msg.retain !== 'boolean' || msg.retain && Object.hasOwn(msg, 'known')) {
+                sendError(msg.requestId, 'SNAPSHOT_INVALID', 'Expected a projection retention choice and a full Frame for a retained request');
+                return;
+            }
             const known = captureSnapshotDraftEnvelope(msg.known);
-            flushInteractionProjection(msg.requestId, known && Reflect.ownKeys(msg.known!).length === 4 ? known : undefined);
-        } catch { sendError(msg.requestId, 'PROJECTION_CLOSED', 'Projection source unavailable'); }
-        return;
-    }
-    if (msg.type === 'VIEW_TOOL_INVOKE') {
-        try {
-            const current = app;
-            const kernel = current?.kernel;
-            const response = await invokeViewTool(msg, current && kernel ? {
-                appId: current.appId, instanceId: current.instanceId,
-                toolsEnabled: current.toolsEnabled && current.generation === lifecycleGeneration,
-                validateBinding: (tool, receiver) => kernel.validateBoundTypeTool(tool, receiver),
-                isRefViewLive: (id, instanceId) => kernel.isRefViewLive(id, instanceId),
-                refDescriptor: (id, instanceId, refId) => kernel.refDescriptor(id, instanceId, refId),
-                invokeBinding: (tool, receiver, args, capture) => kernel.invokeBoundTypeTool(tool, receiver, args, capture),
-            } : undefined);
-            if (response) parentPort?.postMessage(response);
-        } catch { /* No trusted terminal: Host records unknown. */ }
-        return;
-    }
-    if (msg.type === 'VIEW_CLOSE') {
-        const current = app;
-        let response: ReturnType<typeof toolInvocationResponse> = null;
-        if (!current?.toolsEnabled || current.generation !== lifecycleGeneration ||
-            current.appId !== msg.appId || current.instanceId !== msg.instanceId) {
-            response = toolInvocationResponse(msg, { phase: 'not-entered', result: { success: false,
-                error: { code: 'VIEW_CLOSE_UNAVAILABLE', message: 'The App no longer accepts this close action.' } } });
-        } else {
-            try {
-                response = await current.kernel.closeView(msg.viewId, msg.viewInstanceId, msg.closeActivationId, terminal => toolInvocationResponse(msg, terminal));
-            } catch { /* No confirmed terminal. */ }
+            if (msg.retain) pushSemanticSnapshot(msg.requestId, true);
+            else if (known && Reflect.ownKeys(msg.known!).length === 4 && current.kernel.getProjectionCoordinator().confirmsPublication(known))
+                parentPort?.postMessage({ type: 'PROJECTION_CURRENT', requestId: msg.requestId, ...known } satisfies WorkerToMainMessage);
+            else pushSemanticSnapshot(msg.requestId);
+        } catch (error) {
+            if (error instanceof ViewToolContractError) sendError(msg.requestId, error.code, error.message);
+            else sendError(msg.requestId, 'PROJECTION_CLOSED', 'Projection source unavailable');
         }
-        response ??= toolInvocationResponse(msg, { phase: 'finished-unknown' });
-        if (response) parentPort?.postMessage(response);
+        return;
+    }
+    if (msg.type === 'RELEASE_PROJECTION') {
+        releaseSample(msg.requestId);
+        return;
+    }
+    if (msg.type === 'VIEW_TOOL_INVOKE' || msg.type === 'VIEW_CLOSE') {
+        const current = app, sample = retainedSamples.get(msg.sampleId);
+        try {
+            const live = current?.toolsEnabled && current.generation === lifecycleGeneration;
+            let response: ReturnType<typeof toolInvocationResponse>;
+            if (msg.type === 'VIEW_TOOL_INVOKE') {
+                const kernel = current?.kernel;
+                response = await invokeViewTool(msg, current && kernel && sample ? {
+                    appId: current.appId, instanceId: current.instanceId, toolsEnabled: !!live,
+                    validateBinding: (tool, receiver) => kernel.validateBoundTypeTool(tool, receiver),
+                    isRefViewLive: (id, instanceId) => kernel.isRefViewLive(id, instanceId),
+                    refDescriptor: (id, instanceId, refId) => kernel.refDescriptor(id, instanceId, refId),
+                    invokeBinding: (tool, receiver, args, capture) =>
+                        kernel.invokeBoundTypeTool(tool, receiver, args, capture, sample),
+                } : undefined);
+            } else if (!live || !sample || current.appId !== msg.appId || current.instanceId !== msg.instanceId) {
+                response = toolInvocationResponse(msg, { phase: 'not-entered', result: { success: false,
+                    error: { code: 'VIEW_CLOSE_UNAVAILABLE', message: 'The App no longer accepts this close action.' } } });
+            } else {
+                response = await current.kernel.closeView(msg.viewId, msg.viewInstanceId, msg.closeActivationId,
+                    terminal => toolInvocationResponse(msg, terminal), sample);
+            }
+            response ??= toolInvocationResponse(msg, { phase: 'finished-unknown' });
+            if (response) parentPort?.postMessage(response);
+        } catch {
+            const response = toolInvocationResponse(msg, { phase: 'finished-unknown' });
+            if (response) parentPort?.postMessage(response);
+        }
         return;
     }
     if (msg.type === 'APP_STOP' || msg.type === 'APP_CLOSE') lifecycleGeneration++;
@@ -249,6 +269,7 @@ async function handleAppClose(requestId: RequestID): Promise<void> {
     if (!closingApp) { sendError(requestId, 'E_NOT_INITIALIZED', 'App not initialized');return; }
     const { kernel } = closingApp;
     const failure = await closeApplication(kernel);
+    for (const id of retainedSamples.keys()) releaseSample(id);
     sendLifecycleResponse(requestId, failure, kernel);
 }
 
@@ -261,23 +282,26 @@ function emitAppEvent(reason: AppEventMessage['reason']): void {
         parentPort?.postMessage({ type: 'APP_EVENT', appId: app.appId, instanceId: app.instanceId, reason } satisfies AppEventMessage);
 }
 
-function flushInteractionProjection(requestId: RequestID, known?: SnapshotDraftEnvelope): void {
-    if (known && app?.kernel.getProjectionCoordinator().confirmsPublication(known)) {
-        parentPort?.postMessage({ type: 'PROJECTION_CURRENT', requestId, ...known } satisfies WorkerToMainMessage);
-    } else pushSemanticSnapshot(requestId);
-}
-
 let sentViewTypes = false;
 
-function pushSemanticSnapshot(requestId?: RequestID): SnapshotDraftEnvelope | undefined {
+function pushSemanticSnapshot(requestId?: RequestID, retain = false): SnapshotDraftEnvelope | undefined {
     if (!app || !parentPort) return;
     const projection = app.kernel.getProjectionCoordinator();
     if (!projection.token().ready) return;
     const publication = projection.nextPublication();
     const delivery = requestId ? { requestId } : {};
     if ('draft' in publication) {
-        parentPort.postMessage({ type: 'SNAPSHOT_PREPARED', draft: publication.draft, ...delivery,
-            ...(!sentViewTypes ? { viewTypes: app.kernel.getViewTypes() } : {}) } satisfies WorkerToMainMessage);
+        if (retain && requestId) {
+            if (retainedSamples.has(requestId)) throw new ViewToolContractError('SNAPSHOT_INVALID', 'Projection request is already retained');
+            retainedSamples.set(requestId, app.kernel.retainExecution());
+        }
+        try {
+            parentPort.postMessage({ type: 'SNAPSHOT_PREPARED', draft: publication.draft, ...delivery,
+                ...(!sentViewTypes ? { viewTypes: app.kernel.getViewTypes() } : {}) } satisfies WorkerToMainMessage);
+        } catch (error) {
+            if (retain && requestId) releaseSample(requestId);
+            throw error;
+        }
         sentViewTypes = true;
         return captureSnapshotDraftEnvelope(publication.draft);
     }

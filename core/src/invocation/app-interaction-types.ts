@@ -1,6 +1,6 @@
 /** Core owns these contracts. The Runtime root also exposes the Host-facing types. */
-import type { AppSnapshot, JsonValue, ViewToolReceiver, ToolDescriptor } from '../snapshot/types.js';
-import type { Observation, ObservedView, ObservationGrant, ObservationSource, ObservationRegistryStats, ObservationJsonLimits, ObservationWindowSelection, ObservationOptions } from './observation-types.js';
+import type { AppSnapshot, JsonValue, SnapshotHold, ViewToolReceiver, ToolDescriptor } from '../snapshot/types.js';
+import type { Observation, ObservedView, ObservationGrant, ObservationSource, ObservationRegistryStats, ObservationJsonLimits, ObservationWindowSelection } from './observation-types.js';
 import type { RefPath } from '../tool/ref-path.js';
 import type { SnapshotValueRefSource } from '../tool/snapshot-value-arguments.js';
 export type { AppIdentityRead, AppIdentityReader } from '../snapshot/types.js';
@@ -57,7 +57,7 @@ export interface ObservationCandidate {
 export type PrepareObservationResult = Readonly<{ status: 'prepared'; candidate: ObservationCandidate }> |
   Readonly<{ status: 'rejected'; issue: Issue }>;
 export interface TurnSelection {
-  readonly apps: readonly Readonly<{ candidate: ObservationCandidate; windows?: ObservationWindowSelection }>[];
+  readonly apps: readonly Readonly<{ candidate: ObservationCandidate; windows?: ObservationWindowSelection; toolIds?: readonly string[] }>[];
 }
 export type InspectRefMode = 'schema' | 'value';
 export type InspectRefResult = Readonly<{ status: 'ready'; schema: JsonValue }> |
@@ -129,19 +129,26 @@ export interface ExecutionBinding {
   execute(context:InvocationContext):ExecutionFact|Promise<ExecutionFact>;
 }
 export interface ExecutionResolver {
-  /** Stable identity/function references for one live registered callable. */
+  /** Synchronously read a callable from this publication without publishing as a side effect. A registration identity survives ordinary updates. */
   resolve(source:InvocationSource):ExecutionBinding|null;
 }
+export interface RetainedExecution {
+  readonly execution: ExecutionResolver;
+  retainExecution(): () => void;
+  release(): void;
+}
+export type ObservationSample = (Readonly<{ status: 'sampled'; hold: SnapshotHold }> & RetainedExecution) |
+  Readonly<{ status: 'rejected'; issue: Issue }>;
 export interface AppInteractionPolicy {
   project(context:Readonly<{source:AppSnapshot; signal:CancellationSignal}>):ObservationGrant|Promise<ObservationGrant>;
   authorize(context:InvocationContext):boolean|Promise<boolean>;
   canReadReceipt(metadata:ReceiptMetadata, signal:CancellationSignal):boolean|Promise<boolean>;
 }
 export interface AppInteraction {
-  observe(options?: ObservationOptions):Promise<ObserveResult>;
+  observe():Promise<ObserveResult>;
   preview():Promise<AppPreviewResult>;
   /** Adopt the prepared observation and release the previous observation. */
-  adoptObservation(observationId:string, windows?: import('./observation-types.js').ObservationWindowSelection):Readonly<{status:'adopted'}>|Readonly<{status:'rejected';issue:Issue}>;
+  adoptObservation(observationId:string, windows?: import('./observation-types.js').ObservationWindowSelection, ...tools: [] | [toolIds: readonly string[]]):Readonly<{status:'adopted'}>|Readonly<{status:'rejected';issue:Issue}>;
   /** A deadline bounds this wait and the initial invocation's admission. Dispatched work continues to settlement. */
   invoke(request:InvocationRequest, timeoutMs?:number, turn?:ActiveTurn, signal?:CancellationSignal):Promise<InvokeResult>;
   /** Authorize and read the original invocation's terminal receipt. The deadline only bounds this read. */
@@ -152,7 +159,11 @@ export interface AppInteractionSource {
   readonly appId:string;
   readonly instanceId:string;
   readonly policy:AppInteractionPolicy;
-  readonly execution:ExecutionResolver;
+  readonly execution: (ExecutionResolver & { retain?: never }) | {
+    resolve?: never;
+    /** Bind the existing Producer table for the accepted epoch. Check that epoch before acquiring the table. */
+    retain(publication: Readonly<{ snapshot: AppSnapshot; sourceEpoch: number }>): RetainedExecution;
+  };
 }
 export type InvocationJsonLimits = Omit<ObservationJsonLimits, 'maxApproxBytes'>;
 export interface InteractionLimits {

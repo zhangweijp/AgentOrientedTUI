@@ -60,15 +60,20 @@ it('isolates module handles across real Workers and revokes A→B→A Tool, clos
                 appModulePath:new URL('file://'+app).href,protocol:WORKER_PROTOCOL,toolsEnabled:true,
                 config:{prefix},projectionLimits:DEFAULT_PROJECTION_LIMITS,appLifecycle:{protocol:APP_LIFECYCLE_PROTOCOL,instanceId:identity.instanceId}})).toMatchObject({success:true});
             expect(await request({type:'APP_OPEN'})).toMatchObject({success:true});
-            const snapshot=async()=>(await request({type:'FLUSH_PROJECTION'},'SNAPSHOT_PREPARED')).draft as PreparedAppSnapshotDraft;
+            const samples = new WeakMap<PreparedAppSnapshotDraft, string>();
+            const snapshot = async () => {
+                const { draft, requestId } = await request({ type: 'FLUSH_PROJECTION', retain: true }, 'SNAPSHOT_PREPARED');
+                samples.set(draft, requestId);
+                return draft as PreparedAppSnapshotDraft;
+            };
             const call=async(draft:PreparedAppSnapshotDraft,index:number,text:string,localRefs:unknown[]=[])=>{
                 const view=draft.views[index]!, binding=view.toolBindings[0]!, tool=draft.tools[binding.toolId]!;
-                return request({type:'VIEW_TOOL_INVOKE',...identity,tool:{id:tool.id,name:tool.name,viewType:tool.viewType},
+                return request({type:'VIEW_TOOL_INVOKE',...identity,sampleId:samples.get(draft),tool:{id:tool.id,name:tool.name,viewType:tool.viewType},
                     receiver:{viewId:view.id,viewInstanceId:view.viewInstanceId,activationId:binding.activationId},effectiveArgs:{text},localRefs});
             };
             const close=async(draft:PreparedAppSnapshotDraft,index:number)=>{
                 const view=draft.views[index]!;
-                return request({type:'VIEW_CLOSE',...identity,viewId:view.id,viewInstanceId:view.viewInstanceId,closeActivationId:view.closeActivationId});
+                return request({type:'VIEW_CLOSE',...identity,sampleId:samples.get(draft),viewId:view.id,viewInstanceId:view.viewInstanceId,closeActivationId:view.closeActivationId});
             };
             return {snapshot,call,close,change:(fields:Record<string,unknown>)=>request({type:'TEST_CHANGE',...fields})};
         }

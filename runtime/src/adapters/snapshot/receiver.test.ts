@@ -72,15 +72,15 @@ describe('receiver-owned interaction lifetime', () => {
         expect(receiver.getInteractionStats()).toBeNull();
         await receiver.closeInteractions();
         expect(receiver.getInteractionStats()).toBeNull();
-        expect(() => receiver.interaction(policy, execution)).toThrow('unavailable');
+        expect(() => receiver.interaction(policy, { execution })).toThrow('unavailable');
         await receiver.close();
     });
 
     it('shares one interaction and permits one prepared observation alongside the current one', async () => {
         const receiver = new SemanticSnapshotReceiver('app', 'instance', () => 0);
         receiver.acceptPrepared(draft(1), 'authoritative', [{ name: 'File', multiplicity: 'single' }]);
-        const interaction = receiver.interaction(policy, execution);
-        expect(receiver.interaction(policy, execution)).toBe(interaction);
+        const interaction = receiver.interaction(policy, { execution });
+        expect(receiver.interaction(policy, { execution })).toBe(interaction);
         const first = await interaction.observe();
         expect(first.status).toBe('observed');
         if (first.status !== 'observed') throw Error(first.issue.code);
@@ -98,7 +98,7 @@ describe('receiver-owned interaction lifetime', () => {
         const receiver = new SemanticSnapshotReceiver('app', 'instance', () => time);
         receiver.acceptPrepared(draft(1), 'authoritative', [{ name: 'File', multiplicity: 'single' }]);
         const core = (receiver as any).core, id = readyId(receiver)!;
-        const interaction = receiver.interaction(policy, execution);
+        const interaction = receiver.interaction(policy, { execution });
         const first = await interaction.observe();
         if (first.status !== 'observed') throw Error(first.issue.code);
         expect(interaction.adoptObservation(first.observation.observationId)).toEqual({ status: 'adopted' });
@@ -122,7 +122,7 @@ describe('receiver-owned interaction lifetime', () => {
         let time = 10;
         const receiver = new SemanticSnapshotReceiver('app', 'instance', () => time);
         receiver.acceptPrepared(draft(1), 'authoritative', [{ name: 'File', multiplicity: 'single' }]);
-        const interaction = receiver.interaction(policy, execution);
+        const interaction = receiver.interaction(policy, { execution });
         const first = await interaction.observe();
         expect(first.status).toBe('observed');
         time = timeAfter;

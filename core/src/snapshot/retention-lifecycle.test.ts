@@ -12,9 +12,11 @@ function draft(appId = 'a', instanceId = 'i', seq = 1, value = 'old') {
         refs: { [refKey('v', 'm:1', 'r')]: { continuity: [1,1,0] as const,  valueSchema: { type: 'object' }, scope: 'protected', id: 'r', ownerViewId: 'v', ownerViewInstanceId: 'm:1', refType: 'Value',
             target: { kind: 'snapshot-value' as const, payload: { value } } } }, tools: {} };
 }
-const size = (d: ReturnType<typeof draft>) => utf8Size(canonicalJson(d as unknown as JsonValue));
+const declarations = [{ name: 'Detail', multiplicity: 'single' }] as const;
+const size = (d: ReturnType<typeof draft>, first = false) =>
+    utf8Size(canonicalJson((first ? { ...d, viewTypes: declarations } : d) as unknown as JsonValue));
 function published(c: ReturnType<typeof createSnapshotCore>, d = draft()) {
-    const r = c.committer.accept(d); expect(r.status).toBe('published');
+    const r = c.committer.accept(d, 'authoritative', c.store.inspect().currentSnapshots ? undefined : declarations); expect(r.status).toBe('published');
     if (r.status === 'rejected') throw Error(r.issue.message);
     return r.snapshot;
 }
@@ -48,7 +50,7 @@ describe('W09-A Snapshot finite retention', () => {
         const options = { ...identity, maxCurrentBytes: 0 };
         const core = createSnapshotCore(options);
         options.maxCurrentBytes = hard;
-        expect(core.committer.accept(draft())).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
+        expect(core.committer.accept(draft(), 'authoritative', declarations)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
     });
     it.each([-1, 0, 1])('A04 bounds the fixed pair by exact Unicode bytes with budget delta %s', delta => {
         const limits = { appId: '中', instanceId: '😀', maxIdentityBytes: utf8Size('中') + utf8Size('😀') + delta };
@@ -69,7 +71,7 @@ describe('W09-A Snapshot finite retention', () => {
         } finally { encoder.mockRestore(); }
     });
     it('A05 charges only this run’s current Draft and preserves its Ref on rejection', () => {
-        const first = draft('a', 'i', 1, 'first-value'), cap = size(first);
+        const first = draft('a', 'i', 1, 'first-value'), cap = size(first, true);
         const core = createSnapshotCore({ ...identity, now: () => 0, maxCurrentBytes: cap });
         const other = createSnapshotCore({ appId: 'b', instanceId: 'j', now: () => 0, maxCurrentBytes: cap });
         const old = published(core, first), peer = published(other, draft('b', 'j'));
@@ -90,11 +92,11 @@ describe('W09-A Snapshot finite retention', () => {
         expect(other.store.readAppIdentity('a')).toEqual({ status: 'absent' });
     });
     it.each([-1, 0, 1])('A05 current N-1/N/N+1 delta %s', delta => {
-        const c = createSnapshotCore({ ...identity, maxCurrentBytes: size(draft()) + delta });
-        expect(c.committer.accept(draft()).status).toBe(delta < 0 ? 'rejected' : 'published');
+        const c = createSnapshotCore({ ...identity, maxCurrentBytes: size(draft(), true) + delta });
+        expect(c.committer.accept(draft(), 'authoritative', declarations).status).toBe(delta < 0 ? 'rejected' : 'published');
     });
     it.each([false, true])('A06 stop retains only held data even with a failed clock=%s', broken => {
-        const bytes = size(draft());
+        const bytes = size(draft(), true);
         let clockFailed = false;
         const c = createSnapshotCore({ ...identity, now: () => { if (clockFailed) throw Error('clock'); return 0; },
             maxCurrentBytes: bytes, maxHeldSnapshotBytes: 0 });

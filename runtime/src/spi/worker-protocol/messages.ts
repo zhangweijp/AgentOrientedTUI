@@ -66,14 +66,14 @@ export type { ViewToolInvocationTerminal } from '@aotui/core';
 
 /** The qualified receiver and Ref provenance are distinct from business parameters. */
 export type ViewToolInvokeMessage = Readonly<{
-    type: 'VIEW_TOOL_INVOKE'; requestId: RequestID; appId: AppID; instanceId: string;
+    type: 'VIEW_TOOL_INVOKE'; requestId: RequestID; appId: AppID; instanceId: string; sampleId: RequestID;
     tool: ToolRoute;
     receiver: ViewToolReceiver;
     effectiveArgs: Readonly<Record<string, JsonValue>>;
     localRefs: readonly LocalRefUse[];
 }>;
 export type ViewCloseMessage = Readonly<{
-    type: 'VIEW_CLOSE'; requestId: RequestID; appId: AppID; instanceId: string;
+    type: 'VIEW_CLOSE'; requestId: RequestID; appId: AppID; instanceId: string; sampleId: RequestID;
     viewId: string; viewInstanceId: string; closeActivationId: string;
 }>;
 export type ViewToolInvokeResponse = Readonly<{
@@ -86,7 +86,9 @@ export type ViewToolInvokeResponse = Readonly<{
  * 主线程 → Worker 消息联合类型
  */
 export type MainToWorkerMessage =
-    | Readonly<{ type: 'FLUSH_PROJECTION'; requestId: RequestID; known?: SnapshotDraftEnvelope }>
+    | Readonly<{ type: 'FLUSH_PROJECTION'; requestId: RequestID; retain: true; known?: never }>
+    | Readonly<{ type: 'FLUSH_PROJECTION'; requestId: RequestID; retain: false; known?: SnapshotDraftEnvelope }>
+    | Readonly<{ type: 'RELEASE_PROJECTION'; requestId: RequestID }>
     | ViewToolInvokeMessage
     | ViewCloseMessage
     | InitMessage

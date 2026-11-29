@@ -40,9 +40,9 @@ async function runCase(viewCount) {
             content: { format: 'markdown-v1', value: 'Open file ' + id },
         }));
         const committed = snapshotCore.committer.accept({
-            schemaVersion: core.SNAPSHOT_SCHEMA_VERSION, appId, instanceId, producerSeq: 1, sourceEpoch: 1, capturedAt: Date.now(),
+            schemaVersion: core.SNAPSHOT_SCHEMA_VERSION, appId, instanceId, producerSeq: 1, sourceEpoch: 1, healthySince: 1, capturedAt: Date.now(),
             views, refs: {}, tools: Object.fromEntries(frame.tools.map(tool => [tool.id, tool])),
-        });
+        }, 'authoritative', registry.viewTypes());
         assert.equal(committed.status, 'published', JSON.stringify(committed));
         frame.accept();
         const commitMs = elapsed(begin);

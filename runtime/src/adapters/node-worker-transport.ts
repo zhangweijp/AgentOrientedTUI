@@ -22,7 +22,7 @@ export function connectNodeWorker(worker: Worker, options: ExecutionOptions, emi
     let exited = false;
     // The Worker canonical declarations never change. Stage them only until the
     // Receiver's first successful accept, not until an acknowledgement arrives.
-    let declarations: unknown;
+    let declarations: ReturnType<typeof captureViewTypes> | undefined;
     let sealed = false;
     const message = (msg: WorkerToMainMessage) => {
         if (exited || !msg || typeof msg !== 'object') return;
@@ -131,12 +131,15 @@ export function connectNodeWorker(worker: Worker, options: ExecutionOptions, emi
             case 'open': return { type: 'APP_OPEN', requestId };
             case 'stop': return { type: 'APP_STOP', requestId };
             case 'close': return { type: 'APP_CLOSE', requestId };
-            case 'observe': return { type: 'FLUSH_PROJECTION', requestId, ...(request.known ? { known: request.known } : {}) };
+            case 'observe': return request.retain
+                ? { type: 'FLUSH_PROJECTION', requestId, retain: true }
+                : { type: 'FLUSH_PROJECTION', requestId, retain: false, ...(request.known ? { known: request.known } : {}) };
+            case 'releaseSample': return { type: 'RELEASE_PROJECTION', requestId };
             case 'closeView': return { type: 'VIEW_CLOSE', requestId, appId, instanceId, viewId: request.viewId,
-                viewInstanceId: request.viewInstanceId, closeActivationId: request.closeActivationId };
+                viewInstanceId: request.viewInstanceId, closeActivationId: request.closeActivationId, sampleId: request.sampleId };
             case 'invoke': return { type: 'VIEW_TOOL_INVOKE', requestId, appId, instanceId,
                 tool: { ...request.tool, id: JSON.stringify([appId, request.tool.viewType, request.tool.name]) },
-                receiver: request.receiver, effectiveArgs: request.input, localRefs: request.localRefs };
+                receiver: request.receiver, effectiveArgs: request.input, localRefs: request.localRefs, sampleId: request.sampleId };
         }
     }
     return { transport: { send: request => {

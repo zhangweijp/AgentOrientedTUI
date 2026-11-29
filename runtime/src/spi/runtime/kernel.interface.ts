@@ -9,7 +9,7 @@ import type { UpdateSignal } from '../core/signals.js';
 import type { AppCloseHandle, DesktopCloseHandle, RuntimeCloseHandle } from './close.interface.js';
 import type { AppInteractionOptions } from './app-interaction.interface.js';
 import type { ActiveTurn as CoreTurn, AppInteractionPolicy, AppInvocation, AppPreviewResult, CancellationSignal,
-    InteractionIssue, InvokeResult as CoreInvokeResult, PrepareObservationResult, ObservationOptions,
+    InteractionIssue, InvokeResult as CoreInvokeResult, PrepareObservationResult,
     ReceiptAccess as CoreReceiptAccess, ReceiptQuery, TurnSelection } from '@aotui/core';
 import type { AppWindowTarget, AppWindows, ViewWindowTarget } from './windows.js';
 
@@ -38,14 +38,14 @@ export interface OpenAppOptions { readonly policy?: AppInteractionPolicy }
 export interface RunningApp {
     readonly appId: AppID;
     readonly instanceId: string;
-    observe(options?: ObservationOptions): Promise<PrepareObservationResult>;
+    observe(): Promise<PrepareObservationResult>;
     preview(): Promise<AppPreviewResult>;
     readReceipt(query: ReceiptQuery, timeoutMs?: number): Promise<ReceiptAccess>;
     beginClose(): AppCloseHandle;
 }
 
 export type CandidateScope = {
-    observe(app: Pick<RunningApp, 'observe'>, options?: ObservationOptions): Promise<PrepareObservationResult>;
+    observe(app: Pick<RunningApp, 'observe'>): Promise<PrepareObservationResult>;
     discard(): readonly InteractionIssue[];
 } & (typeof Symbol extends { readonly dispose: infer Key extends symbol }
     ? { [K in Key]: () => void }

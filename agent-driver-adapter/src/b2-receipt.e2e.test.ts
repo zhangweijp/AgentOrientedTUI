@@ -56,7 +56,9 @@ export default createApp({app_name:'b2receipt',viewTypes:[Work],initialize(a){a.
                 const controller=new AbortController(),id='model-'+kind;
                 const args=kind==='native'?{name:kind}:kind==='close'?{app_id:app.appId,view_id:'Work'}:{code:`await tools[${JSON.stringify(name)}]({name:"console"});`};
                 const action=ctx.executeTool!(kind==='native'?name:kind==='close'?'system-close_view':'run_code',args,id,undefined,controller.signal);
-                await entered.get(kind)!.promise;controller.abort();
+                const early = await Promise.race([entered.get(kind)!.promise.then(() => false), action.then(result => ({ result }))]);
+                expect(early, `${kind} must enter its handler before its wait is cancelled`).toBe(false);
+                controller.abort();
                 const result=await action;
                 expect(result).toBeDefined();
                 const saved=remembered.at(-1)!;

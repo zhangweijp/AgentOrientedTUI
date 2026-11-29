@@ -127,7 +127,7 @@ def verify_numeric_ref(example, executable, consumer):
             return {"requests": requests, "receipts": outcomes, "shutdown": shutdown}
 
 def verify_client_stream(example, executable, consumer):
-    for options, diagnostic in [({"major_version": 81}, "81"), ({"required": ["missing-host-feature"]}, "missing-host-feature")]:
+    for options, diagnostic in [({"major_version": 2}, "major 2"), ({"required": ["missing-host-feature"]}, "missing-host-feature")]:
         try:
             example.RuntimeClient(executable, **options)
         except example.ProtocolError as error:
@@ -193,8 +193,9 @@ export default { app_name: 'stdio_files', toolAuthoringProtocol: 'view-type-tool
             adopted = example.prepare_turn(client, app)
             assert any("Background result" in message["content"] for message in adopted[2])
             a = next(view for view in adopted[1]["views"] if view["name"] == "A.txt")
-            slow = client.send("invokeNative", turn=adopted[0], name=f"{app['appId']}-File-edit",
-                               invocationId="python-stream", input={"view_id": a["id"], "text": "First", "wait": True})
+            routed = example.route_native_tool(adopted[3], f"{app['appId']}-File-edit",
+                                               {"view_id": a["id"], "text": "First", "wait": True}, "python-stream")
+            slow = client.send("invoke", turn=adopted[0], **routed["invocation"])
             wait_file(folder / "edit-entered")
             try:
                 running = client.send("listApps").result(timeout=2)
@@ -299,14 +300,14 @@ def verify_bridge(example, executable, app_path, folder):
     raw = subprocess.run([executable], input='\n'.join([
         "{",
         '{"id":"uninitialized","method":"desktop"}',
-        '{"id":"hello","method":"initialize","params":{"protocol":"aotui-stdio","majorVersion":2}}',
+        '{"id":"hello","method":"initialize","params":{"protocol":"aotui-stdio","majorVersion":3}}',
         '{"id":"bad-method","method":"unrecognized"}',
     ]) + "\n", capture_output=True, encoding="utf-8", timeout=15, check=True)
     replies = {reply["id"]: reply for reply in map(json.loads, raw.stdout.splitlines())}
     malformed, unknown = replies[None], replies["bad-method"]
     assert malformed["error"]["code"] == "INVALID_JSON"
     assert replies["uninitialized"]["error"]["code"] == "PROTOCOL_UNSUPPORTED"
-    assert replies["hello"]["result"] == {"protocol": "aotui-stdio", "majorVersion": 2, "capabilities": []}
+    assert replies["hello"]["result"] == {"protocol": "aotui-stdio", "majorVersion": 3, "capabilities": []}
     assert unknown["error"]["code"] == "METHOD_NOT_FOUND"
 
     with example.RuntimeClient(executable) as client, model_endpoint() as (ask, requests):
@@ -315,7 +316,7 @@ def verify_bridge(example, executable, app_path, folder):
         open_file, edit, set_writable = (f"{app['appId']}-{name}" for name in ("Directory-open_file", "File-edit", "Directory-set_writable"))
 
         def invoke(prepared, decision):
-            return invoke_native(client, prepared, decision)
+            return invoke_native(example, client, prepared, decision)
 
         def choose_edit(file, invocation, new_text, before_reply=lambda: None):
             def decide(request):
@@ -443,10 +444,10 @@ def assert_closed(result):
     assert result.get("locator"), result
 
 
-def invoke_native(client, prepared, decision):
+def invoke_native(example, client, prepared, decision):
     model_call = decision["function"]
-    return client.call("invokeNative", turn=prepared[0], name=model_call["name"],
-                       invocationId=decision["id"], input=json.loads(model_call["arguments"]))
+    routed = example.route_native_tool(prepared[3], model_call["name"], json.loads(model_call["arguments"]), decision["id"])
+    return routed if routed["kind"] == "refused" else client.call("invoke", turn=prepared[0], **routed["invocation"])
 
 
 def assembled_turn(presented, adopted, observation):
@@ -616,7 +617,7 @@ def verify_hint_and_replan(example, executable, app_path, folder, projector):
         root = example.prepare_turn(client, app)
         for decision in ask("open both pages for the hint trial", lambda _: [
             (open_file, "open-a", {"name": "a.txt"}), (open_file, "open-b", {"name": "b.txt"})], root):
-            assert invoke_native(client, root, decision)["receipt"]["outcome"]["status"] == "succeeded"
+            assert invoke_native(example, client, root, decision)["receipt"]["outcome"]["status"] == "succeeded"
 
         opened = example.prepare_turn(client, app)
         mounts = {view["name"]: view for view in opened[1]["views"]}
@@ -634,12 +635,12 @@ def verify_hint_and_replan(example, executable, app_path, folder, projector):
             return [model_args(edit, "write-b", view_id=views[b_id].attrib["view_id"], expected=b_ref, text=new_b)]
 
         decision, = ask("A hint, B body", choose_b, hint)
-        applied = invoke_native(client, hint, decision)
+        applied = invoke_native(example, client, hint, decision)
         assert applied["receipt"]["outcome"]["status"] == "succeeded"
         assert client.call("inspectRef", turn=hint[0], address=a_ref, mode="value")["status"] == "rejected"
         forbidden, = ask("try the hinted A against the same shared edit", lambda _: [
             model_args(edit, "do-not-write-a", view_id=a_id, expected=original_a, text="Forbidden")], hint)
-        denied_a = invoke_native(client, hint, forbidden)
+        denied_a = invoke_native(example, client, hint, forbidden)
         assert_pre_dispatch(denied_a)
         assert rejection_code(denied_a) == "TOOL_UNAVAILABLE"
 
@@ -652,8 +653,8 @@ def verify_hint_and_replan(example, executable, app_path, folder, projector):
         reopen, old_b = ask("reopen B and try the old receiving page", lambda _: [
             (open_file, "reopen-b", {"name": "b.txt"}),
             model_args(edit, "do-not-write-old-b", view_id=b_id, expected=new_b, text="Forbidden")], hint)
-        assert invoke_native(client, hint, reopen)["receipt"]["outcome"]["status"] == "succeeded"
-        denied_b = invoke_native(client, hint, old_b)
+        assert invoke_native(example, client, hint, reopen)["receipt"]["outcome"]["status"] == "succeeded"
+        denied_b = invoke_native(example, client, hint, old_b)
         assert_pre_dispatch(denied_b)
         assert rejection_code(denied_b) == "VIEW_INSTANCE_REVOKED"
         active = example.prepare_turn(client, app)
@@ -688,7 +689,7 @@ def verify_hint_and_replan(example, executable, app_path, folder, projector):
             sampled = client.call("preview", app=app["app"])
             assert sampled["status"] == "previewed", sampled
             assert all(view["id"] != new_mount_b["id"] for view in sampled["views"])
-            changed = client.call("adoptTurn", scopeId=scope_id, presentation=trial["presentation"])
+            changed = client.call("adoptTurn", scopeId=scope_id, apps=trial["apps"])
             assert changed["status"] == "rejected" and changed["issue"]["code"] == "OBSERVATION_WINDOW_CHANGED", changed
             assert client.current_turn == active[0] and len(requests) == before
             assert client.call("inspectRef", turn=active[0], address=a_ref, mode="value")["value"] == original_a
@@ -702,14 +703,9 @@ def verify_hint_and_replan(example, executable, app_path, folder, projector):
             budget = initial_size - 1
             assert final_size <= budget < initial_size and len(requests) == before
             assert final["issues"] == []
-            try:
-                client.call("adoptTurn", scopeId=scope_id, presentation=trial["presentation"])
-            except RuntimeError as error:
-                superseded = error.args[0]
-                assert superseded["error"]["code"] == "PRESENTATION_UNAVAILABLE", superseded
-            else:
-                raise AssertionError("The replaced trial is no longer adoptable")
-            adopted = client.call("adoptTurn", scopeId=scope_id, presentation=final["presentation"])
+            superseded = client.call("adoptTurn", scopeId=scope_id, apps=trial["apps"])
+            assert superseded["status"] == "rejected" and superseded["issue"]["code"] == "OBSERVATION_WINDOW_CHANGED", superseded
+            adopted = client.call("adoptTurn", scopeId=scope_id, apps=final["apps"])
             assert adopted["status"] == "adopted", adopted
             final_turn = assembled_turn(final, adopted, observation)
             assert final["apps"][0]["windows"]["activeViews"] == [
@@ -734,7 +730,7 @@ def verify_hint_and_replan(example, executable, app_path, folder, projector):
             premature_sends = len(requests) - before
             assert premature_sends == 0
             off_scope, = ask(label, choose_a_only, final_turn)
-            refused = invoke_native(client, final_turn, off_scope)
+            refused = invoke_native(example, client, final_turn, off_scope)
             assert_pre_dispatch(refused)
 
         writes = [json.loads(line) for line in (folder / "edits.jsonl").read_text().splitlines()]
@@ -783,7 +779,7 @@ def verify_app_replan(example, executable, app_path, folder, other_app):
             trial_bytes = len(json.dumps(trial_input).encode())
 
             assert client.call("closeApp", app=second["app"])["resourcesReleased"]
-            rejected = client.call("adoptTurn", scopeId=scope_id, presentation=trial["presentation"])
+            rejected = client.call("adoptTurn", scopeId=scope_id, apps=trial["apps"])
             assert rejected["status"] == "rejected", rejected
             assert not requests and client.current_turn == root[0]
             final = client.call("presentTurn", scopeId=scope_id, apps=layout[:1], catalog=["files"], capabilities=capabilities)
@@ -792,7 +788,7 @@ def verify_app_replan(example, executable, app_path, folder, other_app):
             final_bytes = len(json.dumps(final_input).encode())
             budget = trial_bytes - 1
             assert final_bytes <= budget < trial_bytes
-            adopted = client.call("adoptTurn", scopeId=scope_id, presentation=final["presentation"])
+            adopted = client.call("adoptTurn", scopeId=scope_id, apps=final["apps"])
             assert adopted["status"] == "adopted" and not requests
             prepared = assembled_turn(final, adopted, a["observation"])
             assert client.call("inspectRef", turn=prepared[0], address=a_address, mode="value") == {
@@ -813,7 +809,7 @@ def verify_app_replan(example, executable, app_path, folder, other_app):
                                                            "text": "Saved by app A"})]
 
             decision, = ask(label, choose_a, prepared)
-            applied = invoke_native(client, prepared, decision)
+            applied = invoke_native(example, client, prepared, decision)
             assert applied["receipt"]["outcome"]["status"] == "succeeded"
             assert applied["receipt"]["observationId"] == a["observation"]["observationId"]
             assert len(requests) == 1

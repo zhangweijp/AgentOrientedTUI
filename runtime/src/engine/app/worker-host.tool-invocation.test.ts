@@ -237,9 +237,11 @@ describe('R11–R24 real public SDK / emitted Host / Node Worker', () => {
   });
   it('R16 rejects invalid Worker arguments before entering the handler', async () => {
     const x = await start(), snapshot = x.snapshot();
+    await scope(x).observe();
+    const sampleId = x.sent.findLast((m: any) => m.type === 'FLUSH_PROJECTION' && m.retain).requestId;
     const { id, name, viewType } = Object.values(snapshot.tools).find((t: any) => t.name === 'find' && t.viewType === 'File') as any;
     const from = x.messages.length;
-    x.physical({ type: 'VIEW_TOOL_INVOKE', requestId: 'direct-invalid', appId: 'app', instanceId: x.host.appInstanceId,
+    x.physical({ type: 'VIEW_TOOL_INVOKE', requestId: 'direct-invalid', appId: 'app', instanceId: x.host.appInstanceId, sampleId,
       tool: { id, name, viewType }, receiver: receiver(snapshot,{ id }), effectiveArgs: { ...good, e: 1 }, localRefs: [] });
     const response = await wait(x, m => m.type === 'VIEW_TOOL_INVOKE_RESPONSE' && m.requestId === 'direct-invalid', from);
     expect(response.terminal).toMatchObject({ phase: 'not-entered', result: { error: { code: 'E_INVALID_ARGS' } } });
@@ -312,12 +314,13 @@ describe('R11–R24 real public SDK / emitted Host / Node Worker', () => {
   });
   it('R21 toolsEnabled false still allows View observation without executable bindings', async () => {
     const x = await start({ toolsEnabled: false }), s = scope(x), o = await s.observe();
+    const sampleId = x.sent.findLast((m: any) => m.type === 'FLUSH_PROJECTION' && m.retain).requestId;
     expect(o.views).toHaveLength(2);
     expect(o.tools).toEqual([]);
     const snapshot = x.snapshot();
     const { id, name, viewType } = Object.values(snapshot.tools).find((t: any) => t.name === 'find' && t.viewType === 'File') as any;
     const requestId = 'read-only-probe', from = x.messages.length;
-    x.physical({ type: 'VIEW_TOOL_INVOKE', requestId, appId: 'app', instanceId: x.host.appInstanceId,
+    x.physical({ type: 'VIEW_TOOL_INVOKE', requestId, appId: 'app', instanceId: x.host.appInstanceId, sampleId,
       tool: { id, name, viewType }, receiver: receiver(snapshot,{ id }), effectiveArgs: good, localRefs: [] });
     expect(await wait(x, message => message.requestId === requestId, from)).toMatchObject({
       type: 'VIEW_TOOL_INVOKE_RESPONSE', terminal: { phase: 'not-entered', result: {

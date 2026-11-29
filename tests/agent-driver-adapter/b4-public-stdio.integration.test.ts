@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
-it('B4-T01/03/04/08 actual stdio v2 narrow preparation, fixed schemas and short close-only ownership',async()=>{
+it('stdio major 3 adopts original sources and runs without a Presenter',async()=>{
     const dir=await mkdtemp(join(tmpdir(),'b4-stdio-'));
     const sdk=pathToFileURL(resolve('sdk/dist/index.js')).href;
     await writeFile(join(dir,'app.mjs'),`
@@ -16,8 +16,11 @@ const D=defineViewType()({name:'Detail',multiplicity:'single',region:'dynamic',t
  bad:{description:'Unsupported',inputSchema:{type:'object',properties:{choice:{type:'array',items:{type:'string'},anyOf:[{const:['fast']}]}},required:['choice']},execute:()=>{throw Error('not granted')}}
 },onClose:{execute:({context})=>({success:true,data:{calls:context.close()}})}});
 const page=createView(D,{id:'detail',region:'dynamic'});
-export default createApp({app_name:'narrow',viewTypes:[D],initialize({publish}){
- let calls=0;publish(()=>[page.frame({body:'Original body',context:{close:()=>++calls},refs:[ref('data','value',{scope:'public',refType:'Text',schema:{type:'string'}})]})]);
+export default createApp({app_name:'narrow',viewTypes:[D],initialize({publish,launchConfig}){
+ const schema={type:'string'};
+ const refs=[ref('data','value',{scope:'public',refType:'Text',schema}),ref('limited','protected',{scope:'protected',schema})];
+ if(launchConfig?.large) for(const key of ['left','right']) refs.push(ref(key,key[0].repeat(70000),{scope:'public',schema}));
+ let calls=0;publish(()=>[page.frame({body:'Original body',context:{close:()=>++calls},refs})]);
 }});
 `);
     await writeFile(join(dir,'aoapp.json'),JSON.stringify({app_name:'narrow',version:'1',toolAuthoringProtocol:'view-type-tools-v9',appLifecycleSupport:'app-lifecycle-v3',entry:{main:'./app.mjs'}}));
@@ -31,7 +34,9 @@ export default createApp({app_name:'narrow',viewTypes:[D],initialize({publish}){
     });
     const call=async(method:string,params:Record<string,unknown>={})=>{const r=await request(method,params);if(r.error)throw Error(JSON.stringify(r.error));return r.result;};
     try{
-        await call('initialize',{protocol:'aotui-stdio',majorVersion:2});
+        expect(await request('initialize',{protocol:'aotui-stdio',majorVersion:2}))
+            .toMatchObject({error:{code:'PROTOCOL_UNSUPPORTED',path:'$.majorVersion'}});
+        await call('initialize',{protocol:'aotui-stdio',majorVersion:3});
         // Real Node OPEN failures traverse the same public stdio mapping. This is
         // an independent Node probe, not the A3 raw/TS/stdio joint acceptance.
         for (const [index, path, message] of [[0, 'open.resource', '界'.repeat(2049)], [1, 'a'.repeat(513), 'short message']] as const) {
@@ -63,39 +68,82 @@ export default createApp({app_name:'startup',viewTypes:[],initialize({registerLi
         await call('registerApp',{installationId:'narrow',localPath:dir});
         const app=await call('openApp',{installationId:'narrow'});
         const begin=async()=>(await call('beginCandidateScope')).scopeId;
-        const observe=(scopeId:string,options?:unknown)=>call('observe',{scopeId,app:app.app,...(options===undefined?{}:{options})});
+        const observe=(scopeId:string)=>call('observe',{scopeId,app:app.app});
         const discard=(scopeId:string)=>call('discardScope',{scopeId});
         let scopeId=await begin();
-        expect(await observe(scopeId,{excludeToolIds:[42]})).toMatchObject({status:'rejected',issue:{code:'OBSERVATION_INVALID',path:'$.excludeToolIds[0]'}});
+        expect(await request('observe',{scopeId,app:app.app,options:{}})).toMatchObject({error:{code:'OBSERVATION_INVALID'}});
         const first=await observe(scopeId);
         expect(first.status).toBe('prepared');
         const bad=first.observation.tools.find(t=>t.name==='bad').id;
-        const plan=(candidate:any,compact=false,strict=false,closeMounts?:string[])=>({scopeId,
-            apps:[{candidate:candidate.candidate,views:candidate.observation.views.map(v=>({viewInstanceId:v.viewInstanceId,kind:compact?'omitted':'body'})),
-                ...(closeMounts?{closeMounts}:{})}],catalog:['narrow'],capabilities:['open','close','closeView','inspectRef','collapse'],compact,strict});
-        const rejected=await call('presentTurn',plan(first));
-        expect(rejected).toMatchObject({status:'reprepare',exclusions:[{appId:app.appId,excludeToolIds:[bad]}]});
-        expect(rejected).not.toHaveProperty('presentation');
-        expect(await request('adoptTurn',{scopeId,presentation:1})).toMatchObject({error:{code:'PRESENTATION_UNAVAILABLE'}});
-        expect(await discard(scopeId)).toEqual({cleanupIssues:[]});
-        scopeId=await begin();const narrowed=await observe(scopeId,{excludeToolIds:[bad,JSON.stringify(['narrow','Detail','absent'])]});
-        expect(narrowed.observation.tools.map(t=>t.name)).toEqual(['read']);
-        expect(narrowed.observation.refs).toEqual(first.observation.refs);
-        const strict=await call('presentTurn',plan(narrowed,false,true)),normal=await call('presentTurn',plan(narrowed));
+        const read=first.observation.tools.find(t=>t.name==='read').id;
+        const observationId=first.observation.observationId;
+        const mount=first.observation.views[0];
+        const targetMount={viewId:mount.id,viewInstanceId:mount.viewInstanceId};
+        const windows={activeViews:[targetMount],closeViews:[]};
+        const change={candidate:first.candidate,windows,toolIds:[read]};
+        for(const invalid of [{candidate:first.candidate},{candidate:first.candidate,windows:{closeViews:[]}}])
+            expect(await call('adoptTurn',{scopeId,apps:[invalid]})).toMatchObject({status:'rejected',issue:{code:'OBSERVATION_INVALID'}});
+        const foreign=await begin();
+        expect(await call('adoptTurn',{scopeId:foreign,apps:[change]})).toMatchObject({status:'rejected',issue:{code:'CANDIDATE_UNAVAILABLE'}});
+        await discard(foreign);
+        expect(await call('adoptTurn',{scopeId,apps:[{...change,toolIds:null}]}))
+            .toMatchObject({status:'rejected',issue:{code:'OBSERVATION_INVALID',path:'$.toolIds'}});
+        expect(await call('adoptTurn',{scopeId,apps:[{...change,windows:{activeViews:[]}}]}))
+            .toMatchObject({status:'rejected',issue:{code:'OBSERVATION_INVALID'}});
+        const direct=await call('adoptTurn',{scopeId,apps:[change]});
+        expect(direct.status).toBe('adopted');
+        const invoke=(turn:string,toolId:string,invocationId:string,input:unknown,extra={})=>
+            call('invoke',{turn,observationId,toolId,invocationId,input,...extra});
+        expect(await invoke(direct.turn,read,'read',{})).toMatchObject({kind:'receipt',receipt:{outcome:{status:'succeeded'}}});
+        expect(await invoke(direct.turn,read,'bad-view',{}, {viewId:null})).toMatchObject({kind:'refused',code:'INVOCATION_INVALID'});
+        expect(await invoke(direct.turn,bad,'bad',{choice:['fast']})).toMatchObject({kind:'refused',code:'TOOL_UNAVAILABLE'});
+        expect(await call('adoptTurn',{scopeId,apps:[{...change,toolIds:[]}]}))
+            .toMatchObject({status:'rejected',issue:{code:'OBSERVATION_INVALID'}});
+        expect(await call('readPublicRefs',{turn:direct.turn})).toMatchObject({status:'ready',refs:[{value:'value'}]});
+        const reused=await call('adoptTurn',{scopeId,apps:[{candidate:first.candidate,windows}]});
+        expect(reused.status).toBe('adopted');
+        expect(await invoke(reused.turn,bad,'still-filtered',{choice:['fast']})).toMatchObject({kind:'refused',code:'TOOL_UNAVAILABLE'});
+
+        const plan={scopeId,apps:[{candidate:first.candidate,views:[{viewInstanceId:mount.viewInstanceId,kind:'body'}],closeMounts:[]}],
+            catalog:['narrow'],capabilities:['open','close','closeView','inspectRef']};
+        const strict=await call('presentTurn',{...plan,strict:true});
+        const normal=await call('presentTurn',plan);
+        expect(normal).toMatchObject({status:'ready',apps:[change],issues:[{issue:{toolId:bad}}]});
+        expect(normal).not.toHaveProperty('presentation');
+        expect(normal.tools.find(tool=>tool.toolId===read)).toMatchObject({observationId,multiplicity:'single'});
         expect(strict.tools).toEqual(normal.tools);
-        const adopted=await call('adoptTurn',{scopeId,presentation:normal.presentation});expect(adopted.status).toBe('adopted');
+        const adopted=await call('adoptTurn',{scopeId,apps:normal.apps});
+        expect(adopted.status).toBe('adopted');
+        expect(await request('invoke',{turn:reused.turn,observationId,toolId:read,invocationId:'old',input:{}}))
+            .toMatchObject({error:{code:'TURN_NOT_ACTIVE'}});
         await discard(scopeId);
-        expect(await call('invokeNative',{turn:adopted.turn,name:'narrow-Detail-bad',invocationId:'bad',input:{choice:['fast']}})).toMatchObject({kind:'refused',code:'TOOL_UNAVAILABLE'});
-        expect(await call('inspectRef',{turn:adopted.turn,address:'$ref.narrow.detail.data',mode:'value'})).toMatchObject({status:'ready',value:'value'});
-        for(const input of [{address:'bad',mode:'value'},{address:'$ref.narrow.detail.data',mode:'value',extra:true},{address:'$ref.narrow.detail.data',mode:null}])
+        expect(await invoke(adopted.turn,bad,'bad-after-presenter',{choice:['fast']})).toMatchObject({kind:'refused',code:'TOOL_UNAVAILABLE'});
+        expect(await invoke(adopted.turn,read,'read-after-discard',{})).toMatchObject({kind:'receipt',receipt:{outcome:{status:'succeeded'}}});
+        expect(await request('invokeNative',{turn:adopted.turn,name:'narrow-Detail-read',invocationId:'legacy',input:{}}))
+            .toMatchObject({error:{code:'METHOD_NOT_FOUND'}});
+        expect(await call('readPublicRefs',{turn:adopted.turn,addresses:[]})).toEqual({status:'ready',refs:[]});
+        expect(await call('readPublicRefs',{turn:adopted.turn,addresses:null})).toMatchObject({status:'rejected'});
+        const address='$ref.narrow.detail.data';
+        expect(await call('readPublicRefs',{turn:adopted.turn,addresses:[address,address]}))
+            .toMatchObject({status:'ready',refs:[{value:'value'}]});
+        const limited='$ref.narrow.detail.limited';
+        expect(await call('readPublicRefs',{turn:adopted.turn,addresses:[limited]}))
+            .toMatchObject({status:'rejected',issue:{code:'REF_VALUE_PRIVATE'}});
+        expect(await call('inspectRef',{turn:adopted.turn,address:limited,mode:'schema'}))
+            .toMatchObject({status:'ready',schema:{type:'string'}});
+        expect(await call('inspectRef',{turn:adopted.turn,address,mode:'value'})).toMatchObject({status:'ready',value:'value'});
+        for(const input of [{address:'bad',mode:'value'},{address,mode:'value',extra:true},{address,mode:null}])
             expect(await request('inspectRef',{turn:adopted.turn,...input})).toMatchObject({error:{code:'INVALID_SYSTEM_INPUT'}});
+        expect(await call('closeView',{turn:adopted.turn,invocationId:'no-grant',target:{appId:app.appId,instanceId:app.instanceId,...targetMount}}))
+            .toMatchObject({kind:'refused',code:'VIEW_CLOSE_NOT_GRANTED'});
+        await call('revokeWindowAccess',{turn:adopted.turn,app:app.app,...targetMount});
+        expect(await call('readPublicRefs',{turn:adopted.turn})).toMatchObject({status:'rejected',issue:{code:'REF_NOT_VISIBLE'}});
         await call('releaseTurn',{turn:adopted.turn});
-        scopeId=await begin();const close=await observe(scopeId);
-        const mount=close.observation.views[0];
-        const compact=await call('presentTurn',plan(close,true,false,[mount.viewInstanceId]));
-        expect(compact.status).toBe('ready');expect(compact.views).toEqual([]);
-        expect(compact.apps[0].windows).toEqual({activeViews:[],closeViews:[{viewId:mount.id,viewInstanceId:mount.viewInstanceId}]});
-        const short=await call('adoptTurn',{scopeId,presentation:compact.presentation});
+
+        scopeId=await begin();
+        const close=await observe(scopeId);
+        const short=await call('adoptTurn',{scopeId,apps:[{candidate:close.candidate,windows:{activeViews:[],closeViews:[targetMount]},toolIds:[]}]});
+        expect(short.status).toBe('adopted');
         await discard(scopeId);
         const target={appId:app.appId,instanceId:app.instanceId,viewId:mount.id,viewInstanceId:mount.viewInstanceId};
         const input={turn:short.turn,target,invocationId:'short-close'};
@@ -112,6 +160,25 @@ export default createApp({app_name:'startup',viewTypes:[],initialize({registerLi
         expect(replacement.instanceId).not.toBe(app.instanceId);
         expect(await request('closeApp',{appId:app.appId,instanceId:app.instanceId})).toMatchObject({error:{code:'APP_INSTANCE_MISMATCH'}});
         expect(await call('preview',{app:replacement.app})).toMatchObject({status:'previewed'});
+
+        await call('registerApp',{installationId:'large',localPath:dir,config:{large:true}});
+        const large=await call('openApp',{installationId:'large'});
+        scopeId=await begin();
+        const sample=await call('observe',{scopeId,app:large.app});
+        const detail=sample.observation.views[0];
+        const largeTurn=await call('adoptTurn',{scopeId,apps:[{candidate:sample.candidate,
+            windows:{activeViews:[{viewId:detail.id,viewInstanceId:detail.viewInstanceId}]},toolIds:[]}]});
+        await discard(scopeId);
+        const left='$ref.'+large.appId+'.detail.left',right='$ref.'+large.appId+'.detail.right';
+        const deduplicated=await call('readPublicRefs',{turn:largeTurn.turn,addresses:[left,left]});
+        expect(deduplicated.status).toBe('ready');
+        expect(deduplicated.refs).toHaveLength(1);
+        expect(deduplicated.refs[0].value).toHaveLength(70000);
+        for (const params of [{}, {addresses:[left,right]}]) {
+            const over=await call('readPublicRefs',{turn:largeTurn.turn,...params});
+            expect(over).toMatchObject({status:'rejected',issue:{code:'REF_READ_CAPACITY'}});
+            expect(over).not.toHaveProperty('refs');
+        }
         expect(await call('shutdown')).toMatchObject({resourcesReleased:true});
         expect(await exited).toBe(0);
     }finally{child.stdin.end();if(child.exitCode===null)child.kill();await exited;await rm(dir,{recursive:true,force:true});}

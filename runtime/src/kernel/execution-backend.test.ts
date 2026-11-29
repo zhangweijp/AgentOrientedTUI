@@ -40,7 +40,14 @@ function controlled(releaseOnTerminate = true) {
                         publication = accepted.publication;
                         return emit({ kind: 'reply', id, status: 'done', publication });
                     }
-                    case 'observe': return emit({ kind: 'projectionCurrent', id, publication });
+                    case 'observe': {
+                        if (!request.retain && request.known)
+                            return emit({ kind: 'projectionCurrent', id, publication });
+                        const sample = launch.acceptProjection({ ...frame, producerSeq: publication.producerSeq + 1 }, 'authoritative', id);
+                        if (sample.status !== 'accepted') throw Error(sample.issue.code);
+                        publication = sample.publication;
+                        return emit({ kind: 'reply', id, status: 'done', publication });
+                    }
                     case 'invoke': return invoked.resolve(request);
                     case 'stop':
                         return emit({ kind: 'reply', id, status: 'done', cleanup: { state: 'stopped', issues: [] } });
@@ -113,7 +120,8 @@ it.each([false, true])('settles dispatch after channel end while keeping the slo
         const input = { invocationId: 'edit-once', observationId: observation.observationId, toolId: observation.tools[0]!.id, input: { value: 'once' } };
         const pending = turn.invoke(app.appId, input, 1000);
         const run = runs[0]!, request = await run.invoked.promise;
-        expect(request).toMatchObject({ tool: { viewType: 'File', name: 'edit' }, input: { value: 'once' } });
+        expect(request).toMatchObject({ tool: { viewType: 'File', name: 'edit' }, input: { value: 'once' },
+            sampleId: run.messages.find(message => message.kind === 'observe' && message.retain)!.id });
         expect(request.tool).not.toHaveProperty('id');
         // Two original Entries are queued behind the actually dispatched head.
         const second = turn.invoke(app.appId, {...input, invocationId:'queued-2'}, 1000);
@@ -281,6 +289,7 @@ it('retries failed release from Runtime without repeating App cleanup or countin
 it('preserves a rejected external candidate but revokes admission on mapper rejection of an authoritative Frame', async () => {
     let launch: Parameters<AppExecutionBackend['start']>[0];
     let publication: import('@aotui/core/host').SnapshotDraftEnvelope;
+    let current: AppExecutionProjection | undefined = frame;
     const runtime = createRuntime({ worker: {timeoutMs: 1000}, executionBackends: { sandbox: {
         start(context, emit) {
             launch = context;
@@ -293,8 +302,12 @@ it('preserves a rejected external candidate but revokes admission on mapper reje
                 }
                 if (request.kind === 'open') return emit({kind:'reply', id:request.id, status:'done', publication});
                 if (request.kind === 'observe') {
-                    if (!request.known) return emit({kind:'reply', id:request.id, status:'failed', issue:{code:'SNAPSHOT_INVALID',message:'No accepted projection'}});
-                    return emit({kind:'projectionCurrent', id:request.id, publication});
+                    if (request.known) return emit({kind:'projectionCurrent', id:request.id, publication});
+                    if (!current) return emit({kind:'reply', id:request.id, status:'failed', issue:{code:'SNAPSHOT_INVALID',message:'No accepted projection'}});
+                    const accepted = context.acceptProjection({ ...current, producerSeq: publication.producerSeq + 1 }, 'authoritative', request.id);
+                    if (accepted.status !== 'accepted') throw Error(accepted.issue.code);
+                    publication = accepted.publication;
+                    return emit({kind:'reply', id:request.id, status:'done', publication});
                 }
                 if (request.kind === 'stop' || request.kind === 'close') return emit({kind:'reply', id:request.id, status:'done',
                     cleanup:{state:request.kind === 'stop' ? 'stopped' : 'completed', issues:[]}});
@@ -305,12 +318,14 @@ it('preserves a rejected external candidate but revokes admission on mapper reje
         const desktop = await runtime.createDesktop();
         const app = await desktop.openApp(await register(desktop));
         const before = await observe(desktop, app);
-        const malformed = { ...frame, sourceEpoch:2, producerSeq:2, views:[{...frame.views[0]!, canClose:true}] };
+        const malformed = { ...frame, sourceEpoch:2, producerSeq:3, views:[{...frame.views[0]!, canClose:true}] };
         expect(launch!.acceptProjection(malformed, 'candidate')).toMatchObject({status:'rejected', issue:{code:'SNAPSHOT_INVALID',path:'$.views[0].canClose'}});
         expect(await app.preview()).toMatchObject({status:'previewed'});
         expect(launch!.acceptProjection(malformed, 'authoritative')).toMatchObject({status:'rejected', issue:{code:'SNAPSHOT_INVALID',path:'$.views[0].canClose'}});
+        current = undefined;
         expect(await app.observe()).toMatchObject({status:'rejected', issue:{code:'SNAPSHOT_INVALID',path:'$.views[0].canClose'}});
-        const recovered = launch!.acceptProjection({...frame, sourceEpoch:3,producerSeq:3}, 'candidate');
+        current = {...frame, sourceEpoch:3,producerSeq:4};
+        const recovered = launch!.acceptProjection(current, 'candidate');
         expect(recovered.status).toBe('accepted');
         if (recovered.status !== 'accepted') throw Error(recovered.issue.code);
         publication = recovered.publication;

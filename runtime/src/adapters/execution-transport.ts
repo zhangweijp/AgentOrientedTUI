@@ -23,7 +23,7 @@ export interface ExecutionConnection {
     readonly startup?: StartupControl;
 }
 export type ExecutionOptions = Omit<AppExecutionLaunch, 'acceptProjection'>;
-export type FrameIntake = { draft: PreparedAppSnapshotDraft; viewTypes?: unknown } |
+export type FrameIntake = { draft: PreparedAppSnapshotDraft; viewTypes?: AppExecutionProjection['viewTypes'] } |
     { rejected: SnapshotIssue; envelope: import('@aotui/core/producer').SnapshotDraftEnvelope | undefined };
 export type AcceptFrame = (intake: FrameIntake, mode: 'authoritative' | 'candidate', requestId?: string) => AppExecutionAcceptance;
 

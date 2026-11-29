@@ -48,12 +48,16 @@ export type AppExecutionAcceptance =
 
 export type AppExecutionRequest = Readonly<{ id: string }> & (
     | Readonly<{ kind: 'initialize' | 'open' | 'stop' | 'close' }>
-    | Readonly<{ kind: 'observe'; known?: SnapshotDraftEnvelope }>
+    /** A retained observe always publishes its full sample and captures its original execution bindings. */
+    | Readonly<{ kind: 'observe'; retain: true; known?: never }>
+    | Readonly<{ kind: 'observe'; retain: false; known?: SnapshotDraftEnvelope }>
+    /** Idempotently release the associated sample. Its id is the original observe request id. No reply. */
+    | Readonly<{ kind: 'releaseSample' }>
     | Readonly<{
-        kind: 'invoke'; tool: Readonly<{ viewType: string; name: string }>; receiver: ViewToolReceiver;
+        kind: 'invoke'; sampleId: string; tool: Readonly<{ viewType: string; name: string }>; receiver: ViewToolReceiver;
         input: Readonly<Record<string, JsonValue>>; localRefs: readonly LocalRefUse[];
     }>
-    | Readonly<{ kind: 'closeView'; viewId: string; viewInstanceId: string; closeActivationId: string }>
+    | Readonly<{ kind: 'closeView'; sampleId: string; viewId: string; viewInstanceId: string; closeActivationId: string }>
 );
 
 export type AppExecutionIssue = Readonly<{ code: string; message: string; path?: string }>;

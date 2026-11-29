@@ -1,14 +1,19 @@
-import { DEFAULT_PROJECTION_LIMITS, SnapshotDataError } from '@aotui/core';
-import { captureViewTypes, captureSnapshotDraftEnvelope, type MinimalViewType } from '@aotui/core/producer';
+import { DEFAULT_PROJECTION_LIMITS } from '@aotui/core';
+import type { MinimalViewType } from '@aotui/core/producer';
 import { performance } from 'node:perf_hooks';
 import {
     createHostedAppInteraction, createSnapshotCore, hostedObservationNamespace,
 } from '@aotui/core/host';
 import type { SnapshotDraftEnvelope } from '@aotui/core/host';
-import type { ExecutionResolver, InstanceInteraction, AppInteractionPolicy } from '@aotui/core';
+import type { InstanceInteraction, AppInteractionPolicy } from '@aotui/core';
 import type { CommitResult, PreparedSnapshotFailure, SnapshotIssueCode, SnapshotIssue, ProjectionLimits } from '@aotui/core';
 
 export type SnapshotAcceptance = CommitResult & Readonly<{ healthChanged: boolean }>;
+type HostedInteractionOptions = Parameters<typeof createHostedAppInteraction>[1];
+type ReceiverInteractionOptions = Pick<HostedInteractionOptions, 'observationLimits' | 'refreshProjection' | 'canExposeTools' | 'limits'> & (
+    { execution: NonNullable<HostedInteractionOptions['execution']>; sampleProjection?: never } |
+    { sampleProjection: NonNullable<HostedInteractionOptions['sampleProjection']>; execution?: never }
+);
 
 const monotonicNow = () => Math.floor(performance.timeOrigin + performance.now());
 
@@ -19,19 +24,17 @@ export class SemanticSnapshotReceiver {
     private control?: ReturnType<typeof createHostedAppInteraction>['control'];
     private interactionsClosed = false;
     private stopped = false;
-    private viewTypes?: readonly MinimalViewType[];
     private completion?: Promise<void>;
 
-    constructor(readonly appId: string, readonly instanceId: string, private readonly now: () => number = monotonicNow, private readonly projectionLimits: ProjectionLimits = DEFAULT_PROJECTION_LIMITS) {
+    constructor(readonly appId: string, readonly instanceId: string, private readonly now: () => number = monotonicNow, projectionLimits: ProjectionLimits = DEFAULT_PROJECTION_LIMITS) {
         this.core = createSnapshotCore({ appId, instanceId, now, ...(projectionLimits ? { projectionLimits } : {}) });
     }
 
-    interaction(policy: AppInteractionPolicy, execution: ExecutionResolver,
-        options?: Pick<Parameters<typeof createHostedAppInteraction>[1], 'observationLimits' | 'refreshProjection' | 'canExposeTools' | 'limits'>): InstanceInteraction {
+    interaction(policy: AppInteractionPolicy, options: ReceiverInteractionOptions): InstanceInteraction {
         if (this.interactionsClosed || this.stopped) throw new Error('App interaction is unavailable');
         if (this.interactions) return this.interactions;
         const owned = createHostedAppInteraction(this.core.store, {
-            appId: this.appId, instanceId: this.instanceId, namespace: hostedObservationNamespace(this.instanceId), now: this.now, policy, execution,
+            appId: this.appId, instanceId: this.instanceId, namespace: hostedObservationNamespace(this.instanceId), now: this.now, policy,
             ...options,
         });
         this.control = owned.control;
@@ -39,6 +42,8 @@ export class SemanticSnapshotReceiver {
     }
 
     currentPublication() { return this.core.currentPublication(); }
+
+    holdSnapshot(snapshotId: string) { return this.core.store.acquire(snapshotId); }
 
     currentFailure(): SnapshotIssue | undefined {
         const state = this.core.store.readLatest(this.appId);
@@ -76,24 +81,11 @@ export class SemanticSnapshotReceiver {
         return this.interactions?.whenClosed() ?? Promise.resolve();
     }
 
-    acceptPrepared(input: unknown, mode: "authoritative" | "candidate" = "authoritative", declaration?: unknown): SnapshotAcceptance {
+    acceptPrepared(input: unknown, mode: "authoritative" | "candidate" = "authoritative", declaration?: readonly MinimalViewType[]): SnapshotAcceptance {
         if (this.stopped) return this.unavailable('APP_STOPPED');
         if (!this.hasOwnSource(input)) return this.unavailable('APP_INSTANCE_MISMATCH');
         const before = this.healthKey();
-        let types = this.viewTypes;
-        const first = types === undefined;
-        try {
-            if (!first && declaration !== undefined)
-                throw new SnapshotDataError('SNAPSHOT_INVALID', '$.viewTypes', 'ViewTypes already sealed');
-            if (first) types = captureViewTypes(declaration, this.projectionLimits.metadata);
-        } catch (error) {
-            const issue = error instanceof SnapshotDataError
-                ? { code: error.code, path: error.path, message: error.message }
-                : { code: 'SNAPSHOT_INVALID' as const, path: '$.viewTypes', message: 'Invalid ViewType declarations' };
-            return this.rejectPrepared(captureSnapshotDraftEnvelope(input), issue, mode);
-        }
-        const result = this.core.committer.accept(input, mode, { types: types!, first });
-        if (result.status !== 'rejected' && first) this.viewTypes = types;
+        const result = this.core.committer.accept(input, mode, declaration);
         return Object.freeze({ ...result, healthChanged: before !== this.healthKey() });
     }
 
@@ -115,7 +107,6 @@ export class SemanticSnapshotReceiver {
     close(): Promise<void> {
         if (this.completion) return this.completion;
         this.stopped = true;
-        this.viewTypes = undefined;
         this.core.lifecycle.stop();
         this.completion = (this.interactions?.whenClosed() ?? Promise.resolve()).then(() => this.core.lifecycle.dispose());
         void this.closeInteractions();

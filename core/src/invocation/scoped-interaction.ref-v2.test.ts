@@ -21,7 +21,7 @@ function fixture() {
         const s = ++seq;const r = core.committer.accept({ healthySince: 1,  schemaVersion: 9, appId: 'app', instanceId: 'run', producerSeq: s, sourceEpoch: s, capturedAt: s,
             views: mounted ? [{ toolBindings: [{ toolId: id, activationId: label === 'rule' ? 'a:2' : 'a:1' }], id: 'aa', viewInstanceId: 'm:1', type: 'File', name: 'File', region: 'dynamic', content: { format: 'markdown-v1', value: label } }] : [],
             refs: mounted ? { [refKey('aa', 'm:1', 'id')]: { continuity: [1,1,0] as const,  valueSchema: { type: 'object' }, scope: 'protected', id: 'id', ownerViewId: 'aa', ownerViewInstanceId: 'm:1', refType: 'unknown', target: { kind: 'snapshot-value', payload: { label } } } } : {},
-            tools: mounted ? { [id]: { multiplicity: 'multiple', id, name: 'read', viewType: 'File',  description: 'Read', inputSchema: schema } } : {} });
+            tools: mounted ? { [id]: { multiplicity: 'multiple', id, name: 'read', viewType: 'File',  description: 'Read', inputSchema: schema } } : {} }, 'authoritative', s === 1 ? [{ name: 'File', multiplicity: 'multiple' }] : undefined);
         expect(r.status).toBe('published');if (r.status !== 'published') throw Error('publication');return r.snapshot;
     }
     const original = publish();

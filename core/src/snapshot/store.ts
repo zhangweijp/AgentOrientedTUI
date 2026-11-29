@@ -2,13 +2,13 @@ import { SNAPSHOT_SCHEMA_VERSION } from './types.js';
 import type {
     AppSnapshot, CommitResult, HoldResult, PreparedSnapshotFailure, RefLookup, RefSelector, SnapshotCore,
     SnapshotHealth, SnapshotIssue, SnapshotIssueCode, SnapshotHold, SnapshotLookup, SnapshotRead,
-    SnapshotStoreOptions, SnapshotStoreStats, AppIdentityRead, SnapshotDraftEnvelope,
+    SnapshotStoreOptions, SnapshotStoreStats, AppIdentityRead, SnapshotDraftEnvelope, MinimalViewType,
 } from './types.js';
-import { diagnosticDigest, utf8Size } from './json.js';
+import { diagnosticDigest, SnapshotDataError, utf8Size } from './json.js';
 import { captureSnapshotLimits, refKey, snapshotId } from './snapshot-support.js';
-import { normalizeProjectionLimits } from './projection-limits.js';
+import { DEFAULT_PROJECTION_LIMITS, normalizeProjectionLimits } from './projection-limits.js';
 import { hostedObservationCapacityIssue } from '../invocation/observation-projection.js';
-import { validatePreparedSnapshot } from './validate-snapshot.js';
+import { captureSnapshotDraftEnvelope, captureViewTypes, validatePreparedSnapshot } from './validate-snapshot.js';
 
 interface SnapshotEntry {
     readonly snapshot: AppSnapshot;
@@ -20,11 +20,17 @@ const DEFAULT_HELD_SNAPSHOTS = 64;
 const DEFAULT_HELD_SNAPSHOT_BYTES = 32 * 1024 * 1024;
 const DEFAULT_ACTIVE_HOLDS = 1_024;
 
-const liveReaders = new WeakMap<AppSnapshot, WeakRef<() => AppSnapshot | undefined>>();
+type LiveReader = (() => AppSnapshot | undefined) & { epoch(): number | undefined };
+const liveReaders = new WeakMap<AppSnapshot, WeakRef<LiveReader>>();
 
 /** Read the actual publisher without reentering a Host's store adapter. */
 export function currentPublishedSnapshot(source: AppSnapshot): AppSnapshot | undefined {
     return liveReaders.get(source)?.deref()?.();
+}
+
+/** A publication can change its execution table while reusing the same snapshot. */
+export function currentPublishedEpoch(source: AppSnapshot): number | undefined {
+    return liveReaders.get(source)?.deref()?.epoch();
 }
 
 function boundedText(value: string, limit: number): string {
@@ -97,13 +103,16 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
     let identity: Readonly<{ appId: string; instanceId: string }> | undefined = { appId, instanceId };
     let status: SnapshotHealth = 'unready';
     let current: SnapshotEntry | undefined;
+    let sealedViewTypes: readonly MinimalViewType[] | undefined;
     let activeHolds = 0;
     let lastIssue: SnapshotIssue | undefined;
     let seenProducerSeq = 0;
     let seenSourceEpoch = 0;
     let acceptedEpoch = 0, mountHighWater = 0, activationHighWater = 0, producerFaultEpoch = 0;
     const entries = new Map<string, SnapshotEntry>();
-    const readReady = () => status === 'ready' ? current?.snapshot : undefined;
+    const readReady = Object.assign(() => status === 'ready' ? current?.snapshot : undefined, {
+        epoch: () => status === 'ready' ? acceptedEpoch : undefined,
+    });
     const isStopped = () => status === 'stopped';
     const liveReader = new WeakRef(readReady);
 
@@ -156,6 +165,7 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
         stop(): void {
             if (!identity || status === 'stopped') return;
             status = 'stopped';
+            sealedViewTypes = undefined;
             lastIssue = undefined;
             const previous = current;
             current = undefined;
@@ -164,6 +174,7 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
         dispose(): void {
             if (!identity) return;
             identity = undefined;
+            sealedViewTypes = undefined;
             current = undefined;
             lastIssue = undefined;
             activeHolds = 0;
@@ -206,15 +217,30 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
             producerFaultEpoch = failure.sourceEpoch;
             return Object.freeze({ status: 'rejected', issue: markDegraded(source, failure.issue) });
         },
-        accept(input: unknown, mode: 'authoritative' | 'candidate' = 'authoritative', seal?: import('./types.js').ViewTypeSeal): CommitResult {
+        accept(input: unknown, mode: 'authoritative' | 'candidate' = 'authoritative', declarations?: readonly MinimalViewType[]): CommitResult {
             const source = identity;
             if (!source || isStopped()) return rejected('APP_STOPPED', 'Snapshot Core is closed');
             if (mode !== 'authoritative' && mode !== 'candidate')
                 return rejected('SNAPSHOT_INVALID', 'Invalid acceptance mode');
             const candidate = mode === 'candidate';
             const time = clock();
-            const checked = validatePreparedSnapshot(input, limits, (appId, instanceId) =>
-                appId === source.appId && instanceId === source.instanceId ? current?.snapshot.tools : undefined, seal);
+            let types = sealedViewTypes;
+            const first = types === undefined;
+            let checked: ReturnType<typeof validatePreparedSnapshot>;
+            try {
+                const duplicate = () => new SnapshotDataError('SNAPSHOT_INVALID', '$.viewTypes', 'ViewTypes already sealed');
+                if (!first && declarations !== undefined) throw duplicate();
+                types ??= captureViewTypes(declarations, (projectionLimits ?? DEFAULT_PROJECTION_LIMITS).metadata);
+                checked = validatePreparedSnapshot(input, limits, (appId, instanceId) =>
+                    appId === source.appId && instanceId === source.instanceId ? current?.snapshot.tools : undefined,
+                    { types, first });
+                // Input capture can reenter. Check the actual owner after all caller data has been read.
+                if (first && sealedViewTypes !== undefined) throw duplicate();
+            } catch (error) {
+                const problem = error instanceof SnapshotDataError ? error :
+                    new SnapshotDataError('SNAPSHOT_INVALID', '$.viewTypes', 'Invalid ViewType declarations');
+                checked = { ok: false, issue: problem, envelope: captureSnapshotDraftEnvelope(input) };
+            }
             if (!identity) return rejected('APP_STOPPED', 'Snapshot Core is closed');
             if (!checked.ok) {
                 const envelope = checked.envelope;
@@ -354,6 +380,7 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
             entries.set(snapshot.id, record);
             liveReaders.set(snapshot, liveReader);
             current = record;
+            sealedViewTypes = types;
             acceptWatermarks();
             lastIssue = undefined;
             status = 'ready';

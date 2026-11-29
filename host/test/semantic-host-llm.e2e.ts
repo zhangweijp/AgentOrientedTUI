@@ -532,7 +532,7 @@ try {
     facts.finalFiles = disk();
     requireFact(facts.finalFiles.A === A_EDITED && facts.finalFiles.B === B_INITIAL && facts.markerReceived, 'FINAL_FILES_OR_ANSWER_INCORRECT');
     requireFact(facts.modelRequests.length > 0 && facts.modelRequests.some(request => request.httpStatus === 200), 'NO_REAL_MODEL_REQUEST');
-    requireFact(facts.workerStarts.length === 1 && facts.workerStarts[0]?.protocol === 'app-worker/v12', 'ACTUAL_IDE_WORKER_NOT_OBSERVED');
+    requireFact(facts.workerStarts.length === 1 && facts.workerStarts[0]?.protocol === 'app-worker/v13', 'ACTUAL_IDE_WORKER_NOT_OBSERVED');
     const first = facts.modelRequests[0]!;
     requireFact(first.openTool && first.editToolCount === 0 && first.pages.length === 0, 'INITIAL_TOOL_SURFACE_INCORRECT');
     const page = (request: RequestFacts, file: Page['file']) => request.pages.find(page => page.file === file);

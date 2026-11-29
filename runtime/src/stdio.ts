@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline';
-import type { ActiveTurn, CandidateScope, InteractionIssue, ObservationCandidate,
-    ProjectionLimitOverrides, InteractionLimitOverrides, ObservationOptions, RunningApp, TurnSelection, UpdateSignal } from './index.js';
+import type { ActiveTurn, AppInvocation, CandidateScope, InteractionIssue, ObservationCandidate, ObservationWindowSelection,
+    ProjectionLimitOverrides, InteractionLimitOverrides, RunningApp, TurnSelection, UpdateSignal } from './index.js';
 
 // Keep the protocol on stdout even when an App logs from its Worker.
 const protocolWrite = process.stdout.write.bind(process.stdout);
 process.stdout.write = process.stderr.write.bind(process.stderr);
 const { createRuntime } = await import('./index.js');
-const { projectDesktop, routeNativeInvocation, DESKTOP_TOOL_NAMES, captureSystemInput, inspectRefSchema } = await import('./adapters/index.js');
-import type { DesktopCapability, NativeTool, ViewPresentation } from './adapters/index.js';
+const { projectDesktop, DESKTOP_TOOL_NAMES, captureSystemInput, inspectRefSchema } = await import('./adapters/index.js');
+import type { DesktopCapability, ViewPresentation } from './adapters/index.js';
 const { readRuntimeProtocolIssue } = await import('./adapters/initialization-error.js');
 const { canonicalJson, utf8Size } = await import('@aotui/core');
 const runtime = createRuntime();
@@ -26,23 +26,21 @@ process.once('SIGINT', stop);
 process.stdout.on('error', outputFailed);
 
 const protocol = 'aotui-stdio';
-const majorVersion = 2;
+const majorVersion = 3;
 const outputEvents = 'output-events';
 const commandApps = 'command-apps';
 const supportedCapabilities = [outputEvents, commandApps];
 const subscribed = new Map<string, string>();
 let capabilities: ReadonlySet<string> | undefined;
 const apps = new Map<string, RunningApp>();
-const candidates = new Map<string, ObservationCandidate>();
 interface StdioScope {
     scope: CandidateScope;
-    observed: Set<string>;
-    presentation?: { id: number; apps: TurnSelection['apps']; tools: readonly NativeTool[] };
+    observed: Map<string, ObservationCandidate>;
 }
 const scopes = new Map<string, StdioScope>();
-let presentationSequence = 0;
 let scopeSequence = 0;
-let active: { id: string; turn: ActiveTurn; observations: Set<string>; tools: readonly NativeTool[] } | undefined;
+type AdoptedOrigin = Pick<ObservationCandidate['observation']['source'], 'appId' | 'instanceId'>;
+let active: { id: string; turn: ActiveTurn; scopeId: string; observations: ReadonlyMap<string, AdoptedOrigin> } | undefined;
 let turnSequence = 0;
 let closing = false;
 let outputBroken = false;
@@ -54,6 +52,9 @@ type ErrorWithCause = Partial<InteractionIssue> & { readonly cause?: unknown };
 const requests = new Set<RequestId>();
 function error(code: string, message: string, path?: string): never {
     throw Object.assign(new Error(message), { code, ...(path === undefined ? {} : { path }) });
+}
+function adoptRejected(code: string, message: string, path: string) {
+    return { status: 'rejected' as const, issue: { code, message, path } };
 }
 function record(value: unknown, label: string): RecordValue {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) error('INVALID_REQUEST', `Provide ${label} as a JSON object.`);
@@ -153,7 +154,10 @@ function opened(app: RunningApp) {
     return { app: app.instanceId, appId: app.appId, instanceId: app.instanceId };
 }
 function replaceTurn(next?: typeof active) {
-    for (const id of active?.observations ?? []) if (!next?.observations.has(id)) candidates.delete(id);
+    if (active) {
+        const batch = scopes.get(active.scopeId);
+        for (const id of active.observations.keys()) if (!next?.observations.has(id)) batch?.observed.delete(id);
+    }
     active = next;
 }
 
@@ -165,9 +169,7 @@ function discardScope(id: string) {
     const batch = scopes.get(id);
     if (!batch) return [];
     scopes.delete(id);
-    const issues = batch.scope.discard();
-    for (const candidate of batch.observed) if (!active?.observations.has(candidate)) candidates.delete(candidate);
-    return issues;
+    return batch.scope.discard();
 }
 
 function strings(value: unknown, label: string): string[] {
@@ -251,8 +253,6 @@ function beginClose() {
         for (const id of scopes.keys()) reportCleanup(discardScope(id));
         if (active) reportCleanup(active.turn.release());
         replaceTurn();
-        for (const candidate of candidates.values()) reportCleanup(candidate.discard());
-        candidates.clear();
     }
     return runtime.beginClose();
 }
@@ -269,7 +269,7 @@ function present(params: RecordValue, batch: StdioScope) {
     const selected = params.apps.map((value: unknown) => {
         const item = record(value, 'an App layout');
         const id = text(item, 'candidate');
-        const candidate = batch.observed.has(id) && candidates.get(id);
+        const candidate = batch.observed.get(id);
         if (!candidate) error('CANDIDATE_UNAVAILABLE', 'Prepare a candidate in this scope first.');
         const { observation } = candidate;
         const windows = new Map<string, ViewPresentation>();
@@ -333,7 +333,7 @@ async function dispatch(method: string, params: RecordValue): Promise<unknown> {
         case 'preview': return app(params).preview();
         case 'beginCandidateScope': {
             const scopeId = 'scope-' + ++scopeSequence;
-            scopes.set(scopeId, { scope: desktop.createCandidateScope(), observed: new Set() });
+            scopes.set(scopeId, { scope: desktop.createCandidateScope(), observed: new Map() });
             return { scopeId };
         }
         case 'discardScope': return { cleanupIssues: discardScope(text(params, 'scopeId')) };
@@ -341,9 +341,9 @@ async function dispatch(method: string, params: RecordValue): Promise<unknown> {
             const scopeId = text(params, 'scopeId');
             const batch = scopeFor(scopeId);
             const running = app(params);
-            if (Object.keys(params).some(key => !['app', 'scopeId', 'options'].includes(key)))
+            if (Object.keys(params).some(key => key !== 'app' && key !== 'scopeId'))
                 error('OBSERVATION_INVALID', 'Unknown observation field.');
-            const result = await batch.scope.observe(running, params.options as ObservationOptions | undefined);
+            const result = await batch.scope.observe(running);
             if (result.status === 'rejected') return result;
             const scopeClosed = scopes.get(scopeId) !== batch;
             if (closing || scopeClosed || desktop.getRunningApp(running.appId, running.instanceId).status !== 'ready') {
@@ -353,47 +353,73 @@ async function dispatch(method: string, params: RecordValue): Promise<unknown> {
                     : { code: 'APP_INTERACTION_UNAVAILABLE', message: 'The original App is closing or unavailable.' } };
             }
             const { observation } = result.candidate;
-            batch.observed.add(observation.observationId);
-            candidates.set(observation.observationId, result.candidate);
+            batch.observed.set(observation.observationId, result.candidate);
             return { status: 'prepared', candidate: observation.observationId, observation };
         }
         case 'presentTurn': {
             const batch = scopeFor(text(params, 'scopeId'));
-            batch.presentation = undefined;
             const result = present(params, batch);
             if (result.status !== 'ready')
-                return { status: result.status, exclusions: result.exclusions, issues: result.issues, systemIssues: result.systemIssues };
-            const selection = result.appSelections.map(({ observationId, windows }) => ({
-                candidate: candidates.get(observationId)!, windows,
-            }));
-            // Keep only the latest trial per scope; adoption uses exactly the measured mounts and tools.
-            batch.presentation = { id: ++presentationSequence, apps: selection, tools: result.tools };
-            return { status: 'ready', presentation: batch.presentation.id, closeRoutes: result.closeRoutes, views: result.views, desktop: result.desktop, instruction: result.instruction,
-                apps: result.appSelections.map(({ observationId, windows }) => ({ candidate: observationId, windows })),
+                return { status: result.status, issues: result.issues, systemIssues: result.systemIssues };
+            return { status: 'ready', closeRoutes: result.closeRoutes, views: result.views, desktop: result.desktop, instruction: result.instruction,
+                apps: result.appSelections.map(({ observationId, windows, toolIds }) => ({ candidate: observationId, windows, toolIds })),
                 tools: result.tools.map(({ name, description, inputSchema, route }) => ({
-                    name, description, schema: inputSchema, ...(route && { toolId: route.toolId, observationId: route.observationId }),
-                })), issues: result.issues, systemIssues: result.systemIssues, exclusions: result.exclusions };
+                    name, description, schema: inputSchema,
+                    ...(route && { toolId: route.toolId, observationId: route.observationId, multiplicity: route.multiplicity }),
+                })), issues: result.issues, systemIssues: result.systemIssues };
         }
         case 'adoptTurn': {
-            const trial = scopeFor(text(params, 'scopeId')).presentation;
-            if (!trial || trial.id !== params.presentation)
-                error('PRESENTATION_UNAVAILABLE', 'Present the final measured layout in this scope before adoption.');
-            const selected = trial.apps;
+            if (Object.keys(params).some(key => key !== 'scopeId' && key !== 'apps'))
+                error('INVALID_REQUEST', 'Supply only scopeId and apps.');
+            const scopeId = text(params, 'scopeId');
+            const batch = scopeFor(scopeId);
+            if (!Array.isArray(params.apps))
+                return adoptRejected('TURN_SELECTION_INVALID', 'Provide apps as an array of App selections.', '$.apps');
+            const selected: TurnSelection['apps'][number][] = [];
+            const observations = new Map<string, AdoptedOrigin>();
+            for (const [index, value] of params.apps.entries()) {
+                const path = '$.apps[' + index + ']';
+                if (!value || typeof value !== 'object' || Array.isArray(value))
+                    return adoptRejected('TURN_SELECTION_INVALID', 'Provide each App selection as an object.', path);
+                const item = value as RecordValue;
+                if (Object.keys(item).some(key => key !== 'candidate' && key !== 'windows' && key !== 'toolIds'))
+                    return adoptRejected('OBSERVATION_INVALID', 'Choose a candidate, its windows and optional toolIds.', path);
+                const id = item.candidate;
+                if (typeof id !== 'string' || !id.length)
+                    return adoptRejected('TURN_SELECTION_INVALID', 'Provide a non-empty candidate ID.', path + '.candidate');
+                const candidate = batch.observed.get(id);
+                if (!candidate) return adoptRejected('CANDIDATE_UNAVAILABLE', 'Prepare a candidate in this scope first.', path + '.candidate');
+                // Core verifies present windows, including the required activeViews array.
+                if (!Object.hasOwn(item, 'windows'))
+                    return adoptRejected('OBSERVATION_INVALID', 'Explicitly provide windows with activeViews.', path + '.windows');
+                selected.push({ candidate, windows: item.windows as ObservationWindowSelection,
+                    ...(Object.hasOwn(item, 'toolIds') ? { toolIds: item.toolIds as readonly string[] } : {}) });
+                const { observationId, source: { appId, instanceId } } = candidate.observation;
+                observations.set(observationId, { appId, instanceId });
+            }
             const result = desktop.adoptTurn({ apps: selected });
             if (result.status === 'rejected') return result;
             const id = 'turn-' + ++turnSequence;
-            const observations = new Set(selected.map(({ candidate }) => candidate.observation.observationId));
-            replaceTurn({ id, turn: result.turn, observations, tools: trial.tools });
+            replaceTurn({ id, turn: result.turn, scopeId, observations });
             return { status: 'adopted', turn: id, cleanupIssues: result.cleanupIssues };
         }
-        case 'invokeNative': {
+        case 'invoke': {
+            const { turn: _turn, timeoutMs: _timeout, ...invocation } = params;
+            if (Object.keys(invocation).some(key => !['observationId', 'toolId', 'invocationId', 'viewId', 'input'].includes(key)))
+                error('INVALID_REQUEST', 'Supply an App invocation using the original observation and Tool IDs.');
             const current = turn(params);
-            const routed = routeNativeInvocation(current.tools, text(params, 'name'), params.input, text(params, 'invocationId'));
-            if (routed.status === 'rejected') return { kind: 'refused', ...routed.issue };
-            const { appId, instanceId, ...invocation } = routed.invocation;
-            if (candidates.get(invocation.observationId)?.observation.source.instanceId !== instanceId)
-                error('CANDIDATE_UNAVAILABLE', 'Use an observation prepared by this App instance.');
-            return current.turn.invoke(appId, invocation, timeout(params));
+            const deadline = timeout(params);
+            const id = invocation.observationId;
+            if (typeof id !== 'string' || !id.length || utf8Size(id) > 256)
+                return { kind: 'refused', code: 'INVOCATION_INVALID', message: 'Provide a valid observationId.', path: '$.observationId' };
+            const source = current.observations.get(id);
+            if (!source) return { kind: 'refused', code: 'TURN_SELECTION_INVALID', message: 'Use an observation adopted on this turn.' };
+            return current.turn.invoke(source.appId, invocation as unknown as AppInvocation, deadline);
+        }
+        case 'readPublicRefs': {
+            if (Object.keys(params).some(key => key !== 'turn' && key !== 'addresses'))
+                error('INVALID_REQUEST', 'Supply turn and optional addresses.');
+            return turn(params).turn.readPublicRefs(params.addresses as readonly string[] | undefined);
         }
         case 'inspectRef': {
             const { turn: _turn, ...input } = params;
@@ -443,7 +469,8 @@ async function dispatch(method: string, params: RecordValue): Promise<unknown> {
             const target = handle ? app(params) : { appId: text(params, 'appId'), instanceId: text(params, 'instanceId') };
             const report = await desktop.beginCloseApp(target.appId, target.instanceId).completion;
             if (report.resourcesReleased) apps.delete(target.instanceId);
-            for (const [id, candidate] of candidates) if (candidate.observation.source.instanceId === target.instanceId) candidates.delete(id);
+            for (const batch of scopes.values()) for (const [id, candidate] of batch.observed)
+                if (candidate.observation.source.instanceId === target.instanceId) batch.observed.delete(id);
             return report;
         }
         case 'shutdown': {

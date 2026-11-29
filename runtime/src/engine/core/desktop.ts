@@ -12,11 +12,11 @@ import { DesktopLogger, type LogEntry } from './desktop-logger.js';
 import { AppManager } from '../app/manager.js';
 import { RUNTIME_DEFAULTS, type RuntimeConfig } from '../../spi/config/index.js';
 import { appInteractionUnavailable } from '../../spi/runtime/app-interaction.interface.js';
-import type { ObservationOptions, ReceiptQuery, TurnSelection } from '@aotui/core';
+import type { ReceiptQuery, TurnSelection } from '@aotui/core';
 import type { AppWindowTarget, ViewWindowTarget } from '../../spi/runtime/windows.js';
-import { captureObservationOptions, createTurnCoordinator } from '@aotui/core/host';
+import { createTurnCoordinator } from '@aotui/core/host';
 import { captureInstallationOptions, captureOptions, pendingAppFields } from '../app/interaction-config.js';
-import { createCandidateScope } from './candidate-scope.js';
+import { createCandidateScope, invalidObservationArguments } from './candidate-scope.js';
 import { readAppManifest } from '../app/manifest.js';
 
 
@@ -185,11 +185,10 @@ export class Desktop implements IDesktop {
         const desktopId = this.id;
         const app: RunningApp = Object.freeze({
             appId: appId as AppID, instanceId: expectedInstanceId,
-            observe: (options?: ObservationOptions) => {
+            observe: (...unexpected: []) => {
+                if (unexpected.length) return Promise.resolve(invalidObservationArguments);
                 if (!current()) return Promise.resolve(appInteractionUnavailable());
-                const captured = captureObservationOptions(options);
-                if (captured.status === 'rejected') return Promise.resolve(captured);
-                return owner.prepareObservation(client => this.turns.prepareObservation(client, current, captured.options));
+                return owner.prepareObservation(client => this.turns.prepareObservation(client, current));
             },
             preview: () => current() ? owner.preview() : Promise.resolve(appInteractionUnavailable()),
             async readReceipt(query: ReceiptQuery, timeoutMs?: number) {

@@ -43,7 +43,7 @@ function fixture() {
                 content: { format: 'markdown-v1', value: 'Contacts' }, toolBindings: [{ toolId: tool.id, activationId: 'a:1' }] }],
             refs: Object.fromEntries(values.map(ref => [refKey('list', 'm:1', ref.id), ref])),
             tools: { [tool.id]: tool },
-        });
+        }, 'authoritative', sequence === 1 ? [{ name: 'list', multiplicity: 'single' }] : undefined);
         if (result.status === 'rejected') throw Error(result.issue.message);
         return result.snapshot;
     }

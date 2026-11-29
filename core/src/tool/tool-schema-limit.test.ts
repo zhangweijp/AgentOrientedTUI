@@ -14,6 +14,7 @@ function boundarySchema(bytes: number) {
   const fill = bytes - utf8Size(canonicalJson(base));
   return { ...base, description: unit.repeat(Math.floor(fill / unitBytes)) + 'x'.repeat(fill % unitBytes) };
 }
+const declarations = [{ name: 'Note', multiplicity: 'multiple' }] as const;
 const identity = { appId: 'app', instanceId: 'run' };
 const toolId = JSON.stringify(['app', 'Note', 'read']);
 const draft = (inputSchema: JsonValue, seq: number) => ({ healthySince: 1,
@@ -34,7 +35,7 @@ describe('Tool parameter Schema', () => {
     const schema = compile({ type: 'object', properties: { z: { type: 'string' }, a: { type: 'number', default: 1 } }, required: ['z', 'a'] }).schema;
     const core = createSnapshotCore(identity);
     const reordered = Object.fromEntries(Object.entries(schema).reverse());
-    const committed = core.committer.accept(draft(reordered, 1));
+    const committed = core.committer.accept(draft(reordered, 1), 'authoritative', declarations);
     expect(committed).toMatchObject({ status: 'published', snapshot: { tools: { [toolId]: { inputSchema: schema } } } });
     if (committed.status === 'published') expect(Object.isFrozen(committed.snapshot.tools[toolId]!.inputSchema)).toBe(true);
     core.lifecycle.dispose();
@@ -56,7 +57,7 @@ describe('Tool parameter Schema', () => {
     if (kind === 'obsolete-marker') schema['x-aotui-parameter-contract'] = 'view-type-parameters-v1';
     if (kind === 'getter') Object.defineProperty(schema, 'description', { enumerable: true, get() { reads++; return 'secret'; } });
     const core = createSnapshotCore(identity);
-    expect(core.committer.accept(draft(schema, 1)).status).toBe('rejected');
+    expect(core.committer.accept(draft(schema, 1), 'authoritative', declarations).status).toBe('rejected');
     expect(reads).toBe(0);
     core.lifecycle.dispose();
   });
@@ -72,14 +73,14 @@ describe('Tool parameter Schema', () => {
     const core = createSnapshotCore(identity);
     const restricted = createSnapshotCore({ ...identity, limits: { maxToolSchemaBytes: limit - 1 } });
     try {
-      const first = core.committer.accept(draft(atLimit, 1));
+      const first = core.committer.accept(draft(atLimit, 1), 'authoritative', declarations);
       if (first.status !== 'published') throw new Error('Expected publication');
       const rejection = { status: 'rejected', issue: { path: expect.stringContaining('.inputSchema') } };
       expect(core.committer.accept(draft(oversized, 2))).toMatchObject(rejection);
       expect(core.store.readLatest('app')).toMatchObject({ status: 'degraded', lastGood: first.snapshot });
       expect(core.committer.accept(draft(atLimit, 3))).toMatchObject({ status: 'published', snapshot: { revision: 2 } });
-      expect(restricted.committer.accept(draft(atLimit, 1))).toMatchObject(rejection);
-      expect(restricted.committer.accept(draft(compile(boundarySchema(limit - 1)).schema, 2))).toMatchObject({ status: 'published' });
+      expect(restricted.committer.accept(draft(atLimit, 1), 'authoritative', declarations)).toMatchObject(rejection);
+      expect(restricted.committer.accept(draft(compile(boundarySchema(limit - 1)).schema, 2), 'authoritative', declarations)).toMatchObject({ status: 'published' });
     } finally {
       core.lifecycle.dispose();
       restricted.lifecycle.dispose();

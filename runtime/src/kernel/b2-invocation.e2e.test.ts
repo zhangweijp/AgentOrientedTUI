@@ -97,7 +97,18 @@ export default createApp({app_name:'config',viewTypes:[D],initialize(a){a.publis
         const limits={maxEntries:1};
         const opening=desktop.installDynamicWorkerApp(appPath,{name:'config',interactionLimits:limits});
         limits.maxEntries=32;
-        const app=await opening,o=await observe(desktop,app);
+        const app=await opening;
+        const original=await app.observe();
+        if(original.status!=='prepared')throw Error(JSON.stringify(original));
+        const oldToolId=original.candidate.observation.tools[0]!.id;
+        original.candidate.discard();
+        using scope=desktop.createCandidateScope();
+        const rejected={status:'rejected',issue:{code:'OBSERVATION_INVALID'}};
+        for(const extra of [{excludeToolIds:[oldToolId]},undefined]) {
+            expect(await Reflect.apply(app.observe,app,[extra])).toMatchObject(rejected);
+            expect(await Reflect.apply(scope.observe,scope,[app,extra])).toMatchObject(rejected);
+        }
+        const o=await observe(desktop,app);
         try{
             const req={observationId:o.o.observationId,invocationId:'first',toolId:o.o.tools[0]!.id,input:{}};
             expect(await o.turn.invoke(app.appId,req)).toMatchObject(receiptSuccess);
@@ -106,7 +117,7 @@ export default createApp({app_name:'config',viewTypes:[D],initialize(a){a.publis
     }finally{await runtime.beginClose().completion;await rm(dir,{recursive:true,force:true});}
 },15000);
 
-it('real major-2 stdio process rejects old major and invalid Host limits at the same field paths without touching the directory', async()=>{
+it('real major 3 stdio process rejects old major and invalid Host limits at the same field paths without touching the directory', async()=>{
     const child=spawn(process.execPath,[fileURLToPath(new URL('../../dist/stdio.js',import.meta.url))],{stdio:['pipe','pipe','pipe']});
     const exited=new Promise<number|null>(resolve=>child.once('exit',resolve));
     const rl=createInterface({input:child.stdout});const pending=new Map<number,(v:Record<string,unknown>)=>void>();
@@ -117,8 +128,8 @@ it('real major-2 stdio process rejects old major and invalid Host limits at the 
         const requestId=++id;pending.set(requestId,resolve);child.stdin.write(JSON.stringify({id:requestId,method,params})+'\n');
     });
     try{
-        expect(await request('initialize',{protocol:'aotui-stdio',majorVersion:1})).toMatchObject({error:{code:'PROTOCOL_UNSUPPORTED'}});
-        expect(await request('initialize',{protocol:'aotui-stdio',majorVersion:2})).toMatchObject({result:{protocol:'aotui-stdio',majorVersion:2}});
+        expect(await request('initialize',{protocol:'aotui-stdio',majorVersion:2})).toMatchObject({error:{code:'PROTOCOL_UNSUPPORTED'}});
+        expect(await request('initialize',{protocol:'aotui-stdio',majorVersion:3})).toMatchObject({result:{protocol:'aotui-stdio',majorVersion:3}});
         for(const [field,value] of [['maxReceiptBytes',0],['receipt',{}],['maxReceipts',32]]){
             expect(await request('registerApp',{installationId:'bad-'+field,localPath:'/nonexistent',interactionLimits:{[field as string]:value}}))
                 .toMatchObject({error:{code:'CONFIG_INVALID',path:'options.interactionLimits.'+field}});
@@ -130,25 +141,20 @@ it('real major-2 stdio process rejects old major and invalid Host limits at the 
 },15000);
 
 it('actual Node Worker keeps the dispatched head after wait cancellation and executes queued close and Tool exactly once',async()=>{
-    const {watch,existsSync}=await import('node:fs');
+    const {existsSync}=await import('node:fs');
     const dir=await mkdtemp(join(tmpdir(),'aotui-b2-fifo-'));
     const appPath=join(dir,'app.mjs'),enteredPath=join(dir,'entered'),releasePath=join(dir,'release');
     const runtime=createRuntime({worker:{timeoutMs:4000}});
-    const entered=Promise.withResolvers<void>();
-    const watcher=watch(dir,()=>{if(existsSync(enteredPath))entered.resolve();});
     try {
         await writeFile(appPath,`
 import {createApp,createView,defineViewType} from ${JSON.stringify(sdk)};
-import {watch,existsSync,writeFileSync} from 'node:fs';
+import {existsSync,writeFileSync} from 'node:fs';
 const log=[];
 const Detail=defineViewType()({name:'Detail',multiplicity:'single',region:'dynamic',tools:{
     work:{description:'Do work',inputSchema:{type:'object',properties:{name:{type:'string'}},required:['name']},
         execute:async({input})=>{log.push(input.name);if(input.name==='A'){
-            await new Promise(resolve=>{
-                const done=()=>{if(existsSync(${JSON.stringify(releasePath)})){w.close();resolve();}};
-                const w=watch(${JSON.stringify(dir)},done);
-                writeFileSync(${JSON.stringify(enteredPath)},'entered');done();
-            });
+            writeFileSync(${JSON.stringify(enteredPath)},'entered');
+            while(!existsSync(${JSON.stringify(releasePath)}))await new Promise(resolve=>setTimeout(resolve,5));
         }return {success:true,data:{order:[...log]}};}},
 },onClose:{execute:()=>{log.push('B');return {success:true,data:{order:[...log]}};}}});
 const page=createView(Detail);
@@ -159,7 +165,7 @@ export default createApp({app_name:'b2fifo',viewTypes:[Detail],initialize(author
         const firstAbort=new AbortController(),duplicateAbort=new AbortController();
         const call=(name:string,signal?:AbortSignal)=>o.turn.invoke(app.appId,{observationId:o.o.observationId,invocationId:name,toolId:o.o.tools[0]!.id,input:{name}},undefined,signal);
         try{
-            const a=call('A',firstAbort.signal);await entered.promise;
+            const a=call('A',firstAbort.signal);await expect.poll(()=>existsSync(enteredPath)).toBe(true);
             const request={turn:o.turn,target:o.target,invocationId:'B'};
             const b=desktop.closeView(request),c=call('C');
             const duplicate=desktop.closeView(request,{signal:duplicateAbort.signal});
@@ -176,5 +182,5 @@ export default createApp({app_name:'b2fifo',viewTypes:[Detail],initialize(author
             if(cancelled.kind==='refused'||!cancelled.locator)throw Error('No actual admitted locator');
             expect(await desktop.readReceipt(cancelled.locator)).toMatchObject({kind:'receipt',receipt:{outcome:{status:'succeeded',value:{data:{order:['A']}}}}});
         }finally{o.turn.release();}
-    }finally {watcher.close();await writeFile(releasePath,'release');await runtime.beginClose().completion;await rm(dir,{recursive:true,force:true});}
+    }finally {await writeFile(releasePath,'release');await runtime.beginClose().completion;await rm(dir,{recursive:true,force:true});}
 },15000);

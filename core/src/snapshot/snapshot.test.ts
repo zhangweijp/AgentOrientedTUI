@@ -6,6 +6,7 @@ import { validatePreparedSnapshot } from './validate-snapshot.js';
 import { compileToolParameters } from '../tool/tool-parameters.js';
 import type { PreparedAppSnapshotDraft, SnapshotCore, SnapshotStoreOptions } from './types.js';
 
+const declarations = [{ name: 'Workspace', multiplicity: 'multiple' }, { name: 'FileDetail', multiplicity: 'multiple' }] as const;
 const identity = { appId: 'task_app', instanceId: 'instance_a' };
 const KEY = refKey('workspace', 'm:1', 'tasks');
 const TOOL = JSON.stringify(['task_app', 'Workspace', 'complete_task']);
@@ -70,7 +71,7 @@ function ready(core: SnapshotCore) {
 }
 
 function published(core: SnapshotCore, next: PreparedAppSnapshotDraft) {
-    const result = core.committer.accept(next);
+    const result = core.committer.accept(next, 'authoritative', core.store.inspect().currentSnapshots ? undefined : declarations);
     expect(result.status).toBe('published');
     if (result.status !== 'published') throw Error('not published: ' + JSON.stringify(result));
     return result.snapshot;
@@ -116,7 +117,7 @@ describe('Snapshot Store limits', () => {
         }
         const core = createSnapshotCore({ ...identity, limits: { maxViews: 0 } });
         try {
-            expect(core.committer.accept(draft())).toMatchObject({ status: 'rejected', issue: { path: '$.views' } });
+            expect(core.committer.accept(draft(), 'authoritative', declarations)).toMatchObject({ status: 'rejected', issue: { path: '$.views' } });
             expect(published(core, draft(2, 2, 'task-a', { views: [], refs: {}, tools: {} })).views).toEqual([]);
         } finally { core.lifecycle.dispose(); }
     });
@@ -370,7 +371,7 @@ describe('M1 Core — versioned commit, failure & strict origin', () => {
     it('rejects foreign App, stale, wrong-instance and stopped sources', () => {
         const core = createSnapshotCore(identity);
         const foreign = draft(100, 100, 'foreign', { appId: 'other_app', views: [], refs: {}, tools: {} });
-        expect(core.committer.accept(foreign)).toMatchObject({ status: 'rejected', issue: { code: 'APP_NOT_REGISTERED' } });
+        expect(core.committer.accept(foreign, 'authoritative', declarations)).toMatchObject({ status: 'rejected', issue: { code: 'APP_NOT_REGISTERED' } });
         const first = published(core, draft());
         expect(core.committer.accept(draft())).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SEQUENCE_STALE' } });
         expect(core.committer.accept(draft(2, 2, 'impostor', { instanceId: 'impostor' })))
@@ -751,7 +752,7 @@ describe('M1 Core — nonpublishable Producer input and explicit prepare failure
             expect(degraded.lastGood).toBeUndefined();
             expect(degraded.issue.path).toBe('$.refs');
         }
-        const stale = core.committer.accept(draft(1, 1));
+        const stale = core.committer.accept(draft(1, 1), 'authoritative', declarations);
         expect(stale.status).toBe('rejected');
         expect(published(core, recoveredDraft(2, 2)).revision).toBe(1);
         const unknown = core.committer.reportPrepareFailure({
