@@ -38,9 +38,9 @@ registry 可以解析该版本后，作者可用 `npm install` 将 SDK 写入项
 将代码存为 `src/app.ts`。
 
 ```ts
-import { createApp, createView, defineViewType } from '@aotui/sdk';
+import { createApp, createView, defineViewType, type ToolResult } from '@aotui/sdk';
 
-const Note = defineViewType<{ edit(text: string): void }>()({
+const Note = defineViewType<{ edit(text: string): ToolResult }>()({
   name: 'Note',
   multiplicity: 'single',
   region: 'dynamic',
@@ -52,8 +52,7 @@ const Note = defineViewType<{ edit(text: string): void }>()({
         required: ['text'], additionalProperties: false,
       },
       execute({ input, context }) {
-        context.edit(input.text);
-        return { success: true };
+        return context.edit(input.text);
       },
     },
   },
@@ -66,7 +65,13 @@ export default createApp({
     const page = createView(Note, { id: 'note' });
     function publish() {
       return app.publish(() => [page.frame({
-        body: text, context: { edit(next) { text = next; publish(); } },
+        body: text,
+        context: { edit(next): ToolResult {
+          text = next;
+          const result = publish();
+          return result.ok ? { success: true }
+            : { success: true, data: { projection: 'failed', issue: result.issue.code } };
+        } },
       })]);
     }
     const first = publish();
@@ -74,6 +79,8 @@ export default createApp({
   },
 });
 ```
+
+首次发布失败会终止初始化。编辑已经更新了业务数据，即使发布失败，收据也会报告已完成的编辑和投影错误。发布成功表示 SDK 完成本地提交，Host 通过后续成功观察取得页面。
 
 将下方配置存为 `tsconfig.json`。
 
@@ -110,6 +117,8 @@ npm pack
 Handle 只包含静态放置信息，可以在模块级共享；实例 context、正文、Ref、名称与业务目标 key 在 `handle.frame({...})` 中提供。收据需要引用新页面时，使用成功的 PublishResult 的 `viewId(handle)` 取得本次提交的 ID；`app.readViewId(handle)` 查询当前健康提交。
 
 打开且满足 `enabled(context)` 的页面让工具进入观察。页面的 `frame({ body, context, refs })` 提供业务 Markdown，正文由 Runtime 的呈现入口统一包装。Root 说明业务流程。当轮 Tools 提供当前可用的工具名称、说明与 Schema。
+
+Handler 和关闭回调收到采样时发布的函数绑定和原 `context` 引用。发布后保持观察依据稳定，包括嵌套数据与闭包捕获的同类数据。状态变化时发布新的数据对象，稳定的值可以复用。Handler 从原 context 获取操作依据，例如已选对象或当时看到的版本。业务服务仍可实时运行，由 App 校验对象是否存在、权限和写入冲突。
 
 `defineViewType` 可声明 `onClose: { execute({ context }) { ... } }`，也可设置 `enabled(context)`。关闭使用本次 Frame 提供的 context。由 App 检查业务约束并提交移除该页的新投影。关闭回调的成功收据不证明原挂载已经移除；下一次观察确认页面是否仍在。宿主收起窗口或替换预算提示时，App 继续持有页面。
 
@@ -150,6 +159,8 @@ const refs = [people];
 邮件工具把 `to` 声明为字符串属性。该 Ref 对本轮可见且允许草稿页使用时，模型可传入 `{ "to": "$ref.contacts.list.people[0].email" }`，handler 收到实际邮箱字符串。`["0"]` 选择对象自有键，`[0]` 选择数组元素，`["display.name"]` 选择带点号的键。普通字段通过业务 Schema 验型。`refParam` 的来源资格限于整项 Ref 和已标记的 ArrayRef 元素。
 
 可以直接编写 JSON Schema、使用可导出 draft-2020-12 的 Standard JSON Schema v1，或在作者项目中按需安装 TypeBox。SDK 都按 JSON Schema 2020-12 的支持子集处理，包含类型、对象、数组、固定长度的元组、`enum`、`const`、`anyOf` 和常用范围约束。工具最外层 `inputSchema` 省略 `additionalProperties` 时由 SDK 默认导出 `false`，显式传 `true` 可放行额外字段。嵌套对象遵守各自声明。框架从同一份登记派生原生 Tool 与 Console 参数。Console 与原生工具使用同样的地址和转义。模型可通过 `system-inspect_ref` 查询可见 Ref 的声明结构，并读取可见 `public` Ref 在原观察中的值。
+
+Standard 实例可以作为完整 Tool 输入、Ref 值或 `refParam` 值的 Schema。普通 JSON Schema 的子属性需要先导出为 JSON Schema。Core 执行实际导出的输入规则，未导出的自定义回调约束由 App 执行。
 
 固定位置由 `prefixItems` 表达，`items: false` 禁止尾项，`minItems` 与固定元素数量一致。原生工具可以填写完整元组或选择一份获准的完整 Ref。普通数组可以在直接元素位置混合兼容的引用和字面值。缺席的可选键在调用中仍然缺席。
 
