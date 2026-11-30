@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createSnapshotCore } from './store.js';
 import { refKey } from './snapshot-support.js';
+import { SNAPSHOT_SCHEMA_VERSION } from './types.js';
 import { compileToolParameters } from '../tool/tool-parameters.js';
 
 const taskToolSchema = compileToolParameters({ type: 'object', properties: { target: { type: 'string' } }, required: ['target'] });
@@ -15,7 +16,6 @@ class MemoryTaskApp {
     readonly instanceId = 'task-instance-1';
     private items = new Map<string, { id: string; title: string; revision: number; done: boolean }>();
     private order = ['a', 'b'];
-    private producerSeq = 0;
     private sourceEpoch = 1;
     constructor() {
         this.items.set('a', { id: 'a', title: 'Stable', revision: 1, done: false });
@@ -40,24 +40,23 @@ class MemoryTaskApp {
         for (const [index, id] of this.order.entries()) {
             const task = this.items.get(id)!;
             const refId = 'pending_' + index;
-            refs[refKey('task_list', 'm:1', refId)] = { continuity: [1,1,0] as const,  valueSchema: { type: 'object' }, scope: 'protected',
+            refs[refKey('task_list', 'm:1', refId)] = { valueSchema: { type: 'object' }, scope: 'protected',
                 id: refId, ownerViewId: 'task_list', ownerViewInstanceId: 'm:1',
                 refType: 'Task',
                 target: { kind: 'snapshot-value', payload: { id: task.id, revision: task.revision } },
             };
             labels.push('[' + task.title + '](' + refId + ')');
         }
-        return { healthySince: 1,
-            schemaVersion: 9, appId: this.appId, instanceId: this.instanceId,
-            producerSeq: ++this.producerSeq, sourceEpoch: this.sourceEpoch, capturedAt: this.producerSeq,
+        return {
+            schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId: this.appId, instanceId: this.instanceId,
+            sourceEpoch: this.sourceEpoch, capturedAt: this.sourceEpoch,
             views: [{
-                toolBindings: [{ toolId, activationId: 'a:1' }], id: 'task_list', viewInstanceId: 'm:1', type: 'TaskList',
-                name: 'Tasks', region: 'dynamic',
-                content: { format: 'markdown-v1', value: labels.join('\n') },
+                toolIds: [toolId], canClose: false, id: 'task_list', viewInstanceId: 'm:1', type: 'TaskList',
+                name: 'Tasks', body: labels.join('\n'),
             }],
             refs,
             tools: {
-                [toolId]: { multiplicity: 'multiple',
+                [toolId]: { multiplicity: 'single',
                     id: toolId, name: 'complete_task', viewType: 'TaskList',
                      description: 'Complete a task only after business CAS verification',
                     inputSchema: taskToolSchema.contract.schema,
@@ -71,17 +70,13 @@ describe('M1 isolated in-memory App → Snapshot → Ref → Tool descriptor →
     it('preserves old observations across reorder while allowing a safe business-side write', () => {
         const app = new MemoryTaskApp();
         const core = createSnapshotCore({ appId: app.appId, instanceId: app.instanceId });
-        const original = core.committer.accept(app.draft(), 'authoritative', [{ name: 'TaskList', multiplicity: 'multiple' }]);
+        const original = core.committer.accept(app.draft(), [{ name: 'TaskList', multiplicity: 'single', id: 'task_list', tools: [{ name: 'complete_task', description: 'Complete a task only after business CAS verification', inputSchema: taskToolSchema.contract.schema }] }]);
         expect(original.status).toBe('published');
         if (original.status !== 'published') return;
         const originalId = original.snapshot.id;
         const held = core.store.acquire(originalId); if (held.status !== 'acquired') throw Error('holder');
-        const old = core.store.resolveRef({
-            snapshotId: originalId, appId: app.appId, instanceId: app.instanceId,
-            viewId: 'task_list', viewInstanceId: 'm:1', refId: 'pending_0',
-        });
-        expect(old.status).toBe('resolved');
-        if (old.status !== 'resolved') throw Error('Expected historical Ref');
+        const key = refKey('task_list', 'm:1', 'pending_0');
+        const old = held.hold.snapshot.refs[key];
         const observedTarget = old.target.payload as { id: string; revision: number };
         const toolId = JSON.stringify([app.appId, 'TaskList', 'complete_task']);
         expect(held.hold.snapshot.tools[toolId]).toMatchObject({ id: toolId });
@@ -93,11 +88,7 @@ describe('M1 isolated in-memory App → Snapshot → Ref → Tool descriptor →
         const final = core.committer.accept(app.draft());
         expect(final.status).toBe('published');
 
-        const stillOld = core.store.resolveRef({
-            snapshotId: originalId, appId: app.appId, instanceId: app.instanceId,
-            viewId: 'task_list', viewInstanceId: 'm:1', refId: 'pending_0',
-        });
-        expect(stillOld.status).toBe('resolved');
+        const stillOld = held.hold.snapshot.refs[key];
         expect(stillOld).toMatchObject({ target: { kind: 'snapshot-value', payload: { id: 'a', revision: 1 } } });
         const staleAttempt = app.complete(observedTarget.id, observedTarget.revision);
         expect(staleAttempt).toBe('stale');

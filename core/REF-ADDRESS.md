@@ -1,10 +1,12 @@
 # Ref addresses and argument slots
 
-A Ref selects a read-only JSON value from an adopted Observation. Native tools, the Host Console, `system-inspect_ref` and `readPublicRefs` share this address format. The [conformance vectors](src/tool/ref-conformance-vectors.json) are also available as `@aotui/core/ref-conformance-vectors.json`.
+A Ref selects a read-only JSON value from the source adopted for a turn. Native tools, the Host Console, `system-inspect_ref` and `readPublicRefs` share this address format. The [conformance vectors](src/tool/ref-conformance-vectors.json) are also available as `@aotui/core/ref-conformance-vectors.json`.
 
 ## Address syntax
 
 The complete address must fit in **4096 UTF-8 bytes** and contain at most **44 path segments**. Measure the outer JSON string after decoding it, before decoding any quoted bracket keys. The address and each decoded bracket key must contain well-formed Unicode scalar values. Unicode noncharacters such as U+FDD0 are valid, and escaped controls are valid inside quoted keys. Comparison is case-sensitive and preserves the exact Unicode sequence.
+
+Every published Ref must have an addressable root. The producer and receiver reject the complete frame when `$ref.<app-id>.<view-id>.<ref-id>` exceeds 4096 bytes, identifying the affected Ref. A longer optional path is checked when used. A page that publishes no Refs has no root address to check.
 
 ```abnf
 ref-address   = %s"$ref." app-id "." view-id "." ref-id *segment
@@ -24,7 +26,7 @@ bracket-key   = "[" json-string "]"
 
 ### Migration
 
-Address non-ASCII keys with brackets, for example `$ref.notes.detail.selected["姓名"]`. The entire address and decoded bracket strings reject isolated UTF-16 surrogates. The complete Ref value remains readable when its business Schema and current authorization permit it.
+Address non-ASCII keys with brackets, for example `$ref.notes.detail.selected["姓名"]`. The entire address and decoded bracket strings reject isolated UTF-16 surrogates. An adopted Turn can inspect the original Schema for each selected Ref and read the values of selected public Refs after their source page or App closes. Passing a Ref to a handler also checks its declared scope, the original consumer grant and the target opening.
 
 ## Literal strings
 
@@ -35,9 +37,9 @@ Encode a string beginning with one or more `$` immediately followed by `ref.` by
 Resolution and literal unescaping apply to direct values in the business parameter object. They also apply to each direct element of an array parameter, except when the whole parameter itself is a nominal `refParam`. Element rules come from the corresponding `prefixItems` entry or `items`. Nested object properties, nested array elements, and JSON returned by a Ref pass through this step verbatim.
 
 - An ordinary slot accepts a literal value or a complete `$ref.` address. A malformed address in this slot fails with `TOOL_INVALID_ARGS`.
-- A nominal `refParam` requires an address for a declared Ref with the matching name. A whole Ref preserves its declared name. A single integer segment on a declared ArrayRef preserves that name for the indexed element. Other subpaths carry no nominal type.
+- A nominal `refParam` requires an address for a declared Ref with the matching name. A whole Ref preserves its declared name. A single integer segment on an array uses its explicitly declared `itemType`. The optional whole-value `refType` and element `itemType` are independent. Other subpaths carry no nominal type.
 - An array whose `items` are nominal `refParam` slots requires an array of addresses. A single address supplied for the entire array fails with `TOOL_INVALID_ARGS`.
 
-For each selected address, Core checks syntax, the original source and its scope, and any required nominal type before traversing the target path. It then checks continuity and validates the resolved input against the Tool's business Schema and capacity. A missing path on a Ref of the wrong nominal type therefore reports `REF_TYPE_MISMATCH` first. The vector cases illustrate per-slot behavior.
+For each selected address, Core checks syntax, the original grant for the receiving page, the source scope and any required nominal type before traversing the target path. It then validates the resolved input against the Tool's business Schema and capacity. A missing path on a Ref of the wrong nominal type therefore reports `REF_TYPE_MISMATCH` first. The vector cases illustrate per-slot behavior.
 
-Core Ref inspection and batch reads use `REF_INSPECTION_INVALID` for malformed addresses. Runtime's system input converter can reject an invalid inspect address earlier as `INVALID_SYSTEM_INPUT` at `$.address`. Scope, continuity and capacity have their own diagnostics.
+Core Ref inspection and batch reads use `REF_INSPECTION_INVALID` for malformed addresses. Runtime's system input converter can reject an invalid inspect address earlier as `INVALID_SYSTEM_INPUT` at `$.address`. Scope, consumer grants and capacity have their own diagnostics.

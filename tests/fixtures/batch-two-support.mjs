@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rename, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,76 +7,33 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 export const ORIGINAL = ['beta@example.test', 'alpha@example.test', 'beta@example.test'];
 export const CHANGED = ['alpha@example.test', 'beta@example.test'];
-export const MAIL_TOOL = 'mail-draft-set_recipients';
-export const TO_CONTACTS = { to: '$ref.contacts.list.emails' };
-
-// Some test Apps are compiled as modules in a shared consumer. Give each
-// temporary local registration its own manifest without copying the module.
-export async function fixtureAppPath(moduleLocation, appName, folder) {
-    await mkdir(folder, { recursive: true });
-    const localPath = await mkdtemp(join(folder, 'app-manifest-'));
-    const modulePath = moduleLocation.startsWith('file:') ? fileURLToPath(moduleLocation) : resolve(moduleLocation);
-    await writeFile(join(localPath, 'aoapp.json'), JSON.stringify({
-        app_name: appName, version: '0.1.0', entry: { main: modulePath },
-        toolAuthoringProtocol: 'view-type-tools-v9', appLifecycleSupport: 'app-lifecycle-v3',
-    }));
-    return localPath;
-}
 
 export async function installFixture(desktop, appName, installationId, moduleURL, folder, policy) {
-    const localPath = await fixtureAppPath(moduleURL, appName, folder);
-    await desktop.registerPendingApp({ installationId, localPath, config: { folder } });
+    const modulePath = moduleURL.startsWith('file:') ? fileURLToPath(moduleURL) : resolve(moduleURL);
+    desktop.registerApp({ installationId, modulePath, name: appName, config: { folder } });
     const opened = await desktop.openApp(installationId, { policy });
     return appClient(desktop, opened.appId);
 }
 
-export function appClient(desktop, appId) {
+function appClient(desktop, appId) {
     const app = desktop.listApps().find(item => item.appId === appId);
-    const access = desktop.getRunningApp(appId, app?.appInstanceId);
+    const access = desktop.getRunningApp(appId, app?.instanceId);
     assert.equal(access.status, 'ready', JSON.stringify(access));
-    return { app, running: access.app, client: singleAppHost(desktop, access.app) };
+    return { app, running: access.app };
 }
 
-// A one-App test Host. Fixtures testing cross-App state adopt their complete list directly.
-export function singleAppHost(desktop, running) {
-    const candidates = new Map();
-    const turns = new Map();
-    let current;
+export function snapshotSelection(snapshot) {
     return {
-        preview: () => running.preview(),
-        readReceipt: (...args) => running.readReceipt(...args),
-        async observe() {
-            const result = await running.observe();
-            if (result.status === 'rejected') return result;
-            const { observation } = result.candidate;
-            candidates.set(observation.observationId, result.candidate);
-            return { status: 'observed', observation };
-        },
-        candidate: id => candidates.get(id),
-        adopt(id, windows) {
-            const result = desktop.adoptTurn({ apps: [{ candidate: candidates.get(id), windows }] });
-            if (result.status === 'adopted') { current = result.turn; turns.set(id, current); }
-            return result;
-        },
-        release(id) {
-            turns.get(id)?.release();
-            candidates.get(id)?.discard();
-            candidates.delete(id);
-            // Keep the retired handle so a late call exercises the turn's own check.
-        },
-        invoke(request, timeout, signal) {
-            const turn = turns.get(request.observationId) ?? current;
-            return turn ? turn.invoke(running.appId, request, timeout, signal)
-                : Promise.resolve({ kind: 'refused', code: 'TURN_NOT_ACTIVE', message: 'Adopt the App candidate before dispatch.' });
-        },
+        snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+        refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })),
+        closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id),
     };
 }
 
-export async function observe(client, adopt = false) {
-    const result = await client.observe();
+export async function observe(running) {
+    const result = await running.observe();
     assert.equal(result.status, 'observed', JSON.stringify(result));
-    if (adopt) assert.equal(client.adopt(result.observation.observationId).status, 'adopted');
-    return result.observation;
+    return result.snapshot;
 }
 
 export async function watchUntil(check, timeoutMs = 5_000) {
@@ -87,13 +44,6 @@ export async function watchUntil(check, timeoutMs = 5_000) {
         if (Date.now() >= end) throw new Error('The expected fixture state did not arrive');
         await delay(15);
     }
-}
-
-export async function setContacts(folder, emails, options = {}) {
-    await mkdir(folder, { recursive: true });
-    const file = join(folder, 'contacts.json');
-    await writeFile(file + '.next', JSON.stringify({ emails, ...options }));
-    await rename(file + '.next', file);
 }
 
 export async function journal(folder, name) {
@@ -112,8 +62,6 @@ export function consoleBindings(body) {
     assert.ok(text, 'The request must include the current Console bindings');
     return text;
 }
-
-export const consoleDeclaration = body => consoleBindings(body).split('\n```ts\n')[1].split('\n```')[0];
 
 // Same deterministic HTTP Provider for both consumers. Hosts assemble and route their respective requests.
 export async function fixtureProvider({ captureRaw = false } = {}) {

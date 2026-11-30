@@ -1,329 +1,288 @@
-import { committedState, fixtureHost, fixtureWorker } from './__tests__/worker-fixture.js';
-import { workerTurns } from '../../../tests/fixtures/semantic-worker-tools.js';
-import { projectCompleteViews } from '@aotui/core/host';
-import { Worker } from 'node:worker_threads';
-import { mkdtemp, mkdir, symlink, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { build } from 'esbuild';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { AppWorkerHost } from './worker-host.js';
-import type { AppInteractionPolicy, AppInvocation, ObservationCandidate } from '@aotui/core';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { AppSnapshot, JsonObject, Turn } from '@aotui/core';
+import { createTurnCoordinator } from '@aotui/core/host';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import type { AppExecutionEvent, AppExecutionRequest } from '../../spi/runtime/execution-backend.js';
+import { createAppId, createDesktopId } from '../../spi/core/id-factory.js';
+import { authorSdk, executionHostFixture } from './__tests__/execution-host-fixture.js';
 
-let directory: string, workerPath: string, appPath: string;
-const hosts: AppWorkerHost[] = [];
-const policy: AppInteractionPolicy = {
-    project: input => ({ ...projectCompleteViews(input), closeViews: input.source.views.filter(view => view.closeActivationId)
-        .map(view => ({ viewId: view.id, viewInstanceId: view.viewInstanceId })) }),
-    authorize: () => true, canReadReceipt: () => true,
-};
+let fixture: Awaited<ReturnType<typeof executionHostFixture>>;
+beforeAll(async () => { fixture = await executionHostFixture(); });
+afterAll(async () => { await fixture?.remove(); });
+const appId = createAppId('files');
 
-beforeAll(async () => {
-    const runtime = process.cwd();
-    directory = await mkdtemp(join(tmpdir(), 'aotui-refresh-worker-'));
-    const modules = join(directory, 'node_modules'); await mkdir(join(modules, '@aotui'), { recursive: true });
-    for (const [name, target] of [['acorn', join(runtime, '../core/node_modules/acorn')], ['typebox', resolve(runtime, '../sdk/node_modules/typebox')],
-        ['@aotui/core', resolve(runtime, '../core')], ['@aotui/runtime', runtime]]) await symlink(target, join(modules, name), 'dir');
-    workerPath = join(directory, 'worker.mjs'); appPath = join(directory, 'app.mjs');
-    await build({ entryPoints: [join(runtime, 'src/worker-runtime/index.ts')], outfile: workerPath,
-        platform: 'node', format: 'esm', bundle: true, packages: 'external', logLevel: 'silent' });
-    await build({ stdin: { resolveDir: runtime, sourcefile: 'refresh-app.ts', loader: 'ts', contents: `import { parentPort } from 'node:worker_threads';
-        import Type from 'typebox';
-        import { createApp, createView, ref, formatRef, refParam, defineViewType } from '@aotui/sdk';
-        const WorkspaceType = defineViewType()({ multiplicity: 'multiple', name: 'Workspace', tools: {
-            change: {
-                description: 'Change the fixture',
-                inputSchema: Type.Object({ value: Type.Number(), invalid: Type.Optional(Type.Boolean()) },
-                    { additionalProperties: false }),
-                execute({ input, context }) {
-                    calls++;
-                    context.set({ value: input.value, invalid: input.invalid ?? false });
-                    return { success: true, data: { calls } };
-                },
-            },
-            stats: {
-                description: 'Read operation count', inputSchema: Type.Object({}),
-                execute: () => ({ success: true, data: { calls } }),
-            },
-        } });
-        const FileType = defineViewType()({ multiplicity: 'multiple', name: 'File',
-            onClose: { execute: ({ context }) => ({ success: true, data: { observedVersion: context.version, currentVersion: context.currentVersion() } }) },
-            tools: {
-            edit: {
-                description: 'Edit the current file', inputSchema: Type.Object({}),
-                enabled: ({ value }) => value > 0,
-                execute: () => ({ success: true }),
-            },
-            read: {
-                description: 'Read observed data',
-                inputSchema: Type.Object({ record: refParam('Record', Type.Object({ value: Type.Number() })) }),
-                execute: ({ input, context }) => ({ success: true, data: { value: input.record.value,
-                    observedVersion: context.version, currentVersion: context.currentVersion() } }),
-            },
-        } });
-        const OtherType = defineViewType({ multiplicity: 'multiple', name: 'Other' });
-
-        let calls = 0;
-        export default createApp({ viewTypes: [WorkspaceType, FileType, OtherType], app_name: 'refresh_fixture',
-            initialize({ publish: publishAuthorFrame, registerLifecycle }) {
-                let state = { value: 0, invalid: false }, otherValue = 0, liveValue = 0, version = 0;
-                const workspace = (() => { const handle = createView(WorkspaceType, { idPrefix: 'workspace', region: 'dynamic' }); return { handle, frame: () => handle.frame({ body: 'workspace:' + state.value, context: { set } }) }; })();
-                const file = (() => { const handle = createView(FileType, { idPrefix: 'file', region: 'dynamic' }); return { handle, frame: () => {
-                    const data = state.invalid ? { value: () => state.value } : { value: state.value };
-                    const selected = ref('selected', data, { schema: { type: 'object' }, scope: 'protected', refType: 'Record' });
-                    return handle.frame({ body: 'file:' + state.value + ' ' + formatRef('Selection', selected), refs: [selected],
-                        context: { ...state, version, currentVersion: () => version } });
-                } }; })();
-                const other = (() => { const handle = createView(OtherType, { idPrefix: 'other', region: 'dynamic' }); return { handle, frame: () => handle.frame({ body: 'other:' + otherValue }) }; })();
-                function publish() {
-                    try { publishAuthorFrame(() => (state.value > 0 ? [workspace, file, other] : [workspace, other]).map(page => page.frame())); }
-                    catch { /* Capture the Runtime diagnostic and preserve the result already returned by the fixture. */ }
-                }
-                function set(next) { state = next; liveValue = state.value; publish(); }
-                const receive = message => {
-                    if (message.type !== 'TEST_COMMAND') return;
-                    if (message.command === 'repair') { state = { ...state, invalid: false }; publish(); }
-                    if (message.command === 'mutate-live') liveValue = 9;
-                    if (message.command === 'redraw-file') { state = { ...state, value: liveValue }; publish(); }
-                    if (message.command === 'redraw-other') { otherValue++; publish(); }
-                    if (message.command === 'context-only') { version++; publish(); }
-                };
-                parentPort.on('message', receive);
-                registerLifecycle({ stop() { parentPort.off('message', receive); } });
-                publish();
-            },
+const appCode = `
+import { writeFileSync } from 'node:fs';
+import { createApp, createView, defineViewType, ref } from ${JSON.stringify(authorSdk)};
+export default createApp({ app_name: 'files', initialize(app) {
+    const context = { version: 1 };
+    let refValue = 'first', writes = 0, open = true, fault = '', reads = 0;
+    let body = 'File', enabled = true, showRoot = app.launchConfig.initialEmpty !== true;
+    if (!showRoot) open = false;
+    const bulkSchema = { type: 'object', properties: { values: { type: 'array', items: { type: 'number' } } }, required: ['values'] };
+    const bulk = ref('bulk', { values: Array.from({ length: 6_000 }, (_, index) => index) }, { scope: 'public', schema: bulkSchema });
+    const Root = defineViewType({ name: 'Root', id: 'root', multiplicity: 'single', tools: {
+        vary_context: { description: 'Publish the same data with a new local version.', execute() {
+            context.version++;
+            return { success: publish().ok };
+        } },
+        vary_ref: { description: 'Publish a changed Ref with the same body.', execute() {
+            refValue = 'updated';
+            return { success: publish().ok };
+        } },
+        write: { description: 'Write once and force a projection failure.', execute() {
+            writeFileSync(app.launchConfig.log, String(++writes));
+            fault = 'duplicate';
+            const result = publish();
+            return { success: true, data: { saved: writes, issue: result.ok ? 'unexpected' : result.issue.code } };
+        } },
+        repair: { description: 'Repair the projection.', execute() {
+            fault = '';
+            return { success: publish().ok };
+        } },
+        invalid: { description: 'Try a malformed synchronous Frame.', inputSchema: {
+            type: 'object', properties: { kind: { enum: ['getter', 'ref-getter', 'ref-oversize', 'reentrant'] } }, required: ['kind'],
+        }, execute({ input }) {
+            fault = input.kind;
+            const result = publish();
+            return { success: !result.ok, data: { reads, issue: result.ok ? 'unexpected' : result.issue.code } };
+        } },
+        reshape: { description: 'Change one part of the page projection.', inputSchema: {
+            type: 'object', properties: { kind: { enum: ['body', 'disable', 'empty'] } }, required: ['kind'],
+        }, execute({ input }) {
+            if (input.kind === 'body') body = 'Expanded file';
+            if (input.kind === 'disable') enabled = false;
+            if (input.kind === 'empty') {
+                showRoot = false;
+                open = false;
+            }
+            return { success: publish().ok };
+        } },
+        attention: { description: 'Send a lightweight attention notification.', execute() {
+            app.requestAttention();
+            return { success: true };
+        } },
+    } });
+    const File = defineViewType()({ name: 'File', id: 'file', multiplicity: 'single', tools: {
+        read: { description: 'Return the original snapshot context.', enabled() {
+            if (fault === 'reentrant') app.publish(() => []);
+            return enabled;
+        }, execute({ context }) {
+            return { success: true, data: context };
+        } },
+        count: { description: 'Report the quantity of resolved input values.', inputSchema: {
+            type: 'object', properties: { bulk: bulkSchema }, required: ['bulk'],
+        }, execute({ input }) { return { success: true, data: { count: input.bulk.values.length } }; } },
+    }, onClose: { execute({ context }) {
+        open = false;
+        return { success: publish().ok, data: context };
+    } } });
+    app.defineViewTypes([Root, File]);
+    const root = createView(Root), file = createView(File);
+    const getter = () => Object.defineProperty({}, 'value', {
+        get() { reads++; return 'must not be read'; }, enumerable: true,
+    });
+    function publish() {
+        return app.publish(() => {
+            const value = ref('text', refValue, { scope: 'public', schema: { type: 'string' } });
+            const data = fault === 'getter' ? getter() : context;
+            const refs = fault === 'duplicate' ? [value, value] : [value, bulk];
+            if (fault === 'ref-getter' || fault === 'ref-oversize') {
+                const payload = fault === 'ref-getter' ? getter() : { value: 'x'.repeat(8 * 1024 * 1024) };
+                refs.push(ref('invalid_payload', payload, { scope: 'public', schema: { type: 'object' } }));
+            }
+            return [
+                ...(showRoot ? [root.frame({ body: 'stable' })] : []),
+                ...(open ? [file.frame({ body, refs, context: data })] : []),
+            ];
         });
-    ` }, outfile: appPath, platform: 'node', format: 'esm', bundle: true, packages: 'external',
-        alias: { '@aotui/sdk': resolve(runtime, '../sdk/src/index.ts') }, logLevel: 'silent' });
+    }
+    const first = publish();
+    if (!first.ok) throw Error(first.issue.message);
+} });
+`;
+
+async function openFixture(initialEmpty = false) {
+    const { folder, modulePath } = await fixture.app(appCode);
+    const log = join(folder, 'writes');
+    const events: AppExecutionEvent[] = [];
+    const requests: AppExecutionRequest[] = [];
+    const host = new fixture.AppWorkerHost({
+        appId, desktopId: createDesktopId('desktop'), instanceId: 'first', installationId: 'files', name: 'files',
+        appModulePath: modulePath, config: { log, initialEmpty }, backend: { start(launch, emit) {
+            const worker = fixture.nodeWorkerBackend.start(launch, event => { events.push(event); emit(event); });
+            return {
+                send(request) { requests.push(request); worker.send(request); },
+                terminate: () => worker.terminate(),
+            };
+        } },
+    });
+    const desktop = createTurnCoordinator();
+    await host.start();
+    return {
+        log, host, events, requests,
+        async sample() {
+            const result = await desktop.observe(host.interaction);
+            if (result.status === 'rejected') throw Error(JSON.stringify(result.issue));
+            return result.snapshot;
+        },
+        adopt(snapshot: AppSnapshot) {
+            const result = desktop.adoptTurn({ apps: [{ snapshot,
+                viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+                refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })),
+                closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id),
+            }] });
+            if (result.status === 'rejected') throw Error(result.issue.message);
+            expect(snapshot.release()).toEqual([]);
+            return result.turn;
+        },
+        observe: () => desktop.observe(host.interaction),
+        async finish() {
+            desktop.close();
+            expect(await host.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
+        },
+    };
+}
+
+function invoke(turn: Turn, snapshot: AppSnapshot, name: string, invocationId = name, input: JsonObject = {}) {
+    const tool = snapshot.tools.find(value => value.name === name);
+    if (!tool) throw Error('Expected tool ' + name);
+    return turn.invoke({ kind: 'tool', appId, toolId: tool.id, invocationId, input });
+}
+
+it('keeps the original execution version even when the visible bytes are identical', async () => {
+    const run = await openFixture();
+    try {
+        const first = await run.sample();
+        const turn = run.adopt(first);
+        expect(await invoke(turn, first, 'vary_context')).toMatchObject({ status: 'completed', result: { success: true } });
+        const second = await run.sample();
+        expect(second.views).toEqual(first.views);
+        expect(second.id).not.toBe(first.id);
+        expect(await invoke(turn, first, 'read')).toMatchObject({ status: 'completed', result: { data: { version: 1 } } });
+        const next = run.adopt(second);
+        expect(await invoke(next, second, 'read', 'second-read')).toMatchObject({ status: 'completed', result: { data: { version: 2 } } });
+    } finally { await run.finish(); }
 });
-afterEach(async () => {
-    for (const host of hosts.splice(0)) { try { await host.close(); } finally { host.terminate(); await host.waitForResourceRelease(); } }
+
+it('reports an atomic projection failure after one real write, allowing repair and replay', async () => {
+    const run = await openFixture();
+    try {
+        const first = await run.sample(), turn = run.adopt(first);
+        const written = await invoke(turn, first, 'write');
+        expect(written).toMatchObject({ status: 'completed', result: { success: true, data: { saved: 1, issue: 'SNAPSHOT_INVALID' } } });
+        expect(await run.host.preview()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
+        expect(await run.observe()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
+        expect(turn.inspectRef('$ref.files.file.text', 'value')).toEqual({ status: 'ready', value: 'first' });
+        expect(await invoke(turn, first, 'read')).toMatchObject({ status: 'completed', result: { data: { version: 1 } } });
+        expect(await invoke(turn, first, 'write')).toEqual(written);
+        expect(await invoke(turn, first, 'repair')).toMatchObject({ status: 'completed', result: { success: true } });
+        expect(await readFile(run.log, 'utf8')).toBe('1');
+        const repaired = await run.sample();
+        try { expect(repaired.views.find(view => view.id === 'file')?.viewInstanceId).toBe(first.views.find(view => view.id === 'file')?.viewInstanceId); }
+        finally { repaired.release(); }
+    } finally { await run.finish(); }
 });
-afterAll(async () => { await rm(directory, { recursive: true, force: true }); });
 
-async function start() {
-    const host = fixtureHost(AppWorkerHost, { policy: policy, appId: 'refresh_app' as any, desktopId: 'desktop' as any,
-        appModulePath: appPath,
-        config: { AOTUI_DATA_DIR: directory } }, { worker: new Worker(workerPath) });
-    hosts.push(host); host.onUpdate = vi.fn(); await host.start(); await host.open();
-    return { host, turns: workerTurns(host) };
-}
-type WorkerTurns = ReturnType<typeof workerTurns>;
-function adopt(turns: WorkerTurns, candidate: ObservationCandidate) {
-    const { observation } = candidate;
-    const target = (view: typeof observation.views[number]) => ({ viewId: view.id, viewInstanceId: view.viewInstanceId });
-    return { observation, turn: turns.adopt(candidate, {
-        activeViews: observation.views.map(target), closeViews: observation.views.filter(view => view.canClose).map(target),
-    }) };
-}
-async function observe(turns: WorkerTurns) {
-    const prepared = await turns.prepare();
-    if (prepared.status !== 'prepared') throw new Error(prepared.issue.code);
-    return adopt(turns, prepared.candidate);
-}
-let invocation = 0;
-function invoke({ observation, turn }: ReturnType<typeof adopt>, name: string, input: AppInvocation['input']) {
-    const tool = observation.tools.find(t => t.name === name)!;
-    const view = observation.views.find(view => view.type === tool.viewType)!;
-    return turn.invoke(observation.source.appId, { invocationId: 'refresh-' + ++invocation, observationId: observation.observationId,
-        toolId: tool.id, viewId: view.id, input });
-}
+it('delivers changed Ref values with the same body and retains original public values after their page closes', async () => {
+    const run = await openFixture();
+    try {
+        const first = await run.sample(), turn = run.adopt(first);
+        const address = '$ref.files.file.text';
+        expect(await invoke(turn, first, 'vary_ref')).toMatchObject({ status: 'completed', result: { success: true } });
+        const second = await run.sample();
+        expect(second.views).toEqual(first.views);
+        expect(turn.inspectRef(address, 'value')).toEqual({ status: 'ready', value: 'first' });
+        const next = run.adopt(second);
+        expect(next.inspectRef(address, 'value')).toEqual({ status: 'ready', value: 'updated' });
+        expect(await next.invoke({ kind: 'closeView', appId, invocationId: 'close-one', viewId: 'file' }))
+            .toMatchObject({ status: 'completed', result: { data: { version: 1 } } });
+        expect(next.inspectRef(address, 'value')).toEqual({ status: 'ready', value: 'updated' });
+        expect(await invoke(next, second, 'read')).toMatchObject({ status: 'rejected', admitted: true, issue: { code: 'VIEW_INSTANCE_REVOKED' } });
+    } finally { await run.finish(); }
+});
 
-describe('real SDK Worker observation refresh', () => {
-    it('adopts a new observation without retargeting old Refs or retaining retired source data', async () => {
-        const { host, turns } = await start(); const initial = await observe(turns);
-        await invoke(initial, 'change', { value: 1 });
-        const first = await observe(turns);
-        await invoke(first, 'change', { value: 2 });
-        const preparing = turns.prepare();
-        const prepared = await preparing; if (prepared.status !== 'prepared') throw Error(prepared.issue.code);
-        expect((await host.preview()).status).toBe('previewed');
-        expect(await invoke({ observation: prepared.candidate.observation, turn: first.turn }, 'read', { record: '$ref.refresh_app.file_1.selected' }))
-            .toMatchObject({ kind: 'refused', code: 'TURN_SELECTION_INVALID' });
-        expect(await invoke(first, 'read', { record: '$ref.refresh_app.file_1.selected' }))
-            .toMatchObject({ kind: 'receipt', receipt: { outcome: { status: 'succeeded', value: { data: { value: 1 } } } } });
-        const next = adopt(turns, prepared.candidate);
-        expect(await invoke(first, 'read', { record: '$ref.refresh_app.file_1.selected' }))
-            .toMatchObject({ kind: 'refused', code: 'TURN_NOT_ACTIVE' });
-        expect(await invoke(next, 'read', { record: '$ref.refresh_app.file_1.selected' }))
-            .toMatchObject({ kind: 'receipt', receipt: { outcome: { status: 'succeeded', value: { data: { value: 2 } } } } });
-        const store = (host as any).snapshotReceiver.core.store;
-        expect(store.getById(first.observation.source.snapshotId).status).toBe('rejected');
-        expect(store.inspect()).toMatchObject({ heldSnapshots: 0, heldSnapshotBytes: 0 });
-        expect(store.getById(next.observation.source.snapshotId).status).toBe('found');
-    });
-    it('observes a completed commit and compatible View, Ref and Tool without a prior notification or fixed sleep', async () => {
-        const { host, turns } = await start(); const initial = await observe(turns);
-        const messages: Array<{ type: string; requestId?: string }> = [];
-        fixtureWorker(host)!.on('message', message => messages.push(message));
-        const business = await invoke(initial, 'change', { value: 1 });
-        expect(business).toMatchObject({ kind: 'receipt', receipt: { outcome: { status: 'succeeded', value: { data: { calls: 1 } } } } });
-        const observing = observe(turns);
-        const next = await observing;
-        expect(JSON.stringify(next)).toContain('file:1'); expect(next.observation.tools.map(t => t.name)).toContain('edit');
-        const snapshot = (host as any).snapshotReceiver.core.store.readLatest(host.appId).snapshot;
-        expect(snapshot.views.map((v: any) => v.content.value).join(' ')).toContain('workspace:1');
-        expect(Object.values(snapshot.refs)).toMatchObject([{ target: { payload: { value: 1 } } }]);
-        expect(host.onUpdate).not.toHaveBeenCalledWith('attention_requested');
-        expect(messages.filter(message => message.type === 'SNAPSHOT_PREPARED')).toEqual([
-            expect.objectContaining({ requestId: expect.any(String) }),
-        ]);
-        const preparedFrames = () => messages.filter(message => message.type === 'SNAPSHOT_PREPARED').length;
-        const received = preparedFrames();
-        expect(await invoke(next, 'read', { record: '$ref.refresh_app.file_1.selected' }))
-            .toMatchObject({ kind: 'receipt', receipt: { outcome: { status: 'succeeded', value: { data: { value: 1 } } } } });
-        expect(preparedFrames()).toBe(received);
-        const messagesBeforeConfirmation = messages.length;
-        const confirmed = await observe(turns);
-        expect(preparedFrames()).toBe(received + 1);
-        expect(messages.slice(messagesBeforeConfirmation).filter(message => message.type === 'PROJECTION_CURRENT')).toHaveLength(0);
-        expect(confirmed.observation.source).toEqual(next.observation.source);
-        confirmed.turn.release();
-        expect(host.getResourceReport().interactions.retainedOperations).toBe(0);
-    });
+it('requests a complete unretained preview and releases every discarded actual sample', async () => {
+    const run = await openFixture();
+    try {
+        expect(await run.host.preview()).toMatchObject({ status: 'previewed' });
+        for (let index = 0; index < 100; index++) expect((await run.sample()).release()).toEqual([]);
+        const observes = run.requests.filter(request => request.kind === 'observe');
+        const released = run.requests.filter(request => request.kind === 'releaseSample');
+        expect(observes[0]).toMatchObject({ retain: false });
+        expect(observes.slice(1).every(request => 'retain' in request && request.retain)).toBe(true);
+        expect(released.map(request => request.id)).toEqual(observes.slice(1).map(request => request.id));
+        const first = await run.sample(), turn = run.adopt(first);
+        expect(await invoke(turn, first, 'attention')).toMatchObject({ status: 'completed' });
+        expect(run.events).toContainEqual(expect.objectContaining({ kind: 'update', reason: 'attention_requested' }));
+        expect(run.events.filter(event => event.kind === 'update').every(event => !('frame' in event))).toBe(true);
+    } finally { await run.finish(); }
+});
 
-    it('executes original Tool and close contexts after a healthy publish with identical snapshot bytes', async () => {
-        const { host, turns } = await start();
-        const initial = await observe(turns);
-        expect(await invoke(initial, 'change', { value: 1 })).toMatchObject({ receipt: { outcome: { status: 'succeeded' } } });
-        const first = await observe(turns);
-        fixtureWorker(host)!.postMessage({ type: 'TEST_COMMAND', command: 'context-only' });
-        expect(await host.preview()).toMatchObject({ status: 'previewed' });
-        const viaRef = { record: '$ref.refresh_app.file_1.selected' };
-        expect(await invoke(first, 'read', viaRef)).toMatchObject({ receipt: { outcome: { status: 'succeeded',
-            value: { data: { value: 1, observedVersion: 0, currentVersion: 1 } } } } });
-        const view = first.observation.views.find(view => view.type === 'File')!;
-        expect(await first.turn.invoke(host.appId, { kind: 'closeView', invocationId: 'close-old-context',
-            observationId: first.observation.observationId, viewId: view.id, viewInstanceId: view.viewInstanceId }))
-            .toMatchObject({ receipt: { outcome: { status: 'succeeded',
-                value: { data: { observedVersion: 0, currentVersion: 1 } } } } });
-        const next = await observe(turns);
-        expect(next.observation.source.snapshotId).toBe(first.observation.source.snapshotId);
-        expect(await invoke(next, 'read', viaRef)).toMatchObject({ receipt: { outcome: { status: 'succeeded',
-            value: { data: { value: 1, observedVersion: 1, currentVersion: 1 } } } } });
-    });
-
-    it('releases 100 discarded Worker samples while the same App is still running', async () => {
-        const { host, turns } = await start();
-        const worker = fixtureWorker(host)!;
-        const send = vi.spyOn(worker, 'postMessage');
-        for (let index = 0; index < 100; index++) {
-            const result = await turns.prepare();
-            expect(result.status).toBe('prepared');
-            if (result.status === 'prepared') result.candidate.discard();
-        }
-        const ids = send.mock.calls.filter(([message]) => message.type === 'FLUSH_PROJECTION' && message.retain)
-            .map(([message]) => message.requestId);
-        expect(ids).toHaveLength(100);
-        expect(send.mock.calls.filter(([message]) => message.type === 'RELEASE_PROJECTION').map(([message]) => message.requestId)).toEqual(ids);
-        expect(host['snapshotReceiver']['core'].store.inspect().activeHolds).toBe(0);
-        expect(host['pendingRequests'].size).toBe(0);
-        const snapshot = host['snapshotReceiver']['core'].store.readLatest(host.appId);
-        if (snapshot.status !== 'ready') throw Error(snapshot.status);
-        const view = snapshot.snapshot.views.find(view => view.type === 'Workspace')!;
-        const { id, name, viewType } = Object.values(snapshot.snapshot.tools).find(tool => tool.name === 'stats')!;
-        const activationId = view.toolBindings.find(binding => binding.toolId === id)!.activationId;
-        const refusals = new Map<string, unknown>();
-        const collect = (message: { requestId?: string; terminal?: unknown }) => {
-            if (message.requestId?.startsWith('released-')) refusals.set(message.requestId, message.terminal);
-        };
-        worker.on('message', collect);
-        try {
-            for (const sampleId of ids) worker.postMessage({ type: 'VIEW_TOOL_INVOKE', requestId: 'released-' + sampleId,
-                appId: host.appId, instanceId: host.appInstanceId, sampleId, tool: { id, name, viewType },
-                receiver: { viewId: view.id, viewInstanceId: view.viewInstanceId, activationId }, effectiveArgs: {}, localRefs: [] });
-            await vi.waitFor(() => expect(refusals.size).toBe(100));
-            for (const terminal of refusals.values()) expect(terminal).toMatchObject({ phase: 'not-entered' });
-        } finally { worker.off('message', collect); }
-        expect((await host.preview()).status).toBe('previewed');
-        expect(host.getResourceReport().worker).toBe('owned');
-    }, 15000);
-
-    it('reuses confirmed content when nothing changes', async () => {
-        const { host, turns } = await start();
-        const startupNotices = vi.mocked(host.onUpdate!).mock.calls.slice();
-        expect(startupNotices.length).toBeGreaterThan(0);
-        expect(startupNotices.every(([reason])=>reason==='app_runtime_changed')).toBe(true);
-        const first = await observe(turns), next = await observe(turns);
-        expect(next.observation.source.snapshotId).toBe(first.observation.source.snapshotId);
-        expect(vi.mocked(host.onUpdate!).mock.calls).toEqual(startupNotices);
-    });
-
-    it('answers raw requests without a valid known identity with a complete frame', async () => {
-        const { host, turns } = await start();
-        await observe(turns);
-        const worker = fixtureWorker(host)!;
-        const known = host['snapshotReceiver'].currentPublication()!;
-        for (const [index, invalid] of [undefined, { ...known, producerSeq: '2' }, { ...known, extra: true }].entries()) {
-            const requestId = 'legacy-' + index;
-            const reply = new Promise<{ type: string }>(resolve => {
-                const receive = (message: { type: string; requestId?: string }) => {
-                    if (message.requestId !== requestId) return;
-                    worker.off('message', receive);
-                    resolve(message);
-                };
-                worker.on('message', receive);
+it('rejects reentrant, non-JSON and oversized commits before delivering a replacement frame', async () => {
+    const run = await openFixture();
+    try {
+        const first = await run.sample(), turn = run.adopt(first);
+        for (const [kind, code] of [
+            ['getter', 'SNAPSHOT_SERIALIZATION_ERROR'], ['reentrant', 'SNAPSHOT_INVALID'],
+            ['ref-getter', 'SNAPSHOT_SERIALIZATION_ERROR'], ['ref-oversize', 'SNAPSHOT_CAPACITY'],
+        ]) {
+            expect(await invoke(turn, first, 'invalid', 'invalid-' + kind, { kind }), kind).toMatchObject({ status: 'completed',
+                result: { success: true, data: { reads: 0, issue: code } },
             });
-            worker.postMessage({ type: 'FLUSH_PROJECTION', requestId, retain: false, ...(invalid ? { known: invalid } : {}) });
-            expect(await reply).toMatchObject({ type: 'SNAPSHOT_PREPARED', requestId });
+            expect(await run.observe()).toMatchObject({ status: 'rejected', issue: { code } });
+            expect(run.events.findLast(event => event.kind === 'reply')).toMatchObject({ status: 'failed', issue: { code } });
+            expect(await invoke(turn, first, 'read', 'read-' + kind)).toMatchObject({ status: 'completed',
+                result: { data: { version: 1 } },
+            });
+            expect(await invoke(turn, first, 'repair', 'repair-' + kind)).toMatchObject({ status: 'completed', result: { success: true } });
         }
-        expect((await host.preview()).status).toBe('previewed');
-    });
+    } finally { await run.finish(); }
+});
 
-    it('observes cached values after a live mutation and only changes a Ref when its owner commits', async () => {
-        const { host, turns } = await start();
-        const initial = await observe(turns);
-        await invoke(initial, 'change', { value: 1 });
-        const first = await observe(turns);
-        const event = (name: string) => fixtureWorker(host)!.postMessage({ type: 'TEST_COMMAND', command: name });
-        const resultFor = (value: number) => ({ kind: 'receipt', receipt: {
-            outcome: { status: 'succeeded', value: { data: { value } } },
-        } });
-        await event('mutate-live');
-        const cached = await observe(turns);
-        expect(cached.observation.source.snapshotId).toBe(first.observation.source.snapshotId);
-        expect(await invoke(cached, 'read', { record: '$ref.refresh_app.file_1.selected' })).toMatchObject(resultFor(1));
+it('samples view and tool changes independently, including a complete empty frame', async () => {
+    const run = await openFixture();
+    try {
+        const first = await run.sample(), turn = run.adopt(first);
+        expect(await invoke(turn, first, 'reshape', 'expand-body', { kind: 'body' })).toMatchObject({ status: 'completed', result: { success: true } });
+        const expanded = await run.sample();
+        try {
+            expect(expanded.views.find(view => view.id === 'file')?.body).toBe('Expanded file');
+            expect(expanded.refs).toEqual(first.refs);
+            expect(expanded.tools).toEqual(first.tools);
+        } finally { expanded.release(); }
+        expect(await invoke(turn, first, 'reshape', 'disable-read', { kind: 'disable' })).toMatchObject({ status: 'completed', result: { success: true } });
+        const disabled = await run.sample();
+        try {
+            expect(disabled.views.find(view => view.id === 'file')?.body).toBe('Expanded file');
+            expect(disabled.refs).toEqual(first.refs);
+            expect(disabled.tools.find(tool => tool.name === 'read')).toBeUndefined();
+        } finally { disabled.release(); }
+        expect(await invoke(turn, first, 'read')).toMatchObject({ status: 'completed', result: { data: { version: 1 } } });
+        expect(await invoke(turn, first, 'reshape', 'publish-empty', { kind: 'empty' })).toMatchObject({ status: 'completed', result: { success: true } });
+        const empty = await run.sample();
+        try { expect(empty).toMatchObject({ views: [], refs: [], tools: [] }); }
+        finally { empty.release(); }
+    } finally { await run.finish(); }
+});
 
-        await event('redraw-other');
-        const unrelated = await observe(turns);
-        expect(unrelated.observation.source.snapshotId).not.toBe(first.observation.source.snapshotId);
-        expect(JSON.stringify(unrelated)).toContain('other:1');
-        expect(JSON.stringify(unrelated)).toContain('file:1');
-        expect(await invoke(unrelated, 'read', { record: '$ref.refresh_app.file_1.selected' })).toMatchObject(resultFor(1));
+it('opens a healthy App that publishes an empty first frame', async () => {
+    const run = await openFixture(true);
+    try {
+        expect(await run.host.preview()).toMatchObject({ status: 'previewed', views: [] });
+        const sample = await run.sample();
+        try { expect(sample).toMatchObject({ views: [], refs: [], tools: [] }); }
+        finally { sample.release(); }
+    } finally { await run.finish(); }
+});
 
-        await event('redraw-file');
-        const updated = await observe(turns);
-        expect(JSON.stringify(updated)).toContain('file:9');
-        expect(await invoke(updated, 'read', { record: '$ref.refresh_app.file_1.selected' })).toMatchObject(resultFor(9));
-
-    });
-
-    it('keeps the known business result on projection failure and recovers by observing, without repeating the operation', async () => {
-        const { host, turns } = await start(); const initial = await observe(turns);
-        const receipt = await invoke(initial, 'change', { value: 1, invalid: true });
-        expect(receipt).toMatchObject({ kind: 'receipt', receipt: { outcome: { status: 'succeeded', value: { data: { calls: 1 } } } } });
-        const failed = turns.prepare();
-        expect(await failed).toMatchObject({ status: 'rejected', issue: {
-            code: 'SNAPSHOT_SERIALIZATION_ERROR', path: 'Ref file.selected $["value"]',
-            message: expect.stringContaining('Expected finite JSON data'),
-        } });
-        expect(committedState(host).status).toBe('degraded');
-        fixtureWorker(host)!.postMessage({ type: 'TEST_COMMAND', command: 'redraw-other' });
-        expect(await turns.prepare()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SERIALIZATION_ERROR' } });
-        const source = (host as any).snapshotReceiver.core.store.readLatest(host.appId);
-        expect(source).toMatchObject({ status: 'degraded', lastGood: { id: initial.observation.source.snapshotId } });
-        fixtureWorker(host)!.postMessage({ type: 'TEST_COMMAND', command: 'repair' });
-        const recovered = await observe(turns);
-        expect(await invoke(recovered, 'stats', {})).toMatchObject({ kind: 'receipt', receipt: { outcome: { status: 'succeeded', value: { data: { calls: 1 } } } } });
-        expect(receipt).toMatchObject({ kind: 'receipt', receipt: { outcome: { status: 'succeeded' } } });
-    });
-
-    it('closes a pending observation and releases Worker and candidate resources', async () => {
-        const { host, turns } = await start(); const initial = await observe(turns);
-        await invoke(initial, 'change', { value: 1 });
-        const pending = turns.prepare();
-        await host.close(); expect((await pending).status).toBe('rejected');
-        host.terminate(); const resources = await host.waitForResourceRelease(); expect(resources.resourcesReleased).toBe(true);
-        expect((host as any).pendingRequests.size).toBe(0); expect((host as any).projectionRefresh).toBeUndefined();
-    });
+it('passes an actual 6000-item Ref through the Node backend without a field-count quota', async () => {
+    const run = await openFixture();
+    try {
+        const sample = await run.sample(), turn = run.adopt(sample);
+        expect(await invoke(turn, sample, 'count', 'count-values', { bulk: '$ref.files.file.bulk' })).toMatchObject({
+            status: 'completed', result: { success: true, data: { count: 6000 } },
+        });
+    } finally { await run.finish(); }
 });

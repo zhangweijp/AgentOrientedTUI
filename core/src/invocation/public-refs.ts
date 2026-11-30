@@ -1,21 +1,18 @@
-import { copyWireJson } from '../snapshot/json.js';
-import { refKey } from '../snapshot/snapshot-support.js';
-import { currentPublishedSnapshot } from '../snapshot/store.js';
+import { checkWireJson } from '../snapshot/json.js';
+import { RAW_TOOL_ARGUMENT_LIMITS, RESOLVED_TOOL_ARGUMENT_LIMITS } from '../snapshot/snapshot-support.js';
+import type { StoredRef } from '../snapshot/types.js';
 import { parseRefAddress } from '../tool/ref-parameters.js';
-import { readRefPath, type RefAddress } from '../tool/ref-path.js';
+import { readRefPath, type RefAddress, type RefPath } from '../tool/ref-path.js';
+import { grantedRefDescriptor, refSelectionKey, type RefArgumentSource } from '../tool/snapshot-value-arguments.js';
 import type { InspectRefMode, InspectRefResult, Issue, PublicRefValue, ReadPublicRefsResult } from './app-interaction-types.js';
-import type { ObservedRef } from './observation-types.js';
 import { declaredRefSchema } from './ref-schema.js';
-import type { RefSourceHold } from './request-sources.js';
 
-const limits = { maxDepth: 40, maxNodes: 12_000, maxCanonicalBytes: 128 * 1024 };
-const maxPaths = 256;
-const hidden: Issue = Object.freeze({ code: 'REF_NOT_VISIBLE', message: 'Choose a published Ref from an open page in this request.' });
-const capacity: Issue = Object.freeze({ code: 'REF_READ_CAPACITY', message: 'Public Ref reads exceed the limit. Supply fewer addresses.' });
+const hidden: Issue = Object.freeze({ code: 'REF_NOT_VISIBLE', message: 'Choose a published Ref from a selected page in this turn.' });
+const capacity: Issue = Object.freeze({ code: 'REF_READ_CAPACITY', message: 'Public Ref reads exceed the JSON boundary. Supply fewer or smaller selections.' });
 const rejected = (issue: Issue) => Object.freeze({ status: 'rejected' as const, issue: Object.freeze(issue) });
+const root: RefPath = Object.freeze([]);
 
-type VisibleApps = ReadonlyMap<string, { readonly visibleRefs: readonly ObservedRef[] }>;
-type AcquireSource = (appId: string) => RefSourceHold | { issue: Issue } | undefined;
+type Sources = ReadonlyMap<string, RefArgumentSource>;
 
 function invalidAddresses(index?: number) {
     return rejected(index === undefined ? {
@@ -26,110 +23,89 @@ function invalidAddresses(index?: number) {
     });
 }
 
-function selectedRef(hold: RefSourceHold, refs: readonly ObservedRef[], address: RefAddress, mode: InspectRefMode) {
-    const visible = refs.find(ref => ref.viewId === address.viewId && ref.refId === address.refId);
-    if (!visible || !hold.isRefView(visible.viewId, visible.viewInstanceId)) return rejected(hidden);
-    const key = refKey(visible.viewId, visible.viewInstanceId, visible.refId);
-    // A different App's read adapter can publish while the batch checks its sources.
-    const current = currentPublishedSnapshot(hold.snapshot);
-    if (!current || current.admissionSinceRevision !== hold.snapshot.admissionSinceRevision) return rejected(hidden);
-    const original = hold.snapshot.refs[key], live = current.refs[key];
-    if (!original || !live || original.continuity[0] !== live.continuity[0]) return rejected(hidden);
-    if (mode === 'schema') {
-        const schema = declaredRefSchema(original.valueSchema, address.path);
-        return schema === undefined ? rejected(hidden) : Object.freeze({ status: 'ready' as const, schema });
-    }
-    if (original.scope !== 'public' || live.scope !== 'public') return rejected({
+function selectedRef(source: RefArgumentSource, { viewId, refId }: RefAddress) {
+    const grant = source.refs.get(refSelectionKey(viewId, refId));
+    return grant ? grantedRefDescriptor(source, grant) : undefined;
+}
+
+function publicValue(original: StoredRef, path: RefPath) {
+    if (original.scope !== 'public') return rejected({
         code: 'REF_VALUE_PRIVATE', message: 'Only a visible public Ref can be read directly. Pass a private or protected address to an authorized page.',
     });
-    if (original.continuity[2] !== live.continuity[2]) return rejected(hidden);
-    const value = readRefPath(original.target.payload, address.path);
+    const value = readRefPath(original.target.payload, path);
     return value.found ? Object.freeze({ status: 'ready' as const, value: value.value }) : rejected(hidden);
 }
 
-export async function inspectTurnRef(apps: VisibleApps, acquire: AcquireSource, address: string, mode: InspectRefMode): Promise<InspectRefResult> {
-    const parsed = typeof address === 'string' && parseRefAddress(address);
+export function inspectTurnRef(sources: Sources, address: string, mode: InspectRefMode): InspectRefResult {
+    const parsed = parseRefAddress(address);
     if (!parsed || (mode !== 'schema' && mode !== 'value')) return rejected({
         code: 'REF_INSPECTION_INVALID', message: 'Supply a complete $ref.app_id.view_id.ref_id address and schema or value mode.',
     });
-    const visible = apps.get(parsed.appId);
-    if (!visible) return rejected(hidden);
-    const hold = acquire(parsed.appId);
-    if (!hold || 'issue' in hold) return rejected(hidden);
-    try {
-        if (hold.refresh) await hold.refresh();
-        return hold.current() ? selectedRef(hold, visible.visibleRefs, parsed, mode) : rejected(hidden);
-    } catch { return rejected(hidden); }
-    finally { hold.release(); }
+    const source = sources.get(parsed.appId);
+    const original = source && selectedRef(source, parsed);
+    if (!original) return rejected(hidden);
+    if (mode === 'value') return publicValue(original, parsed.path);
+    const schema = declaredRefSchema(original.valueSchema, parsed.path);
+    return schema === undefined ? rejected(hidden) : Object.freeze({ status: 'ready' as const, schema });
 }
 
-export async function readTurnPublicRefs(apps: VisibleApps, acquire: AcquireSource, addresses?: readonly string[]): Promise<ReadPublicRefsResult> {
+function captureAddresses(input: readonly string[]) {
+    const strings: string[] = [];
+    let index: number | undefined;
+    try {
+        if (!Array.isArray(input)) return invalidAddresses();
+        const length: unknown = Object.getOwnPropertyDescriptor(input, 'length')?.value;
+        if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 0) return invalidAddresses();
+        if (length >= RAW_TOOL_ARGUMENT_LIMITS.maxNodes) return rejected(capacity);
+        for (index = 0; index < length; index++) {
+            const descriptor = Object.getOwnPropertyDescriptor(input, String(index));
+            if (!descriptor?.enumerable || !('value' in descriptor) || typeof descriptor.value !== 'string') return invalidAddresses(index);
+            strings.push(descriptor.value);
+        }
+    } catch { return invalidAddresses(index); }
+    try { checkWireJson(strings, RAW_TOOL_ARGUMENT_LIMITS); }
+    catch { return rejected(capacity); }
     const requested: RefAddress[] = [];
+    for (const [index, address] of strings.entries()) {
+        const parsed = parseRefAddress(address);
+        if (!parsed) return invalidAddresses(index);
+        requested.push(parsed);
+    }
+    return requested;
+}
+
+export function readTurnPublicRefs(sources: Sources, addresses?: readonly string[]): ReadPublicRefsResult {
+    const refs: PublicRefValue[] = [];
     if (addresses === undefined) {
-        for (const [appId, { visibleRefs }] of apps) {
-            for (const ref of visibleRefs) {
-                if (ref.scope !== 'public') continue;
-                requested.push({ appId, viewId: ref.viewId, refId: ref.refId, path: [] });
-                if (requested.length > maxPaths) return rejected(capacity);
+        for (const source of sources.values()) {
+            for (const grant of source.refs.values()) {
+                const original = grantedRefDescriptor(source, grant);
+                if (!original) return rejected(hidden);
+                if (original.scope !== 'public') continue;
+                // Every result row consumes at least one JSON node.
+                if (refs.length >= RESOLVED_TOOL_ARGUMENT_LIMITS.maxNodes) return rejected(capacity);
+                refs.push(Object.freeze({ appId: source.snapshot.appId, viewId: grant.viewId, refId: grant.refId, path: root, value: original.target.payload }));
             }
         }
     } else {
-        let index: number | undefined;
-        try {
-            if (!Array.isArray(addresses)) return invalidAddresses();
-            const length: unknown = Object.getOwnPropertyDescriptor(addresses, 'length')?.value;
-            if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 0) return invalidAddresses();
-            if (length > maxPaths) return rejected(capacity);
-            for (index = 0; index < length; index++) {
-                const descriptor = Object.getOwnPropertyDescriptor(addresses, String(index));
-                const address = descriptor?.enumerable && 'value' in descriptor && typeof descriptor.value === 'string'
-                    ? parseRefAddress(descriptor.value) : undefined;
-                if (!address) return invalidAddresses(index);
-                requested.push(address);
-            }
-        } catch { return invalidAddresses(index); }
-    }
-    if (!requested.length) return Object.freeze({ status: 'ready' as const, refs: Object.freeze([]) });
-
-    const holds = new Map<string, RefSourceHold>();
-    const refs: PublicRefValue[] = [];
-    try {
-        for (const address of requested) {
-            if (holds.has(address.appId)) continue;
-            if (!apps.has(address.appId)) return rejected(hidden);
-            const hold = acquire(address.appId);
-            if (!hold || 'issue' in hold) return rejected(hidden);
-            holds.set(address.appId, hold);
-        }
-        if (holds.size) {
-            try { await Promise.all([...holds.values()].map(hold => hold.refresh?.())); }
-            catch { return rejected(hidden); }
-        }
-        for (const hold of holds.values()) if (!hold.current()) return rejected(hidden);
+        const requested = captureAddresses(addresses);
+        if (!Array.isArray(requested)) return requested;
         const seen = new Set<string>();
         for (const address of requested) {
-            const planned = apps.get(address.appId);
-            const hold = holds.get(address.appId);
-            if (!planned || !hold) return rejected(hidden);
-            const result = selectedRef(hold, planned.visibleRefs, address, 'value');
-            if (result.status === 'rejected') return result;
-            if (!('value' in result)) return rejected(hidden);
-            const dedupKey = JSON.stringify([address.appId, address.viewId, address.refId, ...address.path]);
-            if (seen.has(dedupKey)) continue;
-            seen.add(dedupKey);
-            refs.push({
-                appId: address.appId,
-                viewId: address.viewId,
-                refId: address.refId,
-                path: address.path,
-                value: result.value,
-            });
-        }
-    } finally {
-        for (const hold of holds.values()) {
-            try { hold.release(); } catch { /* Other holds still need release. */ }
+            const source = sources.get(address.appId);
+            if (!source) return rejected(hidden);
+            const original = selectedRef(source, address);
+            if (!original) return rejected(hidden);
+            const value = publicValue(original, address.path);
+            if (value.status === 'rejected') return value;
+            const key = JSON.stringify([address.appId, address.viewId, address.refId, ...address.path]);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            refs.push(Object.freeze({ ...address, appId: source.snapshot.appId, value: value.value }));
         }
     }
-    try { return copyWireJson({ status: 'ready', refs }, limits) as unknown as ReadPublicRefsResult; }
+    const result = Object.freeze({ status: 'ready' as const, refs: Object.freeze(refs) });
+    try { checkWireJson(result, RESOLVED_TOOL_ARGUMENT_LIMITS); }
     catch { return rejected(capacity); }
+    return result;
 }

@@ -1,271 +1,220 @@
-import { WORKER_PROTOCOL } from '../../spi/worker-protocol/types.js';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { Worker } from 'node:worker_threads';
-import { build } from 'esbuild';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { DEFAULT_PROJECTION_LIMITS } from '@aotui/core';
+import { MessageChannel, Worker } from 'node:worker_threads';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import type { AppLaunchConfig } from '@aotui/core';
+import { APP_LIFECYCLE_PROTOCOL, VIEW_TYPE_TOOL_PROTOCOL } from '@aotui/core/producer';
+import { WORKER_PROTOCOL } from '../../spi/worker-protocol/index.js';
+import { createAppId, createDesktopId } from '../../spi/core/id-factory.js';
+import type { AppExecutionBackend, AppExecutionRequest, ExecutionReply } from '../../spi/runtime/execution-backend.js';
+import { executionHostFixture } from './__tests__/execution-host-fixture.js';
 
-describe('Worker accepts only the managed App factory contract', () => {
-    let temp: string;
-    let workerScript: string;
-    const root = resolve(process.cwd());
-    const lifecycleMarkers = "appLifecycleSupport: 'app-lifecycle-v3',";
-    const managedMarkers = `${lifecycleMarkers} toolAuthoringProtocol: 'view-type-tools-v9',`;
+let fixture: Awaited<ReturnType<typeof executionHostFixture>>;
+const markers = `appLifecycleSupport: '${APP_LIFECYCLE_PROTOCOL}', toolAuthoringProtocol: '${VIEW_TYPE_TOOL_PROTOCOL}',`;
+const identity = { appId: createAppId('factory'), desktopId: createDesktopId('desk'), instanceId: 'factory-run' };
 
-    beforeAll(async () => {
-        temp = await mkdtemp(join(tmpdir(), 'aotui-worker-factory-contract-'));
-        const modules = join(temp, 'node_modules');
-        await mkdir(modules, { recursive: true });
-        for (const [owner, name] of [['../core', 'acorn']]) {
-            await symlink(join(root, owner, 'node_modules', name), join(modules, name), 'dir');
+beforeAll(async () => { fixture = await executionHostFixture(); });
+afterAll(async () => { await fixture?.remove(); });
+
+async function startHost(source: string, launchConfig?: AppLaunchConfig) {
+    const app = await fixture.app(source);
+    const host = new fixture.AppWorkerHost({
+        ...identity, installationId: 'fixture', name: 'factory', appModulePath: app.modulePath,
+        config: { directory: app.folder, ...launchConfig }, backend: fixture.nodeWorkerBackend,
+    });
+    return { ...app, host };
+}
+
+async function raw(source: string, fields: Readonly<Record<string, unknown>>) {
+    const app = await fixture.app(source);
+    const { port1, port2 } = new MessageChannel();
+    const worker = new Worker(fixture.workerFile, {
+        workerData: { appId: identity.appId, instanceId: identity.instanceId, port: port2 }, transferList: [port2],
+    });
+    const exit = new Promise<number>((resolve, reject) => {
+        worker.once('exit', resolve);
+        worker.once('error', reject);
+    });
+    void exit.catch(() => {});
+    try {
+        const messages: ExecutionReply[] = [];
+        port1.on('message', value => messages.push(value));
+        function request(id: string, kind: string, body: Readonly<Record<string, unknown>> = {}) {
+            port1.postMessage({ kind, id, appId: identity.appId, instanceId: identity.instanceId, ...body });
+            return vi.waitFor(() => {
+                const reply = messages.find(item => item.id === id);
+                expect(reply).toBeDefined();
+                return reply!;
+            }, { timeout: 2_000, interval: 5 });
         }
-        await mkdir(join(modules, '@aotui'), { recursive: true });
-        await symlink(resolve(root, '../core'), join(modules, '@aotui/core'), 'dir');
-        workerScript = join(temp, 'worker.mjs');
-        await build({
-            entryPoints: [join(root, 'src/worker-runtime/index.ts')],
-            outfile: workerScript,
-            bundle: true,
-            platform: 'node',
-            format: 'esm',
-            target: 'node20',
-            packages: 'external',
-            logLevel: 'silent',
+        const initial = await request('initialize', 'initialize', {
+            desktopId: identity.desktopId, protocol: WORKER_PROTOCOL, modulePath: app.modulePath, name: 'factory',
+            toolsEnabled: true, ...fields,
         });
-    });
+        const closed = await request('close', 'close');
+        return { initial, closed, exited: await exit };
+    } finally {
+        port1.close();
+        await worker.terminate();
+    }
+}
 
-    afterAll(async () => {
-        if (temp) await rm(temp, { recursive: true, force: true });
-    });
+it.each([
+    [{ protocol: 'app-worker/v13' }, 'WORKER_PROTOCOL_UNSUPPORTED'],
+    [{ protocol: 'app-worker/future' }, 'WORKER_PROTOCOL_UNSUPPORTED'],
+    [{ toolsEnabled: 'true' }, 'WORKER_REQUEST_INVALID'],
+    [{ config: [] }, 'WORKER_REQUEST_INVALID'],
+    [{ config: { AOTUI_APP_NAME: 'other' } }, 'APP_CONFIG_UNSUPPORTED'],
+    [{ projectionLimits: {} }, 'WORKER_REQUEST_INVALID'],
+])('rejects malformed or retired initialization inputs before import %j', async (fields, code) => {
+    const { initial, closed, exited } = await raw('throw new Error("must not import this fixture");', fields);
+    expect(initial).toMatchObject({ status: 'failed', issue: { code } });
+    expect(closed).toMatchObject({ status: 'done', cleanup: { status: 'not-required' } });
+    expect(exited).toBe(0);
+});
 
-    async function request(worker: Worker, message: Record<string, unknown>) {
-        return new Promise<any>((resolveMessage, reject) => {
-            const onError = (error: Error) => {
-                worker.off('message', onMessage);
-                reject(error);
-            };
-            const onMessage = (response: any) => {
-                if (response?.requestId !== message.requestId || response.type === 'SNAPSHOT_PREPARED' || response.type === 'SNAPSHOT_PREPARE_FAILED') return;
-                worker.off('message', onMessage);
-                worker.off('error', onError);
-                resolveMessage(response);
-            };
-            worker.on('message', onMessage);
-            worker.on('error', onError);
-            worker.postMessage(message);
+it.each([
+    ['a callable default export', `export default Object.assign(() => ({ onOpen() {} }), { ${markers} });`],
+    ['a create factory', `export default { ${markers} create() { return {}; } };`],
+    ['an App instance', `export default { ${markers} onOpen() {} };`],
+    ['an incomplete factory', `export default { ${markers} app_name: 'factory' };`],
+    ['a named-only factory', `export const app = { ${markers} app_name: 'factory', initialize() {} };`],
+    ['an absent App name', `export default { ${markers} initialize() {} };`],
+    ['an empty App name', `export default { ${markers} app_name: '', initialize() {} };`],
+    ['a numeric App name', `export default { ${markers} app_name: 1, initialize() {} };`],
+])('rejects %s and releases the actual Worker', async (_label, source) => {
+    const { host } = await startHost(source);
+    await expect(host.start()).rejects.toMatchObject({ code: 'APP_INVALID_EXPORT' });
+    await expect(host.beginClose().completion).resolves.toMatchObject({
+        resourcesReleased: true, appCleanup: [{ status: 'not-required' }],
+    });
+});
+
+it.each([
+    [{ appLifecycleSupport: 'app-lifecycle-v3' }, 'APP_LIFECYCLE_UNSUPPORTED', 'factory.appLifecycleSupport'],
+    [{ toolAuthoringProtocol: 'view-type-tools-v9' }, 'APP_AUTHORING_PROTOCOL_UNSUPPORTED', 'factory.toolAuthoringProtocol'],
+    [{ app_name: 'other' }, 'APP_IDENTITY_MISMATCH', 'factory.app_name'],
+])('validates the factory before invoking the initializer %j', async (overrides, code, path) => {
+    const { host } = await startHost(`
+        export default { ${markers} app_name: 'factory',
+            initialize() { throw new Error('must not initialize'); },
+            ...${JSON.stringify(overrides)}
+        };
+    `);
+    await expect(host.start()).rejects.toMatchObject({ code, path });
+    await expect(host.beginClose().completion).resolves.toMatchObject({ resourcesReleased: true });
+});
+
+it('does not run a factory metadata accessor', async () => {
+    const { host, folder } = await startHost(`
+        import { writeFileSync } from 'node:fs';
+        const factory = { appLifecycleSupport: '${APP_LIFECYCLE_PROTOCOL}', app_name: 'factory', initialize() {} };
+        Object.defineProperty(factory, 'toolAuthoringProtocol', { get() {
+            writeFileSync(new URL('./getter', import.meta.url), '');
+            return '${VIEW_TYPE_TOOL_PROTOCOL}';
+        } });
+        export default factory;
+    `);
+    await expect(host.start()).rejects.toMatchObject({ code: 'APP_AUTHORING_PROTOCOL_UNSUPPORTED' });
+    await expect(host.beginClose().completion).resolves.toMatchObject({ resourcesReleased: true });
+    await expect(readFile(join(folder, 'getter'))).rejects.toHaveProperty('code', 'ENOENT');
+});
+
+it.each([
+    ['', false],
+    ['context.publishFrame(() => ({ views: [] }));', true],
+    ['context.publishFrame(() => ({ views: [] })); context.publishFrame(() => { throw Error("bad frame"); });', false],
+    ['context.publishFrame(() => { throw Error("bad frame"); }); context.publishFrame(() => ({ views: [] }));', true],
+] as const)('requires a healthy final local Frame before OPEN %s', async (publish, healthy) => {
+    const { host } = await startHost(`
+        export default { ${markers} app_name: 'factory', initialize(context) {
+            context.appLifecycle.register({ close() {} });
+            context.defineViewTypes([]);
+            ${publish}
+        } };
+    `);
+    try {
+        if (healthy) {
+            await expect(host.start()).resolves.toBeUndefined();
+            expect(await host.preview()).toMatchObject({ status: 'previewed', views: [] });
+        } else await expect(host.start()).rejects.toThrow();
+    } finally {
+        await expect(host.beginClose().completion).resolves.toMatchObject({
+            resourcesReleased: true, appCleanup: [{ status: 'completed' }],
         });
     }
+});
 
-    async function launch(appSource: string, workerFields: { protocol?: unknown; toolsEnabled?: unknown } = { protocol: WORKER_PROTOCOL, toolsEnabled: false }, appName?: string,
-        config?: Record<string, unknown>, limitFields: { projectionLimits?: unknown } = { projectionLimits: DEFAULT_PROJECTION_LIMITS }) {
-        const appScript = join(temp, `app-${Math.random().toString(36).slice(2)}.mjs`);
-        await writeFile(appScript, appSource, 'utf8');
-        const worker = new Worker(workerScript);
-        const appInstanceId = `instance-${Math.random().toString(36).slice(2)}`;
-        const init = await request(worker, {
-            type: 'INIT', requestId: 'init', appId: 'factory_test', desktopId: 'desktop_test',
-            appInstanceId,
-            appModulePath: pathToFileURL(appScript).href,
-            ...workerFields,
-            ...limitFields,
-            ...(appName === undefined ? {} : { appName }),
-            ...(config === undefined ? {} : { config }),
-            timeoutMs: 3000,
-            appLifecycle: { protocol: 'app-lifecycle-v3', instanceId: appInstanceId },
-        });
-        return { worker, init, appInstanceId };
-    }
-
-    it.each([
-        { fields: {}, path: 'INIT.projectionLimits' },
-        { fields: { projectionLimits: { ...DEFAULT_PROJECTION_LIMITS, maxRefs: 0 } }, path: 'INIT.projectionLimits.maxRefs' },
-        { fields: { projectionLimits: { ...DEFAULT_PROJECTION_LIMITS, metadata: {} } }, path: 'INIT.projectionLimits.metadata.maxDepth' },
-    ])('rejects malformed effective limits at $path before importing the App', async ({ fields, path }) => {
-        const { worker, init } = await launch('throw Error("App must not be imported")', undefined, undefined, undefined, fields);
-        try {
-            expect(init).toMatchObject({ type: 'ERROR_RESPONSE', success: false,
-                error: { code: 'E_INIT_FAILED', diagnostic: { phase: 'INIT', path } } });
-        } finally { await worker.terminate(); }
+it('reports an invalid initializer return and runs only the registered cleanup', async () => {
+    const { host, folder } = await startHost(`
+        import { writeFileSync } from 'node:fs';
+        import { join } from 'node:path';
+        export default { ${markers} app_name: 'factory', initialize(context) {
+            const directory = context.launchConfig.directory;
+            context.appLifecycle.register({ close() { writeFileSync(join(directory, 'registered'), 'closed'); } });
+            context.defineViewTypes([]);
+            context.publishFrame(() => ({ views: [] }));
+            return { close() { writeFileSync(join(directory, 'retired'), 'wrong'); } };
+        } };
+    `);
+    await expect(host.start()).rejects.toMatchObject({ code: 'E_OPEN_FAILED', message: expect.stringContaining('must return void') });
+    await expect(host.beginClose().completion).resolves.toMatchObject({
+        resourcesReleased: true, appCleanup: [{ status: 'completed' }],
     });
+    await expect(readFile(join(folder, 'registered'), 'utf8')).resolves.toBe('closed');
+    await expect(readFile(join(folder, 'retired'))).rejects.toHaveProperty('code', 'ENOENT');
+});
 
-    it.each([
-        { fields: { toolsEnabled: false }, code: 'WORKER_PROTOCOL_UNSUPPORTED' },
-        { fields: { protocol: 'app-worker/future', toolsEnabled: true }, code: 'WORKER_PROTOCOL_UNSUPPORTED' },
-        { fields: { protocol: 'app-worker/v5', toolsEnabled: true }, code: 'WORKER_PROTOCOL_UNSUPPORTED' },
-        { fields: { protocol: WORKER_PROTOCOL }, code: 'APP_INIT_INVALID' },
-        { fields: { protocol: WORKER_PROTOCOL, toolsEnabled: 'false' }, code: 'APP_INIT_INVALID' },
-    ])('refuses malformed Worker INIT with $code before importing the App', async ({ fields, code }) => {
-        const { worker, init } = await launch('throw Error("App must not be imported")', fields);
-        try {
-            expect(init).toMatchObject({ type: 'ERROR_RESPONSE', success: false, error: { code } });
-        } finally { await worker.terminate(); }
-    });
+it('captures the Host configuration and supplies the native and current author ports', async () => {
+    const { host } = await startHost(`
+        export default { ${markers} app_name: 'factory', initialize(context) {
+            const { launchConfig, signal } = context;
+            if (!Object.isFrozen(launchConfig) || !Object.isFrozen(launchConfig.nested) ||
+                launchConfig.nested.value !== 'explicit' || !(signal instanceof AbortSignal) ||
+                'persistence' in context || 'projectionLimits' in context || '__AOTUI_APP_CONFIG__' in globalThis)
+                throw new Error('Unexpected execution Context');
+            context.defineViewTypes([]);
+            context.publishFrame(() => ({ views: [] }));
+        } };
+    `, { nested: { value: 'explicit' } });
+    try { await expect(host.start()).resolves.toBeUndefined(); }
+    finally { await expect(host.beginClose().completion).resolves.toMatchObject({ resourcesReleased: true }); }
+});
 
-    it('rejects the retired state namespace key before importing the App', async () => {
-        const { worker, init } = await launch('throw Error("App must not be imported")', undefined, undefined, { AOTUI_APP_NAME: 'old_key' });
-        try {
-            expect(init).toMatchObject({ type: 'ERROR_RESPONSE', success: false, error: { code: 'APP_CONFIG_UNSUPPORTED' } });
-        } finally { await worker.terminate(); }
-    });
-
-    it('refuses a registered name that differs from the factory before rendering', async () => {
-        const { worker, init } = await launch(`export default { ${managedMarkers} app_name: 'canonical', initialize() { throw Error('must not render'); } };`, undefined, 'alias');
-        try {
-            expect(init).toMatchObject({ type: 'ERROR_RESPONSE', success: false, error: { code: 'APP_IDENTITY_MISMATCH' } });
-            expect(init.error.message).toContain('INIT.appName');
-        } finally { await worker.terminate(); }
-    });
-
-    it.each([
-        ['callable factory and global config fallback', `const factory = Object.assign(() => globalThis.__AOTUI_APP_CONFIG__ ? ({ onOpen() {} }) : ({}), { ${managedMarkers} }); export default factory;`],
-        ['legacy create factory', `export default { ${managedMarkers} create: () => ({ onOpen() {} }) };`],
-        ['plain App instance export', `export default { ${managedMarkers} onOpen() {} };`],
-        ['invalid export without a tool authoring protocol', `export default { ${lifecycleMarkers} app_name: 'broken' };`],
-        ['named app instance export', `export const app = { ${managedMarkers} onOpen() {} };`],
-        ['incomplete managed factory', `export default { ${managedMarkers} app_name: 'incomplete' };`],
-        ['named-only managed factory', `export const factory = { ${managedMarkers} app_name: 'named', initialize() {} };`],
-        ['factory without app_name', `export default { ${managedMarkers} initialize() {} };`],
-        ['factory with empty app_name', `export default { ${managedMarkers} app_name: '', initialize() {} };`],
-        ['factory with invalid app_name', `export default { ${managedMarkers} app_name: 1, initialize() {} };`],
-    ])('rejects %s', async (_name, source) => {
-        const { worker, init } = await launch(source);
-        try {
-            expect(init).toMatchObject({ type: 'ERROR_RESPONSE', success: false,
-                error: { code: 'E_INIT_FAILED', diagnostic: { code: 'APP_INVALID_EXPORT' } } });
-        } finally {
-            await worker.terminate();
-        }
-    });
-
-    it.each([undefined, 'app-lifecycle-v1', 'app-lifecycle-v2'])('rejects lifecycle marker %s before initialization', async marker => {
-        const field = marker === undefined ? '' : 'appLifecycleSupport: ' + JSON.stringify(marker) + ',';
-        const { worker, init } = await launch(`export default { ${field} toolAuthoringProtocol: 'view-type-tools-v9',
-            app_name: 'legacy', initialize() { throw Error('must not initialize'); } };`);
-        try {
-            expect(init).toMatchObject({ type: 'ERROR_RESPONSE', success: false,
-                error: { code: 'E_INIT_FAILED', diagnostic: { code: 'APP_LIFECYCLE_UNSUPPORTED', path: 'appLifecycleSupport' } } });
-        } finally { await worker.terminate(); }
-    });
-    it('rejects a new-marker factory returning an old close object and joins only the registered owner', async () => {
-        const { worker, init, appInstanceId } = await launch(`export default { ${managedMarkers} app_name: 'old_return',
-            initialize(context) {
-                context.appLifecycle.register({ close() {} });
-                context.defineViewTypes([]);
-                context.publishFrame(() => ({ views: [] }));
-                return { close() { throw Error('must not execute old close'); } };
-            } };`);
-        try {
-            expect(init).toMatchObject({ type: 'INIT_RESPONSE', success: true });
-            const opened = await request(worker, { type: 'APP_OPEN', requestId: 'open-old-return' });
-            expect(opened).toMatchObject({ type: 'LIFECYCLE_RESPONSE', success: false,
-                error: { code: 'E_OPEN_FAILED', diagnostic: { code: 'APP_INVALID_INSTANCE', path: 'initialize' } },
-                appCleanup: { protocol: 'app-lifecycle-v3', instanceId: appInstanceId, state: 'completed', issues: [] } });
-        } finally { await worker.terminate(); }
-    });
-
-    it('runs a factory without injecting any framework persistence port', async () => {
-        const { worker, init, appInstanceId } = await launch(`
-            export default {
-                appLifecycleSupport: 'app-lifecycle-v3', toolAuthoringProtocol: 'view-type-tools-v9',
-                app_name: 'no_storage',
-                initialize(context) {
-                    if ('persistence' in context) throw Error('UNEXPECTED_STATE_PORT');
-                    context.defineViewTypes([]);
-                    context.publishFrame(() => ({ views: [] }));
-                    return;
-                }
-            }
-        `, undefined, undefined, { customFlag: true });
-        try {
-            expect(init).toMatchObject({ type: 'INIT_RESPONSE', success: true, appInstanceId });
-            expect(init).not.toHaveProperty('persistence');
-            for (const type of ['APP_OPEN', 'APP_STOP', 'APP_CLOSE']) {
-                const response = await request(worker, { type, requestId: type });
-                expect(response).toMatchObject({ type: 'LIFECYCLE_RESPONSE', success: true });
-                expect(response).not.toHaveProperty('persistence');
-                if (type === 'APP_CLOSE') expect(response.appCleanup.state).toBe('completed');
-            }
-        } finally { await worker.terminate(); }
-    });
-
-    it.each([
-        ['missing', `export default { ${lifecycleMarkers} app_name: 'missing_authoring', initialize() {} };`],
-        ['retired v2', `export default { ${lifecycleMarkers} toolAuthoringProtocol: 'view-type-tools-v2', app_name: 'old_authoring', initialize() {} };`],
-        ['retired v8', `export default { ${lifecycleMarkers} toolAuthoringProtocol: 'view-type-tools-v8', app_name: 'old_authoring', initialize() { throw Error('must not initialize'); } };`],
-        ['retired v3', `export default { ${lifecycleMarkers} toolAuthoringProtocol: 'view-type-tools-v3', app_name: 'old_authoring', initialize() {} };`],
-        ['wrong value', `export default { ${lifecycleMarkers} toolAuthoringProtocol: 'view-local-tools-v2', app_name: 'wrong_authoring', initialize() {} };`],
-        ['accessor', `const factory = { ${lifecycleMarkers} app_name: 'accessor_authoring', initialize() {} }; Object.defineProperty(factory, 'toolAuthoringProtocol', { get() { throw new Error('authoring accessor invoked'); } }); export default factory;`],
-    ])('rejects %s tool authoring protocol before factory initialization', async (_name, source) => {
-        const { worker, init } = await launch(source);
-        try {
-            expect(init).toMatchObject({ type: 'ERROR_RESPONSE', success: false,
-                error: { code: 'APP_AUTHORING_PROTOCOL_UNSUPPORTED' } });
-        } finally {
-            await worker.terminate();
-        }
-    });
-
-    it.each([
-        { mode: 'no publish', publish: '', ok: false },
-        { mode: 'empty healthy Frame', publish: 'context.publishFrame(() => ({views:[]}));', ok: true },
-        { mode: 'final degraded', publish: 'context.publishFrame(() => ({views:[]})); context.publishFrame(() => { throw Error("bad frame"); });', ok: false },
-        { mode: 'repaired before OPEN', publish: 'context.publishFrame(() => { throw Error("bad frame"); }); context.publishFrame(() => ({views:[]}));', ok: true },
-    ])('requires a healthy final Frame: $mode', async ({publish, ok}) => {
-        const { worker, init, appInstanceId } = await launch(`
-            export default { ${managedMarkers} app_name: 'initial_frame',
-                initialize(context) {
-                    context.appLifecycle.register({close() {}});
-                    ${publish}
-                } };
-        `);
-        try {
-            expect(init.success).toBe(true);
-            const opened = await request(worker, { type: 'APP_OPEN', requestId: 'open' });
-            expect(opened.success).toBe(ok);
-            if (ok) expect(opened.publication).toMatchObject({ instanceId: appInstanceId, sourceEpoch: 1 });
-            else expect(opened).not.toHaveProperty('publication');
-            expect(await request(worker, { type: 'APP_CLOSE', requestId: 'close' })).toMatchObject({
-                success: true, appCleanup: { state: 'completed' },
+it.each(['initialize', 'open'] as const)('a real Worker %s reply cannot revive the owner when close starts in its delivery', async phase => {
+    const app = await fixture.app(`
+        import { writeFileSync } from 'node:fs';
+        export default { ${markers} app_name: 'factory', initialize(context) {
+            context.appLifecycle.register({ close() { writeFileSync(new URL('./cleanup', import.meta.url), 'closed'); } });
+            context.defineViewTypes([]);
+            context.publishFrame(() => ({ views: [] }));
+        } };
+    `);
+    const requests: AppExecutionRequest[] = [];
+    const backend: AppExecutionBackend = {
+        start(launch, deliver) {
+            const actual = fixture.nodeWorkerBackend.start(launch, event => {
+                deliver(event);
+                if (event.kind === 'reply' && requests.some(request => request.kind === phase && request.id === event.id))
+                    host.beginClose();
             });
-        } finally { await worker.terminate(); }
-    });
-
-    it.each([undefined, { projectPath: '/fixture/project', stateDir: '/fixture/state' }])(
-        'passes the Host launchConfig to the managed factory as supplied (%j)', async config => {
-        const { worker, init, appInstanceId } = await launch(`
-            export default {
-                appLifecycleSupport: 'app-lifecycle-v3',
-                toolAuthoringProtocol: 'view-type-tools-v9',
-                app_name: 'managed',
-                async initialize(context) {
-                    if (JSON.stringify(context.launchConfig) !== ${JSON.stringify(JSON.stringify(config))}) throw new Error('WRONG_LAUNCH_CONFIG');
-                    if (context.projectionLimits.maxViews !== ${DEFAULT_PROJECTION_LIMITS.maxViews}) throw new Error('WRONG_PROJECTION_LIMITS');
-                    if (Object.hasOwn(globalThis, '__AOTUI_APP_CONFIG__')) throw new Error('GLOBAL_CONFIG_FALLBACK_PRESENT');
-                    if (!context.publishFrame(() => ({ views: [] })).ok) throw Error('EMPTY_PROJECTION_NOT_PREPARED');
-                    return;
-                },
+            return {
+                send(request) { requests.push(request); actual.send(request); },
+                terminate() { return actual.terminate(); },
             };
-        `, undefined, 'managed', config);
-        try {
-            expect(init).toMatchObject({
-                type: 'INIT_RESPONSE', success: true, appInstanceId,
-                projectionLimits: DEFAULT_PROJECTION_LIMITS,
-                appLifecycle: { protocol: 'app-lifecycle-v3', instanceId: appInstanceId },
-            });
-            expect(init).not.toHaveProperty('persistence');
-            const opened = await request(worker, { type: 'APP_OPEN', requestId: 'open' });
-            expect(opened).toMatchObject({ type: 'LIFECYCLE_RESPONSE', success: true });
-            const closed = await request(worker, { type: 'APP_CLOSE', requestId: 'close' });
-            expect(closed).toMatchObject({
-                type: 'LIFECYCLE_RESPONSE', success: true,
-                appCleanup: { protocol: 'app-lifecycle-v3', instanceId: appInstanceId, state: 'completed' },
-            });
-            expect(closed).not.toHaveProperty('persistence');
-        } finally {
-            await worker.terminate();
-        }
-    });
+        },
+    };
+    const host = new fixture.AppWorkerHost({ ...identity, installationId: 'fixture', name: 'factory',
+        appModulePath: app.modulePath, backend });
+    try {
+        await expect(host.start()).rejects.toMatchObject({ code: 'APP_STOPPED' });
+        await expect(host.preview()).resolves.toMatchObject({ status: 'rejected', issue: { code: 'APP_STOPPED' } });
+        expect(requests.filter(request => request.kind === 'open')).toHaveLength(phase === 'open' ? 1 : 0);
+        await expect(host.beginClose().completion).resolves.toMatchObject({
+            resourcesReleased: true, appCleanup: [{ status: phase === 'open' ? 'completed' : 'not-required' }],
+        });
+        const cleanup = readFile(join(app.folder, 'cleanup'), 'utf8');
+        if (phase === 'open') await expect(cleanup).resolves.toBe('closed');
+        else await expect(cleanup).rejects.toHaveProperty('code', 'ENOENT');
+    } finally { await host.beginClose().completion; }
 });

@@ -4,14 +4,18 @@
  * Tests the DesktopManager:
  * - Desktop creation and close ownership
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { createDesktopId, type IDesktop } from '@aotui/runtime';
+import { AppCatalog } from '../src/app-distribution/app-catalog.js';
 import { DesktopManager } from '../src/core/desktop-manager.js';
 
 describe('DesktopManager', () => {
     let desktopManager: DesktopManager;
+    let appCatalog: AppCatalog;
 
     beforeEach(async () => {
-        desktopManager = new DesktopManager();
+        appCatalog = new AppCatalog();
+        desktopManager = new DesktopManager({ appCatalog });
         await desktopManager.initialize({ appEntries: [] });
     });
     afterEach(async () => { await desktopManager.getKernel().beginClose().completion; });
@@ -42,5 +46,35 @@ describe('DesktopManager', () => {
         expect(desktopManager.getDesktop(desktop.id)).toBeNull();
         const next = await desktopManager.createDesktop(desktop.id);
         expect(next).not.toBe(desktop);
+    });
+
+    it.each([false, true])('keeps a same-ID replacement when assembly returns late (failed: %s)', async installFails => {
+        const id = createDesktopId('dt_late_assembly');
+        const entered = Promise.withResolvers<IDesktop>();
+        const resumeInstall = Promise.withResolvers<void>();
+        const installError = new Error('catalog installation failed');
+        vi.spyOn(appCatalog, 'installAll').mockImplementationOnce(async desktop => {
+            entered.resolve(desktop);
+            await resumeInstall.promise;
+            if (installFails) throw installError;
+            return [];
+        });
+
+        const opening = desktopManager.createDesktop(id);
+        try {
+            const original = await entered.promise;
+            expect(await original.beginClose().completion).toMatchObject({ resourcesReleased: true });
+            const replacement = await desktopManager.createDesktop(id);
+            expect(replacement).not.toBe(original);
+
+            resumeInstall.resolve();
+            if (installFails) await expect(opening).rejects.toBe(installError);
+            else await expect(opening).rejects.toMatchObject({ code: 'DESKTOP_DISPOSED' });
+            expect(desktopManager.getDesktop(id)).toBe(replacement);
+            expect(replacement.isClosing).toBe(false);
+        } finally {
+            resumeInstall.resolve();
+            await opening.catch(() => {});
+        }
     });
 });

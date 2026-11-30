@@ -883,20 +883,15 @@
             "numericKeyObj": {
               "0": "zero-key-val"
             }
-          },
-          "continuity": [
-            1,
-            1,
-            0
-          ]
+          }
         },
         {
           "viewId": "editor",
           "viewInstanceId": "m:1",
           "id": "tasks",
           "scope": "public",
-          "refType": "Task",
-          "array": true,
+          "refType": "TaskList",
+          "itemType": "Task",
           "valueSchema": {
             "type": "array",
             "items": {
@@ -925,11 +920,6 @@
               "id": "t2",
               "done": true
             }
-          ],
-          "continuity": [
-            1,
-            1,
-            1
           ]
         },
         {
@@ -962,11 +952,6 @@
               "id": "p1",
               "done": false
             }
-          ],
-          "continuity": [
-            1,
-            1,
-            1
           ]
         },
         {
@@ -989,12 +974,7 @@
           },
           "value": {
             "token": "s3cr3t"
-          },
-          "continuity": [
-            1,
-            0,
-            0
-          ]
+          }
         },
         {
           "viewId": "editor",
@@ -1005,12 +985,7 @@
           "valueSchema": {
             "type": "string"
           },
-          "value": "not-in-grant",
-          "continuity": [
-            1,
-            1,
-            1
-          ]
+          "value": "not-in-grant"
         }
       ],
       "visibleRefs": [
@@ -1037,6 +1012,63 @@
       ]
     },
     "cases": [
+      {
+        "name": "nominal_root_is_not_item_type",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "item": {
+              "x-aotui-ref-kind": "Task",
+              "x-aotui-ref-value": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "required": [
+            "item"
+          ]
+        },
+        "receiverViewId": "editor",
+        "receiverViewInstanceId": "m:1",
+        "input": {
+          "item": "$ref.app.editor.tasks"
+        },
+        "expected": {
+          "status": "rejected",
+          "code": "REF_TYPE_MISMATCH",
+          "path": "$.item"
+        }
+      },
+      {
+        "name": "nominal_item_is_not_root_type",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "item": {
+              "x-aotui-ref-kind": "TaskList",
+              "x-aotui-ref-value": {
+                "type": "object"
+              }
+            }
+          },
+          "required": [
+            "item"
+          ]
+        },
+        "receiverViewId": "editor",
+        "receiverViewInstanceId": "m:1",
+        "input": {
+          "item": "$ref.app.editor.tasks[0]"
+        },
+        "expected": {
+          "status": "rejected",
+          "code": "REF_TYPE_MISMATCH",
+          "path": "$.item"
+        }
+      },
       {
         "name": "ordinary_non_ref_scalars_and_json_schema_ref_object_untouched",
         "schema": {
@@ -1604,7 +1636,7 @@
               }
             },
             "allTasks": {
-              "x-aotui-ref-kind": "Task",
+              "x-aotui-ref-kind": "TaskList",
               "x-aotui-ref-value": {
                 "type": "array",
                 "items": {

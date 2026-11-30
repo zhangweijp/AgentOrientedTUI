@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { createDesktopId, createRuntime } from '@aotui/runtime';
+import { createDesktopId, createRuntime, readAppManifest } from '@aotui/runtime';
 
 const execute = promisify(execFile);
 const appDir = fileURLToPath(new URL('../', import.meta.url));
@@ -67,40 +67,39 @@ fi
 exec ${shellQuote(sqlite)} "$@"
 `, { mode: 0o700 });
 
-    const desktop = await runtime.createDesktop(createDesktopId('sqlite'));
-    const installationId = await desktop.registerPendingApp({
-        installationId: 'sqlite_work_items', localPath: appDir,
+    const desktop = await runtime.createDesktop({ id: createDesktopId('sqlite') });
+    const { metadata, modulePath } = await readAppManifest(appDir);
+    const installationId = metadata.app_name;
+    desktop.registerApp({
+        installationId, name: metadata.app_name, modulePath,
         config: { databasePath: db, sqliteExecutable: executable, AOTUI_DATA_DIR: join(dir, 'app-data') },
     });
     const app = await desktop.openApp(installationId);
     assert.equal(app.appId, 'sqlite_work_items');
-    const turns = new Map();
-    const client = { readReceipt: app.readReceipt, invoke: (request, timeoutMs) => {
-        const turn = turns.get(request.observationId);
-        assert.ok(turn, 'Expected an adopted test turn');
-        return turn.invoke(app.appId, request, timeoutMs);
-    } };
+    const client = { readReceipt: app.readReceipt, invoke: ({ turn, ...request }, timeoutMs) =>
+        turn.invoke(request, timeoutMs === undefined ? undefined : { timeoutMs }) };
     let sequence = 0;
 
     async function observe() {
         const result = await app.observe();
-        assert.equal(result.status, 'prepared', JSON.stringify(result));
-        const adopted = desktop.adoptTurn({ apps: [{ candidate: result.candidate }] });
-        assert.equal(adopted.status, 'adopted', JSON.stringify(adopted));
-        const { observation } = result.candidate;
-        turns.set(observation.observationId, adopted.turn);
-        return observation;
+        assert.equal(result.status, 'observed', JSON.stringify(result));
+        const { snapshot } = result;
+        try {
+            const adopted = desktop.adoptTurn({ apps: [{ snapshot, viewIds: snapshot.views.map(view => view.id),
+                toolIds: snapshot.tools.map(tool => tool.id), refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })),
+                closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id) }] });
+            assert.equal(adopted.status, 'adopted', JSON.stringify(adopted));
+            assert.deepEqual(adopted.cleanupIssues, []);
+            return { snapshot, turn: adopted.turn };
+        } finally { assert.deepEqual(snapshot.release(), []); }
     }
-    function request(observation, name, input = {}) {
-        const tool = observation.tools.find(tool => tool.name === name);
+    function request({ snapshot, turn }, name, input = {}) {
+        const tool = snapshot.tools.find(tool => tool.name === name);
         assert.ok(tool, `No observed Tool for ${name}`);
-        const view = observation.views.find(view => view.type === tool.viewType);
-        assert.ok(view, `No observed View for ${name}`);
-        return { invocationId: `call-${++sequence}`, observationId: observation.observationId,
-            toolId: tool.id, input: input };
+        return { turn, kind: 'tool', appId: app.appId, invocationId: `call-${++sequence}`, toolId: tool.id, input };
     }
 
-    async function startHeldRead(observation, ignoreTerminate = true) {
+    async function startHeldRead(frame, ignoreTerminate = true) {
         await writeFile(gate, ignoreTerminate ? 'hold\n' : 'cancel\n');
         lock = spawn(sqlite, ['-batch', '-bail', '-init', devNull, db], { stdio: ['pipe', 'pipe', 'inherit'] });
         lockClosed = new Promise(resolve => lock.once('close', resolve));
@@ -115,7 +114,7 @@ exec ${shellQuote(sqlite)} "$@"
             });
             lock.stdin.write('BEGIN EXCLUSIVE;\n.print locked\n');
         });
-        const pending = client.invoke(request(observation, 'refresh'), 100);
+        const pending = client.invoke(request(frame, 'refresh'), 100);
         ownedPid = await waitFor(async () => {
             if (!(await readFile(started, 'utf8').catch(error => {
                 if (error.code !== 'ENOENT') throw error;
@@ -133,8 +132,9 @@ exec ${shellQuote(sqlite)} "$@"
         if (output.endsWith(']')) return JSON.parse(output);
     }
 
-    const call = (observation, name, input) => client.invoke(request(observation, name, input));
-    return { client, runtime, observe, request, call, sql, commands, executable, startHeldRead, heldReadResult, unlock };
+    const call = (frame, name, input) => client.invoke(request(frame, name, input));
+    const closeDetail = ({ turn }) => turn.invoke({ kind: 'closeView', appId: app.appId, viewId: 'detail', invocationId: `call-${++sequence}` });
+    return { client, runtime, observe, request, call, closeDetail, sql, commands, executable, startHeldRead, heldReadResult, unlock };
 }
 
 async function waitFor(check) {
@@ -152,26 +152,25 @@ function alive(pid) {
     catch (error) { if (error.code === 'ESRCH') return false; throw error; }
 }
 
-function outcome(result) {
-    assert.equal(result.kind, 'receipt', JSON.stringify(result));
-    return result.receipt.outcome;
+function business(result) {
+    assert.equal(result.status, 'completed', JSON.stringify(result));
+    assert.equal(result.admitted, true);
+    return result.result;
 }
 function success(result, data) {
-    const end = outcome(result);
-    assert.equal(end.status, 'succeeded', JSON.stringify(end));
-    assert.deepEqual(JSON.parse(JSON.stringify(end.value)), data === undefined ? { success: true } : { success: true, data });
+    assert.deepEqual(JSON.parse(JSON.stringify(business(result))), data === undefined ? { success: true } : { success: true, data });
 }
-function toolError(result, status, code) {
-    const end = outcome(result);
-    assert.equal(end.status, status, JSON.stringify(end));
-    assert.equal(end.details?.result.error.code, code);
-    assert.equal(Object.hasOwn(end, 'effects'), false);
-    assert.equal(Object.hasOwn(end.details.result, 'effects'), false);
-    return end;
+function toolError(result, code) {
+    const value = business(result);
+    assert.equal(value.success, false, JSON.stringify(value));
+    assert.equal(value.error.code, code);
+    assert.equal(Object.hasOwn(result, 'effects'), false);
+    assert.equal(Object.hasOwn(value, 'effects'), false);
+    return value.error;
 }
-const view = (observation, id) => observation.views.find(view => view.id === id);
-const body = (observation, id) => view(observation, id)?.content?.value;
-const toolNames = observation => observation.tools.map(tool => tool.name).sort();
+const view = ({ snapshot }, id) => snapshot.views.find(view => view.id === id);
+const body = (frame, id) => view(frame, id)?.body;
+const toolNames = ({ snapshot }) => snapshot.tools.map(tool => tool.name).sort();
 const updates = async fixture => (await fixture.commands()).filter(([kind]) => kind === 'UPDATE').length;
 const currentItem = "SELECT status, revision FROM work_items WHERE id = 101;";
 
@@ -186,14 +185,16 @@ test('real Worker opens, conditionally writes, recovers a failed refresh, and cl
     success(await f.call(frame, 'open_item', { item: '$ref.sqlite_work_items.items.items[0]' }));
     frame = await f.observe();
     const detailInstance = view(frame, 'detail').viewInstanceId;
-    assert.deepEqual(toolNames(frame), ['close_item', 'open_item', 'refresh', 'set_status']);
+    assert.deepEqual(toolNames(frame), ['open_item', 'refresh', 'set_status']);
     assert.match(body(frame, 'detail'), /\(private current: WorkItem\) · open · revision 0/);
     assert.match(body(frame, 'detail'), /Check the public App and Host examples/);
 
-    const wrongItem = toolError(await f.call(frame, 'set_status', { item: '$ref.sqlite_work_items.items.items[1]', status: 'done' }), 'failed', 'WORK_ITEM_NOT_SELECTED');
-    assert.match(wrongItem.details.result.error.message, /current detail View/);
+    const wrongItem = toolError(await f.call(frame, 'set_status', { item: '$ref.sqlite_work_items.items.items[1]', status: 'done' }), 'WORK_ITEM_NOT_SELECTED');
+    assert.match(wrongItem.message, /current detail View/);
     const invalid = await f.call(frame, 'set_status', { item: '$ref.sqlite_work_items.detail.current', status: "done'; SELECT 1; --" });
-    assert.equal(outcome(invalid).status, 'rejected');
+    assert.equal(invalid.status, 'rejected');
+    assert.equal(invalid.admitted, false);
+    assert.equal(invalid.issue.code, 'TOOL_INVALID_ARGS');
     assert.equal(await updates(f), 0);
 
     const old = f.request(frame, 'set_status', { item: '$ref.sqlite_work_items.detail.current', status: 'done' });
@@ -202,13 +203,13 @@ test('real Worker opens, conditionally writes, recovers a failed refresh, and cl
     assert.equal(await updates(f), 1);
     frame = await f.observe();
     assert.equal(view(frame, 'detail').viewInstanceId, detailInstance);
-    assert.equal(frame.views.filter(view => view.id === 'detail').length, 1);
+    assert.equal(frame.snapshot.views.filter(view => view.id === 'detail').length, 1);
     assert.match(body(frame, 'detail'), /done · revision 1/);
-    assert.equal((await f.client.invoke({ ...old, invocationId: 'unseen-old-observation' })).code, 'TURN_NOT_ACTIVE');
+    assert.equal((await f.client.invoke({ ...old, invocationId: 'unseen-old-turn' })).issue.code, 'TURN_NOT_ACTIVE');
 
     await f.sql("UPDATE work_items SET status = 'open', revision = revision + 1 WHERE id = 101;");
-    const stale = toolError(await f.call(frame, 'set_status', { item: '$ref.sqlite_work_items.detail.current', status: 'done' }), 'failed', 'VERSION_CONFLICT');
-    assert.match(stale.details.result.error.message, /Refresh/);
+    const stale = toolError(await f.call(frame, 'set_status', { item: '$ref.sqlite_work_items.detail.current', status: 'done' }), 'VERSION_CONFLICT');
+    assert.match(stale.message, /Refresh/);
     assert.deepEqual(await f.sql(currentItem), [{ status: 'open', revision: 2 }]);
     assert.equal(await updates(f), 2);
     success(await f.call(frame, 'refresh'));
@@ -225,11 +226,11 @@ test('real Worker opens, conditionally writes, recovers a failed refresh, and cl
     assert.deepEqual(await f.sql(currentItem), [{ status: 'done', revision: 3 }]);
     assert.deepEqual(await f.sql('SELECT length(body) AS length FROM work_items WHERE id = 101;'), [{ length: 70_000 }]);
     frame = await f.observe();
-    assert.deepEqual(frame.refs, []);
-    assert.deepEqual(toolNames(frame), ['close_item', 'refresh']);
+    assert.deepEqual(frame.snapshot.refs, []);
+    assert.deepEqual(toolNames(frame), ['refresh']);
     assert.match(body(frame, 'items'), /SQLITE_OUTPUT_LIMIT.*Use refresh/);
     assert.equal(body(frame, 'detail'), 'Detail unavailable. Use refresh to read it again.');
-    assert.deepEqual(await f.client.readReceipt({ observationId: write.observationId, invocationId: write.invocationId }), written);
+    assert.deepEqual(await f.client.readReceipt(write.invocationId), written);
     assert.equal(await updates(f), 3);
 
     await f.sql("DROP TRIGGER enlarge_detail; UPDATE work_items SET body = 'Repaired body' WHERE id = 101;");
@@ -239,7 +240,12 @@ test('real Worker opens, conditionally writes, recovers a failed refresh, and cl
     frame = await f.observe();
     assert.equal(view(frame, 'detail').viewInstanceId, detailInstance);
     assert.match(body(frame, 'detail'), /Repaired body/);
-    success(await f.call(frame, 'close_item'));
+    assert.equal(view(frame, 'detail').canClose, true);
+    success(await f.closeDetail(frame));
+    const closedAgain = await f.closeDetail(frame);
+    assert.equal(closedAgain.status, 'rejected');
+    assert.equal(closedAgain.admitted, true);
+    assert.equal(closedAgain.issue.code, 'VIEW_INSTANCE_REVOKED');
     frame = await f.observe();
     assert.equal(view(frame, 'detail'), undefined);
     assert.deepEqual(toolNames(frame), ['open_item', 'refresh']);
@@ -264,17 +270,17 @@ test('reports the SQLite changes when a real trigger skips the selected update',
         { id: 102, title: 'Changed by trigger', status: 'open', revision: 1 },
     ];
     assert.deepEqual(await f.sql(rowsSql), rows);
-    const partial = toolError(result, 'failed', 'SQLITE_WRITE_PARTIAL');
-    assert.match(partial.details.result.error.message, /recorded row changes.*Use refresh/);
+    const partial = toolError(result, 'SQLITE_WRITE_PARTIAL');
+    assert.match(partial.message, /recorded row changes.*Use refresh/);
     assert.equal(await updates(f), 1);
 
     const diagnostic = await f.observe();
-    assert.deepEqual(diagnostic.refs, []);
-    assert.deepEqual(toolNames(diagnostic), ['close_item', 'refresh']);
+    assert.deepEqual(diagnostic.snapshot.refs, []);
+    assert.deepEqual(toolNames(diagnostic), ['refresh']);
     assert.match(body(diagnostic, 'items'), /SQLITE_WRITE_PARTIAL.*Use refresh/);
     assert.doesNotMatch(body(diagnostic, 'items'), /Review SDK guide|Prepare release notes/);
     assert.equal(body(diagnostic, 'detail'), 'Detail unavailable. Use refresh to read it again.');
-    assert.deepEqual(await f.client.readReceipt({ observationId: write.observationId, invocationId: write.invocationId }), result);
+    assert.deepEqual(await f.client.readReceipt(write.invocationId), result);
     assert.equal(await updates(f), 1);
 
     success(await f.call(diagnostic, 'refresh'));
@@ -293,7 +299,7 @@ test('real SQLite start failure leaves the row unchanged and stderr overflow rep
     const frame = await f.observe();
     await rename(f.executable, f.executable + '.held');
     const input = { item: '$ref.sqlite_work_items.detail.current', status: 'done' };
-    toolError(await f.call(frame, 'set_status', input), 'failed', 'SQLITE_START_FAILED');
+    toolError(await f.call(frame, 'set_status', input), 'SQLITE_START_FAILED');
     assert.equal(await updates(f), 0);
     assert.deepEqual(await f.sql(currentItem), [{ status: 'open', revision: 0 }]);
     await rename(f.executable + '.held', f.executable);
@@ -303,15 +309,15 @@ test('real SQLite start failure leaves the row unchanged and stderr overflow rep
         BEGIN SELECT RAISE(FAIL, '${'x'.repeat(70_000)}'); END;`);
     const uncertain = f.request(frame, 'set_status', input);
     const unconfirmed = await f.client.invoke(uncertain);
-    const reported = toolError(unconfirmed, 'failed', 'SQLITE_OUTPUT_LIMIT');
-    assert.match(reported.details.result.error.message, /write effect is unknown.*Use refresh/);
+    const reported = toolError(unconfirmed, 'SQLITE_OUTPUT_LIMIT');
+    assert.match(reported.message, /write effect is unknown.*Use refresh/);
     assert.deepEqual(await f.sql(currentItem), [{ status: 'done', revision: 1 }]);
     const recovery = await f.observe();
-    assert.deepEqual(recovery.refs, []);
-    assert.deepEqual(toolNames(recovery), ['close_item', 'refresh']);
+    assert.deepEqual(recovery.snapshot.refs, []);
+    assert.deepEqual(toolNames(recovery), ['refresh']);
     assert.equal(body(recovery, 'detail'), 'Detail unavailable. Use refresh to read it again.');
     assert.match(body(recovery, 'items'), /SQLITE_WRITE_UNCONFIRMED/);
-    assert.deepEqual(await f.client.readReceipt({ observationId: uncertain.observationId, invocationId: uncertain.invocationId }), unconfirmed);
+    assert.deepEqual(await f.client.readReceipt(uncertain.invocationId), unconfirmed);
     success(await f.call(recovery, 'refresh'));
     assert.equal(await updates(f), 1);
     assert.match(body(await f.observe(), 'detail'), /done · revision 1/);
@@ -323,8 +329,8 @@ test('normal shutdown cancels a real SQLite command and confirms App cleanup', {
     const report = await f.runtime.beginClose().completion;
     assert.equal(alive(pid), false);
     assert.equal(report.ok, true, JSON.stringify(report));
-    assert.equal(report.appCleanup.completedApps, 1);
-    assert.equal(report.workers.report.total, 0);
+    assert.deepEqual(report.appCleanup.map(cleanup => cleanup.status), ['completed']);
+    assert.equal(report.resourcesReleased, true);
     await pending;
 });
 
@@ -334,8 +340,9 @@ for (const force of [false, true]) {
             const f = await fixture(t, force ? 1_500 : 5_000);
             const { pending, pid } = await f.startHeldRead(await f.observe());
             const timedOut = await pending;
-            assert.equal(timedOut.kind, 'unavailable');
-            assert.equal(timedOut.code, 'INVOCATION_WAIT_TIMEOUT');
+            assert.equal(timedOut.status, 'pending');
+            assert.equal(timedOut.admitted, true);
+            assert.deepEqual(await f.client.readReceipt(timedOut.invocationId), timedOut);
             const close = f.runtime.beginClose();
             const waiting = await close.wait({ timeoutMs: 100 });
             assert.equal(waiting.status, 'deadline');
@@ -343,12 +350,27 @@ for (const force of [false, true]) {
             assert.equal(alive(pid), true);
             if (!force) await f.unlock();
             const report = await close.completion;
-            assert.equal(report.resourcesReleased, true, JSON.stringify(report));
-            assert.equal(report.workers.report.total, 0);
             if (force) {
-                assert.equal(report.hasFailures, true);
-                assert.equal(report.appCleanup.completedApps, 0);
-                assert.ok(report.failures.some(sample => sample.codes.includes('APP_CLOSE_DEADLINE_EXCEEDED')));
+                assert.equal(report.state, 'settled');
+                assert.equal(report.resourcesReleased, false, JSON.stringify(report));
+                assert.equal(report.ok, false);
+                assert.deepEqual(report.appCleanup.map(cleanup => cleanup.status), ['pending']);
+                assert.ok(report.failures.some(issue => issue.code === 'APP_CLOSE_DEADLINE_EXCEEDED'));
+                await waitFor(() => {
+                    try { f.runtime.getDesktop(createDesktopId('sqlite')); }
+                    catch (error) {
+                        assert.equal(error.code, 'DESKTOP_NOT_FOUND');
+                        return true;
+                    }
+                });
+                assert.equal(alive(pid), true);
+                const released = await f.runtime.beginClose().completion;
+                assert.equal(released.resourcesReleased, true, JSON.stringify(released));
+                assert.equal(released.ok, false);
+                assert.deepEqual(released.appCleanup.map(cleanup => cleanup.status), ['unknown']);
+                assert.deepEqual(released.unresolvedInvocations.map(item => item.status), ['unknown']);
+                assert.ok(released.failures.some(issue => issue.code === 'APP_CLOSE_DEADLINE_EXCEEDED'));
+                assert.strictEqual(close.inspect(), report);
                 assert.equal(await f.heldReadResult(), undefined);
                 await f.unlock();
                 const rows = await waitFor(f.heldReadResult);
@@ -356,7 +378,8 @@ for (const force of [false, true]) {
                 t.diagnostic('The held SQLite query produced its result after Worker exit.');
             } else {
                 assert.equal(report.ok, true, JSON.stringify(report));
-                assert.equal(report.appCleanup.completedApps, 1);
+                assert.equal(report.resourcesReleased, true);
+                assert.deepEqual(report.appCleanup.map(cleanup => cleanup.status), ['completed']);
                 assert.equal(alive(pid), false);
             }
         });

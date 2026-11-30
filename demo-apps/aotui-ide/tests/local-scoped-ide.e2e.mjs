@@ -22,7 +22,7 @@ function start(extra = [], nodeArgs = []) {
         stdio: ['pipe', 'pipe', 'pipe'],
     });
     const record = { pid: child.pid, extra, events: [], logs: [] }; facts.processes.push(record);
-    let ended = false, sequence = 0;
+    let ended = false, sequence = 0, active;
     child.stderr.on('data', chunk => record.logs.push(String(chunk)));
     createInterface({ input: child.stdout }).on('line', line => {
         if (line.startsWith('AOTUI_IDE ')) record.events.push(JSON.parse(line.slice(10)));
@@ -50,27 +50,39 @@ function start(extra = [], nodeArgs = []) {
         const deadline = Date.now() + 15000;
         for (;;) {
             const result = await send({ op: 'observe' });
-            if (result.status === 'observed' && result.observation.views.some(view => view.id === viewId) && condition(result.observation)) {
-                assert.equal((await send({ op: 'adopt', observationId: result.observation.observationId })).status, 'adopted');
-                return result.observation;
-            }
-            if (result.status === 'observed') await send({ op: 'release', observationId: result.observation.observationId });
-            if (Date.now() >= deadline) throw new Error('Observation barrier: ' + JSON.stringify(result));
+            if (result.status === 'observed' && result.snapshot.views.some(view => view.id === viewId) && condition(result.snapshot))
+                return result.snapshot;
+            if (result.status === 'observed') await release(result.snapshot);
+            if (Date.now() >= deadline) throw new Error('Snapshot barrier: ' + JSON.stringify(result));
             await new Promise(resolve => setTimeout(resolve, 20));
         }
     }
-    async function call(observation, name, input) {
-        assert.equal((await send({ op: 'adopt', observationId: observation.observationId })).status, 'adopted');
-        const tool = observation.tools.find(tool => tool.name === name);
+    async function release(snapshot) {
+        const reply = active?.snapshotId === snapshot.id
+            ? await send({ op: 'releaseTurn', turn: active.turn })
+            : await send({ op: 'releaseSample', snapshotId: snapshot.id });
+        if (active?.snapshotId === snapshot.id) active = undefined;
+        assert.deepEqual(reply.cleanupIssues, []);
+    }
+    async function call(snapshot, name, input) {
+        if (active?.snapshotId !== snapshot.id) {
+            const result = await send({ op: 'adopt', snapshotId: snapshot.id, viewIds: snapshot.views.map(view => view.id),
+                toolIds: snapshot.tools.map(tool => tool.id), refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })),
+                closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id) });
+            assert.equal(result.status, 'adopted', JSON.stringify(result));
+            assert.deepEqual(result.cleanupIssues, []);
+            active = { snapshotId: snapshot.id, turn: result.turn };
+        }
+        const tool = snapshot.tools.find(tool => tool.name === name);
         assert.ok(tool, name);
-        const receiver = observation.views.find(view => view.type === tool.viewType);
+        const receiver = snapshot.views.find(view => view.toolIds.includes(tool.id));
         assert.ok(receiver, 'Expected a View for ' + name);
         const invocationId = 'local-' + sequence;
-        const request = { op: 'invoke', invocationId, observationId: observation.observationId, toolId: tool.id,
+        const request = { op: 'invoke', kind: 'tool', invocationId, turn: active.turn, toolId: tool.id,
             ...(tool.multiplicity === 'multiple' ? { viewId: receiver.id } : {}), input };
         const result = await send(request);
-        assert.equal(result.kind, 'receipt', JSON.stringify(result));
-        assert.equal(result.receipt.outcome.status, 'succeeded', JSON.stringify(result));
+        assert.equal(result.status, 'completed', JSON.stringify(result));
+        assert.equal(result.result.success, true, JSON.stringify(result));
         return { invocationId, result, request };
     }
     async function close(how = 'eof', expectedCode = 0) {
@@ -85,7 +97,7 @@ function start(extra = [], nodeArgs = []) {
         assert.throws(() => process.kill(child.pid, 0), { code: 'ESRCH' });
         return closed.report;
     }
-    const control = { child, record, done, wait, send, observe, call, close }; children.push(control); return control;
+    const control = { child, record, done, wait, send, observe, release, call, close }; children.push(control); return control;
 }
 
 async function test(name, action) {
@@ -96,7 +108,7 @@ try {
     await test('piped commands queue before readiness and explicit exit awaits cleanup', async () => {
         const app = start(['--session', 'batch']);
         app.child.stdin.end('{"op":"views"}\n{"op":"exit"}\n');
-        const ready = await app.wait(event => event.event === 'ready', 'batch ready'); assert.ok(ready.observation);
+        const ready = await app.wait(event => event.event === 'ready', 'batch ready'); assert.ok(ready.snapshot);
         const result = await app.wait(event => event.event === 'result', 'queued result');
         assert.ok(result.value.some(view => view.viewId === 'workspace'));
         const closed = await app.wait(event => event.event === 'closed', 'batch close');
@@ -109,10 +121,10 @@ try {
         const started = app.record.events.find(event => event.event === 'starting');
         assert.equal(started.runtimeModule, pathToFileURL(await fs.realpath(path.join(consumer, 'node_modules/@aotui/runtime/dist/index.js'))).href);
         assert.equal(started.ideModule, pathToFileURL(await fs.realpath(path.join(consumer, 'node_modules/@agentina/aotui-ide/dist/index.js'))).href);
-        assert.equal(ready.observation.tools.some(tool => tool.name === 'write_file'), false);
-        await app.call(ready.observation, 'multi_open_file', { filePaths: [file] });
-        await app.send({ op: 'release', observationId: ready.observation.observationId });
-        const opened = await app.observe('workspace', observation => observation.views.some(view => view.content?.value.includes(file)));
+        assert.equal(ready.snapshot.tools.some(tool => tool.name === 'write_file'), false);
+        await app.call(ready.snapshot, 'multi_open_file', { filePaths: [file] });
+        await app.release(ready.snapshot);
+        const opened = await app.observe('workspace', snapshot => snapshot.views.some(view => view.body.includes(file)));
         assert.equal(opened.tools.filter(tool => tool.name === 'write_file').length, 1);
         const views = await app.send({ op: 'views' });
         for (let i = 0; i < 20; i++) assert.deepEqual(await app.send({ op: 'views' }), views);
@@ -122,32 +134,31 @@ try {
         assert.equal(await fs.readFile(file, 'utf8'), 'export const answer = 2;\n');
         const writtenVersion = (await fs.stat(file, { bigint: true })).mtimeNs;
         const receipt = await app.send(written.request);
-        assert.equal(receipt.kind, 'receipt'); assert.deepEqual(receipt.receipt, written.result.receipt);
+        assert.equal(receipt.status, 'completed'); assert.deepEqual(receipt, written.result);
         assert.equal((await fs.stat(file, { bigint: true })).mtimeNs, writtenVersion, 'receipt replay does not repeat the write');
-        await app.send({ op: 'release', observationId: opened.observationId });
-        await app.send({ op: 'release', observationId: writable.observationId });
+        await app.release(opened);
+        await app.release(writable);
         const view = fileView.viewId;
-        const detail = await app.observe(view, observation => observation.views.some(view => view.content?.value.includes('answer = 2')));
+        const detail = await app.observe(view, snapshot => snapshot.views.some(view => view.body.includes('answer = 2')));
         const hovered = await app.call(detail, 'lsp_hover', { line: 1, character: 15 });
-        assert.equal(hovered.result.receipt.outcome.value.data.view_id, view);
-        assert.equal(hovered.result.receipt.outcome.value.data.value, undefined);
-        const hoverView = await app.observe(view, observation => observation.views.some(v => v.content?.value.includes('### hover')));
-        const hoverJson = hoverView.views.find(page => page.id === view).content.value.split('### hover\n')[1].match(/```[^\n]*\n([\s\S]*?)\n```/);
+        assert.equal(hovered.result.result.data.view_id, view);
+        assert.equal(hovered.result.result.data.value, undefined);
+        const hoverView = await app.observe(view, snapshot => snapshot.views.some(v => v.body.includes('### hover')));
+        const hoverJson = hoverView.views.find(page => page.id === view).body.split('### hover\n')[1].match(/```[^\n]*\n([\s\S]*?)\n```/);
         assert.ok(JSON.parse(hoverJson[1]).value);
-        await app.send({ op: 'release', observationId: hoverView.observationId });
+        await app.release(hoverView);
         const report = await app.close();
-        assert.equal(report.appCleanup.managedApps, 1); assert.equal(report.appCleanup.completedApps, 1);
-        assert.equal(report.appCleanup.failedApps, 0);
+        assert.deepEqual(report.appCleanup.map(cleanup => cleanup.status), ['completed']);
     });
     await test('same explicit data and session restore active files; a different session is isolated', async () => {
         const restored = start();
         const ready = await restored.wait(event => event.event === 'ready', 'restore ready');
-        assert.ok(ready.observation.views.some(view => view.content?.value.includes(file)));
+        assert.ok(ready.snapshot.views.some(view => view.body.includes(file)));
         const views = await restored.send({ op: 'views' }); assert.ok(views.some(view => view.viewType === 'FileDetail'));
         await restored.close('SIGINT');
         const isolated = start(['--session', 'separate']);
         const isolatedReady = await isolated.wait(event => event.event === 'ready', 'isolated ready');
-        assert.equal(isolatedReady.observation.views.some(view => view.content?.value.includes(file)), false);
+        assert.equal(isolatedReady.snapshot.views.some(view => view.body.includes(file)), false);
         await isolated.close('exit');
     });
     await test('pending initialization waits and Workspace text cannot impersonate a Root failure', async () => {
@@ -175,9 +186,9 @@ if (!isMainThread) {
             assert.equal(app.record.events.some(event => ['ready', 'error'].includes(event.event)), false);
             await fs.writeFile(gate, 'release');
             const ready = await app.wait(event => event.event === 'ready', 'pending initialization completes');
-            const root = ready.observation.views.find(view => view.id === 'root'), workspace = ready.observation.views.find(view => view.id === 'workspace');
-            assert.ok(root); assert.ok(workspace); assert.match(workspace.content.value, /^Initialization failed: IDE_FAKE$/m);
-            assert.doesNotMatch(root.content.value, /Initialization failed:/);
+            const root = ready.snapshot.views.find(view => view.id === 'root'), workspace = ready.snapshot.views.find(view => view.id === 'workspace');
+            assert.ok(root); assert.ok(workspace); assert.match(workspace.body, /^Initialization failed: IDE_FAKE$/m);
+            assert.doesNotMatch(root.body, /Initialization failed:/);
             assert.equal(app.record.events.some(event => event.event === 'error'), false);
             await app.close();
         } finally { await fs.writeFile(gate, 'release'); await fs.unlink(markerFile); }
@@ -242,7 +253,7 @@ if (!isMainThread) {
         await fs.writeFile(gate, 'release');
         await app.wait(event => event.event === 'error', 'startup error retained');
         const closed = await app.wait(event => event.event === 'closed', 'failed startup cleanup');
-        assert.equal(closed.report.state, 'settled'); assert.equal(closed.report.workers.report.total, 0);
+        assert.equal(closed.report.state, 'settled'); assert.equal(closed.report.resourcesReleased, true);
         assert.equal((await app.done).code, 1);
         assert.equal(app.record.events.some(event => event.event === 'ready'), false);
     });
@@ -261,17 +272,17 @@ if (!isMainThread) {
 }\n`);
         const app = start(['--session', 'denied'], ['--import', pathToFileURL(preload).href]);
         const ready = await app.wait(event => event.event === 'ready', 'fault ready');
-        await app.call(ready.observation, 'multi_open_file', { filePaths: [file] });
-        await app.send({ op: 'release', observationId: ready.observation.observationId });
-        const workspace = await app.observe('workspace', observation => observation.views.some(view => view.content?.value.includes(file)));
-        await app.send({ op: 'release', observationId: workspace.observationId });
+        await app.call(ready.snapshot, 'multi_open_file', { filePaths: [file] });
+        await app.release(ready.snapshot);
+        const workspace = await app.observe('workspace', snapshot => snapshot.views.some(view => view.body.includes(file)));
+        await app.release(workspace);
         const fileView = (await app.send({ op: 'views' })).find(view => view.viewType === 'FileDetail' && view.viewName === 'File: ' + file); assert.ok(fileView);
         const detail = await app.observe(fileView.viewId);
         await app.call(detail, 'lsp_hover', { line: 1, character: 15 });
         app.child.stdin.end();
         const closed = await app.wait(event => event.event === 'closed', 'failed close');
         assert.equal(closed.report.ok, false); assert.equal(closed.report.resourcesReleased, true);
-        assert.ok(closed.report.appCleanup.failedApps > 0);
+        assert.ok(closed.report.appCleanup.some(cleanup => cleanup.status === 'failed'));
         assert.equal((await app.done).code, 1);
         const groups = [...new Set(app.record.logs.join('\n').match(/LOCAL_GROUP_DENIED -\d+/g))].map(value => Number(value.split(' ')[1]));
         assert.ok(groups.length > 0, 'fault ran in the actual Worker');

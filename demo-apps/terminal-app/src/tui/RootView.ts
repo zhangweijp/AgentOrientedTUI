@@ -22,9 +22,9 @@ The project path and current terminals. new_terminal_and_send_command requires a
 
 The session's working directory, command history, execution status and visible output.
 
-- send_command_to_exist_terminal requires a live, idle view_id and a command. If the terminal is busy, wait for it to finish.
+- send_command_to_exist_terminal requires a live, idle view_id and a command. After changing directories, observe the Terminal again before sending another command.
 - load_more_output requires a live view_id and a positive integer tail_lines. It expands the selected terminal's visible output.
-- close_terminal closes the selected terminal and terminates its active command.
+- Closing the Terminal View terminates its active command.
 
 The TerminalConsole lists session names. Select a live Terminal using its XML view_id. The project path sets the initial working directory and limits the built-in cd command. Shell commands run with the Host's operating-system permissions.
 `;

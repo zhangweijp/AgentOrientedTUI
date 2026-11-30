@@ -11,11 +11,9 @@ type Success = Readonly<{ success: true; data?: JsonObject; error?: never }>;
 type Failure = Readonly<{ success: false; error: ToolError; data?: JsonObject }>;
 /** A short application receipt. */
 export type ToolResult = Success | Failure;
-/** The same result shape at the bounded JSON transport boundary. */
-export type ToolResultData = ToolResult;
 
 /** Validate a result after the existing boundary has captured it as bounded JSON. */
-export function isToolResultData(value: unknown): value is ToolResultData {
+export function isToolResultData(value: unknown): value is ToolResult {
     const object = (input: unknown): input is Readonly<Record<string, unknown>> =>
         input !== null && typeof input === 'object' && !Array.isArray(input);
     if (!object(value) || Object.keys(value).some(key => !['success', 'data', 'error'].includes(key)) ||

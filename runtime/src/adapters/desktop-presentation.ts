@@ -1,8 +1,7 @@
-import { copyWireJson } from '@aotui/core';
+import { copyWireJson, SnapshotDataError } from '@aotui/core';
 import { RAW_TOOL_ARGUMENT_LIMITS, parseRefAddress } from '@aotui/core/host';
-import type { AppInvocation, InteractionIssue, JsonValue, Observation, ObservationWindowSelection } from '@aotui/core';
+import type { AppID, AppSnapshot, Invocation, Issue, JsonObject, JsonValue, RefDescriptor, TurnSelection } from '@aotui/core';
 import type { AppDiscoveryInfo } from '../spi/runtime/kernel.interface.js';
-import type { AppWindows } from '../spi/runtime/windows.js';
 import { DESKTOP_TOOL_NAMES, projectNativeToolNames } from './public-tool-name.js';
 import { DEFAULT_AOTUI_SYSTEM_INSTRUCTION } from './system-instruction.js';
 import { ModelToolSchemaError, projectNativeToolSchema, type PresentedRef } from './tool-projection.js';
@@ -11,34 +10,28 @@ import { buildViewMessageMarkup, collapsedWindowText, escapeXmlText, assertXmlTe
 export type ViewPresentation = { kind: 'body' } | { kind: 'omitted' } | { kind: 'hint'; text?: string } |
     { kind: 'collapsed'; note?: string };
 export type DesktopCapability = keyof typeof DESKTOP_TOOL_NAMES;
-export interface PresentedAppWindows extends AppWindows {
-    readonly expanded: boolean;
-    readonly views: readonly (AppWindows['views'][number] & { readonly expanded: boolean })[];
-}
+
 interface CatalogEntry {
-    app: AppDiscoveryInfo;
-    windows?: PresentedAppWindows;
-    note?: string;
-    issue?: InteractionIssue;
+    readonly app: AppDiscoveryInfo;
+    readonly expanded?: boolean;
+    readonly note?: string;
+    readonly issue?: Issue;
 }
+
 export interface CloseViewRoute {
-    readonly appId: string;
-    readonly instanceId: string;
-    readonly observationId: string;
+    readonly appId: AppID;
     readonly viewId: string;
-    readonly viewInstanceId: string;
 }
+
 export interface NativeTool {
     readonly name: string;
     readonly description: string;
-    readonly inputSchema: Readonly<Record<string, JsonValue>>;
+    readonly inputSchema: JsonObject;
     readonly route?: {
-        readonly appId: string;
-        readonly instanceId: string;
-        readonly observationId: string;
+        readonly appId: AppID;
         readonly toolId: string;
         readonly multiplicity: 'single' | 'multiple';
-        readonly businessSchema: NativeTool['inputSchema'];
+        readonly businessSchema: JsonObject;
     };
 }
 
@@ -50,194 +43,178 @@ export const inspectRefSchema = {
     },
 } as const satisfies NativeTool['inputSchema'];
 
-const status = ({ app, windows }: CatalogEntry) => app.status === 'running' && windows?.expanded === false ? 'collapsed' : app.status;
+const instanceKey = (appId: AppID, instanceId: string) => JSON.stringify([appId, instanceId]);
 
 export function projectDesktop(input: {
-    apps: readonly { observation: Observation; windows?: ReadonlyMap<string, ViewPresentation>; closeMounts?: ReadonlySet<string> }[];
+    apps: readonly { snapshot: AppSnapshot; layout?: ReadonlyMap<string, ViewPresentation> }[];
     catalog: readonly CatalogEntry[];
     capabilities: readonly DesktopCapability[];
     includeInstruction?: boolean;
     compact?: boolean;
-    strict?: boolean; // Provider mode does not alter standard input.
     requiredCapabilities?: readonly DesktopCapability[];
-    checkTool?: (name: string, schema: NativeTool['inputSchema'], source?: Observation['source']) => InteractionIssue | undefined;
+    checkTool?: (name: string, schema: NativeTool['inputSchema'], source?: PresentedRef['source']) => Issue | undefined;
     desktopSuffix?: string;
     emptyCatalogText?: string;
 }) {
-    const byApp = new Map(input.apps.map(projection => [projection.observation.source.appId, projection]));
-    const entries: CatalogEntry[] = input.catalog.map(entry => {
-        const { app, windows } = entry;
-        if (!windows) return entry;
-        if (windows.appId !== app.appId || windows.instanceId !== app.appInstanceId)
-            return { app, ...(entry.issue ? { issue: entry.issue } : {}) };
-        const captured = byApp.get(windows.appId);
-        if (captured?.observation.source.instanceId !== windows.instanceId) return entry;
-        const mounts = new Set(captured.observation.views.map(view => view.viewInstanceId));
-        return { ...entry, windows: { ...windows, views: windows.views.map(view => mounts.has(view.viewInstanceId)
-            ? { ...view, expanded: captured.windows?.get(view.viewInstanceId)?.kind !== 'collapsed' } : view) } };
+    const running = new Map(input.catalog.flatMap(entry => entry.app.status === 'running'
+        ? [[instanceKey(entry.app.appId, entry.app.instanceId), entry] as const] : []));
+    const samples = input.apps.flatMap(source => {
+        const { appId, instanceId } = source.snapshot;
+        const entry = running.get(instanceKey(appId, instanceId));
+        return entry ? [{ ...source, entry }] : [];
     });
-    const catalog = new Map<string, CatalogEntry>(entries.flatMap(entry =>
-        entry.app.appId ? [[entry.app.appId, entry]] : []));
-    // Do not let a catalog Map's last entry select a winner for contradictory live instances.
-    const runningInstances = new Set(entries.filter(({ app }) => app.status === 'running' && (!app.run || app.run.phase === 'opened'))
-        .map(({ app }) => JSON.stringify([app.appId, app.appInstanceId])));
-    const observed = input.apps.filter(({ observation: { source } }) =>
-        runningInstances.has(JSON.stringify([source.appId, source.instanceId])));
-    // Closing is an independent action granted by the original observation.
-    // Current window inventory decides which pages are listed, never their activation.
-    const closeCandidates: CloseViewRoute[] = observed.flatMap(({ observation, closeMounts }) => {
-        const { observationId, source: { appId, instanceId } } = observation;
-        const windows = catalog.get(appId)?.windows;
-        if (!windows || !windows.expanded || windows.instanceId !== instanceId) return [];
-        return observation.views.filter(view => view.canClose && (!closeMounts || closeMounts.has(view.viewInstanceId)) && windows.views.some(listed =>
-            listed.viewId === view.id && listed.viewInstanceId === view.viewInstanceId))
-            .map(view => ({ appId, instanceId, observationId, viewId: view.id, viewInstanceId: view.viewInstanceId }));
-    });
-    const blocked = new Set<string>();
-    const issues: { observationId: string; appId: string; issue: InteractionIssue & { readonly toolId?: string } }[] = [];
-    const names = projectNativeToolNames(observed.map(({ observation }) => observation));
-    const active = observed.flatMap(({ observation, windows }, index) => {
+    const names = projectNativeToolNames(samples.map(({ snapshot }) => snapshot));
+    const issues: { snapshotId: string; appId: AppID; issue: Issue & { readonly toolId?: string } }[] = [];
+    const business: NativeTool[] = [];
+    let hasCollision = false;
+    const plans = samples.flatMap(({ snapshot, layout, entry }, index) => {
+        const { appId, instanceId, id: snapshotId } = snapshot;
         const named = names[index]!;
-        const { observationId, source: { appId } } = observation;
         if (named.status === 'rejected') {
-            issues.push({ observationId, appId, issue: named.issue });
-            blocked.add(appId);
+            issues.push({ snapshotId, appId, issue: named.issue });
+            hasCollision = true;
             return [];
         }
-        if (input.compact || catalog.get(appId)?.windows?.expanded === false) return [];
-        const views = observation.views.map(view => ({
-            view, presentation: windows?.get(view.viewInstanceId) ?? { kind: 'body' } as const,
+        if (entry.expanded === false) return [];
+        const pages = snapshot.views.map(view => ({
+            view, presentation: layout?.get(view.viewInstanceId) ?? { kind: 'body' } as const,
         }));
-        // Report every failing name even when another Tool also fails compilation.
-        for (const issue of named.excluded) issues.push({ observationId, appId, issue });
-        const bodies = views.filter(({ presentation }) => presentation.kind === 'body').map(({ view }) => view);
-        const refs = observation.refs.filter(ref => bodies.some(view => view.viewInstanceId === ref.viewInstanceId && view.id === ref.viewId));
-        return [{ observation, views, bodies, refs, named: named.tools }];
-    });
-
-    const business: NativeTool[] = [];
-    for (const { observation, bodies, named } of active) {
-        const { observationId, source } = observation;
-        const { appId, instanceId } = source;
-        for (const [name, tool] of named) {
-            if (!bodies.some(view => view.type === tool.viewType &&
-                (!tool.eligibleViewIds || tool.eligibleViewIds.includes(view.id)))) continue;
-            let issue: InteractionIssue | undefined;
+        const bodies = input.compact ? [] : pages.filter(({ presentation }) => presentation.kind === 'body').map(({ view }) => view);
+        const bodyIds = new Set(bodies.map(view => view.id));
+        const enabledTools = new Set(bodies.flatMap(view => view.toolIds));
+        const refs = snapshot.refs.filter(ref => bodyIds.has(ref.viewId));
+        const toolIds: string[] = [];
+        const source = { appId, instanceId };
+        for (const issue of named.excluded) {
+            if (enabledTools.has(issue.toolId)) issues.push({ snapshotId, appId, issue });
+        }
+        for (const [name, tool] of named.tools) {
+            if (!enabledTools.has(tool.id)) continue;
+            let issue: Issue | undefined;
             try {
                 const inputSchema = projectNativeToolSchema(tool);
                 issue = input.checkTool?.(name, inputSchema, source);
-                if (!issue) business.push({ name, description: tool.description + '\nApp ID ' + appId +
-                    ', view_type ' + tool.viewType + ' (' + tool.multiplicity + ').', inputSchema,
-                    route: { appId, instanceId, observationId, toolId: tool.id, multiplicity: tool.multiplicity, businessSchema: tool.inputSchema } });
+                if (!issue) {
+                    business.push({ name, description: tool.description + '\nApp ID ' + appId +
+                        ', view_type ' + tool.viewType + ' (' + tool.multiplicity + ').', inputSchema,
+                        route: { appId, toolId: tool.id, multiplicity: tool.multiplicity, businessSchema: tool.inputSchema } });
+                    toolIds.push(tool.id);
+                }
             } catch (error) {
                 if (!(error instanceof ModelToolSchemaError)) throw error;
                 issue = { code: error.code, message: name + ': ' + error.message, path: error.path };
             }
-            if (issue) {
-                issues.push({ observationId, appId, issue: { ...issue, toolId: tool.id } });
-            }
+            if (issue) issues.push({ snapshotId, appId, issue: { ...issue, toolId: tool.id } });
         }
-    }
-    const refs: PresentedRef[] = active
-        .flatMap(({ observation, refs }) => refs.map(ref => ({ source: observation.source, ref })));
+        return [{ snapshot, source, appName: entry.app.name, pages, bodyIds, refs, toolIds }];
+    });
 
-    const systemIssues: { name: string; issue: InteractionIssue; required: boolean }[] = [];
+    const refs: PresentedRef[] = plans.flatMap(plan => plan.refs.map(ref => ({ source: plan.source, ref })));
+    const closeCandidates = plans.flatMap(({ snapshot, pages }) => pages.filter(({ view }) => view.canClose)
+        .map(({ view }): CloseViewRoute => ({ appId: snapshot.appId, viewId: view.id })));
+    const pageActions = plans.flatMap(({ pages }) => pages.filter(({ view }) => !view.static));
+    const controls = {
+        hasRefs: refs.length > 0,
+        hasCloses: closeCandidates.length > 0,
+        hasExpandedView: pageActions.some(({ presentation }) => presentation.kind !== 'collapsed'),
+        hasCollapsedView: pageActions.some(({ presentation }) => presentation.kind === 'collapsed'),
+    };
+    const systemIssues: { name: string; issue: Issue; required: boolean }[] = [];
     const tools = [...business];
     const capabilities = new Set(input.capabilities);
-    if (capabilities.size || entries.length || observed.length) { capabilities.add('open'); capabilities.add('close'); }
+    if (capabilities.size || input.catalog.length || samples.length) { capabilities.add('open'); capabilities.add('close'); }
     const required = new Set<DesktopCapability>(['open', 'close', ...input.requiredCapabilities ?? []]);
-    const allowedCloses = closeCandidates.filter(route => !blocked.has(route.appId));
-    for (const tool of systemTools(entries, [...capabilities], refs.length > 0, allowedCloses.length > 0)) {
+    const requiredNames = new Set<string>([...required].map(key => DESKTOP_TOOL_NAMES[key]));
+    for (const tool of systemTools(input.catalog, capabilities, controls)) {
         const issue = input.checkTool?.(tool.name, tool.inputSchema);
-        if (issue) systemIssues.push({ name: tool.name, issue, required: [...required].some(key => DESKTOP_TOOL_NAMES[key] === tool.name) });
+        if (issue) systemIssues.push({ name: tool.name, issue, required: requiredNames.has(tool.name) });
         else tools.push(tool);
     }
     const offered = new Set(tools.map(({ name }) => name));
-    const closeRoutes = offered.has(DESKTOP_TOOL_NAMES.closeView) ? allowedCloses : [];
-    const appSelections = observed.flatMap(({ observation }) => {
-        const { observationId, source: { appId } } = observation;
-        const body = active.find(item => item.observation === observation);
-        const activeViews = !body ? [] : body.bodies.map(view => ({
-            viewId: view.id, viewInstanceId: view.viewInstanceId,
-        }));
-        const closeViews = closeRoutes.filter(route => route.observationId === observationId && route.appId === appId)
-            .map(({ viewId, viewInstanceId }) => ({ viewId, viewInstanceId }));
-        const windows: ObservationWindowSelection = { activeViews, closeViews };
-        const toolIds = business.flatMap(({ route }) =>
-            route?.appId === appId && route.observationId === observationId ? [route.toolId] : []);
-        return activeViews.length || closeViews.length ? [{ observationId, appId, windows, toolIds }] : [];
-    });
-    const views = [];
-    for (const { observation, views: pages, refs } of active) {
-        const { source: { appId } } = observation;
-        const appName = catalog.get(appId)?.app.name ?? appId;
-        for (const { view, presentation } of pages) {
-            if (presentation.kind === 'omitted') continue;
-            const { id: viewId, viewInstanceId, region } = view;
-            const markup = presentation.kind === 'body' ? view.content.value :
-                presentation.kind === 'collapsed' ? collapsedWindowText(presentation.note ?? '') :
-                    presentation.text ?? 'This View is open. Its body is omitted this turn for the model context budget.';
-            const content = buildViewMessageMarkup({ appId, appName, viewId, viewType: view.type, region, markup,
-                refs: refs.filter(ref => ref.viewId === viewId && ref.viewInstanceId === viewInstanceId) });
-            views.push({ appId, viewId, viewInstanceId, region, content, kind: presentation.kind });
-        }
-    }
+    const action = (key: DesktopCapability) => offered.has(DESKTOP_TOOL_NAMES[key]);
+    const closeRoutes = action('closeView') ? closeCandidates : [];
+    const selection: TurnSelection = { apps: plans.flatMap(({ snapshot, bodyIds, refs, toolIds, pages }) => {
+        const closeViewIds = action('closeView') ? pages.filter(({ view }) => view.canClose).map(({ view }) => view.id) : [];
+        if (!bodyIds.size && !closeViewIds.length) return [];
+        return [{
+            snapshot, viewIds: [...bodyIds], toolIds, closeViewIds,
+            refs: refs.map(({ viewId, refId, consumers }) => ({
+                viewId, refId, ...(consumers === undefined ? {} : { consumers }),
+            })),
+        }];
+    }) };
 
-    const directory = entries.map((entry, index) => {
-        const { app, windows, note } = entry;
-        const appStatus = status(entry);
-        const diagnostics = [...(entry.issue ? [entry.issue] : []),
+    const views = input.compact ? [] : plans.flatMap(({ source, appName, pages, refs }) => {
+        const refsByPage = new Map<string, RefDescriptor[]>();
+        for (const ref of refs) {
+            const list = refsByPage.get(ref.viewId);
+            if (list) list.push(ref);
+            else refsByPage.set(ref.viewId, [ref]);
+        }
+        return pages.flatMap(({ view, presentation }) => {
+            if (presentation.kind === 'omitted') return [];
+            const { id: viewId, viewInstanceId } = view;
+            const markup = presentation.kind === 'body' ? view.body
+                : presentation.kind === 'collapsed' ? collapsedWindowText(presentation.note ?? '')
+                : presentation.text ?? 'This View is open. Its body is omitted this turn for the model context budget.';
+            const refHints = refsByPage.get(viewId);
+            const content = buildViewMessageMarkup({ appId: source.appId, appName, viewId, viewType: view.type, markup,
+                ...(refHints === undefined ? {} : { refs: refHints }) });
+            return [{
+                appId: source.appId, viewId, viewInstanceId, content, kind: presentation.kind,
+                ...(view.static && presentation.kind === 'body' ? { static: true as const } : {}),
+            }];
+        });
+    });
+
+    const plansByInstance = new Map(plans.map(plan => [instanceKey(plan.source.appId, plan.source.instanceId), plan]));
+    const directory = input.catalog.map(({ app, expanded, note, issue }, index) => {
+        const plan = app.status === 'running' ? plansByInstance.get(instanceKey(app.appId, app.instanceId)) : undefined;
+        const appCollapsed = app.status === 'running' && expanded === false;
+        const diagnostic = issue ?? app.issue;
+        const diagnostics = [...(diagnostic ? [diagnostic] : []),
             ...issues.filter(item => item.appId === app.appId).map(item => item.issue)];
         const esc = (value: string, field: string) => {
             const path = '$.catalog[' + index + '].' + field;
             assertXmlText(value, path, app.appId);
             return escapeXmlText(value, path);
         };
-        const action = (key: DesktopCapability) => offered.has(DESKTOP_TOOL_NAMES[key]);
-        const owns = !!app.appId && !!app.appInstanceId;
-        const appActions: readonly DesktopCapability[] = owns
-            ? app.run && app.run.phase !== 'opened' ? ['close'] : appStatus === 'running' ? ['collapse', 'close'] :
-                appStatus === 'collapsed' ? ['expand', 'close'] : ['close']
-            : appStatus === 'running' || appStatus === 'collapsed' ? [] : ['open'];
+        const appActions: readonly DesktopCapability[] = app.status === 'registered' ? ['open'] :
+            app.status === 'running' ? [appCollapsed ? 'expand' : 'collapse', 'close'] : ['close'];
         const actions = appActions.filter(action).join(', ');
         return [
             `${index + 1}. ${esc(app.name, 'name')}`, `    - installation_id: ${esc(app.installationId, 'installationId')}`,
             ...(app.appId ? [`    - app_id: ${esc(app.appId, 'appId')}`] : []),
-            `    - Status: ${app.run && app.run.phase !== 'opened' ? app.run.phase + ' (owner retained)' : { pending: 'available (not started)', closed: 'not launched', running: 'running', collapsed: 'minimized' }[appStatus]}`,
-            ...(app.run ? [
-                '    - Runtime: ' + app.run.phase + '; ' + app.run.execution.resource + '/' + app.run.execution.channel +
-                    '; projection ' + app.run.projection.health + '; resources ' + (app.run.resourcesReleased ? 'released' : 'held'),
-                ...(app.run.availability.status === 'unavailable' ? ['    - Availability: ' +
-                    esc(diagnosticXmlText(app.run.availability.issue.code + ': ' + app.run.availability.issue.message), 'run.availability.issue')] : []),
-            ] : []),
+            `    - Status: ${app.status}${appCollapsed ? ' (minimized)' : ''}`,
             ...(actions ? [`    - Actions: ${actions}`] : []),
-            ...(appStatus === 'collapsed' && !input.compact ? ['    - ' + esc(collapsedWindowText(note ?? ''), 'note')] : []),
+            ...(appCollapsed && !input.compact ? ['    - ' + esc(collapsedWindowText(note ?? ''), 'note')] : []),
             ...(!input.compact ? [`    - What it is: ${esc(app.whatItIs || app.description || 'Not provided', app.whatItIs ? 'whatItIs' : 'description')}`,
                 `    - When to use: ${esc(app.whenToUse || 'Not provided', 'whenToUse')}`] : []),
-            ...diagnostics.map((issue, i) => `    - Semantic status: ${esc(diagnosticXmlText(issue.code), 'issues[' + i + '].code')}: ${esc(diagnosticXmlText(issue.message), 'issues[' + i + '].message')}${issue.path ? ` (at ${esc(diagnosticXmlText(issue.path), 'issues[' + i + '].path')})` : ''}${'toolId' in issue && typeof issue.toolId === 'string' ? ' [Tool ' + esc(diagnosticXmlText(issue.toolId), 'issues[' + i + '].toolId') + ']' : ''}`),
-            ...(appStatus === 'running' ? (windows?.views ?? []).map(view => {
-                const actions = [view.expanded ? 'open' : 'collapsed', ...(view.expanded && action('collapseView') ? ['collapse'] : []),
-                    ...(!view.expanded && action('expandView') ? ['expand'] : []), ...(closeRoutes.some(route => route.appId === app.appId && route.instanceId === app.appInstanceId &&
-                    route.viewId === view.viewId && route.viewInstanceId === view.viewInstanceId) ? ['close'] : [])];
-                return `    - view_id: ${esc(view.viewId, 'views[' + view.viewInstanceId + '].viewId')} [${actions[0]}${actions.length > 1 ? '; ' + actions.slice(1).join(', ') : ''}]`;
-            }) : []),
+            ...diagnostics.map((item, i) => `    - Semantic status: ${esc(diagnosticXmlText(item.code), 'issues[' + i + '].code')}: ${esc(diagnosticXmlText(item.message), 'issues[' + i + '].message')}${item.path ? ` (at ${esc(diagnosticXmlText(item.path), 'issues[' + i + '].path')})` : ''}${'toolId' in item && typeof item.toolId === 'string' ? ' [Tool ' + esc(diagnosticXmlText(item.toolId), 'issues[' + i + '].toolId') + ']' : ''}`),
+            ...(plan?.pages ?? []).map(({ view, presentation }, viewIndex) => {
+                const folded = presentation.kind === 'collapsed';
+                const viewActions = [];
+                if (!view.static && action(folded ? 'expandView' : 'collapseView')) viewActions.push(folded ? 'expand' : 'collapse');
+                if (view.canClose && action('closeView')) viewActions.push('close');
+                return `    - view_id: ${esc(view.id, 'views[' + viewIndex + '].id')} [${folded ? 'collapsed' : 'open'}${viewActions.length ? '; ' + viewActions.join(', ') : ''}]`;
+            }),
         ].join('\n');
     });
     const desktop = '<desktop>\n\n## Installed TUI Applications\n' +
         (directory.length ? directory.join('\n') : escapeXmlText(input.emptyCatalogText ?? '- No applications installed.', '$.emptyCatalogText')) +
         (input.desktopSuffix === undefined ? '' : escapeXmlText(input.desktopSuffix, '$.desktopSuffix')) + '\n\n</desktop>';
     return { views, desktop, instruction: input.compact || input.includeInstruction === false ? undefined : DEFAULT_AOTUI_SYSTEM_INSTRUCTION,
-        appSelections, closeRoutes, tools, issues, systemIssues, refs,
-        status: blocked.size || systemIssues.some(issue => issue.required) ? 'rejected' as const : 'ready' as const };
+        selection, closeRoutes, tools, issues, systemIssues, refs,
+        status: hasCollision || systemIssues.some(issue => issue.required) ? 'rejected' as const : 'ready' as const };
 }
 
-function systemTools(catalog: readonly CatalogEntry[], capabilities: readonly DesktopCapability[], hasRefs: boolean, hasCloses: boolean): NativeTool[] {
-    const available = new Set(capabilities);
-    const has = (predicate: (entry: CatalogEntry) => boolean) => catalog.some(predicate);
-    const live = ({ app }: CatalogEntry) => !!app.appId && !!app.appInstanceId;
-    const running = (entry: CatalogEntry) => live(entry) && (!entry.app.run || entry.app.run.phase === 'opened') && status(entry) === 'running';
-    const viewExists = (predicate: (view: PresentedAppWindows['views'][number]) => boolean) =>
-        has(entry => running(entry) && (entry.windows?.views.some(predicate) ?? false));
+function systemTools(
+    catalog: readonly CatalogEntry[],
+    available: ReadonlySet<DesktopCapability>,
+    { hasRefs, hasCloses, hasExpandedView, hasCollapsedView }: {
+        hasRefs: boolean; hasCloses: boolean; hasExpandedView: boolean; hasCollapsedView: boolean;
+    },
+): NativeTool[] {
     const tools: NativeTool[] = [];
     const add = (action: DesktopCapability, description: string, properties: NativeTool['inputSchema'], required = Object.keys(properties)) => {
         if (available.has(action)) tools.push({ name: DESKTOP_TOOL_NAMES[action], description,
@@ -248,12 +225,12 @@ function systemTools(catalog: readonly CatalogEntry[], capabilities: readonly De
     const note = { type: 'string', description: 'Note to show in place of the content. Use an empty string for no note.' };
     add('open', 'Start an application using its installation_id from the Desktop.', { installation_id: { type: 'string' } });
     add('close', 'Close the current application selected by app_id.', app);
-    if (has(running)) add('collapse', 'Collapse an application. Keep an optional note in its place.',
-        { ...app, note }, ['app_id']);
-    if (has(entry => live(entry) && status(entry) === 'collapsed')) add('expand', 'Expand a collapsed application when the model budget allows it.', app);
-    if (viewExists(view => view.expanded)) add('collapseView', 'Collapse an open View and optionally leave a note.',
-        { ...view, note }, ['app_id', 'view_id']);
-    if (viewExists(view => !view.expanded)) add('expandView', 'Expand a collapsed View when the model budget allows it.', view);
+    if (catalog.some(entry => entry.app.status === 'running' && entry.expanded !== false))
+        add('collapse', 'Collapse an application. Keep an optional note in its place.', { ...app, note }, ['app_id']);
+    if (catalog.some(entry => entry.app.status === 'running' && entry.expanded === false))
+        add('expand', 'Expand a collapsed application when the model budget allows it.', app);
+    if (hasExpandedView) add('collapseView', 'Collapse an open ordinary View and optionally leave a note.', { ...view, note }, ['app_id', 'view_id']);
+    if (hasCollapsedView) add('expandView', 'Expand a collapsed ordinary View when the model budget allows it.', view);
     if (hasCloses) add('closeView', 'Ask an independently closable View to close, including when collapsed.', view);
     if (hasRefs && available.has('inspectRef')) tools.push({ name: DESKTOP_TOOL_NAMES.inspectRef,
         description: 'Read a visible Ref’s declared schema or the original value of a public Ref.', inputSchema: inspectRefSchema });
@@ -263,37 +240,42 @@ function systemTools(catalog: readonly CatalogEntry[], capabilities: readonly De
 }
 
 export function routeNativeInvocation(tools: readonly NativeTool[], name: string, input: unknown, invocationId: string):
-    { status: 'ready'; invocation: AppInvocation & { appId: string; instanceId: string } } |
-    { status: 'rejected'; issue: InteractionIssue } {
+    { status: 'ready'; invocation: Extract<Invocation, { kind: 'tool' }> } | { status: 'rejected'; issue: Issue } {
     const reject = (code: string, message: string, path?: string) =>
         ({ status: 'rejected' as const, issue: { code, message, ...(path === undefined ? {} : { path }) } });
     const route = tools.find(tool => tool.name === name)?.route;
     if (!route) return reject('TOOL_UNAVAILABLE', 'This Tool was not published in the original request.');
-    if (input === null || typeof input !== 'object' || Array.isArray(input))
-        return reject('INVOCATION_INVALID', 'Tool input must be an object.');
-    const fields = Object.getOwnPropertyDescriptors(input);
-    const receiver = Object.hasOwn(fields, 'view_id') ? fields.view_id : undefined;
-    const viewId = receiver?.enumerable && Object.hasOwn(receiver, 'value') ? receiver.value : undefined;
-    if (route.multiplicity === 'multiple' && (typeof viewId !== 'string' || !viewId) ||
-        route.multiplicity === 'single' && receiver !== undefined)
-        return reject('TOOL_INVALID_ARGS', route.multiplicity === 'multiple'
-            ? 'Choose the receiving page with its string view_id ($.view_id).' : 'This single-instance tool takes no view_id ($.view_id).', '$.view_id');
-    delete fields.view_id;
-    const { appId, instanceId, observationId, toolId } = route;
-    return { status: 'ready', invocation: { appId, instanceId, observationId, toolId, invocationId,
-        ...(typeof viewId === 'string' ? { viewId } : {}), input: Object.defineProperties(Object.create(null), fields) } };
+    try {
+        if (input === null || typeof input !== 'object' || Array.isArray(input) ||
+            ![null, Object.prototype].includes(Object.getPrototypeOf(input)))
+            return reject('INVOCATION_INVALID', 'Tool input must be a plain object.');
+        const fields = Object.getOwnPropertyDescriptors(input);
+        const receiver = Object.hasOwn(fields, 'view_id') ? fields.view_id : undefined;
+        const viewId = receiver?.enumerable && Object.hasOwn(receiver, 'value') ? receiver.value : undefined;
+        if (route.multiplicity === 'multiple' && (typeof viewId !== 'string' || !viewId) ||
+            route.multiplicity === 'single' && receiver !== undefined)
+            return reject('TOOL_INVALID_ARGS', route.multiplicity === 'multiple'
+                ? 'Choose the receiving page with its string view_id ($.view_id).' : 'This single-instance tool takes no view_id ($.view_id).', '$.view_id');
+        delete fields.view_id;
+        const { appId, toolId } = route;
+        const captured = copyWireJson(Object.defineProperties(Object.create(null), fields), RAW_TOOL_ARGUMENT_LIMITS) as JsonObject;
+        return { status: 'ready', invocation: { kind: 'tool', appId, toolId, invocationId,
+            ...(typeof viewId === 'string' ? { viewId } : {}), input: captured } };
+    } catch (error) {
+        return error instanceof SnapshotDataError ? reject('INVOCATION_INVALID', error.message, error.path)
+            : reject('INVOCATION_INVALID', 'Expected bounded JSON Tool input.');
+    }
 }
-
 
 /** Capture exact system input from the selected fixed standard, before any Host action. */
 export function captureSystemInput(tool: Pick<NativeTool, 'inputSchema'>, input: unknown):
-    { status: 'ready'; value: Readonly<Record<string, JsonValue>> } | { status: 'rejected'; issue: InteractionIssue } {
-    const invalid = (path: string): {status: 'rejected'; issue: InteractionIssue} =>
+    { status: 'ready'; value: JsonObject } | { status: 'rejected'; issue: Issue } {
+    const invalid = (path: string): { status: 'rejected'; issue: Issue } =>
         ({ status: 'rejected', issue: { code: 'INVALID_SYSTEM_INPUT', path, message: 'Input does not match the original system Tool schema.' } });
     let value: JsonValue;
     try { value = copyWireJson(input, RAW_TOOL_ARGUMENT_LIMITS); } catch { return invalid('$'); }
     if (value === null || typeof value !== 'object' || Array.isArray(value)) return invalid('$');
-    const fields = value as Readonly<Record<string, JsonValue>>;
+    const fields = value as JsonObject;
     const properties = tool.inputSchema.properties as Readonly<Record<string, Record<string, JsonValue>>>;
     const required = tool.inputSchema.required as readonly string[];
     for (const name of required) if (!Object.hasOwn(fields, name)) return invalid('$.' + name);

@@ -94,9 +94,9 @@ export interface DrivenSourceContext {
     adopt?: () => void | Promise<void>;
     /** Request admission must preserve the tools supplied by this context. */
     preserveTools?: boolean;
-    /** Trial presentations from the captured observation, without adopting any. */
+    /** Evaluate layouts using the captured data before adopting a context. */
     fitModelBudget?: (measure: MeasureModelRequest, includeToolFeedback: boolean) => Promise<FittedModelRequest>;
-    /** This candidate only carries management tools and its required directory. */
+    /** Contains only management tools and their required directory. */
     managementOnly?: boolean;
     /** Captured executors that complete promptly on abort with their original result or receipt. */
     toolsSettlingOnAbort?: ReadonlySet<string>;
@@ -108,7 +108,7 @@ export interface DrivenSourceContext {
         budget?: ToolExecutionBudget,
         signal?: AbortSignal,
     ) => Promise<ToolResult | undefined>;
-    /** Releases this turn's retained observation after model and tool execution finish. */
+    /** Releases resources held by this context after model and tool execution finish. */
     release?: () => void | Promise<void>;
 }
 

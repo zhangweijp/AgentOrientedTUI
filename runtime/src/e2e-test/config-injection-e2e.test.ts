@@ -1,83 +1,65 @@
-import { expect, it } from 'vitest';
-import { APP_LIFECYCLE_PROTOCOL, VIEW_TYPE_TOOL_PROTOCOL } from '@aotui/core';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { adopt, authorSdk, hostedNodeFixture, invoke } from './__tests__/hosted-node-fixture.js';
 
-it.each(['direct', 'pending'].flatMap(method => ['missing', 'empty', 'configured'].map(kind => ({ method, kind }))))(
-    'captures $kind launch configuration at $method installation and receives it in the actual Worker', async ({ method, kind }) => {
-    const runtimeUrl = new URL('../../dist/index.js', import.meta.url);
-    const sdkUrl = new URL('../../../sdk/dist/index.js', import.meta.url).href;
-    const { createRuntime } = await import(runtimeUrl.href) as typeof import('../index.js');
-    const directory = await mkdtemp(join(tmpdir(), 'aotui-config-'));
-    const runtime = createRuntime();
-    try {
-        const path = join(directory, 'app.mjs');
-        await writeFile(path, `import { createApp, createView, defineViewType } from ${JSON.stringify(sdkUrl)};
-            let declarationConfig, declared, declarations = 0, initializations = 0;
-            export default createApp({ app_name: 'configuration',
-                viewTypes(config) {
-                    declarations++;
-                    declarationConfig = config;
-                    const missing = config === undefined;
-                    declared = defineViewType()({ name: missing ? 'Missing' : 'Provided', region: 'static', multiplicity: 'single',
-                        tools: { [missing ? 'missing_read' : 'provided_read']: {
-                            description: 'Read captured configuration', execute: ({ context }) => ({
-                                success: true, data: { body: context.body, declarations, initializations },
-                            }),
-                        } },
-                    });
-                    return [declared];
-                },
-                initialize(author, types) {
-                    initializations++;
-                    const { launchConfig, projectionLimits, publish: publishAuthorFrame } = author;
-                    if (types[0] !== declared || !Object.isFrozen(types) || !Object.is(launchConfig, declarationConfig)
-                        || Object.hasOwn(author, 'launchConfig') !== (launchConfig !== undefined)) throw Error('canonical capture mismatch');
-                    const body = launchConfig === undefined ? 'missing:' + projectionLimits.maxViews :
-                        (launchConfig.env?.E2E_TEST_VAR ?? 'empty') + ':' + projectionLimits.maxViews + ':' +
-                        Object.isFrozen(launchConfig) + ':' + (launchConfig.env === undefined || Object.isFrozen(launchConfig.env));
-                    const root = (() => { const handle = createView(types[0]); return { handle, frame: () => handle.frame({ body, context: { body } }) }; })();
-                    publishAuthorFrame(() => ([root]).map(page => page.frame()));
-                },
-            });
-        `);
-        await writeFile(join(directory, 'aoapp.json'), JSON.stringify({
-            app_name: 'configuration', version: '1.0.0', entry: { main: './app.mjs' },
-            toolAuthoringProtocol: VIEW_TYPE_TOOL_PROTOCOL, appLifecycleSupport: APP_LIFECYCLE_PROTOCOL,
-        }));
-        const desktop = await runtime.createDesktop();
-        const config = kind === 'missing' ? undefined : kind === 'empty' ? {} : { env: { E2E_TEST_VAR: 'confirmed' } };
-        const projectionLimits = { maxViews: 2 };
-        const starting = method === 'direct'
-            ? desktop.installDynamicWorkerApp(path, { name: 'configuration', ...(config === undefined ? {} : { config }), projectionLimits })
-            : desktop.registerPendingApp({ installationId: 'configuration', localPath: directory, ...(config === undefined ? {} : { config }), projectionLimits })
-                .then(id => desktop.openApp(id));
-        if (config?.env) config.env.E2E_TEST_VAR = 'late change';
-        projectionLimits.maxViews = 3;
-        const app = await starting;
-        const body = kind === 'missing' ? 'missing:2' : kind === 'empty' ? 'empty:2:true:true' : 'confirmed:2:true:true';
-        const viewId = kind === 'missing' ? 'Missing' : 'Provided';
-        const toolName = kind === 'missing' ? 'missing_read' : 'provided_read';
-        expect(await app.preview()).toMatchObject({ status: 'previewed', views: [{ id: viewId, content: { value: body } }] });
-        const initial = await app.observe();
-        expect(initial.status).toBe('prepared');
-        if (initial.status !== 'prepared') throw Error(initial.issue.code);
-        const observation = initial.candidate.observation;
-        expect(observation.tools.map(tool => tool.name)).toEqual([toolName]);
-        const adopted = desktop.adoptTurn({ apps: [{ candidate: initial.candidate }] });
-        expect(adopted.status).toBe('adopted');
-        if (adopted.status !== 'adopted') throw Error(adopted.issue.code);
+let fixture: Awaited<ReturnType<typeof hostedNodeFixture>>;
+beforeAll(async () => { fixture = await hostedNodeFixture(); });
+afterAll(async () => { await fixture?.remove(); });
+
+it.each(['missing', 'empty', 'configured'] as const)(
+    'captures %s configuration at registration and freezes it in the actual Worker', async kind => {
+        const runtime = fixture.createRuntime({ worker: { timeoutMs: 2500 } });
         try {
-            expect(await adopted.turn.invoke(app.appId, { observationId: observation.observationId,
-                invocationId: 'read-config', toolId: observation.tools[0]!.id, input: {} })).toMatchObject({
-                    kind: 'receipt', receipt: { outcome: { status: 'succeeded', value: { success: true,
-                        data: { body, declarations: 1, initializations: 1 } } } },
-                });
-        } finally { adopted.turn.release(); }
-        expect(await app.beginClose().completion).toMatchObject({ resourcesReleased: true, worker: 'exited' });
-    } finally {
-        await runtime.beginClose().completion;
-        await rm(directory, { recursive: true, force: true });
-    }
-});
+            const { modulePath } = await fixture.app(`
+                import { createApp, createView, defineViewType } from ${JSON.stringify(authorSdk)};
+                let initializations = 0;
+                export default createApp({ app_name: 'configuration', initialize(author) {
+                    initializations++;
+                    const { launchConfig } = author;
+                    const missing = launchConfig === undefined;
+                    const argumentsAtRegistration = missing ? 'missing' : JSON.stringify(launchConfig);
+                    const entries = launchConfig?.paths?.entries;
+                    const viewType = defineViewType()({
+                        name: missing ? 'Missing' : 'Provided',
+                        multiplicity: 'single',
+                        tools: { read: { description: 'Read captured configuration', execute: ({ context }) => ({
+                            success: true, data: { ...context, initializations },
+                        }) } },
+                    });
+                    const page = createView(viewType);
+                    author.defineViewTypes([viewType]);
+                    author.publish(() => [page.frame({ body: argumentsAtRegistration, context: {
+                        argumentsAtRegistration,
+                        ownConfig: Object.hasOwn(author, 'launchConfig'),
+                        frozen: missing || Object.isFrozen(launchConfig),
+                        nestedFrozen: entries === undefined || (Object.isFrozen(launchConfig.paths) &&
+                            Object.isFrozen(entries) && Object.isFrozen(entries[0])),
+                    } })]);
+                } });
+            `);
+            const desktop = await runtime.createDesktop();
+            const configured = { paths: { entries: [{ label: 'confirmed' }] } };
+            const empty = {};
+            const config = kind === 'missing' ? undefined : kind === 'empty' ? empty : configured;
+            const expected = config === undefined ? 'missing' : JSON.stringify(config);
+            desktop.registerApp({ installationId: 'configuration', name: 'configuration', modulePath,
+                ...(config === undefined ? {} : { config }),
+            });
+            Object.assign(empty, { unexpected: true });
+            configured.paths.entries[0]!.label = 'late change';
+            configured.paths.entries.push({ label: 'late append' });
+            const app = await desktop.openApp('configuration');
+            expect(await app.preview()).toMatchObject({ status: 'previewed',
+                views: [{ id: kind === 'missing' ? 'Missing' : 'Provided', body: expected }],
+            });
+            const { turn, snapshot } = await adopt(desktop, app);
+            expect(await invoke(turn, snapshot, 'read', 'read-config')).toMatchObject({
+                status: 'completed', admitted: true, result: { success: true, data: {
+                    argumentsAtRegistration: expected, ownConfig: kind !== 'missing',
+                    frozen: true, nestedFrozen: true, initializations: 1,
+                } },
+            });
+            expect(turn.release()).toEqual([]);
+            expect(await app.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
+        } finally { await runtime.beginClose().completion; }
+    },
+);

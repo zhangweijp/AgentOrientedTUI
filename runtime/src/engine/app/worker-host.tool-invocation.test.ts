@@ -1,354 +1,463 @@
-import { fixtureHost, fixtureWorker } from './__tests__/worker-fixture.js';
-import { workerTurns } from '../../../tests/fixtures/semantic-worker-tools.js';
-import type { ActiveTurn, AppInvocation } from '@aotui/core';
-import { policyProbe } from '../../../tests/fixtures/policy-probe.js';
-import { Worker } from 'node:worker_threads';
-import { mkdtemp, mkdir, writeFile, symlink } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { build } from 'esbuild';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { AppWorkerHost } from './worker-host.js';
-import { DEFAULT_PROJECTION_LIMITS } from '@aotui/core';
-const NORMAL_HOST_TIMEOUT_MS = 3000;
-const FAULT_HOST_TIMEOUT_MS = 1500;
-const closing: Array<() => Promise<void> | void> = [];
-afterEach(async () => { for (const close of closing.splice(0)) await close(); vi.restoreAllMocks(); });
-function deferred<T = void>() { let resolve!: (value: T) => void; const promise = new Promise<T>(yes => resolve = yes); return { promise, resolve }; }
-function project({source}:any) {return {refs:[],toolIds:Object.keys(source.tools)};}
-function receiver(snapshot:any,tool:any,id='aa_1') {
-    const view=snapshot.views.find((view:any)=>view.id===id);
-    return {viewId:id,viewInstanceId:view.viewInstanceId,activationId:view.toolBindings.find((ref:any)=>ref.toolId===tool.id).activationId};
-}
-function scope(x: any) {
-  const authorized: any[] = [], control = { authorize: (_c: any): any => true, canRead: (_m: any, _s: any): any => true };
-  const recorded = { authorizations: [] as any[], invocations: [] as any[], observations: [] as any[] };
-  (x.scopeFacts ??= []).push(recorded);
-  x.authorization.use({ project, authorize(c: any) {
-    authorized.push(c); recorded.authorizations.push({ invocationId: c.invocationId, rawInput: c.rawInput, effectiveInput: c.effectiveInput,
-      receiver: c.source.receiver, instanceId: c.source.instanceId }); return control.authorize(c);
-  }, canReadReceipt: (m: any, s: any) => control.canRead(m, s) });
-  const opened = x.host.getAppInteraction();
-  expect(opened.status).toBe('ready'); if (opened.status !== 'ready') throw Error(opened.issue.code);
-  const client = opened.interaction, turns = workerTurns(x.host);
-  let turn: ActiveTurn;
-  return { client, control, authorized,
-    async invoke(request: AppInvocation, timeoutMs?: number) {
-      const invocationId = Object.getOwnPropertyDescriptor(request, 'invocationId')?.value;
-      const response = await turn.invoke(x.host.appId, request, timeoutMs ?? x.host.timeout);
-      recorded.invocations.push({ invocationId, response });
-      return response;
-    },
-    async observe(view = 'aa_1') {
-      const prepared = await turns.prepare();
-      recorded.observations.push(prepared);
-      if (prepared.status !== 'prepared') throw Error(prepared.issue.code);
-      const content = x.snapshot().views.find((item: any) => item.id === view)?.content?.value;
-      expect(content).toContain(`Business View ID: ${view.replace(/_\d+$/, '')}`);
-      turn = turns.adopt(prepared.candidate);
-      return prepared.candidate.observation;
-    },
-    request(o: any, invocationId: string, name = 'find', input: any = {}, view = 'aa_1') {
-      const type = o.views.find((item: any) => item.id === view)?.type;
-      const tool = o.tools.find((t: any) => t.name === name && t.viewType === type); expect(tool).toBeDefined();
-      return { invocationId, observationId: o.observationId, toolId: tool.id, viewId: view, input };
-    } };
-}
-function receipt(r: any) { expect(r.kind).toBe('receipt'); if (r.kind !== 'receipt') throw Error(r.code); return r.receipt; }
-function value(r: any) { const rcp = receipt(r); expect(rcp.outcome.status).toBe('succeeded'); return rcp.outcome.value; }
-const isInvoke = (m: any) => m.type === 'VIEW_TOOL_INVOKE';
+import { readFile, rename, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
+import type { AppSnapshot, Invocation, InvokeResult, JsonObject, ToolResult } from '@aotui/core';
+import type { AppInteractionPolicy, InvocationContext } from '@aotui/core/host';
+import { createAppId, createDesktopId } from '../../spi/core/id-factory.js';
+import type { AppExecutionBackend, AppExecutionEvent, AppExecutionRequest } from '../../spi/runtime/execution-backend.js';
+import { authorSdk, executionHostFixture } from './__tests__/execution-host-fixture.js';
 
-let temporary: string, Host: any, appFile: string, workerFile: string, legacySdkAppFile: string;
-const facts: any[] = []; let tag = 0;
-function wait(x: any, predicate: (m: any) => boolean, from = 0): Promise<any> {
-  const existing = x.messages.slice(from).find(predicate); if (existing) return Promise.resolve(existing);
-  return new Promise((yes, no) => { const timer = setTimeout(() => { x.worker.off('message', receive); no(Error('W07 explicit barrier expired; ' + x.logs.join('').slice(-3000))); }, 5000);
-    function receive(m: any) { if (predicate(m)) { clearTimeout(timer); x.worker.off('message', receive); yes(m); } } x.worker.on('message', receive); });
-}
-async function control(x: any, type: string, data: any = {}) { const id = ++tag, from = x.messages.length;
-  const previousTimeout = x.host.timeout;
-  if (previousTimeout < NORMAL_HOST_TIMEOUT_MS) x.host.timeout = NORMAL_HOST_TIMEOUT_MS;
-  try {
-    x.worker.postMessage({ type: 'TEST_COMMAND', command: type, data: { ...data, tag: id } });
-    return await wait(x, m => m.type === (type === 'state' ? 'TEST_COMMITTED' : 'TEST_CONTROL_ACK') && m.tag === id, from);
-  } finally { x.host.timeout = previousTimeout; } }
-async function change(x: any, patch: any, predicate: (draft: any) => boolean) {
-  await control(x, 'state', { patch });
-  expect((await x.host.preview()).status).toBe('previewed');
-  expect(predicate(x.snapshot())).toBe(true);
-}
+type ToolRequest = Extract<AppExecutionRequest, { kind: 'invoke'; operation: 'tool' }>;
 const good = { q: '😀', e: '1', items: ['a', 'b'] };
-async function start(options: any = {}) {
-  const worker = options.existing ?? new Worker(workerFile, { stdout: true, stderr: true,
-    env: { ...process.env, AOTUI_DATA_DIR: join(temporary, 'state-' + (++tag)) } });
-  const messages: any[] = [], sent: any[] = [], attempted: any[] = [], logs: string[] = [];
-  const post = worker.postMessage.bind(worker); let hold: ((m: any) => boolean) | undefined;
-  worker.postMessage = (m: any) => { attempted.push(m); if (!hold?.(m)) { sent.push(m); post(m); } };
-  worker.stdout?.on('data', (b: any) => logs.push(String(b))); worker.stderr?.on('data', (b: any) => logs.push(String(b)));
-  const authorization = policyProbe();
-  const host = fixtureHost(Host, { policy: options.policy ?? authorization.policy, appId: 'app', desktopId: 'd', appModulePath: appFile, interactionLimits: {maxPendingInvocations:1},
-    toolsEnabled: options.toolsEnabled,
-    config: { AOTUI_DATA_DIR: process.env.AOTUI_DATA_DIR ?? join(temporary, 'host-state') } }, { worker, timeoutMs: options.timeout ?? NORMAL_HOST_TIMEOUT_MS });
-  worker.on('message', (m: any) => messages.push(m));
-  const x = { authorization, host, worker, messages, sent, attempted, logs, hold(f: (m: any) => boolean) { hold = f; }, physical(m: any) { sent.push(m); post(m); },
-    entries: () => messages.filter(m => m.type === 'TEST_HANDLER_ENTER'), posts: () => sent.filter(isInvoke),
-    snapshot: () => host.snapshotReceiver.core.store.readLatest('app').snapshot };
-  closing.push(async () => { facts.push({ messages, sent, attempted, scopes: x.scopeFacts ?? [], logs, resourceReport: host.getResourceReport() });
-    const owned = fixtureWorker(host) === worker && host.getResourceReport().worker === 'owned'; host.terminate();
-    if (owned) { await worker.terminate(); await host.waitForResourceRelease(); } });
-  await host.start(); await host.open(); await wait(x, m => m.type === 'SNAPSHOT_PREPARED'); return x;
+const appId = createAppId('invocation');
+const desktopId = createDesktopId('desk');
+let fixture: Awaited<ReturnType<typeof executionHostFixture>>;
+const closing: Array<() => Promise<unknown>> = [];
+let sequence = 0;
+
+beforeAll(async () => { fixture = await executionHostFixture(); });
+afterEach(async () => { for (const close of closing.splice(0)) await close(); });
+afterAll(async () => { await fixture?.remove(); });
+
+const appSource = `
+    import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { setTimeout } from 'node:timers/promises';
+    import { createApp, createView, defineViewType, ref } from ${JSON.stringify(authorSdk)};
+
+    export default createApp({ app_name: 'invocation', initialize(app) {
+        const path = name => join(app.launchConfig.directory, name);
+        const enters = (name, input, context) => {
+            appendFileSync(path('entries'), JSON.stringify({ name, input, context,
+                frozen: Object.isFrozen(input), nestedFrozen: !input.items || Object.isFrozen(input.items) }) + '\\n');
+        };
+        const Detail = defineViewType()({ name: 'Detail', multiplicity: 'multiple', tools: {
+            find: {
+                description: 'Record the original input and target',
+                inputSchema: { type: 'object', properties: {
+                    q: { type: 'string' }, e: { enum: ['1'] }, items: { type: 'array', items: { type: 'string' }, minItems: 2 },
+                    n: { type: 'integer', minimum: 1, default: 1 }, payload: {},
+                }, required: ['q','e','items'] },
+                enabled: context => context.enabled,
+                execute({ input, context }) {
+                    enters('find', input, context);
+                    return { success: true, data: { view: context.target, args: input } };
+                },
+            },
+            flex: {
+                description: 'Record an open object',
+                inputSchema: { type: 'object', properties: {}, additionalProperties: true },
+                execute({ input, context }) {
+                    enters('flex', input, context);
+                    return { success: true, data: { args: input } };
+                },
+            },
+            flags: {
+                description: 'Count business flags',
+                inputSchema: { type: 'object', properties: { flags: { type: 'array', items: { type: 'boolean' } } }, required: ['flags'] },
+                execute({ input, context }) {
+                    enters('flags', input, context);
+                    return { success: true, data: { count: input.flags.length, allTrue: input.flags.every(Boolean) } };
+                },
+            },
+            zero: {
+                description: 'Use a Tool with no arguments',
+                execute({ input, context }) {
+                    enters('zero', input, context); return { success: true };
+                },
+            },
+            behavior: {
+                description: 'Exercise real business and malformed outcomes',
+                inputSchema: { type: 'object', properties: {
+                    mode: { enum: ['business', 'throw', 'malformed', 'huge', 'hold'] },
+                }, required: ['mode'] },
+                async execute({ input, context }) {
+                    enters('behavior', input, context);
+                    switch (input.mode) {
+                        case 'business': return { success: false, error: { code: 'E_HANDLER_ERROR', message: 'A business rule rejected the request' } };
+                        case 'throw': throw new Error('business outcome not established');
+                        case 'malformed': return { success: true, data: { unsupported: 5n } };
+                        case 'huge': return { success: true, data: { text: 'x'.repeat(1024 * 1024) } };
+                        case 'hold':
+                            while (!existsSync(path('unlock'))) await setTimeout(5);
+                            return { success: true, data: { settled: true } };
+                    }
+                },
+            },
+        }, onClose: { execute({ context }) {
+            enters('close', {}, context);
+            return { success: true };
+        } } });
+        app.defineViewTypes([Detail]);
+        let first = createView(Detail, { idPrefix: 'first' });
+        const second = createView(Detail, { idPrefix: 'second' });
+        let enabled = true;
+        let removed = false;
+        let state = 'ready';
+        function publish() {
+            return app.publish(() => [
+                ...(removed ? [] : [first.frame({ name: 'first', body: state, context: { enabled, target: 'first' },
+                    refs: [ref('word', 'data', { scope: 'public', schema: { type: 'string' } })],
+                })]),
+                second.frame({ name: 'second', body: 'Second view', context: { enabled: true, target: 'second' } }),
+            ]);
+        }
+        const interval = setInterval(() => {
+            if (!existsSync(path('command'))) return;
+            const command = readFileSync(path('command'), 'utf8');
+            if (command === state) return;
+            state = command;
+            if (command === 'disable') enabled = false;
+            if (command === 'rebind') first = createView(Detail, { idPrefix: 'first' });
+            if (command === 'unmount') removed = true;
+            const result = publish();
+            writeFileSync(path('ack'), result.ok ? command : 'publish-failed');
+        }, 5);
+        app.registerLifecycle({ close() { clearInterval(interval); } });
+        publish();
+    } });
+`;
+
+const project: AppInteractionPolicy['project'] = ({ source }) => ({
+    toolIds: Object.keys(source.tools), refs: Object.values(source.refs).map(ref => ({ viewId: ref.ownerViewId, refId: ref.id })),
+    closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
+});
+
+async function start(options: { policy?: AppInteractionPolicy; toolsEnabled?: boolean; source?: string } = {}) {
+    const app = await fixture.app(options.source ?? appSource);
+    const sent: AppExecutionRequest[] = [];
+    const delivered: AppExecutionEvent[] = [];
+    const direct: AppExecutionEvent[] = [];
+    const authorized: InvocationContext[] = [];
+    const wire: {
+        transport?: ReturnType<AppExecutionBackend['start']>;
+        changeRequest?: (request: ToolRequest) => ToolRequest | undefined;
+        changeReply?: (reply: AppExecutionEvent) => AppExecutionEvent;
+    } = {};
+    const backend: AppExecutionBackend = {
+        start(launch, emit) {
+            const actual = fixture.nodeWorkerBackend.start(launch, event => {
+                direct.push(event);
+                const delivery = wire.changeReply ? wire.changeReply(event) : event;
+                delivered.push(delivery);
+                emit(delivery);
+            });
+            wire.transport = actual;
+            return {
+                send(request) {
+                    sent.push(request);
+                    const outgoing = request.kind === 'invoke' && request.operation === 'tool' && wire.changeRequest
+                        ? wire.changeRequest(request) : request;
+                    if (outgoing) actual.send(outgoing);
+                },
+                terminate: () => actual.terminate(),
+            };
+        },
+    };
+    const host = new fixture.AppWorkerHost({
+        appId, desktopId, instanceId: 'invoke-' + ++sequence, installationId: 'invoke', name: 'invocation',
+        appModulePath: app.modulePath, config: { directory: app.folder }, toolsEnabled: options.toolsEnabled, backend,
+        policy: options.policy ?? { project, authorize(context) { authorized.push(context); return true; }, canReadReceipt: () => true },
+        runtimeConfig: { worker: { timeoutMs: 3_000, maxWorkers: Number.POSITIVE_INFINITY } },
+    });
+    const turns = fixture.createTurnCoordinator();
+    closing.push(async () => {
+        turns.close();
+        return host.beginClose().completion;
+    });
+    await host.start();
+
+    async function entries() {
+        try {
+            const contents = await readFile(join(app.folder, 'entries'), 'utf8');
+            return contents.trim().split('\n').filter(line => line.length > 0).map(line => JSON.parse(line));
+        } catch (error) {
+            if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return [];
+            throw error;
+        }
+    }
+    async function change(command: 'disable' | 'rebind' | 'unmount') {
+        await writeFile(join(app.folder, 'command.tmp'), command);
+        await rename(join(app.folder, 'command.tmp'), join(app.folder, 'command'));
+        await vi.waitFor(async () => expect(await readFile(join(app.folder, 'ack'), 'utf8')).toBe(command));
+        expect(await host.preview()).toMatchObject({ status: 'previewed' });
+    }
+    async function sample() {
+        const observed = await turns.observe(host.interaction);
+        if (observed.status !== 'observed') throw new Error(observed.issue.code + ': ' + observed.issue.message);
+        return observed.snapshot;
+    }
+    async function adopt() {
+        const snapshot = await sample();
+        try {
+            const result = turns.adoptTurn({ apps: [{
+                snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+                refs: snapshot.refs.map(ref => ({ viewId: ref.viewId, refId: ref.refId })),
+                closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id),
+            }] });
+            if (result.status !== 'adopted') throw new Error(result.issue.code + ': ' + result.issue.message);
+            return { snapshot, turn: result.turn };
+        } finally { snapshot.release(); }
+    }
+    function request(snapshot: AppSnapshot, invocationId: string, name = 'find', input: JsonObject = good, page = 'first'): Invocation {
+        const viewId = snapshot.views.find(view => view.name === page)?.id;
+        const toolId = snapshot.tools.find(tool => tool.name === name)?.id;
+        if (!viewId || !toolId) throw new Error('Expected the sampled route for ' + name + ' on ' + page);
+        return { kind: 'tool', appId, invocationId, viewId, toolId, input };
+    }
+    const posts = () => sent.filter((item): item is ToolRequest => item.kind === 'invoke' && item.operation === 'tool');
+    return { host, wire, sent, direct, delivered, authorized, entries, change, sample, adopt, request, posts,
+        unlock: () => writeFile(join(app.folder, 'unlock'), '') };
 }
 
-describe('R11–R24 real public SDK / emitted Host / Node Worker', () => {
-  beforeAll(async () => {
-    const runtime = resolve(process.cwd()), sdk = resolve(runtime, '../sdk');
+function business(result: InvokeResult): ToolResult {
+    if (result.status !== 'completed') throw new Error('Expected completed invocation: ' + JSON.stringify(result));
+    expect(result.admitted).toBe(true);
+    return result.result;
+}
+function receiptIssue(code: string, admitted: boolean) {
+    return { status: 'rejected', admitted, issue: { code } };
+}
+function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>(finish => { resolve = finish; });
+    return { promise, resolve };
+}
 
-    temporary = await mkdtemp(join(process.env.AOTUI_MIGRATION_TEMP_DIR ?? tmpdir(), 'aotui-w07-b2-'));
-    Host = (await import(pathToFileURL(join(runtime, 'dist/engine/app/worker-host.js')).href)).AppWorkerHost;
-    workerFile = join(runtime, 'dist/worker-runtime/index.js');
-    await mkdir(join(temporary, 'node_modules/@aotui'), { recursive: true });
-    for (const [owner, name] of [['../core', 'acorn']]) await symlink(join(runtime, owner, 'node_modules', name), join(temporary, 'node_modules', name), 'dir');
-    await symlink(join(sdk, 'node_modules/typebox'), join(temporary, 'node_modules/typebox'), 'dir');
-    await symlink(runtime, join(temporary, 'node_modules/@aotui/runtime'), 'dir');
-    await symlink(resolve(runtime, '../core'), join(temporary, 'node_modules/@aotui/core'), 'dir');
-    appFile = join(temporary, 'app.mjs');
-    await build({ entryPoints: [join(runtime, 'tests/fixtures/ordinary-v2-slice.mjs')], outfile: appFile,
-      alias: { '@aotui/sdk': join(sdk, 'dist/index.js') }, bundle: true, platform: 'node', format: 'esm', target: 'node20', packages: 'external', logLevel: 'silent' });
-    legacySdkAppFile = join(temporary, 'legacy-sdk-app.mjs');
-    await writeFile(legacySdkAppFile, `export default {
-      app_name: 'legacy_sdk',
-      appLifecycleSupport: 'app-lifecycle-v3',
-      initialize() { throw new Error('UNSUPPORTED_FACTORY_EXECUTED'); }
-    };\n`);
-    facts.push({ kind: 'current emitted inputs', runtime, sdk, node: process.version, appFile, workerFile });
-  });
-  afterAll(async () => { if (process.env.AOTUI_W07_FACTS_FILE) await writeFile(process.env.AOTUI_W07_FACTS_FILE, JSON.stringify({ facts, afterAllReached: true }, null, 2)); });
+it('carries the original validated business input from authorization into the actual handler', async () => {
+    const run = await start();
+    const { snapshot, turn } = await run.adopt();
+    const result = business(await turn.invoke(run.request(snapshot, 'find')));
+    expect(result).toEqual({ success: true, data: { view: 'first', args: good } });
+    expect(run.authorized[0]).toMatchObject({ rawInput: good, effectiveInput: good });
+    expect(run.posts()[0]).toMatchObject({ tool: { name: 'find', viewType: 'Detail' }, input: good });
+    expect(await run.entries()).toEqual([{
+        name: 'find', context: { enabled: true, target: 'first' }, input: good, frozen: true, nestedFrozen: true,
+    }]);
+    expect(result.data?.args).not.toHaveProperty('n');
+});
 
-  it('rejects an unknown Worker protocol before importing the App module', async () => {
-    const legacyWorker = new Worker(workerFile, { stdout: true, stderr: true });
-    try {
-      const responsePromise = new Promise<any>((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new Error('Protocol rejection did not arrive')), 3000);
-        legacyWorker.once('message', (message: any) => { clearTimeout(timeout); resolve(message); });
-        legacyWorker.once('error', error => { clearTimeout(timeout); reject(error); });
-      });
-      legacyWorker.postMessage({ type: 'INIT', requestId: 'legacy-host-init', appId: 'app', desktopId: 'd',
-        appModulePath: 'file:///this-module-must-not-be-imported.mjs', appInstanceId: 'legacy-host-instance',
-        protocol: 'app-worker/future', toolsEnabled: true, projectionLimits: DEFAULT_PROJECTION_LIMITS });
-      await expect(responsePromise).resolves.toMatchObject({ type: 'ERROR_RESPONSE', requestId: 'legacy-host-init',
-        success: false, error: { code: 'WORKER_PROTOCOL_UNSUPPORTED' } });
-    } finally {
-      await legacyWorker.terminate();
-    }
-  });
-
-  it('new Runtime rejects a factory with the old authoring protocol before AppKernel construction', async () => {
-    const host = fixtureHost(Host, { appId: 'legacy_sdk', desktopId: 'd', appModulePath: legacySdkAppFile,
-      config: { AOTUI_DATA_DIR: process.env.AOTUI_DATA_DIR ?? join(temporary, 'host-state') } }, { timeoutMs: NORMAL_HOST_TIMEOUT_MS });
-    try {
-      await expect(host.start()).rejects.toThrow('APP_AUTHORING_PROTOCOL_UNSUPPORTED');
-      expect(host.getStatus()).toBe('closed');
-      await host.waitForResourceRelease();
-      expect((host as any).worker).toBeNull();
-    } finally {
-      host.terminate();
-      await host.waitForResourceRelease();
-    }
-  });
-
-  it('R11/R13 really enters the target handler with matching policy/post/handler values and no defaults', async () => {
-    const x = await start(), s = scope(x), o = await s.observe(), request = s.request(o, 'normal', 'find', good);
-    const output = value(await s.invoke(request));
-    expect(output.data.view).toBe('aa'); expect(output.data.args).toEqual(good);
-    expect(s.authorized[0].rawInput).toEqual(good); expect(s.authorized[0].effectiveInput).toEqual(good);
-    expect(x.posts()[0]).not.toHaveProperty('rawArgs'); expect(x.entries()[0]).toMatchObject({ view: 'aa', name: 'find', args: good, frozen: true, nestedFrozen: true });
-    expect(Object.hasOwn(output.data.args, 'n')).toBe(false); expect(Object.hasOwn(output.data.args, 'payload')).toBe(false);
-  });
-  it.each(['enum', 'array', 'type', 'range', 'null', 'missing', 'extra', 'getter', 'bytes'])('R12 invalid %s never authorizes/posts/enters', async kind => {
-    const x = await start(), s = scope(x), o = await s.observe(); const input: any = { ...good }; let reads = 0;
-    if (kind === 'enum') input.e = 1;
-    if (kind === 'array') input.items = ['a'];
-    if (kind === 'type') input.items = [1, 'a'];
-    if (kind === 'range') input.n = 0;
-    if (kind === 'null') input.e = null;
-    if (kind === 'missing') delete input.q;
-    if (kind === 'extra') input.W07_UNKNOWN_PRIVATE = 'PRIVATE_INPUT';
-    if (kind === 'getter') Object.defineProperty(input, 'e', { enumerable: true, get() { reads++; return '1'; } });
-    if (kind === 'bytes') input.payload = { text: 'x'.repeat(128 * 1024) };
-    const result = await s.invoke(s.request(o, 'invalid-' + kind, 'find', input));
-    if (kind === 'getter') expect(result.kind).toBe('refused');
-    else { const r = receipt(result); expect(r.outcome.status).toBe('rejected'); expect(r.executionPhase).toBe('not-dispatched'); }
-    expect(s.authorized).toHaveLength(0); expect(x.posts()).toHaveLength(0); expect(x.entries()).toHaveLength(0); expect(reads).toBe(0);
-    facts.push({ kind: 'R12 rejection counters', inputCase: kind, authorize: s.authorized.length, invokePost: x.posts().length, handler: x.entries().length, getterReads: reads, response: result });
-    expect(JSON.stringify(result)).not.toMatch(/PRIVATE_INPUT|W07_UNKNOWN_PRIVATE/);
-  });
-  it('checks the shared raw input boundary before dispatch', async () => {
-    const x = await start(), s = scope(x), o = await s.observe();
-    const accepted = value(await s.invoke(s.request(o, 'nodes-10000', 'flags', { flags: Array(9998).fill(true) })));
-    expect(accepted.data).toEqual({ count: 9998, allTrue: true });
-    const denied = await s.invoke(s.request(o, 'nodes-10001', 'flags', { flags: Array(9999).fill(true) }));
-    expect(denied).toMatchObject({ kind: 'refused', code: 'INVOCATION_INVALID' });
-    expect(s.authorized).toHaveLength(1); expect(x.posts()).toHaveLength(1); expect(x.entries()).toHaveLength(1);
-    expect(s.authorized[0].effectiveInput).toEqual(x.posts()[0].effectiveArgs);
-    expect(x.entries()[0].args).toEqual(x.posts()[0].effectiveArgs);
-  });
-  it('R13 open input retains extras and prototype-like own fields', async () => {
-    const x = await start(), s = scope(x), o = await s.observe();
-    const input = JSON.parse('{"q":"x","extra":[null,{"kept":false}],"__proto__":{"safe":true},"constructor":0,"toString":false}');
-    const output = value(await s.invoke(s.request(o, 'open-input', 'open', input)));
-    const expected = input;
-    expect(output.data.args).toEqual(expected); expect(s.authorized[0].effectiveInput).toEqual(expected); expect(x.posts()[0].effectiveArgs).toEqual(expected);
-    expect(x.entries()[0].args).toEqual(expected); expect(({} as any).safe).toBeUndefined();
-  });
-  it('R14 explicit policy denial does not dispatch or enter', async () => {
-    const x = await start(), s = scope(x), o = await s.observe(); s.control.authorize = () => false;
-    expect(receipt(await s.invoke(s.request(o, 'deny', 'find', good))).outcome.status).toBe('rejected');
-    expect(s.authorized).toHaveLength(1); expect(x.posts()).toHaveLength(0); expect(x.entries()).toHaveLength(0);
-  });
-  it.each(['disable', 'rebind', 'unmount', 'close'])('R14 async authorization cannot survive %s', async kind => {
-    const x = await start(), s = scope(x), o = await s.observe(), gate = deferred<boolean>(), reached = deferred();
-    s.control.authorize = () => { reached.resolve(); return gate.promise; };
-    const pending = s.invoke(s.request(o, 'await-' + kind, 'find', good));
-    try {
-      await reached.promise;
-      if (kind === 'close') x.host.terminate();
-      else {
-        const mount = x.snapshot().views.find((view: any) => view.id === 'aa_1')?.viewInstanceId;
-        await change(x, kind === 'disable' ? { enabled: false } : kind === 'rebind' ? { rule: true } : { show: false }, d => kind === 'unmount'
-        ? !d.views.some((v: any) => v.id === 'aa_1') : kind === 'disable' ? !Object.values(d.tools).some((t: any) => t.name === 'find' && t.viewType === 'File')
-          : d.views.some((view: any) => view.id === 'aa_2' && view.viewInstanceId !== mount));
-      }
-      gate.resolve(true); const r = await pending; expect(r.kind === 'receipt' ? r.receipt.outcome.status : r.kind).not.toBe('succeeded');
-      expect(x.posts()).toHaveLength(0); expect(x.entries()).toHaveLength(0);
-    } finally { gate.resolve(true); await pending.catch(() => undefined); }
-  });
-  it('R15 invalidation while transport holds a dispatched message fails Worker final checks', async () => {
-    const x = await start(), s = scope(x), o = await s.observe(), queued: any[] = [], reached = deferred();
-    x.hold((m: any) => { if (m.type !== 'VIEW_TOOL_INVOKE') return false; queued.push(m); reached.resolve(); return true; });
-    const pending = s.invoke(s.request(o, 'held-dispatch', 'find', good));
-    try {
-      await reached.promise;
-      await change(x, { enabled: false }, d => !Object.values(d.tools).some((t: any) => t.name === 'find' && t.viewType === 'File'));
-      x.physical(queued[0]); const r = receipt(await pending);
-      expect(r.outcome.status).toBe('rejected'); expect(x.entries()).toHaveLength(0);
-      expect(x.messages.find((m: any) => m.requestId === queued[0].requestId && m.type === 'VIEW_TOOL_INVOKE_RESPONSE').terminal.phase).toBe('not-entered');
-    } finally { x.host.terminate(); await pending.catch(() => undefined); }
-  });
-  it('R16 rejects invalid Worker arguments before entering the handler', async () => {
-    const x = await start(), snapshot = x.snapshot();
-    await scope(x).observe();
-    const sampleId = x.sent.findLast((m: any) => m.type === 'FLUSH_PROJECTION' && m.retain).requestId;
-    const { id, name, viewType } = Object.values(snapshot.tools).find((t: any) => t.name === 'find' && t.viewType === 'File') as any;
-    const from = x.messages.length;
-    x.physical({ type: 'VIEW_TOOL_INVOKE', requestId: 'direct-invalid', appId: 'app', instanceId: x.host.appInstanceId, sampleId,
-      tool: { id, name, viewType }, receiver: receiver(snapshot,{ id }), effectiveArgs: { ...good, e: 1 }, localRefs: [] });
-    const response = await wait(x, m => m.type === 'VIEW_TOOL_INVOKE_RESPONSE' && m.requestId === 'direct-invalid', from);
-    expect(response.terminal).toMatchObject({ phase: 'not-entered', result: { error: { code: 'E_INVALID_ARGS' } } });
-    expect(x.entries()).toHaveLength(0); expect(JSON.stringify(response)).not.toContain('PRIVATE');
-  });
-  it.each(['business', 'throw', 'malformed', 'huge'])('R17 result %s preserves phase and transport health', async mode => {
-    const x = await start(); await control(x, 'mode', { mode });
-    if (mode === 'malformed' || mode === 'huge') x.host.timeout = FAULT_HOST_TIMEOUT_MS;
-    const s = scope(x), o = await s.observe();
-    const r = receipt(await s.invoke(s.request(o, 'result-' + mode, 'find', good)));
-    expect(x.entries()).toHaveLength(1); expect(s.authorized).toHaveLength(1);
-    if (mode === 'business') {
-      expect(r).toMatchObject({ executionPhase: 'entered-returned', outcome: { status: 'failed', details: { result: {
-        success: false, error: { code: 'E_HANDLER_ERROR', message: 'Controlled failure' }, data: { checked: true },
-      } } } });
-    } else {
-      expect(r).toMatchObject({ executionPhase: 'unknown', outcome: { status: 'unknown' } });
-      expect(r.outcome).not.toHaveProperty('details');
-      expect(x.messages.find((message: any) => message.type === 'VIEW_TOOL_INVOKE_RESPONSE')?.terminal.phase).toBe('finished-unknown');
-      expect(JSON.stringify(r)).not.toContain('W07_PRIVATE_EXCEPTION');
-    }
-    expect(x.host.getResourceReport().interactions.retainedOperations).toBe(1);
-  });
-  it('R18 deduplicates within the instance and authorizes reads from the original observation', async () => {
-    const x = await start(), s = scope(x), oa = await s.observe();
-    const request = s.request(oa, 'same-id', 'find', good), first = receipt(await s.invoke(request));
-    expect(receipt(await s.invoke(request))).toEqual(first); expect(x.entries()).toHaveLength(1);
-    expect(await s.invoke({ ...request, input: { ...good, n: 3 } })).toMatchObject({ kind: 'refused', code: 'INVOCATION_ID_CONFLICT' });
-    const ob = await s.observe('bb_1');
-    expect(await s.invoke(s.request(ob, 'same-id', 'find', good, 'bb_1')))
-      .toMatchObject({ kind: 'refused', code: 'INVOCATION_ID_CONFLICT' });
-    const second = value(await s.invoke(s.request(ob, 'next-id', 'find', good, 'bb_1')));
-    expect(second.data.view).toBe('bb'); expect(x.entries()).toHaveLength(2);
-    const query = { observationId: request.observationId, invocationId: request.invocationId };
-    expect(receipt(await s.client.readReceipt(query))).toEqual(first);
-    s.control.canRead = () => false;
-    expect(await s.client.readReceipt(query)).toMatchObject({ kind: 'unavailable', code: 'RECEIPT_PERMISSION_DENIED' });
-  });
-  it('R19 an invalid terminal preserves the one App-wide execution across observations and tool types', async () => {
-    const x = await start(); await control(x, 'mode', { mode: 'hold' });
-    const s = scope(x), original = await s.observe();
-    const running = s.invoke(s.request(original, 'mix-find', 'find', good), FAULT_HOST_TIMEOUT_MS);
-    await wait(x, m => m.type === 'TEST_HANDLER_ENTER');
-    expect(await s.invoke(s.request(original, 'mix-zero', 'zero', {}))).toMatchObject({ code: 'INVOCATION_CAPACITY' });
-    const current = await s.observe();
-    expect(await s.invoke(s.request(current, 'other-observation', 'find', good))).toMatchObject({ code: 'INVOCATION_CAPACITY' });
-    const originalEmit = x.worker.emit.bind(x.worker);
-    x.worker.emit = (event: string, ...args: any[]) => {
-      if (event === 'message' && args[0]?.type === 'VIEW_TOOL_INVOKE_RESPONSE') {
-        args[0] = { ...args[0], unexpected: true };
-      }
-      return originalEmit(event, ...args);
-    };
-    await control(x, 'release', { id: x.entries()[0].id });
-    expect(await running).toMatchObject({ kind: 'unavailable', code: 'INVOCATION_WAIT_TIMEOUT' });
-    expect(x.posts()).toHaveLength(1);
-    expect(x.entries()).toHaveLength(1);
-    expect(x.host.getResourceReport().interactions.retainedOperations).toBeGreaterThan(1);
-    x.host.terminate();
-    expect(await x.host.waitForResourceRelease()).toMatchObject({ worker: 'exited', resourcesReleased: true });
-  });
-  it('R20 settled business failure allows closing and starting an independent instance', async () => {
-    const x = await start(); await control(x, 'mode', { mode: 'business' }); const s = scope(x), o = await s.observe();
-    expect(receipt(await s.invoke(s.request(o, 'healthy-failure', 'find', good))).outcome).toMatchObject({ status: 'failed', details: { result: { success: false, error: { code: 'E_HANDLER_ERROR' } } } });
-    await x.host.close();expect(x.worker.threadId).toBe(-1);
-    const y = await start();expect(y.worker).not.toBe(x.worker); expect(y.host.appInstanceId).not.toBe(x.host.appInstanceId);
-    const other = scope(y), observed = await other.observe(); await control(y, 'mode', { mode: 'normal' });
-    expect(value(await other.invoke(other.request(observed, 'new-run', 'find', good))).data.view).toBe('aa');
-    const oldRead = await s.invoke(s.request(o, 'old-run', 'find', good)); expect(oldRead.kind).not.toBe('receipt');
-  });
-  it('R21 toolsEnabled false still allows View observation without executable bindings', async () => {
-    const x = await start({ toolsEnabled: false }), s = scope(x), o = await s.observe();
-    const sampleId = x.sent.findLast((m: any) => m.type === 'FLUSH_PROJECTION' && m.retain).requestId;
-    expect(o.views).toHaveLength(2);
-    expect(o.tools).toEqual([]);
-    const snapshot = x.snapshot();
-    const { id, name, viewType } = Object.values(snapshot.tools).find((t: any) => t.name === 'find' && t.viewType === 'File') as any;
-    const requestId = 'read-only-probe', from = x.messages.length;
-    x.physical({ type: 'VIEW_TOOL_INVOKE', requestId, appId: 'app', instanceId: x.host.appInstanceId, sampleId,
-      tool: { id, name, viewType }, receiver: receiver(snapshot,{ id }), effectiveArgs: good, localRefs: [] });
-    expect(await wait(x, message => message.requestId === requestId, from)).toMatchObject({
-      type: 'VIEW_TOOL_INVOKE_RESPONSE', terminal: { phase: 'not-entered', result: {
-        success: false, error: { code: 'TOOL_EXECUTION_UNAVAILABLE' },
-      } },
+it.each(['enum', 'type', 'size', 'range', 'null', 'missing', 'extra', 'getter', 'bytes'] as const)(
+    'rejects invalid %s before authorization, dispatch or entry', async invalid => {
+        const run = await start();
+        const { snapshot, turn } = await run.adopt();
+        const input: Record<string, JsonObject[string]> = { ...good };
+        const getter = vi.fn(() => '1');
+        switch (invalid) {
+            case 'enum': input.e = 1; break;
+            case 'type': input.items = [1, 'a']; break;
+            case 'size': input.items = ['a']; break;
+            case 'range': input.n = 0; break;
+            case 'null': input.e = null; break;
+            case 'missing': delete input.q; break;
+            case 'extra': input.EXTRA_PRIVATE = 'PRIVATE_INPUT'; break;
+            case 'getter': Object.defineProperty(input, 'e', { enumerable: true, get: getter }); break;
+            case 'bytes': input.payload = { text: 'x'.repeat(128 * 1024) }; break;
+        }
+        expect(await turn.invoke(run.request(snapshot, 'invalid', 'find', input))).toMatchObject({
+            status: 'rejected', admitted: false,
+        });
+        expect(run.authorized).toHaveLength(0);
+        expect(run.posts()).toHaveLength(0);
+        expect(await run.entries()).toHaveLength(0);
+        expect(getter).not.toHaveBeenCalled();
     });
-    expect(x.entries()).toHaveLength(0);
-  });
-  it('calls each Host policy method on the original policy object', async () => {
-    const policy = { project: vi.fn(project), authorize: vi.fn(() => true), canReadReceipt: vi.fn(() => true) };
-    const x = await start({ policy }), turns = workerTurns(x.host);
-    const prepared = await turns.prepare();
-    if (prepared.status !== 'prepared') throw Error(prepared.issue.code);
-    const turn = turns.adopt(prepared.candidate);
+
+it('keeps the shared raw input node boundary before dispatch', async () => {
+    const run = await start();
+    const { snapshot, turn } = await run.adopt();
+    const input = { flags: Array<boolean>(9_998).fill(true) };
+    expect(business(await turn.invoke(run.request(snapshot, 'under', 'flags', input))).data)
+        .toEqual({ count: 9_998, allTrue: true });
+    expect(await turn.invoke(run.request(snapshot, 'over', 'flags', { flags: Array<boolean>(9_999).fill(true) })))
+        .toMatchObject(receiptIssue('INVOCATION_INVALID', false));
+    expect(run.authorized).toHaveLength(1);
+    expect(run.posts()).toHaveLength(1);
+    expect(await run.entries()).toHaveLength(1);
+});
+
+it('keeps valid own JSON names and enforces the empty default schema', async () => {
+    const run = await start();
+    const { snapshot, turn } = await run.adopt();
+    const input: JsonObject = JSON.parse('{"extra":true,"__proto__":{"key":"value"},"constructor":{"x":5}}');
+    expect(business(await turn.invoke(run.request(snapshot, 'flex', 'flex', input))).data?.args).toEqual(input);
+    expect(business(await turn.invoke(run.request(snapshot, 'zero', 'zero', {}))).success).toBe(true);
+    expect(await turn.invoke(run.request(snapshot, 'bad-zero', 'zero', { extra: true }))).toMatchObject({
+        status: 'rejected', admitted: false,
+    });
+    expect(run.posts()).toHaveLength(2);
+    expect(await run.entries()).toHaveLength(2);
+});
+
+it('applies actual authorization denial before dispatch', async () => {
+    const run = await start({ policy: { project, authorize: () => false, canReadReceipt: () => true } });
+    const { snapshot, turn } = await run.adopt();
+    expect(await turn.invoke(run.request(snapshot, 'denied'))).toMatchObject(receiptIssue('INVOCATION_PERMISSION_DENIED', false));
+    expect(run.posts()).toHaveLength(0);
+    expect(await run.entries()).toHaveLength(0);
+});
+
+it.each(['disable', 'rebind', 'unmount'] as const)(
+    'uses the original sampled behavior and the actual opening after authorization overlaps %s', async action => {
+        const entered = deferred<void>();
+        const decision = deferred<boolean>();
+        const run = await start({ policy: {
+            project, authorize() { entered.resolve(); return decision.promise; }, canReadReceipt: () => true,
+        } });
+        const { snapshot, turn } = await run.adopt();
+        const result = turn.invoke(run.request(snapshot, 'authorized'));
+        await entered.promise;
+        await run.change(action);
+        decision.resolve(true);
+        if (action === 'disable') {
+            expect(business(await result).data).toMatchObject({ view: 'first' });
+            expect(await run.entries()).toHaveLength(1);
+        } else {
+            expect(await result).toMatchObject(receiptIssue('VIEW_INSTANCE_REVOKED', true));
+            expect(await run.entries()).toHaveLength(0);
+        }
+        expect(run.posts()).toHaveLength(1);
+    });
+
+it('refuses admission when the original App closes during authorization', async () => {
+    const entered = deferred<void>();
+    const decision = deferred<boolean>();
+    let signal: InvocationContext['signal'] | undefined;
+    const run = await start({ policy: {
+        project, authorize(context) {
+            signal = context.signal;
+            entered.resolve();
+            return decision.promise;
+        }, canReadReceipt: () => true,
+    } });
+    const { snapshot, turn } = await run.adopt();
+    const result = turn.invoke(run.request(snapshot, 'closing-authorization'));
+    await entered.promise;
+    const close = run.host.beginClose();
     try {
-      const { observationId, tools } = prepared.candidate.observation;
-      const tool = tools.find(t => t.name === 'find' && t.viewType === 'File')!;
-      expect(value(await turn.invoke('app', { observationId, toolId: tool.id, invocationId: 'host-policy', viewId: 'aa_1', input: good })).success).toBe(true);
-      for (const callback of Object.values(policy)) expect(callback.mock.contexts).toEqual([policy]);
-    } finally { turn.release(); }
-  });
-  it('R22 the current shared mode includes empty ordinary parameters and reject duplicate initialization', async () => {
-    const x = await start(), s = scope(x), o = await s.observe();
-    expect(value(await s.invoke(s.request(o, 'zero', 'zero', {}))).data.args).toEqual({});
-    const from = x.messages.length, init = x.sent.find((message: any) => message.type === 'INIT');
-    x.physical({ ...init, requestId: 'duplicate-init' });
-    const error = await wait(x, message => message.requestId === 'duplicate-init', from);
-    expect(error.error.code).toBe('APP_INSTANCE_REUSE_UNSUPPORTED');
-    expect(x.host.canExecuteTools()).toBe(true);
-  });
+        await vi.waitFor(() => expect(signal?.aborted).toBe(true));
+    } finally { decision.resolve(true); }
+    expect(await result).toMatchObject(receiptIssue('APP_INTERACTION_UNAVAILABLE', false));
+    expect(run.posts()).toHaveLength(0);
+    expect(await run.entries()).toHaveLength(0);
+    await expect(close.completion).resolves.toMatchObject({ resourcesReleased: true });
+});
+
+it('rejects at actual Worker entry after the admitted transport request outlives its opening', async () => {
+    const run = await start();
+    const { snapshot, turn } = await run.adopt();
+    const held = deferred<ToolRequest>();
+    run.wire.changeRequest = request => { held.resolve(request); return undefined; };
+    const result = turn.invoke(run.request(snapshot, 'held-transport'));
+    const transportRequest = await held.promise;
+    await run.change('rebind');
+    run.wire.transport!.send(transportRequest);
+    expect(await result).toMatchObject(receiptIssue('VIEW_INSTANCE_REVOKED', true));
+    expect(await run.entries()).toHaveLength(0);
+});
+
+it('revalidates business parameters in the Worker after actual dispatch', async () => {
+    const run = await start();
+    const { snapshot, turn } = await run.adopt();
+    run.wire.changeRequest = request => ({ ...request, input: { q: [], e: '1', items: ['a', 'b'] } });
+    expect(await turn.invoke(run.request(snapshot, 'worker-revalidate'))).toMatchObject(receiptIssue('E_INVALID_ARGS', true));
+    expect(run.authorized).toHaveLength(1);
+    expect(await run.entries()).toHaveLength(0);
+});
+
+it.each(['business', 'throw', 'malformed', 'huge'] as const)('keeps the real admitted outcome after %s handler output', async mode => {
+    const run = await start();
+    const { snapshot, turn } = await run.adopt();
+    const result = await turn.invoke(run.request(snapshot, 'outcome', 'behavior', { mode }));
+    if (mode === 'business') expect(business(result)).toEqual({
+        success: false, error: { code: 'E_HANDLER_ERROR', message: 'A business rule rejected the request' },
+    });
+    else expect(result).toMatchObject({ status: 'unknown', admitted: true, issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
+    expect(await run.entries()).toHaveLength(1);
+    expect(business(await turn.invoke(run.request(snapshot, 'next'))).success).toBe(true);
+});
+
+it('uses the admitted record for a same-ID replay and protects explicit receipt reads', async () => {
+    let canRead = true;
+    const policy = { project: vi.fn(project), authorize: vi.fn(() => true), canReadReceipt: vi.fn(() => canRead) };
+    const run = await start({ policy });
+    const { snapshot, turn } = await run.adopt();
+    const request = run.request(snapshot, 'replay');
+    const first = await turn.invoke(request);
+    expect(business(first)).toMatchObject({ success: true });
+    expect(await turn.invoke(request)).toEqual(first);
+    expect(await turn.invoke(run.request(snapshot, 'replay', 'find', good, 'second')))
+        .toMatchObject(receiptIssue('INVOCATION_ID_CONFLICT', false));
+    expect(run.posts()).toHaveLength(1);
+    expect(await run.entries()).toHaveLength(1);
+    expect(await run.host.interaction.readReceipt('replay')).toEqual(first);
+    canRead = false;
+    expect(await run.host.interaction.readReceipt('replay')).toMatchObject({ status: 'unavailable' });
+    for (const callback of Object.values(policy)) expect(callback.mock.contexts.every(context => context === policy)).toBe(true);
+});
+
+it('keeps a settled business failure separate from release and a new App instance', async () => {
+    const original = await start();
+    const first = await original.adopt();
+    const before = original.request(first.snapshot, 'write', 'behavior', { mode: 'business' });
+    expect(business(await first.turn.invoke(before)).success).toBe(false);
+    await expect(original.host.beginClose().completion).resolves.toMatchObject({ ok: true, resourcesReleased: true });
+    const replacement = await start();
+    const next = await replacement.adopt();
+    expect(first.snapshot.instanceId).not.toBe(next.snapshot.instanceId);
+    expect(business(await next.turn.invoke(replacement.request(next.snapshot, 'write'))).success).toBe(true);
+    expect(await first.turn.invoke(before)).toMatchObject({ status: 'rejected', admitted: false });
+    expect(await original.entries()).toHaveLength(1);
+    expect(await replacement.entries()).toHaveLength(1);
+});
+
+it('keeps admitted work pending across an invalid terminal until the actual Worker exits', async () => {
+    const run = await start();
+    const first = await run.adopt();
+    const work = first.turn.invoke(run.request(first.snapshot, 'held', 'behavior', { mode: 'hold' }), { timeoutMs: 200 });
+    try {
+        await vi.waitFor(async () => expect(await run.entries()).toHaveLength(1));
+        expect(await first.turn.invoke(run.request(first.snapshot, 'busy', 'zero', {})))
+            .toMatchObject(receiptIssue('INVOCATION_BUSY', false));
+        const next = await run.adopt();
+        expect(await next.turn.invoke(run.request(next.snapshot, 'busy-next', 'zero', {})))
+            .toMatchObject(receiptIssue('INVOCATION_BUSY', false));
+        run.wire.changeReply = event => event.kind === 'reply' && event.status === 'tool'
+            ? Object.assign({}, event, { unexpected: true }) : event;
+        await run.unlock();
+        await vi.waitFor(() => expect(run.delivered.some(event => Object.hasOwn(event, 'unexpected'))).toBe(true));
+        expect(await work).toMatchObject({ status: 'pending', admitted: true, invocationId: 'held' });
+        expect(await run.host.interaction.readReceipt('held')).toMatchObject({ status: 'pending', admitted: true });
+        expect(await next.turn.invoke(run.request(next.snapshot, 'still-busy', 'zero', {})))
+            .toMatchObject(receiptIssue('INVOCATION_BUSY', false));
+        expect(run.posts()).toHaveLength(1);
+        expect(await run.entries()).toHaveLength(1);
+        const closed = await run.host.beginClose().completion;
+        expect(closed).toMatchObject({ resourcesReleased: true, unresolvedInvocations: [
+            { invocationId: 'held', status: 'unknown' },
+        ] });
+        expect(run.direct.some(event => event.kind === 'exited')).toBe(true);
+    } finally { await run.unlock(); }
+});
+
+it('exposes read-only snapshots while the backend gate denies both direct operations', async () => {
+    const run = await start({ toolsEnabled: false });
+    const snapshot = await run.sample();
+    try {
+        expect(snapshot.views).toHaveLength(2);
+        expect(snapshot.tools).toEqual([]);
+        expect(snapshot.refs).toMatchObject([{ refId: 'word', scope: 'public' }]);
+        const operation = run.sent.findLast(item => item.kind === 'observe' && item.retain);
+        const viewId = snapshot.views[0].id;
+        expect(operation?.id).toBeDefined();
+        const audit = { kind: 'invoke', sampleId: operation!.id, viewId } as const;
+        run.wire.transport!.send({ ...audit, id: 'tools-off', operation: 'tool', tool: { name: 'find', viewType: 'Detail' }, input: good });
+        run.wire.transport!.send({ ...audit, id: 'close-off', operation: 'closeView' });
+        for (const id of ['tools-off', 'close-off']) {
+            await vi.waitFor(() => expect(run.direct.find(event => 'id' in event && event.id === id)).toMatchObject({
+                status: 'tool', terminal: { status: 'rejected', issue: { code: 'TOOL_EXECUTION_UNAVAILABLE' } },
+            }));
+        }
+        expect(await run.entries()).toHaveLength(0);
+    } finally { snapshot.release(); }
 });

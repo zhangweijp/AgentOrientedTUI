@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { DrivenSourceContext, LLMConfig, Tool } from '@aotui/agent-driver-v2';
 import { readDesktopPreview } from '../src/core/desktop-preview.js';
 import { modelViews } from './fixtures/model-views.js';
+import { fixtureProvider, modelCall } from '../../tests/fixtures/batch-two-support.mjs';
 
 const [reportPath] = process.argv.slice(2);
 const repo = fileURLToPath(new URL('../../', import.meta.url));
@@ -22,11 +23,13 @@ const file = join(project, 'a.ts');
 const greet = 'export function greet(name: string): string {\n  return `A-v2 你好 <A> & ${name}`;\n}\n';
 type Schema = { type?: string; required?: string[]; items?: Schema; properties?: Record<string, Schema>; anyOf?: Schema[];
     description?: string; additionalProperties?: boolean };
-type Request = { model: string; messages: Array<{ role: string; content: string }>; tools?: { function: { name: string; description: string; parameters: Schema } }[] };
-const requests: Request[] = [];
+type WireMessage = { role: string; content: string | null; tool_call_id?: string;
+    tool_calls?: { id: string; function: { name: string; arguments: string } }[] };
+type Request = { model: string; messages: WireMessage[]; tools?: { function: { name: string; description: string; parameters: Schema } }[] };
+const fixtureReply = 'Captured test request.';
 const errors: string[] = [];
 const cases: Record<string, unknown> = {};
-const facts: Record<string, unknown> = { cases, requests, errors, passed: false };
+const facts: Record<string, unknown> = { cases, errors, passed: false };
 
 await mkdir(home);
 await mkdir(project);
@@ -38,25 +41,10 @@ for (const name of ['dist', 'aoapp.json', 'package.json']) {
 await symlink(join(planningPackage, 'node_modules'), join(planning, 'node_modules'), 'dir');
 await writeFile(file, greet);
 await writeFile(join(project, 'tsconfig.json'), '{"compilerOptions":{"strict":true}}');
-mock.method(os, 'homedir', () => home);
+const homedir = mock.method(os, 'homedir', () => home);
 process.env.DB_PATH = join(fixture, 'chat.sqlite');
 process.env.AOTUI_DATA_DIR = join(fixture, 'runtime-data');
 delete process.env.AOTUI_SYSTEM_INSTRUCTION_PATH;
-
-const previousFetch = globalThis.fetch;
-globalThis.fetch = async (input, init) => {
-    assert.equal(String(input), 'http://127.0.0.1:1/v1/chat/completions');
-    const request = JSON.parse(String(init?.body)) as Request;
-    const number = requests.push(request);
-    const header = { id: 'test-' + number, object: 'chat.completion.chunk', created: 1, model: request.model };
-    const frames = [
-        { ...header, choices: [{ index: 0, delta: { role: 'assistant', content: 'Captured test request.' }, finish_reason: null }] },
-        { ...header, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
-            usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 } },
-    ];
-    return new Response(frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join('') + 'data: [DONE]\n\n',
-        { headers: { 'content-type': 'text/event-stream' } });
-};
 
 const { createRuntime } = await import('@aotui/runtime');
 const { AppCatalog } = await import('../src/app-distribution/app-catalog.js');
@@ -69,17 +57,19 @@ const { projectService } = await import('../src/core/project-service.js');
 const { ModelRegistry } = await import('../src/services/model-registry.js');
 const db = await import('../src/db/index.js');
 const runtime = createRuntime();
+const provider = await fixtureProvider();
 const installation = new DesktopManager({ kernel: runtime, appCatalog: new AppCatalog({ configPath: join(fixture, 'apps.json') }) });
 const llm: LLMConfig = { model: 'fixture', apiKey: 'test-only',
-    provider: { id: 'acceptance', baseURL: 'http://127.0.0.1:1/v1' }, modelCapabilities: { toolCall: true } };
+    provider: { id: 'acceptance', baseURL: provider.url }, modelCapabilities: { toolCall: true } };
 class FixtureLLMConfig extends LLMConfigService {
     override async resolveLLMConfig() { return llm; }
     override withModelInputBudget(config: LLMConfig) { return config; }
 }
-const manager = new SessionManagerV3(installation, new FixtureLLMConfig(new ModelRegistry()), new MessageService());
+const history = new MessageService();
+const manager = new SessionManagerV3(installation, new FixtureLLMConfig(new ModelRegistry()), history);
 const topicId = 'semantic-app-acceptance';
 manager.on('message', ({ type, message }) => {
-    if (type === 'assistant' && typeof message?.content === 'string' && message.content !== 'Captured test request.') {
+    if (type === 'assistant' && typeof message?.content === 'string' && message.content !== fixtureReply) {
         errors.push(message.content);
     }
 });
@@ -87,6 +77,7 @@ const open = 'system-open_app', close = 'system-close_app';
 const ideName = 'system_ide', planningName = 'planning_app';
 const ideInstallation = 'ide_installation', planInstallation = 'planning_installation', browserInstallation = 'browser_installation';
 const workspace = ideName + '-Workspace-multi_open_file';
+const addWorkspace = ideName + '-Workspace-add_folder_to_workspace';
 const hover = ideName + '-FileDetail-lsp_hover';
 const create = planningName + '-PlanList-create_plan';
 const addPhase = planningName + '-PlanDetail-add_phase';
@@ -171,35 +162,39 @@ try {
         assert.ok(result);
         return result;
     }
-    function checkIdeStatus(messages: readonly { role: string; content: unknown }[], state: 'pending' | 'closed' | 'running') {
+    function checkIdeStatus(messages: readonly { role: string; content: unknown }[], state: 'registered' | 'running') {
         const { appId } = installed(ideInstallation);
         const directory = messages.find(message => message.role === 'user' && String(message.content).startsWith('<desktop>'));
-        const status = { pending: 'available (not started)', closed: 'not launched', running: 'running' }[state];
         const instance = state === 'running' ? `    - app_id: ${appId}\n` : '';
-        assert.ok(String(directory?.content).includes(`    - installation_id: ${ideInstallation}\n${instance}    - Status: ${status}`));
+        assert.ok(String(directory?.content).includes(`    - installation_id: ${ideInstallation}\n${instance}    - Status: ${state}`));
     }
     async function openIde(current: DrivenSourceContext, adopted = true) {
         const result = await invoke(current, open, { installation_id: ideInstallation }, adopted);
         assert.equal(result.outcomeStatus, 'succeeded', JSON.stringify(result));
-        const { appId, appInstanceId } = installed(ideInstallation);
-        assert.ok(appId && appInstanceId);
+        const { appId, instanceId } = installed(ideInstallation);
+        assert.ok(appId && instanceId);
         assert.deepEqual(result.result, { success: true, app_id: appId });
         assert.equal(appId, ideName);
         return appId;
     }
-    async function wire(label: string, toolNames: { present: string[]; absent: string[] }) {
-        const first = requests.length;
-        const marker = 'Synthetic capture ' + label;
-        await manager.sendMessage(topicId, marker);
-        const request = await waitFor(async () => requests.slice(first).find(item => JSON.stringify(item.messages).includes(marker)),
+    async function capturedWire(label: string, toolNames: { present: string[]; absent: string[] }) {
+        const request = await waitFor<Request | undefined>(async () => provider.requests.find(item => item.label === label)?.body,
             value => value !== undefined, label + ' model request');
         assert.ok(request);
         modelViews(request.messages);
         const tools = request.tools?.map(tool => tool.function.name) ?? [];
         for (const name of toolNames.present) assert.ok(tools.includes(name), `${label}: expected ${name}`);
         for (const name of toolNames.absent) assert.ok(!tools.includes(name), `${label}: unexpected ${name}`);
-        await waitFor(async () => session.agentDriver.getState(), state => state === 'idle', 'model fixture completion');
         return { tools, messages: request.messages, definitions: request.tools };
+    }
+    async function wire(label: string, toolNames: { present: string[]; absent: string[] }) {
+        const marker = 'Synthetic capture ' + label;
+        provider.replyNext({ label, text: fixtureReply });
+        await manager.sendMessage(topicId, marker);
+        const request = await capturedWire(label, toolNames);
+        assert.ok(request.messages.some(message => message.role === 'user' && message.content === marker));
+        await waitFor(async () => session.agentDriver.getState(), state => state === 'idle', 'model fixture completion');
+        return request;
     }
 
     const lifecycle: Record<string, unknown> = cases.lifecycle = {};
@@ -211,30 +206,33 @@ try {
         const actual = [open, close].map(name => request.definitions?.find(tool => tool.function.name === name)?.function);
         assert.deepEqual(actual, definitions);
     }
-    async function checkInactive(state: 'pending' | 'closed') {
-        assert.equal(installed(ideInstallation).status, state);
+    async function checkRegistered(label: 'before-open' | 'after-close') {
+        assert.equal(installed(ideInstallation).status, 'registered');
         assert.equal(installed(ideInstallation).appId, undefined);
-        assert.deepEqual(await preview(ideInstallation), { status: state, views: [] });
+        assert.deepEqual(await preview(ideInstallation), { status: 'registered', views: [] });
+        // The IDE publishes its current status inside an ordinary Root View.
+        const expected: string[] = [];
         const projected = await context(current => {
             checkControls(current);
             assert.equal(current.tools[workspace], undefined);
-            assert.deepEqual(views(current, ideName), []);
-            checkIdeStatus(current.messages, state);
+            assert.deepEqual(views(current, ideName).map(page => page.type), expected);
+            checkIdeStatus(current.messages, 'registered');
             return Object.keys(current.tools);
         });
-        const request = await wire(state, { present: [open, close], absent: [workspace] });
-        checkIdeStatus(request.messages, state);
+        const request = await wire(label, { present: [open, close], absent: [workspace] });
+        assert.deepEqual(modelViews(request.messages).filter(page => page.appId === ideName).map(page => page.type), expected);
+        checkIdeStatus(request.messages, 'registered');
         checkWireControls(request);
         assert.ok(request.messages.some(message => message.role === 'user' && message.content === DEFAULT_AOTUI_SYSTEM_INSTRUCTION));
-        lifecycle[state] = { projected, preview: await preview(ideInstallation), request };
+        lifecycle[label] = { projected, preview: await preview(ideInstallation), request };
     }
-    await checkInactive('pending');
+    await checkRegistered('before-open');
     const ide = await context(async current => {
         assert.equal((await invoke(current, open, { installation_id: ideInstallation }, false)).error?.code, 'SEMANTIC_CONTEXT_NOT_ADOPTED');
         await current.adopt?.();
         assert.equal((await invoke(current, open, { installation_id: browserInstallation }, false)).error?.code, 'INVALID_APP_TARGET');
         assert.equal((await invoke(current, close, { app_id: ideInstallation }, false)).error?.code, 'INVALID_APP_TARGET');
-        assert.equal(installed(ideInstallation).status, 'pending');
+        assert.equal(installed(ideInstallation).status, 'registered');
         return openIde(current, false);
     });
     lifecycle.running = await context(current => {
@@ -249,14 +247,14 @@ try {
     checkWireControls(runningRequest);
     lifecycle.runningRequest = runningRequest;
     await context(async current => {
-        const instance = installed(ideInstallation).appInstanceId;
+        const instance = installed(ideInstallation).instanceId;
         assert.equal((await invoke(current, open, { installation_id: ideInstallation })).error?.code, 'INVALID_APP_TARGET');
-        assert.equal(installed(ideInstallation).appInstanceId, instance);
+        assert.equal(installed(ideInstallation).instanceId, instance);
         const result = await invoke(current, close, { app_id: ide });
         assert.equal(result.outcomeStatus, 'succeeded');
         assert.deepEqual(result.result, { success: true, app_id: ide });
     });
-    await checkInactive('closed');
+    await checkRegistered('after-close');
     await manager.setSourceItemEnabled(topicId, 'apps', ideInstallation, false);
     const disabled = await context(async current => {
         checkControls(current);
@@ -264,14 +262,14 @@ try {
         assert.deepEqual(views(current, ideName), []);
         assert.ok(!current.messages.some(message => String(message.content).includes(ideName)));
         assert.equal((await invoke(current, open, { installation_id: ideInstallation })).error?.code, 'INVALID_APP_TARGET');
-        assert.equal(installed(ideInstallation).status, 'closed');
+        assert.equal(installed(ideInstallation).status, 'registered');
         return Object.keys(current.tools);
     });
-    assert.deepEqual(await preview(ideInstallation), { status: 'closed', views: [] });
-    assert.deepEqual(await preview(browserInstallation), { status: 'pending', views: [] });
+    assert.deepEqual(await preview(ideInstallation), { status: 'registered', views: [] });
+    assert.deepEqual(await preview(browserInstallation), { status: 'registered', views: [] });
     const disabledRequest = await wire('disabled', { present: [create, open, close], absent: [workspace] });
     checkWireControls(disabledRequest);
-    assert.ok(!disabledRequest.messages.some(message => message.content.includes(`installation_id: ${ideInstallation}`)));
+    assert.ok(!disabledRequest.messages.some(message => message.content?.includes(`installation_id: ${ideInstallation}`)));
     lifecycle.disabled = { projected: disabled, preview: await preview(ideInstallation), request: disabledRequest };
     await manager.setSourceItemEnabled(topicId, 'apps', planInstallation, false);
     const noTargets = await context(async current => {
@@ -386,6 +384,9 @@ try {
     await manager.setSourceItemEnabled(topicId, 'apps', ideInstallation, true);
     const reopenedIde = await context(openIde);
     await context(async current => {
+        assert.equal((await invoke(current, addWorkspace, { folderPath: project })).outcomeStatus, 'succeeded');
+    }, current => !!current.tools[addWorkspace]);
+    await context(async current => {
         assert.ok(!schema(current.tools, workspace).required?.includes('view_id'));
         assert.equal((await invoke(current, workspace, { filePaths: [file] })).outcomeStatus, 'succeeded');
     }, current => !!current.tools[workspace]);
@@ -422,6 +423,93 @@ try {
             assert.match(panel, /"value": null/);
         }
     }
+
+    const originalGuideRequest = await wire('planning guide before close', { present: [create, close], absent: [] });
+    const guide = modelViews(originalGuideRequest.messages).find(page => page.appId === planAppId && page.type === 'Root');
+    assert.ok(guide);
+    await context(async current => {
+        assert.equal((await invoke(current, close, { app_id: planAppId })).outcomeStatus, 'succeeded');
+    });
+    const closedGuideRequest = await wire('planning guide after ordinary close', { present: [open, close], absent: [create] });
+    assert.deepEqual(modelViews(closedGuideRequest.messages).filter(page => page.appId === planAppId).map(page => page.markup), [guide.markup]);
+    await context(async current => {
+        const result = await invoke(current, open, { installation_id: planInstallation });
+        assert.equal(result.outcomeStatus, 'succeeded');
+        assert.deepEqual(result.result, { success: true, app_id: planAppId });
+    });
+    const reopenedGuideRequest = await wire('planning guide after same identity reopens', { present: [create], absent: [] });
+    assert.deepEqual(modelViews(reopenedGuideRequest.messages).filter(page => page.appId === planAppId && page.type === 'Root').map(page => page.markup), [guide.markup]);
+
+    const reopenedInstance = installed(planInstallation).instanceId;
+    await context(async current => {
+        assert.equal((await invoke(current, close, { app_id: planAppId })).outcomeStatus, 'succeeded');
+    });
+    assert.equal(installed(planInstallation).status, 'registered');
+    const compactionTool = 'context_compact';
+    const compactionCallId = 'compact-planning-guide';
+    const compactionInput = { force: true, summary: [
+        '## Goal', 'Continue validating the Planning application.',
+        '## Instructions', 'Open Planning before using its business Tools.',
+        '## Discoveries', 'Planning was closed after reading its guide.',
+        '## Accomplished', 'Verified Plan Schema and Ref behavior.',
+        '## Relevant files / directories', 'Synthetic Planning workspace.',
+    ].join('\n') };
+    const compactLabel = 'compact planning history', continuedLabel = 'resume from compacted planning history';
+    const compactMarker = 'Synthetic capture ' + compactLabel;
+    provider.replyNext({ label: compactLabel, calls: [modelCall(compactionCallId, compactionTool, compactionInput)],
+        beforeReply: () => provider.replyNext({ label: continuedLabel, text: fixtureReply }) });
+    await manager.sendMessage(topicId, compactMarker);
+    const compactGuideRequest = await capturedWire(compactLabel, { present: [compactionTool, open], absent: [create] });
+    assert.ok(compactGuideRequest.messages.some(message => message.role === 'user' && message.content === compactMarker));
+    assert.deepEqual(modelViews(compactGuideRequest.messages).filter(page => page.appId === planAppId).map(page => page.markup), [guide.markup]);
+
+    const compactedGuideRequest = await capturedWire(continuedLabel, { present: [compactionTool, open, close], absent: [create] });
+    assert.deepEqual(modelViews(compactedGuideRequest.messages).filter(page => page.appId === planAppId), []);
+    assert.ok(!compactedGuideRequest.messages.some(message => message.content?.includes('Synthetic capture ')));
+    const compactedHistory = compactedGuideRequest.messages.filter(message => message.role === 'assistant' || message.role === 'tool');
+    assert.deepEqual(compactedHistory.map(message => message.role), ['assistant', 'tool']);
+    const [assistant, receipt] = compactedHistory;
+    assert.equal(assistant.tool_calls?.length, 1);
+    const actualCall = assistant.tool_calls[0];
+    assert.equal(actualCall.id, compactionCallId);
+    assert.equal(actualCall.function.name, compactionTool);
+    assert.deepEqual(JSON.parse(actualCall.function.arguments), compactionInput);
+    assert.equal(receipt.tool_call_id, compactionCallId);
+    assert.ok(receipt.content);
+    const compacted = JSON.parse(receipt.content);
+    assert.equal(compacted.success, true);
+    assert.equal(compacted.trigger, 'agent');
+    assert.equal(compacted.summary, compactionInput.summary);
+    assert.ok(compacted.compactedMessageCount > 0);
+    const stored = history.getMessages(topicId);
+    assert.ok(stored.some(message => message.role === 'user' && message.content === compactMarker));
+    const storedReceipt = stored.flatMap(message => message.role === 'tool' ? message.content : [])
+        .find(part => part.type === 'tool-result' && part.toolCallId === compactionCallId);
+    assert.ok(storedReceipt?.type === 'tool-result' && storedReceipt.output.type === 'json');
+    assert.deepEqual(storedReceipt.output.value, compacted);
+    await waitFor(async () => session.agentDriver.getState(), state => state === 'idle', 'compaction continuation completion');
+
+    await context(async current => {
+        const result = await invoke(current, open, { installation_id: planInstallation });
+        assert.equal(result.outcomeStatus, 'succeeded');
+        assert.deepEqual(result.result, { success: true, app_id: planAppId });
+    });
+    assert.notEqual(installed(planInstallation).instanceId, reopenedInstance);
+    const rebuiltGuideRequest = await wire('planning guide rebuilt after compaction', { present: [create], absent: [] });
+    assert.deepEqual(modelViews(rebuiltGuideRequest.messages).filter(page => page.appId === planAppId && page.type === 'Root')
+        .map(page => page.markup), [guide.markup]);
+    const planningTools = (request: Awaited<ReturnType<typeof wire>>) => request.definitions?.map(tool => tool.function)
+        .filter(tool => tool.name.startsWith(planAppId + '-')).sort((a, b) => a.name.localeCompare(b.name));
+    assert.ok(planningTools(reopenedGuideRequest)?.some(tool => tool.name === create));
+    assert.deepEqual(planningTools(rebuiltGuideRequest), planningTools(reopenedGuideRequest));
+
+    await manager.setSourceItemEnabled(topicId, 'apps', planInstallation, false);
+    const revokedGuideRequest = await wire('planning guide after permission change', { present: [close], absent: [create] });
+    assert.equal(installed(planInstallation).status, 'running');
+    assert.deepEqual(modelViews(revokedGuideRequest.messages).filter(page => page.appId === planAppId), []);
+    cases.staticGuide = { originalGuideRequest, closedGuideRequest, reopenedGuideRequest, compactGuideRequest, compactedGuideRequest,
+        compacted, rebuiltGuideRequest, revokedGuideRequest };
+
     const shutdownDesktop = session.desktop.id;
     const beginClose = session.desktop.beginClose.bind(session.desktop);
     const closeHandles: Array<ReturnType<typeof beginClose>> = [];
@@ -435,16 +523,19 @@ try {
     assert.throws(() => runtime.getDesktop(shutdownDesktop));
     const closeReport = await closeHandles[0]!.completion;
     cases.sessionClose = closeReport;
-    assert.equal(closeReport.desktopId, shutdownDesktop);
     assert.equal(closeReport.scope, 'desktop');
+    assert.equal(closeReport.desktopId, shutdownDesktop);
     assert.equal(closeReport.state, 'settled');
     assert.equal(closeReport.ok, true);
     assert.equal(closeReport.resourcesReleased, true);
-    assert.equal(closeReport.hasFailures, false);
+    assert.deepEqual(closeReport.failures, []);
     assert.equal(session.state, 'destroyed');
     assert.deepEqual(errors, []);
+    assert.deepEqual(provider.failures, []);
+    assert.equal(provider.requests.length, 13);
+    assert.ok(provider.requests.every(request => typeof request.label === 'string'));
     facts.passed = true;
-    console.log('PASS Planning Schema/Ref, Host lifecycle and model request, native tsgo hover projection');
+    console.log('PASS Planning Schema/Ref, Static compaction and Host model requests, native tsgo hover projection');
 } catch (error) {
     facts.failure = String(error instanceof Error ? error.stack : error);
     throw error;
@@ -455,8 +546,11 @@ try {
     await manager.shutdownSession(topicId);
     await desktopManager.getKernel().beginClose().completion;
     db.closeDatabase();
+    await provider.close();
+    facts.requests = provider.requests.map(request => request.body);
+    facts.providerRequests = provider.requests.map(({ label, inputBytes }) => ({ label, inputBytes }));
+    homedir.mock.restore();
     if (reportPath) await writeFile(resolve(reportPath), JSON.stringify(facts, null, 2) + '\n');
-    globalThis.fetch = previousFetch;
     await rm(fixture, { recursive: true, force: true });
     assert.equal(shutdown.resourcesReleased, true);
     assert.equal(shutdown.ok, true, JSON.stringify(shutdown));

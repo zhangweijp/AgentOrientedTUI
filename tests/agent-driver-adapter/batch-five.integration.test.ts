@@ -1,49 +1,89 @@
-import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import { expect, it } from 'vitest';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Window } from 'happy-dom';
+import type { InvocationContext } from '@aotui/runtime';
+import { projectDesktop } from '@aotui/runtime/adapters';
+import { AUTHOR_TABLE, DIAGRAM, FILES, RAW_PARTS } from '../../sdk/tests/fixtures/batch-five-content.js';
+import { completed, fileDesktop, fileRef, filesPreview, operations } from '../fixtures/phase-five-files.js';
+import { journal, modelCall } from '../fixtures/batch-two-support.mjs';
+import { localModel, sourceContext, userText, wireTools } from '../fixtures/provider-mode-local.mjs';
 
-const run = promisify(execFile);
-const prepare = fileURLToPath(new URL('../fixtures/prepare-batch-two-consumer.mjs', import.meta.url));
-
-it('sends author Markdown, table structure and original mount routes through both installed API hosts', async () => {
-    const scratch = await mkdtemp(join(tmpdir(), 'aotui-markdown-integration-'));
-    const evidence = process.env.AOTUI_BATCH_FIVE_EVIDENCE || scratch;
+it('preserves authored Markdown on the actual model wire and rejects an unrepresentable field without rewriting the committed file', async () => {
+    const file = AUTHOR_TABLE + RAW_PARTS.join('') + '\n[stock list](<' + FILES.spacedTarget +
+        '>)\n\n```mermaid\n' + DIAGRAM + '\n```\n';
+    const edits: InvocationContext[] = [];
+    const f = await fileDesktop(file, { policyForApp: () => ({
+        project: ({ source }) => ({
+            refs: Object.values(source.refs).map(({ ownerViewId: viewId, id: refId }) => ({ viewId, refId })),
+            toolIds: Object.keys(source.tools), closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
+        }),
+        authorize(context) {
+            if (context.source.kind === 'tool' && context.source.tool.name === 'edit') edits.push(context);
+            return true;
+        },
+        canReadReceipt: () => true,
+    }) });
+    const source = new f.SemanticAOTUIDrivenSource(f.desktop);
+    const run = await localModel('openai', [sourceContext(source.name, source.getContext.bind(source))], { strict: false });
+    const window = new Window();
     try {
-        const runs = await Promise.allSettled(['product', 'independent'].map(async mode => {
-            const configured = mode === 'product' ? process.env.AOTUI_BATCH_FIVE_PRODUCT : process.env.AOTUI_BATCH_FIVE_INDEPENDENT;
-            const consumer = configured || join(scratch, `${mode}-consumer`);
-            if (!configured) await run(process.execPath, [prepare, consumer, 'batch-five', ...(mode === 'product' ? ['--product'] : [])]);
-            const folder = join(evidence, mode);
-            await mkdir(folder, { recursive: true });
-            await run(process.execPath, [join(consumer, 'batch-five-host.mjs'), mode, folder], { cwd: consumer, maxBuffer: 8 * 1024 * 1024 });
-            return JSON.parse(await readFile(join(folder, mode + '.json'), 'utf8'));
-        }));
-        const result = runs.map(run => {
-            if (run.status === 'rejected') throw run.reason;
-            return run.value;
+        const running = await f.desktop.openApp('files');
+        await run.step('Open Markdown file', [modelCall('open', operations.open, { name: 'b.txt' })]);
+        const selected = (await filesPreview(running)).find(view => view.name === 'b.txt')!;
+        const pageText = (wire: Parameters<typeof userText>[0]) => userText(wire).find((text: string) =>
+            text.startsWith('<view ') && text.includes('view_id="' + selected.id + '"'));
+        const invalid = 'saved but not XML' + String.fromCodePoint(1);
+        const input = { view_id: selected.id, expected: fileRef(selected), text: invalid };
+
+        const sample = await running.observe();
+        if (sample.status === 'rejected') throw new Error(sample.issue.message);
+        let independent;
+        try {
+            independent = projectDesktop({ apps: [{ snapshot: sample.snapshot }], catalog: f.desktop.listApps().map(app => ({ app })),
+                capabilities: ['closeView', 'inspectRef'] }).views.find(view => view.viewId === selected.id)!;
+        } finally { expect(sample.snapshot.release()).toEqual([]); }
+
+        const shown = await run.step('Read the exact author markup, then save the raw value',
+            [modelCall('save-original', operations.edit, input)], undefined, undefined, 'AOTUI_XML_UNSUPPORTED');
+        expect(pageText(shown.body)).toBe(independent.content);
+        expect(wireTools(shown.body)).toContainEqual(expect.objectContaining({ name: 'run_code' }));
+        const decoded = new window.DOMParser().parseFromString(pageText(shown.body)!, 'text/xml');
+        expect(decoded.querySelectorAll('view')).toHaveLength(1);
+        expect(decoded.documentElement.getAttributeNames()).toEqual(['view_id', 'view_type', 'app_id', 'app_name']);
+        expect(decoded.documentElement.textContent).toContain('# b.txt\n\n' + file);
+
+        expect(run.results.get('save-original')).toMatchObject({ outcomeStatus: 'succeeded' });
+        expect(run.history.flatMap(({ role, content }: { role: string; content: unknown }) => role === 'tool' ? [content] : [])).toContainEqual(
+            expect.arrayContaining([expect.objectContaining({ toolCallId: 'save-original', output: { type: 'json', value: { success: true } } })]));
+        expect(edits).toMatchObject([{ source: { receiver: { viewId: selected.id, viewInstanceId: selected.viewInstanceId } },
+            rawInput: { expected: fileRef(selected), text: invalid } }]);
+        const { invocationId } = edits[0]!;
+        expect(invocationId).not.toBe('save-original');
+        const original = await running.readReceipt(invocationId);
+        expect(original).toMatchObject(completed);
+        expect(await readFile(join(f.folder, 'b.txt'), 'utf8')).toBe(invalid);
+        expect((await filesPreview(running)).find(view => view.id === selected.id)?.body).toContain(invalid);
+        const sent = run.requests.length;
+        await expect(source.getContext()).rejects.toMatchObject({
+            code: 'AOTUI_XML_UNSUPPORTED', path: '$.view.content', appId: running.appId, viewId: selected.id,
         });
-        for (const proof of result) {
-            expect(proof).toMatchObject({ passed: true, shutdown: { resourcesReleased: true, workers: { report: { total: 0 } } },
-                effects: { stored: 'stored once', writes: [{ operation: 'save_bad_table' }],
-                    handlers: [{ id: 'right', value: 'left in original observation' }], pings: [{ peer: 'healthy' }] } });
-        }
-        const [product, portable] = result;
-        expect(product.initial).toEqual(portable.initial);
-        expect(product.fault.issue).toEqual(portable.fault.issue);
-        expect(product.fault.repaired).toEqual(portable.fault.repaired);
-        const requestFacts = (proof: typeof product) => proof.requests.map(({ label, body }: { label: string; body: {
-            messages: { role: string; content: unknown }[];
-            tools: { function: { name: string; parameters: object } }[];
-        } }) => ({ label, views: body.messages.flatMap(message => message.role === 'user' && typeof message.content === 'string' &&
-            message.content.startsWith('<view ') ? [message.content] : []).sort(),
-        tools: body.tools.map(tool => tool.function).filter(tool => !tool.name.startsWith('system-') && tool.name !== 'run_code')
-            .map(tool => [tool.name, tool.parameters]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))) }));
-        for (const { body } of product.requests) expect(body.tools.filter((tool: { function: { name: string } }) =>
-            tool.function.name === 'run_code')).toHaveLength(1);
-        expect(requestFacts(product)).toEqual(requestFacts(portable));
-    } finally { await rm(scratch, { recursive: true, force: true }); }
-}, 100_000);
+        expect(run.requests).toHaveLength(sent);
+
+        const repaired = 'Markdown recovery\r\n\r\n' + AUTHOR_TABLE;
+        await writeFile(join(f.folder, 'b.txt'), repaired);
+        const recovery = await f.turn(running, new Map([[selected.viewInstanceId, { kind: 'omitted' }]]));
+        expect(await recovery.invoke(operations.open, 'refresh-external', { name: 'b.txt' })).toMatchObject(completed);
+        const after = await run.step('Read the current repaired Markdown');
+        expect(pageText(after.body)).toContain('Markdown recovery&#13;');
+        expect(pageText(after.body)).not.toContain('saved but not XML');
+        expect((await filesPreview(running)).find(view => view.id === selected.id)?.viewInstanceId).toBe(selected.viewInstanceId);
+        expect(await running.readReceipt(invocationId)).toEqual(original);
+        expect(await journal(f.folder, 'edits')).toEqual([{ name: 'b.txt', text: invalid }]);
+    } finally {
+        await window.happyDOM.close();
+        await run.close();
+        await source.dispose();
+        expect(await f.close()).toMatchObject({ ok: true, resourcesReleased: true });
+    }
+}, 20_000);

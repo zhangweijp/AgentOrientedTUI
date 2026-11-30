@@ -26,16 +26,19 @@ async function waitFor(read, target) {
 try {
     await mkdir(home);
     await writeFile(join(folder, 'entry.mjs'), `import { createApp, createView, defineViewType } from '@aotui/sdk';
-const Item = defineViewType({ name: 'Item', multiplicity: 'single', region: 'dynamic' });
-export default createApp({ app_name: '${name}', viewTypes: [Item], initialize({ launchConfig, publish: publishAuthorFrame }) {
+const Item = defineViewType({ name: 'Item', multiplicity: 'single', id: 'current' });
+export default createApp({ app_name: '${name}', initialize(app) {
+    const { launchConfig, publish } = app;
     if (launchConfig?.AOTUI_DATA_DIR !== ${JSON.stringify(dataDir)}) throw Error('Expected the Host data directory in launchConfig.');
-    const current = (() => { const handle = createView(Item, { id: 'current' }); return { handle, frame: () => handle.frame({ body: 'View from the custom manifest entry' }) }; })();
-    publishAuthorFrame(() => ([current]).map(page => page.frame()));
+    app.defineViewTypes([Item]);
+    const current = createView(Item);
+    const result = publish(() => [current.frame({ body: 'View from the custom manifest entry' })]);
+    if (!result.ok) throw new Error(result.issue.message);
 }});
 `);
     await writeFile(join(folder, 'aoapp.json'), JSON.stringify({
-        app_name: name, version: '0.1.0', toolAuthoringProtocol: 'view-type-tools-v9',
-        appLifecycleSupport: 'app-lifecycle-v3', entry: { main: './entry.mjs' },
+        app_name: name, version: '0.1.0', toolAuthoringProtocol: 'view-type-tools-v10',
+        appLifecycleSupport: 'app-lifecycle-v4', entry: { main: './entry.mjs' },
     }));
     await runCli('install', '.');
     const first = JSON.parse(await readFile(config, 'utf8')).apps[name];
@@ -64,7 +67,7 @@ export default createApp({ app_name: '${name}', viewTypes: [Item], initialize({ 
         await waitFor(() => output + errors, 'Runtime ready.');
         child.stdin.write('snapshot\n');
         await waitFor(() => output, 'View from the custom manifest entry');
-        assert.match(output, /<view view_id="current" view_type="Item" app_id="cli_manifest" app_name="cli_manifest" region="dynamic">/);
+        assert.match(output, /<view view_id="current" view_type="Item" app_id="cli_manifest" app_name="cli_manifest">/);
         child.stdin.end('exit\n');
         assert.deepEqual(await finished, [0, null]);
         assert.equal(errors, '');

@@ -6,10 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mock } from 'node:test';
 import { createRuntime, type DesktopID, type IDesktop } from '@aotui/runtime';
-import type { AgentDriverV2, AgentDriverV2Config, LLMConfig, ToolResult } from '@aotui/agent-driver-v2';
+import { AgentDriverV2, type AgentDriverV2Config, type LLMConfig, type ToolResult } from '@aotui/agent-driver-v2';
 import type { PendingAppReceipt } from '@aotui/agent-driver-adapter';
 import type { DesktopManager } from '../src/core/desktop-manager.js';
-import { fixtureProvider } from '../../tests/fixtures/batch-two-support.mjs';
+import { fixtureProvider, watchUntil } from '../../tests/fixtures/batch-two-support.mjs';
 
 const folder = await mkdtemp(join(tmpdir(), 'aotui-b2-host-'));
 process.env.DB_PATH = join(folder, 'chat.sqlite');
@@ -37,7 +37,7 @@ const appFolders = new Map<string, string>();
 const appDesktops = new Map<string, IDesktop>();
 const remembered = new Map<string, { locator: PendingAppReceipt; result: Readonly<ToolResult>; subcallId?: string }>();
 const remember = PendingAppReceipts.prototype.remember;
-const capture = mock.method(PendingAppReceipts.prototype, 'remember', function (this: PendingAppReceipts, locator: PendingAppReceipt, result: Readonly<ToolResult>, subcallId?: string) {
+const capture = mock.method(PendingAppReceipts.prototype, 'remember', function (this: InstanceType<typeof PendingAppReceipts>, locator: PendingAppReceipt, result: Readonly<ToolResult>, subcallId?: string) {
     remembered.set(result.toolCallId, { locator, result, subcallId });
     return remember.call(this, locator, result, subcallId);
 });
@@ -58,15 +58,7 @@ try {
 import {createApp,createView,defineViewType} from ${JSON.stringify(sdk)};
 import {watch,existsSync,writeFileSync,appendFileSync} from 'node:fs';
 import {join} from 'node:path';
-const Work=defineViewType()({name:'Work',multiplicity:'single',region:'dynamic',onClose:{execute:({context})=>context.close()},tools:{
-    write:{description:'Write once',inputSchema:{type:'object',properties:{name:{enum:['native','console']}},required:['name']},
-        execute:({context,input})=>context.once(input.name)}
-}});
-const Aux=defineViewType()({name:'Aux',multiplicity:'single',region:'dynamic',onClose:{execute:({context})=>context.short()},tools:{
-    probe:{description:'Ordinary tool not allowed by close-only selection',inputSchema:{type:'object',properties:{}},execute:()=>{throw Error('must not enter from a close-only turn')}}
-}});
-const page=createView(Work),aux=createView(Aux);
-export default createApp({app_name:'b2receipt',viewTypes:[Work,Aux],initialize(a){
+export default createApp({app_name:'b2receipt',initialize(a){
     const folder=a.launchConfig.folder;
     async function once(name) {
         const entered=join(folder,'entered-'+name),release=join(folder,'release-'+name);
@@ -78,8 +70,22 @@ export default createApp({app_name:'b2receipt',viewTypes:[Work,Aux],initialize(a
         return {success:true,data:{written:name}};
     }
     let shortCalls=0;
-    a.publish(()=>[page.frame({body:'ready',context:{once,async close(){const value=await once('close');a.publish(()=>[]);return value;}}}),
-        aux.frame({body:'independent close',context:{short(){return {success:true,data:{calls:++shortCalls}};}}})]);
+    const Work=defineViewType({name:'Work',multiplicity:'single',onClose:{async execute(){
+        const value=await once('close');
+        const commit=a.publish(()=>[]);
+        if(!commit.ok)throw Error(commit.issue.message);
+        return value;
+    }},tools:{
+        write:{description:'Write once',inputSchema:{type:'object',properties:{name:{enum:['native','console']}},required:['name']},
+            execute:({input})=>once(input.name)}
+    }});
+    const Aux=defineViewType({name:'Aux',multiplicity:'single',onClose:{execute(){return {success:true,data:{calls:++shortCalls}};}},tools:{
+        probe:{description:'Ordinary tool not allowed by close-only selection',inputSchema:{type:'object',properties:{}},execute:()=>{throw Error('must not enter from a close-only turn')}}
+    }});
+    a.defineViewTypes([Work,Aux]);
+    const page=createView(Work),aux=createView(Aux);
+    const commit=a.publish(()=>[page.frame({body:'ready'}),aux.frame({body:'independent close'})]);
+    if(!commit.ok)throw Error(commit.issue.message);
 }});
 `);
     await db.initDatabase();
@@ -88,9 +94,10 @@ export default createApp({app_name:'b2receipt',viewTypes:[Work,Aux],initialize(a
         sourceControls:{apps:{enabled:true,disabledItems:[]},skill:{enabled:false,disabledItems:[]},mcp:{enabled:false,disabledItems:[],allowedServers:[]}}});
     const desktops={
         async createDesktop(id:DesktopID){
-            const desktop=await runtime.createDesktop(id);appDesktops.set(id,desktop);
+            const desktop=await runtime.createDesktop({id});appDesktops.set(id,desktop);
             const data=join(folder,'app-'+appFolders.size);await mkdir(data);appFolders.set(id,data);
-            await desktop.installDynamicWorkerApp(app,{name:'b2receipt',config:{folder:data}});
+            desktop.registerApp({installationId:'b2receipt',name:'b2receipt',modulePath:app,config:{folder:data}});
+            await desktop.openApp('b2receipt');
             return desktop;
         },
         async getAppsConfig(){return {b2receipt:{}};},
@@ -102,12 +109,14 @@ export default createApp({app_name:'b2receipt',viewTypes:[Work,Aux],initialize(a
     const topic=host.getSessionManager()!.getSession(topicId)!;
     const im=host['imSessionManager']!.getSession(imId)!;
     assert.ok(topic && im);
+    assert.ok(im.agentDriver instanceof AgentDriverV2);
     for (const [sessionId,driver] of [[topicId,topic.agentDriver],[imId,im.agentDriver]] as const) {
         const data=appFolders.get(sessionId)!; assert.ok(data);
         // Only the real Host's save callback is wrapped with a barrier. Driver,
         // Source and receipt storage retain their production implementations.
         const driverConfig=(driver as unknown as {config:AgentDriverV2Config}).config;
         const originalSave=driverConfig.onToolResult!;
+        const invocationIds = new Set<string>();
         for(const kind of kinds){
             const id=sessionId+'-'+kind;
             const saveEntered=Promise.withResolvers<readonly ToolResult[]>(),allowSave=Promise.withResolvers<void>();
@@ -130,49 +139,51 @@ export default createApp({app_name:'b2receipt',viewTypes:[Work,Aux],initialize(a
                 const results=await within(saveEntered.promise,'Driver did not enter actual save callback');
                 const record=remembered.get(id);assert.ok(record);
                 assert.equal(results.length,1);assert.equal(results[0],record.result);
+                assert.equal(record.result.toolCallId,id);
                 assert.equal(saved,false);assert.equal(closed,false);
                 assert.equal(record.locator.desktopId,sessionId);
                 assert.equal(record.locator.appId,'b2receipt');
-                if(kind==='console')assert.equal(record.subcallId,record.locator.invocationId);
-                else assert.equal(record.locator.invocationId,id);
-                // Schedule one trusted close-only operation only after the original
-                // model consumption and actual save boundary have both completed.
-                let shortStarted=false;
-                const short=kind==='native' ? closing.then(async()=>{
-                    shortStarted=true;
-                    await (driver as unknown as {runInFlight?:Promise<void>}).runInFlight;
+                assert.notEqual(record.locator.invocationId,id);
+                assert.ok(!invocationIds.has(record.locator.invocationId));
+                invocationIds.add(record.locator.invocationId);
+                if(kind==='console') {
+                    assert.equal(record.subcallId,record.locator.invocationId);
+                    const value=record.result.result;
+                    assert.ok(value && typeof value==='object' && 'subcalls' in value && Array.isArray(value.subcalls));
+                    assert.equal(value.subcalls.length,1);
+                    assert.equal(value.subcalls[0].invocationId,record.subcallId);
+                } else {
+                    assert.equal(record.subcallId,undefined);
+                    assert.ok(!JSON.stringify(record.result).includes(record.locator.invocationId));
+                }
+                async function checkCloseOnly() {
                     const desktop=appDesktops.get(sessionId)!;
                     const entry=desktop.listApps().find(app=>app.appId==='b2receipt')!;
-                    const access=desktop.getRunningApp(entry.appId!,entry.appInstanceId!);assert.equal(access.status,'ready');
-                    if(access.status!=='ready')throw Error(access.issue.code);
-                    const scope=desktop.createCandidateScope();
+                    assert.equal(entry.status,'running');
+                    const access=desktop.getRunningApp(entry.appId!,entry.instanceId!);assert.equal(access.status,'ready');
+                    const sampled=await access.app.observe();assert.equal(sampled.status,'observed');
+                    const {snapshot}=sampled;
                     try{
-                        const prepared=await scope.observe(access.app);assert.equal(prepared.status,'prepared');
-                        if(prepared.status!=='prepared')throw Error(prepared.issue.code);
-                        const {candidate}=prepared,observation=candidate.observation;
-                        const aux=observation.views.find(v=>v.type==='Aux')!;assert.equal(aux.canClose,true);
-                        const target={appId:entry.appId!,instanceId:entry.appInstanceId!,viewId:aux.id,viewInstanceId:aux.viewInstanceId};
-                        const selected=desktop.adoptTurn({apps:[{candidate,windows:{activeViews:[],closeViews:[{viewId:aux.id,viewInstanceId:aux.viewInstanceId}]}}]});
-                        assert.equal(selected.status,'adopted');if(selected.status!=='adopted')throw Error(selected.issue.code);
+                        const aux=snapshot.views.find(v=>v.type==='Aux')!;assert.equal(aux.canClose,true);
+                        const selected=desktop.adoptTurn({apps:[{snapshot,viewIds:[],toolIds:[],refs:[],closeViewIds:[aux.id]}]});
+                        assert.equal(selected.status,'adopted');
                         try{
-                            const probe=observation.tools.find(t=>t.name==='probe')!;
-                            const denied=await selected.turn.invoke(entry.appId!,{observationId:observation.observationId,toolId:probe.id,invocationId:sessionId+'-not-granted',input:{}});
-                            assert.equal(denied.kind,'refused');
-                            const request={turn:selected.turn,target,invocationId:sessionId+'-short-close'};
-                            const one=await desktop.closeView(request);assert.equal(one.kind,'receipt');
-                            if(one.kind!=='receipt')throw Error(JSON.stringify(one));
-                            assert.equal(one.receipt.outcome.status,'succeeded');
-                            assert.deepEqual(JSON.parse(JSON.stringify(one.receipt.outcome.value)),{success:true,data:{calls:1}});
-                            assert.equal(one.locator.observationId,observation.observationId);
-                            assert.deepEqual(await desktop.closeView(request),one);
+                            const probe=snapshot.tools.find(t=>t.name==='probe')!;
+                            const denied=await selected.turn.invoke({kind:'tool',appId:snapshot.appId,toolId:probe.id,invocationId:sessionId+'-not-granted',input:{}});
+                            assert.equal(denied.status,'rejected');assert.equal(denied.admitted,false);
+                            const request={kind:'closeView' as const,appId:snapshot.appId,viewId:aux.id,invocationId:sessionId+'-short-close'};
+                            const one=await selected.turn.invoke(request);assert.equal(one.status,'completed',JSON.stringify(one));
+                            assert.equal(one.admitted,true);
+                            assert.deepEqual(JSON.parse(JSON.stringify(one.result)),{success:true,data:{calls:1}});
+                            assert.equal(one.instanceId,snapshot.instanceId);
+                            assert.deepEqual(await selected.turn.invoke(request),one);
                             const preview=await access.app.preview();assert.equal(preview.status,'previewed');
-                            if(preview.status==='previewed')assert.ok(preview.views.some(v=>v.viewInstanceId===aux.viewInstanceId));
-                            assert.deepEqual(await desktop.readReceipt(one.locator),one);
+                            assert.ok(preview.views.some(v=>v.viewInstanceId===aux.viewInstanceId));
+                            assert.deepEqual(await desktop.readReceipt({appId:one.appId,instanceId:one.instanceId,invocationId:one.invocationId}),one);
                         }finally{assert.deepEqual(selected.turn.release(),[]);}
-                    }finally{assert.deepEqual(scope.discard(),[]);}
+                    }finally{assert.deepEqual(snapshot.release(),[]);}
                     console.log('PASS',sessionId,'short close-only after actual save; original locator; callback once; mount remains');
-                }):undefined;
-                await Promise.resolve();assert.equal(shortStarted,false);
+                }
                 allowSave.resolve();await within(closing,'closeToolTurn did not await real save');
                 assert.equal(saved,true);
                 await (driver as unknown as {runInFlight?:Promise<void>}).runInFlight;
@@ -181,14 +192,25 @@ export default createApp({app_name:'b2receipt',viewTypes:[Work,Aux],initialize(a
                 assert.ok(message && 'id' in message && typeof message.id==='string', JSON.stringify(messages));
                 const query={messageId:message.id,toolCallId:id,...(record.subcallId?{subcallId:record.subcallId}:{})};
                 const read=()=>sessionId===topicId?host.getSessionManager()!.readAppReceipt(topicId,query,5000):host.readIMAppReceipt(imId,query,5000);
+                const pending=await read();
+                assert.equal(pending.status,'pending',JSON.stringify(pending));
+                assert.equal(pending.admitted,true);
+                assert.equal(pending.invocationId,record.locator.invocationId);
                 await writeFile(join(data,'release-'+kind),'release');
-                const receipt=await read();
-                await short;
-                assert.equal(receipt.kind,'receipt',JSON.stringify(receipt));
-                assert.equal(receipt.receipt.executionPhase,'entered-returned');
-                assert.equal(receipt.receipt.outcome.status,'succeeded');
-                assert.deepEqual(JSON.parse(JSON.stringify(receipt.receipt.outcome.value)),{success:true,data:{written:kind}});
-                assert.equal(receipt.locator.invocationId,record.locator.invocationId);
+                const receipt=await watchUntil(async()=>{
+                    const status=await read();
+                    return status.status==='pending' ? undefined : status;
+                });
+                assert.equal(receipt.status,'completed',JSON.stringify(receipt));
+                assert.equal(receipt.admitted,true);
+                assert.deepEqual(JSON.parse(JSON.stringify(receipt.result)),{success:true,data:{written:kind}});
+                assert.equal(receipt.invocationId,record.locator.invocationId);
+                assert.equal(receipt.instanceId,record.locator.instanceId);
+                const {appId,instanceId,invocationId}=record.locator;
+                const desktop=appDesktops.get(sessionId)!;
+                assert.deepEqual(await desktop.readReceipt({appId,instanceId,invocationId}),receipt);
+                assert.equal((await desktop.readReceipt({appId,instanceId,invocationId:id})).status,'unavailable');
+                if(kind==='native') await checkCloseOnly();
                 console.log('PASS',sessionId,kind,'actual result identity, save barrier, stored message, original late Receipt');
             } finally {allowSave.resolve();driverConfig.onToolResult=originalSave;await writeFile(join(data,'release-'+kind),'release');}
         }

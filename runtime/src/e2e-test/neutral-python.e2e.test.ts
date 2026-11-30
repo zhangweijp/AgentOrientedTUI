@@ -1,453 +1,369 @@
-import { expect, it } from 'vitest';
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { readFile, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawn } from 'node:child_process';
-import { createInterface } from 'node:readline';
-import type { TransportEvents } from '../adapters/execution-transport.js';
-const {externalAppProtocol}:typeof import('../adapters/external-app-protocol.js')=await import(new URL('../../dist/adapters/external-app-protocol.js',import.meta.url).href);
-const {startupControl}:typeof import('../adapters/execution-transport.js')=await import(new URL('../../dist/adapters/execution-transport.js',import.meta.url).href);
-const {readRuntimeProtocolIssue}:typeof import('../adapters/initialization-error.js')=await import(new URL('../../dist/adapters/initialization-error.js',import.meta.url).href);
-import type { AppExecutionBackend } from '../spi/runtime/execution-backend.js';
-import type { IDesktop, RunningApp } from '../index.js';
+import { expect, it } from 'vitest';
+import type { AppSnapshot, JsonObject, Turn } from '@aotui/core';
+import { localCommandBackend } from '../adapters/local-command-backend.js';
+import { startExecutionBackend, type TransportEvent } from '../adapters/execution-transport.js';
+import { readRuntimeProtocolIssue } from '../adapters/initialization-error.js';
+import { createRuntime } from '../facades/facades.js';
+import { createAppId, createDesktopId } from '../spi/core/id-factory.js';
+import type { IDesktop, RunningApp } from '../spi/runtime/kernel.interface.js';
+import type { AppExecutionRequest, ExecutionReply } from '../spi/runtime/execution-backend.js';
 
-const { createRuntime }: typeof import('../index.js') = await import(new URL('../../dist/index.js', import.meta.url).href);
 const program = fileURLToPath(new URL('../../examples/python-files.py', import.meta.url));
-const succeeded = {kind:'receipt', receipt:{executionPhase:'entered-returned',outcome:{status:'succeeded'}}};
-async function observe(desktop: IDesktop, app: RunningApp) {
-    const scope = desktop.createCandidateScope();
-    try {
-        const result = await scope.observe(app);
-        if (result.status !== 'prepared') throw Error(JSON.stringify(result));
-        const {candidate}=result, o=candidate.observation;
-        const views=o.views.map(v=>({viewId:v.id,viewInstanceId:v.viewInstanceId}));
-        const adopted=desktop.adoptTurn({apps:[{candidate,windows:{activeViews:views,closeViews:views.filter((_,i)=>o.views[i]!.canClose)}}]});
-        if(adopted.status!=='adopted')throw Error(JSON.stringify(adopted));
-        return {o,turn:adopted.turn};
-    } finally {scope.discard();}
-}
-function call(app:RunningApp, state:Awaited<ReturnType<typeof observe>>, name:string, input:Record<string,string>, invocationId:string, viewId?:string) {
-    const tool=state.o.tools.find(t=>t.name===name);
-    if(!tool)throw Error('Missing '+name);
-    return state.turn.invoke(app.appId,{observationId:state.o.observationId,invocationId,toolId:tool.id,input,...(viewId?{viewId}:{})});
-}
-async function folder() {
-    const dir=await mkdtemp(join(tmpdir(),'aotui-neutral-py-'));
-    await writeFile(join(dir,'A.txt'),'original A');
-    await writeFile(join(dir,'B.txt'),'original B');
-    return dir;
+const raw = fileURLToPath(new URL('./fixtures/neutral-raw.py', import.meta.url));
+const vectors = JSON.parse(await readFile(new URL('../../examples/app-protocol-v3-vectors.json', import.meta.url), 'utf8'));
+const completed = { status: 'completed', admitted: true, result: { success: true } };
+
+async function fileFolder() {
+    const folder = await mkdtemp(join(tmpdir(), 'aotui-command-v3-'));
+    await writeFile(join(folder, 'A.txt'), 'Original A');
+    await writeFile(join(folder, 'B.txt'), 'Original B');
+    return folder;
 }
 
-it('real raw Python uses the same original Ref and close Receipt authority as Node',async()=>{
-    const dir=await folder(),runtime=createRuntime({worker:{timeoutMs:3000}});
-    try{
-        const desktop=await runtime.createDesktop();
-        await desktop.registerPendingApp({installationId:'python',name:'files',command:['python3','-u',program],config:{folder:dir}});
-        const app=await desktop.openApp('python');
-        let state=await observe(desktop,app);
-        expect(await call(app,state,'open_file',{name:'A.txt'},'open-a')).toMatchObject(succeeded);
-        state=await observe(desktop,app);
-        expect(await call(app,state,'open_file',{name:'B.txt'},'open-b')).toMatchObject(succeeded);
-        state=await observe(desktop,app);
-        const a=state.o.views.find(v=>v.name==='A.txt')!, b=state.o.views.find(v=>v.name==='B.txt')!;
-        const ref='$ref.'+app.appId+'.'+a.id+'.content';
-        const edited=await call(app,state,'edit',{text:ref},'edit-b',b.id);
-        expect(edited).toMatchObject(succeeded);
-        if(edited.kind!=='receipt')throw Error(JSON.stringify(edited));
-        expect(edited.locator).toMatchObject({appId:app.appId,instanceId:app.instanceId,observationId:state.o.observationId,invocationId:'edit-b'});
-        expect(await readFile(join(dir,'B.txt'),'utf8')).toBe('original A');
-        expect(await desktop.readReceipt(edited.locator)).toEqual(edited);
-        const closed=await desktop.closeView({turn:state.turn,invocationId:'close-b',target:{appId:app.appId,instanceId:app.instanceId,viewId:b.id,viewInstanceId:b.viewInstanceId}});
-        expect(closed).toMatchObject({...succeeded,receipt:{...succeeded.receipt,operation:{kind:'closeView'}}});
-        if(closed.kind!=='receipt')throw Error(JSON.stringify(closed));
-        expect(await desktop.readReceipt(closed.locator)).toEqual(closed);
-        state.turn.release();
-        expect((await app.beginClose().completion).resourcesReleased).toBe(true);
-    }finally{await runtime.beginClose().completion;await rm(dir,{recursive:true,force:true});}
-},15000);
+function selection(snapshot: AppSnapshot) {
+    return {
+        snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+        refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })),
+        closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id),
+    };
+}
 
-it('real Python handles old sample, business guard and STOP while the original candidate ACK is held',async()=>{
-    const dir=await folder();
-    const held=Promise.withResolvers<Record<string,any>>();
-    let hold=false, ack:Record<string,any>|undefined, write!:(packet:object)=>void;
-    const packets:Record<string,any>[]=[], sent:Record<string,any>[]=[];
-    let child:ReturnType<typeof spawn>|undefined;
-    const backend:AppExecutionBackend={start(launch,emit){
-        child=spawn('python3',['-u',program],{stdio:['pipe','pipe','inherit']});
-        write=packet=>child!.stdin!.write(JSON.stringify(packet)+'\n');
-        const protocol=externalAppProtocol(launch,packet=>{
-            const p=packet as Record<string,any>;sent.push(p);
-            if(hold && p.type==='publishResult' && p.status==='accepted'){ack=p;held.resolve(p);return;}
-            write(p);
-        },emit as TransportEvents);
-        const lines=createInterface({input:child.stdout!});
-        lines.on('line',line=>{const packet=JSON.parse(line);packets.push(packet);protocol.receive(packet);});
-        child.once('close',()=>{emit({kind:'channelEnded'});emit({kind:'exited'});});
-        return {send:protocol.send,[startupControl]:protocol,terminate(){child!.kill();}};
-    }};
-    const runtime=createRuntime({executionBackends:{raw:backend},worker:{timeoutMs:5000,maxWorkers:1}});
-    try{
-        const desktop=await runtime.createDesktop();
-        await desktop.registerPendingApp({installationId:'python',name:'files',backend:'raw',config:{folder:dir}});
-        const app=await desktop.openApp('python'),state=await observe(desktop,app);
-        const old=packets.filter(p=>p.type==='reply'&&p.publication).at(-1)?.publication;
-        expect(old).toBeDefined();
-        hold=true;
-        const invoking=call(app,state,'open_file',{name:'A.txt'},'candidate');
-        void invoking.catch(()=>{});
-        await held.promise;
-        expect(ack!.publication.sourceEpoch).toBeGreaterThan(old.sourceEpoch);
-        // Deliberately exercise the Producer's independent ingress guard. These
-        // packets do not claim to be Controller-owned requests.
-        write({type:'observe',id:'probe-observe',retain:false,known:old});
-        write({type:'invoke',id:'probe-invoke',appId:app.appId,instanceId:app.instanceId,sampleId:sent.find(p=>p.type==='observe'&&p.retain)!.id,
-            tool:{viewType:'directory',name:'open_file'},receiver:{viewId:'directory',viewInstanceId:'m:1',activationId:'a:1'},input:{name:'B.txt'},localRefs:[]});
-        await expect.poll(()=>packets.find(p=>p.id==='probe-observe')).toMatchObject({type:'projectionCurrent',publication:old});
-        await expect.poll(()=>packets.find(p=>p.id==='probe-invoke')).toMatchObject({status:'tool',terminal:{phase:'not-entered'}});
-        expect((await app.preview()).status).toBe('rejected');
-        const closing=app.beginClose();
-        await expect.poll(()=>packets.some(p=>p.status==='done'&&p.cleanup?.state==='stopped')).toBe(true);
-        expect(sent.some(p=>p.type==='close')).toBe(false);
-        hold=false;write(ack!);
-        expect((await closing.completion).resourcesReleased).toBe(true);
-        const id=sent.find(p=>p.type==='invoke')!.id;
-        expect(packets.find(p=>p.id===id)).toMatchObject({status:'tool',terminal:{phase:'entered-returned',result:{success:false,error:{code:'APP_STOPPED'}}}});
-        expect(sent.filter(p=>p.type==='stop')).toHaveLength(1);
-        expect(sent.filter(p=>p.type==='close')).toHaveLength(1);
-        state.turn.release();
-    }finally{
-        if(ack&&hold){hold=false;write(ack);}
-        await runtime.beginClose().completion;child?.kill();await rm(dir,{recursive:true,force:true});
+async function adopt(desktop: IDesktop, ...apps: RunningApp[]) {
+    const snapshots: AppSnapshot[] = [];
+    try {
+        for (const app of apps) {
+            const observed = await app.observe();
+            if (observed.status !== 'observed') throw new Error(JSON.stringify(observed));
+            snapshots.push(observed.snapshot);
+        }
+        const adopted = desktop.adoptTurn({ apps: snapshots.map(selection) });
+        if (adopted.status !== 'adopted') throw new Error(JSON.stringify(adopted));
+        expect(adopted.cleanupIssues).toEqual([]);
+        return { turn: adopted.turn, snapshots };
+    } finally {
+        for (const snapshot of snapshots) expect(snapshot.release()).toEqual([]);
     }
-},15000);
+}
 
-const rawProbe=fileURLToPath(new URL('./fixtures/neutral-raw.py',import.meta.url));
+function invoke(turn: Turn, snapshot: AppSnapshot, name: string, invocationId: string, input: JsonObject, viewId?: string) {
+    const tool = snapshot.tools.find(item => item.name === name);
+    if (!tool) throw new Error('Missing ' + name);
+    return turn.invoke({ kind: 'tool', appId: snapshot.appId, toolId: tool.id, invocationId, input,
+        ...(viewId === undefined ? {} : { viewId }) });
+}
 
-it('releases both sides of a confirmed JSONL sample when health changes before the waiter resumes', async () => {
-    const dir = await folder(), runtime = createRuntime({ worker: { timeoutMs: 3000 } });
-    const trace = join(dir, 'held-samples.json');
+it('uses real Python file openings, original Ref grants, permission checks and flat receipts', async () => {
+    const folder = await fileFolder();
+    const runtime = createRuntime({ worker: { timeoutMs: 2500 } });
     try {
         const desktop = await runtime.createDesktop();
-        await desktop.registerPendingApp({ installationId: 'handoff', name: 'handoff',
-            command: ['python3', '-u', rawProbe, 'handoff'], config: { trace } });
-        const app = await desktop.openApp('handoff');
-        expect(await app.observe()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_UNAVAILABLE' } });
-        const host = (desktop as any).appManager.getManagedApp(app.appId).host;
-        expect(host.snapshotReceiver.core.store.inspect().activeHolds).toBe(0);
-        expect((await app.preview()).status).toBe('previewed');
-        expect(JSON.parse(await readFile(trace, 'utf8'))).toEqual([]);
-        const next = await app.observe();
-        expect(next.status).toBe('prepared');
-        if (next.status === 'prepared') next.candidate.discard();
-        expect((await app.preview()).status).toBe('previewed');
-        expect(JSON.parse(await readFile(trace, 'utf8'))).toEqual([]);
-    } finally {
-        expect((await runtime.beginClose().completion).resourcesReleased).toBe(true);
-        await rm(dir, { recursive: true, force: true });
-    }
-}, 15000);
+        desktop.registerApp({ installationId: 'files', name: 'files', command: ['python3', '-u', program], config: { folder } });
+        const app = await desktop.openApp('files');
+        expect(await app.preview()).toMatchObject({ status: 'previewed', views: [{ id: 'directory' }] });
+        const { turn: directory, snapshots: [initial] } = await adopt(desktop, app);
+        expect(initial.tools.some(tool => tool.name === 'edit')).toBe(false);
+        expect(await invoke(directory, initial, 'open_file', 'open-a', { name: 'A.txt' })).toMatchObject(completed);
+        expect(await invoke(directory, initial, 'open_file', 'open-b', { name: 'B.txt' })).toMatchObject(completed);
 
-it.each([undefined, { maxViews: 7, maxRefs: 9, maxTools: 11, metadata: { maxNodes: 1024 },
-    observation: { maxCanonicalBytes: 32768 } }])('provides exactly the same effective projection limits to real Node and JSONL Apps (%j)', async projectionLimits => {
-    const dir = await folder(), runtime = createRuntime({ worker: { timeoutMs: 3000 } });
-    const sdk = new URL('../../../sdk/dist/index.js', import.meta.url).href;
-    const modulePath = join(dir, 'limits.mjs'), nodeTrace = join(dir, 'node.json'), pythonTrace = join(dir, 'python.json');
-    try {
-        await writeFile(modulePath, `
-import { createApp } from ${JSON.stringify(sdk)};
-import { writeFileSync } from 'node:fs';
-export default createApp({ app_name: 'limits_node', viewTypes: [], initialize(app) {
-    writeFileSync(app.launchConfig.trace, JSON.stringify(app.projectionLimits));
-    const result = app.publish(() => []);
-    if (!result.ok) throw result.cause ?? new Error(result.issue.message);
-} });`);
-        const desktop = await runtime.createDesktop();
-        const options = projectionLimits ? { projectionLimits: structuredClone(projectionLimits) } : {};
-        await desktop.installDynamicWorkerApp(modulePath, { name: 'limits_node', config: { trace: nodeTrace }, ...options });
-        await desktop.registerPendingApp({ installationId: 'limits_python', name: 'limits_python',
-            command: ['python3', '-u', rawProbe, 'record-limits'], config: { trace: pythonTrace }, ...options });
-        if (options.projectionLimits) {
-            options.projectionLimits.maxViews = 8;
-            options.projectionLimits.observation.maxCanonicalBytes = 16384;
-        }
-        await desktop.openApp('limits_python');
-        const python = JSON.parse(await readFile(pythonTrace, 'utf8'));
-        const node = JSON.parse(await readFile(nodeTrace, 'utf8'));
-        expect(python.config).toEqual({ trace: pythonTrace });
-        expect(Object.keys(node).sort()).toEqual(['maxRefs', 'maxTools', 'maxViews', 'metadata', 'observation']);
-        expect(python.extensions.projectionLimits).toEqual(node);
-        if (projectionLimits) expect(node).toMatchObject(projectionLimits);
-    } finally {
-        expect((await runtime.beginClose().completion).resourcesReleased).toBe(true);
-        await rm(dir, { recursive: true, force: true });
-    }
-}, 15000);
-
-it('retains the original JSONL sample across an interleaved push and both invocation refreshes, then clears 100 associations', async () => {
-    const dir = await folder(), runtime = createRuntime({ worker: { timeoutMs: 3000 } });
-    const probe = fileURLToPath(new URL('../../../tests/fixtures/external-app-behavior.py', import.meta.url));
-    const vectors = fileURLToPath(new URL('../../examples/app-protocol-v2-vectors.json', import.meta.url));
-    try {
-        const desktop = await runtime.createDesktop();
-        await desktop.registerPendingApp({ installationId: 'retained_python', name: 'files',
-            command: ['python3', '-u', probe, program, vectors, 'retained-race'], config: { folder: dir } });
-        const app = await desktop.openApp('retained_python');
-        let state = await observe(desktop, app);
-        expect(await call(app, state, 'open_file', { name: 'A.txt' }, 'open-a')).toMatchObject(succeeded);
-        state = await observe(desktop, app);
-        expect(await call(app, state, 'open_file', { name: 'B.txt' }, 'open-b')).toMatchObject(succeeded);
-        state = await observe(desktop, app);
-        const original = state.o.views.find(view => view.name === 'A.txt')!;
-        expect(original.content.value).toContain('original A');
-        const response = await call(app, state, 'inspect_text', { text: '$ref.' + app.appId + '.' + original.id + '.content' }, 'read-original', original.id);
-        expect(response).toMatchObject({ kind: 'receipt', receipt: { outcome: { status: 'succeeded',
-            value: { data: { text: 'original A', observed: 'original A', live: 'qualification refresh 2' } } } } });
-        state.turn.release();
-        for (let index = 0; index < 100; index++) {
-            const result = await app.observe();
-            expect(result.status).toBe('prepared');
-            if (result.status === 'prepared') result.candidate.discard();
-        }
-        expect((await app.preview()).status).toBe('previewed');
-        const log = await readFile(join(dir, 'retentions.jsonl'), 'utf8');
-        const samples = log.trim().split('\n').map(line => JSON.parse(line)).slice(-101);
-        expect(samples.filter(sample => sample.retain)).toHaveLength(100);
-        expect(samples.every(sample => sample.samples === 0)).toBe(true);
-    } finally {
-        expect((await runtime.beginClose().completion).resourcesReleased).toBe(true);
-        await rm(dir, { recursive: true, force: true });
-    }
-}, 15000);
-
-it.each(['wrong-protocol','missing-retained','init-failed','long-message','long-path','forged'] as const)('real raw startup %s preserves cause separately from cleanup',async mode=>{
-    const runtime=createRuntime({worker:{timeoutMs:3000}});
-    try{
-        const desktop=await runtime.createDesktop();
-        await desktop.registerPendingApp({installationId:'probe',name:'probe',command:['python3','-u',rawProbe,mode]});
-        const error=await desktop.openApp('probe').catch(e=>e);
-        expect(error).toMatchObject({code:'INSTALL_FAILED',closeReport:{resourcesReleased:true}});
-        if(mode==='wrong-protocol'){
-            expect(readRuntimeProtocolIssue(error)).toMatchObject({code:'PROTOCOL_UNSUPPORTED'});
-        }else if(mode==='missing-retained'){
-            expect(readRuntimeProtocolIssue(error)).toMatchObject({code:'CAPABILITY_REQUIRED',path:'$.capabilities'});
-        }else{
-            expect(readRuntimeProtocolIssue(error)).toBeUndefined();
-            expect(error.cause).toMatchObject({code:mode==='forged'?'PROTOCOL_UNSUPPORTED':'APP_INIT_PROBE'});
-            expect(error.closeReport).toMatchObject({worker:'exited'});
-            const d=error.cause.cause;
-            if(mode==='long-message'){expect(d).toMatchObject({message:'x'.repeat(2047),path:'$.probe',truncated:true});}
-            if(mode==='long-path'){expect(d).toMatchObject({message:'original init failure',truncated:true});expect(d.path).toBeUndefined();}
-        }
-    }finally{await runtime.beginClose().completion;}
-},15000);
-
-it.each(['late-hello','init-held','open-held'] as const)('real raw %s closes the original execution without reviving startup',async mode=>{
-    const sent:Record<string,any>[]=[],received:Record<string,any>[]=[];
-    let child:ReturnType<typeof spawn>|undefined;
-    let write!:(p:object)=>void;
-    const attempted=Promise.withResolvers<void>();
-    const terminated=Promise.withResolvers<void>();
-    const backend:AppExecutionBackend={start(launch,emit){
-        child=spawn('python3',['-u',rawProbe,mode],{stdio:['pipe','pipe','inherit']});
-        write=p=>child!.stdin!.write(JSON.stringify(p)+'\n');
-        const protocol=externalAppProtocol(launch,p=>{
-            const packet=p as Record<string,any>;
-            sent.push(packet);write(packet);
-            if(packet.type===({'late-hello':'hello','init-held':'initialize','open-held':'open'}[mode]))attempted.resolve();
-        },emit as TransportEvents);
-        createInterface({input:child.stdout!}).on('line',line=>{
-            const p=JSON.parse(line);received.push(p);protocol.receive(p);
+        const { turn, snapshots: [both] } = await adopt(desktop, app);
+        const a = both.views.find(view => view.name === 'A.txt')!;
+        const b = both.views.find(view => view.name === 'B.txt')!;
+        const originalRef = '$ref.' + app.appId + '.' + a.id + '.content';
+        expect(both.tools.filter(tool => tool.name === 'edit')).toHaveLength(1);
+        expect(await invoke(turn, both, 'disable_a', 'disable-a', {})).toMatchObject(completed);
+        expect(await invoke(turn, both, 'edit', 'denied-edit', { text: 'Invalid edit' }, a.id)).toMatchObject({
+            status: 'completed', admitted: true, result: { success: false, error: { code: 'FILE_READ_ONLY' } },
         });
-        child.once('close',()=>{emit({kind:'channelEnded'});emit({kind:'exited'});});
-        return {send:protocol.send,[startupControl]:protocol,terminate(){
-            terminated.resolve();
-            // Keep the real process alive until a late hello is observed.
-            if(mode!=='late-hello')child!.kill();
-        }};
-    }};
-    const runtime=createRuntime({executionBackends:{probe:backend},worker:{maxWorkers:1,timeoutMs:3000}});
-    try{
-        const desktop=await runtime.createDesktop();
-        await desktop.registerPendingApp({installationId:'probe',name:'probe',backend:'probe'});
-        const opening=desktop.openApp('probe').catch(e=>e);
-        await attempted.promise;
-        const closing=runtime.beginClose();
-        if(mode==='late-hello'){
-            await terminated.promise;
-            write({type:'release-hello'});
-            await expect.poll(()=>received.some(p=>p.type==='hello')).toBe(true);
-            expect(sent.map(p=>p.type)).toEqual(['hello']);
-            expect(closing.inspect().resourcesReleased).toBe(false);
-            child!.kill();
-        }
-        expect(await opening).toMatchObject({code:'INSTALL_FAILED'});
-        expect(await closing.completion).toMatchObject({resourcesReleased:true});
-        if(mode!=='late-hello'){
-            expect(sent.map(p=>p.type)).toEqual(mode==='init-held'?['hello','initialize','stop','close']:['hello','initialize','open','stop','close']);
-            expect(received.some(p=>p.cleanup?.state==='completed')).toBe(true);
-        }
-    }finally{child?.kill();await runtime.beginClose().completion;}
-},15000);
+        expect(await turn.invoke({ kind: 'closeView', appId: app.appId, invocationId: 'close-a', viewId: a.id })).toMatchObject(completed);
+        expect(turn.inspectRef(originalRef, 'value')).toEqual({ status: 'ready', value: 'Original A' });
+        const copied = await invoke(turn, both, 'edit', 'copy-a-to-b', { text: originalRef }, b.id);
+        expect(copied).toMatchObject({ ...completed, appId: app.appId, instanceId: app.instanceId, invocationId: 'copy-a-to-b' });
+        expect(await desktop.readReceipt({ appId: app.appId, instanceId: app.instanceId, invocationId: 'copy-a-to-b' })).toEqual(copied);
+        expect(await invoke(turn, both, 'edit', 'copy-a-to-b', { text: originalRef }, b.id)).toEqual(copied);
+        expect(await readFile(join(folder, 'B.txt'), 'utf8')).toBe('Original A');
+        expect(await readFile(join(folder, 'A.txt'), 'utf8')).toBe('Original A');
 
-it('production E2 Receiver-only rejection then E3 candidate recovery preserves the three Producer Ref lanes',async()=>{
-    const dir=await folder(),runtime=createRuntime({worker:{timeoutMs:3000}});
-    const probe=fileURLToPath(new URL('./fixtures/neutral-continuity.py',import.meta.url));
-    try{
-        const desktop=await runtime.createDesktop();
-        await desktop.registerPendingApp({installationId:'python',name:'files',command:['python3','-u',probe,program],config:{folder:dir},projectionLimits:{maxViews:3}});
-        const app=await desktop.openApp('python');
-        let state=await observe(desktop,app);
-        expect(await call(app,state,'open_file',{name:'A.txt'},'open-a')).toMatchObject(succeeded);
-        state=await observe(desktop,app);
-        expect(await call(app,state,'open_file',{name:'B.txt'},'open-b')).toMatchObject(succeeded);
-        const original=await observe(desktop,app);
-        const a=original.o.views.find(v=>v.name==='A.txt')!,b=original.o.views.find(v=>v.name==='B.txt')!;
-        const ref='$ref.'+app.appId+'.'+a.id+'.content';
-        await writeFile(join(dir,'e2'),'');
-        expect(await app.preview()).toMatchObject({status:'rejected',issue:{code:'OBSERVATION_CAPACITY'}});
-        await writeFile(join(dir,'e3'),'');
-        expect((await app.preview()).status).toBe('previewed');
-        const old=await call(app,original,'edit',{text:ref},'old',b.id);
-        expect(old).not.toMatchObject(succeeded);
-        state=await observe(desktop,app);
-        const edit=await call(app,state,'edit',{text:ref},'recovered',b.id);
-        expect(edit).toMatchObject(succeeded);
-        const lines=async(name:string)=>(await readFile(join(dir,name+'.jsonl'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
-        const frames=(await lines('wire')).filter(p=>p.type==='publish').map(p=>p.frame);
-        const bad=frames.find(f=>f.views.length===4),recovered=frames.find(f=>f.sourceEpoch===bad.sourceEpoch+1);
-        const before=frames.find(f=>f.sourceEpoch===bad.sourceEpoch-1);
-        const lanes=(f:any)=>f.refs.find((r:any)=>r.viewId===a.id).continuity;
-        expect(lanes(bad)).toEqual([lanes(before)[0],0,0]);
-        expect(lanes(recovered)).toEqual([lanes(before)[0],recovered.sourceEpoch,recovered.sourceEpoch]);
-        const entered=(await lines('requests')).filter(r=>r.tool.name==='edit');
-        expect(entered).toHaveLength(1);
-        expect(entered[0].localRefs).toEqual([{param:'text',viewId:a.id,viewInstanceId:a.viewInstanceId,refId:'content',since:recovered.sourceEpoch}]);
-        expect(await readFile(join(dir,'B.txt'),'utf8')).toBe('original A');
-        state.turn.release();
-    }finally{await runtime.beginClose().completion;await rm(dir,{recursive:true,force:true});}
-},15000);
+        const { turn: latest, snapshots: [beforeReplacement] } = await adopt(desktop, app);
+        await writeFile(join(folder, 'replacement'), 'Original A');
+        await rename(join(folder, 'replacement'), join(folder, 'B.txt'));
+        expect(await invoke(latest, beforeReplacement, 'edit', 'external-replace', { text: 'Invalid edit' }, b.id)).toMatchObject({
+            status: 'completed', admitted: true, result: { success: false, error: { code: 'FILE_CHANGED' } },
+        });
+        expect(await latest.invoke({ kind: 'closeView', appId: app.appId, invocationId: 'close-b', viewId: b.id })).toMatchObject(completed);
+        expect(await invoke(latest, beforeReplacement, 'open_file', 'reopen-b', { name: 'B.txt' })).toMatchObject({
+            ...completed, result: { success: true, data: { view_id: 'doc_4' } },
+        });
+        expect(await invoke(latest, beforeReplacement, 'edit', 'old-b', { text: 'Invalid edit' }, b.id)).toMatchObject({
+            status: 'rejected', admitted: true, issue: { code: 'VIEW_INSTANCE_REVOKED' },
+        });
+        expect(await readFile(join(folder, 'B.txt'), 'utf8')).toBe('Original A');
+        expect((await app.beginClose().completion)).toMatchObject({ ok: true, resourcesReleased: true });
+        expect(latest.release()).toEqual([]);
+    } finally {
+        expect((await runtime.beginClose().completion).resourcesReleased).toBe(true);
+        await rm(folder, { recursive: true, force: true });
+    }
+});
 
-it.each(['stdout-ended-live','exit-tail'] as const)('real command %s distinguishes receipt drain from physical release', async scenario=>{
-    const dir=await folder(),runtime=createRuntime({worker:{timeoutMs:3000,maxWorkers:1}});
-    const probe=fileURLToPath(new URL('../../../tests/fixtures/external-app-behavior.py',import.meta.url));
-    const vectors=fileURLToPath(new URL('../../examples/app-protocol-v2-vectors.json',import.meta.url));
-    try{
-        const desktop=await runtime.createDesktop();
-        await desktop.registerPendingApp({installationId:'probe',name:'files',command:['python3','-u',probe,program,vectors,scenario],config:{folder:dir}});
-        await desktop.registerPendingApp({installationId:'next',name:'next',command:['python3','-u',program],config:{folder:dir}});
-        const app=await desktop.openApp('probe');
-        let state=await observe(desktop,app);
-        expect(await call(app,state,'open_file',{name:'B.txt'},'open-b')).toMatchObject(succeeded);
-        state=await observe(desktop,app);
-        const b=state.o.views.find(v=>v.name==='B.txt')!;
-        const result=await call(app,state,'edit',{text:'actual write'},'edit',b.id);
-        expect(result).toMatchObject({kind:'receipt',receipt:{outcome:{status:scenario==='exit-tail'?'succeeded':'unknown'}}});
-        expect(await readFile(join(dir,'B.txt'),'utf8')).toBe('actual write');
-        if(result.kind!=='receipt')throw Error(JSON.stringify(result));
-        expect(await desktop.readReceipt(result.locator)).toEqual(result);
-        if(scenario==='stdout-ended-live'){
-            await expect.poll(()=>desktop.listApps().find(a=>a.appInstanceId===app.instanceId)?.run?.execution.channel).toBe('ended');
-            expect(desktop.listApps().find(a=>a.appInstanceId===app.instanceId)?.run).toMatchObject({execution:{resource:'owned'},resourcesReleased:false});
-            await expect(desktop.openApp('next')).rejects.toMatchObject({cause:{code:'WORKER_CAPACITY_EXCEEDED'}});
-            await writeFile(join(dir,'release'),'');
-        }else{
-            const vector=JSON.parse(await readFile(vectors,'utf8'));
-            expect(result.receipt.outcome).toMatchObject({value:{data:{text:vector.text.repeat(1000)}}});
+it.each([-1, 0, 1])('uses the same logical Frame byte boundary in Python and Runtime at byte offset %i', async offset => {
+    const folder = await fileFolder();
+    const runtime = createRuntime({ worker: { timeoutMs: 5000 } });
+    try {
+        const seedText = 'é"\n';
+        const file = join(folder, 'A.txt');
+        await writeFile(file, seedText);
+        const desktop = await runtime.createDesktop();
+        desktop.registerApp({ installationId: 'files', name: 'files', command: ['python3', '-u', program], config: { folder } });
+        const app = await desktop.openApp('files');
+        const { turn: directory, snapshots: [initial] } = await adopt(desktop, app);
+        expect(await invoke(directory, initial, 'open_file', 'measure-open', { name: 'A.txt' })).toMatchObject(completed);
+        const { turn, snapshots: [small] } = await adopt(desktop, app);
+        const opening = small.views.find(view => view.name === 'A.txt')!;
+        const refDescriptor = small.refs.find(ref => ref.viewId === opening.id && ref.refId === 'content')!;
+        const refAddress = '$ref.' + small.appId + '.' + opening.id + '.' + refDescriptor.refId;
+        const refKey = JSON.stringify([opening.id, opening.viewInstanceId, refDescriptor.refId]);
+        const logical = {
+            schemaVersion: 10, appId: small.appId, instanceId: small.instanceId, views: small.views,
+            refs: { [refKey]: { id: refDescriptor.refId, ownerViewId: opening.id, ownerViewInstanceId: opening.viewInstanceId,
+                scope: refDescriptor.scope, valueSchema: refDescriptor.valueSchema, target: { kind: 'snapshot-value', payload: seedText } } },
+            tools: Object.fromEntries(small.tools.map(tool => [tool.id, tool])),
+        };
+        const extraBytes = 8 * 1024 * 1024 + offset - Buffer.byteLength(JSON.stringify(logical));
+        // Each ASCII byte is published in the body and the Ref. A directory entry supplies the odd byte.
+        const addedText = 'x'.repeat(Math.floor(extraBytes / 2));
+        const smallFile = extraBytes % 2 === 0 ? 'B.txt' : 'B.txt1';
+        if (smallFile !== 'B.txt') await rename(join(folder, 'B.txt'), join(folder, smallFile));
+        await writeFile(file, seedText + addedText);
+        expect(await turn.invoke({ kind: 'closeView', appId: app.appId, invocationId: 'measure-close', viewId: opening.id }))
+            .toMatchObject(completed);
+
+        const reopened = await invoke(turn, small, 'open_file', 'boundary-open', { name: 'A.txt' });
+        const observed = await app.observe();
+        if (offset > 0) {
+            expect(reopened).toMatchObject({ status: 'completed', admitted: true,
+                result: { success: false, error: { code: 'SNAPSHOT_CAPACITY' } } });
+            expect(observed).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
+            expect(await invoke(turn, small, 'open_file', 'recovery-open', { name: smallFile })).toMatchObject({
+                ...completed, result: { success: true, data: { view_id: 'doc_3' } },
+            });
+            expect(await app.preview()).toMatchObject({ status: 'previewed', views: [{ id: 'directory' }, { id: 'doc_3', name: smallFile }] });
+        } else {
+            expect(reopened).toMatchObject({ ...completed, result: { success: true, data: { view_id: 'doc_3' } } });
+            if (observed.status !== 'observed') throw new Error(JSON.stringify(observed));
+            try {
+                const reopenedView = observed.snapshot.views.find(view => view.id === 'doc_3');
+                expect(reopenedView?.viewInstanceId).toBe('m:3');
+                expect(reopenedView?.body.length).toBe(opening.body.length + addedText.length);
+            } finally {
+                expect(observed.snapshot.release()).toEqual([]);
+            }
         }
-        await expect.poll(()=>desktop.listApps().find(a=>a.appInstanceId===app.instanceId)?.run?.execution.resource).toBe('exited');
-        state.turn.release();
-        expect((await app.beginClose().completion).resourcesReleased).toBe(true);
-        const successor=await desktop.openApp('next');
-        expect(successor.instanceId).not.toBe(app.instanceId);
-    }finally{await writeFile(join(dir,'release'),'').catch(()=>{});await runtime.beginClose().completion;await rm(dir,{recursive:true,force:true});}
-},15000);
+        expect(turn.inspectRef(refAddress, 'value')).toEqual({ status: 'ready', value: seedText });
+        expect(turn.release()).toEqual([]);
+    } finally {
+        expect((await runtime.beginClose().completion).resourcesReleased).toBe(true);
+        await rm(folder, { recursive: true, force: true });
+    }
+});
 
-it('joint public stdio directory retains a real Python closing owner and sends its final release notice',async()=>{
-    const dir=await folder();
-    const bridge=fileURLToPath(new URL('../../dist/stdio.js',import.meta.url));
-    const child=spawn(process.execPath,[bridge],{stdio:['pipe','pipe','pipe']});
-    const exited=new Promise<number|null>(resolve=>child.once('exit',resolve));
-    const replies=new Map<number,(response:any)=>void>(),notices:any[]=[];
-    let sequence=0;
-    createInterface({input:child.stdout!}).on('line',line=>{
-        const packet=JSON.parse(line);
-        if(packet.event==='output')notices.push(packet.signal);
-        else {replies.get(packet.id)?.(packet);replies.delete(packet.id);}
-    });
-    const request=(method:string,params:object={})=>new Promise<any>(resolve=>{
-        const id=++sequence;replies.set(id,resolve);child.stdin!.write(JSON.stringify({id,method,params})+'\n');
-    });
-    const call=async(method:string,params:object={})=>{const r=await request(method,params);if(r.error)throw Error(JSON.stringify(r.error));return r.result;};
-    try{
-        await call('initialize',{protocol:'aotui-stdio',majorVersion:3,capabilities:{required:['command-apps','output-events']}});
-        // The same real public wire distinguishes a Runtime handshake rejection
-        // from an App-provided identical code and preserves cleanup alongside it.
-        for(const mode of ['wrong-protocol','forged'] as const){
-            await call('registerApp',{installationId:mode,name:'files',command:['python3','-u',rawProbe,mode],config:{folder:dir}});
-            const failed=await request('openApp',{installationId:mode});
-            expect(failed.error).toMatchObject({code:mode==='wrong-protocol'?'PROTOCOL_UNSUPPORTED':'INSTALL_FAILED',
-                startup:{phase:'INIT',code:'PROTOCOL_UNSUPPORTED'},closeReport:{resourcesReleased:true}});
-            if(mode==='forged')expect(failed.error.closeReport).toMatchObject({appCleanupReport:{state:'completed'}});
-        }
-        // A real raw App is observed and adopted through B's final Host entry.
-        await call('registerApp',{installationId:'operations',name:'files',command:['python3','-u',program],config:{folder:dir}});
-        const operations=await call('openApp',{installationId:'operations'});
-        const scopeId=(await call('beginCandidateScope')).scopeId;
-        const observed=await call('observe',{scopeId,app:operations.app});
-        expect(observed.status).toBe('prepared');
-        const presented=await call('presentTurn',{scopeId,apps:[{candidate:observed.candidate,views:observed.observation.views.map((v:any)=>({viewInstanceId:v.viewInstanceId,kind:'body'}))}],catalog:['operations'],capabilities:['open','close','closeView','inspectRef','collapse']});
-        expect(presented.status).toBe('ready');
-        const adopted=await call('adoptTurn',{scopeId,apps:presented.apps});
-        expect(adopted.status).toBe('adopted');
-        await call('discardScope',{scopeId});
-        const { observationId, toolId }=presented.tools.find((tool:any)=>tool.name===operations.appId+'-directory-open_file');
-        const rawResult=await call('invoke',{turn:adopted.turn,observationId,toolId,invocationId:'raw-open',input:{name:'A.txt'}});
-        expect(rawResult).toMatchObject({kind:'receipt',receipt:{outcome:{status:'succeeded'}},locator:{appId:operations.appId,instanceId:operations.instanceId,observationId:observed.observation.observationId}});
-        await call('releaseTurn',{turn:adopted.turn});
-        expect(await call('closeApp',{appId:operations.appId,instanceId:operations.instanceId})).toMatchObject({resourcesReleased:true});
-        await call('registerApp',{installationId:'held',name:'files',command:['python3','-u',rawProbe,'close-held'],config:{folder:dir}});
-        const app=await call('openApp',{installationId:'held'});
-        await call('subscribeOutput',{apps:[app.instanceId]});
-        const directory=async()=> (await call('listApps')).find((a:any)=>a.appInstanceId===app.instanceId);
-        const first=await directory();
-        expect(first.run).toMatchObject({phase:'opened',execution:{resource:'owned',channel:'open'},projection:{health:'ready'},resourcesReleased:false});
-        const closing=call('closeApp',{appId:app.appId,instanceId:app.instanceId});
-        await expect.poll(async()=>!!(await readFile(join(dir,'cleanup-entered')).catch(()=>null))).toBe(true);
-        const inFlight=await directory();
-        expect(inFlight.run).toMatchObject({phase:'closing',execution:{resource:'owned'},availability:{status:'unavailable'},resourcesReleased:false});
-        for(let i=0;i<5;i++)expect(await directory()).toEqual(inFlight);
-        expect(notices.some(s=>s.reason==='app_runtime_changed'&&s.instanceId===app.instanceId)).toBe(true);
-        await writeFile(join(dir,'release-cleanup'),'');
-        expect(await closing).toMatchObject({state:'settled',worker:'exited',resourcesReleased:true});
-        expect(await directory()).toBeUndefined();
-        const successor=await call('openApp',{installationId:'held'});
-        expect(successor.instanceId).not.toBe(app.instanceId);
-        expect(await request('closeApp',{appId:successor.appId,instanceId:app.instanceId})).toMatchObject({error:{code:'APP_INSTANCE_MISMATCH'}});
-        expect(await call('preview',{app:successor.app})).toMatchObject({status:'previewed'});
-        await call('closeApp',{appId:successor.appId,instanceId:successor.instanceId});
-        expect(await call('shutdown')).toMatchObject({resourcesReleased:true});
-        expect(await exited).toBe(0);
-    }finally{await writeFile(join(dir,'release-cleanup'),'').catch(()=>{});child.stdin?.end();if(child.exitCode===null)child.kill();await exited;await rm(dir,{recursive:true,force:true});}
-},15000);
+it('settles an unrepresentable result from a valid large Ref and accepts the next Python operation', async () => {
+    const folder = await fileFolder();
+    const runtime = createRuntime({ worker: { timeoutMs: 2500 } });
+    try {
+        const text = 'a'.repeat(540 * 1024);
+        await writeFile(join(folder, 'A.txt'), text);
+        const desktop = await runtime.createDesktop();
+        desktop.registerApp({ installationId: 'files', name: 'files', command: ['python3', '-u', program], config: { folder } });
+        const app = await desktop.openApp('files');
+        const { turn: directory, snapshots: [initial] } = await adopt(desktop, app);
+        expect(await invoke(directory, initial, 'open_file', 'open-a', { name: 'A.txt' })).toMatchObject(completed);
+        const { turn, snapshots: [sample] } = await adopt(desktop, app);
+        const viewId = sample.views.find(view => view.name === 'A.txt')!.id;
+        const ref = '$ref.' + app.appId + '.' + viewId + '.content';
+        expect(turn.inspectRef(ref, 'value')).toEqual({ status: 'ready', value: text });
+        expect(await invoke(turn, sample, 'inspect_text', 'short-text', { text: 'short' }, viewId)).toMatchObject({
+            ...completed, result: { success: true, data: { text: 'short' } },
+        });
+        const tool = sample.tools.find(item => item.name === 'inspect_text')!;
+        const result = await turn.invoke({ kind: 'tool', appId: app.appId, toolId: tool.id, invocationId: 'large-result',
+            viewId, input: { text: ref } }, { timeoutMs: 1500 });
+        expect(result).toMatchObject({ admitted: true, status: 'unknown', issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
+        expect(await app.readReceipt('large-result')).toEqual(result);
+        expect(await invoke(turn, sample, 'edit', 'write-after', { text: 'still working' }, viewId)).toMatchObject(completed);
+        expect(await readFile(join(folder, 'A.txt'), 'utf8')).toBe('still working');
+        expect(turn.release()).toEqual([]);
+    } finally {
+        expect((await runtime.beginClose().completion).resourcesReleased).toBe(true);
+        await rm(folder, { recursive: true, force: true });
+    }
+});
 
-it('real candidate rejection preserves the committed page and original receipt authority',async()=>{
-    const dir=await folder(),runtime=createRuntime({worker:{timeoutMs:3000}});
-    try{
-        const desktop=await runtime.createDesktop();
-        await desktop.registerPendingApp({installationId:'probe',name:'files',command:['python3','-u',program],config:{folder:dir},projectionLimits:{maxViews:2}});
-        const app=await desktop.openApp('probe');
-        let state=await observe(desktop,app);
-        expect(await call(app,state,'open_file',{name:'A.txt'},'open-a')).toMatchObject(succeeded);
-        state=await observe(desktop,app);
-        const first=state.o.source;
-        expect(await call(app,state,'open_file',{name:'B.txt'},'candidate-rejected')).toMatchObject({kind:'receipt',receipt:{outcome:{status:'failed'}}});
-        const next=await observe(desktop,app);
-        expect(next.o.source).toEqual(first);
-        expect(next.o.views.map(v=>v.name)).not.toContain('B.txt');
-        const a=next.o.views.find(v=>v.name==='A.txt')!;
-        expect(await call(app,next,'edit',{text:'still owned'},'edit',a.id)).toMatchObject(succeeded);
-        expect(await readFile(join(dir,'A.txt'),'utf8')).toBe('still owned');
-        next.turn.release();
-    }finally{await runtime.beginClose().completion;await rm(dir,{recursive:true,force:true});}
-},15000);
+it('releases a real retained reply produced after the caller stopped waiting', async () => {
+    const folder = await fileFolder();
+    const runtime = createRuntime({ worker: { timeoutMs: 1000 } });
+    try {
+        const desktop = await runtime.createDesktop();
+        desktop.registerApp({ installationId: 'late', name: 'late', command: ['python3', '-u', raw, 'late-sample'], config: { folder } });
+        const app = await desktop.openApp('late');
+        const observing = app.observe();
+        await expect.poll(async () => (await readFile(join(folder, 'sample-held')).catch(() => null)) !== null).toBe(true);
+        expect(await observing).toMatchObject({ status: 'rejected', issue: { code: 'APP_REQUEST_TIMEOUT' } });
+        await writeFile(join(folder, 'release-sample'), '');
+        await expect.poll(() => readFile(join(folder, 'samples.json'), 'utf8').catch(() => '')).toBe('[]');
+        expect(await app.preview()).toMatchObject({ status: 'previewed',
+            views: [{ id: 'guide', body: '', static: true }, { id: 'work', body: 'Ready' }] });
+    } finally {
+        await writeFile(join(folder, 'release-sample'), '').catch(() => {});
+        expect((await runtime.beginClose().completion).resourcesReleased).toBe(true);
+        await rm(folder, { recursive: true, force: true });
+    }
+});
+
+it.each(['wrong-major', 'required-capability', 'init-failed', 'long-message', 'long-path', 'forged'] as const)(
+    'preserves startup and cleanup facts for a real JSONL %s failure', async mode => {
+        const runtime = createRuntime({ worker: { timeoutMs: 2000 } });
+        try {
+            const desktop = await runtime.createDesktop();
+            desktop.registerApp({ installationId: 'probe', name: 'probe', command: ['python3', '-u', raw, mode] });
+            const error = await desktop.openApp('probe').catch((error: unknown) => error);
+            expect(error).toMatchObject({ code: 'INSTALL_FAILED', closeReport: { resourcesReleased: true } });
+            if (mode === 'wrong-major') {
+                expect(readRuntimeProtocolIssue(error)).toMatchObject({ code: 'PROTOCOL_UNSUPPORTED', path: '$.major' });
+            } else if (mode === 'required-capability') {
+                expect(readRuntimeProtocolIssue(error)).toMatchObject({ code: 'CAPABILITY_REQUIRED', path: '$.requires' });
+            } else {
+                expect(readRuntimeProtocolIssue(error)).toBeUndefined();
+                expect(error).toMatchObject({ cause: { code: mode === 'forged' ? 'PROTOCOL_UNSUPPORTED' : 'APP_INIT_PROBE' } });
+                if (mode === 'long-message') {
+                    expect(error).toMatchObject({ cause: { cause: { message: 'x'.repeat(2047), path: '$.probe', truncated: true } } });
+                } else if (mode === 'long-path') {
+                    expect(error).toMatchObject({ cause: { cause: { message: 'original init failure', truncated: true } } });
+                    expect((error as Error).cause).not.toHaveProperty('path');
+                }
+            }
+            expect(desktop.listApps()).toMatchObject([{ installationId: 'probe', status: 'registered' }]);
+        } finally { await runtime.beginClose().completion; }
+    },
+);
+
+it('closes the actual starting command and ignores its late OPEN reply', async () => {
+    const folder = await fileFolder();
+    const runtime = createRuntime({ worker: { timeoutMs: 2000 } });
+    try {
+        const desktop = await runtime.createDesktop();
+        desktop.registerApp({ installationId: 'probe', name: 'probe', command: ['python3', '-u', raw, 'open-held'], config: { folder } });
+        const opening = desktop.openApp('probe').catch((error: unknown) => error);
+        await expect.poll(async () => (await readFile(join(folder, 'open-held')).catch(() => null)) !== null).toBe(true);
+        const starting = desktop.listApps().find(app => app.installationId === 'probe');
+        if (starting?.status !== 'starting') throw new Error('Expected the starting execution owner.');
+        const closed = desktop.beginCloseApp(starting.appId, starting.instanceId);
+        expect(await opening).toMatchObject({ code: 'INSTALL_FAILED' });
+        expect(await closed.completion).toMatchObject({ resourcesReleased: true, appCleanup: [{ status: 'not-required' }] });
+        expect(desktop.listApps()).toMatchObject([{ installationId: 'probe', status: 'registered' }]);
+    } finally {
+        expect((await runtime.beginClose().completion).resourcesReleased).toBe(true);
+        await rm(folder, { recursive: true, force: true });
+    }
+});
+
+it.each(['exit-tail', 'wrong-reply-first'] as const)('uses the actual correlated receipt of a real %s command', async mode => {
+    const folder = await fileFolder();
+    const runtime = createRuntime({ worker: { timeoutMs: 2000 } });
+    try {
+        const desktop = await runtime.createDesktop();
+        desktop.registerApp({ installationId: 'probe', name: 'probe', command: ['python3', '-u', raw, mode], config: { folder } });
+        const app = await desktop.openApp('probe');
+        const init = JSON.parse(await readFile(join(folder, 'initialize.json'), 'utf8'));
+        expect(init).toMatchObject({ toolsEnabled: true, capabilities: ['attention'], config: { folder } });
+        expect(init).not.toHaveProperty('extensions');
+        const { turn, snapshots: [sample] } = await adopt(desktop, app);
+        const result = await invoke(turn, sample, 'touch', 'touch', {});
+        expect(result).toMatchObject(completed);
+        if (mode === 'exit-tail')
+            expect(result).toMatchObject({ result: { data: { text: vectors.text.repeat(1000) } } });
+        expect(await readFile(join(folder, 'entered'), 'utf8')).toBe('');
+        expect(turn.release()).toEqual([]);
+    } finally {
+        expect((await runtime.beginClose().completion).resourcesReleased).toBe(true);
+        await rm(folder, { recursive: true, force: true });
+    }
+});
+
+it('a dry result pipe and a termination request do not manufacture subprocess exit', async () => {
+    const folder = await fileFolder();
+    const events: TransportEvent[] = [];
+    const identity = { appId: createAppId('command'), desktopId: createDesktopId('command'), instanceId: 'run-1' };
+    const connection = startExecutionBackend(localCommandBackend, {
+        ...identity, installationId: 'probe', name: 'probe', command: ['python3', '-u', raw, 'stdout-ended-live'],
+        config: { folder }, toolsEnabled: true, timeoutMs: 1000,
+    }, event => events.push(event));
+    const was = (kind: TransportEvent['kind']) => events.some(event => event.kind === kind);
+    async function request(message: AppExecutionRequest) {
+        connection.transport.send(message);
+        const match = () => events.find((event): event is ExecutionReply => event.kind === 'reply' && event.id === message.id);
+        await expect.poll(match).toBeDefined();
+        return match()!;
+    }
+    try {
+        expect(await request({ kind: 'initialize', id: 'init' })).toMatchObject({ status: 'ready' });
+        expect(await request({ kind: 'open', id: 'open' })).toMatchObject({ status: 'done', viewTypes: vectors.viewTypes });
+        expect(await request({ kind: 'observe', id: 'sample', retain: true })).toMatchObject({ status: 'done' });
+        connection.transport.send({ kind: 'invoke', id: 'edit', sampleId: 'sample', viewId: 'work', operation: 'tool',
+            tool: { viewType: 'Workspace', name: 'touch' }, input: {} });
+        await expect.poll(() => was('channelEnded')).toBe(true);
+        expect(was('exited')).toBe(false);
+        expect(events.some(event => event.kind === 'reply' && event.id === 'edit')).toBe(false);
+        await connection.terminate();
+        expect(was('exited')).toBe(false);
+        await expect.poll(() => was('exited')).toBe(true);
+        expect(events.slice(-2).map(event => event.kind)).toEqual(['channelEnded', 'exited']);
+    } finally {
+        await writeFile(join(folder, 'release-exit'), '').catch(() => {});
+        if (!was('exited')) await connection.terminate();
+        await expect.poll(() => was('exited')).toBe(true);
+        await rm(folder, { recursive: true, force: true });
+    }
+});
+
+it('close grace actively terminates a real command and releases the original owner after physical exit', async () => {
+    const folder = await fileFolder();
+    const runtime = createRuntime({ worker: { timeoutMs: 1000, maxWorkers: 1 } });
+    try {
+        const desktop = await runtime.createDesktop();
+        desktop.registerApp({ installationId: 'probe', name: 'probe', command: ['python3', '-u', raw, 'command-grace'], config: { folder } });
+        const app = await desktop.openApp('probe');
+        const { turn, snapshots: [sample] } = await adopt(desktop, app);
+        const tool = sample.tools.find(tool => tool.name === 'touch')!;
+        const awaiting = turn.invoke({ kind: 'tool', appId: app.appId, toolId: tool.id, invocationId: 'blocked', input: {} },
+            { timeoutMs: 250 });
+        const pidPath = join(folder, 'pid');
+        await expect.poll(() => readFile(pidPath, 'utf8').catch(() => '')).toMatch(/^\d+$/);
+        const pid = Number(await readFile(pidPath, 'utf8'));
+        expect(await awaiting).toMatchObject({ status: 'pending', admitted: true });
+        const closing = app.beginClose();
+        expect(await closing.wait({ timeoutMs: 10 })).toMatchObject({
+            status: 'deadline', report: { resourcesReleased: false, state: 'closing' },
+        });
+        expect(() => process.kill(pid, 0)).not.toThrow();
+        const report = await closing.completion;
+        expect(report).toMatchObject({ state: 'settled', resourcesReleased: false, ok: false,
+            unresolvedInvocations: [{ invocationId: 'blocked', status: 'pending' }],
+            failures: [{ code: 'APP_CLOSE_DEADLINE_EXCEEDED' }],
+        });
+        await expect.poll(() => desktop.listApps().find(app => app.installationId === 'probe')?.status).toBe('registered');
+        expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+        expect(await app.beginClose().completion).toMatchObject({ resourcesReleased: true,
+            unresolvedInvocations: [{ invocationId: 'blocked', status: 'unknown' }],
+        });
+        expect(closing.inspect()).toEqual(report);
+        expect(turn.release()).toEqual([]);
+    } finally {
+        await writeFile(join(folder, 'release-exit'), '').catch(() => {});
+        expect((await runtime.beginClose().completion).resourcesReleased).toBe(true);
+        await rm(folder, { recursive: true, force: true });
+    }
+}, 7000);

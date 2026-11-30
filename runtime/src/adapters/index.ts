@@ -5,4 +5,4 @@ export { buildViewMessageMarkup, collapsedWindowText, escapeXmlText, XmlPresenta
 export { fitWindowPresentation, type WindowPresentation, type WindowRequestCost } from './window-budget.js';
 export { NATIVE_RESTRICTED_REF_ADDRESS_SCHEMA, projectNativeToolSchema, type PresentedRef } from './tool-projection.js';
 export { projectDesktop, routeNativeInvocation, captureSystemInput, inspectRefSchema, type DesktopCapability, type NativeTool, type CloseViewRoute,
-    type PresentedAppWindows, type ViewPresentation } from './desktop-presentation.js';
+    type ViewPresentation } from './desktop-presentation.js';

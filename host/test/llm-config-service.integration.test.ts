@@ -15,6 +15,8 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
 
+vi.mock('os', async importOriginal => ({ ...await importOriginal<typeof import('os')>(), homedir: vi.fn() }));
+
 // Mock database
 const mockDb = {
     run: vi.fn(),
@@ -89,16 +91,16 @@ const mockModelsDevResponse = {
 describe('LLMConfigService Integration Tests', () => {
     let service: LLMConfigService;
     let modelRegistry: ModelRegistry;
-    let cacheDir: string;
+    let fixtureHome: string;
     let cacheFile: string;
 
     beforeEach(async () => {
         vi.clearAllMocks();
         mockConfigs = [];
 
-        // Setup cache directory
-        cacheDir = path.join(os.homedir(), '.aotui', 'cache');
-        cacheFile = path.join(cacheDir, 'models-dev.json');
+        fixtureHome = await fs.mkdtemp(path.join(os.tmpdir(), 'host-model-cache-'));
+        vi.mocked(os.homedir).mockReturnValue(fixtureHome);
+        cacheFile = path.join(fixtureHome, '.aotui', 'cache', 'models-dev.json');
 
         // Mock database calls
         vi.spyOn(llmConfigDb, 'createLLMConfig').mockImplementation((db, input) => {
@@ -139,12 +141,7 @@ describe('LLMConfigService Integration Tests', () => {
     });
 
     afterEach(async () => {
-        // Clean up cache file
-        try {
-            await fs.unlink(cacheFile);
-        } catch (error) {
-            // Ignore if file doesn't exist
-        }
+        await fs.rm(fixtureHome, { recursive: true, force: true });
     });
 
     describe('Configuration Validation with ModelRegistry', () => {
@@ -263,16 +260,7 @@ describe('LLMConfigService Integration Tests', () => {
         it('should persist cache to filesystem', async () => {
             await service.validateModel('openai', 'gpt-4o');
 
-            // Wait a bit for async file write
-            await new Promise(resolve => setTimeout(resolve, 100));
-
-            // Check if cache file exists
-            const cacheExists = await fs
-                .access(cacheFile)
-                .then(() => true)
-                .catch(() => false);
-
-            expect(cacheExists).toBe(true);
+            await vi.waitFor(() => expect(fs.access(cacheFile)).resolves.toBeUndefined());
         });
 
         it('should load from cache on subsequent registry creation', async () => {

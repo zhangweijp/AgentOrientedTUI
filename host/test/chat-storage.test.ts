@@ -27,9 +27,20 @@ it('writes and reloads ModelMessage history through the current Host while leavi
         modelCapabilities: { input: { pdf: true } },
     });
     vi.spyOn(LLMClient.prototype, 'createInputMeasurement').mockResolvedValue(undefined);
+    const providerSearch: ModelMessage = { role: 'assistant', content: [
+        { type: 'reasoning', text: 'reasoned' },
+        { type: 'tool-call', toolCallId: 'srvtoolu_failed', toolName: 'tool_search_tool_regex', input: { pattern: '(' }, providerExecuted: true },
+        { type: 'tool-result', toolCallId: 'srvtoolu_failed', toolName: 'tool_search_tool_regex',
+            output: { type: 'error-json', value: { type: 'tool_search_tool_result_error', errorCode: 'invalid_pattern' } },
+            providerOptions: { aotui: { anthropicSearchError: {
+                type: 'tool_search_tool_result_error', error_code: 'invalid_pattern', error_message: 'Unclosed group: 蓝色.',
+            } } },
+        },
+        { type: 'text', text: 'Stored answer' },
+    ] };
     const provider = vi.spyOn(LLMClient.prototype, 'call').mockResolvedValue({
         toolCalls: [],
-        assistantMessage: { role: 'assistant', content: [{ type: 'reasoning', text: 'reasoned' }, { type: 'text', text: 'Stored answer' }] },
+        assistantMessage: providerSearch,
     });
     let host: Awaited<ReturnType<typeof createHostV2Core>> | undefined;
     let off: { unsubscribe(): void } | undefined;
@@ -86,6 +97,7 @@ it('writes and reloads ModelMessage history through the current Host while leavi
         const stored = await caller.db.getMessages({ id: topic.id });
         expect(stored.map(message => message.role)).toEqual(['user', 'assistant', 'tool']);
         expect(stored[0]).toEqual(streamedUser);
+        expect(stored[1]).toMatchObject(providerSearch);
         expect(stored.at(-1)).toMatchObject(part);
 
         off.unsubscribe();

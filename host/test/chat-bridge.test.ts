@@ -45,7 +45,7 @@ describe('ChatBridge Host-only', () => {
 
     it('loads the first preview without a cached snapshot or a user message', async () => {
         const bridge = ChatBridge.getInstance();
-        const preview = { applications: [{ installationId: 'app_0', name: 'ide', status: 'pending', views: [] }], diagnostics: [] };
+        const preview = { applications: [{ installationId: 'app_0', name: 'ide', status: 'registered', views: [] }], diagnostics: [] };
         const create = vi.fn().mockResolvedValue({ id: topic.id });
         const query = vi.fn().mockResolvedValue(preview);
         const subscribe = vi.fn().mockReturnValue({ unsubscribe: vi.fn() });

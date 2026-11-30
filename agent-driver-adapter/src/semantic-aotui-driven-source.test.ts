@@ -5,87 +5,96 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SemanticAOTUIDrivenSourceOptions } from './semantic-aotui-driven-source.js';
-import type { ActiveTurn, IDesktop, AppDiscoveryInfo, ObservationCandidate, TurnSelection, UpdateSignal } from '@aotui/runtime';
-import type { AppWindows } from '@aotui/runtime';
-import { createCandidateScope } from '../../runtime/src/engine/core/candidate-scope.js';
+import type {
+    AppID, AppDiscoveryInfo, AppSnapshot, IDesktop, Invocation, InvokeResult, Issue,
+    PreviewResult, Receipt, Turn, TurnSelection, UpdateSignal, ViewSnapshot, WaitOptions,
+} from '@aotui/runtime';
 import { createProviderToolSchemaPolicy, type MeasureModelRequest } from '@aotui/agent-driver-v2';
-import type { Observation } from '@aotui/core';
-import type { InvocationOutcome, InvocationReceipt, InvokeResult, AppInvocation } from '@aotui/core';
 
-const app = (id: string, status: AppDiscoveryInfo['status'] = 'running', appInstanceId: string | null =
-    status === 'pending' || status === 'closed' ? null : `${id}-instance`): AppDiscoveryInfo => ({ installationId: id, name: id, status,
-        ...(appInstanceId === null ? {} : { appId: id as any, appInstanceId }) });
-function observation(appId: string, revision = 1, name = 'multi_open_file'): Observation {
+const app = (id: string, status: AppDiscoveryInfo['status'] = 'running', instanceId = id + '-instance'): AppDiscoveryInfo =>
+    status === 'registered' ? { installationId: id, name: id, status } :
+        { installationId: id, name: id, status, appId: id as AppID, instanceId };
+
+function snapshot(appId: string, revision = 1, name = 'multi_open_file'): AppSnapshot {
     return {
-        observationId: `${appId}-observation-${revision}`,
-        source: { appId, instanceId: `${appId}-instance`, snapshotId: `${appId}-snapshot-${revision}`, revision },
-        views: [{ id: 'workspace', viewInstanceId: `${appId}-view`, type: 'AnyView', name: 'Workspace', region: 'dynamic',
-            content: { format: 'markdown-v1', value: `current ${appId} revision ${revision}` } }],
+        id: appId + '-snapshot-' + revision, appId: appId as AppID, instanceId: appId + '-instance',
+        views: [{ id: 'workspace', viewInstanceId: appId + '-view', type: 'AnyView', name: 'Workspace',
+            body: 'current ' + appId + ' revision ' + revision, toolIds: ['tool'], canClose: false }],
         refs: [], tools: [{ multiplicity: 'single', id: 'tool', name, viewType: 'AnyView', description: 'Current View Tool',
             inputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false } }],
+        release: () => [],
     };
 }
-function receipt(request: AppInvocation, outcome: InvocationOutcome = { status: 'succeeded', value: null }): InvocationReceipt {
-    return { invocationId: request.invocationId, observationId: request.observationId, operation: {kind:"tool", toolId:request.toolId},
-        source: null, completedAt: 1, expiresAt: 60001, executionPhase: 'entered-returned', outcome };
-}
+
+const receipt = (invocationId: string, result: Extract<Receipt, { status: 'completed' }>['result'] = { success: true }): Receipt =>
+    ({ status: 'completed', admitted: true, appId: 'one' as AppID, instanceId: 'one-instance', invocationId, result });
+
 function harness(installed = [app('one')], options: SemanticAOTUIDrivenSourceOptions = {}) {
-    const observations = new Map(installed.map(item => [String(item.appId ?? item.installationId), observation(String(item.appId ?? item.installationId))]));
+    const snapshots = new Map(installed.map(item => [String(item.appId ?? item.installationId), snapshot(String(item.appId ?? item.installationId))]));
     const updates = new Set<(signal: UpdateSignal) => void>();
     type Probe = { appId: string; client: ReturnType<typeof clientFor> };
     const clients: Probe[] = [];
-    const owners = new WeakMap<ObservationCandidate, { appId: string; cleanup(): void }>();
-    let current: ActiveTurn | undefined;
-    const adoptedCandidates = new WeakSet<ObservationCandidate>();
+    const releases = new WeakMap<AppSnapshot, () => readonly Issue[]>();
+    let current: Turn | undefined;
+    const adopted = new WeakSet<AppSnapshot>();
     function clientFor(appId: string) {
-        const results = new Map<string, InvocationReceipt>();
-        const release = vi.fn();
+        const results = new Map<string, Receipt>();
+        const release = vi.fn((_id: string): readonly Issue[] => []);
+        const identify = () => installed.find(app => app.appId === appId)?.instanceId ?? appId + '-instance';
         return {
-            observe: vi.fn(async () => {
-                const observation = observations.get(appId)!;
-                let removed = false;
-                const discard = () => { if (!removed) { removed = true; release(observation.observationId); } return []; };
-                const candidate: ObservationCandidate = { observation, discard: () => adoptedCandidates.has(candidate) ? [] : discard() };
-                owners.set(candidate, { appId, cleanup: discard });
-                return { status: 'prepared', candidate };
+            observe: vi.fn(async (): Promise<{ status: 'observed'; snapshot: AppSnapshot } | { status: 'rejected'; issue: Issue }> => {
+                const original = snapshots.get(appId)!;
+                let supplied = false;
+                const cleanup = () => {
+                    if (supplied) return [];
+                    supplied = true;
+                    return release(original.id);
+                };
+                const snapshot = { ...original, instanceId: identify(), release: () => adopted.has(snapshot) ? [] : cleanup() };
+                releases.set(snapshot, cleanup);
+                return { status: 'observed', snapshot };
             }),
-            preview: vi.fn(), readReceipt: vi.fn(), release,
-            invoke: vi.fn(async (request: AppInvocation, _timeout?: number, _signal?: AbortSignal) => {
-                if (results.has(request.invocationId)) return { kind: 'receipt', receipt: results.get(request.invocationId)! };
-                const value = receipt(request); results.set(request.invocationId, value);
-                return { kind: 'receipt', receipt: value };
+            preview: vi.fn(async (): Promise<PreviewResult> => ({
+                status: 'previewed', appId: appId as AppID, instanceId: identify(),
+                views: snapshots.get(appId)!.views.map(({ id, type, name, viewInstanceId, static: stable, body }) =>
+                    ({ id, type, name, viewInstanceId, ...(stable ? { static: true as const } : {}), body })),
+            })),
+            readReceipt: vi.fn(), release,
+            invoke: vi.fn(async (request: Invocation, _options?: WaitOptions): Promise<InvokeResult> => {
+                const existing = results.get(request.invocationId);
+                if (existing) return existing;
+                const value = { ...receipt(request.invocationId), appId: request.appId, instanceId: identify() };
+                results.set(request.invocationId, value);
+                return value;
             }),
         };
     }
     const desktop = {
-        createCandidateScope: vi.fn(createCandidateScope),
-        id: 'desktop', listApps: vi.fn(() => installed), getAppWindows: vi.fn((): AppWindows | undefined => undefined),
-        adoptTurn: vi.fn((selection: TurnSelection) => {
-            const previous = current;
-            previous?.release();
-            const byApp = new Map(selection.apps.map(({ candidate }) => [owners.get(candidate)!.appId, candidate]));
-            for (const candidate of byApp.values()) adoptedCandidates.add(candidate);
-            const turn = {
+        id: 'desktop' as IDesktop['id'], listApps: vi.fn(() => installed),
+        adoptTurn: vi.fn((selection: TurnSelection): ReturnType<IDesktop['adoptTurn']> => {
+            current?.release();
+            for (const { snapshot } of selection.apps) adopted.add(snapshot);
+            const turn: Turn = {
                 get isCurrent() { return current === turn; },
-                invoke: (appId: string, request: AppInvocation, timeout?: number, signal?: AbortSignal) =>
-                    clients.find(client => client.appId === appId)!.client.invoke(request, timeout, signal),
-                readPublicRefs: async () => ({ status: 'ready', refs: [] }),
+                invoke: (request, options) => clients.find(client => client.appId === request.appId)!.client.invoke(request, options),
+                inspectRef: () => ({ status: 'rejected', issue: { code: 'REF_NOT_VISIBLE', message: 'No mock data' } }),
+                readPublicRefs: () => ({ status: 'ready', refs: [] }),
                 release() {
-                    if (current === turn) {
-                        current = undefined;
-                        for (const candidate of byApp.values()) owners.get(candidate)!.cleanup();
-                    }
-                    return [];
+                    if (current !== turn) return [];
+                    current = undefined;
+                    return selection.apps.flatMap(({ snapshot }) => releases.get(snapshot)?.() ?? []);
                 },
-            } as unknown as ActiveTurn;
+            };
             current = turn;
             return { status: 'adopted', turn, cleanupIssues: [] };
         }),
         getSystemLogs: vi.fn((): Array<{timestamp: number; message: string}> => []),
-        openApp: vi.fn(async (id: string) => { installed.splice(installed.findIndex(item => item.installationId === id), 1, app(id)); return { appId: id }; }),
+        openApp: vi.fn(async (id: string) => {
+            installed.splice(installed.findIndex(item => item.installationId === id), 1, app(id));
+            return { appId: id as AppID, instanceId: id + '-instance' };
+        }),
         beginAppClose: vi.fn(async (_appId: string, _instance: string) => ({ ok: true, resourcesReleased: true })),
         beginCloseApp: (appId: string, instanceId: string) => ({ completion: desktop.beginAppClose(appId, instanceId) }),
-        revokeWindowAccess: vi.fn((_turn: ActiveTurn, _target: { appId: string; instanceId: string }) => {}),
         output: { subscribe: vi.fn((listener: (signal: UpdateSignal) => void) => updates.add(listener)),
             unsubscribe: vi.fn((listener: (signal: UpdateSignal) => void) => updates.delete(listener)) },
         getRunningApp: vi.fn((appId: string, instanceId: string) => {
@@ -95,7 +104,7 @@ function harness(installed = [app('one')], options: SemanticAOTUIDrivenSourceOpt
         }),
     };
     const source = new SemanticAOTUIDrivenSource(desktop as unknown as IDesktop, options);
-    return { source, desktop, observations, clients, installed, updates };
+    return { source, desktop, snapshots, clients, installed, updates };
 }
 async function consume(source: SemanticAOTUIDrivenSource) {
     const context = await source.getContext(); await context.adopt!(); return context;
@@ -133,7 +142,7 @@ afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 describe('SemanticAOTUIDrivenSource', () => {
     it('prepares previews without replacing the current context and revokes all old routes only on adoption', async () => {
         const h = harness(), first = await consume(h.source), name = findTool(first, '-multi_open_file');
-        h.observations.set('one', observation('one', 2));
+        h.snapshots.set('one', snapshot('one', 2));
         const preview = await h.source.getContext();
         expect((await preview.executeTool!(name, {}, 'preview'))?.error?.code).toBe('SEMANTIC_CONTEXT_NOT_ADOPTED');
         expect((await preview.executeTool!('system-close_app', { app_id: 'one' }, 'preview-close'))?.error?.code).toBe('SEMANTIC_CONTEXT_NOT_ADOPTED');
@@ -145,13 +154,13 @@ describe('SemanticAOTUIDrivenSource', () => {
         expect((await first.executeTool!(name, {}, 'old'))?.error?.code).toBe('SEMANTIC_CONTEXT_RELEASED');
         expect((await first.executeTool!('system-close_app', { app_id: 'one' }, 'old-close'))?.error?.code).toBe('SEMANTIC_CONTEXT_RELEASED');
         await preview.executeTool!(name, {}, 'after');
-        expect(h.clients[0].client.invoke.mock.calls.map(args => args[0].observationId)).toEqual(['one-observation-1', 'one-observation-2']);
+        expect(h.desktop.adoptTurn.mock.calls.map(([selection]) => selection.apps[0]?.snapshot.id)).toEqual(['one-snapshot-1', 'one-snapshot-2']);
         await preview.release!(); h.source.dispose();
     });
 
     it('failed adoption preserves a still-valid previous context and releases the failed preparation', async () => {
         const h = harness(), first = await consume(h.source), name = findTool(first, '-multi_open_file');
-        h.observations.set('one', observation('one', 2));
+        h.snapshots.set('one', snapshot('one', 2));
         const next = await h.source.getContext();
         h.desktop.adoptTurn.mockReturnValueOnce({ status: 'rejected', issue: { code: 'OBSERVATION_UNAVAILABLE', message: 'gone' } } as never);
         expect(() => next.adopt!()).toThrow(expect.objectContaining({ code: 'SEMANTIC_ADOPTION_FAILED' }));
@@ -174,14 +183,40 @@ describe('SemanticAOTUIDrivenSource', () => {
         await h.source.dispose();
     });
 
+    it.each(['permission withdrawal', 'disposal'])('releases all held contexts after a cleanup issue during %s', async action => {
+        const issue = { code: 'SNAPSHOT_RELEASE_FAILED', message: 'First sample retirement failed.' };
+        const onCleanupIssues = vi.fn();
+        const updated = vi.fn();
+        const h = harness([app('one')], { onCleanupIssues });
+        h.source.onUpdate(updated);
+        const adopted = await consume(h.source);
+        h.snapshots.set('one', snapshot('one', 2));
+        const prepared = await h.source.getContext();
+        const release = h.clients[0]!.client.release;
+        release.mockReturnValueOnce([issue]);
+        try {
+            if (action === 'disposal') {
+                await h.source.dispose();
+                expect(h.desktop.output.unsubscribe).toHaveBeenCalledTimes(1);
+            } else {
+                h.source.setAppsEnabled(false);
+                expect(updated).toHaveBeenCalledTimes(1);
+            }
+            expect(release.mock.calls.flat()).toEqual(['one-snapshot-1', 'one-snapshot-2']);
+            expect(onCleanupIssues).toHaveBeenCalledExactlyOnceWith([issue]);
+            expect(() => prepared.adopt!()).toThrow(expect.objectContaining({ code: 'SEMANTIC_CONTEXT_RELEASED' }));
+        } finally {
+            await adopted.release?.();
+            await prepared.release?.();
+            await h.source.dispose();
+        }
+    });
+
     it('retains the original adoption rejection when candidate cleanup also reports failure', async () => {
         const h = harness();
         const cleanup = { code: 'OBSERVATION_INTERNAL_ERROR', message: 'release failed' };
-        const scope = createCandidateScope();
-        h.desktop.createCandidateScope.mockReturnValueOnce({
-            ...scope, discard: () => { scope.discard(); return [cleanup]; },
-        });
         const context = await h.source.getContext();
+        h.clients[0]!.client.release.mockReturnValueOnce([cleanup]);
         const rejected = { code: 'OBSERVATION_UNAVAILABLE', message: 'gone' };
         h.desktop.adoptTurn.mockReturnValueOnce({ status: 'rejected', issue: rejected } as never);
         expect(() => context.adopt!()).toThrow(expect.objectContaining({
@@ -204,7 +239,7 @@ describe('SemanticAOTUIDrivenSource', () => {
         await next.release!(); await h.source.dispose();
     });
     it('projects multiple App instances and opens pending apps through the Desktop lifecycle', async () => {
-        const h = harness([app('one'), app('two'), app('pending', 'pending')]);
+        const h = harness([app('one'), app('two'), app('pending', 'registered')]);
         const context = await consume(h.source);
         const one = findTool(context, 'one-'), two = findTool(context, 'two-');
         expect(one).not.toBe(two);
@@ -214,8 +249,8 @@ describe('SemanticAOTUIDrivenSource', () => {
         for (const entry of h.clients) expect(entry.client.observe).toHaveBeenCalledWith();
         await context.executeTool!(one, {}, 'one-call');
         await context.executeTool!(two, {}, 'two-call');
-        expect(h.clients[0].client.invoke).toHaveBeenCalledWith(expect.objectContaining({ observationId: 'one-observation-1', toolId: 'tool' }), undefined, undefined);
-        expect(h.clients[1].client.invoke).toHaveBeenCalledWith(expect.objectContaining({ observationId: 'two-observation-1', toolId: 'tool' }), undefined, undefined);
+        expect(h.clients[0].client.invoke).toHaveBeenCalledWith(expect.objectContaining({ appId: 'one', toolId: 'tool' }), { signal: undefined });
+        expect(h.clients[1].client.invoke).toHaveBeenCalledWith(expect.objectContaining({ appId: 'two', toolId: 'tool' }), { signal: undefined });
         expect((await context.executeTool!('system-open_app', { installation_id: 'pending' }, 'open'))?.outcomeStatus).toBe('succeeded');
         expect(h.desktop.openApp).toHaveBeenCalledWith('pending');
         await context.release!();
@@ -225,7 +260,7 @@ describe('SemanticAOTUIDrivenSource', () => {
     });
 
     it('keeps open and close definitions stable while checking captured targets and current state', async () => {
-        const h = harness([app('one'), app('two', 'pending')]);
+        const h = harness([app('one'), app('two', 'registered')]);
         const first = await consume(h.source);
         const definitions = baseControls(first);
         const getter = vi.fn(() => 'one');
@@ -243,9 +278,7 @@ describe('SemanticAOTUIDrivenSource', () => {
         for (const [apps, rejected] of [
             [[], [openApp, closeApp]],
             [[app('one')], [openApp]],
-            [[app('one', 'pending')], [closeApp]],
-            [[app('one', 'closed')], [closeApp]],
-            [[app('one', 'running', null)], [openApp, closeApp]],
+            [[app('one', 'registered')], [closeApp]],
         ] as const) {
             h.installed.splice(0, h.installed.length, ...apps);
             const current = await consume(h.source);
@@ -263,33 +296,90 @@ describe('SemanticAOTUIDrivenSource', () => {
         h.source.dispose();
     });
 
-    it.each(['retitle', 'remount', 'close'] as const)('checks real mount eligibility during request adoption (%s)', async change => {
-        const h = harness();
-        let views: AppWindows['views'] = [{ viewId: 'workspace', viewInstanceId: 'one-view',
-            type: 'AnyView', name: 'Workspace', region: 'dynamic', canClose: true }];
-        h.desktop.getAppWindows.mockImplementation(() => ({ appId: 'one', instanceId: 'one-instance', views }));
+    it('adopts the sampled opening even when a later projection changes', async () => {
+        const h = harness(), before = snapshot('one');
+        h.snapshots.set('one', before);
         const prepared = await h.source.getContext();
-        views = change === 'close' ? [] : [{ ...views[0]!, name: 'Updated title',
-            ...(change === 'remount' ? { viewInstanceId: 'replacement' } : {}) }];
+        h.snapshots.set('one', { ...before, id: 'replaced', views: [{ ...before.views[0]!, viewInstanceId: 'new-opening' }] });
         try {
-            if (change === 'retitle') {
-                await prepared.adopt!();
-                expect(h.desktop.adoptTurn).toHaveBeenCalledOnce();
-            } else {
-                expect(() => prepared.adopt!()).toThrow(expect.objectContaining({ code: 'SEMANTIC_WINDOW_CHANGED' }));
-                expect(h.desktop.adoptTurn).not.toHaveBeenCalled();
-            }
-        } finally {
-            await prepared.release?.();
-            h.source.dispose();
-        }
+            await prepared.adopt!();
+            expect(h.desktop.adoptTurn.mock.calls[0]?.[0].apps[0]?.snapshot.views[0]?.viewInstanceId).toBe('one-view');
+            expect(h.clients[0]?.client.preview).not.toHaveBeenCalled();
+            expect(prepared.messages.some(message => String(message.content).includes('current one revision 1'))).toBe(true);
+        } finally { await prepared.release?.(); await h.source.dispose(); }
+    });
+
+    it('releases a late sample after permission is withdrawn during capture', async () => {
+        const cleanup = { code: 'RELEASE_DIAGNOSTIC', message: 'Owner reported a release problem.' };
+        const onCleanupIssues = vi.fn();
+        const h = harness([app('one'), app('two')], { onCleanupIssues });
+        let entered!: () => void, resume!: () => void;
+        const started = new Promise<void>(resolve => { entered = resolve; });
+        const proceed = new Promise<void>(resolve => { resume = resolve; });
+        const base = h.desktop.getRunningApp.getMockImplementation()!;
+        h.desktop.getRunningApp.mockImplementationOnce((id, instanceId) => {
+            const result = base(id, instanceId);
+            const observe = result.app.observe.getMockImplementation()!;
+            result.app.observe.mockImplementationOnce(async () => {
+                entered();
+                await proceed;
+                return observe();
+            });
+            return result;
+        });
+        const pending = h.source.getContext();
+        try {
+            await started;
+            h.clients[0]!.client.release.mockReturnValueOnce([cleanup]);
+            h.source.setAppsEnabled(false);
+            resume();
+            expect(await pending).toEqual({ messages: [], tools: {} });
+            expect(h.clients[0]!.client.release).toHaveBeenCalledExactlyOnceWith('one-snapshot-1');
+            expect(h.desktop.getRunningApp).toHaveBeenCalledTimes(1);
+            expect(h.desktop.adoptTurn).not.toHaveBeenCalled();
+            expect(onCleanupIssues).toHaveBeenCalledExactlyOnceWith([cleanup]);
+        } finally { resume(); await h.source.dispose(); }
+    });
+
+    it('changes layout for the next Turn while preserving the adopted operation and independent close', async () => {
+        const h = harness(), source = snapshot('one');
+        h.snapshots.set('one', { ...source, views: [{ ...source.views[0]!, canClose: true }],
+            refs: [{ viewId: 'workspace', refId: 'selected', scope: 'public', valueSchema: { type: 'string' } }],
+        });
+        const initial = await consume(h.source);
+        const edit = findTool(initial, '-multi_open_file');
+        const target = { app_id: 'one', view_id: 'workspace' };
+        try {
+            expect(h.desktop.adoptTurn.mock.calls[0]?.[0].apps[0]).toMatchObject({
+                viewIds: ['workspace'], toolIds: ['tool'], refs: [{ viewId: 'workspace', refId: 'selected' }], closeViewIds: ['workspace'],
+            });
+            expect(await initial.executeTool!('system-collapse_view', { ...target, note: 'Keep selection' }, 'fold')).toMatchObject({ outcomeStatus: 'succeeded' });
+            expect(await initial.executeTool!(edit, {}, 'after-fold')).toMatchObject({ outcomeStatus: 'succeeded' });
+            const folded = await consume(h.source);
+            expect(folded.tools[edit]).toBeUndefined();
+            expect(JSON.stringify(folded.messages)).toContain('Keep selection');
+            expect(JSON.stringify(folded.messages)).not.toContain('$ref.one.workspace.selected');
+            expect(h.desktop.adoptTurn.mock.calls.at(-1)?.[0].apps[0]).toMatchObject({
+                viewIds: [], toolIds: [], refs: [], closeViewIds: ['workspace'],
+            });
+            expect(await folded.executeTool!('system-close_view', target, 'independent-close')).toMatchObject({ outcomeStatus: 'succeeded' });
+            const close = h.clients[0]!.client.invoke.mock.calls.at(-1)?.[0];
+            expect(close).toEqual({ kind: 'closeView', appId: 'one', viewId: 'workspace', invocationId: expect.any(String) });
+            expect(close?.invocationId).not.toBe('independent-close');
+            expect(await folded.executeTool!('system-expand_view', target, 'expand')).toMatchObject({ outcomeStatus: 'succeeded' });
+            expect(folded.tools[edit]).toBeUndefined();
+            const expanded = await consume(h.source);
+            expect(expanded.tools[edit]).toBeDefined();
+            expect(JSON.stringify(expanded.messages)).not.toContain('Keep selection');
+            await expanded.release!();
+        } finally { await initial.release!(); await h.source.dispose(); }
     });
 
     it.each(['retitle', 'remount', 'close'] as const)('checks real mount eligibility during expansion preflight (%s)', async change => {
         const h = harness();
-        let views: AppWindows['views'] = [{ viewId: 'workspace', viewInstanceId: 'one-view',
-            type: 'AnyView', name: 'Workspace', region: 'dynamic', canClose: true }];
-        h.desktop.getAppWindows.mockImplementation(() => ({ appId: 'one', instanceId: 'one-instance', views }));
+        const before = snapshot('one');
+        let views = before.views;
+        h.snapshots.set('one', before);
         const open = await consume(h.source);
         const target = { app_id: 'one', view_id: 'workspace' };
         expect(await open.executeTool!('system-collapse_view', { ...target, note: 'keep' }, 'collapse'))
@@ -299,6 +389,7 @@ describe('SemanticAOTUIDrivenSource', () => {
             if (change === 'close') views = [];
             else views = [{ ...views[0]!, name: 'Updated title',
                 ...(change === 'remount' ? { viewInstanceId: 'replacement' } : {}) }];
+            h.snapshots.set('one', { ...before, views });
             return { method: 'utf8-bytes' as const, inputBytes: 10, safety: 0, estimated: 10, inputLimit: 100, outputReserved: 10 };
         });
         try {
@@ -313,10 +404,7 @@ describe('SemanticAOTUIDrivenSource', () => {
     });
 
     it('binds close, collapse and expand to the observed instance and keeps the layout in the Source', async () => {
-        const h = harness(), originalId = h.installed[0].appInstanceId!;
-        h.desktop.getAppWindows.mockImplementation((appId?: string, instanceId?: string) => ({
-            appId: appId!, instanceId: instanceId!, views: [],
-        }));
+        const h = harness(), originalId = h.installed[0].instanceId!;
         const running = await consume(h.source);
         expect(running.tools['system-expand_app']).toBeUndefined();
         h.installed[0] = app('one', 'running', 'successor-instance');
@@ -325,7 +413,6 @@ describe('SemanticAOTUIDrivenSource', () => {
             expect(result?.error?.code).toBe('APP_INSTANCE_CHANGED');
         }
         expect(h.desktop.beginAppClose).not.toHaveBeenCalled();
-        expect(h.desktop.revokeWindowAccess).not.toHaveBeenCalled();
 
         h.installed[0] = app('one', 'running', originalId);
         expect((await running.executeTool!('system-collapse_app', { app_id: 'one' }, 'original-collapse'))?.outcomeStatus).toBe('succeeded');
@@ -340,22 +427,14 @@ describe('SemanticAOTUIDrivenSource', () => {
         const latest = await consume(h.source);
         expect(latest.tools['system-expand_app']).toBeUndefined();
         expect((await latest.executeTool!('system-collapse_app', { app_id: 'one' }, 'fresh-collapse'))?.outcomeStatus).toBe('succeeded');
-        expect(h.desktop.revokeWindowAccess).toHaveBeenLastCalledWith(expect.objectContaining({ isCurrent: true }),
-            { appId: 'one', instanceId: 'successor-instance' }, 'all');
         const freshFolded = await consume(h.source);
         expect((await freshFolded.executeTool!('system-expand_app', { app_id: 'one' }, 'fresh-show'))?.outcomeStatus).toBe('succeeded');
-        expect(h.desktop.revokeWindowAccess).toHaveBeenCalledTimes(2);
         const freshRunning = await consume(h.source);
         expect((await freshRunning.executeTool!('system-close_app', { app_id: 'one' }, 'fresh-close'))?.outcomeStatus).toBe('succeeded');
         expect(h.desktop.beginAppClose).toHaveBeenCalledWith('one', 'successor-instance');
 
-        h.installed[0] = app('one', 'running', null);
-        const withoutIdentity = await consume(h.source);
-        expect(withoutIdentity.tools[closeApp]).toBeDefined();
-        expect((await withoutIdentity.executeTool!(closeApp, { app_id: 'one' }, 'no-instance'))?.error?.code).toBe('INVALID_APP_TARGET');
         expect(h.desktop.beginAppClose).toHaveBeenCalledOnce();
-        expect(withoutIdentity.tools['system-collapse_app']).toBeUndefined();
-        for (const context of [running, collapsed, latest, freshFolded, freshRunning, withoutIdentity]) await context.release!();
+        for (const context of [running, collapsed, latest, freshFolded, freshRunning]) await context.release!();
         h.source.dispose();
     });
 
@@ -364,7 +443,7 @@ describe('SemanticAOTUIDrivenSource', () => {
         let badIdentityReads = 0;
         h.installed[0] = new Proxy(h.installed[0] as any, {
             getOwnPropertyDescriptor(target, key) {
-                if (key === 'appInstanceId') { badIdentityReads++; throw new Error('bad identity metadata'); }
+                if (key === 'instanceId') { badIdentityReads++; throw new Error('bad identity metadata'); }
                 return Reflect.getOwnPropertyDescriptor(target, key);
             },
         });
@@ -400,12 +479,12 @@ describe('SemanticAOTUIDrivenSource', () => {
     it('pins each call to its observed binding and releases only the owning observation', async () => {
         const h = harness();
         const first = await consume(h.source), tool = findTool(first, '-multi_open_file');
-        h.observations.set('one', observation('one', 2));
+        h.snapshots.set('one', snapshot('one', 2));
         const second = await h.source.getContext();
         await first.executeTool!(tool, {}, 'old');
         await second.adopt!();
         await second.executeTool!(tool, {}, 'new');
-        expect(h.clients[0].client.invoke.mock.calls.map(args => args[0].toolId)).toEqual(['tool', 'tool']);
+        expect(h.clients[0].client.invoke.mock.calls.map(([request]) => request.kind === 'tool' && request.toolId)).toEqual(['tool', 'tool']);
         await first.release!();
 
         expect((await first.executeTool!(tool, {}, 'late'))?.error?.code).toBe('SEMANTIC_CONTEXT_RELEASED');
@@ -416,8 +495,8 @@ describe('SemanticAOTUIDrivenSource', () => {
     });
 
     it('supports a ready app with no views or view tools', async () => {
-        const h = harness(), empty = observation('one');
-        h.observations.set('one', { ...empty, views: [], refs: [], tools: [] });
+        const h = harness(), empty = snapshot('one');
+        h.snapshots.set('one', { ...empty, views: [], refs: [], tools: [] });
         const context = await consume(h.source);
         expect(context.messages.some(message => String(message.content).startsWith('<view '))).toBe(false);
         expect(Object.keys(context.tools).some(name => name.includes('-multi_open_file'))).toBe(false);
@@ -466,7 +545,7 @@ describe('SemanticAOTUIDrivenSource', () => {
         expect(context.messages.some(message => String(message.content).includes('current two revision 1'))).toBe(false);
         expect(context.messages.some(message => String(message.content).includes('AOTUI_APP_PROJECTION_FAILED'))).toBe(true);
         await context.release!();
-        expect(h.clients[0].client.release).toHaveBeenCalledWith('one-observation-1');
+        expect(h.clients[0].client.release).toHaveBeenCalledWith('one-snapshot-1');
 
         h.source.dispose();
     });
@@ -511,15 +590,33 @@ describe('SemanticAOTUIDrivenSource', () => {
         const name = findTool(context, '-multi_open_file'), signal = new AbortController().signal;
         expect(context.toolsSettlingOnAbort?.has(name)).toBe(true);
         expect(context.toolsSettlingOnAbort?.has('run_code')).toBe(true);
-        h.clients[0].client.invoke.mockResolvedValueOnce({ kind: 'unavailable', code: 'INVOCATION_WAIT_CANCELLED', message: 'wait cancelled', locator: {desktopId:'desktop',appId:'one',instanceId:'one-instance',observationId:'one-observation-1',invocationId:'original-native'} });
+        h.clients[0].client.invoke.mockImplementationOnce(async ({ appId, invocationId }) =>
+            ({ status: 'pending', admitted: true, appId, instanceId: 'one-instance', invocationId }));
         const result = await context.executeTool!(name, {}, 'original-native', undefined, signal);
-        const [request, , passedSignal] = h.clients[0].client.invoke.mock.calls[0]!;
-        expect(request).not.toHaveProperty('inputMode');
-        expect(passedSignal).toBe(signal);
-        expect(result?.outcomeStatus).toBe('unknown');
-        expect(remember).toHaveBeenCalledWith(expect.objectContaining({ observationId: request.observationId,
-            invocationId: 'original-native' }), result, undefined);
+        const [request, options] = h.clients[0].client.invoke.mock.calls[0]!;
+        expect(request).toEqual({ kind: 'tool', appId: 'one', invocationId: expect.any(String), input: {}, toolId: 'tool' });
+        expect(request.invocationId).not.toBe('original-native');
+        expect(options?.signal).toBe(signal);
+        expect(result).toMatchObject({ outcomeStatus: 'accepted', toolCallId: 'original-native' });
+        expect(remember).toHaveBeenCalledWith({ appId: request.appId, instanceId: 'one-instance',
+            invocationId: request.invocationId, desktopId: h.desktop.id }, result, undefined);
         await context.release!(); await h.source.dispose();
+    });
+
+    it('names a repeated wait with the same Runtime ID only within the originating turn', async () => {
+        const h = harness(), first = await consume(h.source);
+        try {
+            const name = findTool(first, '-multi_open_file'), raw = 'request-local-1';
+            for (let attempt = 0; attempt < 2; attempt++)
+                expect(await first.executeTool!(name, {}, raw)).toMatchObject({ toolCallId: raw, outcomeStatus: 'succeeded' });
+            const next = await consume(h.source);
+            expect(await next.executeTool!(name, {}, raw)).toMatchObject({ toolCallId: raw, outcomeStatus: 'succeeded' });
+            const ids = h.clients[0]!.client.invoke.mock.calls.map(([request]) => request.invocationId);
+            expect(ids).toHaveLength(3);
+            expect(ids[0]).toBe(ids[1]);
+            expect(ids[2]).not.toBe(ids[0]);
+            expect(ids).not.toContain(raw);
+        } finally { await h.source.dispose(); }
     });
 
     it('revokes a disabled app even for a previously captured context', async () => {
@@ -564,7 +661,7 @@ describe('SemanticAOTUIDrivenSource', () => {
     it('isolates an oversized Tool alias and restores the App after its declaration is corrected', async () => {
         const h = harness([app('good'), app('bad')]);
         const oversized = 'x'.repeat(65 - 'bad-'.length);
-        h.observations.set('bad', observation('bad', 1, oversized));
+        h.snapshots.set('bad', snapshot('bad', 1, oversized));
         const invalid = await h.source.getContext();
         expect(invalid.tools['good-AnyView-multi_open_file']).toBeDefined();
         expect(invalid.tools['bad-AnyView-' + oversized]).toBeUndefined();
@@ -573,11 +670,11 @@ describe('SemanticAOTUIDrivenSource', () => {
         await invalid.adopt?.();
         const badClient = h.clients.find(entry => entry.appId === 'bad')!.client;
         expect(badClient.release).not.toHaveBeenCalled();
-        expect(h.desktop.adoptTurn.mock.calls[0]![0].apps.find(item => item.candidate.observation.source.appId === 'bad')?.toolIds).toEqual([]);
+        expect(h.desktop.adoptTurn.mock.calls[0]![0].apps.find(item => item.snapshot.appId === 'bad')?.toolIds).toEqual([]);
 
-        h.observations.set('bad', observation('bad', 2, 'read'));
+        h.snapshots.set('bad', snapshot('bad', 2, 'read'));
         await invalid.release!();
-        expect(badClient.release).toHaveBeenCalledWith('bad-observation-1');
+        expect(badClient.release).toHaveBeenCalledWith('bad-snapshot-1');
         const recovered = await consume(h.source);
         expect(recovered.tools['bad-AnyView-read']).toBeDefined();
         await invalid.release!(); await recovered.release!();
@@ -586,60 +683,35 @@ describe('SemanticAOTUIDrivenSource', () => {
 });
 
 describe('semantic receipt mapping', () => {
-    it('unwraps ordinary completion and preserves the business error and recovery details through executeTool', async () => {
-        const request = { invocationId: 'c', observationId: 'o', toolId: 'tool', input: {} };
-        const completed = await executeMappedResult({ kind: 'receipt', receipt: receipt(request,
-            { status: 'succeeded', value: { success: true, data: { message: 'Edited.', view_id: 'file' } } }) });
-        expect(completed.result).toEqual({ message: 'Edited.', view_id: 'file' });
-        const failed = await executeMappedResult({ kind: 'receipt', receipt: receipt(request, {
-            status: 'failed', code: 'TOOL_FAILED', message: 'The application reported a task failure', details: { kind: 'tool-result', phase: 'entered-returned',
-                result: { success: false, error: { code: 'EDIT_NOT_MATCHED', message: 'Original text was not found.' }, data: { checked: 1 } } },
-        }) });
-        expect(failed).toMatchObject({ outcomeStatus: 'failed', error: { code: 'EDIT_NOT_MATCHED', message: 'Original text was not found.' }, result: { checked: 1 } });
-        expect(JSON.stringify([completed, failed])).not.toContain('receipt');
+    it('unwraps completed business data and preserves real business errors and recovery details', async () => {
+        const completed = await executeMappedResult(receipt('c', { success: true, data: { message: 'Edited.', view_id: 'file' } }));
+        expect(completed).toMatchObject({ outcomeStatus: 'succeeded', result: { message: 'Edited.', view_id: 'file' } });
+        const failed = await executeMappedResult(receipt('c', { success: false,
+            error: { code: 'BUSINESS_CHANGED', message: 'File was changed.' }, data: { recovery: 'Reload.' },
+        }));
+        expect(failed).toMatchObject({ outcomeStatus: 'failed', result: { recovery: 'Reload.' },
+            error: { code: 'BUSINESS_CHANGED', message: 'File was changed.' } });
+        expect(failed).not.toHaveProperty('receipt');
     });
-    const outcomes: InvocationOutcome[] = [
-        { status: 'succeeded', value: null }, { status: 'rejected', code: 'NO', message: 'rejected' },
-        { status: 'failed', code: 'FAILED', message: 'failed' },
-        { status: 'unknown', code: 'ACTION_OUTCOME_UNKNOWN', message: 'The final business outcome could not be established' },
-    ];
-    it.each(outcomes)('keeps $status internal without leaking a receipt', async outcome => {
-        const value = receipt({ invocationId: 'call', observationId: 'obs', toolId: 'tool', input: {} }, outcome);
-        const result = await executeMappedResult({ kind: 'receipt', receipt: value });
-        expect(result.outcomeStatus).toBe(outcome.status);
-        expect(JSON.stringify(result)).not.toContain('observationId');
-        expect(JSON.stringify(result)).not.toContain('receipt');
-        expect(Boolean(result.error)).toBe(['rejected', 'failed', 'unknown'].includes(outcome.status));
-        if (outcome.status === 'unknown') expect(result.error).toEqual({ code: 'ACTION_OUTCOME_UNKNOWN', message: outcome.message });
-        if (outcome.status === 'failed') expect(result.error).toEqual({ code: 'FAILED', message: 'failed' });
-    });
-    it('distinguishes a known refusal from an unavailable execution result', async () => {
-        expect((await executeMappedResult({ kind: 'refused', code: 'FULL', message: 'full' })).outcomeStatus).toBe('rejected');
-        expect((await executeMappedResult({ kind: 'unavailable', code: 'GONE', message: 'gone' })).outcomeStatus).toBe('unknown');
-    });
+
     it.each([
-        { code: 'INVOCATION_DEADLINE_EXCEEDED', message: 'Invocation deadline elapsed before dispatch', status: 'rejected' },
-        {
-            code: 'INVOCATION_WAIT_TIMEOUT',
-            message: 'Waiting for the invocation receipt timed out. Use readReceipt with the original observationId and invocationId.',
-            status: 'unknown',
-            agentMessage: 'Timed out waiting for the result of the original operation. It may still be running. ' +
-                'Check the current App View for its effects before repeating the operation.',
-        },
-    ])('maps $code to $status and supplies Agent-facing guidance', async ({ code, message, status, agentMessage }) => {
-        const result = await executeMappedResult({ kind: 'unavailable', code, message, ...(status === 'rejected' ? {executionPhase:'not-dispatched' as const} : {}) });
-        expect(result).toEqual({ toolName: expect.any(String), toolCallId: 'call', outcomeStatus: status,
-            error: { code, message: agentMessage ?? message } });
+        [{ status: 'rejected', admitted: false }, 'rejected'],
+        [{ status: 'unavailable' }, 'unknown'],
+        [{ status: 'unknown', admitted: true, invocationId: 'call', appId: 'one' as AppID, instanceId: 'one-instance' }, 'unknown'],
+        [{ status: 'rejected', admitted: true, invocationId: 'call', appId: 'one' as AppID, instanceId: 'one-instance' }, 'rejected'],
+    ] as const)('maps the actual admission/result status %j', async (shape, status) => {
+        const mapped = await executeMappedResult({ ...shape, issue: { code: 'GONE', message: 'Previous result unavailable', path: '$.input' } });
+        expect(mapped).toMatchObject({ outcomeStatus: status,
+            error: { code: 'GONE', message: 'Previous result unavailable At $.input.' } });
+        expect(mapped).not.toHaveProperty('admitted');
     });
 });
 
 it('reuses a budget report without extending its original lifetime', async () => {
     const h = harness([app('one')], { includeInstruction: false });
-    const prior = h.observations.get('one')!;
-    h.observations.set('one', { ...prior, views: [{ ...prior.views[0]!,
-        content: { format: 'markdown-v1', value: 'body '.repeat(800) } }] });
-    h.desktop.getAppWindows.mockReturnValue({ appId: h.installed[0]!.appId!, instanceId: 'one-instance',
-        views: [{ viewId: 'workspace', viewInstanceId: 'one-view', type: 'AnyView', name: 'Workspace', canClose: false, region: 'dynamic' }] });
+    const prior = h.snapshots.get('one')!;
+    h.snapshots.set('one', { ...prior, views: [{ ...prior.views[0]!,
+        body: 'body '.repeat(800) }] });
     const measure: MeasureModelRequest = async context => {
         const inputBytes = Buffer.byteLength(JSON.stringify(context.messages.map(({ role, content }) => ({ role, content }))));
         return { method: 'utf8-bytes', inputBytes, estimated: inputBytes + 256, safety: 256, inputLimit: 2500, outputReserved: 500 };
@@ -676,11 +748,10 @@ it('reuses a budget report without extending its original lifetime', async () =>
 
 it('withdraws hinted business routes and fixed optional Console according to the Provider contract', async () => {
     const h = harness([app('one')], { includeInstruction: false });
-    const prior = h.observations.get('one')!;
-    h.observations.set('one', { ...prior, views: [{ ...prior.views[0]!,
-        content: { format: 'markdown-v1', value: 'body '.repeat(800) } }] });
-    h.desktop.getAppWindows.mockReturnValue({ appId: h.installed[0]!.appId!, instanceId: 'one-instance',
-        views: [{ viewId: 'workspace', viewInstanceId: 'one-view', type: 'AnyView', name: 'Workspace', canClose: true, region: 'dynamic' }] });
+    const prior = h.snapshots.get('one')!;
+    h.snapshots.set('one', { ...prior, views: [{ ...prior.views[0]!,
+        body: 'body '.repeat(800) }] });
+    h.snapshots.set('one', { ...h.snapshots.get('one')!, views: h.snapshots.get('one')!.views.map(view => ({ ...view, canClose: true })) });
     const strictPolicy = await createProviderToolSchemaPolicy({ model: 'fixture', provider: { id: 'openai', toolSchemaMode: 'strict' } });
     const strictContext = await h.source.getContext(strictPolicy);
     expect(strictContext.tools.run_code).toBeUndefined();
@@ -710,7 +781,9 @@ it('withdraws hinted business routes and fixed optional Console according to the
         expect(hinted.context.tools.run_code?.inputSchema).toEqual(complete.tools.run_code?.inputSchema);
         expect(hinted.context.messages.some(message => String(message.content).includes('input tokens'))).toBe(false);
         await hinted.context.adopt?.();
-        expect(h.desktop.adoptTurn.mock.calls.at(-1)?.[0].apps).toEqual([]);
+        expect(h.desktop.adoptTurn.mock.calls.at(-1)?.[0].apps).toMatchObject([
+            { viewIds: [], toolIds: [], refs: [], closeViewIds: ['workspace'] },
+        ]);
         expect(hinted.context.tools.run_code).toBeDefined();
         const reportId = hinted.context.messages.map(message => String(message.content).match(/report_id ([a-f0-9-]+)/)?.[1]).find(Boolean);
         expect(reportId).toBeDefined();
@@ -732,11 +805,59 @@ it('withdraws hinted business routes and fixed optional Console according to the
 });
 
 describe('model-visible presentation contract', () => {
+    it('records Static text on adoption, deduplicates same-ID reopen, and rebuilds after compaction and revocation', async () => {
+        const h = harness([app('one')], { includeInstruction: false });
+        const ordinary = snapshot('one');
+        const guide = (body: string, opening: string): ViewSnapshot => ({
+            id: 'guide', type: 'Guide', name: 'guide', viewInstanceId: opening, body, static: true, toolIds: [], canClose: false,
+        });
+        const texts = (context: Awaited<ReturnType<SemanticAOTUIDrivenSource['getContext']>>) => context.messages.filter(message => message.region === 'static');
+        try {
+            h.snapshots.set('one', { ...ordinary, views: [guide('Trial guide', 'trial')] });
+            const trial = await h.source.getContext();
+            expect(texts(trial)).toHaveLength(1);
+            await trial.release!();
+
+            h.snapshots.set('one', { ...ordinary, views: [guide('Original guide', 'original')] });
+            const active = await consume(h.source);
+            const stable = texts(active);
+            expect(stable).toHaveLength(1);
+            expect(stable[0]?.content).toContain('Original guide');
+            expect(active.tools['system-collapse_view']).toBeUndefined();
+            await active.release!();
+
+            h.installed[0] = app('one', 'registered');
+            const closed = await consume(h.source);
+            expect(texts(closed)).toEqual(stable);
+            expect(h.desktop.adoptTurn.mock.calls.at(-1)?.[0].apps).toEqual([]);
+            await closed.release!();
+
+            h.installed[0] = app('one', 'running', 'new-instance');
+            h.snapshots.set('one', { ...ordinary, views: [guide('Original guide', 'reopened')] });
+            const reopened = await consume(h.source);
+            expect(texts(reopened)).toEqual(stable);
+            await reopened.release!();
+            h.snapshots.set('one', { ...ordinary, views: [guide('Changed guide', 'replacement')] });
+            const changed = await consume(h.source);
+            expect(texts(changed).map(message => message.content)).toEqual([stable[0]?.content, expect.stringContaining('Changed guide')]);
+            await changed.release!();
+
+            h.source.resetStaticPresentation();
+            const rebuilt = await consume(h.source);
+            expect(texts(rebuilt).map(message => message.content)).toEqual([expect.stringContaining('Changed guide')]);
+            h.source.setAppEnabled('one', false);
+            const revoked = await consume(h.source);
+            expect(texts(revoked)).toEqual([]);
+            expect(JSON.stringify(revoked.messages)).not.toMatch(/Original guide|Changed guide|Trial guide/);
+            await revoked.release!();
+        } finally { await h.source.dispose(); }
+    });
+
     it('keeps Tools with the same name distinct across different View types', async () => {
-        const h = harness(), source = observation('one', 1, 'inspect');
-        const tool = { ...source.tools[0]!,  };
-        h.observations.set('one', { ...source,
-            views: [...source.views, { ...source.views[0]!, id: 'other', viewInstanceId: 'other-instance', type: 'OtherType' }],
+        const h = harness(), source = snapshot('one', 1, 'inspect');
+        const tool = source.tools[0]!;
+        h.snapshots.set('one', { ...source,
+            views: [...source.views, { ...source.views[0]!, id: 'other', viewInstanceId: 'other-instance', type: 'OtherType', toolIds: ['other-tool'] }],
             tools: [tool, { ...tool, id: 'other-tool', viewType: 'OtherType' }],
         });
         const context = await consume(h.source);
@@ -745,10 +866,10 @@ describe('model-visible presentation contract', () => {
     });
 
     it('reserves all Desktop aliases even when a corresponding system control is unavailable', async () => {
-        const h = harness([{ ...app('system'), installationId: 'business' }, app('pending', 'pending')]);
-        const source = observation('system');
+        const h = harness([{ ...app('system'), installationId: 'business' }, app('pending', 'registered')]);
+        const source = snapshot('system');
         const names = ['open_app', 'close_app', 'collapse_app', 'expand_app'];
-        h.observations.set('system', { ...source, tools: names.map(name => ({ ...source.tools[0]!, id: name, name, multiplicity: 'multiple' })) });
+        h.snapshots.set('system', { ...source, views: [{ ...source.views[0]!, toolIds: names }], tools: names.map(name => ({ ...source.tools[0]!, id: name, name, multiplicity: 'multiple' })) });
 
         const first = await consume(h.source);
         for (const name of names) expect(first.tools['system-AnyView-' + name]).toBeDefined();
@@ -761,27 +882,24 @@ describe('model-visible presentation contract', () => {
         await first.release!();
 
         h.installed.push(app('hidden'));
-        h.observations.set('hidden', observation('hidden'));
-        h.desktop.getAppWindows.mockImplementation((appId?: string, instanceId?: string) => appId === 'hidden'
-            ? { appId, instanceId: instanceId!, views: [] } : undefined);
+        h.snapshots.set('hidden', snapshot('hidden'));
         const beforeFold = await consume(h.source);
         expect((await beforeFold.executeTool!('system-collapse_app', { app_id: 'hidden' }, 'fold'))?.outcomeStatus).toBe('succeeded');
         const second = await consume(h.source);
         expect((await second.executeTool!('system-AnyView-expand_app', { view_id: 'workspace' }, 'app-show'))?.outcomeStatus).toBe('succeeded');
         expect(h.clients[0]!.client.invoke.mock.calls.at(-1)?.[0]).toEqual(expect.objectContaining({ toolId: 'expand_app' }));
         expect((await second.executeTool!('system-expand_app', { app_id: 'hidden' }, 'desktop-show'))?.outcomeStatus).toBe('succeeded');
-        expect(h.desktop.revokeWindowAccess).toHaveBeenCalledOnce();
         await second.release!(); h.source.dispose();
     });
 
-    it('normalizes DOM and plain bodies once, preserves content and keeps instruction Views static', async () => {
-        const h = harness(), source = observation('one');
+    it('preserves rendered Markdown and distinguishes a Static guide from a page with Refs', async () => {
+        const h = harness(), source = snapshot('one');
         const body = '# Content\n\n```xml\n<record id="business">keep</record>\n```';
-        h.observations.set('one', { ...source, views: [
-            { ...source.views[0], region: 'static', content: { format: 'markdown-v1', value: body } },
-            { ...source.views[0], id: 'plain', viewInstanceId: 'plain-instance', content: { format: 'markdown-v1', value: body } },
-        ], refs: [{ viewId: 'workspace', viewInstanceId: 'one-view', refId: 'items', scope: 'protected', array: true,
-            refType: 'Item', kind: 'snapshot-value', valueSchema: { type: 'array', items: { type: 'object' } } }] });
+        h.snapshots.set('one', { ...source, views: [
+            { ...source.views[0]!, id: 'guide', type: 'Guide', viewInstanceId: 'guide-instance', static: true, toolIds: [], body },
+            { ...source.views[0]!, body },
+        ], refs: [{ viewId: 'workspace', refId: 'items', scope: 'protected',
+            itemType: 'Item', valueSchema: { type: 'array', items: { type: 'object' } } }] });
         const context = await consume(h.source);
         const views = context.messages.filter(message => String(message.content).startsWith('<view '));
         expect(views).toHaveLength(2);
@@ -793,20 +911,20 @@ describe('model-visible presentation contract', () => {
             expect(message.content).toContain('app_id="one" app_name="one"');
         }
         expect(views.map(view => view.region)).toEqual(['static', 'dynamic']);
-        expect(views[0].content).toContain('Available references\n- protected $ref.one.workspace.items (Item[])');
+        expect(views[1].content).toMatch(/protected \$ref\.one\.workspace\.items.*shape array.*element type Item/);
         expect(Object.keys(context.tools)).toContain('one-AnyView-multi_open_file');
         expect((context.tools['one-AnyView-multi_open_file'].inputSchema as any).jsonSchema).toEqual(source.tools[0].inputSchema);
         await context.release!(); h.source.dispose();
     });
 
     it('preserves literal View-like text and encodes metadata and opaque body once at the XML boundary', async () => {
-        const h = harness(), source = observation('one');
+        const h = harness(), source = snapshot('one');
         const body = '<view id="literal">body from file</view>';
-        h.observations.set('one', { ...source, views: [{ ...source.views[0]!, name: 'foo>bar',
-            content: { format: 'markdown-v1', value: body } }] });
+        h.snapshots.set('one', { ...source, views: [{ ...source.views[0]!, name: 'foo>bar',
+            body }] });
         const context = await consume(h.source);
         const message = String(context.messages.find(item => String(item.content).startsWith('<view '))?.content);
-        expect(message.split('\n')[0]).toBe('<view view_id="workspace" view_type="AnyView" app_id="one" app_name="one" region="dynamic">');
+        expect(message.split('\n')[0]).toBe('<view view_id="workspace" view_type="AnyView" app_id="one" app_name="one">');
         expect(message).toContain('\n&lt;view id="literal"&gt;body from file&lt;/view&gt;\n</view>');
         expect(message.match(/<view\b/g)).toHaveLength(1);
         await context.release!(); h.source.dispose();
@@ -814,15 +932,15 @@ describe('model-visible presentation contract', () => {
 
     it('retains timestamps for unchanged content across unrelated revisions and releases presentation cache on disable', async () => {
         const clock = vi.spyOn(Date, 'now').mockReturnValue(100);
-        const h = harness(), source = observation('one');
+        const h = harness(), source = snapshot('one');
         const first = await consume(h.source);
         await first.release!();
         clock.mockReturnValue(200);
-        h.observations.set('one', { ...source, source: { ...source.source, revision: 2 } });
+        h.snapshots.set('one', { ...source, id: 'one-snapshot-2' });
         const second = await h.source.getContext();
         expect(second.messages).toEqual(first.messages);
         await second.release!();
-        h.observations.set('one', observation('one', 3));
+        h.snapshots.set('one', snapshot('one', 3));
         const changed = await h.source.getContext();
         expect(changed.messages.find(message => String(message.content).startsWith('<view '))?.timestamp).toBeGreaterThanOrEqual(200);
         await changed.release!();
@@ -894,12 +1012,12 @@ describe('model-visible presentation contract', () => {
     });
 
     it('exposes one Tool for many Views and forwards the requested receiver and business arguments', async () => {
-        const h = harness(), source = observation('one');
+        const h = harness(), source = snapshot('one');
         const schema = { type: 'object', properties: { filePath: { type: 'string' } }, required: ['filePath'], additionalProperties: false };
-        const single: Observation = { ...source, tools: [{ ...source.tools[0]!, multiplicity: 'multiple', inputSchema: schema }] };
-        h.observations.set('one', single);
+        const single: AppSnapshot = { ...source, tools: [{ ...source.tools[0]!, multiplicity: 'multiple', inputSchema: schema }] };
+        h.snapshots.set('one', single);
         const one = await h.source.getContext(), name = 'one-AnyView-multi_open_file';
-        h.observations.set('one', { ...single, observationId: 'two-views',
+        h.snapshots.set('one', { ...single, id: 'two-views',
             views: [...source.views, { ...source.views[0]!, id: 'second', viewInstanceId: 'second-instance' }],
         });
         const two = await consume(h.source);
@@ -914,16 +1032,16 @@ describe('model-visible presentation contract', () => {
         expect(getReceiver).not.toHaveBeenCalled();
         await two.executeTool!(name, { view_id: 'second', filePath: '/b.txt' }, 'business-id');
         expect(h.clients[0].client.invoke.mock.calls[0]?.[0]).toEqual(expect.objectContaining({
-            observationId: 'two-views', toolId: 'tool', viewId: 'second', input: {  filePath: '/b.txt' },
+            toolId: 'tool', viewId: 'second', input: {  filePath: '/b.txt' },
         }));
         await one.release!(); await two.release!(); h.source.dispose();
     });
 
     it('uses the observed receiver choices while preserving every open View body', async () => {
-        const h = harness(), source = observation('one');
-        h.observations.set('one', { ...source,
-            views: [...source.views, { ...source.views[0]!, id: 'second', viewInstanceId: 'second-instance' }],
-            tools: [{ ...source.tools[0]!, multiplicity: 'multiple', eligibleViewIds: ['second'] }],
+        const h = harness(), source = snapshot('one');
+        h.snapshots.set('one', { ...source,
+            views: [{ ...source.views[0]!, toolIds: [] }, { ...source.views[0]!, id: 'second', viewInstanceId: 'second-instance' }],
+            tools: [{ ...source.tools[0]!, multiplicity: 'multiple' }],
         });
         const context = await consume(h.source), name = 'one-AnyView-multi_open_file';
         expect((context.tools[name].inputSchema as any).jsonSchema.properties.view_id).toMatchObject({ type: 'string' });
@@ -931,7 +1049,7 @@ describe('model-visible presentation contract', () => {
         expect(context.messages.filter(message => String(message.content).startsWith('<view '))).toHaveLength(2);
         await context.executeTool!(name, { view_id: 'second' }, 'receiver');
         expect(h.clients[0].client.invoke.mock.calls[0]?.[0]).toEqual(expect.objectContaining({
-            observationId: 'one-observation-1', toolId: 'tool', viewId: 'second', input: {  },
+            toolId: 'tool', viewId: 'second', input: {  },
         }));
         await context.release!(); h.source.dispose();
     });
@@ -958,9 +1076,9 @@ describe('model-visible presentation contract', () => {
 
     it('rejects a hyphen in an included ViewType without taking down healthy Apps', async () => {
         const h = harness([app('bad'), app('healthy')]);
-        const source = observation('bad');
+        const source = snapshot('bad');
         const tool = { ...source.tools[0]!, viewType: 'A-B', name: 'read' };
-        h.observations.set('bad', { ...source, tools: [{ ...source.tools[0]!, name: 'read' }, { ...tool, id: 'other-tool' }] });
+        h.snapshots.set('bad', { ...source, views: [{ ...source.views[0]!, toolIds: ['tool', 'other-tool'] }], tools: [{ ...source.tools[0]!, name: 'read' }, { ...tool, id: 'other-tool' }] });
         const context = await consume(h.source);
         expect(context.tools['healthy-AnyView-multi_open_file']).toBeDefined();
         expect(context.tools['bad-A-B-read']).toBeUndefined();
@@ -968,7 +1086,7 @@ describe('model-visible presentation contract', () => {
         expect(desktop).toContain('AOTUI_TOOL_NAME_INVALID: viewType');
         expect(desktop).toContain('Replace hyphens or other separators with underscores.');
         await context.release!();
-        h.observations.set('bad', { ...source, tools: [{ ...source.tools[0]!, name: 'read' }] });
+        h.snapshots.set('bad', { ...source, tools: [{ ...source.tools[0]!, name: 'read' }] });
         const short = await consume(h.source);
         expect(short.tools['bad-AnyView-read']).toBeDefined();
         await short.release!();
@@ -977,8 +1095,8 @@ describe('model-visible presentation contract', () => {
 
     it('rejects a hyphen inside Tool name with a field-specific repair hint', async () => {
         const h = harness([app('healthy'), app('bad')]);
-        const source = observation('bad');
-        h.observations.set('bad', { ...source, tools: [{ ...source.tools[0]!, name: 'read-file' }] });
+        const source = snapshot('bad');
+        h.snapshots.set('bad', { ...source, tools: [{ ...source.tools[0]!, name: 'read-file' }] });
         const context = await consume(h.source);
         expect(context.tools['healthy-AnyView-multi_open_file']).toBeDefined();
         expect(context.tools['bad-AnyView-read-file']).toBeUndefined();
@@ -1001,14 +1119,14 @@ describe('model-visible presentation contract', () => {
 
     it('isolates an invalid Tool schema and recovers after the declaration is corrected', async () => {
         const h = harness([app('healthy'), app('bad')]);
-        const source = observation('bad');
-        h.observations.set('bad', { ...source, tools: [{ ...source.tools[0]!, inputSchema: null as never }] });
+        const source = snapshot('bad');
+        h.snapshots.set('bad', { ...source, tools: [{ ...source.tools[0]!, inputSchema: null as never }] });
         const invalid = await h.source.getContext();
         expect(invalid.tools['healthy-AnyView-multi_open_file']).toBeDefined();
         expect(invalid.tools['bad-AnyView-multi_open_file']).toBeUndefined();
         expect(invalid.messages.some(message => String(message.content).includes('current bad revision 1'))).toBe(true);
         expect(invalid.messages.some(message => String(message.content).includes('MODEL_TOOL_SCHEMA_UNSUPPORTED'))).toBe(true);
-        h.observations.set('bad', observation('bad', 2));
+        h.snapshots.set('bad', snapshot('bad', 2));
         await invalid.release!();
         const recovered = await consume(h.source);
         expect(recovered.tools['bad-AnyView-multi_open_file']).toBeDefined();
@@ -1020,26 +1138,26 @@ describe('model-visible presentation contract', () => {
         const h = harness([app('healthy'), app('bad')]);
         const previous = await consume(h.source);
         const badClient = h.clients.find(entry => entry.appId === 'bad')!.client;
-        h.observations.set('bad', { ...observation('bad', 2), tools: [
-            { ...observation('bad', 2).tools[0]!, name: 'bad-tool' },
+        h.snapshots.set('bad', { ...snapshot('bad', 2), tools: [
+            { ...snapshot('bad', 2).tools[0]!, name: 'bad-tool' },
         ] });
         const current = await h.source.getContext();
         expect(current.tools['healthy-AnyView-multi_open_file']).toBeDefined();
         expect(current.tools['bad-AnyView-bad-tool']).toBeUndefined();
-        expect(badClient.release).not.toHaveBeenCalledWith('bad-observation-2');
+        expect(badClient.release).not.toHaveBeenCalledWith('bad-snapshot-2');
 
         await previous.executeTool!('bad-AnyView-multi_open_file', {}, 'prior-binding');
         expect(badClient.invoke).toHaveBeenCalledOnce();
         await previous.release!();
 
         await current.release!();
-        expect(badClient.release).toHaveBeenCalledWith('bad-observation-2');
+        expect(badClient.release).toHaveBeenCalledWith('bad-snapshot-2');
         h.source.dispose();
     });
 
     it.each([63, 64, 65])('validates the full composite length at %i characters', async length => {
         const h = harness(), name = 'x'.repeat(length - 'one-AnyView-'.length);
-        h.observations.set('one', observation('one', 1, name));
+        h.snapshots.set('one', snapshot('one', 1, name));
         if (length > 64) {
             const context = await consume(h.source);
             expect(context.tools[`one-AnyView-${name}`]).toBeUndefined();
@@ -1094,12 +1212,10 @@ it('B4-T04 rejects a required system schema before adopting, and validates actua
 
 it('measures multiple layouts and adopts the selected Tools from a single original observation', async () => {
     const h = harness([app('one')], { includeInstruction: false });
-    const source = h.observations.get('one')!;
-    h.observations.set('one', { ...source, views: [{ ...source.views[0]!,
-        content: { format: 'markdown-v1', value: 'original body '.repeat(1000) } }],
+    const source = h.snapshots.get('one')!;
+    h.snapshots.set('one', { ...source, views: [{ ...source.views[0]!,
+        body: 'original body '.repeat(1000), toolIds: ['tool', 'bad'] }],
         tools: [...source.tools, { ...source.tools[0]!, id: 'bad', name: 'x'.repeat(80) }] });
-    h.desktop.getAppWindows.mockReturnValue({ appId: h.installed[0]!.appId!, instanceId: 'one-instance',
-        views: [{ viewId: 'workspace', viewInstanceId: 'one-view', type: 'AnyView', name: 'Workspace', canClose: false, region: 'dynamic' }] });
     try {
         const prepared = await h.source.getContext();
         const client = h.clients[0]!.client;

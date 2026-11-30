@@ -1,58 +1,71 @@
-import { expect, it, vi } from 'vitest';
-import { createRuntime, type AppExecutionBackend, type AppExecutionEvent, type AppExecutionHandle, type AppExecutionProjection,
-    type AppExecutionRequest, type IDesktop, type RunningApp } from '../index.js';
+import { afterEach, expect, it, vi } from 'vitest';
+import type { AppSnapshot, Invocation } from '@aotui/core';
+import { createRuntime } from '../facades/facades.js';
+import type { CloseHandle } from '../spi/runtime/close.interface.js';
+import type { IDesktop, RunningApp } from '../spi/runtime/kernel.interface.js';
+import type {
+    AppExecutionBackend, AppExecutionEvent, AppExecutionLaunch, AppExecutionProjection, AppExecutionRequest,
+    ExecutionReply, ExecutionViewType,
+} from '../spi/runtime/execution-backend.js';
 
+const viewTypes: readonly ExecutionViewType[] = [{
+    name: 'File', multiplicity: 'single', id: 'file',
+    tools: [{ name: 'edit', description: 'Edit a file.',
+        inputSchema: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'], additionalProperties: false } }],
+}];
 const frame: AppExecutionProjection = {
-    sourceEpoch: 1, producerSeq: 1, healthySince: 1,
-    views: [{ id: 'file', type: 'File', name: 'File', region: 'dynamic', body: 'A read-only view of this test file.',
-        viewInstanceId: 'm:1', tools: [{ name: 'edit', activationId: 'a:1' }] }],
-    refs: [{ id: 'text', viewId: 'file', viewInstanceId: 'm:1', scope: 'public', continuity: [1, 1, 1], valueSchema: { type: 'string' }, value: 'seed' }],
-    tools: [{ name: 'edit', viewType: 'File', multiplicity: 'single', description: 'Edit the file.',
-        inputSchema: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'] } }],
+    sourceEpoch: 1,
+    views: [{ id: 'file', type: 'File', name: 'File', viewInstanceId: 'm:1', body: 'Original file',
+        tools: ['edit'], canClose: false }],
+    refs: [{ id: 'text', viewId: 'file', scope: 'public', valueSchema: { type: 'string' }, value: 'original' }],
 };
+type ReplyBody<T extends ExecutionReply = ExecutionReply> = T extends ExecutionReply
+    ? Omit<T, 'kind' | 'id' | 'appId' | 'instanceId'> : never;
+type ToolRequest = Extract<AppExecutionRequest, { kind: 'invoke' }>;
 
-const firstFrame = { ...frame, viewTypes: [{ name: 'File', multiplicity: 'single' as const }] };
-
-function controlled(releaseOnTerminate = true) {
-    const runs: {
-        started: string; emit: (event: AppExecutionEvent) => void;
-        invoked: ReturnType<typeof Promise.withResolvers<Extract<AppExecutionRequest, { kind: 'invoke' }>>>;
-        terminate: ReturnType<typeof vi.fn<() => void | Promise<void>>>;
+function controlled(options: { exitOnTerminate?: boolean; holdClose?: boolean; failCleanup?: boolean } = {}) {
+    const runs: Array<{
+        launch: AppExecutionLaunch;
+        emit(event: AppExecutionEvent): void;
         messages: AppExecutionRequest[];
-    }[] = [];
+        invoked: ReturnType<typeof Promise.withResolvers<ToolRequest>>;
+        closing: ReturnType<typeof Promise.withResolvers<AppExecutionRequest>>;
+        terminate: ReturnType<typeof vi.fn<() => void | Promise<void>>>;
+        reply(request: AppExecutionRequest, value: ReplyBody): void;
+        exit(): void;
+    }> = [];
     const backend: AppExecutionBackend = {
         start(launch, emit) {
-            let publication: import('@aotui/core/host').SnapshotDraftEnvelope;
-            const invoked = Promise.withResolvers<Extract<AppExecutionRequest, { kind: 'invoke' }>>();
             const messages: AppExecutionRequest[] = [];
+            const invoked = Promise.withResolvers<ToolRequest>();
+            const closing = Promise.withResolvers<AppExecutionRequest>();
+            const { appId, instanceId } = launch;
+            const reply = ({ id }: AppExecutionRequest, value: ReplyBody) => emit({ kind: 'reply', id, appId, instanceId, ...value });
+            function exit() {
+                emit({ kind: 'channelEnded' });
+                emit({ kind: 'exited' });
+            }
             const terminate = vi.fn<() => void | Promise<void>>(() => {
-                if (releaseOnTerminate) emit({ kind: 'exited' });
+                if (options.exitOnTerminate !== false) exit();
             });
-            runs.push({ started: launch.instanceId, emit, invoked, terminate, messages });
+            runs.push({ launch, emit, messages, invoked, closing, terminate, reply, exit });
             return { terminate, send(request) {
                 messages.push(request);
-                const { id } = request;
                 switch (request.kind) {
-                    case 'initialize': return emit({ kind: 'reply', id, status: 'ready' });
-                    case 'open': {
-                        const accepted = launch.acceptProjection(firstFrame, 'authoritative', id);
-                        if (accepted.status !== 'accepted') throw Error(accepted.issue.code);
-                        publication = accepted.publication;
-                        return emit({ kind: 'reply', id, status: 'done', publication });
-                    }
-                    case 'observe': {
-                        if (!request.retain && request.known)
-                            return emit({ kind: 'projectionCurrent', id, publication });
-                        const sample = launch.acceptProjection({ ...frame, producerSeq: publication.producerSeq + 1 }, 'authoritative', id);
-                        if (sample.status !== 'accepted') throw Error(sample.issue.code);
-                        publication = sample.publication;
-                        return emit({ kind: 'reply', id, status: 'done', publication });
-                    }
+                    case 'initialize': return reply(request, { status: 'ready' });
+                    case 'open': return reply(request, { status: 'done', frame, viewTypes });
+                    case 'observe': return reply(request, { status: 'done', frame });
                     case 'invoke': return invoked.resolve(request);
-                    case 'stop':
-                        return emit({ kind: 'reply', id, status: 'done', cleanup: { state: 'stopped', issues: [] } });
-                    case 'close':
-                        return emit({ kind: 'reply', id, status: 'done', cleanup: { state: 'completed', issues: [] } });
+                    case 'stop': return reply(request, { status: 'done' });
+                    case 'close': {
+                        closing.resolve(request);
+                        if (options.holdClose) return;
+                        if (options.failCleanup) {
+                            const issue = { code: 'APP_CLEANUP_FAILED', message: 'Could not save the App.' };
+                            return reply(request, { status: 'failed', issue, cleanup: { status: 'failed', issue } });
+                        }
+                        return reply(request, { status: 'done', cleanup: { status: 'completed' } });
+                    }
                 }
             } };
         },
@@ -60,277 +73,356 @@ function controlled(releaseOnTerminate = true) {
     return { backend, runs };
 }
 
-async function register(desktop: IDesktop, installationId = 'isolated') {
-    await desktop.registerPendingApp({ installationId, name: 'files', backend: 'sandbox' });
+function register(desktop: IDesktop, installationId = 'isolated') {
+    desktop.registerApp({ installationId, name: 'files', backend: 'controlled' });
     return installationId;
 }
 
-async function observe(desktop: IDesktop, app: RunningApp) {
-    const prepared = await app.observe();
-    if (prepared.status !== 'prepared') throw new Error(JSON.stringify(prepared));
-    const { candidate } = prepared;
-    const adopted = desktop.adoptTurn({ apps: [{ candidate }] });
-    if (adopted.status !== 'adopted') throw new Error(JSON.stringify(adopted));
-    return { turn: adopted.turn, observation: candidate.observation };
+function choose(snapshot: AppSnapshot) {
+    return { snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+        refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [] };
 }
 
-it('captures a backend at registration, coalesces duplicate starts and never substitutes the default', async () => {
+async function observe(desktop: IDesktop, app: RunningApp) {
+    const result = await app.observe();
+    if (result.status !== 'observed') throw new Error(JSON.stringify(result));
+    const { snapshot } = result;
+    try {
+        const adopted = desktop.adoptTurn({ apps: [choose(snapshot)] });
+        if (adopted.status !== 'adopted') throw new Error(JSON.stringify(adopted));
+        return { turn: adopted.turn, snapshot };
+    } finally {
+        expect(snapshot.release()).toEqual([]);
+    }
+}
+
+afterEach(() => { vi.useRealTimers(); });
+
+it('captures configured sources, merges identical in-flight open and isolates the next instance', async () => {
     const { backend, runs } = controlled();
-    const registry = { sandbox: backend, unavailable: { start() {
-        throw Object.assign(new Error('The configured execution is denied'), { code: 'SANDBOX_DENIED' });
-    } } };
+    const startDenied = vi.fn(() => { throw Object.assign(new Error('Deployment denied the start'), { code: 'DEPLOYMENT_DENIED' }); });
+    const registry = { controlled: backend, unavailable: { start: startDenied } };
     const runtime = createRuntime({ executionBackends: registry, worker: { maxWorkers: 1, timeoutMs: 1000 } });
     try {
         const desktop = await runtime.createDesktop();
-        await expect(desktop.registerPendingApp({ installationId: 'unset', name: 'files', backend: 'missing' }))
-            .rejects.toMatchObject({ code: 'EXECUTION_BACKEND_UNAVAILABLE', path: 'options.backend' });
-        await desktop.registerPendingApp({ installationId: 'unavailable', name: 'files', backend: 'unavailable' });
-        await expect(desktop.openApp('unavailable')).rejects.toMatchObject({
-            code: 'INSTALL_FAILED', cause: { code: 'SANDBOX_DENIED' },
-            closeReport: { resourcesReleased: true, worker: 'not-created' },
+        expect(() => desktop.registerApp({ installationId: 'missing', name: 'files', backend: 'missing' }))
+            .toThrow(expect.objectContaining({ code: 'EXECUTION_BACKEND_UNAVAILABLE', path: 'options.backend' }));
+        expect(desktop.listApps()).toEqual([]);
+        desktop.registerApp({ installationId: 'denied', name: 'files', backend: 'unavailable' });
+        await expect(desktop.openApp('denied')).rejects.toMatchObject({
+            code: 'INSTALL_FAILED', cause: { code: 'DEPLOYMENT_DENIED' }, closeReport: { resourcesReleased: true },
         });
-        registry.sandbox = registry.unavailable;
-        const installation = await register(desktop);
+        expect(startDenied).toHaveBeenCalledOnce();
+        expect(desktop.listApps()[0]).toMatchObject({ status: 'registered' });
+        registry.controlled = registry.unavailable;
+        const installation = register(desktop);
         expect(runs).toHaveLength(0);
-        await expect(desktop.openApp(installation, { backend: 'unavailable' } as never)).rejects.toMatchObject({
-            code: 'CONFIG_INVALID',
-        });
         const [first, second] = await Promise.all([desktop.openApp(installation), desktop.openApp(installation)]);
         expect(first).toBe(second);
-        expect(runs.map(run => run.started)).toEqual([first.instanceId]);
-        expect((await first.beginClose().completion).resourcesReleased).toBe(true);
+        expect(runs).toHaveLength(1);
+        const old = runs[0]!;
+        expect(old.messages.map(message => message.kind)).toEqual(['initialize', 'open']);
+        const preview = await first.preview();
+        expect(preview.status).toBe('previewed');
+        expect(old.messages.at(-1)).toMatchObject({ kind: 'observe', retain: false });
+        const { turn } = await observe(desktop, first);
+        expect(turn.isCurrent).toBe(true);
+        const retained = old.messages.find(message => message.kind === 'observe' && message.retain);
+        expect(retained).toBeDefined();
+        turn.release();
+        expect(old.messages.at(-1)).toEqual({ kind: 'releaseSample', id: retained!.id });
+
+        const closed = await first.beginClose().completion;
+        expect(closed).toMatchObject({ ok: true, resourcesReleased: true, failures: [] });
+        expect(old.terminate).toHaveBeenCalledOnce();
         const next = await desktop.openApp(installation);
+        expect(next.appId).toBe(first.appId);
         expect(next.instanceId).not.toBe(first.instanceId);
-        runs[0]!.emit({ kind: 'projection', frame: { ...frame, sourceEpoch: 90, producerSeq: 90, views: [], refs: [], tools: [] } });
-        expect((await observe(desktop, next)).observation.views.map(view => view.id)).toEqual(['file']);
-        expect(runs).toHaveLength(2);
+        const listener = vi.fn();
+        desktop.output.subscribe(listener);
+        old.emit({ kind: 'update', reason: 'view_updated', appId: first.appId, instanceId: first.instanceId });
+        expect(listener).not.toHaveBeenCalled();
+        expect(desktop.getRunningApp(first.appId, first.instanceId)).toMatchObject({ status: 'rejected', issue: { code: 'APP_INSTANCE_MISMATCH' } });
+        expect(() => desktop.beginCloseApp(first.appId, first.instanceId)).toThrow(expect.objectContaining({ code: 'APP_INSTANCE_MISMATCH' }));
+        expect((await observe(desktop, next)).snapshot.views.map(view => view.id)).toEqual(['file']);
     } finally { await runtime.beginClose().completion; }
 });
 
-it.each([false, true])('settles dispatch after channel end while keeping the slot until exit (tail reply: %s)', async tail => {
-    const { backend, runs } = controlled(false);
-    const runtime = createRuntime({ executionBackends: { sandbox: backend }, worker: { maxWorkers: 1, timeoutMs: 1000 } });
+it.each([false, true])('keeps a dispatched operation and capacity occupied until actual exit (terminal tail %s)', async tail => {
+    vi.useFakeTimers();
+    const { backend, runs } = controlled({ exitOnTerminate: false });
+    const runtime = createRuntime({ executionBackends: { controlled: backend }, worker: { maxWorkers: 1, timeoutMs: 1000 } });
     try {
         const desktop = await runtime.createDesktop();
-        const installation = await register(desktop);
+        const installation = register(desktop);
         const app = await desktop.openApp(installation);
-        const { turn, observation } = await observe(desktop, app);
-        const pendingCandidate = await app.observe();
-        if (pendingCandidate.status !== 'prepared') throw new Error(JSON.stringify(pendingCandidate));
-        const input = { invocationId: 'edit-once', observationId: observation.observationId, toolId: observation.tools[0]!.id, input: { value: 'once' } };
-        const pending = turn.invoke(app.appId, input, 1000);
-        const run = runs[0]!, request = await run.invoked.promise;
-        expect(request).toMatchObject({ tool: { viewType: 'File', name: 'edit' }, input: { value: 'once' },
-            sampleId: run.messages.find(message => message.kind === 'observe' && message.retain)!.id });
-        expect(request.tool).not.toHaveProperty('id');
-        // Two original Entries are queued behind the actually dispatched head.
-        const second = turn.invoke(app.appId, {...input, invocationId:'queued-2'}, 1000);
-        const third = turn.invoke(app.appId, {...input, invocationId:'queued-3'}, 1000);
-        const fourth = turn.invoke(app.appId, {...input, invocationId:'queued-4'}, 1000);
-        expect(await turn.invoke(app.appId, {...input, invocationId:'not-admitted'}, 1000))
-            .toMatchObject({kind:'refused',code:'INVOCATION_CAPACITY',path:'interactionLimits.maxPendingInvocations'});
-        if (tail) run.emit({ kind: 'reply', id: request.id, status: 'tool',
-            terminal: { phase: 'entered-returned', result: { success: true, data: { written: 1 } } } });
+        const { turn, snapshot } = await observe(desktop, app);
+        const request: Invocation = { kind: 'tool', appId: app.appId, invocationId: 'edit-once',
+            toolId: snapshot.tools[0]!.id, input: { value: '$ref.' + app.appId + '.file.text' } };
+        const pending = turn.invoke(request, { timeoutMs: 10 });
+        const run = runs[0]!;
+        const sent = await run.invoked.promise;
+        expect(sent).toEqual({ kind: 'invoke', id: expect.any(String),
+            sampleId: run.messages.find(message => message.kind === 'observe' && message.retain)?.id,
+            operation: 'tool', tool: { viewType: 'File', name: 'edit' }, viewId: 'file', input: { value: 'original' } });
+        expect(await turn.invoke({ ...request, invocationId: 'busy' })).toMatchObject({
+            admitted: false, status: 'rejected', issue: { code: 'INVOCATION_BUSY' },
+        });
+        await vi.advanceTimersByTimeAsync(10);
+        expect(await pending).toMatchObject({ admitted: true, status: 'pending', invocationId: request.invocationId });
+        expect(run.terminate).not.toHaveBeenCalled();
+
+        if (tail) run.reply(sent, { status: 'tool', terminal: { status: 'completed', result: { success: true, data: { edits: 1 } } } });
         run.emit({ kind: 'channelEnded' });
-        for (const [index, promise] of [second,third,fourth].entries()) {
-            const stopped=await promise;
-            expect(stopped).toMatchObject({kind:'unavailable',code:'EXECUTION_CHANNEL_ENDED',executionPhase:'not-dispatched',
-                locator:{observationId:observation.observationId,invocationId:'queued-'+(index+2)}});
-            expect(await app.readReceipt({observationId:observation.observationId,invocationId:'queued-'+(index+2)}))
-                .toMatchObject({kind:'receipt',receipt:{executionPhase:'not-dispatched',outcome:{status:'rejected',code:'EXECUTION_CHANNEL_ENDED'}}});
-        }
-        const terminal = await pending;
-        expect(terminal).toMatchObject({ kind: 'receipt', receipt: { outcome: { status: tail ? 'succeeded' : 'unknown' } } });
-        expect(await app.readReceipt(input)).toMatchObject({ kind: 'unavailable', code: 'INVOCATION_INVALID' });
-        const query = { invocationId: input.invocationId, observationId: input.observationId };
-        expect((await app.readReceipt(query))).toMatchObject({ kind: 'receipt', receipt: { outcome: { status: tail ? 'succeeded' : 'unknown' } } });
-        expect(await app.observe()).toMatchObject({ status: 'rejected', issue: { code: 'EXECUTION_CHANNEL_ENDED' } });
-        expect(desktop.adoptTurn({ apps: [{ candidate: pendingCandidate.candidate }] })).toMatchObject({ status: 'rejected' });
-        pendingCandidate.candidate.discard();
-        await register(desktop, 'other');
-        await expect(desktop.openApp('other')).rejects.toMatchObject({ cause: { code: 'WORKER_CAPACITY_EXCEEDED' } });
-        expect(runs).toHaveLength(1);
+        const receipt = await app.readReceipt(request.invocationId);
+        expect(receipt).toMatchObject({ admitted: true, status: tail ? 'completed' : 'unknown', invocationId: request.invocationId });
+        expect(await desktop.readReceipt({ appId: app.appId, instanceId: app.instanceId, invocationId: request.invocationId })).toEqual(receipt);
+        expect(await desktop.readReceipt({ appId: app.appId, instanceId: 'wrong', invocationId: request.invocationId })).toMatchObject({ status: 'unavailable' });
+        expect(await app.observe()).toMatchObject({ status: 'rejected' });
         expect(run.messages.filter(message => message.kind === 'invoke')).toHaveLength(1);
-        run.terminate.mockRejectedValueOnce(new Error('Transport refused to terminate'));
-        const closing = app.beginClose();
-        const pendingRelease = await closing.wait({ timeoutMs: 10 });
-        expect(pendingRelease).toMatchObject({ status: 'settled', report: { resourcesReleased: false, worker: 'retiring',
-            failures: expect.arrayContaining([expect.objectContaining({ codes: expect.arrayContaining(['WORKER_TERMINATION_FAILED']) })]) } });
-        await expect(desktop.openApp('other')).rejects.toMatchObject({ cause: { code: 'WORKER_CAPACITY_EXCEEDED' } });
-        run.emit({ kind: 'exited' });
-        run.emit({ kind: 'exited' });
-        const next = await desktop.openApp('other');
-        expect(next.instanceId).not.toBe(app.instanceId);
-        expect(runs).toHaveLength(2);
-        expect(closing.inspect().resourcesReleased).toBe(false);
-        expect(await app.beginClose().completion).toMatchObject({ worker: 'exited', resourcesReleased: true, hasFailures: true,
-            failures: expect.arrayContaining([expect.objectContaining({ codes: expect.arrayContaining(['WORKER_TERMINATION_FAILED']) })]) });
-        expect(run.terminate).toHaveBeenCalledOnce();
+        const secondInstallation = register(desktop, 'next');
+        await expect(desktop.openApp(secondInstallation)).rejects.toMatchObject({ code: 'INSTALL_FAILED',
+            cause: { code: 'WORKER_CAPACITY_EXCEEDED' } });
+        const handle = app.beginClose();
+        expect(handle.inspect().resourcesReleased).toBe(false);
+        expect(desktop.listApps()[0]).toMatchObject({ status: 'closing', instanceId: app.instanceId });
+        run.exit();
+        const closed = await handle.completion;
+        expect(closed.resourcesReleased).toBe(true);
+        expect(await app.readReceipt(request.invocationId)).toMatchObject({ status: 'unavailable' });
+        expect((await desktop.openApp(secondInstallation)).instanceId).not.toBe(app.instanceId);
     } finally {
-        for (const run of runs) run.emit({ kind: 'exited' });
+        for (const run of runs) run.exit();
         await runtime.beginClose().completion;
     }
 });
 
-it('keeps the new handle when close is reentered during start', async () => {
-    let closing: ReturnType<ReturnType<typeof createRuntime>['beginClose']> | undefined;
-    const terminate = vi.fn();
-    const runtime = createRuntime({ worker: { maxWorkers: 1, timeoutMs: 1000 }, executionBackends: {
-        sandbox: { start(_launch, emit) {
-            closing = runtime.beginClose();
-            return { send() { throw new Error('Closing must prevent the handshake'); }, terminate() {
-                terminate();
-                emit({ kind: 'exited' });
-            } };
-        } },
-    } });
+it('requests termination at grace, retains the old failed report, and propagates confirmed late exit to parents', async () => {
+    vi.useFakeTimers();
+    const { backend, runs } = controlled({ holdClose: true, exitOnTerminate: false });
+    const runtime = createRuntime({ executionBackends: { controlled: backend }, worker: { maxWorkers: 1, timeoutMs: 1000 } });
     const desktop = await runtime.createDesktop();
-    const installation = await register(desktop);
-    await expect(desktop.openApp(installation)).rejects.toMatchObject({ code: 'INSTALL_FAILED' });
-    expect(await closing?.completion).toMatchObject({ resourcesReleased: true, workers: { report: { total: 0 } } });
-    expect(terminate).toHaveBeenCalledOnce();
-});
-
-it('observes a transport that exits synchronously during start without dispatching initialization', async () => {
-    const send = vi.fn(), terminate = vi.fn();
-    const runtime = createRuntime({ worker: { maxWorkers: 1, timeoutMs: 1000 }, executionBackends: {
-        sandbox: { start(_launch, emit) {
-            emit({ kind: 'channelEnded', issue: { code: 'EXECUTION_START_CRASH', message: 'The process ended during start' } });
-            emit({ kind: 'exited' });
-            return { send, terminate };
-        } },
-    } });
+    const app = await desktop.openApp(register(desktop));
+    const run = runs[0]!;
     try {
-        const desktop = await runtime.createDesktop();
-        await expect(desktop.openApp(await register(desktop))).rejects.toMatchObject({ code: 'INSTALL_FAILED',
-            cause: { code: 'EXECUTION_START_CRASH' }, closeReport: { resourcesReleased: true, worker: 'exited' },
-        });
-        expect(send).not.toHaveBeenCalled();
-        expect(terminate).not.toHaveBeenCalled();
-    } finally { await runtime.beginClose().completion; }
-});
-
-it('rejects a reused handle without terminating the original execution', async () => {
-    const { backend, runs } = controlled();
-    let shared: AppExecutionHandle | undefined;
-    const runtime = createRuntime({ worker: { maxWorkers: 2, timeoutMs: 1000 }, executionBackends: {
-        sandbox: { start(launch, emit) { return shared ??= backend.start(launch, emit); } },
-    } });
-    try {
-        const desktop = await runtime.createDesktop();
-        const app = await desktop.openApp(await register(desktop));
-        await expect(desktop.openApp(await register(desktop, 'second'))).rejects.toMatchObject({
-            code: 'INSTALL_FAILED', cause: { code: 'APP_INSTANCE_REUSE_UNSUPPORTED' },
-            closeReport: { resourcesReleased: true, worker: 'not-created' },
-        });
-        expect(runs).toHaveLength(1);
-        expect(runs[0]?.terminate).not.toHaveBeenCalled();
-        expect((await observe(desktop, app)).observation.views).toHaveLength(1);
-        expect((await app.beginClose().completion).resourcesReleased).toBe(true);
-        expect(runs[0]?.terminate).toHaveBeenCalledOnce();
-    } finally { await runtime.beginClose().completion; }
-});
-
-it('reports the original handshake failure when a created execution has not yet exited', async () => {
-    const emitters: ((event: AppExecutionEvent) => void)[] = [];
-    const runtime = createRuntime({ worker: { maxWorkers: 1, timeoutMs: 1000 }, executionBackends: {
-        sandbox: { start(_launch, emit) {
-            emitters.push(emit);
-            return { send({ id }) { emit({ kind: 'reply', id, status: 'failed', issue: {
-                code: 'PROTOCOL_UNSUPPORTED', message: 'Expected app.v1', path: '$.hello.version',
-            } }); }, terminate: () => Promise.reject(new Error('Sandbox management refusal')) };
-        } },
-    } });
-    try {
-        const desktop = await runtime.createDesktop();
-        const installation = await register(desktop);
-        await expect(desktop.openApp(installation)).rejects.toMatchObject({ code: 'INSTALL_FAILED',
-            cause: { code: 'PROTOCOL_UNSUPPORTED', cause: { path: '$.hello.version' } },
-            closeReport: { worker: 'retiring', resourcesReleased: false, failures: expect.arrayContaining([
-                expect.objectContaining({ codes: expect.arrayContaining(['WORKER_TERMINATION_FAILED']) }),
-            ]) },
-        });
-        expect(emitters).toHaveLength(1);
+        const closing = runtime.beginClose();
+        const perApp = app.beginClose();
+        await run.closing.promise;
+        const waiting = perApp.wait({ timeoutMs: 2 });
+        await vi.advanceTimersByTimeAsync(2);
+        expect(await waiting).toMatchObject({ status: 'deadline', report: { state: 'closing', resourcesReleased: false } });
+        expect(run.terminate).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(998);
+        expect(run.terminate).toHaveBeenCalledOnce();
+        const first = await closing.completion;
+        expect(first).toMatchObject({ scope: 'runtime', state: 'settled', resourcesReleased: false, ok: false,
+            appCleanup: [{ desktopId: desktop.id, appId: app.appId, instanceId: app.instanceId, status: 'pending' }],
+            failures: [{ code: 'APP_CLOSE_DEADLINE_EXCEEDED', desktopId: desktop.id, appId: app.appId, instanceId: app.instanceId }] });
+        expect(runtime.getDesktop(desktop.id)).toBe(desktop);
+        expect(desktop.listApps()[0]).toMatchObject({ status: 'closing' });
+        run.emit({ kind: 'channelEnded' });
+        expect(runtime.getDesktop(desktop.id)).toBe(desktop);
+        run.emit({ kind: 'exited' });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(() => runtime.getDesktop(desktop.id)).toThrow(expect.objectContaining({ code: 'DESKTOP_NOT_FOUND' }));
+        expect(desktop.listApps()).toEqual([]);
+        expect(closing.inspect()).toBe(first);
+        expect(first.resourcesReleased).toBe(false);
+        const retried = runtime.beginClose();
+        expect(retried).not.toBe(closing);
+        expect(await retried.completion).toMatchObject({ resourcesReleased: true, ok: false, failures: first.failures });
+        expect(run.messages.filter(message => message.kind === 'close')).toHaveLength(1);
+        expect(run.terminate).toHaveBeenCalledOnce();
     } finally {
-        for (const emit of emitters) emit({ kind: 'exited' });
-        expect(await runtime.beginClose().completion).toMatchObject({ resourcesReleased: true, workers: { report: { total: 0 } } });
+        run.exit();
+        await runtime.beginClose().completion;
     }
 });
 
-it('retries failed release from Runtime without repeating App cleanup or counting a termination request as exit', async () => {
-    const { backend, runs } = controlled(false);
-    const runtime = createRuntime({ executionBackends: { sandbox: backend }, worker: { maxWorkers: 1, timeoutMs: 1000 } });
-    const desktop = await runtime.createDesktop();
-    await desktop.openApp(await register(desktop));
-    const run = runs[0]!;
-    run.terminate.mockImplementationOnce(() => { throw new Error('First termination refused'); });
-    const first = runtime.beginClose();
-    const partial = await first.completion;
-    expect(partial).toMatchObject({ state: 'settled', resourcesReleased: false,
-        workers: { report: { state: 'closing', total: 1 } } });
-    expect(partial.failures).toContainEqual(expect.objectContaining({
-        codes: expect.arrayContaining(['WORKER_TERMINATION_FAILED']),
-    }));
-    const retry = runtime.beginClose();
-    expect(retry).not.toBe(first);
-    expect(await retry.wait({ timeoutMs: 10 })).toMatchObject({ status: 'deadline',
-        report: { state: 'closing', resourcesReleased: false, workers: { report: { total: 1 } } } });
-    expect(run.terminate).toHaveBeenCalledTimes(2);
-    run.emit({ kind: 'exited' });
-    const released = await retry.completion;
-    expect(released).toMatchObject({ resourcesReleased: true, hasFailures: true, workers: { report: { state: 'closed', total: 0 } } });
-    expect(released.failures).toContainEqual(expect.objectContaining({
-        codes: expect.arrayContaining(['WORKER_TERMINATION_FAILED']),
-    }));
-    expect(run.messages.filter(message => message.kind === 'stop' || message.kind === 'close').map(message => message.kind))
-        .toEqual(['stop', 'close']);
+it.each(['desktop', 'runtime'] as const)('summarizes exits confirmed while the %s still closes another child', async scope => {
+    vi.useFakeTimers();
+    const { backend, runs } = controlled({ exitOnTerminate: false, holdClose: true });
+    const runtime = createRuntime({ executionBackends: { controlled: backend }, worker: { timeoutMs: 1000 } });
+    const firstDesktop = await runtime.createDesktop();
+    const secondDesktop = scope === 'desktop' ? firstDesktop : await runtime.createDesktop();
+    const first = await firstDesktop.openApp(register(firstDesktop, 'first'));
+    await secondDesktop.openApp(register(secondDesktop, 'second'));
+    const firstRun = runs[0]!, secondRun = runs[1]!;
+    try {
+        const firstClose = first.beginClose();
+        await firstRun.closing.promise;
+        await vi.advanceTimersByTimeAsync(500);
+        const parent = (scope === 'desktop' ? firstDesktop : runtime).beginClose();
+        const secondCloseRequest = await secondRun.closing.promise;
+        await vi.advanceTimersByTimeAsync(500);
+        const attempt = await firstClose.completion;
+        expect(attempt).toMatchObject({ resourcesReleased: false, appCleanup: [{ status: 'pending' }] });
+        firstRun.exit();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(parent.inspect().state).toBe('closing');
+        secondRun.reply(secondCloseRequest, { status: 'done', cleanup: { status: 'completed' } });
+        secondRun.exit();
+        const report = await parent.completion;
+        expect(report).toMatchObject({ resourcesReleased: true, ok: false });
+        expect(report.appCleanup).toEqual(expect.arrayContaining([
+            expect.objectContaining({ instanceId: first.instanceId, status: 'unknown' }),
+            expect.objectContaining({ instanceId: secondRun.launch.instanceId, status: 'completed' }),
+        ]));
+        expect(firstClose.inspect()).toBe(attempt);
+        expect(firstRun.terminate).toHaveBeenCalledOnce();
+    } finally {
+        firstRun.exit();
+        secondRun.exit();
+        await runtime.beginClose().completion;
+    }
 });
 
-it('preserves a rejected external candidate but revokes admission on mapper rejection of an authoritative Frame', async () => {
-    let launch: Parameters<AppExecutionBackend['start']>[0];
-    let publication: import('@aotui/core/host').SnapshotDraftEnvelope;
-    let current: AppExecutionProjection | undefined = frame;
-    const runtime = createRuntime({ worker: {timeoutMs: 1000}, executionBackends: { sandbox: {
-        start(context, emit) {
-            launch = context;
-            return { terminate() { emit({kind:'exited'}); }, send(request) {
-                if (request.kind === 'initialize') return emit({kind:'reply', id:request.id, status:'ready'});
-                if (request.kind === 'open') {
-                    const accepted = context.acceptProjection(firstFrame, 'authoritative', request.id);
-                    if (accepted.status !== 'accepted') throw Error(accepted.issue.code);
-                    publication = accepted.publication;
-                }
-                if (request.kind === 'open') return emit({kind:'reply', id:request.id, status:'done', publication});
-                if (request.kind === 'observe') {
-                    if (request.known) return emit({kind:'projectionCurrent', id:request.id, publication});
-                    if (!current) return emit({kind:'reply', id:request.id, status:'failed', issue:{code:'SNAPSHOT_INVALID',message:'No accepted projection'}});
-                    const accepted = context.acceptProjection({ ...current, producerSeq: publication.producerSeq + 1 }, 'authoritative', request.id);
-                    if (accepted.status !== 'accepted') throw Error(accepted.issue.code);
-                    publication = accepted.publication;
-                    return emit({kind:'reply', id:request.id, status:'done', publication});
-                }
-                if (request.kind === 'stop' || request.kind === 'close') return emit({kind:'reply', id:request.id, status:'done',
-                    cleanup:{state:request.kind === 'stop' ? 'stopped' : 'completed', issues:[]}});
-            }};
-        },
-    } } });
+it('retries an explicitly failed termination without repeating App cleanup', async () => {
+    vi.useFakeTimers();
+    const { backend, runs } = controlled({ exitOnTerminate: false });
+    const runtime = createRuntime({ executionBackends: { controlled: backend }, worker: { timeoutMs: 1000 } });
+    const desktop = await runtime.createDesktop();
+    const app = await desktop.openApp(register(desktop));
+    const run = runs[0]!;
+    run.terminate.mockRejectedValueOnce(new Error('Could not terminate now'));
+    try {
+        const closing = app.beginClose();
+        await vi.advanceTimersByTimeAsync(1000);
+        const failed = await closing.completion;
+        expect(failed).toMatchObject({ resourcesReleased: false, ok: false, appCleanup: [{ status: 'completed' }],
+            failures: expect.arrayContaining([expect.objectContaining({ code: 'EXECUTION_TERMINATION_FAILED' })]) });
+        expect(desktop.listApps()[0]).toMatchObject({ status: 'closing' });
+        const retry = desktop.beginCloseApp(app.appId, app.instanceId);
+        expect(retry).not.toBe(closing);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(run.messages.filter(message => message.kind === 'close')).toHaveLength(1);
+        expect(run.terminate).toHaveBeenCalledTimes(2);
+        expect(retry.inspect().resourcesReleased).toBe(false);
+        run.exit();
+        expect(await retry.completion).toMatchObject({ resourcesReleased: true, ok: false, failures: failed.failures });
+        expect(closing.inspect()).toBe(failed);
+        expect(desktop.listApps()[0]).toMatchObject({ status: 'registered' });
+    } finally {
+        run.exit();
+        await runtime.beginClose().completion;
+    }
+});
+
+it('opens another instance after failed business cleanup when physical resources were released', async () => {
+    const { backend, runs } = controlled({ failCleanup: true });
+    const runtime = createRuntime({ executionBackends: { controlled: backend }, worker: { maxWorkers: 1, timeoutMs: 1000 } });
     try {
         const desktop = await runtime.createDesktop();
-        const app = await desktop.openApp(await register(desktop));
-        const before = await observe(desktop, app);
-        const malformed = { ...frame, sourceEpoch:2, producerSeq:3, views:[{...frame.views[0]!, canClose:true}] };
-        expect(launch!.acceptProjection(malformed, 'candidate')).toMatchObject({status:'rejected', issue:{code:'SNAPSHOT_INVALID',path:'$.views[0].canClose'}});
-        expect(await app.preview()).toMatchObject({status:'previewed'});
-        expect(launch!.acceptProjection(malformed, 'authoritative')).toMatchObject({status:'rejected', issue:{code:'SNAPSHOT_INVALID',path:'$.views[0].canClose'}});
-        current = undefined;
-        expect(await app.observe()).toMatchObject({status:'rejected', issue:{code:'SNAPSHOT_INVALID',path:'$.views[0].canClose'}});
-        current = {...frame, sourceEpoch:3,producerSeq:4};
-        const recovered = launch!.acceptProjection(current, 'candidate');
-        expect(recovered.status).toBe('accepted');
-        if (recovered.status !== 'accepted') throw Error(recovered.issue.code);
-        publication = recovered.publication;
-        const after = await observe(desktop, app);
-        expect(after.observation.source.snapshotId).not.toBe(before.observation.source.snapshotId);
-        expect(after.observation.source.revision).toBeGreaterThan(before.observation.source.revision);
+        const key = register(desktop);
+        const first = await desktop.openApp(key);
+        expect(await first.beginClose().completion).toMatchObject({ scope: 'app', ok: false, resourcesReleased: true,
+            appCleanup: [{ status: 'failed', issue: { code: 'APP_CLEANUP_FAILED' } }] });
+        expect(desktop.listApps()[0]).toMatchObject({ status: 'registered' });
+        const next = await desktop.openApp(key);
+        expect(next.instanceId).not.toBe(first.instanceId);
+        expect(runs[0]!.messages.filter(message => message.kind === 'close')).toHaveLength(1);
     } finally { await runtime.beginClose().completion; }
+});
+
+it('publishes the actual starting owner before a backend reenters shutdown', async () => {
+    let closing: CloseHandle | undefined;
+    let runtime: ReturnType<typeof createRuntime>;
+    const sent = vi.fn();
+    const terminated = vi.fn();
+    const backend: AppExecutionBackend = {
+        start(_launch, emit) {
+            closing = runtime.beginClose();
+            return { send: sent, terminate() {
+                terminated();
+                emit({ kind: 'channelEnded' });
+                emit({ kind: 'exited' });
+            } };
+        },
+    };
+    runtime = createRuntime({ executionBackends: { controlled: backend }, worker: { maxWorkers: 1, timeoutMs: 1000 } });
+    const desktop = await runtime.createDesktop();
+    await expect(desktop.openApp(register(desktop))).rejects.toMatchObject({ code: 'INSTALL_FAILED' });
+    expect((await closing?.completion)?.resourcesReleased).toBe(true);
+    expect(sent).not.toHaveBeenCalled();
+    expect(terminated).toHaveBeenCalledOnce();
+});
+
+it('recognizes a backend which has already exited before initialize is sent', async () => {
+    const sent = vi.fn();
+    const terminated = vi.fn();
+    const backend: AppExecutionBackend = {
+        start(_launch, emit) {
+            emit({ kind: 'channelEnded' });
+            emit({ kind: 'exited' });
+            return { send: sent, terminate: terminated };
+        },
+    };
+    const runtime = createRuntime({ executionBackends: { controlled: backend } });
+    try {
+        const desktop = await runtime.createDesktop();
+        await expect(desktop.openApp(register(desktop))).rejects.toMatchObject({
+            code: 'INSTALL_FAILED', closeReport: { resourcesReleased: true },
+        });
+        expect(desktop.listApps()[0]).toMatchObject({ status: 'registered' });
+        expect(sent).not.toHaveBeenCalled();
+        expect(terminated).not.toHaveBeenCalled();
+    } finally { await runtime.beginClose().completion; }
+});
+
+it('rejects a reused execution handle while the original owner still runs', async () => {
+    const { backend } = controlled();
+    let original: ReturnType<AppExecutionBackend['start']> | undefined;
+    const current = { start(launch: AppExecutionLaunch, emit: (event: AppExecutionEvent) => void) {
+        return original ??= backend.start(launch, emit);
+    } };
+    const runtime = createRuntime({ executionBackends: { controlled: current }, worker: { maxWorkers: 2, timeoutMs: 1000 } });
+    try {
+        const desktop = await runtime.createDesktop();
+        const first = await desktop.openApp(register(desktop, 'first'));
+        const second = register(desktop, 'second');
+        await expect(desktop.openApp(second)).rejects.toMatchObject({
+            code: 'INSTALL_FAILED', cause: { code: 'APP_INSTANCE_REUSE_UNSUPPORTED' },
+        });
+        expect((await first.preview()).status).toBe('previewed');
+        expect(desktop.listApps().map(app => app.status)).toEqual(['running', 'registered']);
+    } finally { await runtime.beginClose().completion; }
+});
+
+it('preserves a late confirmed business result when the grace expires before the channel ends', async () => {
+    vi.useFakeTimers();
+    const { backend, runs } = controlled({ holdClose: true, exitOnTerminate: false });
+    const runtime = createRuntime({ executionBackends: { controlled: backend }, worker: { timeoutMs: 1000 } });
+    const desktop = await runtime.createDesktop(), app = await desktop.openApp(register(desktop));
+    const run = runs[0]!;
+    try {
+        const { turn, snapshot } = await observe(desktop, app);
+        const request: Invocation = { kind: 'tool', appId: app.appId, invocationId: 'late-result',
+            toolId: snapshot.tools[0]!.id, input: { value: 'late' } };
+        const settled = turn.invoke(request);
+        const wire = await run.invoked.promise;
+        const attempt = app.beginClose();
+        const closing = await run.closing.promise;
+        await vi.advanceTimersByTimeAsync(1000);
+        const previous = await attempt.completion;
+        expect(run.terminate).toHaveBeenCalledOnce();
+        expect(previous).toMatchObject({ resourcesReleased: false, unresolvedInvocations: [{
+            desktopId: desktop.id, appId: app.appId, instanceId: app.instanceId, invocationId: request.invocationId, status: 'pending',
+        }] });
+
+        const result = { success: true, data: { saved: true } } as const;
+        run.reply(wire, { status: 'tool', terminal: { status: 'completed', result } });
+        expect(await settled).toMatchObject({ status: 'completed', admitted: true, result });
+        expect(await app.readReceipt(request.invocationId)).toMatchObject({ status: 'completed', result });
+        run.reply(closing, { status: 'done', cleanup: { status: 'completed' } });
+        run.exit();
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(attempt.inspect()).toBe(previous);
+        expect(await app.beginClose().completion).toMatchObject({ resourcesReleased: true, ok: false, appCleanup: [{ status: 'completed' }],
+            unresolvedInvocations: [], failures: previous.failures });
+        expect(run.terminate).toHaveBeenCalledOnce();
+    } finally {
+        run.exit();
+        await runtime.beginClose().completion;
+    }
 });

@@ -308,34 +308,12 @@ function copyObject(input: object, position: Position, path: string, depth: numb
     return Object.freeze(output);
 }
 
-function exportRootValue(schema: unknown, rootClosedDefault: boolean): Readonly<Record<string, JsonValue>> {
+/** Export a deeply frozen declaration for the Core Schema compiler. */
+export function exportSchema(schema: unknown): Readonly<Record<string, JsonValue>> {
     const budget: Budget = { nodes: 0, bytes: 0, active: new WeakSet() };
     const exported = copyValue(schema, 'schema', '$', 0, budget, true);
     if (!exported || typeof exported !== 'object' || Array.isArray(exported)) {
         fail('TOOL_SCHEMA_INVALID', '$', 'Expected a JSON Schema object.');
     }
-    if (rootClosedDefault) {
-        const record = exported as Record<string, JsonValue>;
-        if (record.type !== 'object' || !record.properties || typeof record.properties !== 'object' ||
-            Array.isArray(record.properties)) {
-            fail('TOOL_SCHEMA_INVALID', '$', 'Tool inputSchema must be an object Schema with a properties map');
-        }
-        if (!Object.hasOwn(record, 'additionalProperties')) {
-            const keyPath = propertyPath('$', 'additionalProperties');
-            addNode(budget, 1, keyPath);
-            // Accounts for leading comma separator, colon, and literal false alongside the key string.
-            addBytes(budget, encodedStringBytes('additionalProperties', budget, keyPath) + 7, keyPath);
-            return Object.freeze({ ...record, additionalProperties: false });
-        }
-    }
     return exported as Readonly<Record<string, JsonValue>>;
-}
-
-/** Export a fresh deeply frozen JSON Schema node. */
-export function exportValueSchema(schema: unknown): Readonly<Record<string, JsonValue>> {
-    return exportRootValue(schema, false);
-}
-
-export function exportToolSchema(schema: unknown): Readonly<Record<string, JsonValue>> {
-    return exportRootValue(schema, true);
 }

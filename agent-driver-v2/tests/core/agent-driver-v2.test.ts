@@ -209,8 +209,8 @@ describe('AgentDriverV2', () => {
         localDriver.stop();
         localDriver.dispose();
 
-        expect((messages[0].content as any)[0].text).toBe('static-msg');
-        expect((messages[1].content as any)[0].text).toBe('session-old');
+        expect((messages[0].content as any)[0].text).toBe('session-old');
+        expect((messages[1].content as any)[0].text).toBe('static-msg');
         expect((messages[2].content as any)[0].text).toBe('dynamic-view');
         expect(((messages[3].content as any[])[0]).toolName).toBe('tool_tail');
         expect(((messages[4].content as any[])[0]).toolName).toBe('tool_tail');

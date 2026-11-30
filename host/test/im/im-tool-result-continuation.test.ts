@@ -89,6 +89,7 @@ vi.mock('@aotui/agent-driver-adapter', () => ({
     enabled = true;
     setAppsEnabled(enabled: boolean) { this.enabled = enabled; }
     setAppEnabled() {}
+    resetStaticPresentation() { record('static-presentation-reset'); }
     dispose() {}
     onUpdate() { return () => {}; }
     async getContext(): Promise<DrivenSourceContext> {
@@ -122,7 +123,7 @@ function deferred() {
   const promise = new Promise<void>(done => { resolve = done; });
   return { promise, resolve };
 }
-const scenarios = ['threshold', 'success', 'failed', 'unknown', 'accepted', 'multi',
+const scenarios = ['threshold', 'compacted', 'success', 'failed', 'unknown', 'accepted', 'multi',
   'mcp-same-window', 'pending-mix', 'stop', 'disable'] as const;
 const results: Array<Record<string, unknown>> = [];
 const diagnostics: Array<Record<string, unknown>> = [];
@@ -159,7 +160,7 @@ describe('IM tool receipts continue through the real Host and Driver', () => {
     fixture.view = 'Visible content ' + 'x'.repeat(2_800);
     const host = new HostManagerV2('unused-desktop-topic', {} as ModelRegistry);
     const kernel = createRuntime();
-    const desktop = await kernel.createDesktop(createDesktopId('probe-desktop'));
+    const desktop = await kernel.createDesktop({ id: createDesktopId('probe-desktop') });
     const desktops = { createDesktop: async () => desktop, getAppsConfig: async () => ({}) };
     type Init = Parameters<HostManagerV2['initAgentDriver']>;
     const gui = vi.fn(), off = host.onGuiUpdate(gui);
@@ -219,10 +220,11 @@ describe('IM tool receipts continue through the real Host and Driver', () => {
     let failure: string | undefined;
     const noNetwork = vi.fn(async () => { throw new Error('Real network forbidden by IM receipt regression'); });
     vi.stubGlobal('fetch', noNetwork);
+    const compaction = scenario === 'threshold' || scenario === 'compacted';
     const schema = jsonSchema({ type: 'object', properties: {}, additionalProperties: false });
     const quietNames = scenario === 'multi' ? ['quiet_a', 'quiet_b']
       : ['mcp-same-window', 'pending-mix', 'stop'].includes(scenario) ? ['quiet_b']
-      : scenario === 'threshold' ? [] : ['quiet_a'];
+      : compaction ? [] : ['quiet_a'];
     for (const name of quietNames) {
       fixture.quietTools[name] = { description: 'Controlled tool with no Source update', inputSchema: schema };
       fixture.quietHandlers.set(name, async (_args, id) => {
@@ -249,12 +251,13 @@ describe('IM tool receipts continue through the real Host and Driver', () => {
         },
       };
     }
-    const toolNames = scenario === 'threshold' ? ['context_compact']
+    const toolNames = compaction ? ['context_compact']
       : ['mcp-same-window', 'pending-mix'].includes(scenario) ? ['mcp_read', 'quiet_b']
       : scenario === 'disable' ? ['quiet_a', 'mcp_read'] : quietNames;
     const calls = toolNames.map((name, i) => ({
       toolName: name, toolCallId: 'call-' + (i + 1),
-      args: name === 'context_compact' ? { summary: 'Continue the task after this receipt.', minMessages: 20, keepRecentMessages: 2 } : {},
+      args: name === 'context_compact' ? { summary: 'Continue the task after this receipt.', minMessages: 20, keepRecentMessages: 2,
+        ...(scenario === 'compacted' ? { force: true } : {}) } : {},
     }));
     const assistantCall: Message = { role: 'assistant', content: calls.map(call => ({
       type: 'tool-call' as const, toolName: call.toolName, toolCallId: call.toolCallId, input: call.args,
@@ -270,11 +273,15 @@ describe('IM tool receipts continue through the real Host and Driver', () => {
     try {
       host = new HostManagerV2('unused-desktop-topic', {} as ModelRegistry);
       const kernel = createRuntime();
-      const desktop = await kernel.createDesktop(createDesktopId('probe-desktop'));
+      const desktop = await kernel.createDesktop({ id: createDesktopId('probe-desktop') });
       const desktops = { createDesktop: async () => desktop, getAppsConfig: async () => ({ 'probe-app': {} }) };
       type Init = Parameters<HostManagerV2['initAgentDriver']>;
       await host.initAgentDriver(desktops as unknown as Init[0]);
       const sessionKey = 'agent:probe-agent:controlled:direct:probe-peer';
+      if (scenario === 'compacted') fixture.history.set(sessionKey, [
+        { role: 'user', content: 'Earlier task history', timestamp: 9_900 },
+        { role: 'assistant', content: 'Earlier work followed.', timestamp: 9_950 },
+      ]);
       await host.sendIMMessage({
         sessionKey, agentId: 'probe-agent', channel: 'controlled', chatType: 'direct', peerId: 'probe-peer',
         body: 'Execute the controlled tool and observe its receipt.', messageId: 'incoming-1', senderId: 'probe-peer',
@@ -353,8 +360,11 @@ describe('IM tool receipts continue through the real Host and Driver', () => {
       expect(receipt.content.map(part => 'toolCallId' in part ? part.toolCallId : undefined)).toEqual(calls.map(call => call.toolCallId));
       expect(receipt.content.map(part => 'toolName' in part ? part.toolName : undefined)).toEqual(toolNames);
       if (expectedModels === 2) {
-        expect(fixture.models[1].messages.find(message => message.role === 'tool')?.content).toEqual(receipt.content);
-        const modelCall = fixture.models[1].messages.find(message => message.role === 'assistant' && Array.isArray(message.content) && message.content.some(part => part.type === 'tool-call'));
+        const modelReceipt = fixture.models[1].messages.find(message => message.role === 'tool' &&
+          message.content.some(part => part.type === 'tool-result' && part.toolCallId === calls[0].toolCallId));
+        expect(modelReceipt?.content).toEqual(receipt.content);
+        const modelCall = fixture.models[1].messages.find(message => message.role === 'assistant' && Array.isArray(message.content) &&
+          message.content.some(part => part.type === 'tool-call' && part.toolCallId === calls[0].toolCallId));
         expect(modelCall?.content).toEqual(assistantCall.content);
       }
       if (scenario === 'pending-mix') {
@@ -364,6 +374,14 @@ describe('IM tool receipts continue through the real Host and Driver', () => {
         expect(executeIM).toHaveBeenCalledExactlyOnceWith('context_compact', calls[0].args, 'call-1');
         expect(receipt).toMatchObject({ content: [{ output: { type: 'json', value: { success: false, note: expect.stringContaining('did not meet minMessages threshold') } } }] });
       }
+      if (scenario === 'compacted') {
+        expect(receipt).toMatchObject({ content: [{ output: { type: 'json', value: { success: true, compactedMessageCount: 2 } } }] });
+        const resetAt = fixture.events.findIndex(event => event.kind === 'static-presentation-reset');
+        const firstNextCapture = fixture.events.findIndex(event => event.kind === 'context-capture' && event.capture === 2);
+        expect(resetAt).toBeGreaterThan(-1);
+        expect(resetAt).toBeLessThan(firstNextCapture);
+      }
+      expect(fixture.events.filter(event => event.kind === 'static-presentation-reset')).toHaveLength(scenario === 'compacted' ? 1 : 0);
       if (scenario === 'unknown') expect(receipt).toMatchObject({ content: [{ output: { type: 'error-json', value: {
         code: 'E_EXECUTION_ERROR', retryable: false, message: expect.stringContaining('The Tool call may have had effects. Check the application View before retrying.'),
       } } }] });
@@ -378,7 +396,7 @@ describe('IM tool receipts continue through the real Host and Driver', () => {
           output: { type: 'json', value: { value: name + '-result' } },
         })));
       }
-      expect(fixture.quietExecutions).toBe(scenario === 'threshold' ? 0 : scenario === 'multi' ? 2 : 1);
+      expect(fixture.quietExecutions).toBe(compaction ? 0 : scenario === 'multi' ? 2 : 1);
       expect(fixture.mcpExecutions).toBe(['mcp-same-window', 'pending-mix'].includes(scenario) ? 1 : 0);
       if (scenario === 'disable') {
         expect(receipt).toMatchObject({ content: [{ toolName: 'quiet_a' }, { toolName: 'mcp_read', output: { value: { code: 'E_SOURCE_UNAVAILABLE' } } }] });

@@ -2,7 +2,8 @@ import { runtimeProtocolError } from '../../adapters/initialization-error.js';
 import { readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AOTUIError, APP_LIFECYCLE_PROTOCOL, captureAppMetadata, hasViewTypeToolAuthoringProtocol, type AppMetadata } from '@aotui/core';
+import { AOTUIError, captureAppMetadata, type AppMetadata } from '@aotui/core';
+import { APP_LIFECYCLE_PROTOCOL, hasViewTypeToolAuthoringProtocol } from '@aotui/core/producer';
 
 export interface AppManifest {
     readonly metadata: AppMetadata;
@@ -74,18 +75,4 @@ export async function readAppManifest(localPath: string): Promise<AppManifest> {
     const manifest = findAppManifest(target);
     if (!manifest) throw new AOTUIError('APP_MANIFEST_INVALID', { path: target, reason: 'Provide a local App with a generated aoapp.json' });
     return manifest;
-}
-
-export function resolveAppModule(modulePath: string, expected?: string): AppManifest {
-    const target = localTarget(modulePath);
-    const manifest = findAppManifest(target);
-    if (manifest) {
-        if (expected !== undefined && manifest.metadata.app_name !== expected) throw new AOTUIError('APP_IDENTITY_MISMATCH', {
-            expected: manifest.metadata.app_name, actual: expected, path: 'options.name',
-        });
-        return manifest;
-    }
-    if (expected === undefined) throw new AOTUIError('APP_MANIFEST_INVALID', { path: target,
-        reason: 'Provide a generated aoapp.json or the bare module’s app_name as options.name' });
-    return { metadata: captureAppMetadata({ app_name: expected }), modulePath };
 }

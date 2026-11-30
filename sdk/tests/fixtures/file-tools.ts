@@ -1,30 +1,33 @@
 import Type from 'typebox';
 import { defineViewType, type ToolResult } from '@aotui/sdk';
 
-export const RootType = defineViewType({ multiplicity: 'multiple', name: 'Root' });
+export const RootType = defineViewType({ name: 'Root', id: 'root_1', staticText: [
+    '# File Demo Application Instruction',
+    'This in-memory demo opens a.txt and b.txt. Closing discards edits; reopening restores the initial demo text.',
+    'Pass the Workspace XML view_id to open_file or close_file with a filePath. To edit a file, pass its FileDetail XML id to edit_file and read the updated page.',
+].join('\n\n') });
 
-type WorkspaceContext = {
-    hasOpenFiles: boolean;
+export function defineFileViewTypes(services: {
     openFile(path: string): Promise<ToolResult>;
     closeFile(path: string): ToolResult;
-};
-export const WorkspaceType = defineViewType<WorkspaceContext>()({ multiplicity: 'multiple', name: 'Workspace', tools: {
+    editFile(path: string, content: string): ToolResult;
+}) {
+    const WorkspaceType = defineViewType<{ hasOpenFiles: boolean }>()({ multiplicity: 'multiple', name: 'Workspace', tools: {
         open_file: { description: 'Open a demo file and read its FileDetail View.',
             inputSchema: Type.Object({ filePath: Type.String() }, { additionalProperties: false }),
-            execute: ({ input, context }) => context.openFile(input.filePath),
+            execute: ({ input }) => services.openFile(input.filePath),
         },
         close_file: { description: 'Close an opened demo file.',
             inputSchema: Type.Object({ filePath: Type.String() }, { additionalProperties: false }),
             enabled: ({ hasOpenFiles }) => hasOpenFiles,
-            execute: ({ input, context }) => context.closeFile(input.filePath),
+            execute: ({ input }) => services.closeFile(input.filePath),
         },
-} });
-
-export const FileDetailType = defineViewType<{ edit(content: string): Promise<ToolResult> }>()({ multiplicity: 'multiple', name: 'FileDetail', tools: {
+    } });
+    const FileDetailType = defineViewType<{ filePath: string }>()({ multiplicity: 'multiple', name: 'FileDetail', tools: {
         edit_file: { description: 'Edit an opened demo file and read its updated View.',
             inputSchema: Type.Object({ content: Type.String() }, { additionalProperties: false }),
-            execute: ({ input, context }) => context.edit(input.content),
+            execute: ({ input, context }) => services.editFile(context.filePath, input.content),
         },
-} });
-
-export const fileViewTypes = [RootType, WorkspaceType, FileDetailType] as const;
+    } });
+    return { WorkspaceType, FileDetailType };
+}

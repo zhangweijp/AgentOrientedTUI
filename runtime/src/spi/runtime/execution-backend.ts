@@ -1,29 +1,21 @@
-import type {
-    AppID, AppLaunchConfig, DesktopID, JsonValue, LocalRefUse, ProjectionLimits, RefScope, RefContinuity, SnapshotIssue,
-    ViewMultiplicity, ViewRegion, ViewToolInvocationTerminal, ViewToolReceiver,
-} from '@aotui/core';
-import type { SnapshotDraftEnvelope } from "@aotui/core/host";
-import type { AppCleanupReport } from './app-lifecycle.interface.js';
+import type { AppID, AppLaunchConfig, DesktopID, Issue, JsonObject, JsonValue, RefScope } from '@aotui/core';
+import type { MinimalViewType, ViewToolInvocationTerminal } from '@aotui/core/producer';
 
-/** A complete frame produced by one App execution. View and activation identities are local to it. */
+export type ExecutionViewType = MinimalViewType;
+type Opening = Readonly<{ id: string; type: string; viewInstanceId: string }>;
+type ExecutionView = Opening | (Opening & Readonly<{
+    name: string; body: string; tools: readonly string[]; canClose: boolean;
+}>);
+type ExecutionRef = Readonly<{
+    viewId: string; id: string; scope: RefScope;
+    refType?: string; itemType?: string; valueSchema: JsonObject; value: JsonValue;
+}>;
+
+/** One complete App sample. Only open carries the shared declarations. */
 export interface AppExecutionProjection {
     readonly sourceEpoch: number;
-    readonly producerSeq: number;
-    readonly healthySince: number;
-    /** Required on the first accepted frame only, including empty declarations. */
-    readonly viewTypes?: readonly Readonly<{ name: string; multiplicity: ViewMultiplicity }>[];
-    readonly views: readonly Readonly<{
-        id: string; type: string; name: string; region: ViewRegion; body: string;
-        viewInstanceId: string; closeActivationId?: string;
-        tools: readonly Readonly<{ name: string; activationId: string }>[];
-    }>[];
-    readonly refs: readonly Readonly<{
-        viewId: string; viewInstanceId: string; id: string; scope: RefScope; continuity: RefContinuity;
-        refType?: string; array?: true; valueSchema: JsonValue; value: JsonValue;
-    }>[];
-    readonly tools: readonly Readonly<{
-        viewType: string; name: string; multiplicity: ViewMultiplicity; description: string; inputSchema: JsonValue;
-    }>[];
+    readonly views: readonly ExecutionView[];
+    readonly refs: readonly ExecutionRef[];
 }
 
 export interface AppExecutionLaunch {
@@ -35,57 +27,51 @@ export interface AppExecutionLaunch {
     readonly command?: readonly string[];
     readonly modulePath?: string;
     readonly config?: AppLaunchConfig;
-    readonly projectionLimits: ProjectionLimits;
     readonly toolsEnabled: boolean;
     readonly timeoutMs: number;
-    /** The single Receiver actually accepts/rejects; no preflight success implies publication. */
-    acceptProjection(frame: AppExecutionProjection, mode: "authoritative" | "candidate", requestId?: string): AppExecutionAcceptance;
 }
 
-export type AppExecutionAcceptance =
-    | Readonly<{ status: 'accepted'; publication: SnapshotDraftEnvelope }>
-    | Readonly<{ status: 'rejected'; issue: SnapshotIssue }>;
+type InvokeOperation =
+    | Readonly<{ operation: 'tool'; tool: Readonly<{ viewType: string; name: string }>; input: JsonObject }>
+    | Readonly<{ operation: 'closeView' }>;
 
 export type AppExecutionRequest = Readonly<{ id: string }> & (
-    | Readonly<{ kind: 'initialize' | 'open' | 'stop' | 'close' }>
-    /** A retained observe always publishes its full sample and captures its original execution bindings. */
-    | Readonly<{ kind: 'observe'; retain: true; known?: never }>
-    | Readonly<{ kind: 'observe'; retain: false; known?: SnapshotDraftEnvelope }>
-    /** Idempotently release the associated sample. Its id is the original observe request id. No reply. */
-    | Readonly<{ kind: 'releaseSample' }>
-    | Readonly<{
-        kind: 'invoke'; sampleId: string; tool: Readonly<{ viewType: string; name: string }>; receiver: ViewToolReceiver;
-        input: Readonly<Record<string, JsonValue>>; localRefs: readonly LocalRefUse[];
-    }>
-    | Readonly<{ kind: 'closeView'; sampleId: string; viewId: string; viewInstanceId: string; closeActivationId: string }>
+    | Readonly<{ kind: 'initialize' | 'open' | 'stop' | 'close' | 'releaseSample' }>
+    | Readonly<{ kind: 'observe'; retain: boolean }>
+    | (Readonly<{ kind: 'invoke'; sampleId: string; viewId: string }> & InvokeOperation)
 );
 
-export type AppExecutionIssue = Readonly<{ code: string; message: string; path?: string }>;
-type AppExecutionCleanup = Pick<AppCleanupReport, 'issues'> & Readonly<{ state: AppCleanupReport['state'] }>;
-export type AppExecutionEvent =
-    | (Readonly<{ kind: 'reply'; id: string }> & (
-        | Readonly<{ status: 'ready' }>
-        | Readonly<{ status: 'done'; cleanup?: AppExecutionCleanup; publication?: SnapshotDraftEnvelope }>
-        | Readonly<{ status: 'failed'; issue: AppExecutionIssue; cleanup?: AppExecutionCleanup }>
-        | Readonly<{ status: 'tool'; terminal: ViewToolInvocationTerminal | Readonly<{ phase: 'finished-unknown' }> }>
-    ))
-    | Readonly<{ kind: 'projectionCurrent'; id: string; publication: SnapshotDraftEnvelope }>
-    | Readonly<{ kind: 'projection'; id?: string; frame: AppExecutionProjection }>
-    | Readonly<{ kind: 'projectionFailed'; id?: string; producerSeq: number; sourceEpoch: number; issue: SnapshotIssue }>
-    | Readonly<{ kind: 'update'; reason: 'view_updated' | 'projection_recovered' | 'attention_requested' }>
-    /** All complete receipts precede channelEnded. An execution may remain live after this event. */
+export type AppExecutionIssue = Issue;
+export type AppExecutionCleanup =
+    | Readonly<{ status: 'not-required' | 'completed' }>
+    | Readonly<{ status: 'failed' | 'unknown'; issue: AppExecutionIssue }>;
+
+export type ExecutionReply = Readonly<{ kind: 'reply'; id: string; appId: AppID; instanceId: string }> & (
+    | Readonly<{ status: 'ready' }>
+    | Readonly<{ status: 'done'; frame?: AppExecutionProjection; viewTypes?: readonly ExecutionViewType[]; cleanup?: AppExecutionCleanup }>
+    | Readonly<{ status: 'failed'; issue: AppExecutionIssue; cleanup?: AppExecutionCleanup }>
+    | Readonly<{ status: 'tool'; terminal: ViewToolInvocationTerminal }>
+);
+export type ExecutionUpdate = Readonly<{
+    kind: 'update'; appId: AppID; instanceId: string;
+    reason: 'view_updated' | 'projection_failed' | 'projection_recovered' | 'attention_requested';
+    issue?: AppExecutionIssue;
+}>;
+
+export type AppExecutionEvent = ExecutionReply | ExecutionUpdate
+    /** All complete receipts precede channelEnded. The execution may still be live. */
     | Readonly<{ kind: 'channelEnded'; issue?: AppExecutionIssue }>
-    /** The execution has exited and its receipt channel has drained. */
+    /** Actual execution exit and receipt channel drain. */
     | Readonly<{ kind: 'exited'; issue?: AppExecutionIssue }>;
 
 export interface AppExecutionHandle {
-    /** Report a definitely unentered operation with a terminal reply. A thrown send alone leaves its outcome unknown. */
+    /** Report confirmed non-entry with a terminal reply. A thrown send can leave the actual outcome unknown. */
     send(request: AppExecutionRequest): void;
-    /** Request termination. Report confirmed exit separately, even after an earlier failure. */
+    /** Request termination. The backend reports confirmed exit separately. */
     terminate(): void | Promise<void>;
 }
 
 export interface AppExecutionBackend {
-    /** Return one fresh handle synchronously. Throw only when no execution needs to be released. */
+    /** Return one fresh handle synchronously. Throw only if there is no execution to release. */
     start(launch: AppExecutionLaunch, emit: (event: AppExecutionEvent) => void): AppExecutionHandle;
 }

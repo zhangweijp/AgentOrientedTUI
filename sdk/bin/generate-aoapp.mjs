@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { APP_LIFECYCLE_PROTOCOL, VIEW_TYPE_TOOL_PROTOCOL, captureAppMetadata } from '@aotui/core';
+import { captureAppMetadata } from '@aotui/core';
+import { APP_LIFECYCLE_PROTOCOL, VIEW_TYPE_TOOL_PROTOCOL } from '@aotui/core/producer';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readFile, realpath, stat, writeFile } from 'node:fs/promises';

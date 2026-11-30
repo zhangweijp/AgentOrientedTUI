@@ -1,12 +1,13 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { Desktop } from './desktop.js';
+import { createAppId, createDesktopId } from '../../spi/core/id-factory.js';
 
-const update = { appId: 'app', instanceId: 'run', reason: 'view_updated' } as const;
+const update = { appId: createAppId('app'), instanceId: 'run', reason: 'view_updated' } as const;
 
 afterEach(() => vi.restoreAllMocks());
 
 it('isolates Desktop signals, deduplicates subscriptions and binds unsubscribe to the original owner', async () => {
-    const first = new Desktop('same'), neighbor = new Desktop('same:neighbor');
+    const first = new Desktop(createDesktopId('same')), neighbor = new Desktop(createDesktopId('same:neighbor'));
     const listen = vi.fn(), other = vi.fn(), output = first.output;
     expect(first.output).toBe(output);
     output.subscribe(listen);
@@ -23,7 +24,7 @@ it('isolates Desktop signals, deduplicates subscriptions and binds unsubscribe t
 
     await first.beginClose().completion;
     expect(() => output.subscribe(listen)).toThrowError(expect.objectContaining({ code: 'DESKTOP_DISPOSED' }));
-    const successor = new Desktop('same');
+    const successor = new Desktop(createDesktopId('same'));
     successor.output.subscribe(listen);
     output.unsubscribe(listen);
     first.emitSignal(update);
@@ -36,7 +37,7 @@ it('isolates Desktop signals, deduplicates subscriptions and binds unsubscribe t
 });
 
 it('isolates a failing subscriber and stops delivering to listeners after unsubscribe', async () => {
-    const desktop = new Desktop('listeners');
+    const desktop = new Desktop(createDesktopId('listeners'));
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     const failed = vi.fn(() => { throw Error('fixture'); }), listen = vi.fn();
     desktop.output.subscribe(failed);
@@ -53,7 +54,7 @@ it('isolates a failing subscriber and stops delivering to listeners after unsubs
 });
 
 it('stops delivery when a listener closes its Desktop in the same dispatch', async () => {
-    const desktop = new Desktop('reentrant'), following = vi.fn();
+    const desktop = new Desktop(createDesktopId('reentrant')), following = vi.fn();
     const close = vi.fn(() => { desktop.beginClose(); });
     desktop.output.subscribe(close);
     desktop.output.subscribe(following);

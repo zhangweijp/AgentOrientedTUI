@@ -1,293 +1,239 @@
-import type { AppID, DesktopID } from '@aotui/core';
-import type { AppDiscoveryInfo, CreateDesktopOptions, IDesktop, RunningApp } from '../../spi/runtime/kernel.interface.js';
+import { randomUUID } from 'node:crypto';
+import { isAbsolute } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { AOTUIError, captureAppMetadata, type AppID, type DesktopID } from '@aotui/core';
+import type { AppInteractionPolicy } from '@aotui/core/host';
+import type { AppDiscoveryInfo, CreateDesktopOptions, RegisterAppOptions } from '../../spi/runtime/kernel.interface.js';
+import type { AppExecutionBackend } from '../../spi/runtime/execution-backend.js';
+import type { UpdateSignal } from '../../spi/core/signals.js';
+import { RUNTIME_DEFAULTS, type RuntimeConfig } from '../../spi/config/index.js';
 import { createAppId } from '../../spi/core/id-factory.js';
 import { closeError } from '../core/close-handle.js';
-import { ManagedApp } from './managed-app.js';
+import { captureOptions, capturePolicy, registerAppFields } from './interaction-config.js';
 import { WorkerCapacity } from './worker-capacity.js';
-import { RUNTIME_DEFAULTS } from '../../spi/config/index.js';
-import { appInteractionUnavailable, type AppInteractionResult } from '../../spi/runtime/app-interaction.interface.js';
-import type { AppWindows } from '../../spi/runtime/windows.js';
-import type { AppInteractionPolicy } from '@aotui/core';
-import { appInstallFields, captureInstallationOptions, capturePolicy, type CapturedAppInteractionOptions } from './interaction-config.js';
-import { resolveAppModule } from './manifest.js';
-import type { UpdateSignal } from '../../spi/core/signals.js';
-import type { AppExecutionBackend } from '../../spi/runtime/execution-backend.js';
-import { localCommandBackend } from '../../adapters/local-command-backend.js';
+import { AppWorkerHost } from './worker-host.js';
 
-/**
- * 已安装的 App 信息
- */
-interface InstalledApp extends CapturedAppInteractionOptions {
-    readonly installationId: string;
-    appId?: AppID;
-    name: string;
-    /** [RFC-013] App 描述 - 告诉 Agent 什么时候使用此 App */
-    description?: string;
-    /** App 是什么 (用于 Desktop State 展示) */
-    whatItIs?: string;
-    /** 什么时候用 (用于 Desktop State 展示) */
-    whenToUse?: string;
-    /**
-     * [RFC-014] App 状态
-     * - 'pending': 已注册但未启动 (懒加载)
-     * - 'running': 正在运行
-     * - 'closed': 已关闭
-     */
-    status: AppDiscoveryInfo['status'];
-
-    /** [RFC-014] 懒加载: 模块路径 */
-    readonly modulePath?: string;
-    readonly command?: readonly string[];
+interface Registration {
+    readonly options: RegisterAppOptions;
     readonly backend?: AppExecutionBackend;
-
-    /** [RFC-025] Reopen 时复用的启动配置 */
-    config?: import('@aotui/core').AppLaunchConfig;
-
+    run?: Run;
 }
 
-export interface AppManagerOptions {
-    runtimeConfig?: import('../../spi/config/index.js').RuntimeConfig;
-    workerCapacity?: WorkerCapacity;
-    policyForApp?: CreateDesktopOptions['policyForApp'];
-    onAppClosing?: () => void;
+interface Run {
+    readonly appId: AppID;
+    readonly policy?: AppInteractionPolicy;
+    opening?: Promise<AppWorkerHost>;
+    owner?: AppWorkerHost;
+    opened?: true;
 }
 
+interface AppManagerOptions {
+    readonly runtimeConfig?: RuntimeConfig;
+    readonly workerCapacity?: WorkerCapacity;
+    readonly policyForApp?: CreateDesktopOptions['policyForApp'];
+    readonly onRelease?: () => void;
+}
 
-
-interface IDesktopInternal {
+interface DesktopOutput {
     readonly id: DesktopID;
     emitSignal(update: Pick<UpdateSignal, 'appId' | 'instanceId' | 'reason'>): void;
-    logSystem(message: string, level?: 'info' | 'warn' | 'error'): void;
+    logSystem(message: string): void;
 }
 
-type InstallOptions = NonNullable<Parameters<IDesktop['installDynamicWorkerApp']>[1]>;
-type StartedApp = Pick<RunningApp, 'appId' | 'instanceId'>;
-type PendingOptions = CapturedAppInteractionOptions & {
-        installationId?: string;
-        name: string;
-        description?: string;
-        whatItIs?: string;
-        whenToUse?: string;
-        modulePath?: string;
-        command?: readonly string[];
-        backend?: string;
-        config?: import('@aotui/core').AppLaunchConfig;
-    };
-/** Owns the installation directory and live App objects for a Desktop. */
+function invalid(path: string, reason: string): never {
+    throw new AOTUIError('CONFIG_INVALID', { path: 'options.' + path, reason });
+}
+
+function resolvedModule(path: string) {
+    if (!path || path.includes('\0')) invalid('modulePath', 'Provide a resolved module path');
+    if (isAbsolute(path)) return;
+    if (path.startsWith('file:')) {
+        try { fileURLToPath(path); return; } catch { /* Normalize invalid URLs to the registration diagnostic. */ }
+    }
+    invalid('modulePath', 'Provide an absolute module path or file URL');
+}
+
+/** The registration and its live owner are indexed by their respective identities. */
 export class AppManager {
-    private readonly workers = new Map<AppID, ManagedApp>();
-    private readonly installedApps = new Map<string, InstalledApp>();
-    private readonly runs = new Map<AppID, InstalledApp>();
-    private readonly nextSequence = new Map<string, number>();
-    private installationIdCounter = 0;
+    private readonly registrations = new Map<string, Registration>();
+    private readonly runs = new Map<AppID, Run>();
     private readonly workerCapacity: WorkerCapacity;
-    private readonly appTasks = new Map<string, { kind: string; promise: Promise<unknown>; openPolicy?: AppInteractionPolicy }>();
+    private readonly config: RuntimeConfig;
     private accepting = true;
 
-    constructor(private readonly desktop: IDesktopInternal, private readonly options: AppManagerOptions = {}) {
-        this.workerCapacity = options.workerCapacity ?? new WorkerCapacity((options.runtimeConfig ?? RUNTIME_DEFAULTS).worker.maxWorkers);
+    constructor(private readonly desktop: DesktopOutput, private readonly options: AppManagerOptions = {}) {
+        this.config = options.runtimeConfig ?? RUNTIME_DEFAULTS;
+        this.workerCapacity = options.workerCapacity ?? new WorkerCapacity(this.config.worker.maxWorkers);
     }
-    private assertActive(): void { if (!this.accepting) throw closeError('APP_MANAGER_CLOSED'); }
-    private capacity(): void { this.assertActive();if (this.appTasks.size >= 128) throw closeError('LIFECYCLE_CAPACITY_EXCEEDED'); }
-    private allocateInstallationId(): string {
-        while (Number.isSafeInteger(this.installationIdCounter)) {
-            const id = 'app_' + this.installationIdCounter++;
-            if (!this.installedApps.has(id)) return id;
-        }
-        throw closeError('LIFECYCLE_CAPACITY_EXCEEDED');
+
+    private assertActive() {
+        if (!this.accepting) throw closeError('APP_MANAGER_CLOSED');
     }
-    private reserveRun(meta: InstalledApp): AppID {
-        let sequence = this.nextSequence.get(meta.name) ?? 0;
-        while (Number.isSafeInteger(sequence)) {
-            const id = createAppId(sequence === 0 ? meta.name : meta.name + '_' + sequence);
-            this.nextSequence.set(meta.name, ++sequence);
-            if (this.runs.has(id)) continue;
-            this.runs.set(id, meta);
-            meta.appId = id;
-            return id;
-        }
-        throw closeError('LIFECYCLE_CAPACITY_EXCEEDED');
-    }
-    private releaseRun(meta: InstalledApp, id: AppID): void {
-        if (this.runs.get(id) !== meta || this.workers.has(id)) return;
-        this.runs.delete(id);
-        delete meta.appId;
-        if (![...this.runs.values()].some(run => run.name === meta.name)) this.nextSequence.delete(meta.name);
-        meta.status = 'closed';
-    }
-    private track<T>(id: string, kind: string, run: () => Promise<T>, openPolicy?: AppInteractionPolicy): Promise<T> {
-        try {
-            this.assertActive();const previous = this.appTasks.get(id);
-            if (previous) return previous.kind === kind && kind !== 'install' && previous.openPolicy === openPolicy
-                ? previous.promise as Promise<T> : Promise.reject(closeError('APP_ALREADY_EXISTS'));
-            this.capacity();
-        } catch (error) { return Promise.reject(error); }
-        let resolve!: (value: T) => void, reject!: (reason: unknown) => void;
-        const promise = new Promise<T>((yes, no) => { resolve = yes;reject = no; });
-        const token = { kind, promise, openPolicy };this.appTasks.set(id, token);
-        const release = () => { if (this.appTasks.get(id) === token) this.appTasks.delete(id); };
-        try { void run().then(value => { release();resolve(value); }, error => { release();reject(error); }); }
-        catch (error) { release();reject(error); }
-        void promise.catch(() => {});return promise;
-    }
-    private current(meta: InstalledApp, worker?: ManagedApp): void {
+
+    registerApp(input: RegisterAppOptions): void {
         this.assertActive();
-        if (this.installedApps.get(meta.installationId) !== meta || worker && (!meta.appId || this.workers.get(meta.appId) !== worker))
-            throw closeError('LIFECYCLE_CONFLICT');
-    }
-    install(appModulePath: string, options?: InstallOptions): Promise<StartedApp> {
-        let meta: InstalledApp;
-        let policy: AppInteractionPolicy | undefined;
-        try {
-            this.capacity();
-            const captured = captureInstallationOptions(options, appInstallFields);
-            policy = capturePolicy(captured.policy);
-            const { metadata, modulePath } = resolveAppModule(appModulePath, captured.name);
-            meta = this.registration({ ...captured, name: metadata.app_name, modulePath,
-                description: captured.description ?? metadata.description,
-                whatItIs: captured.whatItIs ?? metadata.whatItIs, whenToUse: captured.whenToUse ?? metadata.whenToUse });
-        } catch (error) { return Promise.reject(error); }
-        return this.track(meta.installationId, 'install', async () => {
-            this.installedApps.set(meta.installationId, meta);
-            try { return await this.installMeta(meta, policy); }
-            catch (error) {
-                if (!meta.appId && this.installedApps.get(meta.installationId) === meta)
-                    this.installedApps.delete(meta.installationId);
-                throw error;
+        const options = captureOptions(input, registerAppFields);
+        if (!options?.installationId || options.installationId !== options.installationId.trim() || options.installationId.includes('\0'))
+            invalid('installationId', 'Provide a stable installation key');
+
+        const { installationId, name, command, modulePath, backend } = options;
+        captureAppMetadata({ app_name: name });
+        if (this.registrations.has(installationId)) throw closeError('APP_ALREADY_EXISTS');
+        if (modulePath !== undefined) resolvedModule(modulePath);
+        let execution: AppExecutionBackend | undefined;
+        if (command !== undefined) {
+            if (backend !== undefined || modulePath !== undefined || !command[0]?.length ||
+                command.some(value => typeof value !== 'string' || value.includes('\0')))
+                invalid('command', 'Provide only a fixed executable and its arguments');
+        } else if (backend !== undefined) {
+            const registry = this.config.executionBackends;
+            execution = registry && Object.hasOwn(registry, backend) ? registry[backend] : undefined;
+            if (!execution) {
+                throw Object.assign(new Error('Execution backend is unavailable: ' + backend),
+                    { code: 'EXECUTION_BACKEND_UNAVAILABLE', path: 'options.backend' });
             }
-        });
+        } else if (modulePath === undefined) invalid('modulePath', 'Provide an executable source');
+
+        this.assertActive();
+        this.registrations.set(installationId, { options: Object.freeze(options), backend: execution });
+        this.desktop.logSystem(`Registered application installation: ${installationId} (${name})`);
     }
-    private async installMeta(meta: InstalledApp, policy?: AppInteractionPolicy): Promise<StartedApp> {
-        this.current(meta);
-        let worker: ManagedApp | undefined;
-        const id = meta.appId ?? this.reserveRun(meta);
-        if (!policy && this.options.policyForApp) {
-            try {
-                policy = capturePolicy(this.options.policyForApp(Object.freeze({
-                    desktopId: this.desktop.id, appId: id, installationId: meta.installationId, name: meta.name,
-                })));
-                if (!policy) throw new TypeError('The configured factory returned no policy.');
-            } catch (cause) {
-                this.releaseRun(meta, id);
-                throw Object.assign(new Error('The Host could not create an interaction policy for ' + meta.installationId, { cause }),
-                    { code: 'APP_INTERACTION_POLICY_CREATION_FAILED' });
-            }
+
+    private nextAppId(name: string): AppID {
+        for (let ordinal = 0; Number.isSafeInteger(ordinal); ordinal++) {
+            const appId = createAppId(ordinal === 0 ? name : name + '_' + ordinal);
+            if (!this.runs.has(appId)) return appId;
         }
+        throw closeError('APP_ID_UNAVAILABLE');
+    }
+
+    openApp(installationId: string, policy?: AppInteractionPolicy): Promise<AppWorkerHost> {
         try {
-            this.current(meta);
-            const app = new ManagedApp({ appId: id, desktopId: this.desktop.id, name: meta.name, appModulePath: meta.modulePath,
-                installationId: meta.installationId, backend: meta.backend, command: meta.command,
-                ...(meta.config === undefined ? {} : { config: meta.config }),
-                runtimeConfig: this.options.runtimeConfig, workerCapacity: this.workerCapacity,
-                toolsEnabled: meta.toolsEnabled, projectionLimits: meta.projectionLimits, interactionLimits: meta.interactionLimits, policy },
-            () => {
-                if (this.workers.get(id) !== app) return;
-                const wasRunning = meta.status === 'running';
-                meta.status = 'closed';
-                this.options.onAppClosing?.();
-                if (wasRunning) this.desktop.emitSignal({ reason: 'app_closed', appId: id, instanceId: app.appInstanceId });
-            }, () => {
-                if (this.workers.get(id) !== app) return;
-                this.workers.delete(id);
-                this.releaseRun(meta, id);
-                this.desktop.emitSignal({ reason: 'app_runtime_changed', appId: id, instanceId: app.appInstanceId });
-            });
-            worker = app;
-            this.workers.set(id, app);
-            const emit = (reason: UpdateSignal['reason']) => {
-                if ((this.accepting || reason === 'app_runtime_changed') && this.workers.get(id) === app)
-                    this.desktop.emitSignal({ reason, appId: id, instanceId: app.appInstanceId });
-            };
-            app.onUpdate = emit;
-            emit('app_runtime_changed');
-            await app.start();
-            this.current(meta, app);
-            if (app.isClosing) throw closeError('APP_MANAGER_CLOSED');
-            meta.status = 'running';
-            this.desktop.logSystem(`Started app: ${id}`);
-            emit('app_opened');
-            return { appId: id, instanceId: app.appInstanceId };
-        } catch (error) {
-            const failure = Object.defineProperty(closeError('INSTALL_FAILED'), 'cause', { value: error });
-            if (worker) {
-                const handle = worker.closeFailedStartup();
+            this.assertActive();
+            const registration = this.registrations.get(installationId);
+            if (!registration) throw closeError('LIFECYCLE_CONFLICT');
+            const current = registration.run;
+            if (current?.opening && !current.owner?.isClosing) {
+                if (current.policy === policy) return current.opening;
+                throw closeError('APP_ALREADY_EXISTS');
+            }
+            if (current) throw closeError('LIFECYCLE_CONFLICT');
+            const captured = capturePolicy(policy);
+
+            const appId = this.nextAppId(registration.options.name);
+            let resolve!: (app: AppWorkerHost) => void;
+            let reject!: (reason: unknown) => void;
+            const opening = new Promise<AppWorkerHost>((yes, no) => { resolve = yes; reject = no; });
+            const run: Run = { appId, policy, opening };
+            registration.run = run;
+            this.runs.set(appId, run);
+            void this.start(registration, run, captured).then(resolve, reject);
+            return opening;
+        } catch (error) { return Promise.reject(error); }
+    }
+
+    private async start(registration: Registration, run: Run, policy?: AppInteractionPolicy): Promise<AppWorkerHost> {
+        const { appId } = run;
+        const { installationId, name, modulePath, command, config, toolsEnabled } = registration.options;
+        const desktopId = this.desktop.id;
+        const instanceId = randomUUID();
+        const emit = (reason: UpdateSignal['reason']) => {
+            if (this.runs.get(appId) === run) this.desktop.emitSignal({ appId, instanceId, reason });
+        };
+        try {
+            const makePolicy = this.options.policyForApp;
+            if (!policy && makePolicy) {
                 try {
-                    const { report } = await handle.wait({ timeoutMs: worker.timeout });
-                    Object.defineProperty(failure, 'closeReport', { value: report });
+                    policy = capturePolicy(makePolicy(Object.freeze({ desktopId, appId, installationId, name })));
+                    if (!policy) throw new TypeError('Provide an App interaction policy.');
+                } catch (cause) {
+                    throw Object.assign(new Error('The Host could not create the App interaction policy.', { cause }),
+                        { code: 'APP_INTERACTION_POLICY_CREATION_FAILED' });
                 }
-                catch (cleanupError) { Object.defineProperty(failure, 'cleanupError', { value: cleanupError }); }
-            } else this.releaseRun(meta, id);
+            }
+            this.assertActive();
+            const owner = new AppWorkerHost({
+                appId, desktopId, instanceId, installationId, name,
+                appModulePath: modulePath, command, config, toolsEnabled: toolsEnabled !== false,
+                backend: registration.backend, workerCapacity: this.workerCapacity, runtimeConfig: this.config, policy,
+                emitUpdate: signal => emit(signal.reason),
+                onRelease: () => this.release(registration, run),
+            });
+            run.owner = owner;
+            emit('app_runtime_changed');
+            this.assertActive();
+            if (owner.isClosing) throw closeError('APP_MANAGER_CLOSED');
+            await owner.start();
+            this.assertActive();
+            if (this.runs.get(appId) !== run || owner.isClosing) throw closeError('APP_MANAGER_CLOSED');
+            run.opened = true;
+            run.opening = undefined;
+            this.desktop.logSystem(`Started app: ${appId}`);
+            emit('app_opened');
+            return owner;
+        } catch (cause) {
+            const owner = run.owner;
+            if (!owner) {
+                this.release(registration, run);
+                throw cause;
+            }
+            const failure = Object.assign(new Error('The App could not start.', { cause }), { code: 'INSTALL_FAILED' });
+            try {
+                const { report } = await owner.beginClose().wait({ timeoutMs: this.config.worker.timeoutMs });
+                Object.defineProperty(failure, 'closeReport', { value: report });
+            } catch (cleanupError) { Object.defineProperty(failure, 'cleanupError', { value: cleanupError }); }
             throw failure;
+        } finally {
+            run.opening = undefined;
         }
     }
-    private registration(options: PendingOptions): InstalledApp {
-        const name = options.name;
-        const installationId = options.installationId ?? this.allocateInstallationId();
-        if (!installationId.length || installationId !== installationId.trim()) throw closeError('INSTALL_FAILED');
-        if (this.installedApps.has(installationId) || this.appTasks.has(installationId)) throw closeError('APP_ALREADY_EXISTS');
-        const registry = this.options.runtimeConfig?.executionBackends;
-        const backend = options.command !== undefined ? localCommandBackend
-            : options.backend !== undefined && registry && Object.hasOwn(registry, options.backend) ? registry[options.backend] : undefined;
-        if (options.backend !== undefined && !backend) {
-            throw Object.assign(new Error('Execution backend is unavailable: ' + options.backend),
-                { code: 'EXECUTION_BACKEND_UNAVAILABLE', path: 'options.backend' });
-        }
-        return { installationId, name, description: options.description, whatItIs: options.whatItIs, whenToUse: options.whenToUse,
-            status: 'pending', modulePath: options.modulePath, command: options.command, backend,
-            config: options.config,
-            toolsEnabled: options.toolsEnabled, projectionLimits: options.projectionLimits, interactionLimits: options.interactionLimits };
-    }
-    registerPendingApp(options: PendingOptions): string {
-        this.assertActive();
-        const meta = this.registration(options);
-        this.installedApps.set(meta.installationId, meta);
-        this.desktop.logSystem(`Registered application installation: ${meta.installationId} (${meta.name})`);
-        return meta.installationId;
-    }
-    openApp(installationId: string, policy?: AppInteractionPolicy): Promise<StartedApp> {
-        let captured: AppInteractionPolicy | undefined;
-        try { this.assertActive();captured = capturePolicy(policy); } catch (error) { return Promise.reject(error); }
-        const meta = this.installedApps.get(installationId);
-        if (!meta || (meta.status !== 'pending' && meta.status !== 'closed'))
-            return Promise.reject(closeError('LIFECYCLE_CONFLICT'));
-        return this.track(installationId, 'open', async () => {
-            this.current(meta);
-            if (meta.appId) throw closeError('APP_ALREADY_EXISTS');
-            return this.installMeta(meta, captured);
-        }, policy);
-    }
-    get pendingStarts(): number { return this.appTasks.size; }
-    stopAdmission() {
-        this.accepting = false;
-        return { apps: [...this.workers.values()], accepted: [...this.appTasks.values()].map(task => task.promise) };
-    }
-    clearInactiveInstallations(): void {
-        for (const [id, meta] of this.installedApps) if (!meta.appId) this.installedApps.delete(id);
-    }
-    private windowOwner(id: AppID, expectedInstanceId: string) {
-        const worker = this.workers.get(id);
-        return worker && worker.appInstanceId === expectedInstanceId ? worker.windowActions : undefined;
-    }
-    getAppWindows(id: AppID, expectedInstanceId: string): AppWindows | undefined {
-        return this.accepting ? this.windowOwner(id, expectedInstanceId)?.getWindows() : undefined;
-    }
-    listApps(): readonly AppDiscoveryInfo[] {
-        return [...this.installedApps.values()].map(app => {
-            const { installationId, appId, name, status, description, whatItIs, whenToUse } = app;
-            const worker = appId ? this.workers.get(appId) : undefined;
-            const appInstanceId = worker?.appInstanceId;
-            return { installationId, status, name, description, whatItIs, whenToUse,
-                ...(appId && appInstanceId && worker ? { appId, appInstanceId, run: worker.readRunFacts() } : {}) };
+
+    private release(registration: Registration, run: Run): void {
+        if (this.runs.get(run.appId) !== run || registration.run !== run) return;
+        this.runs.delete(run.appId);
+        registration.run = undefined;
+        if (run.owner) this.desktop.emitSignal({
+            appId: run.appId, instanceId: run.owner.appInstanceId, reason: run.opened ? 'app_closed' : 'app_runtime_changed',
         });
+        this.options.onRelease?.();
     }
-    getManagedApp(id: AppID): ManagedApp | undefined { return this.workers.get(id); }
-    isCurrentApp(appId: string, instanceId: string): boolean {
-        const id = appId as AppID, worker = this.workers.get(id);
-        return this.accepting && this.runs.get(id)?.status === 'running' && worker?.appInstanceId === instanceId && !worker.isClosing;
+
+    listApps(): readonly AppDiscoveryInfo[] {
+        return Object.freeze([...this.registrations.values()].map(({ options, run }): AppDiscoveryInfo => {
+            const { installationId, name, description, whatItIs, whenToUse } = options;
+            const common = { installationId, name, ...(description === undefined ? {} : { description }),
+                ...(whatItIs === undefined ? {} : { whatItIs }), ...(whenToUse === undefined ? {} : { whenToUse }) };
+            const owner = run?.owner;
+            if (!owner) return Object.freeze({ ...common, status: 'registered' });
+            const issue = owner.issue;
+            return Object.freeze({ ...common, appId: owner.appId, instanceId: owner.appInstanceId,
+                status: owner.isClosing ? 'closing' : run.opened ? 'running' : 'starting',
+                ...(issue === undefined ? {} : { issue }) });
+        }));
     }
-    getAppInteraction(appId: string, expectedInstanceId: string): AppInteractionResult {
-        const id = appId as AppID;
-        if (!this.accepting || this.runs.get(id)?.status !== 'running') return appInteractionUnavailable();
-        return this.workers.get(id)?.getAppInteraction(expectedInstanceId) ?? appInteractionUnavailable();
+
+    getOwner(appId: AppID): AppWorkerHost | undefined {
+        return this.runs.get(appId)?.owner;
+    }
+
+    isRunning(appId: AppID, instanceId: string): boolean {
+        const run = this.runs.get(appId);
+        const owner = run?.owner;
+        return this.accepting && run?.opened === true && owner?.appInstanceId === instanceId && !owner.isClosing;
+    }
+
+    stopAdmission(): readonly AppWorkerHost[] {
+        this.accepting = false;
+        return [...this.runs.values()].flatMap(({ owner }) => owner ? [owner] : []);
+    }
+
+    get resourcesReleased(): boolean {
+        return this.runs.size === 0;
+    }
+
+    clearInactiveRegistrations(): void {
+        for (const [id, registration] of this.registrations) {
+            if (!registration.run) this.registrations.delete(id);
+        }
     }
 }

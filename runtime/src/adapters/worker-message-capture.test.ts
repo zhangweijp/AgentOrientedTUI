@@ -1,36 +1,39 @@
 import { describe, expect, it } from 'vitest';
-import { captureAppLifecycleAck } from './app-lifecycle-protocol.js';
-import { captureToolInvocationTerminal, exact, invocationObject, text } from './worker-message-capture.js';
+import { captureExecutionReply, captureExecutionUpdate, readExecutionReply } from './worker-message-capture.js';
 
-describe('bounded Worker message capture', () => {
-    it('captures a detached frozen lifecycle acknowledgement within its own bounds', () => {
-        const ack = { protocol: 'app-lifecycle-v3', instanceId: 'i' };
-        let reads = 0;
-        const unsafe = { ...ack, get instanceId() { reads++; return ack.instanceId; } };
-        expect(captureAppLifecycleAck(unsafe, ack.instanceId)).toBeNull();
-        expect(reads).toBe(0);
-
-        const captured = captureAppLifecycleAck(ack, ack.instanceId);
-        expect(captured).toEqual(ack);
-        expect(captured).not.toBe(ack);
-        expect(Object.isFrozen(captured)).toBe(true);
-        const instanceId = '\n'.repeat(1024);
-        expect(captureAppLifecycleAck({ ...ack, instanceId }, instanceId)).toBeNull();
+const reply = { type: 'reply', id: 'call', appId: 'app', instanceId: 'original', status: 'tool' };
+describe('bounded execution reply capture', () => {
+    it('detaches the complete valid result and preserves its business outcome', () => {
+        const value = { ...reply, terminal: { status: 'completed', result: { success: false, error: { code: 'BUSINESS', message: 'Rejected' } } } };
+        const parsed = captureExecutionReply(value, 'type');
+        value.terminal.result.error.code = 'MODIFIED';
+        expect(parsed).toMatchObject({ kind: 'reply', status: 'tool', terminal: {
+            status: 'completed', result: { success: false, error: { code: 'BUSINESS' } },
+        } });
+        expect(Object.isFrozen(parsed)).toBe(true);
+        expect(captureExecutionReply(parsed)).toBe(parsed);
     });
-
-    it('accepts only an exact, identity-correlated bounded invocation terminal', () => {
-        const expected = { requestId: 'r', appId: 'a', instanceId: 'i' };
-        const response = {
-            type: 'VIEW_TOOL_INVOKE_RESPONSE', requestId: 'r', appId: 'a', instanceId: 'i',
-            success: true,
-            terminal: { phase: 'entered-returned', result: { success: true, data: {} } },
-        };
-        expect(captureToolInvocationTerminal(response, expected)).toEqual(response.terminal);
-        expect(captureToolInvocationTerminal({ ...response, requestId: 'other' }, expected)).toBeNull();
-        expect(captureToolInvocationTerminal({ ...response, extra: true }, expected)).toBeNull();
-        expect(invocationObject(response)).toBe(true);
-        expect(exact(response, ['type', 'requestId', 'appId', 'instanceId', 'success', 'terminal'])).toBe(true);
-        expect(text('x')).toBe(true);
-        expect(text('')).toBe(false);
+    it('rejects phase aliases, oversized terminal results, and exotic records', () => {
+        for (const terminal of [
+            { phase: 'entered-returned', result: { success: true } },
+            { status: 'pending' },
+            { status: 'completed', result: { success: true, data: { text: 'a'.repeat(521 * 1024) } } },
+            { status: 'unknown', issue: { code: 'LOSS', get message() { throw new Error('Do not invoke'); } } },
+        ]) expect(captureExecutionReply({ ...reply, terminal }, 'type')).toBeUndefined();
+        expect(captureExecutionReply({ ...reply, terminal: { status: 'rejected', issue: { code: 'CLOSED', message: 'Closed' } },
+            kind: 'reply' }, 'type')).toBeUndefined();
+    });
+    it('accepts only lightweight source-bound notifications', () => {
+        const update = { type: 'update', appId: 'app', instanceId: 'original', reason: 'view_updated' };
+        expect(captureExecutionUpdate(update, 'type')).toEqual({ kind: 'update', appId: 'app', instanceId: 'original', reason: 'view_updated' });
+        expect(captureExecutionUpdate({ ...update, frame: {} }, 'type')).toBeUndefined();
+    });
+    it('retains a control reply correlation when its content fails delivery validation', () => {
+        const control = { ...reply, id: 'sample', status: 'done', frame: { views: [] }, extra: true };
+        expect(readExecutionReply(control, 'type')).toEqual({
+            kind: 'waitFailed', id: 'sample', appId: 'app', instanceId: 'original',
+        });
+        expect(readExecutionReply({ ...control, id: undefined }, 'type')).toBeUndefined();
+        expect(readExecutionReply({ ...reply, terminal: { status: 'pending' } }, 'type')).toBeUndefined();
     });
 });

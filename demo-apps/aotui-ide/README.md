@@ -20,7 +20,7 @@ agentina install @agentina/aotui-ide
 
 The package exports its managed scoped IDE factory as the default entry. The Host installs it by registering the package on a Desktop and using the Semantic Source. The standard launch configuration accepts `projectPath`, `ideSessionKey`, `AOTUI_DATA_DIR` and `ideHistoryPath`.
 
-Opening files publishes FileDetail Views and makes the IDE's FileDetail Tool set available. The IDE registers one App-level set for the `FileDetail` ViewType; ten open files still share one `edit_file`, one `write_file`, one `rename_file`, and one `delete_file` declaration. A FileDetail Tool chooses the receiving file by the page's XML `view_id`. Workspace commands take their declared business parameters, including file paths when they identify files. The IDE checks loaded-file identity and disk state before writing.
+Opening files publishes FileDetail Views and makes the IDE's FileDetail Tool set available. The IDE registers one App-level set for the `FileDetail` ViewType. Ten open files share one declaration each for `edit_file`, `write_file`, `rename_file`, and `delete_file`. A FileDetail Tool chooses the receiving file by the page's XML `view_id`. Workspace commands take their declared business parameters, including file paths when they identify files. FileDetail calls and batch edits use the file identity and version from the observed View. The IDE checks current workspace authorization and the file on disk before writing.
 
 File contents, search matches and LSP results appear in their current Views. Successful search, LSP and batch Tool results carry receipts rather than duplicate result collections. Receipts point to the actual FileDetail ID while that View remains current; delete/close receipts point to Workspace, and a failed View refresh preserves its warning and points to Workspace for recovery.
 
@@ -29,7 +29,7 @@ See [SCOPED_IDE.md](./SCOPED_IDE.md) for tool contracts, limits and cleanup. See
 ## Runtime Requirements
 
 - Node.js 22.13 or newer for the built-in SQLite write reservations.
-- Matching SDK 0.9.0 and Runtime 8.0.0 artifacts from one delivery. The IDE uses `view-type-tools-v9` authoring, native value and Ref parameters, Snapshot 8, and `app-lifecycle-v3`. Runtime checks the `createApp` authoring marker before initialization.
+- Matching SDK and Runtime artifacts from the same delivery. The IDE registers its ViewTypes during `createApp` initialization, uses JSON page context, and registers asynchronous cleanup.
 - TypeBox 1.4.3 for the IDE's single-source Tool parameter declarations.
 - Optional local language servers for advanced code intelligence
 

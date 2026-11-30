@@ -1,30 +1,26 @@
-import { canonicalJson, checkWireJson, copyWireJson, DEFAULT_SNAPSHOT_LIMITS, SnapshotDataError } from '@aotui/core';
-import type { InteractionIssue, JsonValue, ObservationSource, ObservedRef, ObservedTool } from '@aotui/core';
+import { canonicalJson, checkWireJson, copyWireJson, SnapshotDataError } from '@aotui/core';
+import type { AppSnapshot, Issue, JsonObject, JsonValue, RefDescriptor, ToolDescriptor } from '@aotui/core';
 import { encodeRefLiteral, REF_ADDRESS_PREFIX } from '@aotui/core/host';
 
-type JsonObject = Readonly<Record<string, JsonValue>>;
 export interface PresentedRef {
-    readonly source: Pick<ObservationSource, 'appId' | 'instanceId'>;
-    readonly ref: ObservedRef;
+    readonly source: Pick<AppSnapshot, 'appId' | 'instanceId'>;
+    readonly ref: RefDescriptor;
 }
 
 const REF_KIND = 'x-aotui-ref-kind';
 const hint = 'A compatible $ref.app_id.view_id.ref_id address is also accepted.';
-/** Model input hint. Core resolves addresses against the adopted observation. */
+/** Model input hint. Core resolves addresses against the adopted Turn. */
 export const NATIVE_RESTRICTED_REF_ADDRESS_SCHEMA = Object.freeze({
     type: 'string', description: 'A complete $ref.app_id.view_id.ref_id address.',
 });
-const budgets = {
-    maxDepth: DEFAULT_SNAPSHOT_LIMITS.maxDepth,
-    maxNodes: DEFAULT_SNAPSHOT_LIMITS.maxNodes,
-    maxCanonicalBytes: DEFAULT_SNAPSHOT_LIMITS.maxToolSchemaBytes,
-};
+// Bound the actual model-facing JSON, including the generated Ref alternatives.
+const modelSchemaLimits = { maxDepth: 48, maxNodes: 100_000, maxCanonicalBytes: 64 * 1024 };
 const object = (value: JsonValue | undefined): value is JsonObject =>
     value !== null && typeof value === 'object' && !Array.isArray(value);
 const pathOf = (path: string, name: string) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)
     ? path + '.' + name : path + '[' + JSON.stringify(name) + ']';
 
-export class ModelToolSchemaError extends Error implements InteractionIssue {
+export class ModelToolSchemaError extends Error implements Issue {
     readonly code = 'MODEL_TOOL_SCHEMA_UNSUPPORTED';
     constructor(readonly path: string, message: string) { super(message); }
 }
@@ -129,11 +125,11 @@ function wireLiterals(schema: JsonObject, directItems: boolean, path: string): J
     return field;
 }
 
-/** Only the sealed business declaration participates, never observation or receiver state. */
-export function projectNativeToolSchema(tool: Pick<ObservedTool, 'inputSchema' | 'multiplicity' | 'viewType'>): JsonObject {
+/** Derive the model input from the sealed business declaration and multiplicity. */
+export function projectNativeToolSchema(tool: Pick<ToolDescriptor, 'inputSchema' | 'multiplicity' | 'viewType'>): JsonObject {
     try {
         const input = tool.inputSchema;
-        checkWireJson(input, budgets);
+        checkWireJson(input, modelSchemaLimits);
         if (!object(input) || input.type !== 'object' || !object(input.properties) || !Array.isArray(input.required))
             unsupported('$', 'Expected a sealed business parameter object.');
         if (Object.hasOwn(input.properties, 'view_id'))
@@ -150,7 +146,7 @@ export function projectNativeToolSchema(tool: Pick<ObservedTool, 'inputSchema' |
         return copyWireJson({
             ...input, properties: { ...(multiple ? { view_id: { type: 'string', description: 'Receiving ' + tool.viewType + ' page XML view_id.' } } : {}), ...properties },
             required: multiple ? ['view_id', ...input.required] : input.required,
-        }, budgets) as JsonObject;
+        }, modelSchemaLimits) as JsonObject;
     } catch (error) {
         if (error instanceof SnapshotDataError) unsupported(error.path, error.message);
         throw error;

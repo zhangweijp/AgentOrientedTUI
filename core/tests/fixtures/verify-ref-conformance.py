@@ -272,7 +272,7 @@ def evaluate_slot_case(fixture: dict, case: dict) -> dict:
     refs_by_key = {(r["viewId"], r["viewInstanceId"], r["id"]): r for r in fixture["refs"]}
     visible = fixture["visibleRefs"]
     recv_inst = case["receiverViewInstanceId"]
-    schema = case["schema"]
+    schema = {"additionalProperties": False, **case["schema"]}
     props = schema.get("properties", {})
     addl = schema.get("additionalProperties") if isinstance(schema.get("additionalProperties"), dict) else None
 
@@ -306,7 +306,7 @@ def evaluate_slot_case(fixture: dict, case: dict) -> dict:
 
         p = parsed["path"]
         is_array_elem = len(p) == 1 and isinstance(p[0], int) and not isinstance(p[0], bool)
-        eff_type = ref_desc["refType"] if (len(p) == 0 or (ref_desc.get("array") is True and is_array_elem)) else None
+        eff_type = ref_desc.get("refType") if not p else ref_desc.get("itemType") if is_array_elem else None
         if expected_kind is not None and eff_type != expected_kind:
             return None, {"status": "rejected", "code": "REF_TYPE_MISMATCH", "path": slot_path}
 
@@ -322,9 +322,6 @@ def evaluate_slot_case(fixture: dict, case: dict) -> dict:
                     return None, {"status": "rejected", "code": "REF_TARGET_UNSUPPORTED", "path": slot_path}
                 cur = cur[seg]
 
-        lane = 0 if owner["viewInstanceId"] == recv_inst else 1
-        if not ref_desc["continuity"][lane]:
-            return None, {"status": "rejected", "code": "REF_NOT_VISIBLE", "path": slot_path}
         used_slots.append(slot_path)
         return cur, None
 
@@ -375,6 +372,15 @@ def main():
         actual = parse_ref_address(v["input"])
         assert actual == v["expected"], f"Python parse_ref_address failed on {v['name']}: got {actual!r}, expected {v['expected']!r}"
 
+    root_address_sizes = ((4095, True), (4096, True), (4097, False))
+    prefix = "$ref.files.File."
+    for size, accepted in root_address_sizes:
+        ref_id = "r" * (size - len(prefix))
+        address = prefix + ref_id
+        assert len(address.encode("utf-8")) == size
+        expected = {"appId": "files", "viewId": "File", "refId": ref_id, "path": []} if accepted else None
+        assert parse_ref_address(address) == expected, f"Python parse_ref_address failed on a {size}-byte ASCII root address"
+
     for v in suite["formatRefPath"]:
         actual = format_ref_path(v["path"])
         assert actual == v["expected"], f"Python format_ref_path failed on {v['name']}: got {actual!r}, expected {v['expected']!r}"
@@ -409,7 +415,7 @@ def main():
         "runner": "python",
         "pythonVersion": sys.version.split()[0],
         "counts": {
-            "parseRefAddress": len(suite["parseRefAddress"]),
+            "parseRefAddress": len(suite["parseRefAddress"]) + len(root_address_sizes),
             "formatRefPath": len(suite["formatRefPath"]),
             "literalEscaping": len(suite["literalEscaping"]),
             "slotResolution": len(suite["slotResolution"]["cases"]),

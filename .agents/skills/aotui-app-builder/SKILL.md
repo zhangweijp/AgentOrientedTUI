@@ -11,27 +11,27 @@ Import `createApp`, `createView`, and `defineViewType` from the TypeScript SDK r
 
 ## Declare the type and provide page context
 
-Use `defineViewType<Context>()({ name, multiplicity, tools })` to declare each tool's description, optional business Schema, and `execute({ input, context })` in one place. Use `defineViewType({ name, multiplicity })` for a type without tools. Choose `single` for one page per App or `multiple` for concurrently open pages of the same type. List the descriptors in the App factory's `viewTypes`. Alternatively supply a synchronous `(launchConfig) => declarations` function evaluated once per running instance. The second argument of `initialize(app, viewTypes)` is the frozen canonical declaration collection for that instance; use its descriptors when creating pages. In a managed Node Worker, omitted config stays undefined and explicit empty config stays an object, with captured settings deeply frozen. Require explicit page placement when a default region is optional or may be undefined.
+Inside `initialize(app)`, declare all ViewTypes and register them once with `app.defineViewTypes([...])`. Use `defineViewType({ name, multiplicity, tools })` for ordinary tools. Use `defineViewType<Context>()({...})` when each page needs frozen execution data. A `single` type has at most one open page. A `multiple` type allows several open pages with the same Tool Schema. Use `app.launchConfig` for Host-provided JSON configuration.
 
-Each page with tools supplies its own `context`. It can contain page state, setters, or App services. Keep a stable pure `createView(type, { region })` handle. Call `app.publish(() => [handle.frame({ body, refs, context }), ...])` with all open pages. Use `bindingKey` when a mounted page switches business target; declare close behavior on the ViewType with `onClose: { execute({ context }) { ... } }`. Use the optional synchronous `enabled(context)` to decide availability for each page. Multi-instance tool calls require the receiving page's XML `view_id`. Single-instance tool calls omit that field. The handler receives business fields and the selected page context.
+Keep the `createView(type)` handle for the same opening as its content changes. If the type declares Context, every ordinary frame for it supplies `context` as JSON, such as a file name and version. Commit copies and deeply freezes it for `enabled(context)`, `execute({ input, context })` and optional `onClose.execute({ context })`. Keep live services and setters in the App instance's closure. With ordinary declarations, use zero-argument `enabled()` and omit `context` from the frame. Multi-instance tool calls require the receiving page's XML `view_id`. For a single-instance Tool, the framework selects the original page. The handler receives business fields separately from the frozen Context.
 
-Use Root to explain the App's workflow. The model request carries available operations and their schemas. [Runnable Work Items App](../../../sdk/tests/fixtures/work-items-plain.ts)
+Use Root to explain the App's workflow. The model request carries available operations and their schemas. [Runnable Files App](../../../sdk/examples/files/author-plain.ts)
 
 ## App metadata and result records
 
-Pass `app_name` to `createApp` and set the same value in `package.json` at `aotui.app_name`. Put optional `whatItIs` and `whenToUse` in the `aotui` object. `version`, `description`, `main`, and `types` are top-level package fields. After building, run the SDK's `generate-aoapp <app-dir>` command to write the static manifest. Runtime checks the loaded factory against that manifest. The Desktop opens an installation by `installation_id`. Runtime returns the running `app_id` and binds interactions to the actual instance.
+Pass `app_name` to `createApp` and set the same value in `package.json` at `aotui.app_name`. Put optional `whatItIs` and `whenToUse` in the `aotui` object. `version`, `description`, `main`, and `types` are top-level package fields. After building, run the SDK's `generate-aoapp <app-dir>` command to write the static manifest. Runtime checks the loaded factory against that manifest. The Desktop opens an installation by `installationId`. Runtime returns the `appId` and `instanceId` for that running instance.
 
-ToolResult is discriminated by success. A successful short receipt has success:true and optional JSON object data, without error/effects. A failure requires a plain JSON error record containing code and message, with optional JSON context and short recovery data. Record known recovery details in the receipt. Do not return Error instances, stack/cause, functions or undefined. An unknown outcome is not permission to replay a business command. The current View remains the source of business data, separate from the receipt.
+Return a short `ToolResult`. Success uses `success: true` and optional JSON object data. Failure uses `success: false` with a plain JSON error record containing `code` and `message`, optionally JSON context and recovery data. Keep the current business data on the View. If an outcome is unknown, check the original operation and current business state before retrying.
 
-For the standard native Tool adapter choose ASCII letters, digits and underscores for Tool/ViewType names. The adapter normally publishes `app_id-toolName` and qualifies it with the ViewType when the same tool name appears on multiple observed ViewTypes or the short alias is reserved by Desktop. Keep the resulting alias within 64 characters. The current Tools array supplies callable names.
+For the standard native Tool adapter choose ASCII letters, digits and underscores for Tool and ViewType names. Include a letter in each ViewType name. The model alias is always `appId-viewType-toolName`. Keep the alias within 64 characters and use the callable names from the current Tools array.
 
 ## Select published objects through Ref
 
-For a business object already published as a Ref, show a meaningful description and its typed local Ref marker. The model passes `$ref.app_id.view_id.local_ref`. Copy the first two parts from the publishing page XML. App handlers can use business IDs carried inside the published data. Runtime resolves against the invocation's adopted Observation; the handler receives recursively readonly business values. IDs can remain inside App state and Ref payloads.
+For a business object published as a Ref, show a meaningful label and its local Ref marker. The model passes `$ref.app_id.view_id.local_ref`, using the App and View IDs from the publishing page XML. Core resolves against the adopted Turn's original Snapshot. The handler receives deeply readonly business parameters. IDs can remain inside App state and Ref payloads.
 
-Publish every Ref with its scope and value schema. Use `private` for the owning page, `protected` for pages in the same App instance, or `public` to also allow Tools in other Apps presented in the same model request to select the value. Use `ref('current', value, { scope: 'protected', refType: 'Note', schema: Note })` or `arrayRef('notes', values, { scope: 'protected', itemType: 'Note', schema: Type.Array(Note) })`. Declare an array once and use its element markers to label individual selections.
+Publish every Ref with its scope and value schema. Use `private` for the owning page, `protected` for pages in the same App instance, or `public` for authorized cross-App use in the Turn. Use `ref('current', value, { scope: 'protected', refType: 'Note', schema: Note })` or `arrayRef('notes', values, { scope: 'protected', refType: 'NotebookNotes', itemType: 'Note', schema: Type.Array(Note) })`. `refType` labels the root value. `itemType` independently labels array elements. Declare an array once and use its element markers to label individual selections.
 
-The whole-collection marker can read `[Notes](protected notes: Note[])` and an element marker can read `[Draft](notes[0])`. In App `journal`, View `notes_view`, the element address is `$ref.journal.notes_view.notes[0]`. Ref IDs use an identifier. For an object key containing a dot, use a JSON-quoted member after the Ref ID, such as `$ref.journal.notes_view.current["file.name"]`. Ordinary named business fields accept a literal or a full Ref address. Add one leading `$` when a literal argument or direct array element starts with one or more dollar signs followed by `ref.`. Send literal `$ref.x` as `$$ref.x` and literal `$$ref.x` as `$$$ref.x`. Other leading dollar signs, nested JSON, and text containing `$ref.` in the middle are ordinary data. Use `refParam` only where the app requires a published source.
+Use `formatRef('Notes', notes)` for the collection marker and `formatRef('Draft', notes, 0)` for the element marker `[Draft](notes[0])`. In App `journal`, View `notes_view`, the full address is `$ref.journal.notes_view.notes[0]`. For an object key containing a dot, use a JSON-quoted member after the Ref ID, such as `$ref.journal.notes_view.current["file.name"]`. Ordinary named business fields accept a literal or a full Ref address. Add one leading `$` when a literal argument or direct array element starts with one or more dollar signs followed by `ref.`. Send literal `$ref.x` as `$$ref.x` and literal `$$ref.x` as `$$$ref.x`. Other leading dollar signs, nested JSON, and text containing `$ref.` in the middle are ordinary data. Use `refParam` where the App requires a published source.
 
 For an ordinary string parameter, the Agent can select a granted field such as `$ref.journal.notes_view.notes[0].title`. Object keys use dot notation or JSON-quoted brackets, and array indices use numbers. A `refParam` parameter requires a whole published Ref or a declared ArrayRef element with its nominal label. Host policy can restrict each visible Ref to particular receiving mounts. The Agent can inspect the declared schema of any visible Ref and directly read a visible public value through `system-inspect_ref`.
 
@@ -41,21 +41,26 @@ import { defineViewType, refParam } from '@aotui/sdk';
 
 const Note = Type.Object({ id: Type.String(), title: Type.String() });
 type Note = Type.Static<typeof Note>;
-type NotesContext = { inspect(selected: readonly Note[], whole?: readonly Note[], message?: string): void };
-export const Notes = defineViewType<NotesContext>()({ name: 'Notes', multiplicity: 'single', region: 'dynamic', tools: {
-  inspect: {
-    description: 'Inspect selected Notes; read Notes View.',
-    inputSchema: Type.Object({
-      selected: Type.Array(refParam('Note', Note), { maxItems: 50 }),
-      whole: Type.Optional(refParam('Note', Type.Array(Note))),
-      message: Type.Optional(Type.String()),
-    }, { additionalProperties: false }),
-    execute({ input, context }) {
-      context.inspect(input.selected, input.whole, input.message);
-      return { success: true };
+type NotesContext = { notebookId: string };
+
+export function defineNotes(
+  inspect: (notebookId: string, selected: readonly Note[], whole?: readonly Note[], message?: string) => void,
+) {
+  return defineViewType<NotesContext>()({ name: 'Notes', id: 'notes_view', multiplicity: 'single', tools: {
+    inspect: {
+      description: 'Inspect selected notes and read the Notes View.',
+      inputSchema: Type.Object({
+        selected: Type.Array(refParam('Note', Note), { maxItems: 50 }),
+        whole: Type.Optional(refParam('NotebookNotes', Type.Array(Note))),
+        message: Type.Optional(Type.String()),
+      }, { additionalProperties: false }),
+      execute({ input, context }) {
+        inspect(context.notebookId, input.selected, input.whole, input.message);
+        return { success: true };
+      },
     },
-  },
-} });
+  } });
+}
 // App journal and View notes_view. Model input:
 // { selected: ['$ref.journal.notes_view.notes[1]', '$ref.journal.notes_view.notes[0]'], whole: '$ref.journal.notes_view.notes' }
 // selected is an ordered readonly array of Note objects.
@@ -63,8 +68,8 @@ export const Notes = defineViewType<NotesContext>()({ name: 'Notes', multiplicit
 ```
 
 - `refParam(type, ObjectSchema)` selects one object, including a natural ArrayRef element.
-- `refParam(type, Type.Array(ObjectSchema))` selects one complete list Ref; its model input is one string.
-- `Type.Array(refParam(...))` selects several complete Ref names; its model input is an array of strings. Order and duplicates remain; [] is a provided empty selection.
+- `refParam(type, Type.Array(ObjectSchema))` selects a complete list whose root `refType` matches. Its model input is one string.
+- `Type.Array(refParam(...))` takes an array of complete Ref or element addresses. Order and duplicates remain. `[]` is a supplied empty selection.
 - `Type.Optional(...)` leaves omitted fields absent. An explicit Ref input must be a valid address string even when the selected JSON value is null.
 
 Multiple, optional and selection fields compose at the Tool parameter root. A Ref may select any supported JSON value, including a scalar, null, a nested object, or an array. The target schema validates the selected value after dereferencing. The complete invocation shares one parameter budget. [Schema compiler](../../../core/src/tool/tool-parameters.ts)
@@ -75,13 +80,13 @@ The App still checks that resolved objects exist, belong to the intended current
 
 ## Views and instructions
 
-A View is an independent Agent work page. Choose `static` for stable guidance and `dynamic` for changing work. Use ASCII letters, digits and underscores in `view_type`, with at least one letter. A single ViewType can override its ID with `id`. For a multiple ViewType, the framework assigns `<prefix>_<n>` using the type name or the supplied `idPrefix`. Keep View handles stable as data changes. Supply raw Markdown `body` to the page's frame.
+A View is an independent Agent work page. For fixed guidance use `defineViewType({ name, id, staticText })` and call `handle.frame()` without arguments. For current work use an ordinary ViewType and supply raw Markdown `body` in each frame. A `single` page takes its declared `id` or type name, including across separate openings. `multiple` pages get fresh `<prefix>_<n>` IDs using the type name or the supplied `idPrefix`. Use a new handle to represent a new opening.
 
 When an open receipt needs a routing ID, use the successful `PublishResult.viewId(handle)`. For the current healthy local frame use `app.readViewId(handle)`.
 
 Submit the raw Markdown body. The Runtime message boundary encodes XML text once, including CR/CRLF, and Host preview decodes it once. Use Markdown code fences for exact file, patch and log text. [SDK View API](../../../sdk/README.md)
 
-Keep Root instructions in English unless the application requires another language. Explain:
+Keep Root instructions in English unless the application requires another language. Cover the following points.
 
 - What the application does and the normal workflow.
 - Which ViewTypes are currently relevant and which Tools apply to each.
@@ -90,15 +95,15 @@ Keep Root instructions in English unless the application requires another langua
 
 Keep the Schema, handler, rendered references and recovery guidance in agreement. Do not hide IDs in text while still requiring them as model inputs. Keep business data in View instead of duplicating its current contents in a receipt.
 
-## Submission, observation and checks
+## Commit, sampling, and verification
 
-Use `app.publish(builder)` for the current App state, including after a business write or a View close. Supply every open View's Frame in the synchronous builder. Check the structured result. An invalid ordinary frame retains prior identities for diagnosis and pauses new dispatch until a valid frame is accepted. Preserve a successful write receipt if projection preparation fails. Repair the projection from current App state.
+Use `app.publish(builder)` for every open View's Frame after an App state change. The builder is synchronous. Require a healthy first Commit and check every `PublishResult`. A failed Commit leaves the original opening identities intact and makes the next sample report the projection fault. An adopted Turn retains its original data and grants. Preserve a successful write result when its projection fails and repair the projection from actual App state.
 
-Use `app.publish(builder, { mode: 'candidate' })` for a tentative open. A candidate is unavailable while locally degraded. Update the App's own navigation only after the candidate is accepted. On a capacity rejection, retain the previous projection and tell the Agent which page it can close to make space.
+For a tentative open or close, calculate the proposed navigation locally, publish its complete Frame, and update the App's navigation when Commit succeeds. On `SNAPSHOT_CAPACITY`, use the App's existing navigation and a valid complete Frame to recover, or explain which page size or content needs to change.
 
-Read the fixed `projectionLimits` from the App author context when choosing initial content or an App page size. The frozen values describe the full installed App projection. Use preparation results for actual capacity decisions. The Host budgets the assembled model input and output separately.
+Use `PublishResult` for projection size failures. The default logical byte bound is 8 MiB of UTF-8 JSON for the complete frame and local Context. The Host budgets its assembled model input and output separately.
 
-Trusted Hosts prepare candidates and adopt the complete request with `desktop.adoptTurn`. Call the resulting turn with the observation and tool IDs, the business `input`, and a separate `viewId` only for a multi-instance tool. Adopting a new turn revokes old calling eligibility. Publication and diagnostic preview leave adoption to the Host. The Runtime owns observation, invocation and Ref resolution for each actual App instance.
+Trusted Hosts sample with `observe()` and give `desktop.adoptTurn` the actual page, Tool, Ref and close selections. Calls use the adopted Turn, the target App ID, a Tool ID and a per-App `invocationId`, plus a receiving `viewId` for a multiple Tool. The Host releases every unadopted sample. Use `preview()` when only the pages are needed. [Runtime integration](../../../runtime/README.md)
 
 Verify first/last matching View activation, disabled/re-enabled Tools, correct and invalid Ref selections, optional absence, ordering and duplicates, business membership checks, updated View state and final resource release. Test through the matching actual SDK/Runtime packages; visibility or matching version strings alone do not prove compatibility.
 

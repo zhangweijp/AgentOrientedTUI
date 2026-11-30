@@ -1,6 +1,8 @@
-import { describe, expect, it, vi } from 'vitest';
-import { captureViewBindings, captureViewTypes } from '../../../sdk/src/tools/view-type-tool.js';
-import { PlanDetailType, PlanListType } from '../src/tui/planning-tools.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as producer from '@aotui/core/producer';
+import { createApp, createView } from '@aotui/sdk';
+import { bindAuthor } from '../../../sdk/tests/fixtures/static-tool-cases.mjs';
+import { definePlanningViews } from '../src/tui/planning-tools.js';
 import type { Plan } from '../src/types.js';
 
 const plan = (id: string, phaseId: string, taskId: string): Plan => ({
@@ -14,40 +16,77 @@ const plan = (id: string, phaseId: string, taskId: string): Plan => ({
     }],
 });
 
-const pageTools = (type: typeof PlanListType | typeof PlanDetailType, context: object) =>
-    Object.fromEntries(captureViewBindings(captureViewTypes([type]).values().next().value!, 'plan', context).map(tool => [tool.name, tool]));
+type PlanningActions = Parameters<typeof definePlanningViews>[0];
+type FixtureActions = Partial<PlanningActions> & { activePlan?: Plan | null; plans?: Plan[]; detailPlanId?: string };
+const closeFixtures: Array<() => Promise<void>> = [];
+afterEach(async () => { for (const close of closeFixtures.splice(0)) await close(); });
+
+async function pageTools(kind: 'list' | 'detail', { activePlan, plans, detailPlanId, ...actions }: FixtureActions) {
+    const run = bindAuthor(producer, { appId: 'planning_app' });
+    closeFixtures.push(run.close);
+    const app = createApp({
+        app_name: 'planning_app',
+        initialize(author) {
+            const { PlanListType, PlanDetailType } = definePlanningViews({
+                getPlans: () => plans ?? [],
+                getActivePlan: id => activePlan?.id === id ? activePlan : null,
+                ...actions,
+            } as PlanningActions);
+            author.defineViewTypes([PlanListType, PlanDetailType]);
+            const list = createView(PlanListType);
+            const detail = createView(PlanDetailType);
+            const published = author.publish(() => kind === 'list'
+                ? [list.frame({ body: 'Plan List', context: { activePlanId: activePlan?.id ?? null } })]
+                : [detail.frame({ body: 'Plan Detail', context: { planId: detailPlanId ?? activePlan!.id } })]);
+            expect(published.ok).toBe(true);
+        },
+    });
+    await app.initialize(run.context);
+    const published = run.projection.nextPublication();
+    if (!('draft' in published)) throw new Error(published.failure.issue.message);
+    const [view] = published.draft.views;
+    return Object.fromEntries(Object.values(published.draft.tools).map(tool => [tool.name, {
+        async execute(input: Readonly<Record<string, unknown>>) {
+            const receipt = await run.registry.invokeTypeTool(tool, { viewId: view.id, viewInstanceId: view.viewInstanceId }, input);
+            if (receipt.status !== 'completed') throw new Error(JSON.stringify(receipt));
+            return receipt.result;
+        },
+    }]));
+}
 
 describe('planning app type-level tool handlers', () => {
     it('passes the sampled plan ID to live operations after the selection changes', async () => {
         const activePlan = plan('plan-a', 'phase-a', 'task-a');
         let selected = activePlan.id;
-        const closePlan = vi.fn(async (id: string) => id === selected);
-        const addPhase = vi.fn(async (id: string) => id === selected ? 'new-phase' : null);
-        const list = pageTools(PlanListType, { activePlan, closePlan });
-        const detail = pageTools(PlanDetailType, { activePlan, addPhase });
+        const closePlan = vi.fn(async (id: string) => id === selected ? {} : null);
+        const getActivePlan = vi.fn((id: string) => id === selected ? activePlan : null);
+        const addPhase = vi.fn(async () => ({}));
+        const list = await pageTools('list', { activePlan, closePlan });
+        const detail = await pageTools('detail', { activePlan, addPhase, getActivePlan });
         selected = 'plan-b';
 
         expect(await list.close_plan.execute({})).toMatchObject({ success: false, error: { code: 'PLAN_NOT_ACTIVE' } });
         expect(closePlan).toHaveBeenCalledWith('plan-a');
         expect(await detail.add_phase.execute({ plan: activePlan, title: 'Next' })).toMatchObject({ success: false });
-        expect(addPhase).toHaveBeenCalledWith('plan-a', 'Next', undefined, []);
+        expect(getActivePlan).toHaveBeenCalledWith('plan-a');
+        expect(addPhase).not.toHaveBeenCalled();
     });
 
     it('rejects stale PlanDetail calls after the active plan changes', async () => {
         const activePlan = plan('plan-b', 'phase-b', 'task-b');
         const previousPlan = plan('plan-a', 'phase-a', 'task-a');
-        const addPhase = vi.fn(async () => 'phase-new');
-        const deletePhase = vi.fn(async () => true);
+        const addPhase = vi.fn(async () => ({}));
+        const deletePhase = vi.fn(async () => ({}));
         const completeTask = vi.fn(async () => null);
         const completePhase = vi.fn(async () => null);
-        const tools = pageTools(PlanDetailType, {
+        const tools = await pageTools('detail', {
             activePlan,
             addPhase,
             deletePhase,
             completePhase,
-            addTask: vi.fn(async () => 'task-new'),
-            updateTask: vi.fn(async () => true),
-            deleteTask: vi.fn(async () => true),
+            addTask: vi.fn(async () => ({})),
+            updateTask: vi.fn(async () => ({})),
+            deleteTask: vi.fn(async () => ({})),
             completeTask,
         });
 
@@ -69,15 +108,15 @@ describe('planning app type-level tool handlers', () => {
     it('accepts a resolved current Phase and rejects objects belonging to another Plan', async () => {
         const activePlan = plan('plan-b', 'phase-b', 'task-b');
         const otherPlan = plan('plan-a', 'phase-a', 'task-a');
-        const addTask = vi.fn(async () => 'task-new');
-        const deleteTask = vi.fn(async () => true);
-        const tools = pageTools(PlanDetailType, {
+        const addTask = vi.fn(async () => ({}));
+        const deleteTask = vi.fn(async () => ({}));
+        const tools = await pageTools('detail', {
             activePlan,
-            addPhase: vi.fn(async () => 'phase-new'),
-            deletePhase: vi.fn(async () => true),
+            addPhase: vi.fn(async () => ({})),
+            deletePhase: vi.fn(async () => ({})),
             completePhase: vi.fn(async () => null),
             addTask,
-            updateTask: vi.fn(async () => true),
+            updateTask: vi.fn(async () => ({})),
             deleteTask,
             completeTask: vi.fn(async () => null),
         });
@@ -99,13 +138,13 @@ describe('planning app type-level tool handlers', () => {
         const currentPlan = plan('current', 'phase', 'task');
         const hiddenCompletedPlan = plan('completed-plan', 'completed-phase', 'completed-task');
         hiddenCompletedPlan.phases[0]!.status = 'completed';
-        const tools = pageTools(PlanListType, {
+        const tools = await pageTools('list', {
             plans: [currentPlan, hiddenCompletedPlan],
             activePlan: null,
             createPlan: vi.fn(async () => ({ planId: 'new', selectionSaved: true })),
-            updatePlan: vi.fn(async () => true),
+            updatePlan: vi.fn(async () => ({})),
             deletePlan,
-            openPlan: vi.fn(async () => true),
+            openPlan: vi.fn(async () => ({ success: true as const })),
             closePlan: vi.fn(),
         });
 
@@ -122,15 +161,16 @@ describe('planning app type-level tool handlers', () => {
 
     it('rejects a resolved child object after the active Plan has been closed', async () => {
         const previousPlan = plan('previous', 'phase', 'task');
-        const addTask = vi.fn(async () => 'new-task');
-        const tools = pageTools(PlanDetailType, {
+        const addTask = vi.fn(async () => ({}));
+        const tools = await pageTools('detail', {
             activePlan: null,
+            detailPlanId: previousPlan.id,
             addPhase: vi.fn(async () => 'new-phase'),
-            deletePhase: vi.fn(async () => true),
+            deletePhase: vi.fn(async () => ({})),
             completePhase: vi.fn(async () => null),
             addTask,
-            updateTask: vi.fn(async () => true),
-            deleteTask: vi.fn(async () => true),
+            updateTask: vi.fn(async () => ({})),
+            deleteTask: vi.fn(async () => ({})),
             completeTask: vi.fn(async () => null),
         });
         const result = await tools.add_task.execute({ phase: previousPlan.phases[0]!, title: 'Must not be added' });
@@ -141,7 +181,7 @@ describe('planning app type-level tool handlers', () => {
     it('keeps the successful completion receipt when the saved state could not be projected', async () => {
         const activePlan = plan('current', 'phase', 'task');
         const projectionWarning = 'The completion was saved. The Planning pages could not be refreshed.';
-        const tools = pageTools(PlanDetailType, {
+        const tools = await pageTools('detail', {
             activePlan,
             completePhase: async () => ({ title: 'Phase phase', phaseChanged: false, tasksCompleted: 1, projectionWarning }),
             completeTask: async () => ({ projectionWarning }),
@@ -156,13 +196,13 @@ describe('planning app type-level tool handlers', () => {
 
     it('creates a plan with optional initial tasks', async () => {
         const createPlan = vi.fn(async () => ({ planId: 'new-plan', selectionSaved: true }));
-        const tools = pageTools(PlanListType, {
+        const tools = await pageTools('list', {
             plans: [],
             activePlan: null,
             createPlan,
-            updatePlan: vi.fn(async () => true),
+            updatePlan: vi.fn(async () => ({})),
             deletePlan: vi.fn(async () => ({ deleted: true, selectionCleared: true })),
-            openPlan: vi.fn(async () => true),
+            openPlan: vi.fn(async () => ({ success: true as const })),
             closePlan: vi.fn(),
         });
 
@@ -180,11 +220,11 @@ describe('planning app type-level tool handlers', () => {
 
     it('reports step-wise honest receipts when plan creation/deletion succeeds on disk but selection save/clear fails', async () => {
         const target = plan('target-plan', 'phase-1', 'task-1');
-        const tools = pageTools(PlanListType, {
+        const tools = await pageTools('list', {
             plans: [target],
             activePlan: target,
-            createPlan: async () => ({ planId: 'plan-created-1', selectionSaved: false, selectionError: 'Database busy' }),
-            updatePlan: async () => true,
+            createPlan: async () => ({ planId: 'plan-created-1', selectionSaved: false, selectionOpened: true, selectionError: 'Database busy' }),
+            updatePlan: async () => ({}),
             deletePlan: async () => ({ deleted: true, selectionCleared: false, selectionError: 'Database busy' }),
             openPlan: async () => { throw new Error('Database busy during open'); },
             closePlan: async () => { throw new Error('Database busy during close'); },
@@ -199,7 +239,11 @@ describe('planning app type-level tool handlers', () => {
                 selectionSaved: false,
             },
         });
-        expect((createReceipt as { data: { selectionWarning: string } }).data.selectionWarning).toContain('Do not re-create');
+        expect(createReceipt).toMatchObject({ data: {
+            selectionOpened: true,
+            selectionWarning: expect.stringContaining('Database busy'),
+            message: expect.stringContaining('Do not re-create'),
+        } });
 
         const deleteReceipt = await tools.delete_plan.execute({ plan: target });
         expect(deleteReceipt).toMatchObject({
@@ -222,7 +266,7 @@ describe('planning app type-level tool handlers', () => {
     it('surfaces PLANNING_DB_BUSY instead of throwing or overwriting error codes', async () => {
         const target = plan('target-plan', 'phase-1', 'task-1');
         const busyError = () => Object.assign(new Error('Planning database is currently in use'), { code: 'PLANNING_DB_BUSY' });
-        const listTools = pageTools(PlanListType, {
+        const listTools = await pageTools('list', {
             plans: [target],
             activePlan: target,
             createPlan: async () => { throw busyError(); },
@@ -231,7 +275,7 @@ describe('planning app type-level tool handlers', () => {
             openPlan: async () => { throw busyError(); },
             closePlan: async () => { throw busyError(); },
         });
-        const detailTools = pageTools(PlanDetailType, {
+        const detailTools = await pageTools('detail', {
             activePlan: target,
             addPhase: async () => { throw busyError(); },
             deletePhase: async () => { throw busyError(); },

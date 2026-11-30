@@ -1,133 +1,132 @@
-import { DEFAULT_PROJECTION_LIMITS } from '@aotui/core';
-import type { MinimalViewType } from '@aotui/core/producer';
+import { checkWireJson, SnapshotDataError, type AppID, type Issue, type JsonObject, type JsonValue, type ToolDescriptor, type ViewSnapshot } from '@aotui/core';
 import { performance } from 'node:perf_hooks';
-import {
-    createHostedAppInteraction, createSnapshotCore, hostedObservationNamespace,
-} from '@aotui/core/host';
-import type { SnapshotDraftEnvelope } from '@aotui/core/host';
-import type { InstanceInteraction, AppInteractionPolicy } from '@aotui/core';
-import type { CommitResult, PreparedSnapshotFailure, SnapshotIssueCode, SnapshotIssue, ProjectionLimits } from '@aotui/core';
+import { captureSnapshotDraftEnvelope, createHostedAppInteraction, createSnapshotCore,
+    type AppInteractionPolicy, type CommitResult, type SnapshotDraftEnvelope } from '@aotui/core/host';
+import { captureViewTypes, type PreparedAppSnapshotDraft } from '@aotui/core/producer';
+import { exact, invocationObject, text, EXECUTION_MESSAGE_LIMITS } from '../worker-message-capture.js';
+import type { ExecutionViewType } from '../../spi/runtime/execution-backend.js';
 
-export type SnapshotAcceptance = CommitResult & Readonly<{ healthChanged: boolean }>;
-type HostedInteractionOptions = Parameters<typeof createHostedAppInteraction>[1];
-type ReceiverInteractionOptions = Pick<HostedInteractionOptions, 'observationLimits' | 'refreshProjection' | 'canExposeTools' | 'limits'> & (
-    { execution: NonNullable<HostedInteractionOptions['execution']>; sampleProjection?: never } |
-    { sampleProjection: NonNullable<HostedInteractionOptions['sampleProjection']>; execution?: never }
-);
-
+type HostOptions = Parameters<typeof createHostedAppInteraction>[1];
+type SampleProjection = NonNullable<HostOptions['sampleProjection']>;
+const version: PreparedAppSnapshotDraft['schemaVersion'] = 10;
 const monotonicNow = () => Math.floor(performance.timeOrigin + performance.now());
 
-/** Owns one App instance's committed source and its observations and calls. */
+function invalid(path: string, message: string): never {
+    throw new SnapshotDataError('SNAPSHOT_INVALID', path, message);
+}
+function record(value: unknown, fields: readonly string[], path: string, optional: readonly string[] = []): JsonObject {
+    if (!invocationObject(value) || !exact(value, fields, optional)) invalid(path, 'Unexpected frame shape');
+    return value;
+}
+function array(value: JsonValue | undefined, path: string): readonly JsonValue[] {
+    if (!Array.isArray(value)) invalid(path, 'Expected an array');
+    return value;
+}
+function requiredText(value: JsonValue | undefined, path: string): string {
+    if (!text(value)) invalid(path, 'Expected a non-empty string');
+    return value;
+}
+
+function frameData(raw: unknown, types: ReadonlyMap<string, ExecutionViewType>, appId: AppID) {
+    checkWireJson(raw, EXECUTION_MESSAGE_LIMITS);
+    const frame = record(raw, ['sourceEpoch', 'views', 'refs'], '$.frame');
+    const { sourceEpoch } = frame;
+    if (typeof sourceEpoch !== 'number' || !Number.isSafeInteger(sourceEpoch) || sourceEpoch < 1)
+        invalid('$.frame.sourceEpoch', 'Expected a positive commit epoch');
+    const tools: Record<string, ToolDescriptor> = Object.create(null);
+    const views = array(frame.views, '$.frame.views').map((value, index): ViewSnapshot => {
+        const path = '$.frame.views[' + index + ']';
+        const base = ['id', 'type', 'viewInstanceId'];
+        const fields = record(value, base, path, ['name', 'body', 'tools', 'canClose']);
+        const id = requiredText(fields.id, path + '.id');
+        const type = requiredText(fields.type, path + '.type');
+        const viewInstanceId = requiredText(fields.viewInstanceId, path + '.viewInstanceId');
+        const declaration = types.get(type);
+        if (!declaration) invalid(path + '.type', 'Unknown sealed ViewType');
+        const opening = { id, type, viewInstanceId };
+        if ('staticText' in declaration) {
+            if (!exact(fields, base)) invalid(path, 'A static View carries only its opening identity');
+            return { ...opening, name: id, body: declaration.staticText, static: true, toolIds: [], canClose: false };
+        }
+        const { name, body, canClose } = record(value, [...base, 'name', 'body', 'tools', 'canClose'], path);
+        if (typeof name !== 'string' || typeof body !== 'string' || typeof canClose !== 'boolean')
+            invalid(path, 'Expected name, Markdown body and close capability');
+        const toolIds = array(fields.tools, path + '.tools').map(name => {
+            const shared = declaration.tools.find(tool => tool.name === name);
+            if (!shared) invalid(path + '.tools', 'An enabled Tool must belong to the sealed ViewType');
+            const toolId = JSON.stringify([appId, type, shared.name]);
+            if (!Object.hasOwn(tools, toolId)) tools[toolId] = { id: toolId, viewType: type, name: shared.name,
+                description: shared.description, multiplicity: declaration.multiplicity, inputSchema: shared.inputSchema as JsonObject };
+            return toolId;
+        });
+        return { ...opening, name, body, toolIds, canClose };
+    });
+    const openings = new Map(views.map(view => [view.id, view]));
+    const refs: Record<string, unknown> = Object.create(null);
+    for (const [index, rawRef] of array(frame.refs, '$.frame.refs').entries()) {
+        const path = '$.frame.refs[' + index + ']';
+        const { viewId, id, scope, refType, itemType, valueSchema, value } =
+            record(rawRef, ['viewId', 'id', 'scope', 'valueSchema', 'value'], path, ['refType', 'itemType']);
+        const owner = typeof viewId === 'string' ? openings.get(viewId) : undefined;
+        if (!owner || owner.static) invalid(path + '.viewId', 'A Ref requires an ordinary View in the complete frame');
+        const key = JSON.stringify([viewId, owner.viewInstanceId, id]);
+        if (Object.hasOwn(refs, key)) invalid(path + '.id', 'Duplicate Ref in App frame');
+        refs[key] = { id, ownerViewId: viewId, ownerViewInstanceId: owner.viewInstanceId, scope, valueSchema,
+            ...(refType === undefined ? {} : { refType }), ...(itemType === undefined ? {} : { itemType }),
+            target: { kind: 'snapshot-value', payload: value } };
+    }
+    return { sourceEpoch, views, refs, tools };
+}
+
+/** Accepts only correlated replies supplied by the execution owner. */
 export class SemanticSnapshotReceiver {
     private readonly core: ReturnType<typeof createSnapshotCore>;
-    private interactions?: InstanceInteraction;
-    private control?: ReturnType<typeof createHostedAppInteraction>['control'];
-    private interactionsClosed = false;
-    private stopped = false;
-    private completion?: Promise<void>;
+    private types?: ReadonlyMap<string, ExecutionViewType>;
+    private attached = false;
 
-    constructor(readonly appId: string, readonly instanceId: string, private readonly now: () => number = monotonicNow, projectionLimits: ProjectionLimits = DEFAULT_PROJECTION_LIMITS) {
-        this.core = createSnapshotCore({ appId, instanceId, now, ...(projectionLimits ? { projectionLimits } : {}) });
+    constructor(private readonly appId: AppID, private readonly instanceId: string, private readonly now = monotonicNow) {
+        this.core = createSnapshotCore({ appId, instanceId, now });
     }
 
-    interaction(policy: AppInteractionPolicy, options: ReceiverInteractionOptions): InstanceInteraction {
-        if (this.interactionsClosed || this.stopped) throw new Error('App interaction is unavailable');
-        if (this.interactions) return this.interactions;
-        const owned = createHostedAppInteraction(this.core.store, {
-            appId: this.appId, instanceId: this.instanceId, namespace: hostedObservationNamespace(this.instanceId), now: this.now, policy,
-            ...options,
+    interaction(policy: AppInteractionPolicy, sampleProjection: SampleProjection, canExposeTools: boolean) {
+        if (this.attached) throw new Error('The App already owns an interaction source.');
+        const hosted = createHostedAppInteraction(this.core.store, {
+            appId: this.appId, instanceId: this.instanceId, now: this.now, policy, sampleProjection, canExposeTools: () => canExposeTools,
         });
-        this.control = owned.control;
-        return this.interactions = owned.interaction;
+        this.attached = true;
+        return hosted;
     }
 
-    currentPublication() { return this.core.currentPublication(); }
+    hold(snapshotId: string) { return this.core.store.acquire(snapshotId); }
 
-    holdSnapshot(snapshotId: string) { return this.core.store.acquire(snapshotId); }
-
-    currentFailure(): SnapshotIssue | undefined {
-        const state = this.core.store.readLatest(this.appId);
-        return state.status === 'degraded' ? state.issue : undefined;
-    }
-
-    rejectPrepared(envelope: SnapshotDraftEnvelope | undefined, issue: SnapshotIssue, mode: 'authoritative' | 'candidate'): SnapshotAcceptance {
-        const before = this.healthKey();
-        const result = this.core.committer.rejectPrepared(envelope, issue, mode);
-        return Object.freeze({ ...result, healthChanged: before !== this.healthKey() });
-    }
-
-    currentAdmission() {
-        const state = this.core.store.readLatest(this.appId);
-        return state.status === "ready" ? state.snapshot.admissionSinceRevision : undefined;
-    }
-
-    currentViews() {
-        const state = this.core.store.readLatest(this.appId);
-        return (state.status === 'ready' ? state.snapshot : state.status === 'degraded' ? state.lastGood : undefined)?.views ?? [];
-    }
-
-    getInteractionStats() { return this.control?.readStats() ?? null; }
-
-    readHealth() {
-        const state = this.core.store.readLatest(this.appId);
-        return Object.freeze({ health: state.status, ...(state.status === 'degraded' ? { issue: state.issue } : {}) });
-    }
-
-    closeInteractions(): Promise<void> {
-        if (!this.interactionsClosed) {
-            this.interactionsClosed = true;
-            this.interactions?.close();
-        }
-        return this.interactions?.whenClosed() ?? Promise.resolve();
-    }
-
-    acceptPrepared(input: unknown, mode: "authoritative" | "candidate" = "authoritative", declaration?: readonly MinimalViewType[]): SnapshotAcceptance {
-        if (this.stopped) return this.unavailable('APP_STOPPED');
-        if (!this.hasOwnSource(input)) return this.unavailable('APP_INSTANCE_MISMATCH');
-        const before = this.healthKey();
-        const result = this.core.committer.accept(input, mode, declaration);
-        return Object.freeze({ ...result, healthChanged: before !== this.healthKey() });
-    }
-
-    acceptPrepareFailure(failure: PreparedSnapshotFailure): SnapshotAcceptance {
-        if (this.stopped) return this.unavailable('APP_STOPPED');
-        if (failure.appId !== this.appId || failure.instanceId !== this.instanceId) return this.unavailable('APP_INSTANCE_MISMATCH');
-        const before = this.healthKey();
-        const result = this.core.committer.reportPrepareFailure(failure);
-        return Object.freeze({ ...result, healthChanged: before !== this.healthKey() });
-    }
-
-    blockDispatch(issue: import('@aotui/core/host').Issue): void { this.control?.blockDispatch(issue); }
-
-    invalidatePublication(): void {
-        if (this.stopped) return;
-        this.core.lifecycle.invalidatePublication({ code: 'SNAPSHOT_UNAVAILABLE', message: 'The App execution is disconnected.' });
-    }
-
-    close(): Promise<void> {
-        if (this.completion) return this.completion;
-        this.stopped = true;
-        this.core.lifecycle.stop();
-        this.completion = (this.interactions?.whenClosed() ?? Promise.resolve()).then(() => this.core.lifecycle.dispose());
-        void this.closeInteractions();
-        return this.completion;
-    }
-
-    private healthKey(): string {
-        const state = this.core.store.readLatest(this.appId);
-        return state.status === 'degraded' ? JSON.stringify([state.status, state.issue.code, state.issue.path]) : state.status;
-    }
-
-    private unavailable(code: SnapshotIssueCode): SnapshotAcceptance {
-        return Object.freeze({ status: 'rejected', issue: Object.freeze({ code, message: 'Snapshot source is unavailable' }), healthChanged: false });
-    }
-
-    private hasOwnSource(input: unknown): boolean {
-        if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
+    accept(frame: unknown, declaration?: unknown): CommitResult {
+        let envelope: SnapshotDraftEnvelope | undefined;
         try {
-            const fields = Object.getOwnPropertyDescriptors(input);
-            return !!fields.appId && 'value' in fields.appId && fields.appId.value === this.appId &&
-                !!fields.instanceId && 'value' in fields.instanceId && fields.instanceId.value === this.instanceId;
-        } catch { return false; }
+            const epoch = invocationObject(frame) ? Object.getOwnPropertyDescriptor(frame, 'sourceEpoch') : undefined;
+            if (epoch?.enumerable && 'value' in epoch)
+                envelope = captureSnapshotDraftEnvelope({ appId: this.appId, instanceId: this.instanceId, sourceEpoch: epoch.value });
+            if (this.types && declaration !== undefined) invalid('$.viewTypes', 'Open already sealed ViewTypes');
+            const first = this.types ? undefined : captureViewTypes(declaration, EXECUTION_MESSAGE_LIMITS);
+            const types = this.types ?? new Map(first!.map(type => [type.name, type]));
+            const data = frameData(frame, types, this.appId);
+            const draft = {
+                schemaVersion: version, ...data, appId: this.appId, instanceId: this.instanceId,
+                capturedAt: this.now(),
+            };
+            const result = this.core.committer.accept(draft, first);
+            if (result.status !== 'rejected') this.types = types;
+            return result;
+        } catch (error) {
+            const issue: Issue = error instanceof SnapshotDataError
+                ? { code: error.code, path: error.path, message: error.message }
+                : { code: 'SNAPSHOT_INVALID', message: 'Invalid App execution frame' };
+            return this.core.committer.rejectPrepared(envelope, issue);
+        }
+    }
+
+    stop() { this.core.lifecycle.stop(); }
+    dispose() {
+        this.types = undefined;
+        this.core.lifecycle.dispose();
     }
 }

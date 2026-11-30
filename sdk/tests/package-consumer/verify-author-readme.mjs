@@ -162,7 +162,7 @@ try {
         assert.equal(authorGuide, guide);
         await mkdir(join(author, 'src'));
         await writeFile(join(author, 'src', 'app.ts'), block(authorGuide, '## 声明页面与工具', 'ts'));
-        const compilerOptions = { target: 'ES2022', module: 'NodeNext', lib: ['ES2022'], types: [], strict: true,
+        const compilerOptions = { target: 'ES2022', module: 'NodeNext', lib: ['ES2022', 'DOM'], types: [], strict: true,
             exactOptionalPropertyTypes: true, skipLibCheck: false, declaration: true, rootDir: './src', outDir: './dist' };
         await writeJson(join(author, 'tsconfig.json'), { compilerOptions, files: ['src/app.ts'] });
         await run(author, 'npm', ['exec', '--', 'tsc', '-p', 'tsconfig.json'], authorEnv);
@@ -211,8 +211,9 @@ try {
         const { before, after, receipt, resourcesReleased } = note;
         assert.deepEqual([before, after], ['Draft', 'Reviewed']);
         assert.equal(receipt.invocationId, 'edit-1');
-        assert.equal(receipt.executionPhase, 'entered-returned');
-        assert.equal(receipt.outcome.status, 'succeeded');
+        assert.equal(receipt.admitted, true);
+        assert.equal(receipt.status, 'completed');
+        assert.equal(receipt.result.success, true);
         assert.equal(resourcesReleased, true);
         facts.cases[route] = { archive, sha256: hash, contents, metadata, app,
             authorRequests, receiverManifest, receiverRequests, note };

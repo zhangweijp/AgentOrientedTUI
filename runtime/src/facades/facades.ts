@@ -39,7 +39,8 @@ export type { RuntimeConfig };
  * const runtime = createRuntime(config);
  * 
  * const desktop = await runtime.createDesktop();
- * const app = await desktop.installDynamicWorkerApp('/absolute/path/to/app.mjs', { name: 'my_app' });
+ * desktop.registerApp({ installationId: 'local', name: 'my_app', modulePath: '/absolute/path/to/app.mjs' });
+ * const app = await desktop.openApp('local');
  * ```
  */
 export function createRuntime(input: RuntimeConfigInput = {}): IKernel {

@@ -1,0 +1,7 @@
+{
+  "source": "A <&>\r\nline two\rlast",
+  "staticXml": "<view view_id=\"Index\" view_type=\"Index\" app_id=\"stdio_files\" app_name=\"stdio_files\">\n# Files\n</view>",
+  "dataPath": "小梅 & Team",
+  "foldedNote": "hold <&>\rend",
+  "literal": "$ref.literal.interpreted.as.text"
+}

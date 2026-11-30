@@ -58,7 +58,7 @@
       "expect": "valid",
       "validInputs": [{}],
       "invalidInputs": [],
-      "coreExtraOk": true,
+      "coreExtraOk": false,
       "sdkExtraOk": false
     },
     {
@@ -172,7 +172,7 @@
       "expect": "valid",
       "validInputs": [{ "a": "ok" }],
       "invalidInputs": [{ "a": 1 }],
-      "coreExtraOk": true,
+      "coreExtraOk": false,
       "sdkExtraOk": false
     }
   ],

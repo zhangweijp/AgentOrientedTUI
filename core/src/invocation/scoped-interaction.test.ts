@@ -1,1058 +1,431 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createSnapshotCore } from '../snapshot/store.js';
-import { refKey } from '../snapshot/snapshot-support.js';
-import { canonicalJson, copyJson, utf8Size } from '../snapshot/json.js';
-import type { AppSnapshot, JsonValue, PreparedAppSnapshotDraft, SnapshotStoreOptions, ToolDescriptor } from '../snapshot/types.js';
-import { createViewOwnedTools } from '../tool/view-owned-tools.js';
-import { createAppInteraction, createHostedAppInteraction } from './app-interaction.js';
-import { normalizeInteractionLimits, RECEIPT_BYTES } from './interaction-limits.js';
-import * as wire from '../snapshot/json.js';
-import type { CancellationSignal, ExecutionBinding, ExecutionFact, InteractionLimitOverrides, InvocationContext, ReceiptMetadata, ReceiptQuery, InstanceInteraction, AppInvocation, ObservationSample } from './app-interaction-types.js';
-import type { Observation, ObservationGrant, ProjectionLimitOverrides } from './observation-types.js';
-import { compileToolParameters } from '../tool/tool-parameters.js';
+import { expect, it, vi } from 'vitest';
+import {
+    createAppInteraction, createSnapshotCore, createTurnCoordinator, RAW_TOOL_ARGUMENT_LIMITS,
+    type AppInteractionPolicy, type ExecutionBinding, type InvocationContext, type ReceiptMetadata,
+} from '../host.js';
+import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator, TOOL_REQUEST_LIMITS, type AppFrameView } from '../producer.js';
+import { utf8Size } from '../index.js';
+import type { AppSnapshot, Invocation, JsonObject, JsonValue } from '../index.js';
 
-const fixtureJsonSchema = { anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'null' }, { type: 'object' }, { type: 'array', items: {} }] };
-
-
-afterEach(() => vi.restoreAllMocks());
-
-it('a receipt query deadline tracks the actual permission callback until it ends', async () => {
-    vi.useFakeTimers();
-    const f = fixture(), client = f.open(), entered = deferred<void>(), gate = deferred<boolean>();
-    try {
-        const request = f.request(await f.observe(client));
-        const original = receipt(await client.invoke(request));
-        f.controls.read = () => { entered.resolve(); return gate.promise; };
-        const first = client.readReceipt(receiptQuery(request), 100);
-        await entered.promise;
-        const signal = f.seen.readSignal;
-        await vi.advanceTimersByTimeAsync(100);
-        expect(await first).toEqual({
-            kind: 'unavailable', code: 'INVOCATION_WAIT_TIMEOUT', locator: receiptQuery(request),
-            message: expect.stringMatching(/readReceipt.*observationId.*invocationId/),
-        });
-        expect(signal?.aborted).toBe(true);
-        expect(f.authority.inspect()).toMatchObject({ activeInvocations: 0, activeReads: 1 });
-        f.controls.read = () => true;
-        expect(receipt(await client.readReceipt(receiptQuery(request)))).toEqual(original);
-        expect(f.calls.handler).toBe(1);
-    } finally {
-        client.close();
-        gate.resolve(false);
-        f.authority.close();
-        await f.authority.whenClosed();
-        vi.useRealTimers();
-    }
-    f.zero();
-});
-
-it.each([9, 10])('only the initial admission deadline governs authorization ending at %i ms', async completedAt => {
-    vi.useFakeTimers();
-    const f = fixture({ limits: { receiptTtlMs: 20 } }), client = f.open();
-    const entered = deferred<void>(), gate = deferred<boolean>();
-    f.controls.authorize = () => { entered.resolve(); return gate.promise; };
-    try {
-        const request = f.request(await f.observe(client)), query = receiptQuery(request);
-        const initial = client.invoke(request, 10);
-        await entered.promise;
-        const duplicate = client.invoke(request, 5), reading = client.readReceipt(query, 5);
-        f.setTime(5);
-        await vi.advanceTimersByTimeAsync(5);
-        for (const response of await Promise.all([duplicate, reading])) {
-            expect(response).toEqual({
-                kind: 'unavailable', code: 'INVOCATION_WAIT_TIMEOUT', locator: query,
-                message: expect.stringMatching(/readReceipt.*observationId.*invocationId/),
-            });
-        }
-        expect(f.seen.authorize?.signal.aborted).toBe(false);
-        expect(f.calls).toMatchObject({ authorize: 1, handler: 0, read: 0 });
-
-        // Resolve authorization before its wall timer fires, at either side of the logical cutoff.
-        f.setTime(completedAt);
-        gate.resolve(true);
-        const first = await initial;
-        if (completedAt === 10) {
-            expect(first).toEqual({
-                kind: 'unavailable', code: 'INVOCATION_DEADLINE_EXCEEDED', locator: query, executionPhase:'not-dispatched',
-                message: expect.stringContaining('before dispatch'),
-            });
-            expect(f.seen.authorize?.signal.aborted).toBe(true);
-            expect(f.calls).toMatchObject({ handler: 0, read: 0 });
-        } else {
-            expect(receipt(first).outcome.status).toBe('succeeded');
-            expect(f.calls.handler).toBe(1);
-        }
-        const final = receipt(await client.readReceipt(query));
-        expect(final).toMatchObject({ completedAt, expiresAt: completedAt + 20 });
-        if (completedAt === 10) {
-            expect(final).toMatchObject({
-                executionPhase: 'not-dispatched', outcome: { status: 'rejected', code: 'INVOCATION_DEADLINE_EXCEEDED' },
-            });
-        } else expect(final).toEqual(receipt(first));
-    } finally {
-        client.close();
-        gate.resolve(false);
-        await f.authority.whenClosed();
-        vi.useRealTimers();
-    }
-    f.zero();
-});
-
-it('checks the receipt permission deadline even when its callback settles before the timer', async () => {
-    vi.useFakeTimers();
-    const f = fixture(), client = f.open();
-    const entered = deferred<void>(), gate = deferred<boolean>();
-    try {
-        const request = f.request(await f.observe(client));
-        const final = receipt(await client.invoke(request));
-        f.controls.read = () => { entered.resolve(); return gate.promise; };
-        const reading = client.readReceipt(receiptQuery(request), 10);
-        await entered.promise;
-        f.setTime(10);
-        gate.resolve(true);
-        expect(await reading).toEqual({
-            kind: 'unavailable', code: 'INVOCATION_WAIT_TIMEOUT', locator: receiptQuery(request),
-            message: expect.stringMatching(/readReceipt.*observationId.*invocationId/),
-        });
-        expect(f.authority.inspect().activeReads).toBe(0);
-        expect(receipt(await client.readReceipt(receiptQuery(request)))).toEqual(final);
-    } finally {
-        client.close();
-        gate.resolve(false);
-        await f.authority.whenClosed();
-        vi.useRealTimers();
-    }
-    f.zero();
-});
-
-it('records a late unknown outcome only when execution reaches its terminal state', async () => {
-    vi.useFakeTimers();
-    const f = fixture({ limits: { receiptTtlMs: 20 } }), client = f.open();
-    const entered = deferred<void>(), gate = deferred<ExecutionFact>();
-    f.controls.execute = () => { entered.resolve(); return gate.promise; };
-    try {
-        const request = f.request(await f.observe(client));
-        const pending = client.invoke(request, 10);
-        await entered.promise;
-        f.setTime(10);
-        await vi.advanceTimersByTimeAsync(10);
-        expect(await pending).toMatchObject({ kind: 'unavailable', code: 'INVOCATION_WAIT_TIMEOUT' });
-        expect(f.seen.execute?.signal.aborted).toBe(false);
-        expect(f.authority.inspect()).toMatchObject({ activeInvocations: 1, receiptContents: 0 });
-        expect(f.calls.read).toBe(0);
-
-        f.setTime(16);
-        gate.resolve({ kind: 'unknown' });
-        const final = receipt(await client.readReceipt(receiptQuery(request)));
-        expect(final).toMatchObject({
-            executionPhase: 'unknown', outcome: { status: 'unknown', code: 'ACTION_OUTCOME_UNKNOWN' },
-            completedAt: 16, expiresAt: 36,
-        });
-        expect(receipt(await client.invoke(request))).toEqual(final);
-        expect(f.calls.handler).toBe(1);
-    } finally {
-        client.close();
-        gate.resolve({ kind: 'unknown' });
-        await f.authority.whenClosed();
-        vi.useRealTimers();
-    }
-    f.zero();
-});
-
-describe('R1-F01: real App interaction preserves compatible business errors', () => {
-    it('returns not-entered rejection with an empty message and the full captured result', async () => {
-        const f = fixture(), client = f.open(), observed = await f.observe(client);
-        const result = { success: false, error: { code: 'E_RESULT', message: '', context: { retained: true } } };
-        f.controls.execute = () => ({ kind: 'tool-result', phase: 'not-entered', result });
-        const r = receipt(await client.invoke(f.request(observed)));
-        expect(r).toMatchObject({ executionPhase: 'not-entered', outcome: { status: 'rejected', details: { result } } });
-        expect(f.calls.handler).toBe(1); expect(receipt(await client.invoke(f.request(observed)))).toEqual(r); f.zero();
-    });
-    it('preserves business failure details on duplicate invocation', async () => {
-        const f = fixture(), client = f.open(), observed = await f.observe(client);
-        const result = { success: false, data: { retained: 'data' }, error: { code: ' ', message: '', context: { retained: 'context' } } };
-        f.controls.execute = () => ({ kind: 'tool-result', phase: 'entered-returned', result });
-        const first = receipt(await client.invoke(f.request(observed)));
-        expect(first).toMatchObject({ executionPhase: 'entered-returned', outcome: { status: 'failed', details: { result } } });
-        f.setTime(2); const duplicate = receipt(await client.invoke(f.request(observed)));
-        expect(duplicate).toEqual(first); expect(f.calls.handler).toBe(1); f.zero();
-    });
-});
-
-describe('R1-F02: await settlement propagates revocation before another public call', () => {
-    it('does not register an observation when Tool availability closes the interaction', async () => {
-        const f = fixture();
-        let closeDuringAvailability = false;
-        const interaction = createAppInteraction(f.store, {
-            ...f.input, namespace: 'close-during-availability', now: f.now,
-            canExposeTools() {
-                if (closeDuringAvailability) interaction.close();
-                return false;
-            },
-        });
-        const observed = await f.observe(interaction);
-        expect(observed.views).toHaveLength(2);
-        expect(observed.tools).toEqual([]);
-        expect(f.core.store.inspect().activeHolds).toBe(1);
-
-        closeDuringAvailability = true;
-        expect(await interaction.observe()).toMatchObject({ status: 'rejected', issue: { code: 'RESERVATION_UNAVAILABLE' } });
-        await interaction.whenClosed();
-        expect(interaction.inspect()).toMatchObject({ closed: true, observations: { observations: 0, reservations: 0 } });
-        f.zero();
-    });
-
-    const changes = ['stop', 'close'] as const;
-    function invalidate(f: ReturnType<typeof fixture>, client: InstanceInteraction, change: typeof changes[number]) {
-        if (change === 'close') { client.close(); client.close(); }
-        else f.core.lifecycle.stop();
-    }
-    const modes = ['resolve', 'reject', 'uncapturable'] as const;
-    it.each(changes.flatMap(change => modes.map(mode => ({ change, mode }))))('project $mode propagates $change to a peer execute', async ({ change, mode }) => {
-        const f = fixture(), client = f.open(), observed = await f.observe(client);
-        const execute = deferred<unknown>(), entered = deferred<void>(); let executionSignal!: CancellationSignal, projectSignal!: CancellationSignal;
-        f.controls.execute = ctx => { executionSignal = ctx.signal; entered.resolve(); return execute.promise; };
-        const running = client.invoke(f.request(observed)); await entered.promise;
-        const project = deferred<unknown>(), started = deferred<void>(); let getterReads = 0;
-        f.controls.project = ctx => { projectSignal = ctx.signal; started.resolve(); return project.promise; };
-        const projecting = client.observe(); await started.promise; invalidate(f, client, change);
-        if (mode === 'reject') project.reject(new Error('synthetic project rejection'));
-        else project.resolve(mode === 'uncapturable' ? { get views() { getterReads++; return []; } } : f.grant(f.source, ['v0']));
-        const response = await projecting;
-        expect(executionSignal.aborted).toBe(true); expect(projectSignal.aborted).toBe(true); // Before inspect/sweep/read/invoke.
-        expect(response.status).toBe('rejected'); expect(getterReads).toBe(0);
-        const charged = f.authority.inspect(); expect(charged).toMatchObject({ activeInvocations: 1, activeReads: 1,
-            receiptContents: 0, observations: { reservations: 0 } });
-        expect(f.core.store.inspect().activeHolds).toBeGreaterThan(0); expect(charged.activeInvocations).toBe(1);
-        expect((await client.observe()).status).toBe('rejected');
-        client.close(); client.close();
-        execute.resolve(success('entered before revocation')); expect(code(await running)).toBe('APP_INTERACTION_UNAVAILABLE');
-        expect(f.calls.handler).toBe(1); f.zero();
-    });
-    it.each(modes)('a valid instance survives project %s without cancelling unrelated execution', async mode => {
-        const f = fixture(), client = f.open(), observed = await f.observe(client), execute = deferred<unknown>(), entered = deferred<void>();
-        let signal!: CancellationSignal;
-        f.controls.execute = ctx => { signal = ctx.signal; entered.resolve(); return execute.promise; };
-        const running = client.invoke(f.request(observed)); await entered.promise;
-        const project = deferred<unknown>(), started = deferred<void>(); let reads = 0;
-        f.controls.project = () => { started.resolve(); return project.promise; };
-        const projecting = client.observe(); await started.promise;
-        if (mode === 'reject') project.reject(new Error('business project refusal'));
-        else project.resolve(mode === 'uncapturable' ? { get views() { reads++; return []; } } : f.grant(f.source, ['v0']));
-        const response = await projecting; expect(signal.aborted).toBe(false); expect(reads).toBe(0);
-        expect(response.status).toBe(mode === 'resolve' ? 'observed' : 'rejected');
-        if (mode === 'reject') expect(code(response)).toBe('OBSERVATION_INTERNAL_ERROR');
-        if (mode === 'uncapturable') expect(code(response)).toBe('OBSERVATION_PROJECTION_INVALID');
-        execute.resolve(success()); expect(receipt(await running).outcome.status).toBe('succeeded'); f.zero();
-    });
-
-});
-function deferred<T>() {
-    let resolve!: (value: T) => void, reject!: (error: unknown) => void;
+function deferred<T = void>() {
+    let resolve!: (value: T) => void, reject!: (value: unknown) => void;
     const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
     return { promise, resolve, reject };
 }
-const success = (value: JsonValue = { synthetic: true }): ExecutionFact => ({ kind: 'tool-result', phase: 'entered-returned', result: { success: true, data: { value } } });
-const context = { appId: 'app', instanceId: 'run' };
-const code = (value: unknown): string | undefined => (value as { code?: string; issue?: { code: string } }).code ?? (value as { issue?: { code: string } }).issue?.code;
-const receiptQuery = ({ observationId, invocationId }: ReceiptQuery): ReceiptQuery => ({ observationId, invocationId });
-function receipt(value: Awaited<ReturnType<InstanceInteraction['invoke']>>) {
-    expect(value.kind).toBe('receipt'); if (value.kind !== 'receipt') throw new Error('Expected receipt: ' + value.code); return value.receipt;
-}
-function fixture(options: { withRef?: boolean; limits?: InteractionLimitOverrides; observationLimits?: ProjectionLimitOverrides;
-    store?: Omit<SnapshotStoreOptions, 'appId' | 'instanceId'>; payload?: JsonValue; refType?: string; schema?: JsonValue; namespace?: string } = {}) {
-    let time = 0, sequence = 0, clockThrows = false, clockMessageReads = 0;
-    const birth = new Map<string,number>();
-    const now = () => { if (clockThrows) throw { get message() { clockMessageReads++; return 'secret-clock'; } }; return time; };
-    const core = createSnapshotCore({ ...context, now, ...options.store });
-    const tools = createViewOwnedTools('app', 'run');
-    let pages = [1, 2].map(() => ({idPrefix:'v',type:'File',owner:{}}));
-    let owners: ReturnType<ReturnType<typeof createViewOwnedTools>['prepareFrame']>['instances'];
-    const ordinary = compileToolParameters({ type: 'object', properties: {} });
-    const snapshotValue = compileToolParameters({ type: 'object', properties: {
-        file: { 'x-aotui-ref-kind': 'File', 'x-aotui-ref-value': { type: 'object' } },
-        line: { type: 'string' },
-    }, required: ['file'], additionalProperties: true });
-    if (!ordinary.ok || !snapshotValue.ok) throw new Error('Invalid interaction fixture');
-    const schema: JsonValue = options.schema ?? (options.withRef
-        ? snapshotValue.contract.schema : ordinary.contract.schema);
-    const typeDefinition = { name: 'run', description: 'Synthetic tool', inputSchema: schema };
-    tools.defineViewTypes([{ name: 'File', multiplicity: 'multiple', tools: [typeDefinition] }]);
-    function prepare(enabled = true) {
-        const plan = tools.prepareFrame(pages.map(page => ({ ...page, bindings:[{name:'run',enabled,execute:() => ({success:true})}]})));
-        plan.accept();
-        owners = plan.instances;
-        return plan.tools;
-    }
-    function rebindTool() { prepare(false); }
-    function remountAll() { pages = [{idPrefix:'v',type:'File',owner:{}}]; }
-    function refs(value: JsonValue = options.payload ?? { version: 'S1' }) {
-        return Object.fromEntries(owners.flatMap(owner => (owner.viewId === 'v_1' ? ['visible', 'hidden'] : ['visible_v1', 'hidden_v1']).map(id => [refKey(owner.viewId, owner.viewInstanceId, id), { continuity: [birth.get(owner.viewInstanceId) ?? sequence,birth.get(owner.viewInstanceId) ?? sequence,0] as const, valueSchema: fixtureJsonSchema, scope: 'protected',
-            id, ownerViewId: owner.viewId, ownerViewInstanceId: owner.viewInstanceId, refType: options.refType ?? 'File',
-            target: { kind: 'snapshot-value' as const, payload: value },
-        }])));
-    }
-    function publish(patch: Partial<PreparedAppSnapshotDraft> = {}): AppSnapshot {
-        const available = prepare();
-        const seq = ++sequence;
-        for (const v of owners) if (!birth.has(v.viewInstanceId)) birth.set(v.viewInstanceId,seq);
-        const result = core.committer.accept({ healthySince: 1,  schemaVersion: 9, ...context, producerSeq: seq, sourceEpoch: seq, capturedAt: time,
-            views: owners.map(v => ({ toolBindings: v.toolBindings, id: v.viewId, viewInstanceId: v.viewInstanceId, type: 'File', name: v.viewId, region: 'dynamic',
-                content: { format: 'markdown-v1', value: 'content-secret-' + v.viewId } })), refs: refs(),
-            tools: Object.fromEntries(available.map(t => [t.id, t])), ...patch }, 'authoritative', seq === 1 ? tools.viewTypes() : undefined);
-        expect(['published', 'unchanged']).toContain(result.status);
-        if (result.status === 'rejected' || result.snapshot.schemaVersion !== 9) throw new Error('Expected a published Snapshot fixture'); return result.snapshot;
-    }
-    const source = publish();
-    const calls = { project: 0, authorize: 0, handler: 0, read: 0, live: 0, resolve: 0, resolveRef: 0 };
-    const seen: { authorize?: InvocationContext; execute?: InvocationContext; metadata?: ReceiptMetadata; readSignal?: CancellationSignal } = {};
-    function grant(snapshot = source, visible = ['v_1', 'v_2'], refIds = ['visible']): ObservationGrant {
-        return { refs: Object.values(snapshot.refs).filter(r => visible.includes(r.ownerViewId) && refIds.includes(r.id))
-            .map(r => ({ viewId:r.ownerViewId, viewInstanceId:r.ownerViewInstanceId, refId:r.id })),
-            toolIds: Object.keys(snapshot.tools) };
-    }
-    const controls = {
-        project: (ctx: Parameters<import('./app-interaction-types.js').AppInteractionPolicy['project']>[0]): unknown => grant(ctx.source),
-        authorize: (_ctx: InvocationContext): unknown => true,
-        execute: (_ctx: InvocationContext): unknown => success(),
-        read: (_metadata: ReceiptMetadata, _signal?: CancellationSignal): unknown => true,
-        live: (): unknown => true,
+
+function fixture({ maxRetainedBytes, multiplicity = 'single', toolName = 'edit' }: {
+    maxRetainedBytes?: number; multiplicity?: 'single' | 'multiple'; toolName?: string;
+} = {}) {
+    const identity = { appId: 'app', instanceId: 'run' };
+    const core = createSnapshotCore(identity);
+    const projection = new SemanticProjectionCoordinator({ identity: () => identity });
+    const registry = createViewOwnedTools(identity.appId, identity.instanceId, { maxRetainedBytes });
+    const tools = [{ name: toolName, description: 'Process the original Record',
+        inputSchema: { type: 'object', properties: { value: {} } },
+    }];
+    registry.defineViewTypes(multiplicity === 'single' ? [{ name: 'Record', multiplicity, id: 'page', tools }]
+        : [{ name: 'Record', multiplicity, tools }]);
+    const owner = {};
+    let time = 10, clockFails = false, hostLive = true, toolsVisible = true, first = true;
+    const entries: Array<{ value: JsonValue; target: JsonValue }> = [];
+    const execute = (input: JsonObject, context?: JsonObject) => {
+        const item = { value: input.value ?? null, target: context?.target ?? null };
+        entries.push(item);
+        return { success: true as const, data: item };
     };
-    let current: ExecutionBinding | null = { identity: {},
-        isLive: () => { calls.live++; return controls.live() as never; },
-        execute: ctx => { calls.handler++; seen.execute = ctx; return controls.execute(ctx) as never; } };
-    const store = { ...core.store, resolveRef(selector: Parameters<typeof core.store.resolveRef>[0]) { calls.resolveRef++; return core.store.resolveRef(selector); } };
-    const input = { ...context, policy: {
-        project: (ctx: Parameters<typeof controls.project>[0]) => { calls.project++; return controls.project(ctx) as never; },
-        authorize: (ctx: InvocationContext) => { calls.authorize++; seen.authorize = ctx; return controls.authorize(ctx) as never; },
-        canReadReceipt: (metadata: ReceiptMetadata, signal: CancellationSignal) => { calls.read++; seen.metadata = metadata; seen.readSignal = signal; return controls.read(metadata, signal) as never; },
-    }, execution: { resolve: () => { calls.resolve++; return current; } } };
-    const authority = createAppInteraction(store, { ...input, namespace: options.namespace ?? 'instance-test', now,
-        limits: { maxPendingInvocations: 1, ...options.limits }, observationLimits: options.observationLimits });
-    function open() { return authority; }
-    async function observe(client: InstanceInteraction) {
-        const viewed = await client.observe(); expect(viewed.status).toBe('observed');
-        if (viewed.status !== 'observed') throw new Error(viewed.issue.code);
-        expect(client.adoptObservation(viewed.observation.observationId)).toEqual({ status: 'adopted' }); return viewed.observation;
+    function publish(target: string, enabled = true, handle = owner, body = target) {
+        const view: AppFrameView = {
+            owner: handle, type: 'Record', body, refs: [], context: { target },
+            bindings: [{ name: toolName, execute, enabled: () => enabled }],
+        };
+        const result = commitAppFrame(projection, registry, () => ({ views: [view] }));
+        if (!result.ok) throw Error(result.issue.message);
+        const sampled = projection.publishTo(core.committer, first ? registry.viewTypes() : undefined);
+        if (sampled.status === 'rejected') throw Error(sampled.issue.message);
+        first = false;
     }
-    function request(viewed: Observation, id = 'invocation', input: Readonly<Record<string, JsonValue>> = options.withRef ? { file: '$ref.app.v_1.visible', line: '7' } : {}): AppInvocation {
-        const { view_id = 'v_1', ...business } = input;
-        return { invocationId: id, observationId: viewed.observationId, toolId: viewed.tools[0]!.id, viewId: view_id as string, input: business };
+    publish('a');
+
+    const controls = {
+        project: ({ source }: Parameters<AppInteractionPolicy['project']>[0]): ReturnType<AppInteractionPolicy['project']> =>
+            ({ toolIds: Object.keys(source.tools), refs: [], closeViewIds: [] }),
+        authorize: (_context: InvocationContext): ReturnType<AppInteractionPolicy['authorize']> => true,
+        canReadReceipt: (_metadata: ReceiptMetadata): ReturnType<AppInteractionPolicy['canReadReceipt']> => true,
+        resolve: (binding: ExecutionBinding): ExecutionBinding | null => binding,
+    };
+    const authorized: InvocationContext[] = [];
+    const read: ReceiptMetadata[] = [];
+    const config = {
+        ...identity,
+        now: () => { if (clockFails) throw Error('private clock exception'); return time; },
+        canExposeTools: () => toolsVisible,
+        policy: {
+            project: (context: Parameters<AppInteractionPolicy['project']>[0]) => controls.project(context),
+            authorize: (context: InvocationContext) => { authorized.push(context); return controls.authorize(context); },
+            canReadReceipt: (metadata: ReceiptMetadata) => { read.push(metadata); return controls.canReadReceipt(metadata); },
+        },
+        execution: {
+            retain({ sourceEpoch }: { sourceEpoch: number }) {
+                if (sourceEpoch !== projection.token().epoch) throw Error('Wrong execution publication');
+                const held = registry.retainExecution();
+                return { ...held, execution: {
+                    resolve: () => controls.resolve({
+                        execute(context) {
+                            const { source, effectiveInput } = context;
+                            if (source.kind !== 'tool') return { status: 'rejected', issue: { code: 'VIEW_CLOSE_NOT_GRANTED', message: 'The fixture has no close action.' } };
+                            return held.invokeTypeTool(source.tool, source.receiver, effectiveInput);
+                        },
+                    }),
+                } };
+            },
+        },
+    };
+    const interaction = createAppInteraction(core.store, config);
+    const turns = createTurnCoordinator();
+    async function observe() {
+        const result = await turns.observe(interaction, () => hostLive);
+        if (result.status === 'rejected') throw Error(result.issue.message);
+        return result.snapshot;
     }
-    function zero() {
-        authority.close(); expect(authority.inspect()).toMatchObject({ receiptEntries: 0, receiptContents: 0,
-            activeInvocations: 0, activeReads: 0 });
+    async function adopt() {
+        const snapshot = await observe();
+        const result = turns.adoptTurn({ apps: [{ snapshot, viewIds: snapshot.views.map(view => view.id),
+            toolIds: snapshot.tools.map(tool => tool.id), refs: [], closeViewIds: [] }] });
+        if (result.status === 'rejected') throw Error(result.issue.message);
+        return { snapshot, turn: result.turn };
+    }
+    const request = (snapshot: AppSnapshot, invocationId = 'call', value?: JsonValue): Invocation => ({
+        kind: 'tool', appId: snapshot.appId, invocationId, toolId: snapshot.tools[0]!.id, input: value === undefined ? {} : { value },
+        ...(multiplicity === 'multiple' ? { viewId: snapshot.views[0]!.id } : {}),
+    });
+    async function dispose() {
+        turns.close();
+        interaction.close();
+        await interaction.whenClosed();
         expect(core.store.inspect().activeHolds).toBe(0);
+        projection.close();
+        registry.dispose();
+        core.lifecycle.dispose();
     }
-    return { authority, core, tools, owners, source, refs, publish, calls, seen, controls, store, input, open, observe, request, grant, now,
-        setTime: (value: number) => { time = value; }, setClockError: (value: boolean) => { clockThrows = value; }, get clockMessageReads() { return clockMessageReads; },
-        get binding() { return current; }, set binding(value: ExecutionBinding | null) { current = value; }, rebindTool, remountAll, zero };
+    return { core, config, entries, authorized, read, controls, turns, projection, registry, owner, interaction, observe, adopt,
+        request, publish, dispose, setTime: (value: number) => { time = value; },
+        failClock: (value: boolean) => { clockFails = value; },
+        setHostLive: (value: boolean) => { hostLive = value; },
+        setToolsVisible: (value: boolean) => { toolsVisible = value; },
+    };
 }
 
-describe('B2-T01/T02: real instance publication and trusted assembly', () => {
-    it('executes an ordinary mutation without an entity Ref and retains invocation deduplication', async () => {
-        const f = fixture({  }), client = f.open(), observed = await f.observe(client);
-        let value = 0;
-        f.controls.execute = ctx => {
-            expect(ctx.source.tool).not.toHaveProperty('isMutating'); expect(ctx.source).not.toHaveProperty('resource');
-            value++; return success({ value });
-        };
-        const request = f.request(observed, 'mutate');
-        expect(receipt(await client.invoke(request)).outcome).toMatchObject({ status: 'succeeded', value: { success: true, data: { value: { value: 1 } } } });
-        expect(receipt(await client.invoke(request)).outcome).toMatchObject({ status: 'succeeded', value: { success: true, data: { value: { value: 1 } } } });
-        expect(value).toBe(1); expect(f.calls.handler).toBe(1); f.zero();
-    });
-    it('keeps Tool revocation after an await for ordinary mutations', async () => {
-        const f = fixture({  }), client = f.open(), observed = await f.observe(client);
-        const gate = deferred<unknown>(), started = deferred<void>();
-        f.controls.authorize = () => { started.resolve(); return gate.promise; };
-        const pending = client.invoke(f.request(observed, 'stopped-mutation'));
-        await started.promise; f.rebindTool(); f.publish(); gate.resolve(true);
-        expect(receipt(await pending).outcome.status).toBe('rejected'); expect(f.calls.handler).toBe(0); f.zero();
-    });
-    it('runs the ordinary closed loop and isolates observations across App instances', async () => {
-        const f = fixture(), g = fixture({ namespace: 'other-instance' }), a = f.open(), b = g.open(), observed = await f.observe(a);
-        expect(Object.isFrozen(a)).toBe(true);
-        expect(JSON.stringify(observed)).not.toMatch(/payload-secret|"refId":"hidden"/);
-        const response = receipt(await a.invoke(f.request(observed)));
-        expect(response).toMatchObject({ executionPhase: 'entered-returned', outcome: { status: 'succeeded' }, source: { snapshotId: f.source.id } });
-        expect(f.calls.handler).toBe(1);
-        expect(await b.invoke(f.request(observed))).toMatchObject({ kind: 'refused', code: 'OBSERVATION_UNAVAILABLE' });
-        expect(g.calls.handler).toBe(0);
-        expect(Object.keys(f.seen.metadata!).sort()).toEqual(['appId', 'instanceId', 'invocationId', 'observationId', 'operation', 'source']); f.zero(); g.zero();
-    });
-    it.each(['actor', 'mode', 'source', 'effects', 'tasks'])('refuses caller-selected %s before any business callback', async key => {
-        const f = fixture(), client = f.open(), observation = await f.observe(client), before = { ...f.calls };
-        expect(await client.invoke({ ...f.request(observation), [key]: 'forged' })).toMatchObject({ kind: 'refused', code: 'INVOCATION_INVALID' });
-        expect(f.calls).toEqual(before); expect(f.authority.inspect().receiptEntries).toBe(0); f.zero();
-    });
-    it('captures trusted function references and refuses getters without calling them', async () => {
-        const f = fixture(); let reads = 0;
-        const invalid = { ...f.input, namespace: 'invalid', now: f.now, get policy() { reads++; throw new Error('secret'); } };
-        expect(() => createAppInteraction(f.store, invalid)).toThrow('Invalid App interaction configuration'); expect(reads).toBe(0);
-        const client = f.open(); f.input.policy.authorize = () => { throw new Error('replacement must not be called'); };
-        const observation = await f.observe(client); expect(receipt(await client.invoke(f.request(observation))).outcome.status).toBe('succeeded'); f.zero();
-    });
-    it('retains B1 project reservations until a cancelled real policy Promise settles', async () => {
-        const f = fixture(), client = f.open(), gate = deferred<ObservationGrant>(), started = deferred<void>();
-        f.controls.project = () => { started.resolve(); return gate.promise; };
-        const observed = client.observe(); await started.promise; client.close();
-        expect(f.authority.inspect()).toMatchObject({ observations: { reservations: 1, cancelledReservations: 1 } });
-        expect((await client.observe()).status).toBe('rejected');
-        gate.resolve(f.grant()); expect((await observed).status).toBe('rejected'); expect(f.core.store.inspect().activeHolds).toBe(0); f.zero();
-    });
-    it('observes all pages and captures invocation input before caller mutation', async () => {
-        const f = fixture(), client = f.open(), gate = deferred<ObservationGrant>(), started = deferred<void>();
-        f.controls.project = ctx => { expect(ctx.source.views.map(view => view.id)).toEqual(['v_1','v_2']); started.resolve(); return gate.promise; };
-        const pending = client.observe(); await started.promise; gate.resolve(f.grant(f.source, ['v_1']));
-        const result = await pending; expect(result.status).toBe('observed'); if (result.status !== 'observed') return;
-        expect(client.adoptObservation(result.observation.observationId)).toEqual({ status: 'adopted' });
-        const request = { ...f.request(result.observation), input: { value: 'captured' } }, invoked = client.invoke(request);
-        request.input.value = 'mutated'; receipt(await invoked); expect(f.seen.execute!.rawInput.value).toBe('captured'); f.zero();
-    });
-});
-
-describe('B2-T11: cancellation and actual settlement', () => {
-    it.each(['authorize', 'execute', 'read'] as const)('retains closing instance resources until ignored cancellation of %s settles', async stage => {
-        const f = fixture();
-        const client = f.open(), observation = await f.observe(client), gate = deferred<unknown>(), started = deferred<void>();
-        if (stage === 'authorize') f.controls.authorize = () => { started.resolve(); return gate.promise; };
-        if (stage === 'execute') f.controls.execute = () => { started.resolve(); return gate.promise; };
-        if (stage === 'read') f.controls.read = () => { started.resolve(); return gate.promise; };
-        const pending = client.invoke(f.request(observation));
-        await started.promise; client.close();
-        expect(f.authority.inspect()).toMatchObject({ observations: { observations: 0 } });
-        expect((await client.observe()).status).toBe('rejected'); expect(f.authority.inspect().activeInvocations + f.authority.inspect().activeReads).toBeGreaterThan(0);
-        if (stage === 'authorize') expect(f.seen.authorize!.signal.aborted).toBe(true);
-        if (stage === 'execute') expect(f.seen.execute!.signal.aborted).toBe(true);
-        if (stage === 'read') expect(f.seen.readSignal!.aborted).toBe(true);
-        gate.resolve(stage === 'execute' ? success() : true);
-        expect(code(await pending)).toBe(stage === 'authorize' ? 'APP_STOPPED' : 'APP_INTERACTION_UNAVAILABLE'); await f.authority.whenClosed(); expect(f.core.store.inspect().activeHolds).toBe(0); f.zero();
-    });
-    it('releases an observation while retaining the source of actual dispatched work', async () => {
-        const f = fixture(), client = f.open(), observation = await f.observe(client),
-            gate = deferred<unknown>(), started = deferred<void>();
-        f.controls.execute = () => { started.resolve(); return gate.promise; };
-        const request = f.request(observation), pending = client.invoke(request); await started.promise;
-        expect(f.core.store.inspect().activeHolds).toBe(2);
-        client.releaseObservation(observation.observationId);
-        f.publish({ refs: f.refs({ version: 'S2' }) }); f.setTime(10);
-        expect(f.core.store.inspect().activeHolds).toBe(1);
-
-        expect(f.seen.execute!.signal.aborted).toBe(false);
-        gate.resolve(success()); expect(receipt(await pending).outcome.status).toBe('succeeded');
-        expect(receipt(await client.readReceipt(receiptQuery(request))).outcome.status).toBe('succeeded');
-        expect(f.core.store.inspect().activeHolds).toBe(0); expect(f.authority.inspect().activeInvocations).toBe(0); f.zero();
-    });
-    it.each(['authorize', 'execute'] as const)('settles %s work during a bad completion clock without inventing a receipt time or replaying it', async stage => {
-        const f = fixture(); f.setTime(10); const client = f.open(), observation = await f.observe(client), gate = deferred<unknown>(), started = deferred<void>();
-        if (stage === 'authorize') f.controls.authorize = () => { started.resolve(); return gate.promise; };
-        else f.controls.execute = () => { started.resolve(); return gate.promise; };
-        const pending = client.invoke(f.request(observation)); await started.promise; f.setTime(9); gate.resolve(stage === 'execute' ? success() : true);
-        expect(code(await pending)).toBe('RESULT_UNAVAILABLE'); expect(f.authority.inspect()).toMatchObject({ activeInvocations: 0, activeReads: 0, receiptEntries: 1 });
-        expect(code(await client.invoke(f.request(observation)))).toBe('RESULT_UNAVAILABLE');
-        f.setTime(10); expect(code(await client.invoke(f.request(observation)))).toBe('RESULT_UNAVAILABLE');
-        expect(f.calls.handler).toBe(stage === 'execute' ? 1 : 0); f.zero();
-    });
-});
-
-describe('B2-T03/T04/T05: deduplication and ordinary/Ref parameter paths', () => {
-    it('synchronously reserves before callback reentry, reuses execution and checks each read independently', async () => {
-        const f = fixture(), client = f.open(), observation = await f.observe(client), request = f.request(observation);
-        let reentered: ReturnType<InstanceInteraction['invoke']> | undefined;
-        f.controls.authorize = () => { reentered = client.invoke(request); return true; };
-        const first = client.invoke(request), concurrent = client.invoke(structuredClone(request));
-        expect(receipt(await first).outcome.status).toBe('succeeded'); receipt(await concurrent); receipt(await reentered!); receipt(await client.invoke(request));
-        expect(f.calls.handler).toBe(1); expect(f.calls.authorize).toBe(1); expect(f.calls.read).toBe(4);
-        expect(await client.invoke({ ...request, input: { changed: true } })).toMatchObject({ kind: 'refused', code: 'INVOCATION_ID_CONFLICT' }); f.zero();
-    });
-    it('uses the committed ordinary Schema and rejects a binding with a retired mode', async () => {
-        const f = fixture({ schema: { type: 'object', properties: { line: { type: 'string' } }, required: ['line'] } });
-        const client = f.open(), observed = await f.observe(client);
-        const invalid = receipt(await client.invoke(f.request(observed, 'invalid', { line: 7 })));
-        expect(invalid.outcome).toMatchObject({ status: 'rejected', code: 'TOOL_INVALID_ARGS', path: '$.line' });
-        expect(f.calls.authorize).toBe(0);
-        const legacy = { ...f.binding!, mode: 'ordinary-v2' }; f.binding = legacy;
-        const retired = receipt(await client.invoke(f.request(observed, 'legacy-binding', { line: '7' })));
-        expect(retired.outcome).toMatchObject({ status: 'rejected', code: 'EXECUTION_BINDING_FAILED' });
-        expect(f.calls.handler).toBe(0); f.zero();
-    });
-    it('prepares a legal 6000+ node Ref without the old M5 whole-request cap or ordinary conversion', async () => {
-        const f = fixture({ withRef: true }), client = f.open(), observed = await f.observe(client);
-        const raw = { file: '$ref.app.v_1.visible', line: '7', surplus: true, nodes: Array(6000).fill(null) };
-        const result = receipt(await client.invoke(f.request(observed, 'ref', raw)));
-        expect(result.outcome.status).toBe('succeeded'); expect(f.seen.execute!.effectiveInput).toMatchObject({ file: { version: 'S1' }, line: '7', surplus: true });
-        expect(f.seen.execute).toBe(f.seen.authorize); expect(f.seen.execute!.rawInput.file).toBe('$ref.app.v_1.visible');
-        expect([f.seen.execute!.rawInput, f.seen.execute!.effectiveInput, f.seen.execute!.effectiveInput.file].every(Object.isFrozen)).toBe(true);
-        expect(f.seen.execute!.refSources[0]).toMatchObject({ snapshotId: f.source.id, viewId: 'v_1', refId: 'visible' }); f.zero();
-    });
-    it('rejects an invisible same-owner Ref before Store.resolveRef or authorization', async () => {
-        const f = fixture({ withRef: true }), client = f.open(), observation = await f.observe(client);
-        expect(receipt(await client.invoke(f.request(observation, 'hidden', { file: '$ref.app.v_1.hidden' }))).outcome).toMatchObject({ code: 'REF_NOT_VISIBLE' });
-        expect(f.calls.resolveRef).toBe(0); expect(f.calls.authorize).toBe(0); expect(f.calls.handler).toBe(0); f.zero();
-    });
-    it('keeps Ref type and mixed root selector restrictions', async () => {
-        const f = fixture({ withRef: true, refType: 'Other' }), client = f.open(), observation = await f.observe(client);
-        expect(receipt(await client.invoke(f.request(observation))).outcome).toMatchObject({
-            code: 'REF_TYPE_MISMATCH', message: 'Choose a published Ref of type File.',
-        });
-        expect(await client.invoke({ ...f.request(observation, 'mixed'), refId: 'visible' } as any)).toMatchObject({ kind: 'refused', code: 'INVOCATION_INVALID' });
-        expect(f.calls.handler).toBe(0); f.zero();
-    });
-});
-
-describe('B2-T06: post-await original source and callable revalidation', () => {
-    it('invokes the same observed Binding after a long model turn while reading the exact original Ref', async () => {
-        const f = fixture({ withRef: true }), client = f.open();
-        const observed = await client.observe();
-        expect(observed.status).toBe('observed'); if (observed.status !== 'observed') return;
-        expect(client.adoptObservation(observed.observation.observationId)).toEqual({ status: 'adopted' });
-        f.publish({ refs: f.refs({ version: 'S2' }) }); f.setTime(1_000_000);
-        const request = f.request(observed.observation), result = receipt(await client.invoke(request));
-        expect(result.outcome.status).toBe('succeeded');
-        expect(f.seen.execute!.effectiveInput.file).toEqual({ version: 'S1' });
-        expect(f.calls.authorize).toBe(1); expect(f.calls.handler).toBe(1);
-        expect(receipt(await client.invoke(request))).toEqual(result); expect(f.calls.handler).toBe(1);
-        f.rebindTool(); f.publish();
-        expect(await client.invoke(f.request(observed.observation, 'disabled'))).toMatchObject({kind:'refused',code:'TOOL_SOURCE_STALE'});
-        expect(f.calls.handler).toBe(1); f.zero();
-    });
-    it('keeps an original source through long authorization without expiring ownership or bypassing current permission', async () => {
-        const f = fixture({ withRef: true });
-        const client = f.open(), observation = await f.observe(client), gate = deferred<boolean>(), started = deferred<void>();
-        f.controls.authorize = () => { started.resolve(); return gate.promise; };
-        const pending = client.invoke(f.request(observation)); await started.promise;
-        f.publish({ refs: f.refs({ version: 'S2' }) }); f.setTime(1_000_000);
-        expect(f.core.store.inspect().activeHolds).toBe(2);
-        expect(f.seen.authorize!.signal.aborted).toBe(false);
-        gate.resolve(false);
-        expect(receipt(await pending).outcome).toMatchObject({ status: 'rejected', code: 'TOOL_PERMISSION_DENIED' });
-        expect(f.calls.handler).toBe(0); expect(f.core.store.inspect().activeHolds).toBe(1); f.zero();
-    });
-    it('publishes an empty semantic projection through all after the App removes its Views', async () => {
-        const f = fixture(), client = f.open();
-        f.publish({ views: [], refs: {}, tools: {} });
-        expect(await client.observe()).toMatchObject({ status: 'observed',
-            observation: { views: [], refs: [], tools: [] } });
-        expect(f.calls.project).toBe(1); expect(f.calls.handler).toBe(0); f.zero();
-    });
-    it.each(['update', 'close'] as const)('rechecks the source page of a cross-page Ref after %s during authorization', async change => {
-        const f = fixture({ withRef: true }), client = f.open(), observation = await f.observe(client), gate = deferred<boolean>(), started = deferred<void>();
-        f.controls.authorize = () => { started.resolve(); return gate.promise; };
-        const pending = client.invoke(f.request(observation, 'cross-page', { view_id: 'v_2', file: '$ref.app.v_1.visible' }));
-        await started.promise;
-        expect(f.core.store.inspect().activeHolds).toBe(2);
-        if (change === 'update') f.publish({ refs: f.refs({ version: 'S2' }) });
-        else f.publish({ views: f.source.views.filter(view => view.id !== 'v_1'),
-            refs: Object.fromEntries(Object.entries(f.source.refs).filter(([, ref]) => ref.ownerViewId !== 'v_1')) });
+it('captures ordinary arguments and the original handler context before awaiting Host authorization', async () => {
+    const f = fixture(), gate = deferred<boolean>();
+    f.controls.authorize = () => gate.promise;
+    try {
+        const { snapshot, turn } = await f.adopt();
+        const value = { nested: ['original'] };
+        const pending = turn.invoke(f.request(snapshot, 'a', value));
+        value.nested[0] = 'mutated by caller';
+        f.publish('b', false);
         gate.resolve(true);
-        const result = receipt(await pending);
-        if (change === 'update') {
-            expect(result.outcome.status).toBe('succeeded');
-            expect(f.seen.execute!.effectiveInput.file).toEqual({ version: 'S1' });
-        } else {
-            expect(result.outcome).toMatchObject({ status: 'rejected', code: 'REF_VIEW_UNAVAILABLE', path: '$.file' });
-            expect(f.calls.handler).toBe(0);
-        }
-        expect(f.core.store.inspect().activeHolds).toBe(1); f.zero();
-    });
-    it('executes the captured binding when the registered operation publishes a new callback', async () => {
-        const f = fixture({ withRef: true }), client = f.open(), observation = await f.observe(client);
-        const later = vi.fn(() => success('later'));
-        f.binding = { ...f.binding!, execute: later };
-        f.publish({ refs: f.refs({ version: 'S2' }) });
-        const authorized = deferred<void>(), proceed = deferred<boolean>();
-        f.controls.authorize = () => { authorized.resolve(); return proceed.promise; };
-        const operation = client.invoke(f.request(observation));
-        await authorized.promise;
-        f.binding = { ...f.binding!, execute: () => success('even later') };
-        f.publish({ refs: f.refs({ version: 'S3' }) });
-        proceed.resolve(true);
-        expect(receipt(await operation).outcome.status).toBe('succeeded');
-        expect(f.seen.execute?.effectiveInput.file).toEqual({ version: 'S1' });
-        expect(f.calls.handler).toBe(1);
-        expect(later).not.toHaveBeenCalled();
-        f.zero();
-    });
-    it.each(['release', 'disable', 'remount', 'schema', 'identity', 'live', 'null', 'getter'] as const)('blocks %s after authorization without entering business', async change => {
-        const f = fixture(), client = f.open(), observation = await f.observe(client), gate = deferred<unknown>(), started = deferred<void>();
-        f.controls.authorize = () => { started.resolve(); return gate.promise; };
-        const pending = client.invoke(f.request(observation)); await started.promise;
-        if (change === 'release') client.releaseObservation(observation.observationId);
-        else if (change === 'disable') { f.rebindTool(); f.publish(); }
-        else if (change === 'remount') { f.remountAll(); f.publish();
-        } else if (change === 'schema') {
-            const tool = Object.values(f.source.tools)[0]!;
-            const changed = compileToolParameters({ type: 'object', properties: { x: { type: 'string' } } }); if (!changed.ok) throw new Error('Changed Tool schema must compile');
-            f.publish({ tools: { [tool.id]: { ...tool, inputSchema: changed.contract.schema } } });
-        } else if (change === 'identity') f.binding = { ...f.binding!, identity: {} };
-        else if (change === 'live') f.controls.live = () => false;
-        else if (change === 'null') f.binding = null;
-        else if (change === 'getter') f.binding = { ...f.binding!, get execute() { throw new Error('secret'); } };
-        gate.resolve(true); expect(receipt(await pending).outcome.status).toBe('rejected'); expect(f.calls.handler).toBe(0); f.zero();
-    });
-    it.each([false, true].flatMap(withRef =>
-        (['allow', 'deny', 'rebind', 'adopt'] as const).map(action => ({ withRef, action }))))(
-        'preserves the final authorization boundary with Ref=$withRef after $action', async ({ withRef, action }) => {
-            const f = fixture({ withRef }), client = f.open(), observation = await f.observe(client);
-            const started = deferred<void>(), gate = deferred<boolean>();
-            f.controls.authorize = () => { started.resolve(); return gate.promise; };
-            const pending = client.invoke(f.request(observation)); await started.promise;
-            expect(f.calls.handler).toBe(0);
-            if (action === 'rebind') { f.rebindTool(); f.publish(); }
-            if (action === 'adopt') await f.observe(client);
-            gate.resolve(action !== 'deny');
-            const result = receipt(await pending);
-            expect(result.outcome.status).toBe(action === 'allow' ? 'succeeded' : 'rejected');
-            if (action === 'deny') expect(result.outcome).toMatchObject({ code: 'TOOL_PERMISSION_DENIED' });
-            expect(f.calls.authorize).toBe(1); expect(f.calls.handler).toBe(action === 'allow' ? 1 : 0);
-            f.zero();
+        const result = await pending;
+        expect(result).toMatchObject({ status: 'completed', admitted: true, result: { success: true,
+            data: { value: { nested: ['original'] }, target: 'a' },
+        } });
+        expect(f.authorized[0]?.rawInput).toEqual({ value: { nested: ['original'] } });
+        expect(Object.isFrozen(f.authorized[0]?.effectiveInput)).toBe(true);
+        expect(f.authorized[0]?.source.snapshotId).toBe(snapshot.id);
+        const future = await f.adopt();
+        expect(future.snapshot.tools).toHaveLength(0);
+        expect(f.entries).toHaveLength(1);
+    } finally { gate.resolve(true); await f.dispose(); }
+});
+
+it('continues using the original adopted data through a producer fault and samples the recovery independently', async () => {
+    const f = fixture();
+    try {
+        const original = await f.adopt();
+        expect(commitAppFrame(f.projection, f.registry, () => { throw Error('ordinary projection error'); }).ok).toBe(false);
+        expect(f.projection.publishTo(f.core.committer).status).toBe('rejected');
+        expect(await f.turns.observe(f.interaction)).toMatchObject({ status: 'rejected' });
+        expect(await original.turn.invoke(f.request(original.snapshot, 'actual'))).toMatchObject({ status: 'completed',
+            result: { data: { target: 'a' } },
         });
+        f.publish('b');
+        const recovered = await f.adopt();
+        expect(recovered.snapshot.id).not.toBe(original.snapshot.id);
+        expect(await recovered.turn.invoke(f.request(recovered.snapshot, 'next'))).toMatchObject({ status: 'completed',
+            result: { data: { target: 'b' } },
+        });
+        expect(await original.turn.invoke(f.request(original.snapshot, 'stale'))).toMatchObject({ admitted: false });
+        expect(await f.interaction.readReceipt('actual')).toMatchObject({ status: 'completed' });
+    } finally { await f.dispose(); }
 });
 
-describe('B2-T07/T08/T09: phases, current reading and deletable results', () => {
-    it.each(['E_INVALID_ARGS', 'E_HANDLER_ERROR'])('preserves an entered business failure with code %s', async code => {
-        const f = fixture(), client = f.open(), observation = await f.observe(client);
-        f.controls.execute = () => ({ kind: 'tool-result', phase: 'entered-returned', result: { success: false, error: { code, message: 'Business declined' } } });
-        const result = receipt(await client.invoke(f.request(observation)));
-        expect(result.executionPhase).toBe('entered-returned'); expect(result.outcome.status).toBe('failed');
-        expect(result.outcome).toHaveProperty('details.result.error.code', code); f.zero();
-    });
-    it.each(['live-throw', 'live-promise', 'live-getter', 'authorize-throw', 'authorize-false', 'execute-throw', 'execute-getter', 'execute-oversize'] as const)('classifies %s by the actual boundary and keeps exception text private', async mode => {
-        const f = fixture(), client = f.open(), observation = await f.observe(client); let reads = 0;
-        const exception = { get message() { reads++; return 'secret-marker'; }, toString() { reads++; return 'secret-marker'; } };
-        if (mode === 'live-throw') f.controls.live = () => { throw exception; };
-        if (mode === 'live-promise') f.controls.live = () => Promise.resolve(true);
-        if (mode === 'live-getter') f.controls.live = () => ({ get ok() { reads++; throw exception; } });
-        if (mode === 'authorize-throw') f.controls.authorize = () => { throw exception; };
-        if (mode === 'authorize-false') f.controls.authorize = () => 'true';
-        if (mode === 'execute-throw') f.controls.execute = () => { throw exception; };
-        if (mode === 'execute-getter') f.controls.execute = () => ({ get kind() { reads++; throw exception; } });
-        if (mode === 'execute-oversize') f.controls.execute = () => success('\u0000'.repeat(100000));
-        const result = receipt(await client.invoke(f.request(observation))), entered = mode.startsWith('execute');
-        expect(result.executionPhase).toBe(entered ? 'unknown' : 'not-dispatched'); expect(result.outcome.status).toBe(entered ? 'unknown' : 'rejected');
-        if (mode.startsWith('live')) expect(result.outcome).toMatchObject({ code: 'LIVE_BINDING_CHECK_FAILED' });
-        expect(f.calls.handler).toBe(entered ? 1 : 0); expect(reads).toBe(0); expect(JSON.stringify(result)).not.toContain('secret-marker'); f.zero();
-    });
-    it('checks first and duplicate result reads every time and keeps the original result across denied/failed reads', async () => {
-        const f = fixture(), client = f.open(), observation = await f.observe(client), request = f.request(observation);
-        f.controls.read = () => false;
-        expect(code(await client.invoke(request))).toBe('RECEIPT_PERMISSION_DENIED'); expect(f.calls.handler).toBe(1);
-        f.controls.read = () => { throw new Error('secret'); }; expect(code(await client.invoke(f.request(observation)))).toBe('RECEIPT_READ_FAILED');
-        f.controls.read = () => true; receipt(await client.invoke(request)); receipt(await client.invoke(f.request(observation)));
-        expect(f.calls.read).toBe(4); expect(f.calls.handler).toBe(1); f.zero();
-    });
-    it('reads settled results after releasing Observation and expiring the original history', async () => {
-        const f = fixture({ withRef: true }), client = f.open();
-        const observation = await f.observe(client), request = f.request(observation);
-        const original = receipt(await client.invoke(request)); client.releaseObservation(observation.observationId);
-        f.publish({ refs: f.refs({ version: 'S2' }) }); f.setTime(10);
-        expect(f.core.store.acquire(f.source.id).status).toBe('rejected');
-        const before = f.authority.inspect();
-        const calls = { ...f.calls };
-        expect(receipt(await client.readReceipt(receiptQuery(request)))).toEqual(original);
-        expect(f.seen.metadata).toMatchObject({ appId: 'app', instanceId: 'run', operation: {kind:'tool',toolId:request.toolId,viewId:request.viewId}, source: original.source });
-        expect(f.authority.inspect()).toEqual(before);
-        expect(f.calls).toEqual({ ...calls, read: calls.read + 1 });
-        expect(await client.invoke({ ...request, invocationId: 'new-call-with-released-ref' }))
-            .toMatchObject({ kind: 'refused', code: 'OBSERVATION_UNAVAILABLE' });
-        f.zero();
-    });
-    it('expires content at the exact deadline but retains complete fingerprint responsibility', async () => {
-        const f = fixture({ limits: { receiptTtlMs: 10, maxEntriesPerScope: 1 } }), client = f.open(), observation = await f.observe(client), request = f.request(observation);
-        const first = receipt(await client.invoke(request)); expect(first.expiresAt).toBe(10); const before = f.authority.inspect();
-        f.setTime(9); expect(receipt(await client.readReceipt(receiptQuery(request)))).toEqual(first); f.setTime(10);
-        expect(code(await client.invoke(f.request(observation)))).toBe('RESULT_EXPIRED'); expect(code(await client.invoke(request))).toBe('RESULT_EXPIRED');
-        expect(code(await client.readReceipt(receiptQuery(request)))).toBe('RESULT_EXPIRED');
-        expect(f.authority.inspect()).toMatchObject({ receiptEntries: 1, receiptContents: 0 });
-        expect(await client.invoke(f.request(observation, 'another'))).toMatchObject({ kind: 'refused', code: 'INVOCATION_CAPACITY' });
-        expect(f.calls.handler).toBe(1); f.zero();
-    });
-    it('rejects an old query after the invocation ID is reused by a new observation', async () => {
-        vi.useFakeTimers();
-        const f = fixture({ limits: { receiptTtlMs: 10 } }), client = f.open();
+it('samples a new execution table when only the private Context changes', async () => {
+    const f = fixture();
+    try {
+        const original = await f.adopt();
+        const previous = f.core.store.readLatest(original.snapshot.appId);
+        if (previous.status !== 'ready') throw Error('Missing original data');
+        f.publish('new target', true, f.owner, 'a');
+        const current = f.core.store.readLatest(original.snapshot.appId);
+        if (current.status !== 'ready') throw Error('Missing current data');
+        expect(current.snapshot.id).toBe(previous.snapshot.id);
+        expect(await original.turn.invoke(f.request(original.snapshot, 'old'))).toMatchObject({ status: 'completed',
+            result: { data: { target: 'a' } },
+        });
+        const next = await f.adopt();
+        expect(next.snapshot.id).not.toBe(original.snapshot.id);
+        expect(await next.turn.invoke(f.request(next.snapshot, 'new'))).toMatchObject({ status: 'completed',
+            result: { data: { target: 'new target' } },
+        });
+    } finally { await f.dispose(); }
+});
+
+it.each(['actor', 'observationId', 'mode', 'source', 'effects', 'tasks', 'viewInstanceId'] as const)
+('rejects caller-supplied invocation authority field %s before policy or business callbacks', async field => {
+    const f = fixture();
+    try {
+        const { snapshot, turn } = await f.adopt();
+        const request = { ...f.request(snapshot), [field]: 'unexpected' };
+        expect(await turn.invoke(request)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_INVALID' } });
+        expect(f.authorized).toEqual([]);
+        expect(f.entries).toEqual([]);
+        expect(f.interaction.inspect().receiptEntries).toBe(0);
+    } finally { await f.dispose(); }
+});
+
+it('rejects request and execution-binding accessors without invoking them', async () => {
+    const f = fixture(), getter = vi.fn(() => { throw Error('private getter'); });
+    try {
+        const { snapshot, turn } = await f.adopt();
+        const request = Object.defineProperty(f.request(snapshot), 'input', { enumerable: true, get: getter });
+        expect(await turn.invoke(request)).toMatchObject({ admitted: false, issue: { code: 'INVOCATION_INVALID' } });
+        f.controls.resolve = binding => Object.defineProperty(binding, 'execute', { enumerable: true, get: getter });
+        expect(await turn.invoke(f.request(snapshot))).toMatchObject({ admitted: false, issue: { code: 'EXECUTION_BINDING_FAILED' } });
+        expect(getter).not.toHaveBeenCalled();
+        expect(f.entries).toEqual([]);
+        expect(f.interaction.inspect().receiptEntries).toBe(0);
+        expect(f.core.store.inspect().activeHolds).toBe(1);
+    } finally { await f.dispose(); }
+});
+
+it('does not re-read the public configuration policy after capturing its original methods', async () => {
+    const f = fixture();
+    const getter = vi.fn(() => { throw Error('private config'); });
+    try {
+        const corrupt = Object.defineProperty({ ...f.config }, 'policy', { enumerable: true, get: getter });
+        expect(() => createAppInteraction(f.core.store, corrupt)).toThrow('Invalid App interaction configuration');
+        const replacement = vi.fn(() => false);
+        f.config.policy.authorize = replacement;
+        const { turn, snapshot } = await f.adopt();
+        expect(await turn.invoke(f.request(snapshot))).toMatchObject({ status: 'completed' });
+        expect(replacement).not.toHaveBeenCalled();
+        expect(getter).not.toHaveBeenCalled();
+    } finally { await f.dispose(); }
+});
+
+it('requires the actual store identity capability at construction', async () => {
+    const f = fixture();
+    try {
+        const store = { ...f.core.store };
+        Reflect.deleteProperty(store, 'readAppIdentity');
+        expect(() => Reflect.apply(createAppInteraction, undefined, [store, f.config])).toThrow(TypeError);
+    } finally { await f.dispose(); }
+});
+
+it('releases the invocation data hold when execution retention runs out of bytes and permits a later attempt', async () => {
+    const sizing = fixture();
+    const measuredOwners = [sizing.registry.retainExecution(), sizing.registry.retainExecution()];
+    const maxRetainedBytes = sizing.registry.inspect().retainedBytes;
+    for (const owner of measuredOwners) owner.release();
+    await sizing.dispose();
+
+    const f = fixture({ maxRetainedBytes });
+    try {
+        const { turn, snapshot } = await f.adopt();
+        const extraOwner = f.registry.retainExecution();
+        const request = f.request(snapshot);
         try {
-            const first = f.request(await f.observe(client), 'reused');
-            f.controls.execute = () => success('first');
-            const original = receipt(await client.invoke(first));
-            const second = f.request(await f.observe(client), first.invocationId);
-            expect(second.observationId).not.toBe(first.observationId);
-            expect(receipt(await client.readReceipt(receiptQuery(first)))).toEqual(original);
-            expect(vi.getTimerCount()).toBe(1);
-            f.setTime(original.expiresAt);
-            await vi.advanceTimersByTimeAsync(10);
-            expect(vi.getTimerCount()).toBe(0);
-            expect(f.authority.inspect().receiptEntries).toBe(0);
-
-            f.controls.execute = () => success('second');
-            const replacement = receipt(await client.invoke(second));
-            expect(replacement.outcome).toMatchObject({ status: 'succeeded', value: { data: { value: 'second' } } });
-            const before = f.authority.inspect(), reads = f.calls.read;
-            expect(code(await client.readReceipt(receiptQuery(first)))).toBe('RESULT_UNAVAILABLE');
-            expect(f.calls.read).toBe(reads);
-            expect(receipt(await client.readReceipt(receiptQuery(second)))).toEqual(replacement);
-            expect(f.calls.handler).toBe(2);
-            expect(f.authority.inspect()).toEqual(before);
-        } finally { f.zero(); vi.useRealTimers(); }
-    });
-    it('accepts only the two bounded own fields of a receipt query', async () => {
-        const f = fixture(), client = f.open(), observation = await f.observe(client);
-        const invocationId = '🙂'.repeat(64);
-        const request = f.request(observation, invocationId), query = receiptQuery(request);
-        const original = receipt(await client.invoke(request));
-        const before = f.authority.inspect(), reads = f.calls.read;
-        let getterReads = 0;
-        const invalid: unknown[] = [
-            request,
-            { ...query, extra: true },
-            { observationId: query.observationId },
-            { ...query, observationId: '' },
-            { ...query, invocationId: 123 },
-            { ...query, observationId: invocationId + 'x' },
-            { ...query, invocationId: invocationId + 'x' },
-            { ...query, get invocationId() { getterReads++; return invocationId; } },
-        ];
-        for (const raw of invalid) expect(code(await client.readReceipt(raw as ReceiptQuery))).toBe('INVOCATION_INVALID');
-        expect(getterReads).toBe(0);
-        expect(f.calls.read).toBe(reads);
-        expect(receipt(await client.readReceipt(query))).toEqual(original);
-        expect(f.authority.inspect()).toEqual(before);
-        expect(f.calls.handler).toBe(1);
-        f.zero();
-    });
-    it('rechecks close and expiry after a suspended read policy and retains read charges until settlement', async () => {
-        const f = fixture(), client = f.open(), observation = await f.observe(client), gate = deferred<boolean>(), started = deferred<void>();
-        receipt(await client.invoke(f.request(observation)));
-        f.controls.read = () => { started.resolve(); return gate.promise; };
-        const pending = client.readReceipt(receiptQuery(f.request(observation))); await started.promise; client.close();
-        expect(f.authority.inspect()).toMatchObject({ activeReads: 1, receiptContents: 0 });
-        expect((await client.observe()).status).toBe('rejected'); gate.resolve(true);
-        expect(code(await pending)).toBe('APP_INTERACTION_UNAVAILABLE'); f.zero();
-    });
+            expect(f.registry.inspect().retainedBytes).toBe(maxRetainedBytes);
+            expect(await turn.invoke(request)).toMatchObject({ status: 'rejected', admitted: false,
+                issue: { code: 'SNAPSHOT_UNAVAILABLE' },
+            });
+            expect(f.interaction.inspect()).toMatchObject({ activeInvocations: 0, receiptEntries: 0 });
+            expect(f.entries).toEqual([]);
+            expect(f.core.store.inspect().activeHolds).toBe(1);
+        } finally { extraOwner.release(); }
+        expect(await turn.invoke(request)).toMatchObject({ status: 'completed', admitted: true });
+        expect(f.core.store.inspect().activeHolds).toBe(1);
+    } finally { await f.dispose(); }
 });
 
-describe('B2-T01/T11 additional revocation and completion faults', () => {
-    it('revokes settled interactions on stop with no leaked work or revival', async () => {
-        const f = fixture(), client = f.open(), observation = await f.observe(client);
-        receipt(await client.invoke(f.request(observation)));
-        f.core.lifecycle.stop();
-        expect(code(await client.invoke(f.request(observation)))).toBe('APP_INTERACTION_UNAVAILABLE');
-        expect(f.authority.inspect()).toMatchObject({ receiptEntries: 0 }); f.zero();
-    });
-    it('keeps settled reading separate from temporary degraded source availability', async () => {
-        const f = fixture(), client = f.open(), observation = await f.observe(client);
-        receipt(await client.invoke(f.request(observation)));
-        expect(f.core.committer.accept({ healthySince: 1,  schemaVersion: 9, ...context, producerSeq: 20, sourceEpoch: 20, capturedAt: 0,
-            views: f.source.views, refs: { malformed: null }, tools: f.source.tools }).status).toBe('rejected');
-        expect(f.core.store.readLatest('app').status).toBe('degraded');
-        receipt(await client.invoke(f.request(observation))); expect((await client.observe()).status).toBe('rejected'); f.zero();
-    });
-    it('settles a dispatched call while now throws without reading its exception or retaining active work', async () => {
-        const f = fixture(), client = f.open(), observation = await f.observe(client), started = deferred<void>(), gate = deferred<unknown>();
-        f.controls.execute = () => { started.resolve(); return gate.promise; };
-        const pending = client.invoke(f.request(observation)); await started.promise; f.setClockError(true); gate.resolve(success());
-        expect(code(await pending)).toBe('RESULT_UNAVAILABLE'); expect(code(await client.invoke(f.request(observation)))).toBe('RESULT_UNAVAILABLE');
-        expect(f.authority.inspect()).toMatchObject({ activeInvocations: 0, activeReads: 0, receiptEntries: 1 });
-        expect(f.clockMessageReads).toBe(0); f.setClockError(false);
-        expect(code(await client.invoke(f.request(observation)))).toBe('RESULT_UNAVAILABLE'); expect(f.calls.handler).toBe(1); f.zero();
-    });
-    it('refuses an invalid admission clock before claiming any ID or running callbacks', async () => {
-        const f = fixture(); f.setTime(10); const client = f.open(), observation = await f.observe(client); f.setTime(9);
-        expect(await client.invoke(f.request(observation))).toMatchObject({ kind: 'refused', code: 'OBSERVATION_INTERNAL_ERROR' });
-        expect(f.authority.inspect()).toMatchObject({ receiptEntries: 0 }); expect(f.calls.authorize).toBe(0);
-        f.setTime(10); f.zero();
-    });
-});
-
-describe('Receipt admission and Snapshot ownership', () => {
-    it('checks first-read admission before business and independently limits duplicate/cache reads', async () => {
-        const f = fixture({ limits: { maxReads: 1 } }), client = f.open(), observation = await f.observe(client), gate = deferred<boolean>(), started = deferred<void>();
-        f.controls.read = () => { started.resolve(); return gate.promise; };
-        const pending = client.invoke(f.request(observation)); await started.promise;
-        expect(await client.invoke(f.request(observation))).toMatchObject({ kind: 'unavailable', code: 'RECEIPT_READ_CAPACITY' });
-        expect(await client.invoke(f.request(observation, 'new'))).toMatchObject({ kind: 'refused', code: 'RECEIPT_READ_CAPACITY' });
-        expect(code(await client.invoke(f.request(observation)))).toBe('RECEIPT_READ_CAPACITY');
-        expect(f.calls.handler).toBe(1); expect(f.authority.inspect().receiptEntries).toBe(1); gate.resolve(true); receipt(await pending); f.zero();
-    });
-    it.each(['maxEntriesPerScope', 'maxEntries'] as const)('enforces %s without evicting an original result', async field => {
-        const f = fixture({ limits: { [field]: 2 } }), client = f.open(), current = await f.observe(client);
-        const one = f.request(current, 'one');
-        receipt(await client.invoke(one)); receipt(await client.invoke(f.request(current, 'two')));
-        expect(await client.invoke(f.request(current, 'three'))).toMatchObject({ kind: 'refused', code: 'INVOCATION_CAPACITY' });
-        receipt(await client.readReceipt(receiptQuery(one))); expect(f.calls.handler).toBe(2); f.zero();
-    });
-    it('admits one actual invocation, even while its authorization is pending', async () => {
-        const f = fixture(), client = f.open(), current = await f.observe(client);
-        const gate = deferred<boolean>(), started = deferred<void>();
-        f.controls.authorize = () => { started.resolve(); return gate.promise; };
-        const request = f.request(current, 'first'), running = client.invoke(request); await started.promise;
-        expect(await client.invoke(f.request(current, 'second'))).toMatchObject({ kind: 'refused', code: 'INVOCATION_CAPACITY' });
-        expect(f.authority.inspect()).toMatchObject({ activeInvocations: 1, receiptEntries: 1 });
-        gate.resolve(true); receipt(await running); receipt(await client.readReceipt(receiptQuery(request))); expect(f.calls.handler).toBe(1); f.zero();
-    });
-    it('bounds independent receipt reads across retained observations', async () => {
-        const f = fixture({ limits: { maxReads: 2 } }), client = f.open(), previous = await f.observe(client);
-        const old = f.request(previous, 'old'); receipt(await client.invoke(old));
-        const current = await f.observe(client), request = f.request(current, 'current'); receipt(await client.invoke(request));
-        const gate = deferred<boolean>(), started = deferred<void>(); let running = 0;
-        f.controls.read = () => { if (++running === 2) started.resolve(); return gate.promise; };
-        const one = client.readReceipt(receiptQuery(old)), two = client.readReceipt(receiptQuery(request)); await started.promise;
-        expect(code(await client.readReceipt(receiptQuery(request)))).toBe('RECEIPT_READ_CAPACITY');
-        gate.resolve(true); receipt(await one); receipt(await two); f.zero();
-    });
-    it('keeps the original invocation source while the next observation is adopted', async () => {
-        const f = fixture(), client = f.open(), first = await f.observe(client), gate = deferred<unknown>(), started = deferred<void>();
-        f.controls.execute = () => { started.resolve(); return gate.promise; };
-        const original = f.request(first, 'one'), running = client.invoke(original); await started.promise;
-        expect(f.core.store.inspect().activeHolds).toBe(2);
-        f.publish({ refs: f.refs({ version: 'S2' }) }); const current = await f.observe(client);
-        expect(f.core.store.inspect().activeHolds).toBe(2);
-        expect(await client.invoke(f.request(current, 'other-source'))).toMatchObject({ kind: 'refused', code: 'INVOCATION_CAPACITY' });
-        gate.resolve(success()); receipt(await running);
-        expect(receipt(await client.readReceipt(receiptQuery(original))).source?.snapshotId).toBe(f.source.id);
-        expect(f.authority.inspect().activeInvocations).toBe(0); expect(f.calls.handler).toBe(1); f.zero();
-    });
-    it('honors independent Store lease limits without widening them', async () => {
-        const f = fixture({ store: { maxActiveHolds: 2 } }), client = f.open(), observation = await f.observe(client);
-        const held = f.core.store.acquire(f.source.id);
-        if (held.status !== 'acquired') throw Error(held.issue.code);
-        try {
-            expect(receipt(await client.invoke(f.request(observation))).outcome).toMatchObject({ status: 'rejected', code: 'SNAPSHOT_CAPACITY' });
-            expect(f.calls.handler).toBe(0);
-        } finally { held.hold.release(); f.zero(); }
-    });
-    it('rejects canonical control-character amplification at the new entry without calling business', async () => {
-        const f = fixture(), client = f.open(), observation = await f.observe(client);
-        expect(await client.invoke(f.request(observation, 'amp', { text: '\u0000'.repeat(24000) }))).toMatchObject({ kind: 'refused', code: 'INVOCATION_INVALID' });
-        expect(f.calls.handler).toBe(0); expect(f.authority.inspect().receiptEntries).toBe(0); f.zero();
-    });
-    it('rejects every retired profile and historical capacity key at its own path', () => {
-        for (const key of ['request','rawInput','metadata','fact','receipt','maxReceipts','maxReceiptsPerObservation']) {
-            expect(() => normalizeInteractionLimits({ [key]: {} })).toThrow(expect.objectContaining({path:'options.interactionLimits.'+key}));
-        }
-    });
-    it.each(Object.entries({ maxPendingInvocations:64, maxReads:64, maxEntriesPerScope:128, maxEntries:128,
-        maxReceiptContents:128, maxReceiptBytes:128*RECEIPT_BYTES, receiptTtlMs:600000 }))('does not raise or disable the hard %s budget', (key, hard) => {
-        for (const value of [0, -1, NaN, 1.5, hard + 1])
-            expect(() => normalizeInteractionLimits({[key]:value})).toThrow(expect.objectContaining({path:'options.interactionLimits.'+key}));
-    });
-});
-
-describe('Fixed Invocation JSON depth, node and encoded-byte limits', () => {
-    it('uses all fixed envelope profiles in the real invocation rather than Host overrides', async () => {
-        const copies=vi.spyOn(wire,'copyWireJson'),checks=vi.spyOn(wire,'checkWireJson');
-        const f=fixture(), client=f.open(), o=await f.observe(client);
-        try {
-            const got=receipt(await client.invoke(f.request(o,'fixed',{text:'汉字\u0000'})));
-            expect(got.outcome.status).toBe('succeeded');
-            const profiles=copies.mock.calls.map(([,limits])=>limits);
-            for(const [maxDepth,maxNodes,maxCanonicalBytes] of [[33,10005,136*1024],[8,256,32*1024],[52,32032,520*1024],[54,33000,RECEIPT_BYTES]])
-                expect(profiles).toContainEqual({maxDepth,maxNodes,maxCanonicalBytes});
-            expect(checks.mock.calls.map(([,limits])=>limits)).toContainEqual(expect.objectContaining({maxCanonicalBytes:128*1024}));
-        } finally {f.zero();}
-    });
-    it.each([['depth',35],['nodes',10006],['bytes',140*1024]] as const)('rejects an oversized %s request before any entry',async(field,n)=>{
-        const f=fixture(), client=f.open(), o=await f.observe(client);
-        const value:JsonValue=field==='depth'?Array.from({length:n}).reduce<JsonValue>(v=>[v],null):field==='nodes'?Array(n).fill(null):'x'.repeat(n);
-        try{
-            expect(await client.invoke(f.request(o,'oversize',{value}))).toMatchObject({kind:'refused',code:'INVOCATION_INVALID'});
-            expect(f.calls.handler).toBe(0);expect(f.calls.authorize).toBe(0);expect(f.authority.inspect().receiptEntries).toBe(0);
-        }finally{f.zero();}
-    });
-    it.each([['depth',55],['nodes',33001],['bytes',530*1024]] as const)('keeps an unrepresentable execution fact (%s) distinct from a business rejection',async(field,n)=>{
-        const f=fixture(),client=f.open(),o=await f.observe(client);
-        const value:JsonValue=field==='depth'?Array.from({length:n}).reduce<JsonValue>(v=>[v],null):field==='nodes'?Array(n).fill(null):'x'.repeat(n);
-        f.controls.execute=()=>success(value);
-        try{
-            expect(receipt(await client.invoke(f.request(o,'oversize-fact')))).toMatchObject({executionPhase:'unknown',outcome:{status:'unknown'}});
-            expect(f.calls.handler).toBe(1);
-        }finally{f.zero();}
-    });
-});
-
-describe('B2-Q01: stopped and successor instance authority', () => {
-    it('rejects stores without required identity capability at construction, preserving the legacy structural type', () => {
-        const f = fixture(), { readAppIdentity: _, ...legacy } = f.store;
-        expect(() => createAppInteraction(legacy as never, { ...f.input, namespace: 'missing', now: f.now })).toThrow('Invalid observation registry store'); f.zero();
-    });
-    it.each(['project', 'authorize', 'execute', 'read'] as const)('cancels %s on stop and retains its responsibility until actual settlement', async stage => {
-        const f = fixture();
-        const client = f.open(), gate = deferred<unknown>(), started = deferred<void>(); let signal: CancellationSignal | undefined;
-        if (stage === 'project') {
-            f.controls.project = ctx => { signal = ctx.signal; started.resolve(); return gate.promise; };
-            const pending = client.observe(); await started.promise;
-            f.core.lifecycle.stop();
-            expect(f.authority.inspect()).toMatchObject({ observations: { reservations: 1, cancelledReservations: 1 } });
-            expect(signal!.aborted).toBe(true); gate.resolve(f.grant()); expect((await pending).status).toBe('rejected'); f.zero(); return;
-        }
-        const observation = await f.observe(client);
-        if (stage === 'authorize') f.controls.authorize = ctx => { signal = ctx.signal; started.resolve(); return gate.promise; };
-        if (stage === 'execute') f.controls.execute = ctx => { signal = ctx.signal; started.resolve(); return gate.promise; };
-        if (stage === 'read') f.controls.read = (_, s) => { signal = s; started.resolve(); return gate.promise; };
-        const pending = client.invoke(f.request(observation)); await started.promise;
-        f.core.lifecycle.stop();
-        expect(f.authority.inspect().observations.closed).toBe(true); expect(signal!.aborted).toBe(true);
-        expect(f.authority.inspect().activeInvocations + f.authority.inspect().activeReads).toBeGreaterThan(0);
-        expect((await client.observe()).status).toBe('rejected');
-        gate.resolve(stage === 'execute' ? success() : true);
-        expect(code(await pending)).toBe(stage === 'authorize' ? 'APP_STOPPED' : 'APP_INTERACTION_UNAVAILABLE');
-        client.close(); await f.authority.whenClosed(); expect(f.calls.handler).toBe(stage === 'authorize' ? 0 : 1); f.zero();
-    });
-    it('revalidates stop after an already suspended reading policy returns true', async () => {
-        const f = fixture(), client = f.open(), observation = await f.observe(client), gate = deferred<boolean>(), started = deferred<void>();
-        receipt(await client.invoke(f.request(observation)));
-        f.controls.read = () => { started.resolve(); return gate.promise; };
-        const pending = client.invoke(f.request(observation)); await started.promise;
-        f.core.lifecycle.stop(); gate.resolve(true);
-        expect(code(await pending)).toBe('APP_INTERACTION_UNAVAILABLE'); expect(f.calls.handler).toBe(1); f.zero();
-    });
-    it('starts a same-name successor unready with its own observation and authority', async () => {
-        const f = fixture(), old = f.open(), first = await f.observe(old);
-        const originalRequest = f.request(first);
-        receipt(await old.invoke(originalRequest));
-        f.core.lifecycle.stop();
-        const successor = createSnapshotCore({ ...context, instanceId: 'run-2', now: f.now });
-        const replacement = createAppInteraction(successor.store, { ...f.input, instanceId: 'run-2', namespace: 'replacement', now: f.now });
-        expect(code(await replacement.observe())).toBe('SNAPSHOT_UNREADY');
-        expect(code(await old.invoke(originalRequest))).toBe('APP_INTERACTION_UNAVAILABLE');
-        f.core.lifecycle.stop();
-        expect(successor.store.readAppIdentity('app')).toEqual({ status: 'active', instanceId: 'run-2' });
-        const next = createViewOwnedTools('app', 'run-2');
-        next.defineViewTypes([{ name: "File", multiplicity: 'multiple', tools: [{ name:'run', description:'Synthetic tool', inputSchema:{type:'object',properties:{}} }] }]);
-        const plan = next.prepareFrame([{idPrefix:'v',type:'File',owner:{},bindings:[{name:'run',enabled:true,execute:()=>({success:true})}]}]);
-        const mounted = plan.instances[0]!, tool = plan.tools[0]!;
-        expect(successor.committer.accept({ healthySince: 1,
-            schemaVersion: 9, appId: 'app', instanceId: 'run-2', producerSeq: 1, sourceEpoch: 1, capturedAt: 0,
-            views: [{ toolBindings: mounted.toolBindings, id: mounted.viewId, viewInstanceId: mounted.viewInstanceId,
-                type: 'File', name: 'new', region: 'dynamic', content: { format: 'markdown-v1', value: 'new' } }],
-            refs: {}, tools: { [tool.id]: tool },
-        }, 'authoritative', next.viewTypes()).status).toBe('published');
-        const observation = await f.observe(replacement);
-        expect(code(await replacement.invoke(originalRequest))).toBe('OBSERVATION_UNAVAILABLE');
-        expect(receipt(await replacement.invoke(f.request(observation, 'new'))).source?.instanceId).toBe('run-2');
-        replacement.close();
-        await replacement.whenClosed();
-        successor.lifecycle.dispose();
-        next.dispose();
-        f.zero();
-        f.core.lifecycle.dispose();
-    });
-});
-
-
-it('refuses an interaction bound to a different or stopped App instance', async () => {
+it.each([
+    ['nodes', Array(10_001).fill(null)],
+    ['wire bytes', '\u0000'.repeat(24_000)],
+    ['depth', Array.from({ length: 26 }).reduce<JsonValue>(value => ({ value }), null)],
+    ['routing input', undefined],
+])('refuses invalid or oversized %s input before authorization and keeps the ID unclaimed', async (kind, raw) => {
     const f = fixture();
-    const wrong = createAppInteraction(f.store, { ...f.input, instanceId: 'wrong-instance', namespace: 'wrong', now: f.now });
-    expect(code(await wrong.observe())).toBe('APP_INTERACTION_UNAVAILABLE');
-    wrong.close();
-    f.core.lifecycle.stop();
-    expect(code(await f.authority.observe())).toBe('APP_INTERACTION_UNAVAILABLE');
-    f.zero();
+    try {
+        const { snapshot, turn } = await f.adopt();
+        const valid = f.request(snapshot, 'a', 'valid');
+        const request = kind === 'routing input'
+            ? { ...valid, input: { view_id: 'page' } }
+            : f.request(snapshot, 'a', raw);
+        expect(await turn.invoke(request)).toMatchObject({ status: 'rejected', admitted: false });
+        expect(f.authorized).toEqual([]);
+        expect(f.entries).toEqual([]);
+        expect(f.interaction.inspect().receiptEntries).toBe(0);
+        expect(await turn.invoke(valid)).toMatchObject({ status: 'completed' });
+    } finally { await f.dispose(); }
 });
 
-
-it('B1 rejects an authorization waiter when the Receiver recovers identical content before dispatch', async () => {
-    const f = fixture(), client = f.open(), observed = await f.observe(client);
-    const gate = deferred<unknown>(), entered = deferred<void>();
-    f.controls.authorize = () => { entered.resolve(); return gate.promise; };
-    const pending = client.invoke(f.request(observed, 'old-period'));
-    await entered.promise;
-    f.core.lifecycle.invalidatePublication({ code: 'SNAPSHOT_UNAVAILABLE', message: 'Receiver fault' });
-    expect(f.publish()).toMatchObject({ revision: 2, admissionSinceRevision: 2 });
-    gate.resolve(true);
-    expect(receipt(await pending)).toMatchObject({ executionPhase: 'not-dispatched', outcome: { status: 'rejected', code: 'TOOL_SOURCE_STALE' } });
-    expect(f.calls.handler).toBe(0);
-    f.controls.authorize = () => true;
-    const next = await f.observe(client);
-    expect(receipt(await client.invoke(f.request(next, 'new-period'))).outcome.status).toBe('succeeded');
-    expect(f.calls.handler).toBe(1);
-    f.zero();
+it('accepts the exact raw JSON node budget together with a required multiple View ID', async () => {
+    const f = fixture({ multiplicity: 'multiple' });
+    try {
+        const { snapshot, turn } = await f.adopt();
+        const input = Array(9_998).fill(null);
+        expect(await turn.invoke(f.request(snapshot, 'maximum', input))).toMatchObject({ status: 'completed', admitted: true });
+        expect(f.entries[0]?.value).toHaveLength(input.length);
+        expect(await turn.invoke(f.request(snapshot, 'over', [...input, null]))).toMatchObject({ status: 'rejected', admitted: false });
+        expect(f.entries).toHaveLength(1);
+    } finally { await f.dispose(); }
 });
 
-it('captures different functions for observations sharing one deduplicated data snapshot', async () => {
-    const f = fixture(), old = await f.observe(f.authority);
-    const later = vi.fn(() => success('later'));
-    f.binding = { ...f.binding!, execute: later };
-    expect(f.publish()).toBe(f.source);
-    expect(receipt(await f.authority.invoke(f.request(old, 'old-binding'))).outcome.status).toBe('succeeded');
-    expect(f.calls.handler).toBe(1);
-    expect(later).not.toHaveBeenCalled();
-    const newObservation = await f.observe(f.authority);
-    expect(newObservation.source.snapshotId).toBe(old.source.snapshotId);
-    expect(receipt(await f.authority.invoke(f.request(newObservation, 'new-binding'))).outcome.status).toBe('succeeded');
-    expect(later).toHaveBeenCalledOnce();
-    f.zero();
+it('executes a published large tool ID within the full request budget and keeps the independent input limit', async () => {
+    const f = fixture({ toolName: 'x'.repeat(140 * 1024) });
+    try {
+        const { snapshot, turn } = await f.adopt();
+        const publication = f.projection.nextPublication();
+        if (!('draft' in publication)) throw Error(publication.failure.issue.message);
+        const frameBytes = utf8Size(JSON.stringify({ ...publication.draft, viewTypes: f.registry.viewTypes() }));
+        const request = f.request(snapshot, 'large-tool');
+        const requestBytes = utf8Size(JSON.stringify(request));
+        expect(frameBytes).toBeLessThan(4 * 1024 * 1024);
+        expect(requestBytes).toBeGreaterThan(136 * 1024);
+        expect(requestBytes).toBeLessThan(TOOL_REQUEST_LIMITS.maxCanonicalBytes);
+        const receipt = await turn.invoke(request);
+        expect(receipt, `Published frame ${frameBytes} bytes, request ${requestBytes} bytes`).toMatchObject({ status: 'completed', admitted: true });
+        expect(await turn.invoke(request)).toEqual(receipt);
+        expect(await turn.invoke(f.request(snapshot, 'large-tool', 'different input')))
+            .toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ID_CONFLICT' } });
+
+        const inputBytes = RAW_TOOL_ARGUMENT_LIMITS.maxCanonicalBytes;
+        const value = 'y'.repeat(inputBytes - utf8Size(JSON.stringify({ value: '' })));
+        expect(utf8Size(JSON.stringify({ value }))).toBe(inputBytes);
+        expect(await turn.invoke(f.request(snapshot, 'at-input-limit', value))).toMatchObject({ status: 'completed', admitted: true });
+        const oversized = f.request(snapshot, 'above-input-limit', value + 'y');
+        expect(utf8Size(JSON.stringify(oversized))).toBeLessThan(TOOL_REQUEST_LIMITS.maxCanonicalBytes);
+        expect(await turn.invoke(oversized)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_INVALID' } });
+        expect(f.entries).toHaveLength(2);
+        expect(f.authorized.map(({ invocationId }) => invocationId)).toEqual(['large-tool', 'at-input-limit']);
+    } finally { await f.dispose(); }
 });
 
-it('rejects a trusted resolver that reenters publication while capturing the registered functions', async () => {
+it.each(['throw', 'false'] as const)('keeps Host authorization %s unadmitted without exposing private data', async denial => {
     const f = fixture();
-    const client = createAppInteraction(f.store, { ...f.input, namespace: 'sync-reentry', now: f.now,
-        execution: { resolve: () => {
-            if (f.core.currentPublication()?.sourceEpoch === 1) expect(f.publish()).toBe(f.source);
-            return f.binding;
-        } } });
-    expect(await client.observe()).toMatchObject({ status: 'rejected', issue: { code: 'OBSERVATION_WINDOW_CHANGED' } });
-    expect(f.core.store.inspect().activeHolds).toBe(0);
-    expect((await client.observe()).status).toBe('observed');
-    client.close();
-    await client.whenClosed();
-    f.zero();
+    try {
+        const { snapshot, turn } = await f.adopt();
+        f.controls.authorize = () => { if (denial === 'throw') throw Error('secret'); return false; };
+        const denied = await turn.invoke(f.request(snapshot));
+        expect(denied).toMatchObject({ status: 'rejected', admitted: false, issue: {
+            code: denial === 'throw' ? 'INVOCATION_AUTHORIZATION_FAILED' : 'INVOCATION_PERMISSION_DENIED',
+        } });
+        expect(JSON.stringify(denied)).not.toContain('secret');
+        expect(f.entries).toEqual([]);
+        expect(f.interaction.inspect().receiptEntries).toBe(0);
+        f.controls.authorize = () => true;
+        expect(await turn.invoke(f.request(snapshot))).toMatchObject({ status: 'completed' });
+    } finally { await f.dispose(); }
 });
 
-it('prevents a synchronously replaced local snapshot from pairing with a later resolver table', async () => {
-    const f = fixture();
-    const store = { ...f.store, acquire(id: string) {
-        const held = f.store.acquire(id);
-        if (id === f.source.id) f.publish({ refs: f.refs({ version: 'S2' }) });
-        return held;
-    } };
-    const client = createAppInteraction(store, { ...f.input, namespace: 'store-reentry', now: f.now });
-    expect(await client.observe()).toMatchObject({ status: 'rejected', issue: { code: 'OBSERVATION_WINDOW_CHANGED' } });
-    expect(f.core.store.inspect().activeHolds).toBe(0);
-    expect((await client.observe()).status).toBe('observed');
-    client.close();
-    await client.whenClosed();
-    f.zero();
+it.each(['retire', 'host', 'stop'] as const)('rechecks %s after asynchronous authorization and before admission', async change => {
+    const f = fixture(), gate = deferred<boolean>();
+    f.controls.authorize = () => gate.promise;
+    try {
+        const { snapshot, turn } = await f.adopt();
+        const pending = turn.invoke(f.request(snapshot));
+        if (change === 'retire') turn.release();
+        if (change === 'host') f.setHostLive(false);
+        if (change === 'stop') f.core.lifecycle.stop();
+        gate.resolve(true);
+        expect(await pending).toMatchObject({ status: 'rejected', admitted: false });
+        expect(f.interaction.inspect()).toMatchObject({ receiptEntries: 0, activeInvocations: 0 });
+        expect(f.entries).toEqual([]);
+    } finally { gate.resolve(true); await f.dispose(); }
 });
 
-it.each([false, true])('hands off the exact hosted sample across a normal update or a health break (%s)', async degraded => {
+it('a change in future tool projection leaves an already adopted grant intact', async () => {
     const f = fixture();
-    const held = f.core.store.acquire(f.source.id);
-    if (held.status !== 'acquired') throw Error(held.issue.code);
-    const ready = deferred<ObservationSample>(), release = vi.fn();
-    const { interaction: client } = createHostedAppInteraction(f.store, { appId: f.input.appId, instanceId: f.input.instanceId,
-        policy: f.input.policy, namespace: 'hosted-handoff', now: f.now,
-        sampleProjection: () => ready.promise });
-    const observation = client.observe();
-    expect(await client.observe()).toMatchObject({ status: 'rejected', issue: { code: 'OBSERVATION_CAPACITY' } });
-    ready.resolve({ status: 'sampled', hold: held.hold, execution: { resolve: () => f.binding },
-        retainExecution: () => () => {}, release });
-    if (degraded) f.core.lifecycle.invalidatePublication({ code: 'SNAPSHOT_UNAVAILABLE', message: 'Receiver fault' });
-    f.publish({ refs: f.refs({ version: 'S2' }) });
-    const result = await observation;
-    if (degraded) {
-        expect(result).toMatchObject({ status: 'rejected', issue: { code: 'OBSERVATION_WINDOW_CHANGED' } });
-        expect(release).toHaveBeenCalledOnce();
-        expect(f.core.store.inspect().activeHolds).toBe(0);
-    } else {
-        expect(result).toMatchObject({ status: 'observed', observation: { source: { snapshotId: f.source.id } } });
-        expect(release).not.toHaveBeenCalled();
-    }
-    client.close();
-    await client.whenClosed();
-    expect(release).toHaveBeenCalledOnce();
-    f.zero();
+    try {
+        const { snapshot, turn } = await f.adopt();
+        f.setToolsVisible(false);
+        expect(await turn.invoke(f.request(snapshot))).toMatchObject({ status: 'completed' });
+        const next = await f.adopt();
+        expect(next.snapshot.tools).toHaveLength(0);
+        expect(f.entries).toHaveLength(1);
+    } finally { await f.dispose(); }
 });
 
-it('requires exactly one configured source of original execution bindings', () => {
+it('reads the original record only on permission and reveals no difference between denied and absent results', async () => {
     const f = fixture();
-    const { execution, ...options } = f.input;
-    const config = { ...options, namespace: 'choose-execution', now: f.now };
-    const sampleProjection = async () => ({ status: 'rejected', issue: { code: 'SNAPSHOT_UNAVAILABLE', message: 'No frame' } } as const);
-    expect(() => createHostedAppInteraction(f.store, config as never)).toThrow('Invalid App interaction configuration');
-    expect(() => createHostedAppInteraction(f.store, { ...config, execution, sampleProjection } as never))
-        .toThrow('Invalid App interaction configuration');
-    expect(() => createAppInteraction(f.store, { ...config, execution: { ...execution, retain: () => {} } } as never))
-        .toThrow('Invalid App interaction configuration');
-    f.zero();
+    try {
+        const { snapshot, turn } = await f.adopt();
+        const request = f.request(snapshot);
+        f.controls.canReadReceipt = () => false;
+        expect(await turn.invoke(request)).toMatchObject({ status: 'unavailable', admitted: true, invocationId: 'call' });
+        const omitted = await f.interaction.readReceipt('absent');
+        expect(await f.interaction.readReceipt('call')).toEqual(omitted);
+        expect(await turn.invoke(request)).toEqual(omitted);
+        f.controls.canReadReceipt = () => { throw Error('private read policy'); };
+        expect(await f.interaction.readReceipt('call')).toEqual(omitted);
+        expect(await turn.invoke(request)).toEqual(omitted);
+        f.controls.canReadReceipt = () => true;
+        expect(await turn.invoke(request)).toMatchObject({ status: 'completed', admitted: true });
+        expect(f.entries).toHaveLength(1);
+        expect(f.read.at(-1)).toEqual({
+            appId: snapshot.appId, instanceId: snapshot.instanceId, invocationId: 'call', snapshotId: snapshot.id,
+            operation: { kind: 'tool', toolId: snapshot.tools[0]!.id, viewId: snapshot.views[0]!.id, viewInstanceId: snapshot.views[0]!.viewInstanceId },
+        });
+        const successor = await f.adopt();
+        expect(await successor.turn.invoke(f.request(successor.snapshot))).toMatchObject({
+            status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ID_CONFLICT' },
+        });
+        expect(await f.interaction.readReceipt('call')).toMatchObject({ status: 'completed' });
+    } finally { await f.dispose(); }
+});
+
+it('rechecks receipt expiry after an asynchronous read policy allows it', async () => {
+    const f = fixture(), gate = deferred<boolean>();
+    try {
+        const { snapshot, turn } = await f.adopt();
+        expect(await turn.invoke(f.request(snapshot))).toMatchObject({ status: 'completed' });
+        f.controls.canReadReceipt = () => gate.promise;
+        const reading = f.interaction.readReceipt('call');
+        f.setTime(60_010);
+        gate.resolve(true);
+        expect(await reading).toEqual(await f.interaction.readReceipt('absent'));
+        expect(await turn.invoke(f.request(snapshot))).toMatchObject({ status: 'unavailable', admitted: true });
+        expect(f.entries).toHaveLength(1);
+    } finally { gate.resolve(true); await f.dispose(); }
+});
+
+it('reports an inaccessible result when the completion clock fails and preserves deduplication', async () => {
+    const f = fixture(), gate = deferred();
+    try {
+        const { snapshot, turn } = await f.adopt();
+        f.controls.resolve = original => ({ async execute(context) {
+            await gate.promise;
+            return original.execute(context);
+        } });
+        const running = turn.invoke(f.request(snapshot));
+        await new Promise<void>(done => setImmediate(done));
+        expect(f.interaction.inspect().activeInvocations).toBe(1);
+        f.failClock(true);
+        gate.resolve();
+        expect(await running).toMatchObject({ status: 'unavailable', admitted: true });
+        expect(f.interaction.inspect()).toMatchObject({ activeInvocations: 0, receiptEntries: 1, receiptContents: 0 });
+        expect(await turn.invoke(f.request(snapshot))).toMatchObject({ status: 'unavailable', admitted: true });
+        expect(await turn.invoke(f.request(snapshot, 'new'))).toMatchObject({ status: 'rejected', admitted: false });
+        expect(f.entries).toHaveLength(1);
+    } finally { gate.resolve(); await f.dispose(); }
 });

@@ -39,7 +39,13 @@ let sequence = 0;
 const contexts = new Set<any>();
 const adoptedContexts = new WeakSet<object>();
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const browserDocument = ['Complete document <header> & introduction', '正文 αβγ\n'.repeat(8_192), 'Complete document tail'].join('\n');
 const server = http.createServer((request, response) => {
+    if (request.url === '/whole-document') {
+        response.setHeader('content-type', 'text/plain; charset=utf-8');
+        response.end(browserDocument);
+        return;
+    }
     if (request.url === '/ascii-svg' || request.url === '/wide-svg') {
         response.setHeader('content-type', 'image/svg+xml');
         response.write('<svg><!--');
@@ -74,7 +80,7 @@ function instruction(context: any, appId: string): string {
     const root = modelViews(context.messages as Array<{ role: string; content: unknown; region: string }>)
         .find(view => view.id === 'root' && view.type === 'Root' && view.appId === appId);
     assert.ok(root, `Application Instruction for ${appId}`);
-    assert.equal(root.message.region, 'static');
+    assert.equal(root.message.region, appId === 'terminal' ? 'static' : 'dynamic');
     return root.markup;
 }
 function tool(context: any, name: string): string {
@@ -172,7 +178,7 @@ try {
     assert.deepEqual(initialPreview.map(app => app.name), ['system_ide', 'terminal', 'lite_browser']);
     assert.ok(initialPreview[0].views.some(view => view.id === 'workspace'));
     assert.ok(initialPreview[1].views.some(view => view.id === 'term_console'));
-    assert.equal(initialPreview[2].status, 'pending');
+    assert.equal(initialPreview[2].status, 'registered');
     assert.equal(initialPreview[2].installationId, browserInstallation);
     assert.equal(initialPreview[2].views.length, 0);
     facts.initialPreview = initialPreview;
@@ -200,7 +206,7 @@ try {
     assert.ok(modelViews(restored.messages).some(page => page.type === 'Workspace' && page.id === 'workspace'));
     assert.ok(restored.tools['system_ide-Workspace-multi_open_file']);
     assert.ok(restored.tools['terminal-TerminalConsole-new_terminal_and_send_command']);
-    assert.ok(content(restored).includes('lite_browser'), 'Pending Browser remains discoverable');
+    assert.ok(content(restored).includes('lite_browser'), 'Registered Browser remains discoverable');
     release(restored);
     source.setAppEnabled('terminal', false);
     const explicitlyDisabled = await observe();
@@ -227,11 +233,11 @@ try {
     assert.equal((await preview())[0].views.filter(view => view.content.includes('export const answer = 42;')).length, 1);
     pass('opening a file publishes its View and enables its local tools before the next observation');
 
-    // Exercise the real default clock beyond the previous fixed 30-second expiry.
+    await switchContext(opened);
     await sleep(31_000);
     await invoke(opened, ideTool('read_loaded_diagnostics'), { view_id: firstDetail });
     release(opened);
-    pass('a held observation remains callable after 31 seconds; diagnostics use its FileDetail view_id');
+    pass('an adopted Turn remains callable after 31 seconds and targets the original FileDetail');
 
     await call(ideTool('edit_file'), { view_id: firstDetail, oldString: 'answer = 42', newString: 'answer = 43' });
     const edited = await observe();
@@ -307,7 +313,7 @@ try {
     assert.deepEqual(twoTerminals.tools[loadMore].inputSchema.jsonSchema, terminal.tools[loadMore].inputSchema.jsonSchema);
     assert.ok(modelViews(twoTerminals.messages).some(page => page.appId === 'terminal' && page.type === 'Terminal' && page.id === secondId));
     await invoke(twoTerminals, loadMore, { view_id: secondId, tail_lines: 10 });
-    await invoke(twoTerminals, terminalTool('close_terminal'), { view_id: secondId });
+    await invoke(twoTerminals, 'system-close_view', { app_id: 'terminal', view_id: secondId });
     const closedTerminal = await invoke(twoTerminals, loadMore, { view_id: secondId, tail_lines: 10 }, 'rejected');
     assert.equal(closedTerminal.error?.code, 'VIEW_INSTANCE_REVOKED');
     release(twoTerminals);
@@ -315,25 +321,27 @@ try {
         !modelViews(context.messages).some(page => page.appId === 'terminal' && page.type === 'Terminal' && page.id === secondId),
         'second Terminal View removed');
     await invoke(remainingTerminal, loadMore, { view_id: terminalId, tail_lines: 10 });
-    await invoke(remainingTerminal, terminalTool('close_terminal'), { view_id: terminalId });
+    await invoke(remainingTerminal, 'system-close_view', { app_id: 'terminal', view_id: terminalId });
     release(remainingTerminal);
     release(terminal);
     const terminalsClosed = await eventually(context => !context.tools[loadMore], 'last Terminal closed');
     assert.equal(instruction(terminalsClosed, 'terminal'), terminalInstruction);
-    assert.ok(!terminalsClosed.tools[terminalTool('close_terminal')]);
+    assert.ok(!modelViews(terminalsClosed.messages).some(page => page.appId === 'terminal' && page.type === 'Terminal'));
     release(terminalsClosed);
     pass('Terminal runs through View-local tools and rejects a closed terminal binding');
 
     const installedBrowser = () => desktop.listApps().find(app => app.installationId === browserInstallation);
-    assert.equal(installedBrowser()?.status, 'pending');
+    assert.equal(installedBrowser()?.status, 'registered');
     assert.equal(installedBrowser()?.appId, undefined);
     const launched = await call('system-open_app', { installation_id: browserInstallation });
     const browserId = (launched.result as { app_id: string }).app_id;
     assert.equal(browserId, installedBrowser()?.appId);
     assert.equal(browserId, 'lite_browser');
-    const fetchPage = browserId + '-Root-fetch_url', closePage = browserId + '-Page-close_page';
+    const fetchPage = browserId + '-Root-fetch_url';
     const browser = await eventually(context => !!context.tools[fetchPage], 'lazy browser ready');
-    assert.ok(!browser.tools[closePage]);
+    const pages = (context: typeof browser) => modelViews(context.messages)
+        .filter(view => view.appId === browserId && view.type === 'Page');
+    assert.deepEqual(pages(browser), []);
     const browserInstruction = instruction(browser, browserId);
     assert.match(browserInstruction, /Use open_result/);
     release(browser);
@@ -344,19 +352,22 @@ try {
     const address = server.address() as { port: number };
     await call(fetchPage, { url: `http://127.0.0.1:${address.port}/fixture`, format: 'text' });
     const page = await observe();
-    assert.ok(content(page).includes('SEMANTIC_BROWSER_OK'));
     assert.equal(instruction(page, browserId), browserInstruction);
-    assert.ok(modelViews(page.messages).some(view => view.appId === browserId && view.type === 'Page' && view.markup.includes('SEMANTIC_BROWSER_OK')));
+    assert.equal(pages(page).length, 1);
+    const pageView = pages(page)[0]!;
+    assert.equal(pageView.id, 'page');
+    assert.ok(pageView.markup.includes('SEMANTIC_BROWSER_OK'));
     const browserPreview = (await preview()).find(app => app.installationId === browserInstallation);
     assert.equal(browserPreview?.status, 'running');
     assert.ok(browserPreview?.views.some(view => view.content.includes('SEMANTIC_BROWSER_OK')));
-    await invoke(page, closePage, {});
+    const closePage = 'system-close_view';
+    const pageRoute = { app_id: browserId, view_id: pageView.id };
+    await invoke(page, closePage, pageRoute);
+    const stalePage = await invoke(page, closePage, pageRoute, 'rejected');
+    assert.equal(stalePage.error?.code, 'VIEW_INSTANCE_REVOKED');
     release(page);
-    const stalePage = await invoke(page, closePage, {}, 'rejected');
-    assert.equal(stalePage.error?.code, 'SEMANTIC_CONTEXT_RELEASED');
-    const pageClosed = await eventually(context => !context.tools[closePage], 'Browser Page closed');
+    const pageClosed = await eventually(context => pages(context).length === 0, 'Browser Page closed');
     assert.equal(instruction(pageClosed, browserId), browserInstruction);
-    assert.ok(!modelViews(pageClosed.messages).some(view => view.appId === browserId && view.type === 'Page'));
     release(pageClosed);
     const baseURL = `http://127.0.0.1:${address.port}`;
     assert.equal((await call(fetchPage, { url: baseURL + '/image' })).outcomeStatus, 'succeeded');
@@ -370,43 +381,45 @@ try {
         assert.equal(failed.error?.code, 'FETCH_FAILED');
         if (route !== '/broken-image') assert.match(failed.error?.message ?? '', /size exceeds 5MB/);
         const failedPage = await observe();
-        const body = modelViews(failedPage.messages).find(view => view.appId === browserId && view.type === 'Page')?.markup ?? '';
+        assert.equal(pages(failedPage).length, 1);
+        const body = pages(failedPage)[0]!.markup;
         assert.match(body, /Status: error/);
         assert.doesNotMatch(body, /Image fetched successfully/);
         release(failedPage);
     }
-    await call(fetchPage, { url: baseURL + '/fixture', format: 'text' });
+    const fetched = await call(fetchPage, { url: baseURL + '/whole-document', format: 'text' });
+    assert.equal(fetched.result.view_id, pageRoute.view_id);
+    assert.ok(!Object.hasOwn(fetched.result, 'projectionWarning'));
     const recovered = await observe();
-    assert.ok(modelViews(recovered.messages).some(view => view.appId === browserId && view.type === 'Page'
-        && view.markup.includes('SEMANTIC_BROWSER_OK')));
-    release(recovered);
+    const currentDocument = (await preview()).find(app => app.installationId === browserInstallation)?.views;
+    assert.deepEqual(currentDocument?.map(view => view.id), ['root', 'search', pageRoute.view_id]);
+    assert.ok(currentDocument?.find(view => view.id === pageRoute.view_id)?.content.endsWith('```\n' + browserDocument + '\n```'));
+    const escapedDocument = browserDocument.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    assert.equal(pages(recovered).length, 1);
+    assert.ok(pages(recovered)[0]!.markup.includes(escapedDocument));
+    assert.match(pages(recovered)[0]!.markup, /Status: success/);
+    pass('Browser enforces raw and decoded body limits, reports stream failure and recovers with the entire document');
 
-    const constrained = await runtime.createDesktop('browser_limit');
-    const installation = await constrained.registerPendingApp({ installationId: 'browser',
-        localPath: path.join(repo, 'demo-apps/lite-browser-app'), projectionLimits: { maxViews: 2 } });
-    const constrainedApp = await constrained.openApp(installation);
-    const constrainedSource = new SemanticAOTUIDrivenSource(constrained);
-    const limited = await constrainedSource.getContext();
-    try {
-        await limited.adopt!();
-        const capacity = await limited.executeTool!(fetchPage, { url: baseURL + '/image' }, 'image-over-capacity');
-        assert.equal(capacity?.error?.code, 'OBSERVATION_CAPACITY');
-        assert.equal(capacity?.error?.message, 'The browser View could not be prepared.');
-        const preserved = await constrainedApp.preview();
-        if (preserved.status !== 'previewed') throw Error(preserved.issue.message);
-        assert.deepEqual(preserved.views.map(view => view.type).sort(), ['Root', 'Search']);
-    } finally {
-        await limited.release?.();
-        constrainedSource.dispose();
-        assert.equal((await constrained.beginClose().completion).resourcesReleased, true);
-    }
-    pass('Browser bounds raw bytes and decoded text, recovers after read errors, and preserves pages on capacity rejection');
+    await invoke(recovered, 'system-collapse_view', { ...pageRoute, note: 'Read <document> next' });
+    const folded = await observe();
+    assert.match(pages(folded)[0]!.markup, /Read &lt;document&gt; next/);
+    assert.doesNotMatch(pages(folded)[0]!.markup, /Complete document tail/);
+    assert.ok((await preview()).find(app => app.installationId === browserInstallation)?.views
+        .find(view => view.id === pageRoute.view_id)?.content.includes(browserDocument));
+    await invoke(folded, 'system-expand_view', pageRoute);
+    const expandedPage = await observe();
+    assert.ok(pages(expandedPage)[0]!.markup.includes(escapedDocument));
+    assert.doesNotMatch(pages(expandedPage)[0]!.markup, /Read &lt;document&gt; next/);
+    release(expandedPage);
+    release(folded);
+    release(recovered);
+    pass('Host Browser layout keeps the entire App page in preview and renders its body after expansion');
 
     const browserClosed = await call('system-close_app', { app_id: browserId });
     assert.deepEqual(browserClosed.result, { success: true, app_id: browserId });
-    assert.equal(installedBrowser()?.status, 'closed');
+    assert.equal(installedBrowser()?.status, 'registered');
     assert.equal(installedBrowser()?.appId, undefined);
-    assert.equal((await preview()).find(app => app.installationId === browserInstallation)?.status, 'closed');
+    assert.equal((await preview()).find(app => app.installationId === browserInstallation)?.status, 'registered');
     pass('a lazy Browser uses the same installation, discovery, invocation and View lifecycle');
     pass('workflow instructions remain available while View data and callable tools change');
 

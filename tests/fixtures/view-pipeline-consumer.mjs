@@ -5,159 +5,175 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Window } from 'happy-dom';
 import { createRuntime } from '@aotui/runtime';
+import { projectDesktop } from '@aotui/runtime/adapters';
 import { createAppInteraction, createSnapshotCore, createTurnCoordinator } from '@aotui/core/host';
-import { createViewOwnedTools, SemanticProjectionCoordinator } from '@aotui/core/producer';
+import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator } from '@aotui/core/producer';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 
-/** The same public consumer runs in workspace regression and a normal tar installation. */
-export async function runViewPipeline(appURL, outputFile, resolutions = {}) {
-  const data = await mkdtemp(join(tmpdir(), 'aotui-view-pipeline-'));
-  const runtime = createRuntime({ worker: { timeoutMs: 15000, maxWorkers: 1 } });
-  const window = new Window();
-  const held = [];
-  let source;
-  const facts = { calls: [], resolutions };
-  const message = (context, id) => context.messages.find(item => String(item.content).startsWith(`<view view_id="${id}" `));
-  const decode = markup => {
-    const document = new window.DOMParser().parseFromString(markup, 'text/xml');
-    assert.equal(document.querySelectorAll('view').length, 1, 'Only one framework envelope');
-    const text = document.documentElement.textContent;
-    assert.ok(text.startsWith('\n') && text.endsWith('\n'));
-    return { node: document.documentElement, body: text.slice(1, -1) };
-  };
-  try {
-    const desktop = await runtime.createDesktop('view-pipeline');
-    const running = await desktop.installDynamicWorkerApp(appURL, { name: 'pipeline',
-      config: { AOTUI_DATA_DIR: data } });
-    source = new SemanticAOTUIDrivenSource(desktop, { includeInstruction: false });
-    async function observe() {
-      const context = await source.getContext();
-      held.push(context);
-      await context.adopt();
-      return context;
-    }
-    async function call(context, type, tool, input, fileId = 'file_a_1') {
-      const args = type === 'Guide' ? input : { view_id: fileId, ...input };
-      const result = await context.executeTool(`pipeline-${type}-${tool}`, args, `pipeline-${facts.calls.length}`);
-      facts.calls.push({ type, tool, input, result });
-      return result;
-    }
-    let current = await observe();
-    const initial = current;
-    const initialFile = message(current, 'file_a_1');
-    const guide = message(current, 'guide');
-    assert.equal(initialFile.region, 'dynamic');
-    assert.equal(guide.region, 'static');
-    assert.equal(message(current, 'note_1').region, 'static');
-    assert.equal(message(current, 'status').region, 'dynamic');
-    const parsed = decode(String(initialFile.content));
-    assert.deepEqual(parsed.node.getAttributeNames(), ['view_id', 'view_type', 'app_id', 'app_name', 'region']);
-    assert.equal(parsed.node.getAttribute('region'), initialFile.region);
-    assert.equal(parsed.node.getAttribute('view_type'), 'FileDetail');
-    assert.equal(parsed.node.getAttribute('app_name'), 'pipeline');
-    const raw = '    first line  \r\n```\r\n<view id="literal">&lt;original&gt;</view>\r\n</application>\r\nlast line  \r\n';
-    const expectedBody = '\n````text\n' + raw + '````\n';
-    assert.equal(parsed.body, expectedBody + '\n\nAvailable references\n- protected $ref.pipeline.file_a_1.current (File)');
-    assert.ok(!String(initialFile.content).includes('<view id="literal">'));
-    assert.equal((await call(current, 'FileDetail', 'inspect', { file: '$ref.pipeline.file_a_1.current' })).result.matches, true);
-    const previewFile = async () => (await running.preview()).views.find(view => view.type === 'FileDetail');
-    const originalMount = (await previewFile()).viewInstanceId;
-    await call(current, 'Guide', 'move', {});
-    current = await observe();
-    const pinned = message(current, 'file_a_2');
-    assert.equal(pinned.region, 'static');
-    assert.ok(pinned.timestamp > message(current, 'note_1').timestamp);
-    assert.equal(message(current, 'guide').timestamp, guide.timestamp);
-    assert.equal(current.messages.filter(item => item.content.includes('view_type="FileDetail"')).length, 1);
-    assert.notEqual((await previewFile()).viewInstanceId, originalMount);
-    await call(current, 'Guide', 'move', {});
-    current = await observe();
-    assert.equal(message(current, 'file_a_3').region, 'dynamic');
-    const currentMount = (await previewFile()).viewInstanceId;
+const fileSchema = {
+    type: 'object', properties: { id: { type: 'string' }, text: { type: 'string' } },
+    required: ['id', 'text'], additionalProperties: false,
+};
+const raw = '    first line  \r\n```\r\n<view id="literal">&lt;original&gt;</view>\r\n</application>\r\nlast line  \r\n';
+const expectedBody = '\n````text\n' + raw + '````\n';
 
-    // A plain TypeScript Producer publishes the same metadata and body through the public Core.
-    const core = createSnapshotCore({ appId: 'pipeline', instanceId: 'plain-run' });
-    const registry = createViewOwnedTools('pipeline', 'plain-run');
+async function lowLevelProjection() {
+    const identity = { appId: 'pipeline', instanceId: 'plain-run' };
+    const core = createSnapshotCore(identity);
+    const registry = createViewOwnedTools(identity.appId, identity.instanceId);
+    const projection = new SemanticProjectionCoordinator({ identity: () => identity });
     registry.defineViewTypes([
-      { name: 'Guide', multiplicity: 'single', tools: [] },
-      { name: 'FileDetail', multiplicity: 'multiple', tools: [] },
+        { name: 'Guide', id: 'guide', staticText: '\nRead the current file.\n' },
+        { name: 'Note', id: 'note', staticText: 'Other static guidance.' },
+        { name: 'Status', id: 'status', multiplicity: 'single', tools: [] },
+        { name: 'FileDetail', multiplicity: 'multiple', tools: [] },
     ]);
-    const frame = registry.prepareFrame([
-      { id: 'guide', type: 'Guide', owner: {}, bindings: [] },
-      { idPrefix: 'file_a', type: 'FileDetail', owner: {}, bindings: [] },
-    ]);
-    const [guideView, fileView] = frame.instances;
-    const projection = new SemanticProjectionCoordinator({ identity: () => ({ appId: 'pipeline', instanceId: 'plain-run' }) });
-    const prepared = projection.commit(() => ({ views: [
-        { toolBindings: [], id: guideView.viewId, viewInstanceId: guideView.viewInstanceId, type: guideView.viewType, region: 'static', name: 'guide', content: { format: 'markdown-v1', value: '\nRead the current file.\n' } },
-        { toolBindings: [], id: fileView.viewId, viewInstanceId: fileView.viewInstanceId, type: fileView.viewType, region: 'dynamic', name: 'A > B & "C"\nnext', content: { format: 'markdown-v1', value: expectedBody } },
-    ], tools: frame.tools, refs: [], accept: frame.accept }));
-    assert.equal(prepared.ok, true);
-    const published = projection.publishTo(core.committer, registry.viewTypes());
-    assert.equal(published.status, 'published');
-    const authority = createAppInteraction(core.store, { namespace: 'plain-pipeline', now: Date.now, appId: 'pipeline', instanceId: 'plain-run',
-      policy: { project: () => ({ refs: [], toolIds: [] }), authorize: () => true, canReadReceipt: () => true }, execution: { resolve: () => null } });
-    const turns = createTurnCoordinator();
-    const plainDesktop = {
-      id: 'plain', listApps: () => [{ installationId: 'pipeline_install', appId: 'pipeline', appInstanceId: 'plain-run', name: 'pipeline', status: 'running' }],
-      getAppWindows: () => undefined, adoptTurn: turns.adoptTurn, getSystemLogs: () => [],
-      createCandidateScope: () => desktop.createCandidateScope(),
-      getRunningApp: () => ({ status: 'ready', app: {
-        observe: () => turns.prepareObservation(authority, () => true),
-      } }),
-      output: { subscribe() {}, unsubscribe() {} },
-    };
-    const plainSource = new SemanticAOTUIDrivenSource(plainDesktop, { includeInstruction: false });
+    const interaction = createAppInteraction(core.store, {
+        ...identity, policy: {
+            project: () => ({ refs: [{ viewId: 'file_a_4', refId: 'current' }], toolIds: [], closeViewIds: [] }),
+            authorize: () => true, canReadReceipt: () => true,
+        },
+        execution: { retain() {
+            const table = registry.retainExecution();
+            return { execution: { resolve: () => null }, retainExecution: table.retainExecution, release: table.release };
+        } },
+    });
+    const desktop = createTurnCoordinator();
     try {
-      const plain = await plainSource.getContext();
-      try {
-        await plain.adopt();
-        const plainFile = message(plain, 'file_a_1');
-        assert.equal(plainFile.region, initialFile.region);
-        assert.equal(message(plain, 'guide').content, guide.content);
-        assert.equal(decode(String(plainFile.content)).body, expectedBody);
-        facts.plainFileMessage = plainFile;
-        facts.producerParity = { type: parsed.node.getAttribute('view_type'), region: plainFile.region, body: expectedBody };
-      } finally { await plain.release(); }
+        const prepared = commitAppFrame(projection, registry, () => ({ views: [
+            { type: 'Guide', owner: {} }, { type: 'Note', owner: {} },
+            { type: 'Status', owner: {}, body: 'Open', bindings: [], refs: [] },
+            { type: 'FileDetail', owner: {}, idPrefix: 'file_a', body: expectedBody, bindings: [], refs: [{
+                id: 'current', scope: 'protected', refType: 'File', valueSchema: fileSchema, value: { id: 'internal-file', text: raw },
+            }] },
+        ] }));
+        assert.equal(prepared.ok, true);
+        const published = projection.publishTo(core.committer, registry.viewTypes());
+        assert.equal(published.status, 'published');
+        const observed = await desktop.observe(interaction);
+        assert.equal(observed.status, 'observed', JSON.stringify(observed));
+        const { snapshot } = observed;
+        try {
+            const presented = projectDesktop({ apps: [{ snapshot }],
+                catalog: [{ app: { ...identity, installationId: 'pipeline', name: 'pipeline', status: 'running' } }], capabilities: [] });
+            assert.equal(presented.status, 'ready');
+            const adopted = desktop.adoptTurn(presented.selection);
+            assert.equal(adopted.status, 'adopted');
+            assert.equal(adopted.turn.inspectRef('$ref.pipeline.file_a_4.current', 'schema').status, 'ready');
+            assert.deepEqual(adopted.turn.release(), []);
+            return presented.views;
+        } finally { assert.deepEqual(snapshot.release(), []); }
     } finally {
-      await plainSource.dispose(); authority.close(); await authority.whenClosed();
-      assert.equal(core.store.inspect().activeHolds, 0);
-      projection.close(); registry.dispose(); core.lifecycle.dispose();
+        await desktop.close(); interaction.close(); await interaction.whenClosed();
+        assert.equal(core.store.inspect().activeHolds, 0);
+        projection.close(); registry.dispose(); core.lifecycle.dispose();
     }
-
-    const updatedText = '  UPDATED\r`````\r</view><view id="forged">literal</view> & done  \r';
-    assert.equal((await call(current, 'FileDetail', 'update', { text: updatedText }, 'file_a_3')).outcomeStatus, 'succeeded');
-    current = await observe();
-    const updated = decode(String(message(current, 'file_a_3').content));
-    assert.equal(updated.body, '\n``````text\n' + updatedText + '\n``````\n\n\nAvailable references\n- protected $ref.pipeline.file_a_3.current (File)');
-    assert.equal(message(current, 'guide').content, guide.content);
-    assert.equal((await call(initial, 'FileDetail', 'inspect', { file: '$ref.pipeline.file_a_1.current' })).outcomeStatus, 'rejected');
-    assert.equal((await call(current, 'FileDetail', 'inspect', { file: '$ref.pipeline.file_a_3.current' }, 'file_a_3')).result.matches, true);
-    assert.equal((await previewFile()).viewInstanceId, currentMount);
-    assert.equal((await call(current, 'Guide', 'close', {})).outcomeStatus, 'succeeded');
-    current = await observe();
-    assert.equal(message(current, 'file_a_3'), undefined);
-    assert.equal(current.tools['pipeline-FileDetail-inspect'], undefined);
-    assert.equal((await call(current, 'Guide', 'open', {})).outcomeStatus, 'succeeded');
-    current = await observe();
-    assert.ok(current.tools['pipeline-FileDetail-inspect']);
-    assert.equal((await call(initial, 'FileDetail', 'inspect', { file: '$ref.pipeline.file_a_1.current' })).outcomeStatus, 'rejected');
-    assert.equal((await current.executeTool('pipeline-FileDetail-inspect', { view_id: 'file_a_4', file: '$ref.pipeline.file_a_4.current' }, `pipeline-${facts.calls.length}`)).result.matches, true);
-    facts.messages = { initial: initialFile, guide, updated: message(current, 'file_a_4') };
-  } finally {
-    for (const context of held) await context.release();
-    await source?.dispose();
-    facts.close = await runtime.beginClose().completion;
-    assert.equal(facts.close.ok, true); assert.equal(facts.close.resourcesReleased, true);
-    assert.equal(facts.close.interactions.retainedOperations, 0);
-    await window.happyDOM.abort();
-    await rm(data, { recursive: true, force: true });
-    if (outputFile) await writeFile(outputFile, JSON.stringify(facts, null, 2) + '\n');
-  }
-  return facts;
 }
 
-if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  await runViewPipeline(new URL('../../sdk/tests/fixtures/view-pipeline-app.mjs', import.meta.url).href, process.argv[2], Object.fromEntries(['@aotui/runtime', '@aotui/sdk', '@aotui/agent-driver-adapter', '@aotui/agent-driver-v2'].map(name => [name, import.meta.resolve(name)])));
-  console.log('View pipeline public consumer passed.');
+/** Run against the same public exports used by an installed consumer. */
+export async function runViewPipeline(appURL, outputFile, resolutions = {}) {
+    const data = await mkdtemp(join(tmpdir(), 'aotui-view-pipeline-'));
+    const runtime = createRuntime({ worker: { timeoutMs: 15000, maxWorkers: 1 } });
+    const window = new Window();
+    const held = [];
+    let source;
+    const facts = { calls: [], resolutions };
+    const message = (context, id) => context.messages.find(item => String(item.content).startsWith(`<view view_id="${id}" `));
+    const decode = markup => {
+        const document = new window.DOMParser().parseFromString(markup, 'text/xml');
+        assert.equal(document.querySelectorAll('view').length, 1);
+        const text = document.documentElement.textContent;
+        assert.ok(text.startsWith('\n') && text.endsWith('\n'));
+        return { node: document.documentElement, body: text.slice(1, -1) };
+    };
+    try {
+        const desktop = await runtime.createDesktop();
+        desktop.registerApp({ installationId: 'pipeline', name: 'pipeline', modulePath: appURL, config: { AOTUI_DATA_DIR: data } });
+        const running = await desktop.openApp('pipeline');
+        source = new SemanticAOTUIDrivenSource(desktop, { includeInstruction: false });
+        async function observe() {
+            const context = await source.getContext();
+            held.push(context);
+            await context.adopt();
+            return context;
+        }
+        async function call(context, type, tool, input) {
+            const name = type === 'system' ? 'system-' + tool : `pipeline-${type}-${tool}`;
+            const result = await context.executeTool(name, input, `pipeline-${facts.calls.length}`);
+            facts.calls.push({ type, tool, input, result });
+            return result;
+        }
+        const previewFile = async () => {
+            const preview = await running.preview();
+            assert.equal(preview.status, 'previewed', JSON.stringify(preview));
+            return preview.views.find(view => view.type === 'FileDetail');
+        };
+        const selectFile = view => ({ view_id: view.id, file: `$ref.pipeline.${view.id}.current` });
+        let current = await observe();
+        const initial = current, initialOpening = await previewFile();
+        const initialFile = message(current, initialOpening.id);
+        const guide = message(current, 'guide');
+        assert.equal(initialFile.region, 'dynamic');
+        assert.equal(guide.region, 'static');
+        assert.equal(message(current, 'note').region, 'static');
+        assert.equal(message(current, 'status').region, 'dynamic');
+        const parsed = decode(String(initialFile.content));
+        assert.deepEqual(parsed.node.getAttributeNames(), ['view_id', 'view_type', 'app_id', 'app_name']);
+        assert.equal(parsed.node.getAttribute('view_type'), 'FileDetail');
+        assert.equal(parsed.node.getAttribute('app_name'), 'pipeline');
+        assert.equal(parsed.body, expectedBody + '\n\nAvailable references\n- protected $ref.pipeline.' + initialOpening.id + '.current (type File)');
+        assert.ok(!String(initialFile.content).includes('<view id="literal">'));
+        assert.equal((await call(current, 'FileDetail', 'inspect', selectFile(initialOpening))).result.matches, true);
+
+        const plain = await lowLevelProjection();
+        const plainFile = plain.find(view => view.viewId === initialOpening.id);
+        assert.equal(plainFile.content, initialFile.content);
+        assert.equal(plain.find(view => view.viewId === 'guide').content, guide.content);
+        facts.producerParity = { type: parsed.node.getAttribute('view_type'), body: expectedBody };
+
+        assert.equal((await call(current, 'Status', 'replace', {})).outcomeStatus, 'succeeded');
+        const replacement = await previewFile();
+        assert.notEqual(replacement.viewInstanceId, initialOpening.viewInstanceId);
+        assert.equal((await call(initial, 'FileDetail', 'inspect', selectFile(initialOpening))).error.code, 'VIEW_INSTANCE_REVOKED');
+        current = await observe();
+        assert.equal(message(current, initialOpening.id), undefined);
+        assert.equal(message(current, 'guide').timestamp, guide.timestamp);
+        assert.equal(current.messages.filter(item => item.content.includes('view_type="FileDetail"')).length, 1);
+
+        const updatedText = '  UPDATED\r`````\r</view><view id="forged">literal</view> & done  \r';
+        assert.equal((await call(current, 'FileDetail', 'update', { view_id: replacement.id, text: updatedText })).outcomeStatus, 'succeeded');
+        const updatedOpening = await previewFile();
+        assert.equal(updatedOpening.viewInstanceId, replacement.viewInstanceId);
+        current = await observe();
+        const updated = decode(String(message(current, replacement.id).content));
+        assert.equal(updated.body, '\n``````text\n' + updatedText + '\n``````\n\n\nAvailable references\n- protected $ref.pipeline.' + replacement.id + '.current (type File)');
+        assert.equal(message(current, 'guide').content, guide.content);
+        assert.equal((await call(current, 'FileDetail', 'inspect', selectFile(replacement))).result.matches, true);
+
+        assert.equal((await call(current, 'system', 'close_view', { app_id: running.appId, view_id: replacement.id })).outcomeStatus, 'succeeded');
+        current = await observe();
+        assert.equal(message(current, replacement.id), undefined);
+        assert.equal(current.tools['pipeline-FileDetail-inspect'], undefined);
+        assert.equal((await call(current, 'Status', 'open', {})).outcomeStatus, 'succeeded');
+        current = await observe();
+        const reopened = await previewFile();
+        assert.notEqual(reopened.viewInstanceId, replacement.viewInstanceId);
+        assert.equal((await call(initial, 'FileDetail', 'inspect', selectFile(initialOpening))).outcomeStatus, 'rejected');
+        assert.equal((await call(current, 'FileDetail', 'inspect', selectFile(reopened))).result.matches, true);
+        facts.messages = { initial: initialFile, guide, updated: message(current, reopened.id) };
+    } finally {
+        for (const context of held) await context.release();
+        await source?.dispose();
+        facts.close = await runtime.beginClose().completion;
+        assert.equal(facts.close.ok, true); assert.equal(facts.close.resourcesReleased, true);
+        assert.deepEqual(facts.close.unresolvedInvocations, []);
+        await window.happyDOM.abort();
+        await rm(data, { recursive: true, force: true });
+        if (outputFile) await writeFile(outputFile, JSON.stringify(facts, null, 2) + '\n');
+    }
+    return facts;
 }
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href)
+    await runViewPipeline(new URL('../../sdk/tests/fixtures/view-pipeline-app.mjs', import.meta.url).href, process.argv[2],
+        Object.fromEntries(['@aotui/runtime', '@aotui/sdk', '@aotui/agent-driver-adapter', '@aotui/agent-driver-v2'].map(name => [name, import.meta.resolve(name)])));

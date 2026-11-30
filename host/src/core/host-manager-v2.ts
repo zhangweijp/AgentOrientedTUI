@@ -32,6 +32,7 @@ import { appendIMMessage, listIMMessages, replaceIMMessages } from '../im/messag
 import { deleteIMSession, getIMSession, listIMSessions, upsertIMSession, type IMPersistedSession } from '../im/session-store.js';
 import { Config } from '../config/config.js';
 import { checkCloseTasks } from './desktop-close.js';
+import { isCompactionAnchor } from './compaction-receipt.js';
 import { PendingAppReceipts, type AppReceiptMessageQuery } from './pending-app-receipts.js';
 import type { ReceiptAccess } from '@aotui/runtime';
 import {
@@ -149,6 +150,7 @@ export class HostManagerV2 {
             modelHint: compactionPolicy.modelHint,
         });
         if (fallbackCompaction.compacted) {
+            this.imAppReceipts.get(session.source)?.source.resetStaticPresentation();
             for (const syntheticMessage of fallbackCompaction.syntheticMessages) {
                 this.emitGuiUpdate({
                     topicId: message.sessionKey,
@@ -271,8 +273,8 @@ export class HostManagerV2 {
     readIMAppReceipt(sessionKey: string, query: AppReceiptMessageQuery, timeoutMs?: number): Promise<ReceiptAccess> {
         const session = this.imSessionManager?.getSession(sessionKey);
         const binding = session && this.imAppReceipts.get(session.source);
-        if (!session || !binding) return Promise.resolve({ kind: 'unavailable', code: 'RECEIPT_LOCATOR_UNAVAILABLE',
-            message: 'The owning IM session is unavailable.' });
+        if (!session || !binding) return Promise.resolve({ status: 'unavailable', issue: { code: 'RECEIPT_LOCATOR_UNAVAILABLE',
+            message: 'The owning IM session is unavailable.' } });
         return binding.receipts.read(query, { desktop: session.desktop,
             isCurrent: () => this.imSessionManager?.getSession(sessionKey) === session,
             isAppEnabled: installationId => binding.source.isAppEnabled(installationId) }, timeoutMs);
@@ -439,6 +441,7 @@ export class HostManagerV2 {
                 const saved = input.source.addMessage(message);
                 if (results) receipts.associate(this.imMessageIds.get(saved), results);
                 if (!available) return;
+                if (isCompactionAnchor(message)) aotuiSource.resetStaticPresentation();
                 if (!agentDriver.hasPendingUpdate()) {
                     input.source.notifyUpdate();
                 }

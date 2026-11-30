@@ -5,8 +5,9 @@ import { join } from 'node:path';
 import { jsonSchema } from '@aotui/agent-driver-v2';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import { createRuntime } from '@aotui/runtime';
+import { projectDesktop, routeNativeInvocation } from '@aotui/runtime/adapters';
 import { appName, setupFiles } from './batch-ten-delivery.mjs';
-import { consoleBindings, installFixture, journal, modelCall, watchUntil } from './batch-two-support.mjs';
+import { consoleBindings, fixtureProvider, installFixture, journal, modelCall, observe, watchUntil } from './batch-two-support.mjs';
 import { claudeTurn, foundTool, REGEX_SEARCH, wireBlocks } from './claude-tool-search.mjs';
 import { fileIO } from './dist/file-io.mjs';
 import { fileUnavailable } from './dist/files.js';
@@ -83,10 +84,12 @@ export async function traditionalFiles(folder, long) {
         messages: [], tools: { read: readTool, edit: editTool }, preserveTools: true,
         async executeTool(name, input, id) {
             if (name === 'read') {
-                const text = io.read(input.path);
-                if (text !== undefined) return result(name, id, { text });
-            } else if (io.write(input.path, input.text)) {
-                return result(name, id, { saved: true });
+                const file = io.read(input.path);
+                if (file !== undefined) return result(name, id, { text: file.text });
+            } else {
+                const file = io.read(input.path);
+                const saved = file && io.write(input.path, file.version, input.text);
+                if (saved && typeof saved !== 'string') return result(name, id, { saved: true });
             }
             return { toolName: name, toolCallId: id, outcomeStatus: 'failed', error: fileUnavailable.error };
         },
@@ -116,15 +119,89 @@ export async function traditionalFiles(folder, long) {
     } finally { await run.close(); }
 }
 
+export async function independentFiles(folder) {
+    await setupFiles(folder);
+    const runtime = createRuntime(), desktop = await runtime.createDesktop();
+    const { running } = await installFixture(desktop, appName, appName, moduleURL, folder);
+    const provider = await fixtureProvider();
+    let turn;
+    async function request(label, calls) {
+        const sample = await observe(running);
+        let projected;
+        try {
+            projected = projectDesktop({ apps: [{ snapshot: sample }], catalog: desktop.listApps().map(app => ({ app })),
+                capabilities: ['closeView', 'inspectRef'] });
+            assert.equal(projected.status, 'ready');
+            const next = desktop.adoptTurn(projected.selection);
+            assert.equal(next.status, 'adopted', JSON.stringify(next));
+            assert.deepEqual(next.cleanupIssues, []);
+            turn = next.turn;
+        } finally { assert.deepEqual(sample.release(), []); }
+
+        provider.replyNext({ label, calls });
+        const response = await fetch(provider.url + '/chat/completions', {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ model: 'manual-host', stream: false,
+                messages: projected.views.map(view => ({ role: 'user', content: view.content })),
+                tools: projected.tools.map(({ name, description, inputSchema }) =>
+                    ({ type: 'function', function: { name, description, parameters: inputSchema } })),
+            }),
+        });
+        assert.equal(response.ok, true, await response.clone().text());
+        assert.deepEqual(provider.failures, []);
+        const result = (await response.json()).choices[0].message;
+        const receipts = [];
+        for (const call of result.tool_calls ?? []) {
+            const routed = routeNativeInvocation(projected.tools, call.function.name, JSON.parse(call.function.arguments), call.id);
+            assert.equal(routed.status, 'ready', JSON.stringify(routed));
+            const receipt = await turn.invoke(routed.invocation);
+            assert.equal(receipt.status, 'completed', JSON.stringify(receipt));
+            assert.equal(receipt.result.success, true, JSON.stringify(receipt));
+            assert.deepEqual(await running.readReceipt(call.id), receipt);
+            receipts.push(receipt);
+        }
+        return { projected, receipts };
+    }
+    try {
+        const first = await request('open both', ['A.txt', 'B.txt'].map((name, index) =>
+            modelCall('open-' + index, actionName('open_file'), { name })));
+        assert.ok(first.projected.tools.every(tool => tool.name !== edit));
+        const views = (await running.preview()).views;
+        const a = views.find(view => view.name === 'A.txt');
+        const b = views.find(view => view.name === 'B.txt');
+        assert.ok(a && b && a.id !== b.id);
+        const from = '$ref.' + appName + '.' + a.id + '.content';
+        const edits = await request('copy A to B', [modelCall('copy', edit, { view_id: b.id, text: from })]);
+        assert.equal(edits.projected.tools.filter(tool => tool.name === edit).length, 1);
+        assert.equal(edits.projected.views.filter(view => view.viewId === a.id || view.viewId === b.id).length, 2);
+        assert.deepEqual(turn.inspectRef(from, 'value'), { status: 'ready', value: 'Original A' });
+        await request('finish', []);
+        const disk = await readDisk(folder), writes = await journal(folder, 'writes');
+        assert.deepEqual(disk, { A: 'Original A', B: 'Original A' });
+        assert.equal(writes.length, 1);
+        assert.ok(writes[0].threadId > 0);
+        return { disk, writes, requests: provider.requests, finalSchema: edits.projected.tools.find(tool => tool.name === edit).inputSchema };
+    } finally {
+        if (turn) assert.deepEqual(turn.release(), []);
+        await provider.close();
+        const shutdown = await runtime.beginClose().completion;
+        assert.equal(shutdown.resourcesReleased, true);
+        await writeFile(join(folder, 'shutdown.json'), JSON.stringify(shutdown, null, 2));
+    }
+}
+
 export async function runtimeFiles(folder, provider, mode, task = 'lifecycle') {
     await setupFiles(folder);
     const runtime = createRuntime();
     const desktop = await runtime.createDesktop();
     const { running } = await installFixture(desktop, appName, appName, moduleURL, folder);
     const source = new SemanticAOTUIDrivenSource(desktop);
-    const run = await localModel(provider, [sourceContext(source.name, async policy => restrictContext(await source.getContext(policy), mode))]);
+    // Console has optional imports/reset. Keep the strict Native run independent
+    // and select the non-strict Provider mode explicitly for Console requests.
+    const run = await localModel(provider, [sourceContext(source.name, async policy => restrictContext(await source.getContext(policy), mode))],
+        { strict: mode !== 'console' });
     const program = (id, code, useRefs = false) => modelCall(id, 'run_code',
-        { code, imports: useRefs ? (provider === 'deepseek' ? 'default' : null) : [], reset: false });
+        { code, ...(useRefs ? {} : { imports: [] }), reset: false });
     const statement = (operation, args) => 'await tools[' + JSON.stringify(actionName(operation)) + '](' + JSON.stringify(args) + ')';
     const action = (id, name, args) => mode === 'console' ? program(id, statement(name, args))
         : mode === 'dispatch' ? modelCall(id, entry, { operation: name, target: args.view_id ?? args.name, text: args.text ?? '' })
@@ -142,6 +219,8 @@ export async function runtimeFiles(folder, provider, mode, task = 'lifecycle') {
 
     try {
         const first = await run.step('workspace', [action('open-a', 'open_file', { name: 'A.txt' })]);
+        if (mode === 'native' && !wireTools(first.body).some(tool => tool.name === 'run_code'))
+            assert.ok(userText(first.body).some(message => message.includes('Optional tool run_code is unavailable')));
         const a = await page('A.txt');
         assert.ok(a);
         const one = await run.step('only A open', [action('open-b', 'open_file', { name: 'B.txt' })]);
@@ -164,7 +243,19 @@ export async function runtimeFiles(folder, provider, mode, task = 'lifecycle') {
                 await run.step('apply four edits to B', [program('loop-edits',
                     'let body = ' + ref + '; for (const suffix of ' + JSON.stringify(updates) + ') { body += suffix; await tools[' +
                         JSON.stringify(edit) + ']({ view_id: ' + JSON.stringify(b.id) + ', text: body }); }', true)]);
-                assert.equal(assertWrite(run, 'loop-edits').result.subcalls.length, updates.length);
+                const attempted = run.results.get('loop-edits');
+                assert.equal(attempted?.outcomeStatus, 'failed');
+                assert.deepEqual(attempted.result.subcalls.map(call => [call.status, call.admitted, call.code]), [
+                    ['completed', true, undefined], ['completed', true, 'FILE_CHANGED'],
+                ]);
+                assert.deepEqual(await readDisk(folder), { A: 'Original A', B: 'Original B' + updates[0] });
+                assert.equal((await journal(folder, 'writes')).length, 1);
+                for (const [index, suffix] of updates.slice(1).entries()) {
+                    const id = 'append-after-resample-' + index;
+                    await run.step(id, [program(id, 'await tools[' + JSON.stringify(edit) + ']({ view_id: ' +
+                        JSON.stringify(b.id) + ', text: ' + ref + ' + ' + JSON.stringify(suffix) + ' });', true)]);
+                    assertWrite(run, id);
+                }
             } else {
                 for (const [index, suffix] of updates.entries()) {
                     const prior = next;
@@ -191,7 +282,8 @@ export async function runtimeFiles(folder, provider, mode, task = 'lifecycle') {
             const closedA = mode === 'console' ? assertWrite(run, 'check-closed-a-and-edit-b').result.subcalls[0].code
                 : writeReason('closed-a');
             assert.equal(closedA, 'VIEW_INSTANCE_REVOKED');
-            if (mode === 'console') assert.deepEqual(run.results.get('check-closed-a-and-edit-b').result.subcalls.map(call => call.status), ['rejected', 'succeeded']);
+            if (mode === 'console') assert.deepEqual(run.results.get('check-closed-a-and-edit-b').result.subcalls.map(call => [call.status, call.admitted]),
+                [['rejected', true], ['completed', true]]);
             else assertWrite(run, 'copy-to-b');
             assert.ok(!(await page('A.txt')));
             assert.equal((await page('B.txt')).viewInstanceId, b.viewInstanceId);
@@ -248,7 +340,14 @@ export async function claudeBackgroundFiles(folder) {
     await setupFiles(folder);
     const runtime = createRuntime();
     const desktop = await runtime.createDesktop();
-    const { running } = await installFixture(desktop, appName, appName, moduleURL, folder);
+    const authorizations = [];
+    const { running } = await installFixture(desktop, appName, appName, moduleURL, folder, {
+        project: ({ source }) => ({ toolIds: Object.keys(source.tools),
+            refs: Object.values(source.refs).map(({ ownerViewId: viewId, id: refId }) => ({ viewId, refId })),
+            closeViewIds: source.views.filter(view => view.canClose).map(view => view.id) }),
+        authorize(invocation) { authorizations.push(invocation); return true; },
+        canReadReceipt: () => true,
+    });
     const source = new SemanticAOTUIDrivenSource(desktop);
     const require = createRequire(import.meta.url);
     const { anthropic } = createRequire(require.resolve('@aotui/agent-driver-v2'))('@ai-sdk/anthropic');
@@ -257,7 +356,7 @@ export async function claudeBackgroundFiles(folder) {
     let adopted;
     desktop.adoptTurn = selection => {
         const result = adopt(selection);
-        if (result.status === 'adopted') adopted = selection.apps[0]?.candidate.observation;
+        if (result.status === 'adopted') adopted = selection.apps[0]?.snapshot;
         return result;
     };
 
@@ -297,12 +396,11 @@ export async function claudeBackgroundFiles(folder) {
         assert.ok(run.history.some(message => message.role === 'assistant' && Array.isArray(message.content) &&
             message.content.some(part => part.type === 'tool-call' && part.toolCallId === searchId && part.providerExecuted)));
 
-        let replacement, observationId;
+        let replacement;
         const stale = await run.step('Try the captured B route after background replacement',
             [modelCall(staleId, edit, { view_id: firstB.id, text: 'This must never be written' })], async body => {
                 assert.deepEqual(findEdit(body), definition);
                 assert.ok(adopted?.views.some(view => view.id === firstB.id && view.viewInstanceId === firstB.viewInstanceId));
-                observationId = adopted.observationId;
                 replacement = await signalBackgroundB(folder, running, 'Replace B during the model request', firstB);
             });
         const replay = wireBlocks(stale.body);
@@ -312,11 +410,20 @@ export async function claudeBackgroundFiles(folder) {
         assert.ok(replay.every(block => block.type !== 'tool_result'));
         const rejected = run.results.get(staleId);
         assert.equal(rejected?.error?.code, 'VIEW_INSTANCE_REVOKED');
+        assert.equal(rejected.toolCallId, staleId);
         assert.equal(run.results.size, 1);
-        const original = await running.readReceipt({ observationId, invocationId: staleId });
-        assert.equal(original.kind, 'receipt', JSON.stringify(original));
-        assert.equal(original.receipt.executionPhase, 'not-dispatched');
-        assert.equal(original.receipt.outcome.code, 'VIEW_INSTANCE_REVOKED');
+        assert.equal(authorizations.length, 1);
+        const [{ invocationId, source: binding }] = authorizations;
+        assert.equal(binding.appId, running.appId);
+        assert.equal(binding.instanceId, running.instanceId);
+        assert.equal(binding.receiver.viewInstanceId, firstB.viewInstanceId);
+        assert.notEqual(invocationId, staleId);
+        assert.equal((await running.readReceipt(staleId)).status, 'unavailable');
+        const original = await running.readReceipt(invocationId);
+        assert.equal(original.status, 'rejected', JSON.stringify(original));
+        assert.equal(original.admitted, true);
+        assert.equal(original.invocationId, invocationId);
+        assert.equal(original.issue.code, 'VIEW_INSTANCE_REVOKED');
         assert.equal(replacement.name, firstB.name);
         assert.notEqual(replacement.viewInstanceId, firstB.viewInstanceId);
 
@@ -327,6 +434,7 @@ export async function claudeBackgroundFiles(folder) {
         const results = wireBlocks(latest.body).filter(block => block.type === 'tool_result');
         assert.deepEqual(results.map(block => block.tool_use_id), [staleId]);
         assert.match(JSON.stringify(results[0]), /VIEW_INSTANCE_REVOKED/);
+        assert.ok(!JSON.stringify(results[0]).includes(invocationId));
         const disk = await readDisk(folder);
         assert.deepEqual(disk, { A: 'Original A', B: 'Original B' });
         const journal = await writes();
@@ -338,7 +446,6 @@ export async function claudeBackgroundFiles(folder) {
         await source.dispose();
         const shutdown = await runtime.beginClose().completion;
         assert.equal(shutdown.resourcesReleased, true);
-        assert.equal(shutdown.workers.report.total, 0);
         await writeFile(join(folder, 'shutdown.json'), JSON.stringify(shutdown, null, 2));
     }
 }

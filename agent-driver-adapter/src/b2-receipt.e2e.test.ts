@@ -1,5 +1,5 @@
-import { expect, it } from 'vitest';
-import { watch, existsSync } from 'node:fs';
+import { expect, it, vi } from 'vitest';
+import { existsSync } from 'node:fs';
 import { mkdtemp, writeFile, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,32 +16,38 @@ it('associates the exact cancelled Native result and Console outer result with t
     const root=await mkdtemp(join(tmpdir(),'aotui-b2-receipt-')),appPath=join(root,'app.mjs');
     const runtime=createRuntime({worker:{timeoutMs:4000}});
     let source:InstanceType<typeof SemanticAOTUIDrivenSource>|undefined;
-    const entered=new Map<string,ReturnType<typeof Promise.withResolvers<void>>>();
-    for(const name of ['native','console','close'])entered.set(name,Promise.withResolvers<void>());
-    const watcher=watch(root,()=>{for(const [name,latch] of entered)if(existsSync(join(root,'entered-'+name)))latch.resolve();});
     try {
         await writeFile(appPath,`
 import {createApp,createView,defineViewType} from ${JSON.stringify(sdk)};
-import {watch,existsSync,writeFileSync,appendFileSync} from 'node:fs';
+import {existsSync,writeFileSync,appendFileSync} from 'node:fs';
+import {setTimeout as pause} from 'node:timers/promises';
 import {join} from 'node:path';
 const folder=${JSON.stringify(root)};
 async function once(name) {
     const marker=join(folder,'entered-'+name),release=join(folder,'release-'+name);
     appendFileSync(join(folder,'calls'),name+'\\n');
-    await new Promise(resolve=>{
-        const done=()=>{if(existsSync(release)){w.close();resolve();}};
-        const w=watch(folder,done);writeFileSync(marker,'entered');done();
-    });
+    writeFileSync(marker,'entered');
+    while (!existsSync(release)) await pause(10);
     return {success:true,data:{written:name}};
 }
-const Work=defineViewType()({name:'Work',multiplicity:'single',region:'dynamic',onClose:{execute:({context})=>context.close()},tools:{
-    write:{description:'Write once',inputSchema:{type:'object',properties:{name:{enum:['native','console','close']}},required:['name']},
-        execute:({input})=>once(input.name)}
+export default createApp({app_name:'b2receipt',initialize(app) {
+    const Work = defineViewType({name:'Work',multiplicity:'single',onClose:{async execute() {
+        const value = await once('close');
+        app.publish(() => []);
+        return value;
+    }},tools:{
+        write:{description:'Write once',inputSchema:{type:'object',properties:{name:{enum:['native','console','close']}},required:['name']},
+            execute:({input})=>once(input.name)}
+    }});
+    app.defineViewTypes([Work]);
+    const page=createView(Work);
+    const first = app.publish(() => [page.frame({body:'ready'})]);
+    if (!first.ok) throw new Error(first.issue.message);
 }});
-const page=createView(Work);
-export default createApp({app_name:'b2receipt',viewTypes:[Work],initialize(a){a.publish(()=>[page.frame({body:'ready',context:{async close(){const value=await once('close');a.publish(()=>[]);return value;}}})]);}});
 `);
-        const desktop=await runtime.createDesktop(),app=await desktop.installDynamicWorkerApp(appPath,{name:'b2receipt'});
+        const desktop=await runtime.createDesktop();
+        desktop.registerApp({installationId:'b2receipt',name:'b2receipt',modulePath:appPath});
+        const app=await desktop.openApp('b2receipt');
         const pending=new PendingAppReceipts();
         const remembered:{locator:PendingAppReceipt;result:Readonly<ToolResult>;subcallId?:string}[]=[];
         source=new SemanticAOTUIDrivenSource(desktop,{onReceiptPending(locator,result,subcallId){
@@ -56,35 +62,39 @@ export default createApp({app_name:'b2receipt',viewTypes:[Work],initialize(a){a.
                 const controller=new AbortController(),id='model-'+kind;
                 const args=kind==='native'?{name:kind}:kind==='close'?{app_id:app.appId,view_id:'Work'}:{code:`await tools[${JSON.stringify(name)}]({name:"console"});`};
                 const action=ctx.executeTool!(kind==='native'?name:kind==='close'?'system-close_view':'run_code',args,id,undefined,controller.signal);
-                const early = await Promise.race([entered.get(kind)!.promise.then(() => false), action.then(result => ({ result }))]);
+                const entered = vi.waitFor(() => expect(existsSync(join(root,'entered-'+kind))).toBe(true), { interval: 10, timeout: 2000 });
+                const early = await Promise.race([entered.then(() => false), action.then(result => ({ result }))]);
                 expect(early, `${kind} must enter its handler before its wait is cancelled`).toBe(false);
                 controller.abort();
                 const result=await action;
                 expect(result).toBeDefined();
                 const saved=remembered.at(-1)!;
                 expect(saved.result).toBe(result);
-                expect(saved.locator).toMatchObject({desktopId:desktop.id,appId:app.appId,appInstanceId:app.instanceId});
+                expect(saved.locator).toMatchObject({desktopId:desktop.id,appId:app.appId,instanceId:app.instanceId});
+                expect(result).toMatchObject({ toolCallId: id });
+                expect(saved.locator.invocationId).not.toBe(id);
                 if(kind!=='console'){
-                    expect(result).toMatchObject({outcomeStatus:'unknown',error:{code:'INVOCATION_WAIT_CANCELLED'}});
-                    expect(saved.locator.invocationId).toBe(id);expect(saved.subcallId).toBeUndefined();
+                    expect(result).toMatchObject({outcomeStatus:'accepted',error:{code:'INVOCATION_PENDING'}});
+                    expect(saved.subcallId).toBeUndefined();
                 } else {
                     expect(saved.subcallId).toBe(saved.locator.invocationId);
-                    expect(saved.subcallId).toMatch(/^console:/);
+                    expect(saved.subcallId).toEqual(expect.any(String));
                     expect(result).toMatchObject({result:{subcalls:expect.arrayContaining([expect.objectContaining({
-                        invocationId:saved.subcallId,phase:'unknown',status:'unknown',
+                        invocationId:saved.subcallId,status:'pending',admitted:true,
                     })])}});
                 }
                 const messageId='saved-'+kind;pending.associate(messageId,[result!]);
+                const query={messageId,toolCallId:id,...(saved.subcallId?{subcallId:saved.subcallId}:{})};
+                expect(await pending.read(query,session,4000)).toMatchObject({status:'pending',admitted:true});
                 await writeFile(join(root,'release-'+kind),'released');
-                expect(await pending.read({messageId,toolCallId:id,...(saved.subcallId?{subcallId:saved.subcallId}:{})},session,4000))
-                    .toMatchObject({kind:'receipt',receipt:{executionPhase:'entered-returned',outcome:{status:'succeeded',value:{data:{written:kind}}}}});
+                await expect.poll(() => pending.read(query,session,4000), { interval: 20, timeout: 3000 })
+                    .toMatchObject({status:'completed',admitted:true,result:{success:true,data:{written:kind}}});
             }
             expect(await readFile(join(root,'calls'),'utf8')).toBe('native\nconsole\nclose\n');
-            expect((await app.preview()).status).toBe('previewed');
-            expect(desktop.getAppWindows(app.appId,app.instanceId)?.views).toEqual([]);
+            expect(await app.preview()).toMatchObject({status:'previewed',views:[]});
         }finally{await ctx.release?.();}
     }finally{
-        watcher.close();for(const n of ['native','console','close'])await writeFile(join(root,'release-'+n),'released');
+        for(const n of ['native','console','close'])await writeFile(join(root,'release-'+n),'released');
         await source?.dispose();await runtime.beginClose().completion;await rm(root,{recursive:true,force:true});
     }
 },20000);

@@ -2,8 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { Worker } from 'node:worker_threads';
-import { factsFile, facts, working, modules, apps, start, fileView, viewText, invoke, close, runCase } from './ide-test-harness.mjs';
+import { factsFile, facts, working, modules, apps, finish, start, fileView, viewText, invoke, close, runCase } from './ide-test-harness.mjs';
 
 // Inject only an inability to inspect a process group. Healthy release must
 // still be earned by the unmodified OS probe; this fixture never invents ESRCH.
@@ -51,28 +50,34 @@ try {
         const root = path.join(working, mode); await fs.mkdir(root);
         const file = path.join(root, 'file.ts'); await fs.writeFile(file, 'export const value = 42;\n');
         await fs.writeFile(path.join(root, 'tsconfig.json'), '{"compilerOptions":{"strict":true}}');
-        const worker = new Worker(bootstrap, { stdout: true, stderr: true, workerData: {
-            mode, entry: pathToFileURL(path.join(modules, '@aotui/runtime/dist/worker-runtime/index.js')).href,
-        } });
         const probes = [], pendingBoundaries = []; let app;
-        worker.on('message', message => {
-            if (message.type !== 'TEST_GROUP_PROBE') return;
-            probes.push(message);
-            if (message.injected && pendingBoundaries.length === 0) pendingBoundaries.push({ report: app?.host.getResourceReport(), workerThreadId: worker.threadId });
-        });
+        let closing;
+        const fixture = {
+            script: bootstrap, options: { workerData: {
+                mode, entry: pathToFileURL(path.join(modules, '@aotui/runtime/dist/worker-runtime/index.js')).href,
+            } },
+            started(worker) { worker.on('message', message => {
+                if (message.type !== 'TEST_GROUP_PROBE') return;
+                probes.push(message);
+                if (message.injected && pendingBoundaries.length === 0)
+                    pendingBoundaries.push({ report: closing?.inspect(), workerThreadId: worker.threadId });
+            }); },
+        };
         facts.probes.push({ mode, probes });
-        app = await start(root, mode, { worker });
+        app = await start(root, mode, { worker: fixture });
+        const worker = app.worker;
         await invoke(app, 'multi_open_file', { filePaths: [file] });
         const query = await invoke(app, 'lsp_hover', { line: 1, character: 15 }, { view: fileView(app, file).id });
         const detail = fileView(app, file);
         assert.ok(detail, 'The FileDetail View remains projected after the hover query');
-        assert.equal(query.value.data.view_id, detail.id);
-        assert.equal(query.value.data.value, undefined, 'The Tool result is a receipt; hover data belongs to the View');
+        assert.equal(query.result.data.view_id, detail.id);
+        assert.equal(query.result.data.value, undefined, 'The Tool result is a receipt; hover data belongs to the View');
         const hoverJson = viewText(app, detail.id).split('### hover\n')[1]?.match(/```[^\n]*\n([\s\S]*?)\n```/);
         assert.ok(hoverJson, 'The current FileDetail View contains the structured hover panel');
         const hoverValue = JSON.parse(hoverJson[1]).value;
         assert.ok(hoverValue, 'The current hover panel contains actual LSP data');
         assert.match(JSON.stringify(hoverValue), /42/);
+        closing = app.app.beginClose();
         if (mode === 'transient') {
             await close(app);
             assert.equal(worker.threadId, -1);
@@ -85,17 +90,17 @@ try {
             assert.ok(fileView(reopened, file));
             await close(reopened);
         } else {
-            await assert.rejects(app.host.close(), /APP_CLEANUP_FAILED/);
-            const report = await app.host.waitForResourceRelease();
+            const report = await closing.completion;
             facts.cleanup.push({ id: app.id, report });
+            assert.equal(report.ok, false);
             assert.equal(report.resourcesReleased, true);
-            assert.equal(report.appCleanup.report.state, 'failed');
-            assert.ok(report.appCleanup.report.issues.length > 0);
+            assert.equal(report.appCleanup[0].status, 'failed');
+            assert.ok(report.appCleanup[0].issue);
             assert.equal(worker.threadId, -1);
-            app.closed = true;
+            await finish(app);
         }
         assert.equal(pendingBoundaries.length, 1);
-        assert.notEqual(pendingBoundaries[0].report.appCleanup.report?.state, 'completed');
+        assert.notEqual(pendingBoundaries[0].report.appCleanup[0].status, 'completed');
         assert.equal(pendingBoundaries[0].report.resourcesReleased, false);
         assert.ok(pendingBoundaries[0].workerThreadId > 0);
         facts.probes.at(-1).pendingBoundaries = pendingBoundaries;
@@ -119,8 +124,7 @@ try {
 } catch (error) { facts.failure = { message: String(error), stack: error.stack }; console.error(error); process.exitCode = 1; }
 finally {
     for (const app of apps) if (!app.closed) {
-        try { await app.host.close(); } catch (error) { facts.cleanup.push({ id: app.id, failedCleanup: String(error), report: app.host.getResourceReport() }); }
-        app.host.terminate(); await app.host.waitForResourceRelease();
+        await finish(app);
     }
     // A failed assertion must not conceal live fixture-owned processes.
     for (const target of new Set(facts.probes.flatMap(item => item.probes.map(probe => probe.target)))) {

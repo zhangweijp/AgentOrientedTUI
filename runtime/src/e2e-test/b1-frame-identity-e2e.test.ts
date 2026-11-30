@@ -1,114 +1,124 @@
-import { APP_LIFECYCLE_PROTOCOL, DEFAULT_PROJECTION_LIMITS, type PreparedAppSnapshotDraft } from '@aotui/core';
-import { WORKER_PROTOCOL } from '../spi/worker-protocol/types.js';
-import { expect, it, vi } from 'vitest';
-import { Worker } from 'node:worker_threads';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { adopt, authorSdk, hostedNodeFixture, invoke, observe, selection } from './__tests__/hosted-node-fixture.js';
 
-it('isolates module handles across real Workers and revokes A→B→A Tool, close and Ref witnesses', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'aotui-b1-identity-'));
-    const workers: Worker[] = [];
-    try {
-        const sdk = new URL('../../../sdk/dist/index.js', import.meta.url).href;
-        const app = join(dir, 'app.mjs');
-        await writeFile(app, `
-            import { createApp, createView, defineViewType, ref } from ${JSON.stringify(sdk)};
-            import { parentPort } from 'node:worker_threads';
-            const File = defineViewType()({name:'File', multiplicity:'multiple', region:'dynamic',
-                tools:{read:{description:'Read current target and supplied text',
-                    inputSchema:{type:'object',properties:{text:{type:'string'}},required:['text']},
-                    execute:({context,input}) => { context.enter(); return {success:true,data:{target:context.target,text:input.text}}; }}},
-                onClose:{execute:({context}) => {context.close(); return {success:true};}}});
-            const first = createView(File,{idPrefix:'first'}), second = createView(File,{idPrefix:'second'});
-            export default createApp({app_name:'identity',viewTypes:[File],initialize(author) {
-                let key='A', scope='public', entered=0, closed=0;
-                const prefix=author.launchConfig.prefix;
-                const frame=() => [first.frame({body:prefix+key,bindingKey:key,context:{target:prefix+key,enter:()=>entered++,close:()=>closed++},
-                    refs:[ref('text',prefix+key,{scope,schema:{type:'string'}})]}),
-                    second.frame({body:prefix+'stable',context:{target:prefix+'stable',enter:()=>entered++,close:()=>closed++}})];
-                const receive=m=>{
-                    if(m.type!=='TEST_CHANGE')return;
-                    let result;
-                    if(m.candidate) result=author.publish(()=>{throw Error('candidate');},{mode:'candidate'});
-                    else { if(m.key) key=m.key; if(m.scope) scope=m.scope; result=author.publish(frame); }
-                    parentPort.postMessage({type:'TEST_CHANGED',requestId:m.requestId,ok:result.ok,state:result.state,entered,closed});
-                };
-                parentPort.on('message',receive);
-                author.registerLifecycle({close(){parentPort.off('message',receive);}});
-                author.publish(frame);
-            }});
-        `);
-        async function start(prefix: string) {
-            const worker = new Worker(new URL('../../dist/worker-runtime/index.js', import.meta.url));
-            workers.push(worker);
-            const messages: any[] = [], errors: Error[] = [];
-            worker.on('message', m=>messages.push(m)); worker.on('error', e=>errors.push(e));
-            let n=0;
-            const identity={appId:'identity',instanceId:'instance-'+prefix};
-            async function request(message: Record<string,unknown>, type?: string) {
-                const requestId=prefix+'-'+(++n);
-                worker.postMessage({...message,requestId});
-                return vi.waitFor(()=>{
-                    expect(errors).toEqual([]);
-                    const response=messages.find(m=>m.requestId===requestId&&(type ? m.type===type : !['SNAPSHOT_PREPARED','SNAPSHOT_PREPARE_FAILED'].includes(m.type)));
-                    expect(response).toBeDefined();
-                    return response;
-                },{timeout:3000,interval:5});
+let fixture: Awaited<ReturnType<typeof hostedNodeFixture>>;
+beforeAll(async () => { fixture = await hostedNodeFixture(); });
+afterAll(async () => { await fixture?.remove(); });
+
+it('isolates real Worker samples and keeps original Ref and Context through a same-ID View reopening', async () => {
+    const { modulePath } = await fixture.app(`
+        import { createApp, createView, defineViewType, ref } from ${JSON.stringify(authorSdk)};
+        export default createApp({ app_name: 'identity', initialize(author) {
+            let target = 'A';
+            const prefix = author.launchConfig.prefix;
+            const read = { description: 'Read the frozen target',
+                enabled: context => context.enabled,
+                execute: ({ context }) => ({ success: true, data: { target: context.target } }),
+            };
+            const detail = defineViewType()({ name: 'Detail', id: 'detail', multiplicity: 'single', tools: { read },
+                onClose: { enabled: context => context.enabled, execute({ context }) {
+                    page = undefined;
+                    return { success: publish().ok, data: { closed: context.target } };
+                } },
+            });
+            const panel = defineViewType({ name: 'Panel', id: 'panel', multiplicity: 'single', tools: {
+                update: { description: 'Change the active target', execute() {
+                    target = 'B';
+                    return { success: publish().ok };
+                } },
+                reopen: { description: 'Open a new Detail page', execute() {
+                    target = 'A';
+                    page = createView(detail);
+                    return { success: publish().ok };
+                } },
+                receive: { description: 'Receive text from the original frame',
+                    inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
+                    execute: ({ input }) => ({ success: true, data: { text: input.text } }),
+                },
+            } });
+            const root = createView(panel);
+            let page = createView(detail);
+            function publish() {
+                const text = prefix + target;
+                const enabled = target === 'A';
+                return author.publish(() => [root.frame({ body: 'Panel' }), ...(page ? [page.frame({
+                    body: text, context: { target: text, enabled },
+                    refs: [ref('value', text, { scope: enabled ? 'public' : 'private', schema: { type: 'string' } })],
+                })] : [])]);
             }
-            expect(await request({type:'INIT',appId:identity.appId,desktopId:'desk',appInstanceId:identity.instanceId,appName:'identity',
-                appModulePath:new URL('file://'+app).href,protocol:WORKER_PROTOCOL,toolsEnabled:true,
-                config:{prefix},projectionLimits:DEFAULT_PROJECTION_LIMITS,appLifecycle:{protocol:APP_LIFECYCLE_PROTOCOL,instanceId:identity.instanceId}})).toMatchObject({success:true});
-            expect(await request({type:'APP_OPEN'})).toMatchObject({success:true});
-            const samples = new WeakMap<PreparedAppSnapshotDraft, string>();
-            const snapshot = async () => {
-                const { draft, requestId } = await request({ type: 'FLUSH_PROJECTION', retain: true }, 'SNAPSHOT_PREPARED');
-                samples.set(draft, requestId);
-                return draft as PreparedAppSnapshotDraft;
-            };
-            const call=async(draft:PreparedAppSnapshotDraft,index:number,text:string,localRefs:unknown[]=[])=>{
-                const view=draft.views[index]!, binding=view.toolBindings[0]!, tool=draft.tools[binding.toolId]!;
-                return request({type:'VIEW_TOOL_INVOKE',...identity,sampleId:samples.get(draft),tool:{id:tool.id,name:tool.name,viewType:tool.viewType},
-                    receiver:{viewId:view.id,viewInstanceId:view.viewInstanceId,activationId:binding.activationId},effectiveArgs:{text},localRefs});
-            };
-            const close=async(draft:PreparedAppSnapshotDraft,index:number)=>{
-                const view=draft.views[index]!;
-                return request({type:'VIEW_CLOSE',...identity,sampleId:samples.get(draft),viewId:view.id,viewInstanceId:view.viewInstanceId,closeActivationId:view.closeActivationId});
-            };
-            return {snapshot,call,close,change:(fields:Record<string,unknown>)=>request({type:'TEST_CHANGE',...fields})};
-        }
-        const a=await start('one'), b=await start('two');
-        const first=await a.snapshot(), other=await b.snapshot();
-        expect(first.views[0]!.content.value).toBe('oneA');
-        expect(other.views[0]!.content.value).toBe('twoA');
-        expect(await a.change({candidate:true})).toMatchObject({ok:false,state:'preserved'});
-        expect((await a.snapshot()).sourceEpoch).toBe(first.sourceEpoch);
-        expect(await b.call(other,0,'seed')).toMatchObject({terminal:{phase:'entered-returned',result:{data:{target:'twoA'}}}});
-        await a.change({key:'B',scope:'protected'});
-        const middle=await a.snapshot();
-        await a.change({key:'A',scope:'public'});
-        const last=await a.snapshot();
-        expect(last.views.map(v=>[v.id,v.viewInstanceId])).toEqual(first.views.map(v=>[v.id,v.viewInstanceId]));
-        expect(last.views[0]!.toolBindings[0]!.activationId).not.toBe(first.views[0]!.toolBindings[0]!.activationId);
-        expect(last.views[0]!.closeActivationId).not.toBe(first.views[0]!.closeActivationId);
-        expect(last.views[1]!.toolBindings).toEqual(first.views[1]!.toolBindings);
-        expect(last.views[1]!.closeActivationId).toBe(first.views[1]!.closeActivationId);
-        const r=Object.values(first.refs)[0]!, narrowed=Object.values(middle.refs)[0]!, restored=Object.values(last.refs)[0]!;
-        expect(narrowed.continuity).toEqual([r.continuity[0],r.continuity[1],0]);
-        expect(restored.continuity).toEqual([r.continuity[0],r.continuity[1],last.sourceEpoch]);
-        expect(await a.call(first,0,'old')).toMatchObject({terminal:{phase:'not-entered'}});
-        expect(await a.close(first,0)).toMatchObject({terminal:{phase:'not-entered'}});
-        const witness={param:'text',viewId:r.ownerViewId,viewInstanceId:r.ownerViewInstanceId,refId:r.id,since:r.continuity[1]};
-        expect(await a.call(first,1,'old-value',[witness])).toMatchObject({terminal:{phase:'entered-returned',result:{data:{target:'onestable',text:'old-value'}}}});
-        await a.change({scope:'private'});
-        await a.change({scope:'public'});
-        expect(await a.call(first,1,'old-value',[witness])).toMatchObject({terminal:{phase:'not-entered',result:{error:{code:'REF_NOT_VISIBLE'}}}});
-        expect(await a.change({candidate:true})).toMatchObject({entered:1,closed:0});
-        expect(await a.close(await a.snapshot(),0)).toMatchObject({terminal:{phase:'entered-returned'}});
-        expect(await a.change({candidate:true})).toMatchObject({entered:1,closed:1});
-        expect(await b.change({candidate:true})).toMatchObject({entered:1,closed:0});
+            author.defineViewTypes([detail, panel]);
+            publish();
+        } });
+    `);
+    const runtime = fixture.createRuntime({ worker: { timeoutMs: 2500 } });
+    try {
+        const left = await runtime.createDesktop();
+        const right = await runtime.createDesktop();
+        left.registerApp({ installationId: 'identity', name: 'identity', modulePath, config: { prefix: 'one-' } });
+        right.registerApp({ installationId: 'identity', name: 'identity', modulePath, config: { prefix: 'two-' } });
+        const [first, second] = await Promise.all([left.openApp('identity'), right.openApp('identity')]);
+        expect(first.appId).toBe(second.appId);
+        expect(first.instanceId).not.toBe(second.instanceId);
+
+        const foreign = await observe(second);
+        try {
+            expect(left.adoptTurn({ apps: [selection(foreign)] })).toMatchObject({ status: 'rejected' });
+            const rightTurn = right.adoptTurn({ apps: [selection(foreign)] });
+            if (rightTurn.status !== 'adopted') throw new Error(rightTurn.issue.message);
+            expect(await invoke(rightTurn.turn, foreign, 'read', 'read-isolated')).toMatchObject({
+                status: 'completed', admitted: true, result: { success: true, data: { target: 'two-A' } },
+            });
+            expect(rightTurn.turn.release()).toEqual([]);
+        } finally { expect(foreign.release()).toEqual([]); }
+
+        const { turn, snapshot } = await adopt(left, first);
+        const original = snapshot.views.find(view => view.id === 'detail')!;
+        expect(original).toMatchObject({ id: 'detail', body: 'one-A', canClose: true });
+        const address = '$ref.' + first.appId + '.detail.value';
+        expect(await invoke(turn, snapshot, 'update', 'change')).toMatchObject({
+            status: 'completed', admitted: true, result: { success: true },
+        });
+        const updated = await observe(first);
+        try {
+            expect(updated.views.find(view => view.id === 'detail')).toMatchObject({
+                body: 'one-B', viewInstanceId: original.viewInstanceId, canClose: false,
+            });
+            expect(updated.tools.map(tool => tool.name)).not.toContain('read');
+            expect(updated.refs).toMatchObject([{ refId: 'value', viewId: 'detail', scope: 'private' }]);
+        } finally { expect(updated.release()).toEqual([]); }
+
+        expect(await invoke(turn, snapshot, 'read', 'before-close')).toMatchObject({
+            status: 'completed', admitted: true, result: { success: true, data: { target: 'one-A' } },
+        });
+        const closeView = (invocationId: string) => turn.invoke({ kind: 'closeView', appId: first.appId,
+            viewId: 'detail', invocationId });
+        expect(await closeView('close-original')).toMatchObject({
+            status: 'completed', admitted: true, result: { success: true, data: { closed: 'one-A' } },
+        });
+        expect(await first.preview()).toMatchObject({ status: 'previewed', views: [{ id: 'panel' }] });
+        expect(await invoke(turn, snapshot, 'receive', 'copy-after-source-closed', { text: address })).toMatchObject({
+            status: 'completed', admitted: true, result: { success: true, data: { text: 'one-A' } },
+        });
+        expect(await invoke(turn, snapshot, 'reopen', 'reopen-A')).toMatchObject({
+            status: 'completed', admitted: true, result: { success: true },
+        });
+        const reopened = await observe(first);
+        try {
+            const replacement = reopened.views.find(view => view.id === 'detail');
+            expect(replacement).toMatchObject({ id: 'detail', body: 'one-A', canClose: true });
+            expect(replacement?.viewInstanceId).not.toBe(original.viewInstanceId);
+            expect(reopened.id).not.toBe(snapshot.id);
+        } finally { expect(reopened.release()).toEqual([]); }
+
+        const rejected = { status: 'rejected', admitted: true, issue: { code: 'VIEW_INSTANCE_REVOKED' } };
+        expect(await invoke(turn, snapshot, 'read', 'old-tool')).toMatchObject(rejected);
+        expect(await closeView('old-close')).toMatchObject(rejected);
+        expect(turn.inspectRef(address, 'value')).toEqual({ status: 'ready', value: 'one-A' });
+        expect(await second.preview()).toMatchObject({ status: 'previewed',
+            views: [{ id: 'panel' }, { id: 'detail', body: 'two-A' }],
+        });
+        expect(turn.release()).toEqual([]);
     } finally {
-        await Promise.all(workers.map(w=>w.terminate()));
-        await rm(dir,{recursive:true,force:true});
+        expect(await runtime.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
     }
-},15000);
+});

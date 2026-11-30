@@ -83,8 +83,10 @@ describe('SessionManagerV3 compaction integration', () => {
     });
 
     const notifyNewMessage = vi.fn();
+    const resetStaticPresentation = vi.fn();
     (manager as any).ensureSession = vi.fn().mockResolvedValue({
       sources: {
+        aotui: { resetStaticPresentation },
         host: {
           maybeCompactByThreshold,
           notifyNewMessage,
@@ -116,14 +118,17 @@ describe('SessionManagerV3 compaction integration', () => {
     );
 
     expect(notifyNewMessage).toHaveBeenCalled();
+    expect(resetStaticPresentation).toHaveBeenCalledOnce();
+    expect(resetStaticPresentation.mock.invocationCallOrder[0]).toBeLessThan(notifyNewMessage.mock.invocationCallOrder[0]);
     expect(events.map((event) => event.type)).toEqual(['assistant', 'tool', 'user']);
   });
 
   it.each([true, false])('persists and delivers the original compaction receipt with success=%s', success => {
     const notifyNewMessage = vi.fn();
+    const resetStaticPresentation = vi.fn();
     const delivered = vi.fn();
     manager.on('message', delivered);
-    (manager as any).sessions.set('topic_1', { sources: { host: { notifyNewMessage } } });
+    (manager as any).sessions.set('topic_1', { sources: { host: { notifyNewMessage }, aotui: { resetStaticPresentation } } });
     const message: ModelMessage = {
       role: 'tool',
       content: [{
@@ -134,6 +139,7 @@ describe('SessionManagerV3 compaction integration', () => {
     (manager as any).handleMessage('topic_1', 'tool', message);
     expect(messageService.addMessage).toHaveBeenCalledExactlyOnceWith('topic_1', message);
     expect(notifyNewMessage).toHaveBeenCalledOnce();
+    expect(resetStaticPresentation).toHaveBeenCalledTimes(success ? 1 : 0);
     expect(delivered).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: 'tool', message: expect.objectContaining(message) }));
     (manager as any).sessions.clear();
   });

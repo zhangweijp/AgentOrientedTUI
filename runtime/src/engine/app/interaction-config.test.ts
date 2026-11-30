@@ -1,122 +1,89 @@
-import { fileURLToPath } from 'node:url';
-import { expect, it } from 'vitest';
-import { appInstallFields, captureInstallationOptions } from './interaction-config.js';
-import { DEFAULT_PROJECTION_LIMITS } from '@aotui/core';
-import { Desktop } from '../core/desktop.js';
+import { expect, it, vi } from 'vitest';
+import type { AppInteractionPolicy } from '@aotui/core/host';
+import { captureOptions, capturePolicy, registerAppFields } from './interaction-config.js';
+import type { RegisterAppOptions } from '../../spi/runtime/kernel.interface.js';
 
-const localPath = fileURLToPath(new URL('../../../test/fixtures/pending-app/', import.meta.url));
+const options = { installationId: 'fixture', name: 'files', modulePath: '/test/files.mjs' };
 
-
-it('captures Tool availability, including the default', () => {
-    for (const value of [undefined, true, false]) {
-        expect(captureInstallationOptions({ toolsEnabled: value }, appInstallFields).toolsEnabled).toBe(value !== false);
+it('rejects malformed, hidden and accessor Tool settings without reading their values', () => {
+    const getter = vi.fn(() => false);
+    for (const value of [null, 1, 'false', [], {}]) {
+        expect(() => captureOptions({ ...options, toolsEnabled: value }, registerAppFields)).toThrow(
+            expect.objectContaining({ code: 'TOOLS_ENABLED_INVALID' }));
     }
+    for (const field of [{ value: false, enumerable: false }, { get: getter, enumerable: true }]) {
+        const input = Object.defineProperty({ ...options }, 'toolsEnabled', field);
+        expect(() => captureOptions(input, registerAppFields)).toThrow(expect.objectContaining({ code: 'TOOLS_ENABLED_INVALID' }));
+    }
+    expect(getter).not.toHaveBeenCalled();
+    expect(captureOptions({ ...options, toolsEnabled: false }, registerAppFields)?.toolsEnabled).toBe(false);
 });
 
-it('rejects invalid Tool setting descriptors at both installation entries without running getters', async () => {
-    const desktop = new Desktop('d');
-    let getters = 0;
-    const badOptions = [null, 1, 'false', [], {}].map(toolsEnabled => ({ toolsEnabled }));
-    badOptions.push(
-        Object.defineProperty({}, 'toolsEnabled', { enumerable: true, get() { getters++; return false; } }),
-        Object.defineProperty({}, 'toolsEnabled', { value: false }),
-        Object.create({ toolsEnabled: false }));
-    for (const option of badOptions) {
-        const options = Object.create(Object.getPrototypeOf(option), {
-            ...Object.getOwnPropertyDescriptors(option),
-            installationId: { value: 'pending', enumerable: true },
-        });
-        const pending = Object.create(Object.getPrototypeOf(options), {
-            ...Object.getOwnPropertyDescriptors(options), localPath: { value: localPath, enumerable: true },
-        });
-        const code = Object.getPrototypeOf(option) === Object.prototype ? 'TOOLS_ENABLED_INVALID' : 'CONFIG_INVALID';
-        await expect(desktop.installDynamicWorkerApp('/unused', options)).rejects.toHaveProperty('code', code);
-        await expect(desktop.registerPendingApp(pending)).rejects.toHaveProperty('code', code);
-    }
-    expect(getters).toBe(0);
-    expect(desktop.listApps()).toEqual([]);
-    await desktop.beginClose().completion;
-});
-
-it.each([
-    ['toolsEnabled', false, { code: 'TOOLS_ENABLED_INVALID' }],
-    ['projectionLimits', { maxViews: 1 }, { code: 'CONFIG_INVALID', context: { path: 'options.projectionLimits' } }],
-] as const)('rejects inherited %s at both public installation entries without reading the getter', async (key, value, issue) => {
-    const desktop = new Desktop('d');
-    const original = Object.getOwnPropertyDescriptor(Object.prototype, key);
-    let reads = 0;
-    let attempts;
+it('rejects inherited Tool options without invoking prototype getters', () => {
+    const original = Object.getOwnPropertyDescriptor(Object.prototype, 'toolsEnabled');
+    const getter = vi.fn(() => true);
     try {
-        Object.defineProperty(Object.prototype, key, { configurable: true, get() { reads++; return value; } });
-        attempts = Promise.allSettled([
-            desktop.installDynamicWorkerApp('/unused', { name: 'direct' }),
-            desktop.registerPendingApp({ installationId: 'pending', localPath }),
-        ]);
+        Object.defineProperty(Object.prototype, 'toolsEnabled', { configurable: true, get: getter });
+        expect(() => captureOptions(options, registerAppFields)).toThrow(expect.objectContaining({ code: 'TOOLS_ENABLED_INVALID' }));
     } finally {
-        if (original) Object.defineProperty(Object.prototype, key, original);
-        else Reflect.deleteProperty(Object.prototype, key);
+        if (original) Object.defineProperty(Object.prototype, 'toolsEnabled', original);
+        else Reflect.deleteProperty(Object.prototype, 'toolsEnabled');
     }
-    try {
-        for (const result of await attempts) expect(result).toMatchObject({ status: 'rejected', reason: issue });
-        expect(reads).toBe(0);
-        expect(desktop.listApps()).toEqual([]);
-    } finally {
-        await desktop.beginClose().completion;
-    }
+    expect(getter).not.toHaveBeenCalled();
 });
 
-it('rejects unknown Host options before allocating a Worker or pending App', async () => {
-    const desktop = new Desktop('d');
-    let reads = 0;
-    const unknown = Object.defineProperty({ toolsEnabled: false }, 'interactionModes', {
-        enumerable: true, get() { reads++; return []; },
-    });
-    await expect(desktop.installDynamicWorkerApp('/unused', unknown)).rejects.toMatchObject({
-        code: 'CONFIG_INVALID', context: { path: 'options.interactionModes' },
-    });
-    await expect(desktop.registerPendingApp({ installationId: 'pending', localPath, extra: true } as never)).rejects.toMatchObject({
-        code: 'CONFIG_INVALID', context: { path: 'options.extra' },
-    });
-    await expect(desktop.installDynamicWorkerApp('/unused', [] as never)).rejects.toMatchObject({ code: 'CONFIG_INVALID' });
-    expect(reads).toBe(0);
-    expect(desktop.listApps()).toEqual([]);
-    expect(await desktop.registerPendingApp({ installationId: 'pending', localPath, toolsEnabled: false })).toBe('pending');
-    await desktop.beginClose().completion;
+it.each(['projectionLimits', 'interactionLimits', 'interactionModes'])('rejects retired option %s without reading an accessor', key => {
+    const getter = vi.fn(() => ({}));
+    const input = Object.defineProperty({ ...options }, key, { enumerable: true, get: getter });
+    expect(() => captureOptions(input, registerAppFields)).toThrow(expect.objectContaining({
+        code: 'CONFIG_INVALID', context: expect.objectContaining({ path: 'options.' + key }),
+    }));
+    expect(getter).not.toHaveBeenCalled();
 });
 
-it('captures immutable effective projection limits', () => {
-    const overrides = { maxViews: 2, metadata: { maxNodes: 30 }, observation: { maxApproxBytes: 4096 } };
-    const limits = captureInstallationOptions({ projectionLimits: overrides }, appInstallFields).projectionLimits;
-    overrides.maxViews = 3;
-    overrides.metadata.maxNodes = 40;
-    overrides.observation.maxApproxBytes = 8192;
-    expect(limits).toEqual({ ...DEFAULT_PROJECTION_LIMITS, maxViews: 2,
-        metadata: { ...DEFAULT_PROJECTION_LIMITS.metadata, maxNodes: 30 },
-        observation: { ...DEFAULT_PROJECTION_LIMITS.observation, maxApproxBytes: 4096 },
-    });
-    expect([limits, limits.observation, limits.metadata].every(Object.isFrozen)).toBe(true);
-    expect(captureInstallationOptions({}, appInstallFields).projectionLimits).toBe(DEFAULT_PROJECTION_LIMITS);
+it('detaches and freezes command data and JSON config before launch', () => {
+    const command = ['local-app', '--flag'];
+    const config = { preferences: { theme: 'dark' } };
+    const supplied = { installationId: 'c', name: 'files', command, config } satisfies RegisterAppOptions;
+    const captured = captureOptions(supplied, registerAppFields);
+    command[0] = 'replacement';
+    config.preferences.theme = 'light';
+    expect(captured).toMatchObject({ command: ['local-app', '--flag'], config: { preferences: { theme: 'dark' } } });
+    expect(Object.isFrozen(captured?.command)).toBe(true);
+    expect(Object.isFrozen(captured?.config?.preferences)).toBe(true);
 });
 
-it('rejects out-of-range, unknown and accessor limits before an instance is reserved', async () => {
-    const desktop = new Desktop('d');
-    let reads = 0;
-    const accessor = Object.defineProperty({}, 'maxDepth', { enumerable: true, get() { reads++; return 1; } });
-    for (const [projectionLimits, field] of [
-        [{ maxViews: DEFAULT_PROJECTION_LIMITS.maxViews + 1 }, 'maxViews'],
-        [{ maxRefs: 0 }, 'maxRefs'],
-        [{ maxTools: 1.5 }, 'maxTools'],
-        [{ maxTotalBytes: 8 }, 'maxTotalBytes'],
-        [{ observation: [] }, 'observation'],
-        [{ metadata: accessor }, 'metadata.maxDepth'],
-    ] as const) {
-        const error = { code: 'CONFIG_INVALID', context: { path: `options.projectionLimits.${field}` } };
-        await expect(desktop.installDynamicWorkerApp('/unused', { projectionLimits } as never)).rejects.toMatchObject(error);
-    }
-    await expect(desktop.registerPendingApp({ installationId: 'pending', localPath, projectionLimits: { maxViews: 0 } }))
-        .rejects.toMatchObject({ code: 'CONFIG_INVALID', context: { path: 'options.projectionLimits.maxViews' } });
-    expect(reads).toBe(0);
-    expect(desktop.listApps()).toEqual([]);
-    expect(await desktop.registerPendingApp({ installationId: 'pending', localPath })).toBe('pending');
-    await desktop.beginClose().completion;
+it('rejects non-JSON launch config with a located error', () => {
+    const getter = vi.fn(() => 'private');
+    const config = { entry: Object.defineProperty({}, 'hidden', { enumerable: true, get: getter }) };
+    expect(() => captureOptions({ ...options, config }, registerAppFields)).toThrow(expect.objectContaining({
+        code: 'CONFIG_INVALID', context: expect.objectContaining({ path: 'options.config["entry"]["hidden"]' }),
+    }));
+    expect(getter).not.toHaveBeenCalled();
+});
+
+it('captures callable policies once without freezing their business service', async () => {
+    let allow = true;
+    const policy = { project: () => ({ refs: [], toolIds: [], closeViewIds: [] }),
+        authorize: () => allow, canReadReceipt: () => allow } satisfies AppInteractionPolicy;
+    const captured = capturePolicy(policy);
+    policy.canReadReceipt = () => false;
+    const signal = new AbortController().signal;
+    const receipt = { invocationId: 'call', appId: 'files' as Parameters<AppInteractionPolicy['canReadReceipt']>[0]['appId'],
+        instanceId: 'run', snapshotId: 'sample', operation: { kind: 'closeView', viewId: 'file', viewInstanceId: 'm:1' } } as const;
+    expect(await captured?.canReadReceipt(receipt, signal)).toBe(true);
+    allow = false;
+    expect(await captured?.canReadReceipt(receipt, signal)).toBe(false);
+    expect(Object.isFrozen(captured)).toBe(true);
+    expect(Object.isFrozen(policy)).toBe(false);
+});
+
+it('rejects non-functions and accessors in trusted policy without calling them', () => {
+    const getter = vi.fn(() => () => true);
+    const malformed = Object.defineProperty({ authorize: () => true, canReadReceipt: () => true },
+        'project', { get: getter, enumerable: true });
+    expect(() => capturePolicy(malformed as AppInteractionPolicy)).toThrow(expect.objectContaining({ code: 'APP_INTERACTION_POLICY_INVALID' }));
+    expect(() => capturePolicy({ project: () => ({ refs: [], toolIds: [], closeViewIds: [] }) } as AppInteractionPolicy))
+        .toThrow(expect.objectContaining({ code: 'APP_INTERACTION_POLICY_INVALID' }));
+    expect(getter).not.toHaveBeenCalled();
 });

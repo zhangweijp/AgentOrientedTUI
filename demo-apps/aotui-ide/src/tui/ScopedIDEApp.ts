@@ -1,8 +1,8 @@
 import path from 'node:path';
 import { createView, type AppAuthorContext, type ViewHandle } from '@aotui/sdk';
-import { fileViewName, IDESession, type IDEFile, type IDEProjectionState } from '../core/ide-session.js';
+import { fileViewName, IDESession, loadedFileTarget, type IDEFile, type IDEProjectionState } from '../core/ide-session.js';
 import { IDEError } from '../core/ide-errors.js';
-import { RootType, WorkspaceType, FileDetailType, SearchResultType, WorkspaceCreateType } from './ide-tool-contracts.js';
+import { RootType, defineIDEToolViews } from './ide-tool-contracts.js';
 import { resolveIDEOptions } from '../core/app-options.js';
 
 function literalBlock(text: string): string {
@@ -15,7 +15,7 @@ function literalBlock(text: string): string {
 function workspaceBody({ roots, trees, unavailableRoots, files }: IDEProjectionState, lastBatch: unknown): string {
     return [
         '## Workspace',
-        'Load existing files before editing, deleting or renaming them. Each file action checks the IDE’s current loaded file and workspace state.',
+        'Load existing files before editing, deleting or renaming them. Each file action checks that the observed file is still loaded and authorized.',
         ...(roots.length ? roots.map((root, index) => [
             '### 📁 [' + index + '] ' + path.basename(root.path),
             'Path: ' + root.path,
@@ -70,7 +70,7 @@ Workspace folders, expanded directory trees and open files. Folder, search, open
 
 - add_folder_to_workspace requires an authorized absolute folder path. remove_folder_from_workspace requires a listed folder.
 - search_files_by_pattern and search_files_by_content require a workspace folder. Optional cwd must remain inside it.
-- multi_open_file requires absolute file paths inside the workspace. multi_close_file requires currently open files.
+- multi_open_file requires absolute file paths inside the workspace. multi_close_file closes the current opening at each matching absolute path.
 - create_file creates a new file without overwriting an existing one. batch_edit operates on loaded files.
 - multi_open_dirs, multi_close_dirs and refresh_workspace require workspace folders.
 
@@ -80,48 +80,58 @@ One loaded file with line numbers, its visible range and language panels.
 
 - write_file, edit_file and delete_file operate on the receiving file. rename_file takes its new absolute path.
 - LSP tools use one-based lines and characters in the complete loaded document.
-- close_file_detail closes the receiving FileDetail.
+- Use the host's page close action to close one FileDetail. Use multi_close_file in Workspace to close several.
 
 ### SearchResult
 
-Shows matches for the latest successful search. Use Workspace's multi_open_file to inspect matching paths. Call close_search_view with an empty object.`;
+Shows matches for the latest successful search. Use Workspace's multi_open_file to inspect matching paths. Use the host's page close action to dismiss SearchResult.`;
 
-export function initializeIDE(context: AppAuthorContext): void {
-    const config = context.launchConfig ?? {};
+export function initializeIDE(app: AppAuthorContext): void {
+    app.signal.throwIfAborted();
+    const config = app.launchConfig ?? {};
+    const owner = new IDESession(resolveIDEOptions(app), render, key => {
+        const view = fileViews.get(key);
+        return view && app.readViewId(view);
+    });
+    const stop = () => owner.stop();
+    app.registerLifecycle({ close() {
+        app.signal.removeEventListener('abort', stop);
+        return owner.close();
+    } });
+    app.signal.addEventListener('abort', stop, { once: true });
+    if (app.signal.aborted) {
+        stop();
+        app.signal.throwIfAborted();
+    }
+
+    const { WorkspaceType, FileDetailType, SearchResultType, WorkspaceCreateType } =
+        defineIDEToolViews(owner, config.enableDiagnosticsRead !== false);
+    app.defineViewTypes([RootType, WorkspaceType, FileDetailType, SearchResultType, WorkspaceCreateType]);
+    const root = createView(RootType);
+    const workspace = createView(WorkspaceType);
     let fileViews = new Map<string, ViewHandle<typeof FileDetailType>>();
     let rootViews = new Map<string, ViewHandle<typeof WorkspaceCreateType>>();
     let search: { incarnation: number; view: ViewHandle<typeof SearchResultType> } | undefined;
 
-    const owner = new IDESession(resolveIDEOptions(context), render, key => {
-        const view = fileViews.get(key);
-        return view && context.readViewId(view);
-    });
-
-    const root = createView(RootType, { id: 'root' });
-    const workspace = createView(WorkspaceType, { id: 'workspace' });
-
-    function render(candidate?: Partial<IDEProjectionState>): void {
+    function render(next?: Partial<IDEProjectionState>): void {
         const state: IDEProjectionState = {
-            files: candidate?.files ?? owner.files, roots: candidate?.roots ?? owner.roots,
-            search: candidate?.search ?? owner.search, trees: candidate?.trees ?? owner.trees,
-            unavailableRoots: candidate?.unavailableRoots ?? owner.unavailableRoots,
-            warnings: candidate?.warnings ?? owner.warnings,
+            files: owner.files, roots: owner.roots, search: owner.search, trees: owner.trees,
+            unavailableRoots: owner.unavailableRoots, warnings: owner.warnings, ...next,
         };
+        const ready = owner.live && owner.ready;
         const byKey = new Map([...state.files.values()].map(file => [file.key, file]));
         const nextFiles = new Map([...byKey.keys()].map(key => [key, fileViews.get(key) ?? createView(FileDetailType, { idPrefix: 'fd' })]));
         const nextRoots = new Map<string, ViewHandle<typeof WorkspaceCreateType>>();
-        if (config.enableWorkspaceCreate === true && owner.ready) {
+        if (config.enableWorkspaceCreate === true && ready) {
             for (const { path: folder, identity } of state.roots) {
                 const key = folder + ':' + identity;
                 nextRoots.set(key, rootViews.get(key) ?? createView(WorkspaceCreateType, { idPrefix: 'create' }));
             }
         }
         const nextSearch = state.search && (search?.incarnation === state.search.incarnation ? search : {
-            incarnation: state.search.incarnation, view: createView(SearchResultType, { id: 'search' }),
+            incarnation: state.search.incarnation, view: createView(SearchResultType),
         });
-        const newMount = [...nextFiles.keys()].some(key => !fileViews.has(key))
-            || [...nextRoots.keys()].some(key => !rootViews.has(key)) || nextSearch && nextSearch !== search;
-        const result = context.publish(() => [
+        const result = app.publish(() => [
             root.frame({ name: 'IDE', body: [
                 rootBody,
                 ...(config.enableWorkspaceCreate === true ? [
@@ -132,32 +142,41 @@ export function initializeIDE(context: AppAuthorContext): void {
                 ...(!owner.ready ? [owner.error ? 'Initialization failed: ' + owner.error : 'Restoring the IDE session…'] : []),
                 ...state.warnings.map(warning => '- ' + warning),
             ].join('\n\n') }),
-            workspace.frame({ name: 'Workspace', body: workspaceBody(state, owner.lastBatch), context: { owner, state } }),
+            workspace.frame({
+                name: 'Workspace', body: workspaceBody(state, owner.lastBatch),
+                context: {
+                    ready, hasRoots: state.roots.length > 0,
+                    hasFolders: state.roots.length > 0 || state.unavailableRoots.length > 0,
+                    files: [...state.files.values()].map(loadedFileTarget),
+                },
+            }),
             ...Array.from(nextFiles, ([key, view]) => {
                 const file = byKey.get(key)!;
-                return view.frame({ body: fileBody(file), name: fileViewName(file.observed.path), bindingKey: key,
-                    context: { owner, file, diagnostics: config.enableDiagnosticsRead !== false } });
+                return view.frame({ body: fileBody(file), name: fileViewName(file.observed.path),
+                    context: { ready, file: loadedFileTarget(file) } });
             }),
-            ...(nextSearch && state.search ? [nextSearch.view.frame({ name: 'Search Results', bindingKey: state.search.incarnation,
+            ...(nextSearch && state.search ? [nextSearch.view.frame({ name: 'Search Results',
                 body: ['## Search: ' + state.search.query, state.search.paths.length + ' matching files. This result is complete for its accepted search profile.',
                     state.search.paths.map(file => '- ' + file).join('\n')].join('\n\n'),
-                context: { owner, incarnation: state.search.incarnation },
+                context: { incarnation: state.search.incarnation },
             })] : []),
             ...state.roots.flatMap(({path: folder, identity}) => {
                 const view = nextRoots.get(folder + ':' + identity);
                 return view ? [view.frame({ name: 'Workspace: ' + folder,
                     body: '## Workspace: ' + folder + '\n\nUse this page’s XML view_id with create_file_if_absent. The application checks that it is still open and authorized.',
-                    bindingKey: folder + ':' + identity, context: { owner, path: folder },
+                    context: { path: folder, identity },
                 })] : [];
             }),
-        ], { mode: candidate && newMount ? 'candidate' : 'authoritative' });
-        if (!result.ok) throw new IDEError(result.issue.code);
+        ]);
+        if (!result.ok) {
+            const { code, message, path } = result.issue;
+            throw new IDEError(code, 'none', { projectionIssue: { code, message, ...(path === undefined ? {} : { path }) } });
+        }
         fileViews = nextFiles;
         rootViews = nextRoots;
         search = nextSearch ?? undefined;
     }
 
-    context.registerLifecycle({ stop: () => owner.stop(), close: () => owner.close() });
     render();
     void owner.start().catch(() => {});
 }

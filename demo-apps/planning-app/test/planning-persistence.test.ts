@@ -1,14 +1,20 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import initSqlJs from 'sql.js';
-import { afterAll, describe, expect, it } from 'vitest';
-import { DEFAULT_PLANNING_DB_FILE, closeDatabase, createPlan, initDatabase } from '../src/db/index.js';
-import { createRuntime, type RunningApp } from '../../../runtime/dist/index.js';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import { createPlanningDatabase } from '../src/db/index.js';
+import { createDesktopId, createRuntime, type AppLaunchConfig, type IDesktop, type RunningApp } from '../../../runtime/dist/index.js';
 
 const entryUrl = pathToFileURL(resolve(import.meta.dirname, '../dist/index.js')).href;
 const tempDirs: string[] = [];
+
+async function openPlanning(desktop: IDesktop, installationId: string, config: AppLaunchConfig, modulePath = entryUrl) {
+    desktop.registerApp({ installationId, name: 'planning_app', config, modulePath });
+    return await desktop.openApp(installationId);
+}
 
 function makeTempDir(prefix: string): string {
     const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -88,115 +94,86 @@ async function waitForObservedText(
     while (Date.now() < deadline) {
         const observed = await running.observe();
         lastObserved = observed;
-        if (observed.status === 'prepared') {
-            const text = JSON.stringify(observed.candidate.observation.views);
-            const snapshot = observed.candidate.observation;
-            observed.candidate.discard();
-            if (text.includes(needle)) {
-                return snapshot;
-            }
+        if (observed.status === 'observed') {
+            const { snapshot } = observed;
+            expect(snapshot.release()).toEqual([]);
+            if (snapshot.views.some(view => view.body.includes(needle))) return snapshot;
         }
         await new Promise(resolveDelay => setTimeout(resolveDelay, 25));
     }
     throw new Error(`Timed out waiting for view text: ${needle}; lastObserved=${JSON.stringify(lastObserved)}`);
 }
 
-async function callTool(
-    desktop: Awaited<ReturnType<ReturnType<typeof createRuntime>['createDesktop']>>,
-    running: Awaited<ReturnType<typeof desktop.installDynamicWorkerApp>>,
-    toolName: string,
-    input: Record<string, unknown>,
-) {
+async function planTools(desktop: IDesktop, running: RunningApp) {
     const observed = await running.observe();
-    expect(observed.status, `observed=${JSON.stringify(observed)}`).toBe('prepared');
-    if (observed.status !== 'prepared') {
-        throw new Error(`Expected prepared observation, got ${observed.status}`);
-    }
-    const tool = observed.candidate.observation.tools.find(item => item.name === toolName);
-    expect(tool, `Missing tool ${toolName}`).toBeDefined();
-    const adopted = desktop.adoptTurn({ apps: [{ candidate: observed.candidate }] });
-    expect(adopted.status).toBe('adopted');
-    if (adopted.status !== 'adopted') {
-        throw new Error(`Expected adopted turn, got ${adopted.status}`);
-    }
+    if (observed.status !== 'observed') throw new Error(observed.issue.code + ' ' + observed.issue.message);
+    const { snapshot } = observed;
     try {
-        return await adopted.turn.invoke(running.appId, {
-            observationId: observed.candidate.observation.observationId,
-            invocationId: `${toolName}-${Date.now()}-${Math.random()}`,
-            toolId: tool!.id,
-            input,
+        const adopted = desktop.adoptTurn({ apps: [{
+            snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+            refs: snapshot.refs.map(({ viewId, refId, consumers }) => ({ viewId, refId, ...(consumers ? { consumers } : {}) })),
+            closeViewIds: [],
+        }] });
+        if (adopted.status !== 'adopted') throw new Error(adopted.issue.code + ' ' + adopted.issue.message);
+        expect(adopted.cleanupIssues).toEqual([]);
+        return { turn: adopted.turn, tools: snapshot.tools };
+    } finally {
+        expect(snapshot.release()).toEqual([]);
+    }
+}
+
+async function callTool(desktop: IDesktop, running: RunningApp, toolName: string, input: AppLaunchConfig) {
+    const { turn, tools } = await planTools(desktop, running);
+    try {
+        const tool = tools.find(item => item.name === toolName);
+        if (!tool) throw new Error(`Missing tool ${toolName}`);
+        return await turn.invoke({
+            kind: 'tool', appId: running.appId, invocationId: randomUUID(), toolId: tool.id, input,
         });
     } finally {
-        adopted.turn.release();
+        expect(turn.release()).toEqual([]);
     }
 }
 
 describe('planning-app self-managed sqlite persistence (Worker E2E)', () => {
     afterAll(() => {
-        closeDatabase();
         for (const dir of tempDirs) {
             rmSync(dir, { recursive: true, force: true });
-        }
-    });
-
-    it('keeps default planning.sqlite path independent of AOTUI_DATA_DIR', () => {
-        const prev = process.env.AOTUI_DATA_DIR;
-        process.env.AOTUI_DATA_DIR = '/tmp/unrelated-aotui-data-dir';
-        try {
-            expect(DEFAULT_PLANNING_DB_FILE).toMatch(/demo-apps[\\/]planning-app[\\/]data[\\/]planning\.sqlite$/);
-        } finally {
-            if (prev === undefined) {
-                delete process.env.AOTUI_DATA_DIR;
-            } else {
-                process.env.AOTUI_DATA_DIR = prev;
-            }
         }
     });
 
     it('preserves pre-populated legacy plans/phases/tasks when opened with AOTUI_DATA_DIR and persists activePlanId across restart & explicit clear', async () => {
         const root = makeTempDir('planning-upgrade-');
         const dbPath = join(root, 'planning.sqlite');
-        const desktopId = 'upgrade-desktop-1';
+        const desktopId = createDesktopId('upgrade-desktop-1');
         await createLegacySqliteDb(dbPath, desktopId);
 
         const runtime = createRuntime({ worker: { timeoutMs: 10000 } });
         try {
-            const firstDesktop = await runtime.createDesktop(desktopId);
-            const firstApp = await firstDesktop.installDynamicWorkerApp(entryUrl, {
-                installationId: 'planning-upgrade-1',
-                config: {
-                    AOTUI_DATA_DIR: join(root, 'host-data-dir'),
-                    planningDbPath: dbPath,
-                },
+            const firstDesktop = await runtime.createDesktop({ id: desktopId });
+            const firstApp = await openPlanning(firstDesktop, 'planning-upgrade-1', {
+                AOTUI_DATA_DIR: join(root, 'host-data-dir'),
+                planningDbPath: dbPath,
             });
             await waitForObservedText(firstApp, 'Legacy Migration Plan');
 
             const openReceipt = await callTool(firstDesktop, firstApp, 'open_plan', {
                 plan: `$ref.${firstApp.appId}.plan_list.unfinished_plans[0]`,
             });
-            expect(openReceipt.kind).toBe('receipt');
-            if (openReceipt.kind === 'receipt') {
-                expect(openReceipt.receipt.outcome.status).toBe('succeeded');
-                if (openReceipt.receipt.outcome.status === 'succeeded') {
-                    expect(openReceipt.receipt.outcome.value).toMatchObject({ success: true });
-                }
-            }
+            expect(openReceipt).toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
             await waitForObservedText(firstApp, 'Legacy Task 1');
 
             const firstClose = await firstDesktop.beginClose().completion;
             expect(firstClose.state).toBe('settled');
             expect(firstClose.ok).toBe(true);
             expect(firstClose.resourcesReleased).toBe(true);
-            expect(firstClose.appCleanup).toMatchObject({ managedApps: 1, completedApps: 1, failedApps: 0 });
+            expect(firstClose.appCleanup).toMatchObject([{ appId: firstApp.appId, instanceId: firstApp.instanceId, status: 'completed' }]);
 
             // Restart with same desktopId & AOTUI_DATA_DIR: selection + legacy records must survive.
-            const secondDesktop = await runtime.createDesktop(desktopId);
-            const secondApp = await secondDesktop.installDynamicWorkerApp(entryUrl, {
-                installationId: 'planning-upgrade-2',
-                config: {
-                    AOTUI_DATA_DIR: join(root, 'host-data-dir-2'),
-                    planningDbPath: dbPath,
-                },
+            const secondDesktop = await runtime.createDesktop({ id: desktopId });
+            const secondApp = await openPlanning(secondDesktop, 'planning-upgrade-2', {
+                AOTUI_DATA_DIR: join(root, 'host-data-dir-2'),
+                planningDbPath: dbPath,
             });
             const restored = await waitForObservedText(secondApp, 'Legacy Task 1');
             expect(restored.views.some((v: { id: string }) => v.id === 'plan_detail')).toBe(true);
@@ -204,19 +181,13 @@ describe('planning-app self-managed sqlite persistence (Worker E2E)', () => {
 
             // Explicit close_plan persists null and remains closed after restart.
             const closePlanReceipt = await callTool(secondDesktop, secondApp, 'close_plan', {});
-            expect(closePlanReceipt.kind).toBe('receipt');
-            if (closePlanReceipt.kind === 'receipt') {
-                expect(closePlanReceipt.receipt.outcome.status).toBe('succeeded');
-            }
+            expect(closePlanReceipt).toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
             await secondDesktop.beginClose().completion;
 
-            const thirdDesktop = await runtime.createDesktop(desktopId);
-            const thirdApp = await thirdDesktop.installDynamicWorkerApp(entryUrl, {
-                installationId: 'planning-upgrade-3',
-                config: {
-                    AOTUI_DATA_DIR: join(root, 'host-data-dir-3'),
-                    planningDbPath: dbPath,
-                },
+            const thirdDesktop = await runtime.createDesktop({ id: desktopId });
+            const thirdApp = await openPlanning(thirdDesktop, 'planning-upgrade-3', {
+                AOTUI_DATA_DIR: join(root, 'host-data-dir-3'),
+                planningDbPath: dbPath,
             });
             const cleared = await waitForObservedText(thirdApp, 'Legacy Migration Plan');
             expect(cleared.views.some((v: { id: string }) => v.id === 'plan_detail')).toBe(false);
@@ -230,18 +201,13 @@ describe('planning-app self-managed sqlite persistence (Worker E2E)', () => {
     it('protects concurrent dual-Worker writers on the same sqlite file so every reported-success write is readable', async () => {
         const root = makeTempDir('planning-dual-');
         const dbPath = join(root, 'planning.sqlite');
+        const db = createPlanningDatabase(dbPath);
         const runtime = createRuntime({ worker: { timeoutMs: 10000 } });
         try {
-            const d1 = await runtime.createDesktop('dual-d1');
-            const d2 = await runtime.createDesktop('dual-d2');
-            const app1 = await d1.installDynamicWorkerApp(entryUrl, {
-                installationId: 'p1',
-                config: { planningDbPath: dbPath },
-            });
-            const app2 = await d2.installDynamicWorkerApp(entryUrl, {
-                installationId: 'p2',
-                config: { planningDbPath: dbPath },
-            });
+            const d1 = await runtime.createDesktop({ id: createDesktopId('dual-d1') });
+            const d2 = await runtime.createDesktop({ id: createDesktopId('dual-d2') });
+            const app1 = await openPlanning(d1, 'p1', { planningDbPath: dbPath });
+            const app2 = await openPlanning(d2, 'p2', { planningDbPath: dbPath });
             await waitForObservedText(app1, 'Plan List');
             await waitForObservedText(app2, 'Plan List');
 
@@ -253,15 +219,12 @@ describe('planning-app self-managed sqlite persistence (Worker E2E)', () => {
             await d1.beginClose().completion;
             await d2.beginClose().completion;
 
-            await initDatabase(dbPath);
-            const { getPlans } = await import('../src/db/index.js');
-            const d1Plans = (await getPlans('dual-d1')).map(p => p.title);
-            const d2Plans = (await getPlans('dual-d2')).map(p => p.title);
+            await db.initDatabase();
+            const d1Plans = (await db.getPlans('dual-d1')).map(p => p.title);
+            const d2Plans = (await db.getPlans('dual-d2')).map(p => p.title);
 
             const isToolSuccess = (inv: Awaited<ReturnType<typeof callTool>>) =>
-                inv.kind === 'receipt' &&
-                inv.receipt.outcome.status === 'succeeded' &&
-                (inv.receipt.outcome.value as { success?: boolean })?.success === true;
+                inv.status === 'completed' && inv.result.success;
 
             if (isToolSuccess(r1)) {
                 expect(d1Plans).toContain('Concurrent Plan One');
@@ -275,7 +238,7 @@ describe('planning-app self-managed sqlite persistence (Worker E2E)', () => {
             }
             expect(d1Plans.length + d2Plans.length).toBeGreaterThanOrEqual(1);
         } finally {
-            closeDatabase();
+            db.closeDatabase();
             await runtime.beginClose().completion;
         }
     }, 30000);
@@ -285,12 +248,14 @@ describe('planning-app self-managed sqlite persistence (Worker E2E)', () => {
         const dbPath = join(root, 'planning.sqlite');
         const pausedFlagPath = join(root, 'rename-paused.flag');
         const wrapperPath = join(root, 'pause-wrapper.mjs');
-        const desktopId = 'crash-desktop-1';
+        const desktopId = createDesktopId('crash-desktop-1');
 
-        await initDatabase(dbPath);
-        await createPlan(desktopId, 'Initial Plan');
-        await createPlan('crash-desktop-2', 'Other Desktop Plan');
-        closeDatabase();
+        const db = createPlanningDatabase(dbPath);
+        await db.initDatabase();
+        try {
+            await db.createPlan(desktopId, 'Initial Plan');
+            await db.createPlan('crash-desktop-2', 'Other Desktop Plan');
+        } finally { db.closeDatabase(); }
 
         writeFileSync(wrapperPath, `
 import fs from 'node:fs/promises';
@@ -313,38 +278,26 @@ export default appFactory;
 
         const runtime = createRuntime({ worker: { timeoutMs: 4000 } });
         try {
-            const desktop1 = await runtime.createDesktop(desktopId);
-            const app1 = await desktop1.installDynamicWorkerApp(pathToFileURL(wrapperPath).href, {
-                name: 'planning_app',
-                installationId: 'p-crash-1',
-                config: { planningDbPath: dbPath },
-            });
+            const desktop1 = await runtime.createDesktop({ id: desktopId });
+            const app1 = await openPlanning(desktop1, 'p-crash-1', { planningDbPath: dbPath }, pathToFileURL(wrapperPath).href);
             await waitForObservedText(app1, 'Initial Plan');
 
-            const desktop2 = await runtime.createDesktop('crash-desktop-2');
-            const app2 = await desktop2.installDynamicWorkerApp(entryUrl, {
-                installationId: 'p-crash-2',
-                config: { planningDbPath: dbPath },
-            });
+            const desktop2 = await runtime.createDesktop({ id: createDesktopId('crash-desktop-2') });
+            const app2 = await openPlanning(desktop2, 'p-crash-2', { planningDbPath: dbPath });
             await waitForObservedText(app2, 'Other Desktop Plan');
 
-            const observed1 = await app1.observe();
-            expect(observed1.status).toBe('prepared');
-            if (observed1.status !== 'prepared') throw new Error('Expected prepared observation');
-            const createTool1 = observed1.candidate.observation.tools.find(t => t.name === 'create_plan');
-            expect(createTool1).toBeDefined();
-            const adopted1 = desktop1.adoptTurn({ apps: [{ candidate: observed1.candidate }] });
-            expect(adopted1.status).toBe('adopted');
-            if (adopted1.status !== 'adopted') throw new Error('Expected adopted turn');
+            const { turn, tools } = await planTools(desktop1, app1);
+            const createTool = tools.find(tool => tool.name === 'create_plan');
+            if (!createTool) throw new Error('Expected create_plan on the PlanList page');
 
             // Wait through the forced-close grace so this test observes actual
             // Worker termination independently of the caller's wait timeout.
-            const pendingCreatePlan = adopted1.turn.invoke(app1.appId, {
-                observationId: observed1.candidate.observation.observationId,
+            const pendingCreatePlan = turn.invoke({
+                kind: 'tool', appId: app1.appId,
                 invocationId: 'create-hang-1',
-                toolId: createTool1!.id,
+                toolId: createTool.id,
                 input: { title: 'Interrupted Plan' },
-            }, 12000);
+            }, { timeoutMs: 12000 });
 
             const pauseDeadline = Date.now() + 5000;
             while (!existsSync(pausedFlagPath)) {
@@ -357,24 +310,24 @@ export default appFactory;
             await new Promise(resolveDelay => setTimeout(resolveDelay, 750));
             const liveContention = await callTool(desktop2, app2, 'create_plan', { title: 'Blocked While Live' });
             expect(liveContention).toMatchObject({
-                kind: 'receipt',
-                receipt: { outcome: { status: 'failed', details: { result: { error: { code: 'PLANNING_DB_BUSY' } } } } },
+                status: 'completed', admitted: true, result: { success: false, error: { code: 'PLANNING_DB_BUSY' } },
             });
             await desktop2.beginClose().completion;
 
-            // 2. Terminating Worker 1 yields unknown closingInvocation & APP_INTERACTION_UNAVAILABLE without committing Interrupted Plan.
+            // 2. Close grace settles first. Actual Worker exit then confirms the unknown business result.
             const closeHandle1 = app1.beginClose();
             const [report1, inFlight1] = await Promise.all([closeHandle1.completion, pendingCreatePlan]);
-            adopted1.turn.release();
-            expect(inFlight1).toMatchObject({ kind: 'unavailable', code: 'APP_INTERACTION_UNAVAILABLE' });
-            expect(report1.resourcesReleased).toBe(true);
-            expect(report1.worker).toBe('exited');
-            expect(report1.closingInvocation).toMatchObject({
-                observationId: observed1.candidate.observation.observationId,
-                invocationId: 'create-hang-1',
-                executionPhase: 'unknown',
-                status: 'unknown',
-            });
+            expect(turn.release()).toEqual([]);
+            expect(report1).toMatchObject({ state: 'settled', resourcesReleased: false });
+            expect(report1.failures).toContainEqual(expect.objectContaining({ code: 'APP_CLOSE_DEADLINE_EXCEEDED' }));
+            expect(report1.unresolvedInvocations).toMatchObject([{ invocationId: 'create-hang-1', status: 'pending' }]);
+            expect(inFlight1).toMatchObject({ status: 'unknown', admitted: true,
+                invocationId: 'create-hang-1', appId: app1.appId, instanceId: app1.instanceId });
+            expect(await app1.readReceipt('create-hang-1')).toEqual(inFlight1);
+            await vi.waitFor(() => expect(desktop1.listApps()).toMatchObject([
+                { installationId: 'p-crash-1', status: 'registered' },
+            ]), { timeout: 4000 });
+            expect(closeHandle1.inspect()).toEqual(report1);
             expect(existsSync(`${dbPath}.lock`)).toBe(true);
 
             const SQL = await initSqlJs();
@@ -385,30 +338,18 @@ export default appFactory;
             expect(diskTitles).toEqual(['Initial Plan', 'Other Desktop Plan']);
 
             // 3. New Worker 3 reopens cleanly, saves a new plan, closes cleanly, and Worker 4 restores it.
-            await desktop1.beginClose().completion;
-            const desktop3 = await runtime.createDesktop(desktopId);
-            const app3 = await desktop3.installDynamicWorkerApp(entryUrl, {
-                installationId: 'p-crash-3',
-                config: { planningDbPath: dbPath },
-            });
+            expect((await desktop1.beginClose().completion).resourcesReleased).toBe(true);
+            const desktop3 = await runtime.createDesktop({ id: desktopId });
+            const app3 = await openPlanning(desktop3, 'p-crash-3', { planningDbPath: dbPath });
             await waitForObservedText(app3, 'Initial Plan');
             const recoveredWrite = await callTool(desktop3, app3, 'create_plan', { title: 'Recovered After Kill' });
-            expect(recoveredWrite.kind).toBe('receipt');
-            if (recoveredWrite.kind === 'receipt') {
-                expect(recoveredWrite.receipt.outcome.status).toBe('succeeded');
-                if (recoveredWrite.receipt.outcome.status === 'succeeded') {
-                    expect(recoveredWrite.receipt.outcome.value).toMatchObject({ success: true });
-                }
-            }
+            expect(recoveredWrite).toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
             const close3 = await desktop3.beginClose().completion;
             expect(close3.ok).toBe(true);
             expect(close3.resourcesReleased).toBe(true);
 
-            const desktop4 = await runtime.createDesktop(desktopId);
-            const app4 = await desktop4.installDynamicWorkerApp(entryUrl, {
-                installationId: 'p-crash-4',
-                config: { planningDbPath: dbPath },
-            });
+            const desktop4 = await runtime.createDesktop({ id: desktopId });
+            const app4 = await openPlanning(desktop4, 'p-crash-4', { planningDbPath: dbPath });
             const restored = await waitForObservedText(app4, 'Recovered After Kill');
             expect(JSON.stringify(restored.views)).toContain('Initial Plan');
             expect(JSON.stringify(restored.views)).not.toContain('Interrupted Plan');

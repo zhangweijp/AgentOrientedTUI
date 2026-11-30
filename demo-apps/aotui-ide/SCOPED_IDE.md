@@ -2,7 +2,7 @@
 
 The package exports a default managed `TUIAppFactory`, created with `createApp` and backed by `ScopedIDEApp`. It has one business owner per App and uses instance-bound Runtime interaction, committed snapshots and App-owned state. Normal Host startup registers the local package on a Desktop and uses the Semantic Source. See the README shipped with `@aotui/runtime`.
 
-The current authoring contract uses SDK 0.9.0 with Runtime 8.0.0. `createApp` supplies `toolAuthoringProtocol: 'view-type-tools-v9'`, which Runtime checks when it loads the factory. The IDE declares Tool inputs once with TypeBox 1.4.3 and supplies per-page context. The README shipped with `@aotui/sdk` includes a runnable author example.
+During initialization, the IDE creates one session and registers its ViewTypes with `app.defineViewTypes`. It declares Tool inputs once with TypeBox 1.4.3. Each published page carries JSON context for its own bindings, and the handlers access the session through their closures. The README shipped with `@aotui/sdk` includes a runnable author example.
 
 ## Standard installation and explicit custom hosts
 
@@ -12,11 +12,12 @@ Install Runtime, SDK and IDE packages from a compatible delivery. Published pack
 import { createDesktopId, createRuntime } from '@aotui/runtime';
 
 const runtime = createRuntime();
-const desktop = await runtime.createDesktop(createDesktopId('dt_my-ide'));
+const desktop = await runtime.createDesktop({ id: createDesktopId('dt_my-ide') });
 const appModulePath = import.meta.resolve('@agentina/aotui-ide');
-const app = await desktop.installDynamicWorkerApp(appModulePath, {
+desktop.registerApp({
     installationId: 'my-ide',
     name: 'system_ide',
+    modulePath: appModulePath,
     config: {
         projectPath: '/absolute/project',
         ideSessionKey: 'my-project',
@@ -26,15 +27,16 @@ const app = await desktop.installDynamicWorkerApp(appModulePath, {
         enableWorkspaceCreate: true,
     },
 });
+const app = await desktop.openApp('my-ide');
 ```
 
-Replace the absolute paths with an existing project directory and a writable data location. Tool execution is enabled by default. Set `toolsEnabled: false` on the installation options to keep View observation and preview read-only. Runtime validates ordinary and Ref parameters under the same ViewType contract. It uses `app-worker/v11` with its bundled Worker. When the Host finishes, await `runtime.beginClose().completion` and inspect its report.
+Replace the absolute paths with an existing project directory and a writable data location. Tool execution is enabled by default. Set `toolsEnabled: false` on the installation options to keep View observation and preview read-only. Runtime validates ordinary and Ref parameters under the same ViewType contract. When the Host finishes, await `runtime.beginClose().completion` and inspect its report.
 
 The normal Host supplies App identity, Desktop identity and project path through the SDK author context. By default, the IDE derives its session key from the Desktop ID and the assigned App ID, and stores session state and history under `AOTUI_DATA_DIR/ide-sessions/<sessionKey>/session.json` and `history.json`. A different App installation order can change the assigned ID and the default path. Explicit `ideSessionKey` values use 1–128 ASCII letters, digits, underscores, dots or hyphens. Explicit `ideSessionPath` and `ideHistoryPath` values must be absolute. Give concurrent independent Apps distinct session keys or paths. Session state and recent history use atomic file replacement with cooperative locks and report conflicts and warnings. The session directory retains a SQLite coordination file. A SQLite write reservation is owned by the active connection and ends when its Worker exits.
 
 ## All tools and business targets
 
-FileDetail and WorkspaceCreate calls require the receiving page's XML `view_id`. Workspace and SearchResult are single-instance ViewTypes and accept only their business arguments. FileDetail operations use that page's current loaded file. Workspace operations use explicit paths when the path is part of the operation, such as opening or creating a file. The IDE checks permissions and the current file version. `?` denotes optional arguments.
+FileDetail and WorkspaceCreate Tool calls require the receiving page's XML `view_id`. Workspace is single-instance and takes only business arguments. FileDetail operations use the file and version from the observed page. Workspace operations use explicit paths when the path is part of the operation, such as opening or creating a file. `multi_close_file` closes the current opening at each matching absolute path, including files that have been reopened. The Host's page close action targets a specific FileDetail or SearchResult opening. `?` denotes optional arguments.
 
 | Tool | Parameters | View / business target |
 | --- | --- | --- |
@@ -47,14 +49,12 @@ FileDetail and WorkspaceCreate calls require the receiving page's XML `view_id`.
 | add_folder_to_workspace | folderPath | Workspace |
 | remove_folder_from_workspace | folderPath | Workspace |
 | refresh_workspace | none | Workspace |
-| close_file_detail | none | FileDetail / its currently loaded file |
-| close_search_view | none | Current SearchResult |
-| write_file | content | FileDetail / its currently loaded file |
-| edit_file | oldString, newString, replaceAll? | FileDetail / its currently loaded file |
+| write_file | content | FileDetail / its observed file version |
+| edit_file | oldString, newString, replaceAll? | FileDetail / its observed file version |
 | create_file | filePath, content | Workspace |
-| delete_file | none | FileDetail / its currently loaded file |
-| rename_file | newPath | FileDetail / its currently loaded source file and current destination root |
-| batch_edit | edits: array of {filePath,oldString,newString} | Workspace / current loaded records captured at invocation |
+| delete_file | none | FileDetail / its observed file version |
+| rename_file | newPath | FileDetail / its observed source file version and current destination root |
+| batch_edit | edits: array of {filePath,oldString,newString} | Workspace / loaded file versions from its observation |
 | lsp_hover | line, character | FileDetail / its currently loaded file |
 | lsp_goto_definition | line, character | FileDetail / its currently loaded file |
 | lsp_find_references | line, character | FileDetail / its currently loaded file |
@@ -65,11 +65,11 @@ FileDetail and WorkspaceCreate calls require the receiving page's XML `view_id`.
 | read_loaded_diagnostics | none | Optional read-only diagnostics slice; status and View hint only |
 | create_file_if_absent | relativePath, content | Optional WorkspaceCreate slice, existing parent only; app-owned exclusive create |
 
-Search matches, LSP values and batch details appear in Views. Tool receipts can point to the actual FileDetail, Workspace after delete or close, and Workspace with a warning after a projection failure. `batch_edit` is enabled when files are loaded. Each successful search creates a SearchResult incarnation. Renaming an open file preserves its View ID and mount. The IDE checks stale file records, conflicting workspace commits and late language responses through the operation's current View.
+Search matches, LSP values and batch details appear in Views. Tool receipts can point to the actual FileDetail, Workspace after delete or close, and Workspace with a warning after a projection failure. `batch_edit` is enabled when files are loaded. Each successful search opens a new SearchResult with the same public ID. Renaming an open file preserves its View ID and opening. The IDE checks the selected file version, current workspace authorization and late language responses before applying changes.
 
-Opening FileDetails and the first SearchResult uses the complete local projection capacity. A reversible opening that exceeds it reports `OBSERVATION_CAPACITY` and keeps the accepted pages. Close an open View or reduce the displayed file range before retrying. The IDE saves active files and records recent access after local preparation. Session restoration admits saved files in order when their complete projection exceeds capacity and reports `RESTORED_FILE_CAPACITY`.
+Opening a FileDetail or replacing SearchResult publishes the complete local frame. If publication fails, the existing pages retain their openings and a new observation reports the publication error until a successful publish. `SNAPSHOT_CAPACITY` indicates that the complete snapshot exceeded its limits. The IDE saves active files and records recent access after local preparation. Session restoration admits saved files in order when their complete projection exceeds capacity and reports `RESTORED_FILE_CAPACITY`.
 
-`create_file` reports the completed disk write and whether its FileDetail opened through `diskCommitted` and `viewOpened`. A retained write with a failed projection carries a bounded warning. When replacing SearchResult exceeds capacity after unmounting the previous result, the IDE reports the rejection and prepares the previous result with a new mount. Calls targeting the detached incarnation are revoked.
+`create_file` reports the completed disk write and whether its FileDetail opened through `diskCommitted` and `viewOpened`. When a write completes and the View update fails, the receipt carries both the disk outcome and a projection warning.
 
 ## Behavior corrections
 
@@ -89,7 +89,7 @@ The Runtime routes an authorized call to the selected live App, View and Tool bi
 
 A handler returns `{ success: true, data }` for a known success. A handler that returns `{ success: false, error, data? }` produces a failed receipt with the IDE's recovery message and any available data. The IDE keeps its internal resource outcomes and per-item batch results for recovery. Inspect the current Views and the reported disk facts before attempting another write.
 
-`createApp` advertises managed app lifecycle support by default. This IDE registers `registerLifecycle({ stop, close })` because it owns file, search and LSP work. Cleanup reports carry `state` and `issues`, without callback counts or a `verifiedReleased` claim. IDE cleanup still awaits its actual resources and reports failures. Runtime resource release and App callback completion are separate facts.
+The IDE uses the App's standard `AbortSignal` to stop accepting new IDE work. Its `registerLifecycle({ close })` callback awaits in-flight work, language servers, search and persistence, and reports cleanup failures. Runtime confirms the release of the resources it owns.
 
 ## Capacity and process support
 
@@ -104,7 +104,7 @@ A handler returns `{ success: true, data }` for a known success. A handler that 
 
 Input limits intersect Runtime B1 (128 KiB captured input, 512 KiB wire and structural limits). A 4 MiB readable file does not imply a 4 MiB accepted tool write. Timed-out actual requests retain their ownership and concurrency slots until settlement.
 
-Observation limits also apply: the existing Core accepts at most 256 KiB and 256 bindings per observation. Select the View needed for the next call; traverse a larger workspace with finite selections instead of requesting every loaded file in one observation. The acceptance workload uses four business Views per selection, verifies each complete retained content value, and times the entire 64-file traversal against the unchanged 3000 ms budget. Four Views is a measurement workload, not a guarantee that arbitrary maximum-sized Views fit together.
+The Host selects pages and Tools for each model request and checks its context budget. The IDE's local display ranges and limits apply to the complete published frame.
 
 Verified healthy LSP cleanup is scoped to the qualified darwin-arm64 TypeScript 7.0.2 native profile, built from the pinned same-version source plus the temporary upstream PR #64894 backport. The executable and provenance are packaged with this App; no PATH fallback selects an unrelated tsserver. Shutdown requires code 0, no signal, child close and an empty owned group. Custom servers, other platforms and unqualified profiles cannot certify healthy cleanup. An empty original group is not proof that arbitrary daemonized descendants exited.
 
@@ -125,7 +125,7 @@ Corrupt history is left on disk and the operation reports the error. Partial ini
 ## Replace an installed IDE
 
 1. Stop issuing calls to the current App instance. Close the App and await its actual resource report. Record failed/unknown disk outcomes for inspection.
-2. Install the package version you want through its default entry and create fresh observations/bindings; do not reuse old IDs.
+2. Install the package version you want through its default entry, then sample and adopt a fresh Turn.
 3. Inspect the files you edited, renamed or deleted before deciding whether to retry any write with an unknown outcome.
 
 The package's default factory is the only current app entry. Updating installed packages does not publish a release; older installed artifacts do not gain new behavior automatically.
@@ -147,11 +147,11 @@ node node_modules/@agentina/aotui-ide/examples/local-scoped-ide.mjs \
 
 Both project and data paths are explicit. The session defaults to a stable digest of the real project directory. The example runs with the local operator's permissions and never rebuilds the repository's shared dist. It prints the actual Runtime and IDE module URLs at startup, including normal package-manager resolution.
 
-Send JSON lines with `op`: `views`, `observe`, `adopt`, `invoke`, `release` or `exit`. `observe` prepares an observation; explicitly `adopt` its ID before invoking a Tool from it. Adoption replaces the previous calling qualification. `views` lists current pages through the read-only preview. Find the Tool in the observation and follow its `inputSchema`. Supply the receiving page as the command’s `viewId` for a multi-instance Tool.
+Send JSON lines with an `op` field. `views` lists pages through the read-only preview. `observe` returns a `snapshot` containing the sampling ID, Views, Tool schemas and Ref declarations. Send `adopt` with `snapshotId`, `viewIds`, `toolIds`, `refs` and `closeViewIds` to choose what the next Turn will use. A successful adoption returns the `turn` handle and any cleanup issues.
 
-An `invoke` command contains `invocationId`, `observationId`, `toolId`, business `input` and `viewId` when needed. If the ID is omitted the example generates one. To read the same completed receipt again, resend the same complete request with the same ID: Core checks its fingerprint and independently authorizes receipt reading without entering the handler again. There is no standalone `receipt` command. Do not turn an unknown outcome into a new write attempt. Inspect the returned receipt's succeeded/rejected/failed/unknown outcome.
+For a Tool, send `invoke` with `kind: "tool"`, `turn`, `toolId`, business `input`, and the receiving `viewId` for a multiple ViewType. To close a selected page, use `kind: "closeView"` with its `viewId`. Supply an `invocationId` if you plan to repeat the same request while the Turn is active. When omitted, the example generates one. Core checks the original request and receipt permission before returning the same result. Read the Tool result's `success` field when the invocation has `status: "completed"`.
 
-Release observations when finished. Each observation includes all open Views. Page text is read through the public observation or preview. Observe and adopt again after the receiving View is replaced. Receipt retention and invocation identity belong to the original App instance. The data directory contains IDE-owned state and history; it is separate from installed packages. Different session keys isolate IDE state, while recent history uses the selected cooperative shared history resource.
+Use `releaseSample` with `snapshotId` for unadopted samples and `releaseTurn` with `turn` after using an adopted selection. Sample and adopt again after the receiving page is replaced. The data directory holds IDE-owned state and history. Different session keys isolate IDE state, while recent history uses the selected cooperative shared history resource.
 
 EOF, `exit`, SIGINT and SIGTERM stop admission and await the actual Runtime close report. Accepted startup work is joined so its lifecycle callbacks can be installed and released. The example never starts another initialization attempt after stop. Input errors do not discard subsequent commands. Initialization failure is recognized only from the IDE Root, retains its existing error, and is followed by real cleanup; arbitrary Workspace text cannot impersonate startup failure. App cleanup failure and actual Runtime resource release remain distinct, and either unsuccessful close or unreleased resources produces a nonzero exit status.
 

@@ -28,7 +28,7 @@ describe('DesktopManager', () => {
     it('uses standard AppCatalog installation without restating the Runtime tool default', async () => {
         const manager = new DesktopManager({ kernel: mockKernel, appCatalog: mockCatalog });
         const desktop = await manager.createDesktop('dt_test', { projectPath: '/test/workspace', AOTUI_DATA_DIR: '/fixture/state' });
-        expect(mockKernel.createDesktop).toHaveBeenCalledWith('dt_test');
+        expect(mockKernel.createDesktop).toHaveBeenCalledWith({ id: 'dt_test' });
         expect(desktop.listApps().length).toBe(1);
         expect(mockCatalog.installAll).toHaveBeenCalledWith(mockKernel.getDesktop(), {
             entries: undefined,

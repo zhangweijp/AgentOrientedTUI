@@ -1,7 +1,7 @@
 {
   "name": "@aotui/agent-driver-adapter",
   "version": "0.5.0",
-  "description": "Connect AOTUI Runtime observations to Agent Driver contexts.",
+  "description": "Connect AOTUI Runtime snapshots and turns to Agent Driver contexts.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

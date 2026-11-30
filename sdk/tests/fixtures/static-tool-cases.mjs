@@ -1,15 +1,54 @@
 import assert from 'node:assert/strict';
 
-export function staticCases(api, Type) {
+export function bindAuthor(producer, {
+  appId = 'app', desktopId = 'desktop', instanceId = 'run', launchConfig, maxRetainedBytes, requestAttention,
+} = {}) {
+  const controller = new AbortController();
+  const projection = new producer.SemanticProjectionCoordinator({
+    identity: () => ({ appId, instanceId }), isStopped: () => controller.signal.aborted,
+  });
+  const registry = producer.createViewOwnedTools(appId, instanceId, { maxRetainedBytes });
+  let cleanup, closing;
+  const context = {
+    appId, desktopId, signal: controller.signal,
+    ...(launchConfig === undefined ? {} : { launchConfig }),
+    appLifecycle: {
+      protocol: producer.APP_LIFECYCLE_PROTOCOL,
+      register(callbacks) { cleanup = callbacks.close; },
+    },
+    defineViewTypes(definitions) {
+      projection.assertWritable();
+      registry.defineViewTypes(definitions);
+    },
+    publishFrame: build => producer.commitAppFrame(projection, registry, build),
+    readViewId: owner => projection.readViewId(owner, registry),
+    requestAttention() { if (!controller.signal.aborted) requestAttention?.(); },
+  };
+  function close() {
+    closing ??= Promise.resolve().then(async () => {
+      controller.abort();
+      try { await cleanup?.(); }
+      finally { projection.close(); registry.dispose(); }
+    });
+    return closing;
+  }
+  return { context, controller, projection, registry, close };
+}
+
+export function staticCases(api, Type, producer) {
   const inputSchema = Type.Object({ path: Type.String() });
   const execute = () => ({ success: true });
   const declaration = () => ({ description: 'Inspect a working object.', inputSchema, execute });
-  const defineWithContext = api.defineViewType();
-  const define = declaration => defineWithContext({ multiplicity: 'multiple', ...declaration });
+  const define = declaration => api.defineViewType({ multiplicity: 'multiple', ...declaration });
   const make = (name = 'File', names = ['read']) => define({
     name, tools: Object.fromEntries(names.map(tool => [tool, declaration()])),
   });
-  const register = viewTypes => api.createApp({ app_name: 'files', viewTypes, initialize() {} });
+  async function register(viewTypes) {
+    const run = bindAuthor(producer);
+    try {
+      await api.createApp({ app_name: 'files', initialize(app) { app.defineViewTypes(viewTypes); } }).initialize(run.context);
+    } finally { await run.close(); }
+  }
   const code = expected => error => error?.code === expected;
   const frozen = value => {
     if (value !== null && typeof value === 'object') {
@@ -61,7 +100,7 @@ export function staticCases(api, Type) {
       assert.throws(() => define({ name: 'File', tools }), code('TOOL_DEFINITION_INVALID'));
       assert.equal(reads, 0);
     }],
-    ['captures Tool metadata with ordinary string property keys', () => {
+    ['captures Tool metadata with ordinary string property keys', async () => {
       const tools = Object.assign(Object.create(null), { constructor: declaration() });
       tools.__proto__ = { ...declaration(), description: 'Prototype-shaped name' };
       const descriptor = define({ name: 'File', tools });
@@ -70,19 +109,19 @@ export function staticCases(api, Type) {
       assert.equal(descriptor.tools.constructor.description, 'Inspect a working object.');
       assert.equal(descriptor.tools.__proto__.description, 'Prototype-shaped name');
       assert.equal(Object.getPrototypeOf(descriptor.tools), null);
-      assert.doesNotThrow(() => register([descriptor]));
+      await register([descriptor]);
     }],
-    ['rejects cloned descriptors and duplicate type declarations', () => {
+    ['rejects cloned descriptors and duplicate type declarations', async () => {
       const page = make();
       for (const value of [{ ...page }, JSON.parse(JSON.stringify(page)), Object.create(page), {}, null]) {
-        assert.throws(() => register([value]), code('VIEW_TYPE_INVALID'));
+        await assert.rejects(register([value]), code('VIEW_TYPE_INVALID'));
       }
-      assert.throws(() => register([page, make()]), code('VIEW_TYPE_DUPLICATE'));
-      assert.doesNotThrow(() => register([make('A'), make('B'), make('A_B', ['c']), make('C', ['A-B'])]));
+      await assert.rejects(register([page, make()]), code('VIEW_TYPE_DUPLICATE'));
+      await register([make('A'), make('B'), make('A_B', ['c']), make('C', ['A-B'])]);
     }],
-    ['supports empty types and the business parameter pattern, and rejects unsupported schema', () => {
+    ['supports empty types and the business parameter pattern, and rejects unsupported schema', async () => {
       const empty = api.defineViewType({ multiplicity: 'multiple', name: 'Empty' });
-      assert.doesNotThrow(() => register([empty]));
+      await register([empty]);
       const search = inputSchema => define({ name: 'Search', tools: { search: { ...declaration(), inputSchema } } });
       assert.throws(() => search(Type.Object({ path: Type.String({ format: 'email' }) })), code('TOOL_SCHEMA_UNSUPPORTED'));
       for (const path of [Type.String({ pattern: '^file$' }), Type.TemplateLiteral('file-${number}')]) {

@@ -70,7 +70,7 @@ export class DesktopManager {
      * @param config - Optional: runtime config to inject into apps (e.g. projectPath)
      */
     async createDesktop(desktopId?: DesktopID, config?: AppLaunchConfig): Promise<IDesktop> {
-        const desktop = await this.kernel.createDesktop(desktopId);
+        const desktop = await this.kernel.createDesktop(desktopId === undefined ? undefined : { id: desktopId });
         try {
             if (desktop.isClosing) throw new AOTUIError('DESKTOP_DISPOSED', { desktopId: desktop.id });
             const results = await this.appCatalog.installAll(desktop, {

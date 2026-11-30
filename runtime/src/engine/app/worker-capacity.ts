@@ -15,7 +15,7 @@ export class WorkerCapacity {
 
     constructor(private readonly limit: number) {
         if (limit !== Number.POSITIVE_INFINITY &&
-            (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)) throw closeError('CONFIG_INVALID');
+            (!Number.isSafeInteger(limit) || limit < 1)) throw closeError('CONFIG_INVALID');
     }
 
     reserve(): () => void {

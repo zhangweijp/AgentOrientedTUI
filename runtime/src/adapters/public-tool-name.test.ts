@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import type { Observation } from '@aotui/core';
+import type { AppSnapshot } from '@aotui/core';
+import { createAppId } from '../spi/core/id-factory.js';
 import { buildPublicToolName, DESKTOP_TOOL_NAMES, projectNativeToolNames } from './public-tool-name.js';
 
-function observation(appId: string, ...pairs: [viewType: string, name: string][]): Pick<Observation, 'source' | 'tools'> {
-    return { source: { appId, revision: 1, instanceId: 'run', snapshotId: 'snapshot' }, tools: pairs.map(([viewType, name]) => ({
+function snapshot(appId: string, ...pairs: [viewType: string, name: string][]): Pick<AppSnapshot, 'appId' | 'tools'> {
+    return { appId: createAppId(appId), tools: pairs.map(([viewType, name]) => ({
         id: JSON.stringify([appId, viewType, name]), viewType, name, description: name, multiplicity: 'multiple',
         inputSchema: { type: 'object', properties: {}, required: [] },
     })) };
@@ -38,8 +39,8 @@ describe('fixed public Tool names', () => {
     });
     it('keeps a declaration name when a same-named declaration appears or disappears', () => {
         for (const pairs of [[['Editor', 'save']], [['Editor', 'save'], ['Search', 'save']], [['Editor', 'save']]] as [string,string][][]) {
-            const source = observation('workspace', ...pairs);
-            const [first, second] = projectNativeToolNames([source, observation('workspace_1', ['Editor', 'save'])]);
+            const source = snapshot('workspace', ...pairs);
+            const [first, second] = projectNativeToolNames([source, snapshot('workspace_1', ['Editor', 'save'])]);
             expect(first).toMatchObject({ status: 'ready' });
             expect(second).toMatchObject({ status: 'ready' });
             if (first?.status !== 'ready' || second?.status !== 'ready') throw Error('Expected named tools');
@@ -49,13 +50,13 @@ describe('fixed public Tool names', () => {
         }
     });
     it('rejects both contradictory namespaces and duplicate routes, retaining valid peers and exact diagnostics', () => {
-        const healthy = observation('healthy', ['Inbox', 'read']);
-        const tooLong = observation('archive', ['List', 'x'.repeat(65)]);
-        const conflict = observation('notes', ['Archive', 'read']);
-        const duplicate = observation('duplicates', ['Inbox', 'read'], ['Inbox', 'read']);
-        const duplicateId = observation('ids', ['Inbox', 'read'], ['Inbox', 'save']);
+        const healthy = snapshot('healthy', ['Inbox', 'read']);
+        const tooLong = snapshot('archive', ['List', 'x'.repeat(65)]);
+        const conflict = snapshot('notes', ['Archive', 'read']);
+        const duplicate = snapshot('duplicates', ['Inbox', 'read'], ['Inbox', 'read']);
+        const duplicateId = snapshot('ids', ['Inbox', 'read'], ['Inbox', 'save']);
         const repeatedIdentity = { ...duplicateId, tools: [duplicateId.tools[0]!, { ...duplicateId.tools[1]!, id: duplicateId.tools[0]!.id }] };
-        expect(projectNativeToolNames([healthy, tooLong, conflict, observation('notes', ['Other', 'open']), duplicate, repeatedIdentity])).toMatchObject([
+        expect(projectNativeToolNames([healthy, tooLong, conflict, snapshot('notes', ['Other', 'open']), duplicate, repeatedIdentity])).toMatchObject([
             { status: 'ready', tools: new Map([['healthy-Inbox-read', healthy.tools[0]]]) },
             { status: 'ready', tools: new Map(), excluded: [{ code: 'AOTUI_TOOL_NAME_INVALID', path: 'publicToolName', toolId: tooLong.tools[0]!.id }] },
             ...Array.from({ length: 4 }, () => ({ status: 'rejected', issue: { code: 'AOTUI_TOOL_NAME_COLLISION', path: 'publicToolName' } })),

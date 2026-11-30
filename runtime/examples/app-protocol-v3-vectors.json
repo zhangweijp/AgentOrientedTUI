@@ -1,0 +1,35 @@
+{
+  "hello": {
+    "protocol": "aotui-app",
+    "major": 3
+  },
+  "unknownOptional": "example.future-feature",
+  "unknownRequired": "example.mandatory-feature",
+  "incompatibleMajor": 2,
+  "text": "Read <文件> & review 🙂\r\nEOF",
+  "xmlText": "Read &lt;文件&gt; &amp; review 🙂&#13;\nEOF",
+  "viewTypes": [
+    {"name": "Guide", "id": "guide", "staticText": ""},
+    {"name": "Workspace", "multiplicity": "single", "id": "work", "tools": [
+      {
+        "name": "touch",
+        "description": "Record the operation.",
+        "inputSchema": {"type": "object", "properties": {}, "required": [], "additionalProperties": false}
+      }
+    ]}
+  ],
+  "frame": {
+    "sourceEpoch": 1,
+    "views": [
+      {"type": "Guide", "id": "guide", "viewInstanceId": "m:1"},
+      {"type": "Workspace", "id": "work", "viewInstanceId": "m:2", "name": "Work", "body": "Ready", "tools": ["touch"], "canClose": false}
+    ],
+    "refs": []
+  },
+  "decisions": {
+    "closeOrRemount": "VIEW_INSTANCE_REVOKED",
+    "sampleReleased": "SNAPSHOT_UNAVAILABLE",
+    "badFinalInput": "E_INVALID_ARGS",
+    "noTerminal": "ACTION_OUTCOME_UNKNOWN"
+  }
+}

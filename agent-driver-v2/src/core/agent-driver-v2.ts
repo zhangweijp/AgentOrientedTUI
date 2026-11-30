@@ -110,6 +110,7 @@ export class AgentDriverV2 {
     private toolTurn?: ToolTurn;
     private runningTool?: { source: string; controller: AbortController };
     private lastInputSignature: string | null = null;
+    private stableOrder: readonly string[] = [];
     private lastRunFailed = false;
 
     private running = false;
@@ -205,7 +206,7 @@ export class AgentDriverV2 {
      * - AgentDriver 只需拼接并排序
      */
     private async collectMessages(captured: readonly CapturedSourceContext[], management: CapturedSourceContext | undefined,
-        batch?: ToolBatch, feedback?: object, notices: readonly string[] = []): Promise<ModelMessage[]> {
+        batch?: ToolBatch, feedback?: object, notices: readonly string[] = []) {
         const history = captured.flatMap(item => item === management ? [] : item.context.messages);
         if (batch) {
             const { assistant, results, feedbackSource, routes } = batch;
@@ -225,82 +226,47 @@ export class AgentDriverV2 {
         const normalizedTimedMessages = allMessages.filter(message => message.role !== 'assistant' ||
             (typeof message.content === 'string' ? message.content.trim().length > 0 : message.content.length > 0));
 
-        const normalized = assembleContextRegions(normalizedTimedMessages);
+        const { messages: normalized, order } = assembleContextRegions(normalizedTimedMessages, this.stableOrder);
 
-        const toolMessages = normalized.filter((message) => message.role === 'tool');
-        const nonToolMessages = normalized.filter((message) => message.role !== 'tool');
-        const usedToolMessages = new Set<number>();
-        const reordered: ModelMessage[] = [];
+        type ToolMessage = Extract<ModelMessage, { role: 'tool' }>;
+        type ToolGroup = { pending: Set<string>; messages: ToolMessage[] };
+        const groups = new Map<number, ToolGroup>();
+        const firstCall = new Map<string, ToolGroup>();
+        for (const [index, message] of normalized.entries()) {
+            const pending = new Set(getClientToolCallIds(message));
+            if (pending.size === 0) continue;
+            const group: ToolGroup = { pending, messages: [] };
+            groups.set(index, group);
+            for (const id of pending) if (!firstCall.has(id)) firstCall.set(id, group);
+        }
 
-        for (const message of nonToolMessages) {
-            reordered.push(message);
-
-            const toolCallIds = getClientToolCallIds(message);
-            if (toolCallIds.length === 0) {
+        const latestCall = new Map<string, ToolGroup>();
+        for (const [index, message] of normalized.entries()) {
+            const group = groups.get(index);
+            if (group) for (const id of getClientToolCallIds(message)) latestCall.set(id, group);
+            if (message.role !== 'tool') continue;
+            if (!Array.isArray(message.content) || message.content.length === 0) {
+                this.logger.warn('Dropping malformed tool message with empty content');
                 continue;
             }
 
-            toolMessages.forEach((toolMessage, index) => {
-                if (!usedToolMessages.has(index) && getToolResultIds(toolMessage).some(id => toolCallIds.includes(id))) {
-                    usedToolMessages.add(index);
-                    reordered.push(toolMessage);
-                }
-            });
+            // Provider IDs can repeat across requests. Reuse the latest matching
+            // declaration and repair older result-first history when none precedes it.
+            const matched = new Map<ToolGroup, ToolMessage['content']>();
+            for (const part of message.content) {
+                if (part?.type !== 'tool-result' || typeof part.toolCallId !== 'string') continue;
+                const owner = latestCall.get(part.toolCallId) ?? firstCall.get(part.toolCallId);
+                if (!owner?.pending.delete(part.toolCallId)) continue;
+                const parts = matched.get(owner);
+                if (parts) parts.push(part);
+                else matched.set(owner, [part]);
+            }
+            if (!matched.size) this.logger.warn('Dropping tool message without a matching pending assistant tool-call');
+            for (const [owner, content] of matched) owner.messages.push({ ...message, content });
         }
 
-        for (let index = 0; index < toolMessages.length; index += 1) {
-            if (!usedToolMessages.has(index)) {
-                reordered.push(toolMessages[index]);
-            }
-        }
-
-        const protocolSafe: ModelMessage[] = [];
-        let pendingToolCallIds: Set<string> | null = null;
-
-        for (const message of reordered) {
-            if (message.role === 'assistant') {
-                protocolSafe.push(message);
-                const callIds = getClientToolCallIds(message);
-                pendingToolCallIds = callIds.length > 0 ? new Set(callIds) : null;
-                continue;
-            }
-
-            if (message.role === 'tool') {
-                if (!Array.isArray(message.content) || message.content.length === 0) {
-                    this.logger.warn('Dropping malformed tool message with empty content');
-                    continue;
-                }
-
-                if (!pendingToolCallIds || pendingToolCallIds.size === 0) {
-                    this.logger.warn('Dropping orphan tool message without pending assistant tool-call');
-                    continue;
-                }
-
-                const pendingIds = pendingToolCallIds;
-
-                const matchedParts = message.content.filter(part => (
-                    part?.type === 'tool-result'
-                    && typeof part.toolCallId === 'string'
-                    && pendingIds.delete(part.toolCallId)
-                ));
-
-                if (matchedParts.length === 0) {
-                    this.logger.warn('Dropping tool message because no toolCallId matches pending assistant tool-calls');
-                    continue;
-                }
-
-                protocolSafe.push({
-                    ...message,
-                    content: matchedParts,
-                });
-                continue;
-            }
-
-            pendingToolCallIds = null;
-            protocolSafe.push(message);
-        }
-
-        return protocolSafe;
+        return { messages: normalized.flatMap((message, index) =>
+            message.role === 'tool' ? [] : [message, ...groups.get(index)?.messages ?? []]), order };
     }
 
     /** Capture once per source; never silently replace a failed atomic capture. */
@@ -340,7 +306,7 @@ export class AgentDriverV2 {
             if (!issue) continue;
             const error = new ProviderToolSchemaError(policy.label, name, issue.path, issue.reason);
             const owner = owners.get(name);
-            // Only a Source that has no adopted observation can safely omit an optional tool here.
+            // Fixed tool sets and adoptable contexts must be sent with their selected tools.
             if (owner?.context.preserveTools || owner?.context.adopt) throw error;
             notices.push(error.message);
             delete tools[name];
@@ -348,7 +314,7 @@ export class AgentDriverV2 {
             owners.delete(name);
         }
         return { selected, tools, routes, owners, preserveTools,
-            messages: await this.collectMessages(captured, management, batch, feedback, notices) };
+            ...await this.collectMessages(captured, management, batch, feedback, notices) };
     }
 
     private collectTools(selected: readonly CapturedSourceContext[]) {
@@ -362,13 +328,13 @@ export class AgentDriverV2 {
                 const previous = owners.get(name);
                 if (previous?.context.preserveTools) {
                     if (context.preserveTools || context.adopt)
-                        throw new ProviderToolSchemaError('Driver', name, '$.tools', 'A selected observation has a conflicting tool route.');
+                        throw new ProviderToolSchemaError('Driver', name, '$.tools', 'Selected contexts have conflicting tool routes.');
                     continue;
                 }
                 if (previous?.context.adopt)
-                    throw new ProviderToolSchemaError('Driver', name, '$.tools', 'A selected observation has a conflicting tool route.');
+                    throw new ProviderToolSchemaError('Driver', name, '$.tools', 'Selected contexts have conflicting tool routes.');
                 if (previous && context.preserveTools)
-                    this.logger.warn('Tool conflicts with an observation-bound tool', { name, source: previous.source.name });
+                    this.logger.warn('The selected tool replaces a conflicting route', { name, source: previous.source.name });
                 tools[name] = tool;
                 owners.set(name, owner);
                 // Provider-executed capabilities and history registrations are never Source executors.
@@ -644,7 +610,7 @@ export class AgentDriverV2 {
                 signal.throwIfAborted();
                 if (fit && fit.measurement.estimated > fit.measurement.inputLimit) throw inputBudgetExceeded(fit.measurement);
             }
-            const { selected, messages, tools, routes, owners, preserveTools } = await this.prepareRequest(retained);
+            const { selected, messages, tools, routes, owners, preserveTools, order } = await this.prepareRequest(retained);
             signal.throwIfAborted();
 
             this.logger.info('Run iteration:', {
@@ -658,11 +624,11 @@ export class AgentDriverV2 {
                 preserveTools, signal,
                 beforeRequest: async (signature, offered) => {
                     signal.throwIfAborted();
-                    // Optional capability filtering is allowed only without a retained observation grant.
+                    // Sources that adopt a request must see its exact offered tools.
                     if (offered) for (const [name, owner] of owners) {
                         if (offered.has(name)) continue;
                         if (owner.context.adopt)
-                            throw new ProviderToolSchemaError('Driver', name, '$.tools', 'The selected observation cannot be adopted with an omitted tool.');
+                            throw new ProviderToolSchemaError('Driver', name, '$.tools', 'The selected context must include this tool before adoption.');
                         routes.delete(name);
                     }
                     // Retain successful-input deduplication; a new explicit intent may retry a failed run.
@@ -672,6 +638,7 @@ export class AgentDriverV2 {
                         await context.adopt?.();
                     }
                     signal.throwIfAborted();
+                    this.stableOrder = order;
                     this.lastInputSignature = signature;
                     this.lastRunFailed = false;
                 },
@@ -953,6 +920,7 @@ export class AgentDriverV2 {
     dispose(): void {
         this.disposed = true;
         this.stop();
+        this.stableOrder = [];
         const errors: unknown[] = [];
         for (const unsubscribe of this.unsubscribers.splice(0)) {
             try { unsubscribe(); }

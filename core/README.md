@@ -1,28 +1,30 @@
 # @aotui/core
 
-Core provides the shared App factory contract and the executable rules for complete View projections, Tool parameters, Ref values, observations and calls. Use `@aotui/sdk` to author an App and `@aotui/runtime` to host it in a managed Worker. Both consume this package.
+Core defines how an App commits complete pages and how a Host samples, adopts and invokes them. Its three ES2022 entries serve separate consumers.
 
-The first accepted frame for each App instance supplies its complete `[{ name, multiplicity }]` table, including types with no open pages. Pass it as the third argument to `committer.accept(frame, mode, viewTypes)` or the second argument to `projection.publishTo(committer, viewTypes)`. Keep the table available until acceptance succeeds, then omit it for the rest of that instance. Use `[]` for an App with no declared types.
+- `@aotui/core` provides shared contracts, JSON validation and business Schema compilation.
+- `@aotui/core/producer` provides App factory and lifecycle contracts, ViewType registration, Ref capture and atomic `commitAppFrame`.
+- `@aotui/core/host` provides trusted snapshot storage, execution assembly and `createTurnCoordinator`.
 
-For a custom Host, `createSnapshotCore` owns an App instance's committed snapshots. Use `SemanticProjectionCoordinator` to prepare and publish complete frames, then use `createAppInteraction` with a policy and execution resolver. The resolver supplies each original callback synchronously and keeps a stable registration identity across ordinary content updates. To share a Producer binding table, implement `execution.retain`, verify the accepted epoch, and use the held table for callbacks and the live registry for qualification. [Complete Core example](examples/public-core.ts)
+Use one `createSnapshotCore` per App instance. The first accepted frame supplies its complete ViewType declarations, including types with no open pages. Pass them to `committer.accept(frame, viewTypes)` or `projection.publishTo(committer, viewTypes)`. A failed first frame can be corrected and resubmitted with the declarations. After acceptance the table is sealed.
 
-For a Desktop with multiple Apps, use one `createTurnCoordinator()`. Prepare each candidate with its interaction and live-instance check, adopt the complete selected list once, and dispatch through the returned turn. Each App's `activeViews` lists mounts shown in full, `toolIds` chooses ordinary tools reachable from them, and `closeViews` chooses close actions. Omission on a new candidate selects all granted ordinary tools reachable from the selected body mounts. An empty list selects none. Reusing an adopted candidate preserves its exact selection. `turn.readPublicRefs(addresses?)` checks each selected public path against current eligibility and returns values from the original observations. A rejected adoption preserves the previous live selection. Standalone `adoptObservation` applies the same rules.
+The default logical frame budget is 8 MiB of UTF-8 JSON. It covers the complete projection and the declarations during the first Commit. The local Producer also counts frozen JSON Context in that budget. Exceeding the logical byte limit reports `SNAPSHOT_CAPACITY`. JSON validity, depth, nodes, transport, and live holds have their own checks.
 
-Migrate the removed `excludeToolIds` observation option by preparing the original observation without options and supplying the allowed `toolIds` when you adopt it.
+Use one `createTurnCoordinator()` per Desktop. Its `observe(interaction)` acquires data and execution from the same publication. Each successful sample has its own opaque `id`. A trusted `policy.project` sees the original data and grants tools, Refs and close actions. The returned `AppSnapshot` exposes the corresponding metadata. A local execution adapter binds the Producer table to the accepted epoch, and a hosted adapter delivers the data hold and execution hold for one correlated sample.
 
-Treat generated `snapshotId` and `observationId` values as opaque. Compare, store and forward them as returned.
+Pass the actual model selection to `adoptTurn({ apps })`. Each entry supplies `snapshot`, `viewIds`, `toolIds`, `refs` and `closeViewIds`. A successful adoption transfers each sample once and retires the previous Turn. A rejected selection preserves the samples and the previous Turn. Release every returned sample in a `finally` block. With parallel requests, collect all settled results so late successes also have an owner. [Complete Core example](examples/public-core.ts)
+
+An adopted Turn synchronously inspects original granted Ref schemas and reads public values, including after the source App stops. New tool and close requests require the actual target App, execution authorization and original receiving opening. Each instance admits one operation at a time. A different new request can receive Busy. Waiting may return `pending`. An admitted terminal Receipt reports `completed`, `rejected` or `unknown`.
+
+Repeating the same admitted request in its current Turn uses the existing record. When read permission cannot be established, the repeat returns `{ status: 'unavailable', issue }`. With read permission and a missing receipt body, it returns `unavailable` with `admitted: true` and the original locator. An explicit `admitted: false` identifies a pre-admission rejection. Direct reads use `interaction.readReceipt(invocationId)`.
+
+For a hosted execution adapter, a transport loss can leave the real handler running. Report the unknown outcome through its control handle. Settle the execution promise only when its owner confirms completion or physical exit. The in-flight call retains its own execution and data until then.
 
 When assembling an App directly, bind `RuntimeContext.readViewId: owner => projection.readViewId(owner, registry)` to the same `SemanticProjectionCoordinator` and View-owned Tool registry as `publishFrame`. The SDK passes the actual View handle as the owner. The coordinator reads its ID from the healthy committed frame.
 
 The low-level `AppLifecyclePort.register(callbacks)` returns `void`. Only the Runtime owner can initiate stop or close. A factory initializes with `void | Promise<void>` and registers resources before acquiring them. The SDK exposes the same contract as `registerLifecycle`.
 
-Tool and Ref value declarations are bounded plain JSON Schema 2020-12 objects in the supported AOTUI profile. A Tool schema has an object root. `{}` accepts bounded JSON in business fields, including array items and nested properties. A declared Ref or `refParam` value schema requires a concrete root rule. Declare a fixed tuple with `prefixItems`, `items: false` and a matching `minItems`. An empty tuple omits `prefixItems`. Core compiles the exported Schema and reuses it for calls. Rules that an author library leaves out of its JSON Schema export belong in the App. Model addresses resolve against the original observation before the resolved JSON undergoes business validation. [Ref address specification and migration](REF-ADDRESS.md)
-
-Core's public types work with the ES2022 standard library. The three entries are:
-
-- `@aotui/core` supplies shared contracts, schema validators, Ref capture and projection-limit configuration.
-- `@aotui/core/producer` provides frame coordination and View-owned tool registration through `SemanticProjectionCoordinator`, `commitAppFrame` and `createViewOwnedTools`.
-- `@aotui/core/host` provides snapshot storage, observation, Ref resolution and invocation. Use its `hostedObservationCapacityIssue` to check the shared business observation before accepting a managed opening. Each Host adapter checks the size of its own Tool projection.
+Tool and Ref value declarations are bounded plain JSON Schema 2020-12 objects in the supported AOTUI profile. A Tool schema has an object root. `{}` accepts bounded JSON in business fields, including array items and nested properties. A declared Ref or `refParam` value schema requires a concrete root rule. Declare a fixed tuple with `prefixItems`, `items: false` and a matching `minItems`. An empty tuple omits `prefixItems`. Core compiles the exported Schema and reuses it for calls. Rules that an author library leaves out of its JSON Schema export belong in the App. Model addresses resolve against the original adopted snapshot before the resolved JSON undergoes business validation. [Ref address specification and migration](REF-ADDRESS.md)
 
 The managed Runtime owns Workers and transport; each App owns its own business state and persistence.
 

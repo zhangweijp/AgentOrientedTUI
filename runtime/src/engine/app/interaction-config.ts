@@ -1,29 +1,14 @@
-import { normalizeInteractionLimits } from '@aotui/core/host';
-import { AOTUIError, normalizeProjectionLimits } from '@aotui/core';
-import type { AppInteractionPolicy, ProjectionLimits, InteractionLimits } from '@aotui/core';
+import { AOTUIError } from '@aotui/core';
+import type { AppInteractionPolicy } from '@aotui/core/host';
 import { captureJsonOption, captureLaunchConfig, isRecord } from './launch-config.js';
 
-const appInteractionFields = { toolsEnabled: 'boolean', projectionLimits: 'object', interactionLimits: 'object' } as const;
-export const appInstallFields = {
+export const registerAppFields = {
     installationId: 'string', name: 'string', description: 'string', whatItIs: 'string', whenToUse: 'string',
-    config: 'object', policy: 'object', ...appInteractionFields,
-} as const;
-export const pendingAppFields = {
-    ...appInteractionFields, installationId: 'string', localPath: 'string', command: 'array', backend: 'string',
-    name: 'string', description: 'string', whatItIs: 'string', whenToUse: 'string', config: 'object',
+    modulePath: 'string', command: 'array', backend: 'string', config: 'object', toolsEnabled: 'boolean',
 } as const;
 
 function invalidToolsEnabled(): Error {
     return Object.assign(new Error('toolsEnabled must be an own enumerable boolean data property.'), { code: 'TOOLS_ENABLED_INVALID' });
-}
-
-function captureLimits(input: unknown, path: string): ProjectionLimits {
-    try {
-        return normalizeProjectionLimits(input, path);
-    } catch (error) {
-        throw new AOTUIError('CONFIG_INVALID', { path: (error as { path?: string })?.path ?? path,
-            reason: error instanceof Error ? error.message : 'Invalid projection limits' });
-    }
 }
 
 /** Validate and capture Host options before allocating or transferring ownership. */
@@ -63,33 +48,17 @@ export function captureOptions<T extends object>(
 
 type OptionFields = Readonly<Record<string, 'boolean' | 'string' | 'object' | 'function' | 'array'>>;
 
-export interface CapturedAppInteractionOptions {
-    readonly toolsEnabled: boolean;
-    readonly projectionLimits: ProjectionLimits;
-    readonly interactionLimits: InteractionLimits;
-}
-
-export function captureInstallationOptions<T extends { toolsEnabled?: boolean; projectionLimits?: unknown; interactionLimits?: unknown }>(
-    options: T | undefined, fields: OptionFields,
-): T & CapturedAppInteractionOptions {
-    const captured = captureOptions(options, fields) ?? (Object.create(null) as T);
-    let interactionLimits: InteractionLimits;
-    try { interactionLimits = normalizeInteractionLimits(captured.interactionLimits); }
-    catch (error) { throw new AOTUIError('CONFIG_INVALID', { path: (error as {path?:string})?.path ?? 'options.interactionLimits', reason: error instanceof Error ? error.message : 'Invalid interaction limits' }); }
-    return Object.assign(captured, {
-        interactionLimits,
-        toolsEnabled: captured.toolsEnabled !== false,
-        projectionLimits: captureLimits(captured.projectionLimits, 'options.projectionLimits'),
-    });
-}
-
 export function capturePolicy(policy: AppInteractionPolicy | undefined): AppInteractionPolicy | undefined {
     if (policy === undefined) return;
     try {
         const captured = captureOptions(policy, { project: 'function', authorize: 'function', canReadReceipt: 'function' }, 'options.policy');
         if (captured && typeof captured.project === 'function' && typeof captured.authorize === 'function' &&
             typeof captured.canReadReceipt === 'function') {
-            return policy;
+            return Object.freeze({
+                project: captured.project.bind(policy),
+                authorize: captured.authorize.bind(policy),
+                canReadReceipt: captured.canReadReceipt.bind(policy),
+            });
         }
     } catch { /* Report the invalid policy at the lifecycle boundary. */ }
     throw Object.assign(new TypeError('Provide project, authorize and canReadReceipt policy functions.'), { code: 'APP_INTERACTION_POLICY_INVALID' });

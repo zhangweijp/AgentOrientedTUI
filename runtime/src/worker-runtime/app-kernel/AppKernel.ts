@@ -1,197 +1,143 @@
-import type { ToolResultData } from '@aotui/core';
-import type { AppContext, AppLaunchConfig, RuntimeContext, TUIAppFactory } from '@aotui/core';
-import type { ViewToolInvocationTerminal } from '../../spi/worker-protocol/index.js';
-
-import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator, hostedObservationCapacityIssue, ViewToolContractError } from '@aotui/core/producer';
-import type { ProjectionLimits, ToolRoute, ViewToolReceiver } from '@aotui/core';
-import { createAppLifecycle } from '../app-lifecycle.js';
-import { SnapshotDataError } from '@aotui/core';
-import { closeError } from '../../engine/core/close-handle.js';
+import { SnapshotDataError, type AppID, type AppLaunchConfig, type DesktopID, type Issue } from '@aotui/core';
+import {
+    commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator, ViewToolContractError,
+    type RuntimeContext, type TUIAppFactory, type ViewToolInvocationTerminal,
+} from '@aotui/core/producer';
+import type { AppExecutionCleanup, AppExecutionRequest } from '../../spi/runtime/execution-backend.js';
 import { captureLaunchConfig } from '../../engine/app/launch-config.js';
+import { createAppLifecycle } from '../app-lifecycle.js';
 
-/**
- * App Kernel Implementation
- *
- * 运行在 Worker 内的 App 执行引擎。
- */
+type Operation = Extract<AppExecutionRequest, { kind: 'invoke' }>;
+type ExecutionTable = ReturnType<ReturnType<typeof createViewOwnedTools>['retainExecution']>;
+
+const stoppedIssue = { code: 'APP_STOPPED', message: 'The App is stopping' };
+const unknownOutcome = { status: 'unknown', issue: {
+    code: 'ACTION_OUTCOME_UNKNOWN', message: 'The final business outcome could not be established',
+} } as const;
+
+/** Owns an App's local commits, callable bindings and actual callbacks in the Worker. */
 export class AppKernel {
-    private readonly context: AppContext;
-    private readonly projection: SemanticProjectionCoordinator;
+    readonly projection: SemanticProjectionCoordinator;
     private readonly viewOwnedTools: ReturnType<typeof createViewOwnedTools>;
-    private readonly appLifecycle: ReturnType<typeof createAppLifecycle>;
-
-    getAppCleanupReport() { return this.appLifecycle.getReport(); }
-    private readonly projectionOwner = new AbortController();
-    stopApplication(): void { this.projectionOwner.abort(); this.appLifecycle.stop(); }
-
-    private closing = false;
+    private readonly lifecycle = createAppLifecycle();
+    private readonly owner = new AbortController();
     private openPromise?: Promise<void>;
-    private closePromise?: Promise<void>;
-    private activeBusiness: Promise<void> | undefined;
-    private get stopped(): boolean { return this.closing || this.projectionOwner.signal.aborted; }
-    private assertActive(): void { if (this.stopped) throw closeError('APP_KERNEL_CLOSED'); }
-    private closedToolResult(): ToolResultData { return { success: false, error: { code: 'TOOL_UNAVAILABLE', message: 'App lifecycle is closing' } }; }
-    private failedProjectionResult(): ToolResultData {
-        return { success: false, error: { code: 'SNAPSHOT_UNREADY', message: 'App projection requires a successful commit' } };
+    private closePromise?: Promise<AppExecutionCleanup>;
+    private activeBusiness?: Promise<void>;
+
+    constructor(private readonly config: {
+        appId: AppID;
+        desktopId: DesktopID;
+        instanceId: string;
+        factory: Pick<TUIAppFactory, 'initialize'>;
+        launchConfig?: AppLaunchConfig;
+        toolsEnabled: boolean;
+        requestAttention: () => void;
+    }) {
+        const { appId, instanceId } = config;
+        this.viewOwnedTools = createViewOwnedTools(appId, instanceId);
+        this.projection = new SemanticProjectionCoordinator({
+            identity: () => ({ appId, instanceId }),
+            isStopped: () => this.owner.signal.aborted,
+        });
     }
+
+    stopApplication(): void { this.owner.abort(); }
 
     getViewTypes() { return this.viewOwnedTools.viewTypes(); }
 
-    getProjectionCoordinator(): SemanticProjectionCoordinator {
-        return this.projection;
-    }
-
-    retainExecution() {
-        const healthySince = this.projection.healthySince;
-        if (healthySince === undefined) throw closeError('SNAPSHOT_UNAVAILABLE');
-        const bindings = this.viewOwnedTools.retainExecution();
-        const unavailable = (): ViewToolInvocationTerminal => ({ phase: 'not-entered', result: this.failedProjectionResult() });
-        return {
-            invokeTypeTool: (route: ToolRoute, receiver: ViewToolReceiver, args: Readonly<Record<string, unknown>>) =>
-                this.projection.healthySince === healthySince ? bindings.invokeTypeTool(route, receiver, args) : unavailable(),
-            closeView: (viewId: string, viewInstanceId: string, closeActivationId: string) =>
-                this.projection.healthySince === healthySince ? bindings.closeView(viewId, viewInstanceId, closeActivationId) : unavailable(),
-            retainExecution: bindings.retainExecution,
-            release: bindings.release,
-        };
-    }
-
-    /** Check the current execution binding without invoking its handler. */
-    validateBoundTypeTool(source: ToolRoute, receiver: ViewToolReceiver): ToolResultData {
-        if (this.stopped) return this.closedToolResult();
-        if (!this.projection.healthy) return this.failedProjectionResult();
-        return this.viewOwnedTools.validateTypeToolBinding(source, receiver);
-    }
-
-    // Own the actual callback AND its terminal capture, not a Host wait or IPC acknowledgement.
-    private runBusiness<T>(run: () => ViewToolInvocationTerminal | Promise<ViewToolInvocationTerminal>,
-        capture: (terminal: ViewToolInvocationTerminal) => T, busyCode: string, retain?: () => () => void): T | Promise<T> {
-        const refused: ToolResultData | undefined = this.stopped ? this.closedToolResult()
-            : !this.projection.healthy ? this.failedProjectionResult()
-            : this.activeBusiness ? { success: false, error: { code: busyCode, message: 'Another business callback is still completing' } }
-            : undefined;
-        if (refused) return capture({ phase: 'not-entered', result: refused });
-        let release: (() => void) | undefined;
-        try { release = retain?.(); }
-        catch (error) {
-            if (!(error instanceof ViewToolContractError)) throw error;
-            return capture({ phase: 'not-entered', result: { success: false, error: { code: error.code, message: error.message } } });
-        }
-        let complete!: () => void;
-        const completion = new Promise<void>(resolve => { complete = resolve; });
-        this.activeBusiness = completion;
-        return (async () => {
-            try { return capture(await run()); }
-            finally {
-                release?.();
-                this.activeBusiness = undefined;
-                complete();
-            }
-        })();
-    }
-
-    invokeBoundTypeTool<T>(source: ToolRoute, receiver: ViewToolReceiver,
-        args: Readonly<Record<string, unknown>>, capture: (terminal: ViewToolInvocationTerminal) => T,
-        binding?: ReturnType<AppKernel['retainExecution']>): T | Promise<T> {
-        return this.runBusiness(() => (binding ?? this.viewOwnedTools).invokeTypeTool(source, receiver, args),
-            capture, 'TOOL_EXECUTION_UNAVAILABLE', binding?.retainExecution);
-    }
-
-    isRefViewLive(viewId: string, viewInstanceId: string): boolean {
-        return !this.stopped && this.projection.healthy &&
-            this.viewOwnedTools.getView(viewId)?.viewInstanceId === viewInstanceId;
-    }
-
-    closeView<T>(viewId: string, viewInstanceId: string, closeActivationId: string, capture: (terminal: ViewToolInvocationTerminal) => T,
-        binding?: ReturnType<AppKernel['retainExecution']>): T | Promise<T> {
-        return this.runBusiness(() => (binding ?? this.viewOwnedTools).closeView(viewId, viewInstanceId, closeActivationId),
-            capture, 'VIEW_CLOSE_UNAVAILABLE', binding?.retainExecution);
-    }
-
-    refDescriptor(viewId: string, viewInstanceId: string, refId: string) {
-        return this.stopped || !this.projection.healthy ? undefined : this.projection.refDescriptor(viewId, viewInstanceId, refId);
-    }
-
-    constructor(private readonly config: AppContext & {
-        instanceId: string;
-        factory: Pick<TUIAppFactory, 'initialize'>;
-        launchConfig?: AppLaunchConfig | undefined;
-        projectionLimits: ProjectionLimits;
-        requestAttention?: () => void;
-    }) {
-        const { appId, desktopId, instanceId, projectionLimits } = config;
-        if (!desktopId?.trim())
-            throw new Error('Invalid App execution identity');
-        this.context = Object.freeze({ appId, desktopId });
-        this.viewOwnedTools = createViewOwnedTools(appId, instanceId);
-        this.appLifecycle = createAppLifecycle(instanceId);
-        this.projection = new SemanticProjectionCoordinator({
-            identity: () => ({ appId, instanceId }),
-            checkCapacity: draft => hostedObservationCapacityIssue(draft, projectionLimits),
-            isStopped: () => this.stopped,
-        });
-    }
+    retainExecution() { return this.viewOwnedTools.retainExecution(); }
 
     onOpen(): Promise<void> {
-        if (this.stopped) return Promise.reject(closeError('APP_KERNEL_CLOSED'));
-        if (this.openPromise) return this.openPromise;
-        this.openPromise = Promise.resolve().then(async () => {
+        return this.openPromise ??= Promise.resolve().then(async () => {
             this.assertActive();
-            await this.initializeInstance();
+            const { appId, desktopId, factory } = this.config;
+            const launchConfig = captureLaunchConfig(this.config.launchConfig, 'launchConfig');
+            const context: RuntimeContext = {
+                appId, desktopId, ...(launchConfig === undefined ? {} : { launchConfig }),
+                signal: this.owner.signal, appLifecycle: this.lifecycle.port,
+                requestAttention: () => { if (!this.owner.signal.aborted) this.config.requestAttention(); },
+                defineViewTypes: definitions => {
+                    this.assertActive();
+                    this.projection.assertWritable();
+                    this.viewOwnedTools.defineViewTypes(definitions);
+                },
+                publishFrame: build => commitAppFrame(this.projection, this.viewOwnedTools, build),
+                readViewId: view => this.projection.readViewId(view, this.viewOwnedTools),
+            };
+            const result = await factory.initialize(Object.freeze(context));
+            if (result !== undefined) throw new Error('App initialize must return void');
             this.assertActive();
-            const issue = this.projection.failure;
-            if (!this.projection.healthy) throw new SnapshotDataError(issue?.code ?? 'SNAPSHOT_INVALID', issue?.path ?? '$', issue?.message ?? 'App initialization did not commit a healthy Frame');
+            if (!this.projection.healthy) {
+                const issue = this.projection.failure;
+                throw new SnapshotDataError(issue?.code ?? 'SNAPSHOT_UNREADY', issue?.path ?? '$',
+                    issue?.message ?? 'App initialization did not commit a healthy Frame');
+            }
         });
-        void this.openPromise.catch(() => {});return this.openPromise;
     }
 
-    onClose(): Promise<void> {
+    onClose(): Promise<AppExecutionCleanup> {
         if (this.closePromise) return this.closePromise;
-        this.closing = true;
         this.closePromise = Promise.resolve().then(async () => {
             await this.openPromise?.catch(() => {});
             await this.activeBusiness;
-            let failed = false;
-            try { await this.appLifecycle.close(); } catch { failed = true; }
-            try { this.viewOwnedTools.dispose(); } catch { failed = true; }
-            try { this.projection.close(); } catch { failed = true; }
-            if (failed) throw closeError('APP_UNMOUNT_FAILED');
+            try { return await this.lifecycle.close(); }
+            finally {
+                this.viewOwnedTools.dispose();
+                this.projection.close();
+            }
         });
-        void this.closePromise.catch(() => {});
         this.stopApplication();
         return this.closePromise;
     }
 
-    // ─────────────────────────────────────────────────────────────
-    //  Private: View Initialization
-    // ─────────────────────────────────────────────────────────────
-
-    private async initializeInstance(): Promise<void> {
-        const { projectionLimits } = this.config;
-        const launchConfig = captureLaunchConfig(this.config.launchConfig, 'launchConfig');
-        const runtimeContext: RuntimeContext = {
-            ...this.context,
-            ...(launchConfig === undefined ? {} : { launchConfig }),
-            projectionLimits,
-            signal: this.projectionOwner.signal,
-            requestAttention: () => { if (!this.projectionOwner.signal.aborted) this.config.requestAttention?.(); },
-            defineViewTypes: definitions => {
-                this.assertActive();
-                this.projection.assertWritable();
-                this.viewOwnedTools.defineViewTypes(definitions);
-            },
-            publishFrame: (build, options) => {
-                return commitAppFrame(this.projection, this.viewOwnedTools, build, options);
-            },
-            readViewId: owner => this.projectionOwner.signal.aborted ? undefined
-                : this.projection.readViewId(owner, this.viewOwnedTools),
-            appLifecycle: this.appLifecycle.port,
-        };
-
-        const result = await this.config.factory.initialize(runtimeContext);
-        if (result !== undefined) {
-            throw Object.assign(new Error('App initialize must return void; register resources before acquisition'),
-                { code: 'APP_INVALID_INSTANCE', path: 'initialize' });
+    async invoke(request: Operation, binding: ExecutionTable | undefined,
+        report: (terminal: ViewToolInvocationTerminal) => void): Promise<void> {
+        const refuse = (issue: Issue) => report({ status: 'rejected', issue });
+        if (this.owner.signal.aborted || !this.config.toolsEnabled) {
+            return refuse({ code: 'TOOL_EXECUTION_UNAVAILABLE', message: 'Tool execution is unavailable for this App' });
         }
+        const view = binding?.getView(request.viewId);
+        if (!binding || !view) {
+            return refuse({ code: 'SNAPSHOT_UNAVAILABLE', message: 'The operation has no sampled View binding' });
+        }
+        if (this.activeBusiness) {
+            return refuse({ code: 'INVOCATION_BUSY', message: 'Another business callback is still completing' });
+        }
+
+        let release: () => void;
+        try { release = binding.retainExecution(); }
+        catch (error) {
+            if (!(error instanceof ViewToolContractError)) throw error;
+            return refuse({ code: error.code, message: error.message });
+        }
+        let complete!: () => void;
+        this.activeBusiness = new Promise<void>(resolve => { complete = resolve; });
+        try {
+            const { viewId, viewInstanceId } = view;
+            let terminal: ViewToolInvocationTerminal;
+            try {
+                if (request.operation === 'tool') {
+                    const { viewType, name } = request.tool;
+                    terminal = await binding.invokeTypeTool({
+                        id: JSON.stringify([this.config.appId, viewType, name]), viewType, name,
+                    }, { viewId, viewInstanceId }, request.input);
+                } else {
+                    terminal = await binding.closeView(viewId, viewInstanceId);
+                }
+            } catch { terminal = unknownOutcome; }
+            // The terminal must reach the channel before cleanup can drain it.
+            report(terminal);
+        } finally {
+            try { release(); }
+            finally {
+                this.activeBusiness = undefined;
+                complete();
+            }
+        }
+    }
+
+    private assertActive(): void {
+        if (this.owner.signal.aborted) throw Object.assign(new Error(stoppedIssue.message), stoppedIssue);
     }
 }

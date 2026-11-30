@@ -1,4 +1,4 @@
-import type { ObservedRef, ViewRegion } from '@aotui/core';
+import type { RefDescriptor } from '@aotui/core';
 import { formatRefPath } from '@aotui/core/host';
 
 /** XML 1.0 character domain; do not normalize legal business text. */
@@ -37,22 +37,24 @@ export function buildViewMessageMarkup(view: {
     appName: string;
     viewId: string;
     viewType: string;
-    region: ViewRegion;
     markup: string;
-    /** The Ref descriptions from this View's Observation. */
-    refs?: readonly ObservedRef[];
+    refs?: readonly RefDescriptor[];
 }): string {
     const check = (value: string, path: string) => { assertXmlText(value, path, view.appId, view.viewId); return value; };
     const attrs = Object.entries({
         view_id: view.viewId, view_type: view.viewType,
-        app_id: view.appId, app_name: view.appName, region: view.region,
+        app_id: view.appId, app_name: view.appName,
     }).map(([name, value]) => `${name}="${escapeXmlText(check(value, '$.view.attributes.' + name)).replace(/"/g, '&quot;')
         .replace(/[\r\n\t]/g, char => `&#${char.charCodeAt(0)};`)}"`).join(' ');
     check(view.markup, '$.view.content');
     const references = view.refs?.map((ref, index) => {
         const address = '$ref.' + view.appId + '.' + view.viewId + formatRefPath([ref.refId]);
-        return '- ' + check(ref.scope, '$.refs[' + index + '].scope') + ' ' + check(address, '$.refs[' + index + '].address') + ' (' +
-            check(ref.refType, '$.refs[' + index + '].refType') + (ref.array ? '[]' : '') + ')';
+        const path = '$.refs[' + index + ']';
+        const structuralType = ref.valueSchema.type;
+        const root = ref.refType !== undefined ? 'type ' + check(ref.refType, path + '.refType')
+            : typeof structuralType === 'string' ? 'shape ' + check(structuralType, path + '.valueSchema.type') : 'see schema for shape';
+        const element = ref.itemType === undefined ? '' : ', element type ' + check(ref.itemType, path + '.itemType');
+        return '- ' + check(ref.scope, path + '.scope') + ' ' + check(address, path + '.address') + ' (' + root + element + ')';
     });
     const hints = references?.length ? '\n\nAvailable references\n' + references.join('\n') : '';
     return `<view ${attrs}>\n${escapeXmlText(view.markup + hints)}\n</view>`;

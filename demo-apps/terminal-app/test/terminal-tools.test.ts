@@ -1,57 +1,106 @@
-import { describe, expect, it, vi } from 'vitest';
-import { captureViewBindings, captureViewTypes } from '../../../sdk/src/tools/view-type-tool.js';
-import { TerminalType, type TerminalActions } from '../src/tui/TerminalTools.js';
-import { terminalBody } from '../src/tui/TerminalView.js';
-import type { TerminalSession } from '../src/types.js';
+import { describe, expect, it } from 'vitest';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import * as producer from '@aotui/core/producer';
+import { bindAuthor } from '../../../sdk/tests/fixtures/static-tool-cases.mjs';
+import app from '../src/tui/TerminalApp.js';
 
-const terminal = (id: string, status: TerminalSession['status'] = 'idle'): TerminalSession => ({
-    id,
-    cwd: '/project',
-    status,
-    commands: [],
-    outputTail: 20,
-});
-
-function terminalTool(name: keyof typeof TerminalType.tools, terminal: TerminalSession, actions: Partial<TerminalActions> = {}) {
-    return captureViewBindings(captureViewTypes([TerminalType]).values().next().value!, terminal.id, {
-        terminal,
-        onSendCommand: () => { throw Error('Unexpected send'); },
-        onCloseTerminal: () => { throw Error('Unexpected close'); },
-        onLoadMoreOutput: () => { throw Error('Unexpected output expansion'); },
-        ...actions,
-    }).find(tool => tool.name === name)!;
+async function terminalApp() {
+    const run = bindAuthor(producer, { appId: app.app_name, launchConfig: { projectPath: '/tmp' } });
+    await app.initialize(run.context);
+    const retained: Array<() => void> = [];
+    function capture() {
+        const publication = run.projection.nextPublication();
+        if (!('draft' in publication)) throw new Error(publication.failure.issue.message);
+        const { views, tools } = publication.draft;
+        const table = run.registry.retainExecution();
+        retained.push(table.release);
+        return {
+            views,
+            call(viewId: string, name: string, input: Readonly<Record<string, unknown>>) {
+                const view = views.find(view => view.id === viewId)!;
+                const tool = Object.values(tools).find(tool => tool.name === name)!;
+                return table.invokeTypeTool(tool, { viewId, viewInstanceId: view.viewInstanceId }, input);
+            },
+            close(viewId: string) {
+                const view = views.find(view => view.id === viewId)!;
+                return table.closeView(viewId, view.viewInstanceId);
+            },
+        };
+    }
+    function open(command: string) {
+        return capture().call('term_console', 'new_terminal_and_send_command', { command });
+    }
+    return { capture, open, async dispose() {
+        for (const release of retained) release();
+        await run.close();
+    } };
 }
 
 describe('Terminal View type tools', () => {
-    it('shows the selected terminal identity in its current View', () => {
-        const selected = terminal('terminal_9');
-        expect(terminalBody(selected)).toContain(selected.id);
+    it('uses the observed session for each command and closes only the selected View', async () => {
+        const app = await terminalApp();
+        try {
+            for (const path of ['first', 'second']) {
+                expect(await app.open('cd ' + path)).toMatchObject({ status: 'completed', result: { success: true } });
+            }
+            const original = app.capture();
+            const [first, second] = original.views.filter(view => view.type === 'Terminal');
+            expect(first.body).toContain('Session 1');
+            expect(second.body).toContain('Session 2');
+            for (const view of [first, second]) {
+                expect(await original.call(view.id, 'send_command_to_exist_terminal', { command: 'cd nested' }))
+                    .toMatchObject({ status: 'completed', result: { success: true } });
+            }
+
+            const after = app.capture();
+            expect(after.views.find(view => view.id === first.id)?.body).toContain('/tmp/first/nested');
+            expect(after.views.find(view => view.id === second.id)?.body).toContain('/tmp/second/nested');
+            expect(await original.call(first.id, 'send_command_to_exist_terminal', { command: 'cd obsolete' }))
+                .toMatchObject({ status: 'completed', result: { success: false, error: { code: 'TERMINAL_CWD_CHANGED' } } });
+            expect(app.capture().views.find(view => view.id === first.id)?.body).not.toContain('/tmp/first/nested/obsolete');
+
+            expect(await original.close(first.id)).toMatchObject({ status: 'completed', result: { success: true } });
+            expect(await original.close(first.id)).toMatchObject({ status: 'rejected', issue: { code: 'VIEW_INSTANCE_REVOKED' } });
+            expect(app.capture().views.filter(view => view.type === 'Terminal').map(view => view.id)).toEqual([second.id]);
+        } finally { await app.dispose(); }
     });
 
-    it('runs the same declared command against each receiving View context', async () => {
-        const onSendCommand = vi.fn(async (terminalId: string) => ({ success: true as const, data: { message: 'started in ' + terminalId } }));
-        const a = terminalTool('send_command_to_exist_terminal', terminal('terminal_1'), { onSendCommand });
-        const b = terminalTool('send_command_to_exist_terminal', terminal('terminal_9'), { onSendCommand });
-        expect((await a.execute({ command: 'pwd' })).success).toBe(true);
-        expect(await b.execute({ command: 'pwd' })).toMatchObject({ success: true, data: { message: 'started in terminal_9' } });
-        expect(onSendCommand.mock.calls).toEqual([['terminal_1', 'pwd'], ['terminal_9', 'pwd']]);
-    });
+    it('omits the command tool for a running session and still checks live status through a retained binding', async () => {
+        const app = await terminalApp();
+        const dir = await mkdtemp(join(tmpdir(), 'aotui-terminal-close-'));
+        const marker = join(dir, 'pid');
+        try {
+            await app.open('cd .');
+            const original = app.capture();
+            const terminal = original.views.find(view => view.type === 'Terminal')!;
+            const command = `printf '%s' "$$" > '${marker.replaceAll("'", "'\\''")}'; exec sleep 5`;
+            expect(await original.call(terminal.id, 'send_command_to_exist_terminal', { command }))
+                .toMatchObject({ status: 'completed', result: { success: true } });
+            let pid = 0;
+            const deadline = Date.now() + 2_000;
+            do {
+                pid = Number(await readFile(marker, 'utf8').catch(error => {
+                    if (error.code !== 'ENOENT') throw error;
+                }));
+                if (pid > 0) break;
+                await delay(10);
+            } while (Date.now() < deadline);
+            expect(pid).toBeGreaterThan(0);
+            expect(process.kill(pid, 0)).toBe(true);
 
-    it('disables a busy terminal and refuses to start another command if called', async () => {
-        const onSendCommand = vi.fn(async (terminalId: string) => ({ success: true as const, data: { message: terminalId } }));
-        const busy = terminalTool('send_command_to_exist_terminal', terminal('terminal_busy', 'running'), { onSendCommand });
-        expect(busy.enabled).toBe(false);
-        expect(await busy.execute({ command: 'pwd' })).toMatchObject({ success: false, error: { code: 'COMMAND_REJECTED' } });
-        expect(onSendCommand).not.toHaveBeenCalled();
-    });
-
-    it('reports an already closed terminal from the application callback', async () => {
-        const liveTerminals = new Set(['terminal_open']);
-        const onCloseTerminal = vi.fn(async (terminalId: string) => liveTerminals.delete(terminalId));
-        const tool = terminalTool('close_terminal', terminal('terminal_open'), { onCloseTerminal });
-
-        expect(await tool.execute({})).toMatchObject({ success: true });
-        expect(await tool.execute({})).toMatchObject({ success: false, error: { code: 'TERMINAL_NOT_FOUND' } });
-        expect(onCloseTerminal.mock.calls).toEqual([['terminal_open'], ['terminal_open']]);
+            const running = app.capture().views.find(view => view.id === terminal.id)!;
+            expect(running.body).toContain('Status:** running');
+            expect(running.toolIds).toHaveLength(1);
+            expect(await original.call(terminal.id, 'send_command_to_exist_terminal', { command: 'cd second' }))
+                .toMatchObject({ status: 'completed', result: { success: false, error: { code: 'COMMAND_REJECTED' } } });
+            expect(await original.close(terminal.id)).toMatchObject({ status: 'completed', result: { success: true } });
+            expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+        } finally {
+            try { await app.dispose(); }
+            finally { await rm(dir, { recursive: true, force: true }); }
+        }
     });
 });

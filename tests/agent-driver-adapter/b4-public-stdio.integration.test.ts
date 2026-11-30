@@ -1,185 +1,341 @@
 import { expect, it } from 'vitest';
-import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import type { AppSnapshot, Issue, TurnSelection } from '@aotui/runtime';
 
-it('stdio major 3 adopts original sources and runs without a Presenter',async()=>{
-    const dir=await mkdtemp(join(tmpdir(),'b4-stdio-'));
-    const sdk=pathToFileURL(resolve('sdk/dist/index.js')).href;
-    await writeFile(join(dir,'app.mjs'),`
-import {createApp,createView,defineViewType,ref} from ${JSON.stringify(sdk)};
-const D=defineViewType()({name:'Detail',multiplicity:'single',region:'dynamic',tools:{
- read:{description:'Read',inputSchema:{type:'object',properties:{}},execute:()=>({success:true})},
- bad:{description:'Unsupported',inputSchema:{type:'object',properties:{choice:{type:'array',items:{type:'string'},anyOf:[{const:['fast']}]}},required:['choice']},execute:()=>{throw Error('not granted')}}
-},onClose:{execute:({context})=>({success:true,data:{calls:context.close()}})}});
-const page=createView(D,{id:'detail',region:'dynamic'});
-export default createApp({app_name:'narrow',viewTypes:[D],initialize({publish,launchConfig}){
- const schema={type:'string'};
- const refs=[ref('data','value',{scope:'public',refType:'Text',schema}),ref('limited','protected',{scope:'protected',schema})];
- if(launchConfig?.large) for(const key of ['left','right']) refs.push(ref(key,key[0].repeat(70000),{scope:'public',schema}));
- let calls=0;publish(()=>[page.frame({body:'Original body',context:{close:()=>++calls},refs})]);
-}});
-`);
-    await writeFile(join(dir,'aoapp.json'),JSON.stringify({app_name:'narrow',version:'1',toolAuthoringProtocol:'view-type-tools-v9',appLifecycleSupport:'app-lifecycle-v3',entry:{main:'./app.mjs'}}));
-    const child=spawn(process.execPath,[resolve('runtime/dist/stdio.js')],{stdio:['pipe','pipe','pipe']});
-    const exited=new Promise<number|null>(done=>child.once('exit',done));
-    const waiting=new Map<number,(reply:Record<string,unknown>)=>void>();let id=0;
-    const stderr:string[]=[];child.stderr.on('data',v=>stderr.push(String(v)));
-    createInterface({input:child.stdout}).on('line',line=>{const r=JSON.parse(line);waiting.get(r.id)?.(r);waiting.delete(r.id);});
-    const request=(method:string,params:Record<string,unknown>={})=>new Promise<any>(done=>{
-        const requestId=++id;waiting.set(requestId,done);child.stdin.write(JSON.stringify({id:requestId,method,params})+'\n');
+type Fields = Record<string, unknown>;
+type Reply = { id: number | null; result?: unknown; error?: Issue };
+type App = { app: string; appId: string; instanceId: string };
+type Sample = Omit<AppSnapshot, 'release'>;
+type Selection = Omit<TurnSelection['apps'][number], 'snapshot'> & { snapshotId: string };
+type Plan = { status: string; apps: Selection[]; tools: (Fields & { name: string })[]; views: { content: string; static?: true }[];
+    closeRoutes: { appId: string; viewId: string }[]; desktop: string; issues: unknown[]; systemIssues: unknown[] };
+const consumer = process.env.AOTUI_PACKAGE_CONSUMER_DIR;
+const cli = resolve(consumer ?? '.', consumer ? 'node_modules/@aotui/runtime/dist/stdio.js' : 'runtime/dist/stdio.js');
+const sdk = pathToFileURL(resolve(consumer ?? '.', consumer ? 'node_modules/@aotui/sdk/dist/index.js' : 'sdk/dist/index.js')).href;
+const late = resolve('runtime/src/e2e-test/fixtures/neutral-raw.py');
+
+function bridge() {
+    const child = spawn(process.execPath, [cli], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const waiting = new Map<number, { resolve: (reply: Reply) => void; reject: (error: Error) => void }>();
+    const output = createInterface({ input: child.stdout });
+    const replies: Reply[] = [];
+    let stderr = '', id = 0;
+    child.stderr.on('data', chunk => { stderr += String(chunk); });
+    child.stdin.on('error', () => { /* A broken input resolves through the process exit. */ });
+    output.on('line', line => {
+        const reply = JSON.parse(line) as Reply;
+        replies.push(reply);
+        if (reply.id === null) return;
+        waiting.get(reply.id)?.resolve(reply);
+        waiting.delete(reply.id);
     });
-    const call=async(method:string,params:Record<string,unknown>={})=>{const r=await request(method,params);if(r.error)throw Error(JSON.stringify(r.error));return r.result;};
-    try{
-        expect(await request('initialize',{protocol:'aotui-stdio',majorVersion:2}))
-            .toMatchObject({error:{code:'PROTOCOL_UNSUPPORTED',path:'$.majorVersion'}});
-        await call('initialize',{protocol:'aotui-stdio',majorVersion:3});
-        // Real Node OPEN failures traverse the same public stdio mapping. This is
-        // an independent Node probe, not the A3 raw/TS/stdio joint acceptance.
+    const exited = new Promise<number | null>((done, fail) => {
+        child.once('error', fail);
+        child.once('close', code => {
+            for (const waiter of waiting.values()) waiter.reject(new Error('Runtime exited before replying: ' + stderr));
+            waiting.clear();
+            done(code);
+        });
+    });
+    function request(method: string, params: Fields = {}) {
+        const requestId = ++id;
+        return new Promise<Reply>((resolve, reject) => {
+            waiting.set(requestId, { resolve, reject });
+            child.stdin.write(JSON.stringify({ id: requestId, method, params }) + '\n');
+        });
+    }
+    return {
+        child, request, replies, exited,
+        stderr: () => stderr,
+        async call<T = unknown>(method: string, params: Fields = {}): Promise<T> {
+            const reply = await request(method, params);
+            if (reply.error) throw new Error(JSON.stringify(reply.error));
+            return reply.result as T;
+        },
+        async dispose() {
+            if (child.exitCode === null && child.signalCode === null) child.kill();
+            await exited;
+        },
+    };
+}
+
+const hello = { protocol: 'aotui-stdio', majorVersion: 4 };
+const source = `
+import { createApp, createView, defineViewType, ref } from ${JSON.stringify(sdk)};
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { setTimeout } from 'node:timers/promises';
+export default createApp({ app_name: 'narrow', initialize(app) {
+    const Guide = defineViewType({ name: 'Guide', id: 'guide', staticText: 'Static instructions' });
+    const number = { type: 'number' };
+    const string = { type: 'string' };
+    let calls = 0;
+    const Detail = defineViewType({ name: 'Detail', id: 'detail', multiplicity: 'single', tools: {
+        read: { description: 'Read', inputSchema: { type: 'object', properties: { value: string } },
+            execute({ input }) { return { success: true, data: { value: input.value ?? '', calls: ++calls } }; } },
+        bad: { description: 'Unsupported', inputSchema: { type: 'object', properties: {
+            choice: { type: 'array', items: string, anyOf: [{ const: ['fast'] }] },
+        }, required: ['choice'] }, execute() { return { success: false, error: { code: 'BAD', message: 'Not scheduled' } }; } },
+    }, onClose: { execute() { return { success: true, data: { calls: ++calls } }; } } });
+    app.defineViewTypes([Guide, Detail]);
+    const refs = [ref('data', 'alpha', { scope: 'public', refType: 'Text', schema: string }),
+        ref('limited', 'secret', { scope: 'protected', schema: string }),
+        ref('numbers', [1, 2], { scope: 'public', itemType: 'Score', schema: { type: 'array', items: number } })];
+    if (app.launchConfig?.large) refs.push(ref('large', 'x'.repeat(2_100_000), { scope: 'public', schema: string }));
+    if (app.launchConfig?.holdClose) app.registerLifecycle({ async close() {
+        writeFileSync(join(app.launchConfig.folder, 'cleanup-entered'), '');
+        while (!existsSync(join(app.launchConfig.folder, 'cleanup-release'))) await setTimeout(5);
+    } });
+    const guide = createView(Guide), page = createView(Detail);
+    const published = app.publish(() => [guide.frame(), page.frame({ body: 'Original <&> body', refs })]);
+    if (!published.ok) throw Error(published.issue.message);
+} });
+`;
+
+async function observe(client: ReturnType<typeof bridge>, app: App): Promise<Sample> {
+    const observed = await client.call<{ status: string; snapshot: Sample }>('observe', { app: app.app });
+    expect(observed.status).toBe('observed');
+    return observed.snapshot;
+}
+
+function choose(sample: Sample): Selection {
+    return {
+        snapshotId: sample.id, viewIds: sample.views.map(view => view.id),
+        toolIds: sample.tools.filter(tool => tool.name === 'read').map(tool => tool.id),
+        refs: sample.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [],
+    };
+}
+
+it('switches directly to major 4 and adopts exactly the selected native Tools, Ref and close actions', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'aotui-stdio-v4-'));
+    const client = bridge();
+    const modulePath = join(folder, 'app.mjs');
+    await writeFile(modulePath, source);
+    try {
+        for (const majorVersion of [1, 2, 3]) {
+            expect(await client.request('initialize', { ...hello, majorVersion }))
+                .toMatchObject({ error: { code: 'PROTOCOL_UNSUPPORTED', path: '$.majorVersion' } });
+        }
+        expect(await client.call('initialize', hello)).toEqual({ ...hello, capabilities: [] });
+        for (const method of ['beginCandidateScope', 'discardScope', 'getAppWindows', 'revokeWindowAccess', 'readDesktopReceipt', 'closeView'])
+            expect(await client.request(method)).toMatchObject({ error: { code: 'METHOD_NOT_FOUND' } });
+        expect(await client.request('registerApp', { installationId: 'legacy', localPath: folder }))
+            .toMatchObject({ error: { code: 'INVALID_REQUEST' } });
+        expect(await client.call('registerApp', { installationId: 'files', name: 'narrow', modulePath })).toBe(null);
+        expect(await client.call('listApps')).toEqual([{ installationId: 'files', name: 'narrow', status: 'registered' }]);
+        const app = await client.call<App>('openApp', { installationId: 'files' });
+        expect(app.app).toBe(app.instanceId);
+        expect(await client.call('getRunningApp', { appId: app.appId, instanceId: app.instanceId }))
+            .toEqual({ status: 'ready', ...app });
+        expect(await client.call('preview', { app: app.app })).toMatchObject({ status: 'previewed',
+            views: [{ id: 'guide', static: true }, { id: 'detail' }] });
+        const first = await observe(client, app), second = await observe(client, app);
+        expect(first.id).not.toBe(second.id);
+        expect(first).not.toHaveProperty('release');
+        expect(first.refs.find(ref => ref.refId === 'limited')).not.toHaveProperty('value');
+        expect(first.refs.find(ref => ref.refId === 'numbers')).toMatchObject({ itemType: 'Score' });
+        expect(first.refs.find(ref => ref.refId === 'numbers')).not.toHaveProperty('refType');
+        expect(await client.request('observe', { scopeId: 'old', app: app.app })).toMatchObject({ error: { code: 'INVALID_REQUEST' } });
+
+        const selection = choose(first), { refs: _ignored, ...missingGrant } = selection;
+        expect(await client.call('adoptTurn', { apps: [missingGrant] })).toMatchObject({ status: 'rejected' });
+        expect(await client.call('adoptTurn', { apps: [{ ...selection, viewIds: [] }] })).toMatchObject({ status: 'rejected' });
+        expect(await client.call('adoptTurn', { apps: [{ ...selection, refs: null }] })).toMatchObject({ status: 'rejected' });
+        const original = await client.call<{ turn: string }>('adoptTurn', { apps: [selection] });
+        expect(await client.call('releaseSample', { snapshotId: first.id })).toEqual({ cleanupIssues: [] });
+        expect(await client.call('adoptTurn', { apps: [selection] })).toMatchObject({ status: 'rejected' });
+        const read = first.tools.find(tool => tool.name === 'read')!.id;
+        const bad = first.tools.find(tool => tool.name === 'bad')!.id;
+        const address = '$ref.' + app.appId + '.detail.data';
+        const limited = '$ref.' + app.appId + '.detail.limited';
+        const invocation = { turn: original.turn, kind: 'tool', appId: app.appId, toolId: read, invocationId: 'read', input: { value: address } };
+        const receipt = await client.call('invoke', invocation);
+        expect(receipt).toMatchObject({ status: 'completed', admitted: true, appId: app.appId, instanceId: app.instanceId,
+            invocationId: 'read', result: { success: true, data: { value: 'alpha', calls: 1 } } });
+        expect(await client.call('invoke', invocation)).toEqual(receipt);
+        expect(await client.call('invoke', { ...invocation, invocationId: 'view-null', viewId: null }))
+            .toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_INVALID' } });
+        expect(await client.call('invoke', { ...invocation, invocationId: 'bad', toolId: bad, input: { choice: ['fast'] } }))
+            .toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'TOOL_UNAVAILABLE' } });
+        expect(await client.call('readReceipt', { app: app.app, invocationId: 'read' })).toEqual(receipt);
+        expect(await client.call('readReceipt', { appId: app.appId, instanceId: app.instanceId, invocationId: 'read' })).toEqual(receipt);
+        expect(await client.call('readPublicRefs', { turn: original.turn, addresses: [] })).toEqual({ status: 'ready', refs: [] });
+        expect(await client.call('readPublicRefs', { turn: original.turn, addresses: [address, address] }))
+            .toMatchObject({ status: 'ready', refs: [{ value: 'alpha' }] });
+        expect(await client.call('readPublicRefs', { turn: original.turn, addresses: [limited] }))
+            .toMatchObject({ status: 'rejected', issue: { code: 'REF_VALUE_PRIVATE' } });
+        expect(await client.call('inspectRef', { turn: original.turn, address: limited, mode: 'schema' }))
+            .toMatchObject({ status: 'ready', schema: { type: 'string' } });
+        expect(await client.request('inspectRef', { turn: original.turn, address, mode: 'value', extra: true }))
+            .toMatchObject({ error: { code: 'INVALID_SYSTEM_INPUT' } });
+
+        const mount = second.views.find(view => view.id === 'detail')!;
+        const plan = { apps: [{ snapshotId: second.id, views: [{ viewInstanceId: mount.viewInstanceId, kind: 'collapsed', note: 'hold <&>' }] }],
+            catalog: ['files'], capabilities: ['closeView', 'inspectRef'] };
+        const collapsed = await client.call<Plan>('presentTurn', plan);
+        expect(collapsed).toMatchObject({ status: 'ready', apps: [{ snapshotId: second.id, viewIds: ['guide'],
+            toolIds: [], refs: [], closeViewIds: ['detail'] }], closeRoutes: [{ appId: app.appId, viewId: 'detail' }] });
+        expect(collapsed.views[0]).toMatchObject({ static: true, content: expect.stringContaining('Static instructions') });
+        expect(collapsed.views[1].content).toContain('hold &lt;&amp;&gt;');
+        const body = { ...plan, apps: [{ snapshotId: second.id, views: [] }] };
+        const normal = await client.call<Plan>('presentTurn', body);
+        expect(await client.call<Plan>('presentTurn', body)).toEqual(normal);
+        expect(normal).toMatchObject({ status: 'ready', issues: [{ issue: { toolId: bad } }] });
+        expect(normal.tools.find(tool => tool.toolId === read)).toMatchObject({ appId: app.appId, multiplicity: 'single' });
+        expect(normal.views.map(view => view.content).join('\n')).not.toMatch(/region=|viewInstanceId=/);
+        expect(normal.views[1].content).toContain('Score');
+        // The trials never consume a sample or change the previous Turn's grant.
+        expect(await client.call('inspectRef', { turn: original.turn, address, mode: 'value' }))
+            .toEqual({ status: 'ready', value: 'alpha' });
+        const adopted = await client.call<{ turn: string }>('adoptTurn', { apps: collapsed.apps });
+        expect(await client.call('releaseTurn', { turn: original.turn })).toEqual({ cleanupIssues: [] });
+        expect(await client.call('invoke', invocation)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'TURN_NOT_ACTIVE' } });
+        expect(await client.call('inspectRef', { turn: adopted.turn, address, mode: 'value' }))
+            .toMatchObject({ status: 'rejected', issue: { code: 'REF_NOT_VISIBLE' } });
+        const close = { turn: adopted.turn, kind: 'closeView', appId: app.appId, viewId: 'detail', invocationId: 'close-page' };
+        const closed = await client.call('invoke', close);
+        expect(closed).toMatchObject({ status: 'completed', admitted: true, result: { success: true, data: { calls: 2 } } });
+        expect(await client.call('invoke', close)).toEqual(closed);
+        expect(await client.call('preview', { app: app.app })).toMatchObject({ status: 'previewed', views: expect.arrayContaining([expect.objectContaining({
+            id: 'detail', viewInstanceId: mount.viewInstanceId,
+        })]) });
+        expect(await client.call('shutdown')).toMatchObject({ status: 'settled', report: { resourcesReleased: true } });
+        expect(await client.exited).toBe(0);
+    } finally {
+        await client.dispose();
+        await rm(folder, { recursive: true, force: true });
+    }
+}, 15000);
+
+it('keeps frozen cross-App data across close waits and the original physical exit', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'aotui-stdio-close-'));
+    const client = bridge();
+    const modulePath = join(folder, 'app.mjs');
+    await writeFile(modulePath, source);
+    try {
+        await client.call('initialize', hello);
+        await client.call('registerApp', { installationId: 'source', name: 'narrow', modulePath, config: { folder, holdClose: true } });
+        await client.call('registerApp', { installationId: 'receiver', name: 'narrow', modulePath });
+        const sourceApp = await client.call<App>('openApp', { installationId: 'source' });
+        const receiver = await client.call<App>('openApp', { installationId: 'receiver' });
+        const readSample = await observe(client, sourceApp), writeSample = await observe(client, receiver);
+        const { turn } = await client.call<{ turn: string }>('adoptTurn', { apps: [choose(readSample), choose(writeSample)] });
+        const where = { appId: sourceApp.appId, instanceId: sourceApp.instanceId };
+        const pending = await client.call('closeApp', { ...where, timeoutMs: 0 });
+        expect(pending).toMatchObject({ status: 'deadline', report: { resourcesReleased: false } });
+        await expect.poll(async () => (await readFile(join(folder, 'cleanup-entered')).catch(() => null)) !== null).toBe(true);
+        expect(await client.call('listApps')).toMatchObject([{ status: 'closing', ...where }, { status: 'running' }]);
+        await writeFile(join(folder, 'cleanup-release'), '');
+        const finished = await client.call('closeApp', where);
+        expect(finished).toMatchObject({ status: 'settled', report: { ok: true, resourcesReleased: true } });
+        const address = '$ref.' + sourceApp.appId + '.detail.data';
+        expect(await client.call('inspectRef', { turn, address, mode: 'value' })).toEqual({ status: 'ready', value: 'alpha' });
+        const toolId = choose(writeSample).toolIds[0]!;
+        const forwarded = await client.call('invoke', { turn, kind: 'tool', appId: receiver.appId, toolId, invocationId: 'forward', input: { value: address } });
+        expect(forwarded).toMatchObject({ status: 'completed', result: { data: { value: 'alpha' } } });
+        const again = await client.call<App>('openApp', { installationId: 'source' });
+        expect(again.instanceId).not.toBe(sourceApp.instanceId);
+        expect(await client.request('closeApp', where)).toMatchObject({ error: { code: 'APP_INSTANCE_MISMATCH' } });
+        expect(await client.call('shutdown')).toMatchObject({ status: 'settled', report: { resourcesReleased: true } });
+        expect(await client.exited).toBe(0);
+    } finally {
+        await writeFile(join(folder, 'cleanup-release'), '').catch(() => {});
+        await client.dispose();
+        await rm(folder, { recursive: true, force: true });
+    }
+}, 15000);
+
+it('releases the late real Command sample after the stdio input has ended', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'aotui-stdio-eof-'));
+    const client = bridge();
+    try {
+        await client.call('initialize', { ...hello, capabilities: { required: ['command-apps'] } });
+        await client.call('registerApp', { installationId: 'late', name: 'late', command: ['python3', '-B', late, 'late-sample'], config: { folder } });
+        const app = await client.call<App>('openApp', { installationId: 'late' });
+        const observing = client.call('observe', { app: app.app });
+        await expect.poll(async () => (await readFile(join(folder, 'sample-held')).catch(() => null)) !== null).toBe(true);
+        client.child.stdin.end();
+        await expect(observing).resolves.toMatchObject({ status: 'rejected' });
+        await writeFile(join(folder, 'release-sample'), '');
+        await expect.poll(() => readFile(join(folder, 'samples.json'), 'utf8').catch(() => '')).toBe('[]');
+        expect(await client.exited).toBe(0);
+    } finally {
+        await writeFile(join(folder, 'release-sample'), '').catch(() => {});
+        await client.dispose();
+        await rm(folder, { recursive: true, force: true });
+    }
+}, 15000);
+
+it('bounds the complete public Ref result while retaining each selected source', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'aotui-stdio-ref-bytes-'));
+    const client = bridge();
+    const modulePath = join(folder, 'app.mjs');
+    await writeFile(modulePath, source);
+    try {
+        await client.call('initialize', hello);
+        const picked: Selection[] = [], addresses: string[] = [];
+        for (const installationId of ['left', 'right']) {
+            await client.call('registerApp', { installationId, name: 'narrow', modulePath, config: { large: true } });
+            const app = await client.call<App>('openApp', { installationId });
+            const sample = await observe(client, app);
+            picked.push({ ...choose(sample), toolIds: [], refs: [{ viewId: 'detail', refId: 'large' }] });
+            addresses.push('$ref.' + app.appId + '.detail.large');
+        }
+        const { turn } = await client.call<{ turn: string }>('adoptTurn', { apps: picked });
+        const one = await client.call<{ status: string; refs: { value: string }[] }>('readPublicRefs',
+            { turn, addresses: [addresses[0], addresses[0]] });
+        expect(one.status).toBe('ready');
+        expect(one.refs).toHaveLength(1);
+        expect(one.refs[0]?.value).toHaveLength(2_100_000);
+        for (const selection of [{}, { addresses }]) {
+            const rejected = await client.call('readPublicRefs', { turn, ...selection });
+            expect(rejected).toMatchObject({ status: 'rejected', issue: { code: 'REF_READ_CAPACITY' } });
+            expect(rejected).not.toHaveProperty('refs');
+        }
+        expect(await client.call('shutdown')).toMatchObject({ status: 'settled', report: { resourcesReleased: true } });
+        expect(await client.exited).toBe(0);
+    } finally {
+        await client.dispose();
+        await rm(folder, { recursive: true, force: true });
+    }
+}, 15000);
+
+it('preserves bounded startup diagnostics and actual cleanup reports over major 4', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'aotui-stdio-startup-'));
+    const client = bridge();
+    try {
+        await client.call('initialize', hello);
         for (const [index, path, message] of [[0, 'open.resource', '界'.repeat(2049)], [1, 'a'.repeat(513), 'short message']] as const) {
-            const badFolder=join(dir,'startup-'+index);await mkdir(badFolder);
-            await writeFile(join(badFolder,'app.mjs'),`
-import {createApp} from ${JSON.stringify(sdk)};
-export default createApp({app_name:'startup',viewTypes:[],initialize({registerLifecycle}){
- registerLifecycle({close(){throw Error('cleanup failed')}});
- throw Object.assign(Error(${JSON.stringify(message)}),{code:'PROTOCOL_UNSUPPORTED',path:${JSON.stringify(path)}});
-}});
+            const modulePath = join(folder, 'startup-' + index + '.mjs');
+            await writeFile(modulePath, `
+import { createApp } from ${JSON.stringify(sdk)};
+export default createApp({ app_name: 'startup', initialize(app) {
+    app.defineViewTypes([]);
+    app.registerLifecycle({ close() { throw Error('cleanup failed'); } });
+    throw Object.assign(Error(${JSON.stringify(message)}), { code: 'PROTOCOL_UNSUPPORTED', path: ${JSON.stringify(path)} });
+} });
 `);
-            await writeFile(join(badFolder,'aoapp.json'),JSON.stringify({app_name:'startup',version:'1',toolAuthoringProtocol:'view-type-tools-v9',appLifecycleSupport:'app-lifecycle-v3',entry:{main:'./app.mjs'}}));
-            const installationId='startup-'+index;
-            await call('registerApp',{installationId,localPath:badFolder});
-            const failed=await request('openApp',{installationId});
-            expect(failed).not.toHaveProperty('result');
-            expect(failed.error).toMatchObject({code:'INSTALL_FAILED',startup:{phase:'OPEN',code:'PROTOCOL_UNSUPPORTED',truncated:true},
-                closeReport:{state:'settled',worker:'exited',resourcesReleased:true,hasFailures:true,appCleanupReport:{state:'failed',issues:['APP_CLEANUP_FAILED']}}});
-            if(index===0) {
-                expect(failed.error.startup.path).toBe(path);
-                expect(failed.error.startup.message).toBe(message.slice(0,2048));
-            } else {
-                expect(failed.error.startup).not.toHaveProperty('path');
-                expect(failed.error.startup.message).toBe(message);
-            }
-            expect(Buffer.byteLength(JSON.stringify({startup:failed.error.startup,closeReport:failed.error.closeReport,
-                ...(failed.error.cleanupIssue?{cleanupIssue:failed.error.cleanupIssue}:{})}))).toBeLessThanOrEqual(16*1024);
+            const installationId = 'startup-' + index;
+            await client.call('registerApp', { installationId, name: 'startup', modulePath });
+            const failed = await client.request('openApp', { installationId });
+            expect(failed.error).toMatchObject({ code: 'INSTALL_FAILED', startup: { phase: 'OPEN', code: 'E_OPEN_FAILED',
+                message: message.slice(0, 2048) },
+                closeReport: { state: 'settled', resourcesReleased: true, ok: false,
+                    appCleanup: [{ status: 'failed', issue: { code: 'APP_CLEANUP_FAILED' } }] } });
+            if (index === 0) expect(failed.error).toHaveProperty('startup.path', path);
+            else expect(failed.error).not.toHaveProperty('startup.path');
+            const { code: _code, message: _message, path: _path, ...extension } = failed.error!;
+            expect(Buffer.byteLength(JSON.stringify(extension))).toBeLessThanOrEqual(16 * 1024);
         }
-        await call('registerApp',{installationId:'narrow',localPath:dir});
-        const app=await call('openApp',{installationId:'narrow'});
-        const begin=async()=>(await call('beginCandidateScope')).scopeId;
-        const observe=(scopeId:string)=>call('observe',{scopeId,app:app.app});
-        const discard=(scopeId:string)=>call('discardScope',{scopeId});
-        let scopeId=await begin();
-        expect(await request('observe',{scopeId,app:app.app,options:{}})).toMatchObject({error:{code:'OBSERVATION_INVALID'}});
-        const first=await observe(scopeId);
-        expect(first.status).toBe('prepared');
-        const bad=first.observation.tools.find(t=>t.name==='bad').id;
-        const read=first.observation.tools.find(t=>t.name==='read').id;
-        const observationId=first.observation.observationId;
-        const mount=first.observation.views[0];
-        const targetMount={viewId:mount.id,viewInstanceId:mount.viewInstanceId};
-        const windows={activeViews:[targetMount],closeViews:[]};
-        const change={candidate:first.candidate,windows,toolIds:[read]};
-        for(const invalid of [{candidate:first.candidate},{candidate:first.candidate,windows:{closeViews:[]}}])
-            expect(await call('adoptTurn',{scopeId,apps:[invalid]})).toMatchObject({status:'rejected',issue:{code:'OBSERVATION_INVALID'}});
-        const foreign=await begin();
-        expect(await call('adoptTurn',{scopeId:foreign,apps:[change]})).toMatchObject({status:'rejected',issue:{code:'CANDIDATE_UNAVAILABLE'}});
-        await discard(foreign);
-        expect(await call('adoptTurn',{scopeId,apps:[{...change,toolIds:null}]}))
-            .toMatchObject({status:'rejected',issue:{code:'OBSERVATION_INVALID',path:'$.toolIds'}});
-        expect(await call('adoptTurn',{scopeId,apps:[{...change,windows:{activeViews:[]}}]}))
-            .toMatchObject({status:'rejected',issue:{code:'OBSERVATION_INVALID'}});
-        const direct=await call('adoptTurn',{scopeId,apps:[change]});
-        expect(direct.status).toBe('adopted');
-        const invoke=(turn:string,toolId:string,invocationId:string,input:unknown,extra={})=>
-            call('invoke',{turn,observationId,toolId,invocationId,input,...extra});
-        expect(await invoke(direct.turn,read,'read',{})).toMatchObject({kind:'receipt',receipt:{outcome:{status:'succeeded'}}});
-        expect(await invoke(direct.turn,read,'bad-view',{}, {viewId:null})).toMatchObject({kind:'refused',code:'INVOCATION_INVALID'});
-        expect(await invoke(direct.turn,bad,'bad',{choice:['fast']})).toMatchObject({kind:'refused',code:'TOOL_UNAVAILABLE'});
-        expect(await call('adoptTurn',{scopeId,apps:[{...change,toolIds:[]}]}))
-            .toMatchObject({status:'rejected',issue:{code:'OBSERVATION_INVALID'}});
-        expect(await call('readPublicRefs',{turn:direct.turn})).toMatchObject({status:'ready',refs:[{value:'value'}]});
-        const reused=await call('adoptTurn',{scopeId,apps:[{candidate:first.candidate,windows}]});
-        expect(reused.status).toBe('adopted');
-        expect(await invoke(reused.turn,bad,'still-filtered',{choice:['fast']})).toMatchObject({kind:'refused',code:'TOOL_UNAVAILABLE'});
-
-        const plan={scopeId,apps:[{candidate:first.candidate,views:[{viewInstanceId:mount.viewInstanceId,kind:'body'}],closeMounts:[]}],
-            catalog:['narrow'],capabilities:['open','close','closeView','inspectRef']};
-        const strict=await call('presentTurn',{...plan,strict:true});
-        const normal=await call('presentTurn',plan);
-        expect(normal).toMatchObject({status:'ready',apps:[change],issues:[{issue:{toolId:bad}}]});
-        expect(normal).not.toHaveProperty('presentation');
-        expect(normal.tools.find(tool=>tool.toolId===read)).toMatchObject({observationId,multiplicity:'single'});
-        expect(strict.tools).toEqual(normal.tools);
-        const adopted=await call('adoptTurn',{scopeId,apps:normal.apps});
-        expect(adopted.status).toBe('adopted');
-        expect(await request('invoke',{turn:reused.turn,observationId,toolId:read,invocationId:'old',input:{}}))
-            .toMatchObject({error:{code:'TURN_NOT_ACTIVE'}});
-        await discard(scopeId);
-        expect(await invoke(adopted.turn,bad,'bad-after-presenter',{choice:['fast']})).toMatchObject({kind:'refused',code:'TOOL_UNAVAILABLE'});
-        expect(await invoke(adopted.turn,read,'read-after-discard',{})).toMatchObject({kind:'receipt',receipt:{outcome:{status:'succeeded'}}});
-        expect(await request('invokeNative',{turn:adopted.turn,name:'narrow-Detail-read',invocationId:'legacy',input:{}}))
-            .toMatchObject({error:{code:'METHOD_NOT_FOUND'}});
-        expect(await call('readPublicRefs',{turn:adopted.turn,addresses:[]})).toEqual({status:'ready',refs:[]});
-        expect(await call('readPublicRefs',{turn:adopted.turn,addresses:null})).toMatchObject({status:'rejected'});
-        const address='$ref.narrow.detail.data';
-        expect(await call('readPublicRefs',{turn:adopted.turn,addresses:[address,address]}))
-            .toMatchObject({status:'ready',refs:[{value:'value'}]});
-        const limited='$ref.narrow.detail.limited';
-        expect(await call('readPublicRefs',{turn:adopted.turn,addresses:[limited]}))
-            .toMatchObject({status:'rejected',issue:{code:'REF_VALUE_PRIVATE'}});
-        expect(await call('inspectRef',{turn:adopted.turn,address:limited,mode:'schema'}))
-            .toMatchObject({status:'ready',schema:{type:'string'}});
-        expect(await call('inspectRef',{turn:adopted.turn,address,mode:'value'})).toMatchObject({status:'ready',value:'value'});
-        for(const input of [{address:'bad',mode:'value'},{address,mode:'value',extra:true},{address,mode:null}])
-            expect(await request('inspectRef',{turn:adopted.turn,...input})).toMatchObject({error:{code:'INVALID_SYSTEM_INPUT'}});
-        expect(await call('closeView',{turn:adopted.turn,invocationId:'no-grant',target:{appId:app.appId,instanceId:app.instanceId,...targetMount}}))
-            .toMatchObject({kind:'refused',code:'VIEW_CLOSE_NOT_GRANTED'});
-        await call('revokeWindowAccess',{turn:adopted.turn,app:app.app,...targetMount});
-        expect(await call('readPublicRefs',{turn:adopted.turn})).toMatchObject({status:'rejected',issue:{code:'REF_NOT_VISIBLE'}});
-        await call('releaseTurn',{turn:adopted.turn});
-
-        scopeId=await begin();
-        const close=await observe(scopeId);
-        const short=await call('adoptTurn',{scopeId,apps:[{candidate:close.candidate,windows:{activeViews:[],closeViews:[targetMount]},toolIds:[]}]});
-        expect(short.status).toBe('adopted');
-        await discard(scopeId);
-        const target={appId:app.appId,instanceId:app.instanceId,viewId:mount.id,viewInstanceId:mount.viewInstanceId};
-        const input={turn:short.turn,target,invocationId:'short-close'};
-        try{
-            const result=await call('closeView',input);
-            expect(result).toMatchObject({kind:'receipt',receipt:{outcome:{status:'succeeded',value:{success:true,data:{calls:1}}}},locator:{observationId:close.observation.observationId}});
-            expect(await call('closeView',input)).toEqual(result);
-            expect(await call('preview',{app:app.app})).toMatchObject({status:'previewed',views:[{id:mount.id,viewInstanceId:mount.viewInstanceId}]});
-            expect(await call('inspectRef',{turn:short.turn,address:'$ref.narrow.detail.data',mode:'value'})).toMatchObject({status:'rejected'});
-        }finally{await call('releaseTurn',{turn:short.turn});}
-        expect(await request('closeApp',{app:app.app,appId:app.appId,instanceId:app.instanceId})).toMatchObject({error:{code:'INVALID_REQUEST'}});
-        expect(await call('closeApp',{appId:app.appId,instanceId:app.instanceId})).toMatchObject({resourcesReleased:true});
-        const replacement=await call('openApp',{installationId:'narrow'});
-        expect(replacement.instanceId).not.toBe(app.instanceId);
-        expect(await request('closeApp',{appId:app.appId,instanceId:app.instanceId})).toMatchObject({error:{code:'APP_INSTANCE_MISMATCH'}});
-        expect(await call('preview',{app:replacement.app})).toMatchObject({status:'previewed'});
-
-        await call('registerApp',{installationId:'large',localPath:dir,config:{large:true}});
-        const large=await call('openApp',{installationId:'large'});
-        scopeId=await begin();
-        const sample=await call('observe',{scopeId,app:large.app});
-        const detail=sample.observation.views[0];
-        const largeTurn=await call('adoptTurn',{scopeId,apps:[{candidate:sample.candidate,
-            windows:{activeViews:[{viewId:detail.id,viewInstanceId:detail.viewInstanceId}]},toolIds:[]}]});
-        await discard(scopeId);
-        const left='$ref.'+large.appId+'.detail.left',right='$ref.'+large.appId+'.detail.right';
-        const deduplicated=await call('readPublicRefs',{turn:largeTurn.turn,addresses:[left,left]});
-        expect(deduplicated.status).toBe('ready');
-        expect(deduplicated.refs).toHaveLength(1);
-        expect(deduplicated.refs[0].value).toHaveLength(70000);
-        for (const params of [{}, {addresses:[left,right]}]) {
-            const over=await call('readPublicRefs',{turn:largeTurn.turn,...params});
-            expect(over).toMatchObject({status:'rejected',issue:{code:'REF_READ_CAPACITY'}});
-            expect(over).not.toHaveProperty('refs');
-        }
-        expect(await call('shutdown')).toMatchObject({resourcesReleased:true});
-        expect(await exited).toBe(0);
-    }finally{child.stdin.end();if(child.exitCode===null)child.kill();await exited;await rm(dir,{recursive:true,force:true});}
-},15000);
+        expect(await client.call('shutdown')).toMatchObject({ status: 'settled', report: { resourcesReleased: true } });
+        expect(await client.exited).toBe(0);
+    } finally {
+        await client.dispose();
+        await rm(folder, { recursive: true, force: true });
+    }
+}, 15000);

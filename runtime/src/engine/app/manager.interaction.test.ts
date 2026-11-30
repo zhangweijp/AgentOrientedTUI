@@ -1,105 +1,93 @@
-import { beforeEach, expect, it, vi } from 'vitest';
-const control = vi.hoisted(() => ({ boxes: [] as any[] }));
-vi.mock('./managed-app.js', () => ({ ManagedApp: class {
-    status = 'created';closed = false;appInstanceId: string | undefined;onUpdate?: () => void;
-    constructor(readonly config: any, readonly onClosing = () => {}, readonly onReleased = () => {}) { this.appInstanceId = `instance-${control.boxes.length + 1}`;control.boxes.push(this); }
-    async start() { this.status = 'running'; }
-    isClosing = false; closing?: { completion: Promise<unknown> };
-    beginClose() {
-        if (this.closing) return this.closing;
-        this.isClosing = true; this.onClosing();
-        return this.closing = { completion: Promise.resolve().then(() => { this.closed = true; this.status = 'closed'; this.onReleased(); }) };
-    }
-    getAppInteraction(expected: string) { return this.appInstanceId === expected ? { status: 'ready', interaction: {} } : {status:'rejected',issue:{code:'APP_INSTANCE_MISMATCH'}}; }
-    readRunFacts() {
-        return {phase: this.isClosing ? 'closing' : 'opened', execution:{resource: this.closed ? 'exited' : 'owned',channel:this.closed ? 'ended' : 'open'},
-            projection:{health:this.closed ? 'stopped':'ready'}, availability:{status:this.isClosing ? 'unavailable':'ready'},
-            toolsEnabled:this.config.toolsEnabled, resourcesReleased:this.closed};
-    }
-    readonly windowActions = this;
-    getWindows() { return { appId: this.config.appId, instanceId: this.appInstanceId, views: [] }; }
-} }));
-import { AppManager } from './manager.js';
-import { ManagedApp } from './managed-app.js';
-const closeAll = (manager: AppManager) => Promise.all(manager.stopAdmission().apps.map(app => app.beginClose().completion));
-const desktop = { id: 'd', logSystem() {}, emitSignal() {} } as any;
-beforeEach(() => { control.boxes = []; });
+import { expect, it, vi } from 'vitest';
+import type { AppInteractionPolicy } from '@aotui/core/host';
+import { createRuntime } from '../../facades/facades.js';
+import type { AppExecutionBackend } from '../../spi/runtime/execution-backend.js';
 
-it('binds Semantic lifecycle controls to the observed Worker instance before accepting side effects', async () => {
-    const manager = new AppManager(desktop), id = (await manager.install('/app', { name: 'app', installationId: 'installation' })).appId, first = control.boxes[0];
-    const firstInstance = manager.listApps()[0].appInstanceId;
-    expect(firstInstance).toBe(first.appInstanceId);
-    expect((manager as any).installedApps.get('installation')).not.toHaveProperty('appInstanceId');
-    await first.beginClose().completion;
-    await manager.openApp('installation');
-    const successor = control.boxes[1], successorInstance = manager.listApps()[0].appInstanceId;
-    expect(successorInstance).toBe(successor.appInstanceId);
-    expect(successorInstance).not.toBe(firstInstance);
+const policy: AppInteractionPolicy = {
+    project: () => ({ toolIds: [], refs: [], closeViewIds: [] }),
+    authorize: () => true,
+    canReadReceipt: () => true,
+};
 
-    await first.beginClose().completion;
-    expect(manager.getAppInteraction(id, firstInstance!)).toMatchObject({status:'rejected'});
-    expect(manager.getAppWindows(id, firstInstance!)).toBeUndefined();
-    expect(successor.closed).toBe(false);
-    expect(successor.status).toBe('running');
+const backend: AppExecutionBackend = {
+    start({ appId, instanceId }, emit) {
+        return {
+            send({ kind, id }) {
+                const base = { kind: 'reply' as const, id, appId, instanceId };
+                if (kind === 'initialize') return emit({ ...base, status: 'ready' });
+                if (kind === 'close') return emit({ ...base, status: 'done', cleanup: { status: 'not-required' } });
+                if (kind === 'open' || kind === 'observe') return emit({ ...base, status: 'done',
+                    frame: { sourceEpoch: 1, views: [], refs: [] }, ...(kind === 'open' ? { viewTypes: [] } : {}) });
+                if (kind === 'stop') return emit({ ...base, status: 'done' });
+            },
+            terminate() { emit({ kind: 'channelEnded' }); emit({ kind: 'exited' }); },
+        };
+    },
+};
 
-    expect(manager.getAppWindows(id, successorInstance!)).toEqual({ appId: id, instanceId: successorInstance, views: [] });
-    expect(manager.listApps()[0].status).toBe('running');
-    await successor.beginClose().completion;
-    expect(successor.closed).toBe(true);
-    await closeAll(manager);
+it('captures an explicit custom source and does not inspect a supplied module path', async () => {
+    const start = vi.fn(backend.start);
+    const runtime = createRuntime({ executionBackends: { trusted: { start } } });
+    try {
+        const desktop = await runtime.createDesktop();
+        desktop.registerApp({ installationId: 'a', name: 'files', modulePath: '/missing-app.mjs', backend: 'trusted' });
+        expect(start).not.toHaveBeenCalled();
+        const app = await desktop.openApp('a');
+        expect(start).toHaveBeenCalledWith(expect.objectContaining({ appId: app.appId, instanceId: app.instanceId,
+            modulePath: '/missing-app.mjs' }), expect.any(Function));
+        expect(await app.preview()).toMatchObject({ status: 'previewed', views: [] });
+    } finally { await runtime.beginClose().completion; }
 });
 
-it.each(['missing-worker', 'missing-identity'] as const)('rejects an expected instance when its %s is absent', async missing => {
-    const manager = new AppManager(desktop), id = (await manager.install('/app', { name: 'app', installationId: 'installation' })).appId, worker = control.boxes[0];
-    const expected = worker.appInstanceId as string;
-    if (missing === 'missing-worker') (manager as any).workers.delete(id);
-    else worker.appInstanceId = undefined;
+it('validates policy before backend start and coalesces only the same pending policy', async () => {
+    const start = vi.fn(backend.start);
+    const createPolicy = vi.fn(() => policy);
+    const runtime = createRuntime({ executionBackends: { trusted: { start } } });
+    try {
+        const desktop = await runtime.createDesktop({ policyForApp: createPolicy });
+        desktop.registerApp({ installationId: 'a', name: 'files', backend: 'trusted' });
+        await expect(desktop.openApp('a', { policy: { project: () => ({ toolIds: [], refs: [], closeViewIds: [] }) } as AppInteractionPolicy }))
+            .rejects.toHaveProperty('code', 'APP_INTERACTION_POLICY_INVALID');
+        expect(start).not.toHaveBeenCalled();
 
-    expect(manager.getAppInteraction(id, expected)).toMatchObject({status:'rejected'});
-    expect(manager.getAppWindows(id, expected)).toBeUndefined();
-    expect(worker.closed).toBe(false);
-    expect(manager.listApps()[0].status).toBe('running');
-    expect(worker.status).toBe('running');
-    await closeAll(manager);
+        const first = desktop.openApp('a', { policy });
+        const same = desktop.openApp('a', { policy });
+        await expect(desktop.openApp('a')).rejects.toHaveProperty('code', 'APP_ALREADY_EXISTS');
+        expect(await first).toBe(await same);
+        expect(createPolicy).not.toHaveBeenCalled();
+        expect(start).toHaveBeenCalledOnce();
+        await (await first).beginClose().completion;
+
+        const next = await desktop.openApp('a');
+        expect(next.instanceId).not.toBe((await first).instanceId);
+        expect(createPolicy).toHaveBeenCalledExactlyOnceWith({ desktopId: desktop.id, appId: next.appId,
+            installationId: 'a', name: 'files' });
+    } finally { await runtime.beginClose().completion; }
 });
 
-it('keeps an accepted close attached to its captured Worker while cleanup is pending', async () => {
-    const manager = new AppManager(desktop), id = (await manager.install('/app', { name: 'app', installationId: 'installation' })).appId, first = control.boxes[0];
-        const closing = first.beginClose().completion;
-    const successor = new ManagedApp({ appId: id, desktopId: 'd', appModulePath: '/next' } as any) as any;
-    successor.status = 'running';(manager as any).workers.set(id, successor);
-    await closing;
-    expect(first.closed).toBe(true);
-    expect(successor.closed).toBe(false);
-    expect(successor.status).toBe('running');
-    expect((manager as any).workers.get(id)).toBe(successor);
-    await closeAll(manager);
-});
-
-it('preserves trusted Tool disablement across pending, open and reopen', async () => {
-    const manager = new AppManager(desktop), options = { modulePath: '/app', name: 'app', toolsEnabled: false };
-    const installationId = manager.registerPendingApp(options);options.toolsEnabled = true;
-    expect(manager.getAppInteraction('app', manager.listApps()[0]?.appInstanceId ?? 'missing')).toMatchObject({ issue: { code: 'APP_INTERACTION_UNAVAILABLE' } });expect(control.boxes).toHaveLength(0);
-    expect(manager.listApps()[0]).not.toHaveProperty('toolsEnabled');
-    const id = (await manager.openApp(installationId)).appId;expect(control.boxes[0].config.toolsEnabled).toBe(false);
-    const original = control.boxes[0];await original.beginClose().completion;await manager.openApp(installationId);
-    expect(control.boxes).toHaveLength(2);expect(control.boxes.every(box => box.config.toolsEnabled === false)).toBe(true);
-    expect(control.boxes[1]).not.toBe(original);expect(manager.listApps()[0]).not.toHaveProperty('toolsEnabled');
-    await closeAll(manager);
-});
-
-it('B2 C11 current closing and closed instances stop scope creation', async () => {
-    const manager = new AppManager(desktop), id = (await manager.install('/app', { name: 'app', installationId: 'installation' })).appId;
-    expect(manager.getAppInteraction(id, manager.listApps()[0]?.appInstanceId ?? 'missing').status).toBe('ready');const closing = control.boxes[0].beginClose().completion;
-    expect(manager.getAppInteraction(id, manager.listApps()[0]?.appInstanceId ?? 'missing').status).toBe('rejected');await closing;
-    expect(manager.getAppInteraction(id, manager.listApps()[0]?.appInstanceId ?? 'missing').status).toBe('rejected');await closeAll(manager);
-});
-
-it('C05 immediate install capture precedes async startup, ID allocation and mutation', async () => {
-    const manager = new AppManager(desktop), input: any = { name: 'app', toolsEnabled: false };
-    const installing = manager.install('/app', input);input.toolsEnabled = true;
-    await installing;expect(control.boxes[0].config.toolsEnabled).toBe(false);
-    await expect(manager.install('/bad', { toolsEnabled: 'bad' as any })).rejects.toHaveProperty('code', 'TOOLS_ENABLED_INVALID');
-    expect(control.boxes).toHaveLength(1);expect(manager.registerPendingApp({ modulePath: '/next', name: 'next' })).toBe('app_1');
-    await closeAll(manager);
+it('keeps the Core sample origin bound to the original Desktop and consumes it once', async () => {
+    const runtime = createRuntime({ executionBackends: { trusted: backend } });
+    try {
+        const desktop = await runtime.createDesktop(), neighbor = await runtime.createDesktop();
+        for (const current of [desktop, neighbor])
+            current.registerApp({ installationId: 'a', name: 'files', backend: 'trusted' });
+        const app = await desktop.openApp('a');
+        const isolated = await neighbor.openApp('a');
+        expect(isolated.appId).toBe(app.appId);
+        expect(isolated.instanceId).not.toBe(app.instanceId);
+        const result = await app.observe();
+        expect(result.status).toBe('observed');
+        if (result.status !== 'observed') return;
+        const { snapshot } = result;
+        const selection = { apps: [{ snapshot, viewIds: [], toolIds: [], refs: [], closeViewIds: [] }] };
+        try {
+            expect(neighbor.adoptTurn(selection).status).toBe('rejected');
+            const adopted = desktop.adoptTurn(selection);
+            expect(adopted.status).toBe('adopted');
+            if (adopted.status !== 'adopted') return;
+            expect(snapshot.release()).toEqual([]);
+            expect(adopted.turn.isCurrent).toBe(true);
+            expect(desktop.adoptTurn(selection).status).toBe('rejected');
+        } finally { snapshot.release(); }
+    } finally { await runtime.beginClose().completion; }
 });

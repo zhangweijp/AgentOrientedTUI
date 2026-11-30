@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const execute = promisify(execFile);
 const [consumerDirectory, evidence, profile = 'full'] = process.argv.slice(2);
@@ -24,6 +24,7 @@ const runtimeFixtures = new URL('../../../runtime/tests/fixtures/', import.meta.
 const facts = { consumer, profile, passed: false, commands: [] };
 
 await fs.mkdir(output, { recursive: true });
+await fs.writeFile(path.join(output, 'package.json'), JSON.stringify({ type: 'module' }));
 for (const root of host ? [sdkRoot, runtimeRoot] : profile === 'core' ? [path.join(consumer, 'node_modules/@aotui/core')] : [sdkRoot]) {
   await fs.access(path.join(root, 'README.md'));
   await assert.rejects(fs.access(path.join(root, 'docs')), { code: 'ENOENT' });
@@ -38,6 +39,7 @@ facts.internalBlocked = true;
   }
   if (profile !== 'core') {
     assert.throws(() => resolve('@aotui/sdk/app'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
+    if (!host) assert.throws(() => resolve('@aotui/runtime'), { code: 'MODULE_NOT_FOUND' });
   }
 }
 
@@ -59,14 +61,13 @@ async function stageFixtures(from, names) {
   for (const name of names) await fs.copyFile(new URL(name, from), path.join(output, name));
 }
 
-async function stageReadmeExample(root, language, name) {
+async function stageReadmeExample(root, language, name, block = 1) {
   const text = await fs.readFile(path.join(root, 'README.md'), 'utf8');
-  const source = text.split('```' + language + '\n')[1]?.split('\n```')[0];
+  const source = text.split('```' + language + '\n')[block]?.split('\n```')[0];
   assert.ok(source, 'Missing ' + name + ' in ' + root + '/README.md');
   const target = root === sdkRoot ? path.join('readme-src', name) : name;
   if (root === sdkRoot) {
     await fs.mkdir(path.join(output, 'readme-src'), { recursive: true });
-    await fs.writeFile(path.join(output, 'package.json'), JSON.stringify({ type: 'module' }));
   }
   await fs.writeFile(path.join(output, target), source + '\n');
   return target;
@@ -89,7 +90,8 @@ async function compile(kind, options, files) {
 if (!host) {
   if (profile === 'core') {
     await fs.copyFile(coreExample, path.join(output, 'public-core.ts'));
-    await compile('portable-core', { lib: ['ES2022'], types: [], outDir: './core-out' }, ['public-core.ts']);
+    await fs.copyFile(new URL('core-types.ts', runtimeFixtures), path.join(output, 'core-types.ts'));
+    await compile('portable-core', { lib: ['ES2022'], types: [], outDir: './core-out' }, ['public-core.ts', 'core-types.ts']);
   }
   // Check both the actual load and its transitive imports with no ambient renderer.
   const guardedLoad = `
@@ -113,7 +115,7 @@ if (!host) {
     let definedViewType = false, builtApp = false;
     if (${profile !== 'core'}) {
       const WorkItem = { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] };
-      const Board = actual.defineViewType()({
+      const Board = actual.defineViewType({
         name: 'Board',
         multiplicity: 'single',
         tools: {
@@ -126,7 +128,7 @@ if (!host) {
       });
       definedViewType = Board.tools.pick.inputSchema.properties.item['x-aotui-ref-kind'] === 'WorkItem' &&
         !Object.hasOwn(Board.tools.pick.inputSchema.properties.item, 'type');
-      const factory = actual.createApp({ app_name: 'consumer_check', viewTypes: [Board], initialize() {} });
+      const factory = actual.createApp({ app_name: 'consumer_check', initialize(app) { app.defineViewTypes([Board]); } });
       builtApp = typeof factory?.app_name === 'string' && typeof factory.initialize === 'function';
     }
     console.log(JSON.stringify({ loaded, loadedFiles, definedViewType, builtApp, core: actual.coreFixtureFacts, factory: typeof actual.createApp,
@@ -136,23 +138,28 @@ if (!host) {
   facts.load = lastJson(await checked(`${profile}-load`, ['--input-type=module', '--eval', guardedLoad, specifier]));
   if (profile !== 'core') {
     const forbiddenUrls = facts.load.loadedFiles.filter(url =>
-      /\/@aotui\/core\/dist\/(?:host|producer|persistence)\b|\/@aotui\/core\/dist\/(?:projection|invocation|snapshot\/store|tool\/tool-projection\.js)|\/node_modules\/acorn\//.test(url) ||
+      /\/@aotui\/core\/dist\/(?:host|persistence)\b|\/@aotui\/core\/dist\/(?:invocation\/(?:app-interaction|snapshot-sampling)|snapshot\/store)|\/node_modules\/acorn\//.test(url) ||
       /\/node_modules\/(?:preact|linkedom|zod)\//.test(url));
     assert.deepEqual(forbiddenUrls, [], `Forbidden transitive files loaded for ${profile}: ${JSON.stringify(forbiddenUrls)}`);
   }
   if (profile === 'core') {
-    const { handlerEntries, leases, bindings, observationSlots, witness } = facts.load.core;
-    assert.deepEqual([handlerEntries, leases, bindings, observationSlots], [3, 0, 0, 0]);
-    assert.deepEqual(witness.map(entry => entry.text), ['old!', 'new!']);
+    const { changes, activeInvocations, leases, bindings } = facts.load.core;
+    assert.deepEqual(changes, ['first.md: Guide v1', 'second.md: Guide v2']);
+    assert.deepEqual([activeInvocations, leases, bindings], [0, 0, 0]);
   } else {
     assert.equal(facts.load.definedViewType, true);
     assert.equal(facts.load.builtApp, true);
     assert.equal(facts.load.factory, 'function');
     assert.equal(facts.load.componentFactory, 'undefined');
     await fs.copyFile(new URL('../../type-tests/canonical-declarations.ts', import.meta.url), path.join(output, 'canonical-declarations.ts'));
-    await compile(`${profile}-canonical-declarations`, { lib: ['ES2022'], types: [], noEmit: true }, ['canonical-declarations.ts']);
+    await compile(`${profile}-canonical-declarations`, {
+      lib: ['ES2022', 'DOM'], types: [], declaration: true, emitDeclarationOnly: true, outDir: './canonical-out',
+    }, ['canonical-declarations.ts']);
     const readme = await stageReadmeExample(sdkRoot, 'ts', 'readme-app.ts');
-    await compile(`${profile}-readme`, { lib: ['ES2022'], types: [], declaration: true, rootDir: './readme-src', outDir: './readme-out' }, [readme]);
+    const refs = await stageReadmeExample(sdkRoot, 'ts', 'readme-refs.ts', 2);
+    await compile(`${profile}-readme`, {
+      lib: ['ES2022', 'DOM'], types: [], declaration: true, rootDir: './readme-src', outDir: './readme-out',
+    }, [readme, refs]);
     const app = path.join(output, 'app');
     await fs.mkdir(app, { recursive: true });
     const names = ['author-plain.ts', 'files.ts', 'file-io.mjs', 'file-io.d.mts'];
@@ -163,16 +170,39 @@ if (!host) {
       files: ['dist', 'aoapp.json'], aotui: { app_name: 'delivered_files' }, dependencies: { [sdk.name]: sdk.version } };
     await fs.writeFile(path.join(app, 'package.json'), JSON.stringify(metadata, null, 2));
     const config = path.join(app, 'tsconfig.json');
-    await fs.writeFile(config, JSON.stringify({ compilerOptions: { ...strict, lib: ['ES2022'],
+    await fs.writeFile(config, JSON.stringify({ compilerOptions: { ...strict, lib: ['ES2022', 'DOM'],
       types: [], outDir: './dist', rootDir: '.', declaration: true, allowJs: true }, files: names }));
     await checked(`${profile}-compile`, [compiler, '-p', config, '--pretty', 'false']);
     await checked(`${profile}-manifest`, [app], path.join(consumer, 'node_modules/.bin/generate-aoapp'));
     facts.manifest = JSON.parse(await fs.readFile(path.join(app, 'aoapp.json'), 'utf8'));
     assert.equal(facts.manifest.app_name, 'delivered_files');
     assert.equal(facts.manifest.entry.main, metadata.main);
+    assert.equal(facts.manifest.toolAuthoringProtocol, 'view-type-tools-v10');
+    assert.equal(facts.manifest.appLifecycleSupport, 'app-lifecycle-v4');
     const [archive] = JSON.parse(await checked(`${profile}-pack`, ['pack', '--json', '--ignore-scripts', '--pack-destination', output, app], 'npm'));
     const file = path.join(output, archive.filename);
     facts.artifact = { file, sha256: createHash('sha256').update(await fs.readFile(file)).digest('hex'), dependencies: metadata.dependencies };
+    const behavior = await fs.mkdtemp(path.join(output, 'author-behavior-'));
+    // The test host needs Core. Resolve the installed SDK's dependency without requiring hoisting in the author project.
+    const sdkEntry = pathToFileURL(await fs.realpath(path.join(sdkRoot, 'dist/index.js'))).href;
+    const coreEntry = lastJson(await checked(`${profile}-resolve-test-host`, ['--experimental-import-meta-resolve', '--input-type=module',
+      '--eval', "console.log(JSON.stringify(import.meta.resolve('@aotui/core/host', process.argv[1])))", sdkEntry]));
+    const hostDependencies = path.join(behavior, 'node_modules/@aotui');
+    await fs.mkdir(hostDependencies, { recursive: true });
+    await fs.symlink(fileURLToPath(new URL('..', coreEntry)), path.join(hostDependencies, 'core'), 'dir');
+    const unpacked = path.join(behavior, 'unpacked-files');
+    await fs.mkdir(unpacked);
+    await checked(`${profile}-extract`, ['-xf', file, '-C', unpacked], 'tar');
+    await fs.cp(sdkRoot, path.join(behavior, 'sdk-copy'), { recursive: true });
+    await fs.copyFile(new URL('static-tool-cases.mjs', sdkFixtures), path.join(behavior, 'static-tool-cases.mjs'));
+    const runtimeExample = path.join(behavior, 'runtime-files');
+    await fs.mkdir(runtimeExample);
+    for (const name of ['app.mts', 'package.json']) {
+      await fs.copyFile(new URL(`../../../runtime/examples/files/${name}`, import.meta.url), path.join(runtimeExample, name));
+    }
+    const exercise = path.join(behavior, 'verify-author-files.mjs');
+    await fs.copyFile(new URL('verify-author-files.mjs', import.meta.url), exercise);
+    facts.authorBehavior = lastJson(await checked(`${profile}-behavior`, [exercise]));
   }
   facts.passed = true;
   await fs.writeFile(evidence, JSON.stringify(facts, null, 2) + '\n');
@@ -181,7 +211,7 @@ if (!host) {
 
 await stageFixtures(sdkFixtures, ['work-items.ts', 'work-items-plain.ts', 'worker-app-contracts.mjs']);
 await fs.copyFile(coreExample, path.join(output, 'public-core.ts'));
-await compile('core', { lib: ['ES2022'], types: [], outDir: './core-out' },
+await compile('core', { lib: ['ES2022'], types: ['node'], outDir: './core-out' },
   ['public-core.ts', 'work-items-plain.ts']);
 
 if (!plain) {
@@ -190,10 +220,8 @@ if (!plain) {
   const realSdk = await fs.realpath(sdkRoot);
   await fs.cp(realSdk, sdkCopy, { recursive: true });
   const realCore = await fs.realpath(path.join(consumer, 'node_modules/@aotui/core'));
-  const acorn = createRequire(path.join(realCore, 'dist/index.js')).resolve('acorn/package.json');
   await fs.mkdir(path.join(sdkCopy, 'node_modules/@aotui'), { recursive: true });
   await fs.cp(realCore, path.join(sdkCopy, 'node_modules/@aotui/core'), { recursive: true });
-  await fs.cp(path.dirname(acorn), path.join(sdkCopy, 'node_modules/acorn'), { recursive: true });
   await stageFixtures(sdkFixtures, ['file-app.ts', 'file-tools.ts', 'ref-app.ts', 'source-host.mjs', 'assembly-consumer.mjs',
     'sdk-copies.ts', 'ref-prompt-app.ts', 'ref-prompt-consumer.mjs', 'scripted-provider-turn.mjs']);
   await stageFixtures(runtimeFixtures, ['managed-host.ts', 'managed-host-app.mjs']);
@@ -201,7 +229,7 @@ if (!plain) {
   await compile('full', { lib: ['ES2022'], types: ['node'], outDir: './full-out' },
     ['file-app.ts', 'ref-app.ts', 'ref-prompt-app.ts', 'sdk-copies.ts', 'managed-host.ts']);
   const readmeSource = await stageReadmeExample(sdkRoot, 'ts', 'app.ts');
-  await compile('readme-notes', { lib: ['ES2022'], types: [], rootDir: './readme-src', outDir: './readme-notes/dist' }, [readmeSource]);
+  await compile('readme-notes', { lib: ['ES2022', 'DOM'], types: [], rootDir: './readme-src', outDir: './readme-notes/dist' }, [readmeSource]);
   const readmeApp = path.join(output, 'readme-notes');
   await fs.writeFile(path.join(readmeApp, 'package.json'), JSON.stringify({ name: 'aotui-readme-notes',
     version: '0.1.0', type: 'module', main: './dist/app.js', aotui: { app_name: 'notes' } }));
@@ -210,7 +238,8 @@ if (!plain) {
   const note = lastJson(readme);
   assert.deepEqual([note.before, note.after], ['Draft', 'Reviewed']);
   assert.equal(note.receipt.invocationId, 'edit-1');
-  assert.equal(note.receipt.outcome.status, 'succeeded');
+  assert.equal(note.receipt.status, 'completed');
+  assert.equal(note.receipt.result.success, true);
   assert.equal(note.resourcesReleased, true);
   facts.readmeNote = note;
 }
@@ -221,8 +250,8 @@ if (!plain) {
   await fs.mkdir(app, { recursive: true });
   await fs.writeFile(path.join(app, 'index.mjs'), "import { workItemsApp } from '../core-out/work-items-plain.js';\nexport default workItemsApp('work_items');\n");
   await fs.writeFile(path.join(app, 'aoapp.json'), JSON.stringify({
-    app_name: 'work_items', version: '0.1.0', toolAuthoringProtocol: 'view-type-tools-v9',
-    appLifecycleSupport: 'app-lifecycle-v3', entry: { main: './index.mjs' },
+    app_name: 'work_items', version: '0.1.0', toolAuthoringProtocol: 'view-type-tools-v10',
+    appLifecycleSupport: 'app-lifecycle-v4', entry: { main: './index.mjs' },
   }));
   const { receipt, workspace } = lastJson(await checked('source-host-execution', [path.join(output, 'source-host.mjs'), app]));
   assert.equal(receipt.outcomeStatus, 'succeeded');
@@ -235,8 +264,8 @@ if (!plain) {
   await fs.mkdir(assemblyApp, { recursive: true });
   await fs.writeFile(path.join(assemblyApp, 'index.mjs'), "import { workItemsApp } from '../core-out/work-items-plain.js';\nexport default workItemsApp('work_items');\n");
   await fs.writeFile(path.join(assemblyApp, 'aoapp.json'), JSON.stringify({
-    app_name: 'work_items', version: '0.1.0', toolAuthoringProtocol: 'view-type-tools-v9',
-    appLifecycleSupport: 'app-lifecycle-v3', entry: { main: './index.mjs' },
+    app_name: 'work_items', version: '0.1.0', toolAuthoringProtocol: 'view-type-tools-v10',
+    appLifecycleSupport: 'app-lifecycle-v4', entry: { main: './index.mjs' },
   }));
   const assembly = await checked('assembly-provider-execution', [
     '--experimental-import-meta-resolve', path.join(output, 'assembly-consumer.mjs'), assemblyApp,

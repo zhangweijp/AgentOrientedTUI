@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { IDESession, filePage } from '../dist/core/ide-session.js';
+import { IDESession, filePage, loadedFileTarget } from '../dist/core/ide-session.js';
 import { IDEHistory, pathList } from '../dist/core/ide-history.js';
 import { ScopedSearch } from '../dist/core/scoped-search.js';
 import { directoryIdentity } from '../dist/core/versioned-file-write.js';
@@ -16,7 +16,7 @@ async function run(name, action) { const started = performance.now(); const deta
 async function session(projectPath) {
     const id = 'capacity' + ++sequence;
     const owner = new IDESession({ sessionKey: id, sessionPath: path.join(working, id + '-session.json'), historyPath: path.join(working, id + '-history.json'), projectPath }, () => {});
-    const x = { owner, call: (name, args, view = 'workspace') => owner.invoke(name, args, view),
+    const x = { owner, call: (name, args) => owner.invoke(name, args),
         async close() {
             try { await owner.close(); return { ok: true }; }
             catch { return { ok: false }; }
@@ -97,14 +97,18 @@ try {
         for (const delta of [-1, 0, 1]) {
             const result = { ...empty, value: 'x'.repeat(512 * 1024 - overhead + delta) }; boundedJSON(result); x.owner.lsp.query = async () => result;
             const before = JSON.stringify(record);
-            const reply = await x.call('lsp_hover', { file_path: file, line: 1, character: 1 }, record.key);
+            const reply = await x.owner.invokeFile('lsp_hover', { line: 1, character: 1 }, loadedFileTarget(record));
             if (delta <= 0) succeeds(reply); else { fails(reply, 'IDE_VIEW_TOO_LARGE'); assert.equal(JSON.stringify(record), before); }
         }
         await x.close();
         const batchRoot = await root('unknown-batch'), a = path.join(batchRoot, 'a'), b = path.join(batchRoot, 'b'); await fs.writeFile(a, 'one'); await fs.writeFile(b, 'one');
         const y = await session(batchRoot); succeeds(await y.call('multi_open_file', { filePaths: [a, b] })); const rename = fs.rename; let attempts = 0;
         fs.rename = async (from, to) => { if (to === b) { attempts++; throw Object.assign(Error(), { code: 'EIO', syscall: 'rename' }); } return rename(from, to); };
-        let reply; try { reply = await y.call('batch_edit', { edits: [{ filePath: a, oldString: 'one', newString: 'two' }, { filePath: b, oldString: 'one', newString: 'two' }, { filePath: a, oldString: 'two', newString: 'three' }] }); } finally { fs.rename = rename; }
+        let reply; try {
+            reply = await y.owner.invoke('batch_edit', {
+                edits: [{ filePath: a, oldString: 'one', newString: 'two' }, { filePath: b, oldString: 'one', newString: 'two' }, { filePath: a, oldString: 'two', newString: 'three' }],
+            }, [...y.owner.files.values()].map(loadedFileTarget));
+        } finally { fs.rename = rename; }
         assert.equal(reply.success, false); assert.equal(Object.hasOwn(reply, 'effects'), false); assert.equal(attempts, 1); assert.deepEqual(y.owner.lastBatch.map(item => item.status), ['succeeded', 'unknown', 'not-run']); assert.equal(await fs.readFile(a, 'utf8'), 'two'); assert.equal(await fs.readFile(b, 'utf8'), 'one'); await y.close();
     });
     await run('search pattern limits, single actual Worker, 10000 scans and 64MiB actual bytes', async () => {

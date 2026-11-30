@@ -4,19 +4,23 @@ export function snapshotId(appId: string, instanceId: string, revision: number):
     return 'aotui-app-snapshot:v' + SNAPSHOT_SCHEMA_VERSION + ':' + JSON.stringify([appId, instanceId, revision]);
 }
 
-export const MAX_VIEW_TOOL_BINDINGS = 10_000;
-
 export const DEFAULT_SNAPSHOT_LIMITS: Readonly<SnapshotLimits> = Object.freeze({
     maxDepth: 48,
     maxNodes: 100_000,
-    maxSnapshotBytes: 4 * 1024 * 1024,
-    maxViews: 1_000,
-    maxRefs: 10_000,
-    maxTools: 1_000,
-    maxViewContentBytes: 512 * 1024,
-    maxRefPayloadBytes: 512 * 1024,
-    maxToolSchemaBytes: 64 * 1024,
+    maxSnapshotBytes: 8 * 1024 * 1024,
 });
+
+/** Delivery metadata is bounded independently of the App's logical frame. */
+export function deliveryMetadataBytes(value: unknown): number {
+    if (!value || typeof value !== 'object') return 0;
+    let bytes = 0;
+    for (const key of ['sourceEpoch', 'capturedAt'] as const) {
+        const field = Object.getOwnPropertyDescriptor(value, key);
+        if (field?.enumerable && 'value' in field && Number.isSafeInteger(field.value) && field.value >= 0)
+            bytes += key.length + 4 + String(field.value).length;
+    }
+    return bytes;
+}
 
 export function captureSnapshotLimits(options: SnapshotStoreOptions): SnapshotLimits {
     const property = Object.getOwnPropertyDescriptor(options, 'limits');
@@ -54,24 +58,20 @@ export function captureSnapshotLimits(options: SnapshotStoreOptions): SnapshotLi
 }
 
 const KiB = 1024;
-export const OBSERVATION_METADATA_BYTES = 64 * KiB;
-// Applies to the per-View identity and presentation fields, independent of body and bindings.
-export const VIEW_METADATA_BYTES = OBSERVATION_METADATA_BYTES / 4;
+
+// Actual Schema compilation safety, not a field quota on a published Frame.
+export const TOOL_SCHEMA_COMPILATION_BYTES = 64 * KiB;
 
 const jsonProfile = (maxDepth: number, maxNodes: number, bytes: number) => Object.freeze({
     maxDepth, maxNodes, maxCanonicalBytes: bytes,
 });
-export const REF_VALUE_LIMITS = Object.freeze({
-    ...jsonProfile(DEFAULT_SNAPSHOT_LIMITS.maxDepth - 4, 10_000, DEFAULT_SNAPSHOT_LIMITS.maxRefPayloadBytes),
-    maxApproxBytes: DEFAULT_SNAPSHOT_LIMITS.maxRefPayloadBytes,
-});
 export const RAW_TOOL_ARGUMENT_LIMITS = jsonProfile(24, 10_000, 128 * KiB);
-export const RESOLVED_TOOL_ARGUMENT_LIMITS = jsonProfile(REF_VALUE_LIMITS.maxDepth + 2,
-    REF_VALUE_LIMITS.maxNodes + 2_000,
-    REF_VALUE_LIMITS.maxCanonicalBytes + RAW_TOOL_ARGUMENT_LIMITS.maxCanonicalBytes);
+// Bound the complete effective invocation input once, after Ref expansion.
+export const RESOLVED_TOOL_ARGUMENT_LIMITS = jsonProfile(DEFAULT_SNAPSHOT_LIMITS.maxDepth,
+    DEFAULT_SNAPSHOT_LIMITS.maxNodes, 4 * 1024 * KiB);
 export const TOOL_REQUEST_LIMITS = jsonProfile(RESOLVED_TOOL_ARGUMENT_LIMITS.maxDepth + 2,
     RESOLVED_TOOL_ARGUMENT_LIMITS.maxNodes + 7_100 + RAW_TOOL_ARGUMENT_LIMITS.maxNodes,
-    RESOLVED_TOOL_ARGUMENT_LIMITS.maxCanonicalBytes + RAW_TOOL_ARGUMENT_LIMITS.maxCanonicalBytes + DEFAULT_SNAPSHOT_LIMITS.maxToolSchemaBytes + 96 * KiB);
+    RESOLVED_TOOL_ARGUMENT_LIMITS.maxCanonicalBytes + RAW_TOOL_ARGUMENT_LIMITS.maxCanonicalBytes + TOOL_SCHEMA_COMPILATION_BYTES + 96 * KiB);
 
 export function isSnapshotPrepareIssueCode(code: unknown): code is SnapshotPrepareIssue['code'] {
     return SNAPSHOT_PREPARE_ISSUE_CODES.some(allowed => allowed === code);
@@ -89,11 +89,4 @@ export function captureSnapshotPrepareIssue(input: { code?: unknown; message?: u
 /** Structured key for one Ref owned by one mounted View instance. */
 export function refKey(viewId: string, viewInstanceId: string, refId: string): string {
     return JSON.stringify([viewId, viewInstanceId, refId]);
-}
-
-/** Producer's three nested scope lanes. No additional Ref identity allocator. */
-export function nextRefContinuity(previous: import('./types.js').RefContinuity | undefined,
-    scope: import('./types.js').RefScope, epoch: number): import('./types.js').RefContinuity {
-    return [previous?.[0] || epoch, scope === 'private' ? 0 : previous?.[1] || epoch,
-        scope === 'public' ? previous?.[2] || epoch : 0];
 }

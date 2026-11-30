@@ -10,7 +10,6 @@ export interface DesktopPreviewApp {
     readonly installationId: string;
     readonly name: string;
     readonly status: AppDiscoveryInfo['status'];
-    readonly run?: AppDiscoveryInfo['run'];
     readonly views: readonly DesktopPreviewView[];
 }
 
@@ -22,16 +21,14 @@ export interface DesktopPreview {
 export async function readDesktopPreview(desktop: IDesktop): Promise<DesktopPreview> {
     const applications: DesktopPreviewApp[] = [];
     const diagnostics: string[] = [];
-    for (const { installationId, appId, appInstanceId, name, status, run } of desktop.listApps()) {
+    for (const { installationId, appId, instanceId, name, status, issue } of desktop.listApps()) {
         const views: DesktopPreviewView[] = [];
-        if (status === 'running' && appId && appInstanceId && (!run || run.phase === 'opened')) {
+        if (status === 'running') {
             try {
-                const access = desktop.getRunningApp(appId, appInstanceId);
+                const access = desktop.getRunningApp(appId, instanceId);
                 const preview = access.status === 'ready' ? await access.app.preview() : access;
                 if (preview.status === 'previewed') {
-                    for (const view of preview.views) {
-                        if (view.content) views.push({ id: view.id, name: view.name, content: view.content.value });
-                    }
+                    for (const { id, name, body } of preview.views) views.push({ id, name, content: body });
                 } else {
                     const { code, message, path } = preview.issue;
                     diagnostics.push(`${name}: ${code}: ${message}${path ? ` (at ${path})` : ''}`);
@@ -39,8 +36,10 @@ export async function readDesktopPreview(desktop: IDesktop): Promise<DesktopPrev
             } catch {
                 diagnostics.push(`${name}: App projection unavailable.`);
             }
+        } else if (issue) {
+            diagnostics.push(`${name}: ${issue.code}: ${issue.message}${issue.path ? ` (at ${issue.path})` : ''}`);
         }
-        applications.push({ installationId, name, status, views, ...(run ? { run } : {}) });
+        applications.push({ installationId, name, status, views });
     }
     return { applications, diagnostics };
 }

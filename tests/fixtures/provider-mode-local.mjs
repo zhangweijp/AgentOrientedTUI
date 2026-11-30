@@ -34,9 +34,10 @@ export const wireTools = body => body.tools.map(entry => entry.function ?
 export const userText = body => body.messages.filter(message => message.role === 'user').flatMap(({ content }) =>
     typeof content === 'string' ? [content] : content.flatMap(part => part.type === 'text' ? [part.text] : []));
 
-export async function localModel(id, sources, { strict = true, saveHistory = true } = {}) {
+export async function localModel(id, sources, { strict = true, saveHistory = true, inputBudget } = {}) {
     const provider = await fixtureProvider({ captureRaw: true });
     const config = providerConfig(id, provider.url, strict);
+    if (inputBudget) config.inputBudget = inputBudget;
     const history = [], results = new Map(), errors = [];
     const createDriver = () => new AgentDriverV2({ llm: config, sources: [...sources,
         sourceContext('history', async () => ({ tools: {}, messages: history.slice() }))],
@@ -50,9 +51,10 @@ export async function localModel(id, sources, { strict = true, saveHistory = tru
     let driver = createDriver();
     return {
         requests: provider.requests, history, results, errors,
-        async step(label, calls = [], beforeReply, frames) {
+        async step(label, calls = [], beforeReply, frames, feedbackError) {
             if (saveHistory) history.push({ role: 'user', content: label, timestamp: Date.now() });
             const previous = provider.requests.length;
+            const priorErrors = errors.length;
             if (!saveHistory && previous) {
                 driver.dispose();
                 driver = createDriver();
@@ -61,7 +63,9 @@ export async function localModel(id, sources, { strict = true, saveHistory = tru
                 ...(id === 'anthropic' ? { frames: frames ?? claudeFrames(config.model, previous, calls) } : {}) });
             await driver.trigger();
             await watchUntil(() => driver.getState() === 'idle');
-            assert.deepEqual(errors, []);
+            const newErrors = errors.slice(priorErrors);
+            if (feedbackError) assert.deepEqual(newErrors.map(({ code }) => code), [feedbackError]);
+            else assert.deepEqual(newErrors, []);
             assert.deepEqual(provider.failures, []);
             assert.equal(provider.requests.length, previous + 1, label);
             const request = provider.requests.at(-1);

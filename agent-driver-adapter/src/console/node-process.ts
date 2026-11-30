@@ -3,7 +3,7 @@ import { realpathSync } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import type { InteractionIssue } from '@aotui/runtime';
+import type { Issue } from '@aotui/core';
 import type { ConsoleInputs } from './inputs.js';
 import type { ToolResult } from '@aotui/agent-driver-v2';
 import { clipText, frame, MAX_CALLS, MAX_LOGS, OUTPUT_BYTES, readFrames, record, VERSION, writeFrame } from './program-wire.js';
@@ -14,14 +14,14 @@ export interface ConsoleProgram {
     readonly names: readonly string[];
     readonly inputs: Extract<ConsoleInputs, { status: 'ready' }>;
     readonly signal: AbortSignal;
-    recheck(): InteractionIssue | undefined | Promise<InteractionIssue | undefined>;
+    recheck(): Issue | undefined | Promise<Issue | undefined>;
     invoke(name: string, input: Record<string, unknown>, slot: number, signal: AbortSignal): Promise<ToolResult>;
 }
 
 export interface ConsoleProcessResult {
     readonly output: readonly string[];
     readonly truncated?: true;
-    readonly error?: InteractionIssue;
+    readonly error?: Issue;
     readonly scope?: 'retained' | 'reset' | 'lost';
     readonly environmentPid?: number;
     readonly process?: { readonly pid: number | undefined; readonly code: number | null; readonly signal: NodeJS.Signals | null };
@@ -98,13 +98,13 @@ function openProgramProcess(options: NodeConsoleOptions, mode: 'once' | 'scoped'
     const closeEvent = completion<NonNullable<ConsoleProcessResult['process']>>();
     let exit: NonNullable<ConsoleProcessResult['process']> | undefined, sequence = 0;
     let ready = false, terminating = false;
-    let receiver: { prepare(): void; message(message: Record<string, unknown>): void; fail(issue: InteractionIssue): void } | undefined;
+    let receiver: { prepare(): void; message(message: Record<string, unknown>): void; fail(issue: Issue): void } | undefined;
     const kill = () => {
         if (terminating || exit) return;
         terminating = true;
         child.kill('SIGKILL');
     };
-    const fail = (issue: InteractionIssue) => { receiver?.fail(issue);kill(); };
+    const fail = (issue: Issue) => { receiver?.fail(issue);kill(); };
     child.once('error', () => fail(environmentIssue));
     child.once('close', (code, signal) => {
         exit = { pid: child.pid, code, signal };
@@ -135,21 +135,21 @@ function openProgramProcess(options: NodeConsoleOptions, mode: 'once' | 'scoped'
             const controller = new AbortController(), logs: string[] = [], names = new Set(program.names);
             const life: { stage: 'ready' | 'initialize' | 'checking' | 'running' | 'finished' } = { stage: 'ready' };
             let bytes = 0, received = 0, truncated = false;
-            let error: InteractionIssue | undefined;
+            let error: Issue | undefined;
             let tail = Promise.resolve();
-            const finish = (issue?: InteractionIssue) => {
+            const finish = (issue?: Issue) => {
                 if (life.stage === 'finished') return;
                 life.stage = 'finished';
                 error = issue;
                 controller.abort();
                 finished.resolve();
             };
-            const failed = (issue: InteractionIssue) => {
+            const failed = (issue: Issue) => {
                 if (life.stage === 'finished') return;
                 finish(issue);
                 kill();
             };
-            const skip = (issue: InteractionIssue) => {
+            const skip = (issue: Issue) => {
                 if (life.stage === 'initialize' || life.stage === 'checking') writeFrame(input, { type: 'skip', run });
                 finish(issue);
                 if (mode === 'once') kill();

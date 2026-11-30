@@ -1,18 +1,16 @@
 export { createSnapshotCore } from './snapshot/store.js';
 export { createAppInteraction, createHostedAppInteraction } from './invocation/app-interaction.js';
-export { hostedObservationCapacityIssue, hostedObservationNamespace, projectCompleteViews } from './invocation/observation-projection.js';
 export { createTurnCoordinator } from './invocation/request-sources.js';
 export { parseRefAddress } from './tool/ref-parameters.js';
-export { encodeRefLiteral, formatRefPath, REF_ADDRESS_PREFIX, refConsumerAllowed, refPath, scopeAllows, type RefPath } from './tool/ref-path.js';
+export { encodeRefLiteral, formatRefPath, REF_ADDRESS_PREFIX, refConsumerAllowed, refPath, scopeAllows } from './tool/ref-path.js';
 export { prepareViewTypeParameters, type RefArgumentSource, type SnapshotValueRefSource } from './tool/snapshot-value-arguments.js';
-export {
-    captureSnapshotPrepareIssue, RAW_TOOL_ARGUMENT_LIMITS, REF_VALUE_LIMITS, RESOLVED_TOOL_ARGUMENT_LIMITS,
-    snapshotId, TOOL_REQUEST_LIMITS,
-} from './snapshot/snapshot-support.js';
+export { captureSnapshotPrepareIssue, RAW_TOOL_ARGUMENT_LIMITS } from './snapshot/snapshot-support.js';
 export { captureSnapshotDraftEnvelope } from './snapshot/validate-snapshot.js';
-export type { Issue, ObservationSample, RetainedExecution } from './invocation/app-interaction-types.js';
 export type {
-    SnapshotDraftEnvelope, SnapshotHealth, SnapshotPrepareIssue,
+    AppInteractionPolicy, AppInteractionSource, ExecutionBinding, ExecutionFact, ExecutionResolver, InstanceInteraction,
+    InvocationContext, ReceiptMetadata, RetainedExecution,
+} from './invocation/app-interaction-types.js';
+export type {
+    CommitResult, HoldResult, SnapshotCommitter, SnapshotCore, SnapshotDraftEnvelope, SnapshotHold, SnapshotLifecycle,
+    SnapshotPrepareIssue, SnapshotRead, SnapshotStore, SnapshotStoreOptions,
 } from './snapshot/types.js';
-
-export { normalizeInteractionLimits } from './invocation/interaction-limits.js';

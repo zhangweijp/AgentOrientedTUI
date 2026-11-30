@@ -1,155 +1,98 @@
 import { describe, expect, it } from 'vitest';
+import { createAppId } from '../../spi/core/id-factory.js';
 import { SemanticSnapshotReceiver } from './receiver.js';
 
-function draft(seq: number, text = 'current') {
-    return { healthySince: 1,  schemaVersion: 9, appId: 'app', instanceId: 'instance',
-        producerSeq: seq, sourceEpoch: seq, capturedAt: seq,
-        views: [{ toolBindings: [], id: 'file', viewInstanceId: 'm:1', type: 'File', name: 'File', region: 'dynamic',
-            content: { format: 'markdown-v1', value: text } }], refs: {}, tools: {} };
+const appId = createAppId('app');
+const instanceId = 'instance';
+const declarations = [{ name: 'Page', id: 'page', multiplicity: 'single', tools: [] }];
+function frame(sourceEpoch: number, body = '', viewInstanceId = 'm:1') {
+    return { sourceEpoch, views: [{ id: 'page', type: 'Page', name: 'page', viewInstanceId, body, tools: [], canClose: false }], refs: [] };
 }
 
-const policy = {
-    project: () => ({ refs: [], toolIds: [] }),
-    authorize: () => true, canReadReceipt: () => true,
-};
-const execution = { resolve: () => null };
-const state = (receiver: SemanticSnapshotReceiver) => receiver['core'].store.readLatest(receiver.appId);
-function readyId(receiver: SemanticSnapshotReceiver) {
-    const result = state(receiver);
-    if (result.status !== 'ready') throw new Error('Expected a ready snapshot');
-    return result.snapshot.id;
-}
-
-describe('Semantic snapshot acceptance', () => {
-    it('reports committed publication, unchanged data, degradation and recovery separately', () => {
-        const receiver = new SemanticSnapshotReceiver('app', 'instance');
-        expect(receiver.acceptPrepared(draft(1), 'authoritative', [{ name: 'File', multiplicity: 'single' }])).toMatchObject({ status: 'published', healthChanged: true });
-        const id = readyId(receiver);
-        expect(receiver.acceptPrepared(draft(2))).toMatchObject({ status: 'unchanged', healthChanged: false });
-        const failure = (seq: number) => ({ appId: 'app', instanceId: 'instance', producerSeq: seq, sourceEpoch: seq,
-            issue: { code: 'SNAPSHOT_SERIALIZATION_ERROR' as const, message: 'Capture failed' } });
-        expect(receiver.acceptPrepareFailure(failure(3))).toMatchObject({ status: 'rejected', healthChanged: true });
-        expect(state(receiver).status).toBe('degraded');
-        expect(receiver.acceptPrepareFailure(failure(4))).toMatchObject({ status: 'rejected', healthChanged: false });
-        expect(receiver.acceptPrepared({ ...draft(5), healthySince: 5 })).toMatchObject({ status: 'published', healthChanged: true });
-        expect(state(receiver)).toMatchObject({ status: 'ready', snapshot: { revision: 2, admissionSinceRevision: 2 } });
-        expect(readyId(receiver)).not.toBe(id);
-        expect(receiver.acceptPrepared({ ...draft(6, 'updated'), healthySince: 5 })).toMatchObject({ status: 'published', healthChanged: false });
-        receiver.close();
+describe('one Runtime receiver for complete frames', () => {
+    it('seals valid open declarations and recognizes subsequent app commits', () => {
+        const receiver = new SemanticSnapshotReceiver(appId, instanceId);
+        expect(receiver.accept(frame(1))).toMatchObject({ status: 'rejected', issue: { path: '$.viewTypes' } });
+        expect(receiver.accept(frame(1), declarations)).toMatchObject({ status: 'rejected', issue: { path: '$.viewTypes' } });
+        expect(receiver.accept(frame(2), declarations)).toMatchObject({ status: 'published', snapshot: { schemaVersion: 10 } });
+        expect(receiver.accept(frame(2))).toMatchObject({ status: 'unchanged' });
+        expect(receiver.accept(frame(3, 'next'), declarations)).toMatchObject({ status: 'rejected', issue: { path: '$.viewTypes' } });
+        expect(receiver.accept(frame(3, 'next'))).toMatchObject({ status: 'rejected', issue: { path: '$.viewTypes' } });
+        expect(receiver.accept(frame(4, 'next'))).toMatchObject({ status: 'published', snapshot: { revision: 2 } });
+        receiver.stop();
+        expect(receiver.accept(frame(5))).toMatchObject({ status: 'rejected', issue: { code: 'APP_STOPPED' } });
+        receiver.dispose();
     });
 
-    it('does not replace a valid source or emit a health change for foreign or stale input', () => {
-        const receiver = new SemanticSnapshotReceiver('app', 'instance');
-        receiver.acceptPrepared(draft(1), 'authoritative', [{ name: 'File', multiplicity: 'single' }]);const id = readyId(receiver);
-        expect(receiver.acceptPrepared({ ...draft(2), instanceId: 'other' })).toMatchObject({
-            status: 'rejected', issue: { code: 'APP_INSTANCE_MISMATCH' }, healthChanged: false });
-        expect(receiver.acceptPrepared(draft(1))).toMatchObject({
-            status: 'rejected', issue: { code: 'SNAPSHOT_SEQUENCE_STALE' }, healthChanged: false });
-        const getter = { get appId() { throw new Error('must not execute'); }, instanceId: 'instance' };
-        expect(receiver.acceptPrepared(getter)).toMatchObject({ status: 'rejected', healthChanged: false });
-        expect(state(receiver)).toMatchObject({ status: 'ready', snapshot: { id } });
-        receiver.close();
-        expect(receiver.acceptPrepared(draft(3))).toMatchObject({ status: 'rejected', issue: { code: 'APP_STOPPED' }, healthChanged: false });
-        expect(state(receiver).status).toBe('stopped');
+    it('rejects delayed older samples without degrading the accepted one', () => {
+        const receiver = new SemanticSnapshotReceiver(appId, instanceId);
+        const published = receiver.accept(frame(2, 'new'), declarations);
+        if (published.status !== 'published') throw new Error('Expected the initial publication');
+        expect(published.snapshot).not.toHaveProperty('producerSeq');
+        expect(published.snapshot).not.toHaveProperty('healthySince');
+        expect(receiver.accept(frame(1, 'old'))).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SEQUENCE_STALE' } });
+        expect(receiver.accept({ ...frame(1, 'old'), refs: null })).toMatchObject({
+            status: 'rejected', issue: { code: 'SNAPSHOT_SEQUENCE_STALE' },
+        });
+        const sampled = receiver.accept(frame(2, 'new'));
+        if (sampled.status !== 'unchanged') throw new Error('Expected the accepted publication to stay ready');
+        expect(sampled.snapshot).toBe(published.snapshot);
+        receiver.dispose();
     });
 
-    it('retains bounded rejection details and recovers only after a valid new capture', () => {
-        const receiver = new SemanticSnapshotReceiver('app', 'instance');
-        receiver.acceptPrepared(draft(1), 'authoritative', [{ name: 'File', multiplicity: 'single' }]);
-        expect(receiver.acceptPrepared({ ...draft(2), views: null })).toMatchObject({ status: 'rejected', healthChanged: true });
-        expect(state(receiver)).toMatchObject({ status: 'degraded', issue: { code: 'SNAPSHOT_INVALID' } });
-        expect(receiver.acceptPrepared(draft(1))).toMatchObject({ status: 'rejected', healthChanged: false });
-        expect(state(receiver).status).toBe('degraded');
-        expect(receiver.acceptPrepared(draft(3))).toMatchObject({ status: 'published', healthChanged: true, snapshot: { admissionSinceRevision: 2 } });
-        receiver.close();
-    });
-});
-
-describe('receiver-owned interaction lifetime', () => {
-    it('permanently stops interaction admission before first use', async () => {
-        const receiver = new SemanticSnapshotReceiver('app', 'instance');
-        receiver.acceptPrepared(draft(1), 'authoritative', [{ name: 'File', multiplicity: 'single' }]);
-        expect(receiver.getInteractionStats()).toBeNull();
-        await receiver.closeInteractions();
-        expect(receiver.getInteractionStats()).toBeNull();
-        expect(() => receiver.interaction(policy, { execution })).toThrow('unavailable');
-        await receiver.close();
+    it('requires a newer commit after different content arrives at an accepted epoch', () => {
+        const receiver = new SemanticSnapshotReceiver(appId, instanceId);
+        expect(receiver.accept(frame(1, 'original'), declarations).status).toBe('published');
+        const fault = receiver.accept(frame(1, 'changed'));
+        expect(fault).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' } });
+        expect(receiver.accept(frame(1, 'original'))).toMatchObject(fault);
+        expect(receiver.accept(frame(2, 'changed'))).toMatchObject({ status: 'published', snapshot: { revision: 2 } });
+        receiver.dispose();
     });
 
-    it('shares one interaction and permits one prepared observation alongside the current one', async () => {
-        const receiver = new SemanticSnapshotReceiver('app', 'instance', () => 0);
-        receiver.acceptPrepared(draft(1), 'authoritative', [{ name: 'File', multiplicity: 'single' }]);
-        const interaction = receiver.interaction(policy, { execution });
-        expect(receiver.interaction(policy, { execution })).toBe(interaction);
-        const first = await interaction.observe();
-        expect(first.status).toBe('observed');
-        if (first.status !== 'observed') throw Error(first.issue.code);
-        expect((await interaction.observe()).status).toBe('rejected');
-        expect(interaction.adoptObservation(first.observation.observationId)).toEqual({ status: 'adopted' });
-        const next = await interaction.observe();
-        expect(next.status).toBe('observed');
-        expect((await interaction.observe()).status).toBe('rejected');
-        await receiver.close();
-        expect(receiver.getInteractionStats()).toMatchObject({ closed: true, });
+    it('rejects an accessor epoch without executing it or treating it as a stale authenticated frame', () => {
+        const receiver = new SemanticSnapshotReceiver(appId, instanceId);
+        expect(receiver.accept(frame(2), declarations).status).toBe('published');
+        let read = false;
+        const malformed = Object.defineProperty(frame(1), 'sourceEpoch', { get: () => { read = true; return 1; } });
+        const fault = receiver.accept(malformed);
+        expect(fault).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SERIALIZATION_ERROR' } });
+        expect(read).toBe(false);
+        expect(receiver.accept(frame(2))).toMatchObject(fault);
+        expect(receiver.accept(frame(3)).status).toBe('published');
+        receiver.dispose();
     });
 
-    it('uses the injected clock without expiring the current observation', async () => {
-        let time = 0;
-        const receiver = new SemanticSnapshotReceiver('app', 'instance', () => time);
-        receiver.acceptPrepared(draft(1), 'authoritative', [{ name: 'File', multiplicity: 'single' }]);
-        const core = (receiver as any).core, id = readyId(receiver)!;
-        const interaction = receiver.interaction(policy, { execution });
-        const first = await interaction.observe();
-        if (first.status !== 'observed') throw Error(first.issue.code);
-        expect(interaction.adoptObservation(first.observation.observationId)).toEqual({ status: 'adopted' });
-        time = 60001;
-        expect(core.store.inspect().activeHolds).toBe(1);
-        receiver.acceptPrepared(draft(2, 'new current'));
-        const second = await interaction.observe();
-        if (second.status !== 'observed') throw Error(second.issue.code);
-        time = 660002;
-        const retained = core.store.acquire(id);
-        expect(retained.status).toBe('acquired'); retained.hold.release();
-        interaction.releaseObservation(first.observation.observationId);
-        interaction.releaseObservation(second.observation.observationId);
-        expect(core.store.acquire(id).status).toBe('rejected');
-        expect((await interaction.observe()).status).toBe('observed');
-        await receiver.close();
-        expect(receiver.getInteractionStats()?.observations.observationSlots).toBe(0);
+    it('derives static body from the declaration and rejects a second source of static content', () => {
+        const receiver = new SemanticSnapshotReceiver(appId, instanceId);
+        const guide = { id: 'guide', type: 'Guide', viewInstanceId: 'm:1' };
+        const first = { sourceEpoch: 1, views: [guide], refs: [] };
+        expect(receiver.accept(first, [{ name: 'Guide', id: 'guide', staticText: '' }])).toMatchObject({
+            status: 'published', snapshot: { views: [{ ...guide, body: '', static: true, toolIds: [], canClose: false }] },
+        });
+        expect(receiver.accept({ ...first, views: [{ ...guide, body: '' }] })).toMatchObject({ status: 'rejected' });
+        expect(receiver.accept({ ...first, sourceEpoch: 2, views: [{ ...guide, viewInstanceId: 'm:2' }] })).toMatchObject({
+            status: 'published', snapshot: { views: [{ ...guide, viewInstanceId: 'm:2', body: '' }] },
+        });
+        receiver.dispose();
     });
 
-    it.each([-1, NaN, 9])('fails closed with invalid injected clock %s and still cleans up', async timeAfter => {
-        let time = 10;
-        const receiver = new SemanticSnapshotReceiver('app', 'instance', () => time);
-        receiver.acceptPrepared(draft(1), 'authoritative', [{ name: 'File', multiplicity: 'single' }]);
-        const interaction = receiver.interaction(policy, { execution });
-        const first = await interaction.observe();
-        expect(first.status).toBe('observed');
-        time = timeAfter;
-        expect(await interaction.observe()).toMatchObject({ status: 'rejected', issue: { code: 'OBSERVATION_INTERNAL_ERROR' } });
-        expect(await interaction.invoke({ invocationId: 'bad', observationId: 'bad', toolId: 'bad', input: {} }))
-            .toMatchObject({ kind: 'refused', code: 'OBSERVATION_INTERNAL_ERROR' });
-        await receiver.close();
-        expect(receiver.getInteractionStats()).toMatchObject({ closed: true, });
-        expect(state(receiver).status).toBe('stopped');
+    it('enforces the same 8 MiB logical boundary when resampling and after source epoch digit changes', () => {
+        const receiver = new SemanticSnapshotReceiver(appId, instanceId);
+        expect(receiver.accept(frame(1), declarations).status).toBe('published');
+        const { tools, ...view } = frame(1).views[0];
+        const overhead = Buffer.byteLength(JSON.stringify({
+            schemaVersion: 10, appId, instanceId, views: [{ ...view, toolIds: tools }], refs: {}, tools: {},
+        }));
+        const body = 'x'.repeat(8 * 1024 * 1024 - overhead);
+        expect(receiver.accept(frame(2, body.slice(1))).status).toBe('published');
+        expect(receiver.accept(frame(3, body)).status).toBe('published');
+        for (let count = 0; count < 10; count++)
+            expect(receiver.accept(frame(3, body)).status).toBe('unchanged');
+        expect(receiver.accept(frame(10, body)).status).toBe('unchanged');
+        expect(receiver.accept(frame(11, body + 'x'))).toMatchObject({
+            status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' },
+        });
+        receiver.dispose();
     });
-});
-
-it('seals only the first actually accepted declaration, even without Tools', async()=>{
-    const rx=new SemanticSnapshotReceiver('app','instance');
-    const types=[{name:'File',multiplicity:'single' as const}];
-    const old=draft(1);
-    expect(rx.acceptPrepared(old,'candidate')).toMatchObject({status:'rejected',issue:{code:'SNAPSHOT_INVALID',path:'$.viewTypes'}});
-    expect(rx.acceptPrepared(old,'candidate',[...types,...types])).toMatchObject({status:'rejected',issue:{code:'SNAPSHOT_INVALID',path:'$.viewTypes[1].name'}});
-    expect(rx.acceptPrepared(old,'candidate',[{name:'Other',multiplicity:'single'}])).toMatchObject({status:'rejected',issue:{code:'SNAPSHOT_INVALID',path:'$.views[0].type'}});
-    expect(state(rx).status).toBe('unready');
-    expect(rx.acceptPrepared(old,'candidate',types)).toMatchObject({status:'published'});
-    const id=readyId(rx);
-    expect(rx.acceptPrepared(draft(2),'candidate',types)).toMatchObject({status:'rejected',issue:{code:'SNAPSHOT_INVALID',path:'$.viewTypes'}});
-    const double={...draft(2),views:[...old.views,{...old.views[0],id:'other',viewInstanceId:'m:2'}]};
-    expect(rx.acceptPrepared(double,'candidate')).toMatchObject({status:'rejected',issue:{code:'SNAPSHOT_INVALID'}});
-    expect(readyId(rx)).toBe(id);
-    expect(rx.acceptPrepared({...draft(2),views:[]},'candidate')).toMatchObject({status:'published'});
-    expect(rx.acceptPrepared({...draft(3),views:[{...old.views[0],type:'Other'}]},'candidate')).toMatchObject({status:'rejected',issue:{code:'SNAPSHOT_INVALID',path:'$.views[0].type'}});
-    await rx.close();
 });

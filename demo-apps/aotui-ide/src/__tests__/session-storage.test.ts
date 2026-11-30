@@ -5,6 +5,7 @@ import path from 'node:path';
 import { IDESession } from '../core/ide-session.js';
 import { IDESessionStore } from '../core/ide-session-store.js';
 import { withLocks } from '../core/observed-file-actions.js';
+import { IDEError } from '../core/ide-errors.js';
 
 describe('IDE self-managed session storage', () => {
     let working: string;
@@ -16,6 +17,32 @@ describe('IDE self-managed session storage', () => {
     afterEach(async () => {
         jest.restoreAllMocks();
         await fs.rm(working, { recursive: true, force: true });
+    });
+
+    it('keeps loaded files and the saved session when publication rejects a close', async () => {
+        const file = path.join(working, 'open.txt');
+        await fs.writeFile(file, 'loaded');
+        const sessionPath = path.join(working, 'state', 'session.json');
+        let rejectClose = false;
+        const session = new IDESession({
+            sessionKey: 'rejected-close', sessionPath, historyPath: path.join(working, 'state', 'history.json'),
+            projectPath: working,
+        }, () => {
+            if (rejectClose) throw new IDEError('SNAPSHOT_CAPACITY');
+        });
+        try {
+            await session.start();
+            expect((await session.invoke('multi_open_file', { filePaths: [file] })).success).toBe(true);
+            rejectClose = true;
+            expect(await session.invoke('multi_close_file', { filePaths: [file] })).toMatchObject({
+                success: false, error: { code: 'SNAPSHOT_CAPACITY' },
+            });
+            expect(session.files.has(file)).toBe(true);
+            await session.sessionStore.flush();
+            expect(JSON.parse(await fs.readFile(sessionPath, 'utf8')).activeFiles).toEqual([file]);
+        } finally {
+            await session.close();
+        }
     });
 
     it('restores workspaceFolders, activeFiles, and expandedDirs on restart, and preserves explicit empty arrays', async () => {

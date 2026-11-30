@@ -3,7 +3,7 @@
 
 ## Build an AOTUI App
 
-Build the counter in the [SDK README](sdk/README.md) and run it through a real Worker using the [Runtime README](runtime/README.md). For Agent authors working in this repository, see the [App Builder skill](.agents/skills/aotui-app-builder/SKILL.md).
+Build the Notes App and run it through a real Worker. For Agent authors working in this repository, the App Builder skill also covers shared tools and typed Refs. [SDK README](sdk/README.md) · [Runtime README](runtime/README.md) · [App Builder skill](.agents/skills/aotui-app-builder/SKILL.md)
 
 > Experimental project. This repository is for research, prototyping, and internal exploration. It is not production-ready and should not be used as-is in production environments.
 
@@ -19,7 +19,7 @@ Once the primary actor is an LLM-driven agent rather than a person, the central 
 
 `AgentOrientedTUI` is an interface and runtime model for agent-facing software.
 
-Its goal is to let an agent work against runtime-managed state: persistent `View`s, stable references to domain objects, and actions that remain aligned with the current world.
+Its goal is to let an agent work with App-managed pages. Views show the latest committed state, Refs select data from a snapshot, and each Turn binds the actions the agent can take to the information it actually received.
 
 In short:
 
@@ -107,7 +107,7 @@ In `AgentOrientedTUI`, `Read File` can mean something different:
 At `t1`, the runtime can add the file view as a User Message.
 
 ```xml
-<view view_id="file_index" view_type="FileDetail" app_id="system_ide" app_name="system_ide">
+<view view_id="FileDetail_2" view_type="FileDetail" app_id="system_ide" app_name="system_ide">
   path: src/index.ts
   language: typescript
   dirty: false
@@ -118,7 +118,7 @@ At `t1`, the runtime can add the file view as a User Message.
 </view>
 ```
 
-The View presents the current file state. The native `Tools` list separately provides available operations such as `system_ide-edit_file` and their parameter schemas.
+The View presents the current file state. The native `Tools` list provides the available operations and their parameter schemas. Each App Tool name includes the App ID, ViewType, and Tool name.
 
 That also means it does not have to expose a whole-file snapshot every time. Depending on the task, a file-facing view can be line-addressable, slice-based, diff-aware, or oriented around partial edits rather than full-file replacement.
 
@@ -206,25 +206,25 @@ Without references, an agent may know what exists in the application while still
 
 ### 3. Tool
 
-The agent uses `messaging-open_chat` from the current `Tools` list and passes the selected contact. ContactList is a single ViewType, so the tool already has one receiving page.
+The agent uses `messaging-ContactList-open_chat` from the current `Tools` list and passes the selected contact. ContactList is a single ViewType, so the tool already has one receiving page.
 
 ```json
 {
-  "tool": "messaging-open_chat",
+  "tool": "messaging-ContactList-open_chat",
   "arguments": {
     "contact": "$ref.messaging.contacts.contacts[2]"
   }
 }
 ```
 
-The runtime resolves the contact Ref from the observation bound to the call. The app opens that conversation, and the tool returns a receipt.
+Core resolves the contact Ref from the original Snapshot adopted in this Turn. The App opens that conversation, and the tool returns a receipt.
 
 ### 4. State Update
 
 After that transition, the runtime can expose a new current view:
 
 ```xml
-<view view_id="chat_jy" view_type="ChatDetail" app_id="messaging" app_name="messaging">
+<view view_id="ChatDetail_2" view_type="ChatDetail" app_id="messaging" app_name="messaging">
   ## Chat with JY Chen
 
   - [Current conversation](protected current_chat: Chat)
@@ -235,9 +235,9 @@ The `Tools` list now offers the send tool. ChatDetail can have multiple open pag
 
 ```json
 {
-  "tool": "messaging-send_message",
+  "tool": "messaging-ChatDetail-send_message",
   "arguments": {
-    "view_id": "chat_jy",
+    "view_id": "ChatDetail_2",
     "message": "Hi"
   }
 }
@@ -262,9 +262,9 @@ This is not just a thin wrapper over tool calls. It is a different way of organi
 
 The runtime and the app each own part of the interaction contract.
 
-- The runtime resolves Refs from the original observation in the adopted turn and checks that the source and receiver still qualify. Adopting the next turn revokes the old turn's ability to make new calls or resolve Refs.
-- Tools declare the business types they accept, and the runtime validates the resolved values.
-- The runtime updates or revokes the projection based on the app's committed state.
+- The App commits its complete projection. Runtime samples that data and the corresponding execution bindings together.
+- The Host adopts the exact pages, Tools, Refs, and close actions selected for its request. A successful adoption retires the previous Turn for new calls and Ref reads.
+- Core resolves Refs from the adopted Snapshot within its original grants, even if a source page has since closed. Dispatch requires authorization and checks that the receiving View is still the original opening. Core also validates resolved values against the declared Tool schema.
 - The app checks for conflicting external or concurrent changes and reports how to recover.
 - The Host budgets the complete model request, including Views, Tools, conversation history, and reserved output. Apps choose what to show on each page and can offer pagination.
 
@@ -286,7 +286,7 @@ A state-driven interface also has two practical consequences.
 
 First, agent work can be triggered by more than user prompts alone: file changes, diagnostics, task transitions, and external events can all become meaningful inputs.
 
-Second, this model does not require abandoning the web stack. HTML, JS, JSX, component state, and event systems can remain the developer-facing layer, while agent-facing views become the runtime projection of that layer.
+Second, an App can share its business services with a GUI or another interface. The TypeScript SDK exposes the Agent's working pages as Markdown, Refs, and Tools.
 
 ## One Immediate Constraint
 
@@ -302,7 +302,7 @@ That tension does not invalidate the interface model, but it does impose a real 
 
 ### Concurrent and External Mutation
 
-A maintained view is only useful if it stays trustworthy. When files, tasks, or application objects change outside the agent's immediate action loop, the application owns refresh and business conflict recovery. The runtime keeps observations and calls bound to their source.
+A maintained view is only useful if it stays trustworthy. When files, tasks, or application objects change outside the agent's immediate action loop, the application owns refresh and business conflict recovery. Runtime keeps each sample and call bound to its original source.
 
 If agent-oriented interfaces are going to mature into infrastructure rather than remain a design idea, they will have to confront these constraints directly.
 

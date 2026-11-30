@@ -1,198 +1,60 @@
-import type { AppLifecycleAck } from '../../adapters/app-lifecycle-protocol.js';
-import type { AppCleanupReport } from '../runtime/app-lifecycle.interface.js';
-/**
- * Worker Protocol - Message Definitions
- * 
- * 定义主线程与 Worker 之间的 IPC 消息协议。
- * 这是 SDK Worker Runtime 和 Runtime AppWorkerHost 的统一契约。
- * 
- * ## 消息流向
- * 
- * - **MainToWorkerMessage**: 主线程 → Worker (请求)
- * - **WorkerToMainMessage**: Worker → 主线程 (响应/推送)
- * 
- * ## 设计原则
- * 
- * 1. 所有消息都有 `type` 字段用于区分
- * 2. 请求消息都有 `requestId` 用于匹配响应
- * 3. Worker 可以主动推送 Semantic Snapshot 发布结果
- * 
- */
+import type { MessagePort } from 'node:worker_threads';
+import { checkWireJson, isInstanceName } from '@aotui/core';
+import { TOOL_REQUEST_LIMITS } from '@aotui/core/producer';
+import { exact, EXECUTION_MESSAGE_LIMITS, invocationObject, text } from '../../adapters/worker-message-capture.js';
+import type { AppExecutionLaunch, AppExecutionRequest, ExecutionReply, ExecutionUpdate } from '../runtime/execution-backend.js';
+import { WORKER_PROTOCOL } from './types.js';
 
-import type { WORKER_PROTOCOL, RequestID, AppID, DesktopID } from './types.js';
-import type { AppLaunchConfig } from '@aotui/core';
-import type { JsonValue, ViewToolReceiver } from '@aotui/core';
-import type { SnapshotDraftEnvelope, SnapshotPrepareIssue } from '@aotui/core/producer';
-import type { ProjectionLimits } from '@aotui/core';
-import type { UpdateSignal } from '../core/signals.js';
+type WorkerIdentity = Pick<AppExecutionLaunch, 'appId' | 'instanceId'>;
 
-// ============================================================================
-// Main → Worker Messages
-// ============================================================================
+export type WorkerBoot = WorkerIdentity & { readonly port: MessagePort };
+export type MainToWorkerMessage = (AppExecutionRequest & WorkerIdentity) & (
+    | Readonly<{ kind: 'initialize'; protocol: string; modulePath: string }> &
+        Pick<AppExecutionLaunch, 'desktopId' | 'name' | 'config' | 'toolsEnabled'>
+    | Readonly<{ kind: Exclude<AppExecutionRequest['kind'], 'initialize'> }>
+);
+export type WorkerToMainMessage = Exclude<ExecutionReply, { status: 'ready' }> | ExecutionUpdate |
+    (Extract<ExecutionReply, { status: 'ready' }> & Readonly<{ protocol: typeof WORKER_PROTOCOL }>);
 
+const header = ['kind', 'id', 'appId', 'instanceId'];
 
-/**
- * App 初始化消息
- */
-export interface InitMessage {
-    type: 'INIT';
-    appLifecycle: AppLifecycleAck;
-    projectionLimits: ProjectionLimits;
-    requestId: RequestID;
-    appId: AppID;
-    desktopId: DesktopID;
-    /** App 模块路径 (动态 import) */
-    appModulePath: string;
-    /** Canonical registered name, never an alias or an App execution identity. */
-    appName?: string;
-    /** 应用启动配置 (Configuration Injection) */
-    config?: AppLaunchConfig;
-    /** Host-assigned identity of this App execution. */
-    appInstanceId: string;
-    protocol: typeof WORKER_PROTOCOL;
-    toolsEnabled: boolean;
+/** Validate the private envelope before interpreting input or initializing App code. */
+export function captureWorkerRequest(input: unknown): MainToWorkerMessage | undefined {
+    try {
+        if (!invocationObject(input)) return;
+        const kind = Object.getOwnPropertyDescriptor(input, 'kind')?.value;
+        // The MessagePort already detached the received data from its sender.
+        checkWireJson(input, kind === 'invoke' ? TOOL_REQUEST_LIMITS : EXECUTION_MESSAGE_LIMITS, true);
+        const message = input;
+        if (!text(message.id) || !isInstanceName(message.appId) || !text(message.instanceId)) return;
+        switch (message.kind) {
+            case 'initialize':
+                if (!exact(message, [...header, 'protocol', 'desktopId', 'modulePath', 'name', 'toolsEnabled'], ['config']) ||
+                    !text(message.protocol) || !text(message.desktopId) || !text(message.modulePath) || !text(message.name) ||
+                    typeof message.toolsEnabled !== 'boolean' ||
+                    (Object.hasOwn(message, 'config') && !invocationObject(message.config))) return;
+                break;
+            case 'open':
+            case 'stop':
+            case 'close':
+            case 'releaseSample':
+                if (!exact(message, header)) return;
+                break;
+            case 'observe':
+                if (!exact(message, [...header, 'retain']) || typeof message.retain !== 'boolean') return;
+                break;
+            case 'invoke': {
+                if (!text(message.sampleId) || !isInstanceName(message.viewId)) return;
+                const invocation = [...header, 'sampleId', 'viewId', 'operation'];
+                if (message.operation === 'tool') {
+                    if (!exact(message, [...invocation, 'tool', 'input']) || !invocationObject(message.input) ||
+                        !invocationObject(message.tool) || !exact(message.tool, ['viewType', 'name']) ||
+                        !text(message.tool.viewType) || !text(message.tool.name)) return;
+                } else if (message.operation !== 'closeView' || !exact(message, invocation)) return;
+                break;
+            }
+            default: return;
+        }
+        return message as unknown as MainToWorkerMessage;
+    } catch { /* The IPC decoder rejects malformed or oversized JSON. */ }
 }
-
-/**
- * App 生命周期消息
- */
-export interface AppLifecycleMessage {
-    type: 'APP_STOP' | 'APP_OPEN' | 'APP_CLOSE';
-    requestId: RequestID;
-}
-
-import type { LocalRefUse, ToolRoute, ViewToolInvocationTerminal } from '@aotui/core';
-export type { ViewToolInvocationTerminal } from '@aotui/core';
-
-/** The qualified receiver and Ref provenance are distinct from business parameters. */
-export type ViewToolInvokeMessage = Readonly<{
-    type: 'VIEW_TOOL_INVOKE'; requestId: RequestID; appId: AppID; instanceId: string; sampleId: RequestID;
-    tool: ToolRoute;
-    receiver: ViewToolReceiver;
-    effectiveArgs: Readonly<Record<string, JsonValue>>;
-    localRefs: readonly LocalRefUse[];
-}>;
-export type ViewCloseMessage = Readonly<{
-    type: 'VIEW_CLOSE'; requestId: RequestID; appId: AppID; instanceId: string; sampleId: RequestID;
-    viewId: string; viewInstanceId: string; closeActivationId: string;
-}>;
-export type ViewToolInvokeResponse = Readonly<{
-    type: 'VIEW_TOOL_INVOKE_RESPONSE'; requestId: RequestID; appId: AppID; instanceId: string;
-    success: true;
-    terminal: ViewToolInvocationTerminal | Readonly<{ phase: 'finished-unknown' }>;
-}>;
-
-/**
- * 主线程 → Worker 消息联合类型
- */
-export type MainToWorkerMessage =
-    | Readonly<{ type: 'FLUSH_PROJECTION'; requestId: RequestID; retain: true; known?: never }>
-    | Readonly<{ type: 'FLUSH_PROJECTION'; requestId: RequestID; retain: false; known?: SnapshotDraftEnvelope }>
-    | Readonly<{ type: 'RELEASE_PROJECTION'; requestId: RequestID }>
-    | ViewToolInvokeMessage
-    | ViewCloseMessage
-    | InitMessage
-    | AppLifecycleMessage;
-
-// ============================================================================
-// Worker → Main Messages
-// ============================================================================
-
-/** Developer-only installation details, never part of ToolResult or close summaries. */
-export interface WorkerInitializationDiagnostic {
-    readonly phase: 'INIT' | 'OPEN';
-    readonly name: string;
-    readonly message: string;
-    readonly code?: string;
-    readonly path?: string;
-    readonly stack?: string;
-    readonly truncated?: true;
-}
-
-export interface WorkerError {
-    code: string;
-    message: string;
-    diagnostic?: WorkerInitializationDiagnostic;
-}
-
-/**
- * 响应消息基类
- */
-export interface ResponseBase {
-    requestId: RequestID;
-    success: boolean;
-}
-
-/**
- * 初始化完成响应
- */
-export interface InitResponse extends ResponseBase {
-    type: 'INIT_RESPONSE';
-    appLifecycle: AppLifecycleAck;
-    projectionLimits: ProjectionLimits;
-    protocol: typeof WORKER_PROTOCOL;
-    toolsEnabled: boolean;
-    appInstanceId: string;
-}
-
-/**
- * 生命周期完成响应
- */
-export interface LifecycleResponse extends ResponseBase {
-    type: 'LIFECYCLE_RESPONSE';
-    publication?: SnapshotDraftEnvelope;
-    appCleanup?: AppCleanupReport;
-    error?: WorkerError;
-}
-
-/**
- * 错误响应
- */
-export interface ErrorResponse extends ResponseBase {
-    type: 'ERROR_RESPONSE';
-    success: false;
-    /** Only set by the actual internal factory compatibility check. */
-    protocolRejection?: 'factory.toolAuthoringProtocol' | 'factory.appLifecycleSupport';
-    error: WorkerError;
-}
-
-/**
- * Semantic publication: a prepared, versioned App Snapshot Draft from a Worker Producer.
- * Wire data is untrusted until the Runtime Core validator accepts it.
- * No handler functions or live Ref objects are part of this contract.
- */
-export interface SnapshotPreparedPush {
-    type: 'SNAPSHOT_PREPARED';
-    requestId?: RequestID;
-    viewTypes?: readonly import('@aotui/core/producer').MinimalViewType[];
-    draft: unknown;
-}
-
-/** Worker could not prepare or transport a Semantic Draft. */
-export interface SnapshotPrepareFailedPush {
-    type: 'SNAPSHOT_PREPARE_FAILED';
-    requestId?: RequestID;
-    appId: AppID;
-    instanceId: string;
-    producerSeq: number;
-    sourceEpoch: number;
-    error: SnapshotPrepareIssue;
-}
-
-export type AppEventMessage = Readonly<{ type: 'APP_EVENT'; appId: AppID; instanceId: string;
-    reason: Extract<UpdateSignal['reason'], 'view_updated' | 'projection_recovered' | 'attention_requested'> }>;
-
-export type ProjectionCurrentMessage = SnapshotDraftEnvelope & Readonly<{ type: 'PROJECTION_CURRENT'; requestId: RequestID }>;
-
-/**
- * Worker → 主线程消息联合类型
- */
-export type WorkerToMainMessage =
-    | ViewToolInvokeResponse
-    | InitResponse
-    | LifecycleResponse
-    | ErrorResponse
-    | SnapshotPreparedPush
-    | SnapshotPrepareFailedPush
-    | ProjectionCurrentMessage
-    | AppEventMessage;

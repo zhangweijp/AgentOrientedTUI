@@ -30,7 +30,7 @@ async function main() {
     return new Map();
   };
 
-  const createFile = session.createWorkspaceFile('/work', 'new.txt', 'body');
+  const createFile = session.createWorkspaceFile({ path: '/work', identity: 'root' }, 'new.txt', 'body');
   await refreshEntered.promise;
   let closeFinished = false;
   const closing = session.close().then(() => { closeFinished = true; });

@@ -91,8 +91,8 @@ function validateRuntimeConfig(config: RuntimeConfig): void {
         errors.push('[worker.timeoutMs] worker.timeoutMs must be a safe integer between 1000ms and 300000ms');
     }
     if (worker.maxWorkers !== Number.POSITIVE_INFINITY &&
-        (!Number.isSafeInteger(worker.maxWorkers) || worker.maxWorkers < 1 || worker.maxWorkers > 100)) {
-        errors.push('[worker.maxWorkers] worker.maxWorkers must be positive Infinity or a safe integer between 1 and 100');
+        (!Number.isSafeInteger(worker.maxWorkers) || worker.maxWorkers < 1)) {
+        errors.push('[worker.maxWorkers] worker.maxWorkers must be positive Infinity or a positive safe integer');
     }
     if (!(typeof logger.maxSystemLogs === 'number' && logger.maxSystemLogs >= 10 && logger.maxSystemLogs <= 10_000)) {
         errors.push('[logger.maxSystemLogs] logger.maxSystemLogs must be a number between 10 and 10000');

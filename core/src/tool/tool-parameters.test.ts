@@ -225,13 +225,14 @@ describe('W07-B1 ordinary parameter contract', () => {
   it('P08 preserves open extras and handles dangerous own keys safely', () => {
     const params = JSON.parse('{"__proto__":{"type":"string"},"constructor":{"type":"number"},"toString":{"type":"boolean"}}');
     const input = JSON.parse('{"__proto__":"safe","constructor":0,"toString":false,"unknown":{"nested":[null,"value"]}}');
-    const c = compile(params);
+    const c = compile(params, { additionalProperties: true });
     const result = c.validateResolvedInput(input);
     expect(json(result)).toEqual({ ok: true, value: input });
     if (result.ok) expect(result.value).not.toBe(input);
     expect(Object.getPrototypeOf(input)).toBe(Object.prototype);
     const closed = compile(params, { additionalProperties: false });
     expect(closed.validateResolvedInput(input).ok).toBe(false);
+    expect(compile(params).validateResolvedInput(input).ok).toBe(false);
     delete input.unknown;
     expect(closed.validateResolvedInput(input).ok).toBe(true);
     expect(({} as any).polluted).toBeUndefined();
@@ -265,7 +266,8 @@ describe('W07-B1 ordinary parameter contract', () => {
     const b = compile({ a: { type: 'string' }, z: { type: 'number' } }, { required: ['z', 'a'] });
     expect(JSON.stringify(a.schema)).toBe(JSON.stringify(b.schema));
     const original = compile({ x: { type: 'string' } });
-    expect(compile({ x: { type: 'string' } }, { additionalProperties: false }).schema).not.toEqual(original.schema);
+    expect(compile({ x: { type: 'string' } }, { additionalProperties: false }).schema).toEqual(original.schema);
+    expect(compile({ x: { type: 'string' } }, { additionalProperties: true }).schema).not.toEqual(original.schema);
     const rootDesc = compile({ x: { type: 'string' } }, { description: 'root' });
     expect(rootDesc.schema.description).toBe('root');
   });
@@ -287,7 +289,7 @@ describe('W07-B1 ordinary parameter contract', () => {
   });
   it('checks an already owned argument without allocating a second tree', () => {
     const input = Object.freeze({ nested: Object.freeze({ values: Object.freeze(['text', null]) }) });
-    const result = compile({}).validateResolvedInput(input);
+    const result = compile({ nested: { type: 'object' } }).validateResolvedInput(input);
     expect(result.ok).toBe(true);
     if (result.ok) expect(result.value).toBe(input);
   });
@@ -430,7 +432,7 @@ describe('Shared JSON Schema 2020-12 contract vectors', () => {
         expect(compiled.validateResolvedInput(vector.preserveExact)).toEqual({ ok: true, value: vector.preserveExact });
       }
       if (vector.coreExtraOk !== undefined) {
-        expect(compiled.schema.additionalProperties).toBe(true);
+        expect(compiled.schema.additionalProperties).toBe(vector.coreExtraOk);
         expect(compiled.validateResolvedInput({ a: 'ok', extra: 1 }).ok).toBe(vector.coreExtraOk);
       }
     },

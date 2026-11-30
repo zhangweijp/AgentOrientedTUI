@@ -2,8 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { createSnapshotCore } from './store.js';
 import { validatePreparedSnapshot } from './validate-snapshot.js';
 import { canonicalJson } from './json.js';
-import { DEFAULT_SNAPSHOT_LIMITS, VIEW_METADATA_BYTES } from './snapshot-support.js';
+import { DEFAULT_SNAPSHOT_LIMITS } from './snapshot-support.js';
 import { compileToolParameters } from '../tool/tool-parameters.js';
+import { SNAPSHOT_SCHEMA_VERSION } from './types.js';
 
 const text = '中文😀\n"\\\ud800';
 const refId = '["view","m:1","ref"]';
@@ -13,30 +14,28 @@ if (!empty.ok) throw new Error('Fixture Tool schema must compile');
 const emptySchema = empty.contract.schema;
 const expected = {
     canonicalContent: canonicalJson({
-        healthySince: 1, schemaVersion: 9,
-        views: [{ toolBindings: [{ toolId, activationId: 'a:1' }], id: 'view', viewInstanceId: 'm:1', type: 'Type', name: 'View', region: 'dynamic',
-            content: { format: 'markdown-v1', value: text } }],
-        refs: { [refId]: { continuity: [1,1,0] as const,  valueSchema: { type: 'object' }, scope: 'protected', id: 'ref', ownerViewId: 'view', ownerViewInstanceId: 'm:1', refType: 'Value',
+        schemaVersion: 10,
+        views: [{ toolIds: [toolId], canClose: false, id: 'view', viewInstanceId: 'm:1', type: 'Type', name: 'View', body: text }],
+        refs: { [refId]: { valueSchema: { type: 'object' }, scope: 'protected', id: 'ref', ownerViewId: 'view', ownerViewInstanceId: 'm:1', refType: 'Value',
             target: { kind: 'snapshot-value', payload: { text } } } },
-        tools: { [toolId]: { multiplicity: 'multiple', id: toolId, name: 'read', viewType: 'Type',  description: 'Read value',
+        tools: { [toolId]: { multiplicity: 'single', id: toolId, name: 'read', viewType: 'Type',  description: 'Read value',
             inputSchema: emptySchema } },
     } as any),
-    contentDigest: 'fnv1a64:cc41b47accab3c99',
-    bytes: 884,
-    emptyCanonicalContent: '{"healthySince":1,"refs":{},"schemaVersion":9,"tools":{},"views":[]}',
-    emptyContentDigest: 'fnv1a64:ac6e779965e070ac',
-    emptyBytes: 153,
+    contentDigest: 'fnv1a64:e68c315f1778c9d8',
+    bytes: 755,
+    emptyCanonicalContent: '{"refs":{},"schemaVersion":10,"tools":{},"views":[]}',
+    emptyContentDigest: 'fnv1a64:05d5af8388735502',
+    emptyBytes: 121,
 };
 
 function fixture() {
-    return { healthySince: 1,
-        schemaVersion: 9 as const, appId: 'app', instanceId: 'instance',
-        producerSeq: 1, sourceEpoch: 1, capturedAt: 1,
-        views: [{ toolBindings: [{ toolId, activationId: 'a:1' }], id: 'view', viewInstanceId: 'm:1', type: 'Type', name: 'View', region: 'dynamic',
-            content: { format: 'markdown-v1', value: text } }],
-        refs: { [refId]: { continuity: [1,1,0] as const,  valueSchema: { type: 'object' }, scope: 'protected', id: 'ref', ownerViewId: 'view', ownerViewInstanceId: 'm:1', refType: 'Value',
+    return {
+        schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId: 'app', instanceId: 'instance',
+        sourceEpoch: 1, capturedAt: 1,
+        views: [{ toolIds: [toolId], canClose: false, id: 'view', viewInstanceId: 'm:1', type: 'Type', name: 'View', body: text }],
+        refs: { [refId]: { valueSchema: { type: 'object' }, scope: 'protected', id: 'ref', ownerViewId: 'view', ownerViewInstanceId: 'm:1', refType: 'Value',
             target: { kind: 'snapshot-value', payload: { text } } } },
-        tools: { [toolId]: { multiplicity: 'multiple', id: toolId, name: 'read', viewType: 'Type',  description: 'Read value',
+        tools: { [toolId]: { multiplicity: 'single', id: toolId, name: 'read', viewType: 'Type',  description: 'Read value',
             inputSchema: emptySchema } },
     };
 }
@@ -45,6 +44,10 @@ function boundaryFixture() {
     const input = fixture();
     input.refs[refId]!.target.payload.text = 'x'.repeat(20_000);
     return input;
+}
+function logicalBytes(value: object): number {
+    const { sourceEpoch, capturedAt, ...data } = value as Record<string, unknown>;
+    return canonicalBytes(data);
 }
 function canonicalBytes(value: unknown): number {
     return new TextEncoder().encode(canonicalJson(value as any)).byteLength;
@@ -78,7 +81,7 @@ describe('Snapshot metadata boundary', () => {
         expect(Object.isFrozen(checked.value)).toBe(true);
         frozenData(checked.value.draft);
         expect(Object.isFrozen(input)).toBe(false);
-        input.views[0].content.value = 'changed';
+        input.views[0].body = 'changed';
         input.refs[refId].target.payload.text = 'changed';
         expect(checked.value.draft).toEqual(original);
     });
@@ -86,16 +89,16 @@ describe('Snapshot metadata boundary', () => {
     it('rejects accessors without calling the getter or freezing caller data', () => {
         const input = fixture();
         let calls = 0;
-        Object.defineProperty(input.views[0].content, 'value', {
+        Object.defineProperty(input.views[0], 'body', {
             enumerable: true, configurable: true, get() { calls++; return text; },
         });
         const checked = validatePreparedSnapshot(input);
         expect(checked.ok).toBe(false);
         if (checked.ok) throw new Error('Expected accessor rejection');
         expect(checked.issue.code).toBe('SNAPSHOT_SERIALIZATION_ERROR');
-        expect(checked.envelope).toEqual({ appId: 'app', instanceId: 'instance', producerSeq: 1, sourceEpoch: 1 });
+        expect(checked.envelope).toEqual({ appId: 'app', instanceId: 'instance', sourceEpoch: 1 });
         expect(calls).toBe(0);
-        expect(Object.isFrozen(input.views[0].content)).toBe(false);
+        expect(Object.isFrozen(input.views[0])).toBe(false);
     });
 
     it('keeps strict field rejection ahead of invalid identity', () => {
@@ -107,69 +110,67 @@ describe('Snapshot metadata boundary', () => {
         expect(Object.isFrozen(checked)).toBe(true);
     });
 
-    it('validates instance names and keeps the canonical View metadata byte limit', () => {
+    it('validates instance names without imposing a separate metadata quota', () => {
         const base = fixture();
-        const view = { ...base.views[0]!, id: '', name: 'Item', toolBindings: [] };
+        const view = { ...base.views[0]!, id: '', name: 'Item', toolIds: [] };
         const draft = (id: string) => ({ ...base, views: [{ ...view, id }], refs: {}, tools: {} });
         expect(validatePreparedSnapshot(draft('file-甲\n')).ok).toBe(false);
         expect(validatePreparedSnapshot(draft('1_file')).ok).toBe(true);
-        const { content: _content, toolBindings: _bindings, ...metadata } = view;
-        const id = 'x'.repeat(VIEW_METADATA_BYTES - canonicalBytes(metadata));
-        expect(validatePreparedSnapshot(draft(id)).ok).toBe(true);
-        expect(validatePreparedSnapshot(draft(id + 'x'))).toMatchObject({
-            ok: false, issue: { code: 'SNAPSHOT_SERIALIZATION_ERROR', path: '$.views[0]' },
+        const long = draft('x'.repeat(20_000));
+        expect(validatePreparedSnapshot(long).ok).toBe(true);
+        expect(validatePreparedSnapshot(long,{...DEFAULT_SNAPSHOT_LIMITS,maxSnapshotBytes:logicalBytes(long)-1})).toMatchObject({
+            ok:false,issue:{code:'SNAPSHOT_CAPACITY'},
         });
     });
 
     it.each([-1, 0, 1])('keeps the final byte boundary at the fixed size %+i', delta => {
         const input = boundaryFixture(), bytes = canonicalBytes(input);
-        const checked = validatePreparedSnapshot(input, { ...DEFAULT_SNAPSHOT_LIMITS, maxSnapshotBytes: bytes + delta });
+        const checked = validatePreparedSnapshot(input, { ...DEFAULT_SNAPSHOT_LIMITS, maxSnapshotBytes: logicalBytes(input) + delta });
         expect(checked.ok).toBe(delta >= 0);
         if (!checked.ok) expect(checked).toEqual({ ok: false, issue: {
-            code: 'SNAPSHOT_SERIALIZATION_ERROR', path: '$', message: 'Snapshot byte budget exceeded',
-        }, envelope: { appId: 'app', instanceId: 'instance', producerSeq: 1, sourceEpoch: 1 } });
+            code: 'SNAPSHOT_CAPACITY', path: expect.any(String), message: expect.stringContaining('byte'),
+        }, envelope: { appId: 'app', instanceId: 'instance', sourceEpoch: 1 } });
         else expect(checked.value.bytes).toBe(bytes);
     });
 
-    it('counts the escaped envelope and content at the exact UTF-8 frame boundary', () => {
+    it('counts actual retained bytes and enforces the logical UTF-8 frame boundary', () => {
         const input = boundaryFixture();
         input.appId = '1_app';
         input.instanceId = text + '\udc00';
-        input.producerSeq = Number.MAX_SAFE_INTEGER;
-        input.sourceEpoch = 1;
+        input.sourceEpoch = Number.MAX_SAFE_INTEGER;
         input.capturedAt = 12_345_678_901;
         input.refs[refId]!.target.payload.text = text.repeat(600);
-        input.views[0]!.toolBindings = [];
+        input.views[0]!.toolIds = [];
         const frame = { ...input, tools: {} };
         const bytes = canonicalBytes(frame);
-        expect(validatePreparedSnapshot(frame, { ...DEFAULT_SNAPSHOT_LIMITS, maxSnapshotBytes: bytes }))
+        expect(validatePreparedSnapshot(frame, { ...DEFAULT_SNAPSHOT_LIMITS, maxSnapshotBytes: logicalBytes(frame) }))
             .toMatchObject({ ok: true, value: { bytes } });
-        expect(validatePreparedSnapshot(frame, { ...DEFAULT_SNAPSHOT_LIMITS, maxSnapshotBytes: bytes - 1 }))
-            .toMatchObject({ ok: false, issue: { path: '$', message: 'Snapshot byte budget exceeded' } });
+        expect(validatePreparedSnapshot(frame, { ...DEFAULT_SNAPSHOT_LIMITS, maxSnapshotBytes: logicalBytes(frame) - 1 }))
+            .toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_CAPACITY', path: expect.any(String), message: expect.stringContaining('byte') } });
     });
 
-    it('preserves unchanged identity, degraded lastGood, and recovery revision', () => {
+    it('preserves unchanged identity, explicit degraded state, and recovery revision', () => {
         const core = createSnapshotCore({ appId: 'app', instanceId: 'instance', now: () => 7 });
         try {
-            const first = core.committer.accept(fixture(), 'authoritative', [{ name: 'Type', multiplicity: 'multiple' }]);
+            const first = core.committer.accept(fixture(), [{ name: 'Type', multiplicity: 'single', id:'view',tools:[{name:'read',description:'Read value',inputSchema:emptySchema}] }]);
             if (first.status !== 'published') throw new Error('Expected publication');
             expect(Object.getOwnPropertyDescriptor(first.snapshot, 'contentDigest')).toEqual({
                 value: expected.contentDigest, writable: false, enumerable: true, configurable: false,
             });
-            const same = core.committer.accept({ ...fixture(), producerSeq: 2, sourceEpoch: 2 });
+            const same = core.committer.accept({ ...fixture(), sourceEpoch: 2 });
             expect(same.status).toBe('unchanged');
             if (same.status !== 'unchanged') throw new Error('Expected unchanged');
             expect(same.snapshot).toBe(first.snapshot);
-            const bad = core.committer.accept({ ...fixture(), producerSeq: 3, sourceEpoch: 3, extra: true });
+            const bad = core.committer.accept({ ...fixture(), sourceEpoch: 3, extra: true });
             expect(bad.status).toBe('rejected');
             const degraded = core.store.readLatest('app');
             expect(degraded.status).toBe('degraded');
             if (degraded.status !== 'degraded') throw new Error('Expected degraded');
-            expect(degraded.lastGood).toBe(first.snapshot);
+            expect(degraded).not.toHaveProperty('lastGood');
+            expect(core.store.getById(first.snapshot.id)).toMatchObject({status:'found',snapshot:first.snapshot});
             const repair = fixture();
-            repair.producerSeq = 4;
             repair.sourceEpoch = 4;
-            repair.views[0].content.value = 'new';
+            repair.views[0].body = 'new';
             const recovered = core.committer.accept(repair);
             if (recovered.status !== 'published') throw new Error('Expected recovery');
             expect(recovered.snapshot.revision).toBe(2);
@@ -187,14 +188,14 @@ it('retains complete metadata for a legal empty Snapshot application', () => {
     frozenData(checked.value.draft);
     const core = createSnapshotCore({ appId: input.appId, instanceId: input.instanceId });
     try {
-        expect(core.committer.accept(input, 'authoritative', [])).toMatchObject({ status: 'published', snapshot: { contentDigest: expected.emptyContentDigest } });
+        expect(core.committer.accept(input, [])).toMatchObject({ status: 'published', snapshot: { contentDigest: expected.emptyContentDigest } });
     } finally { core.lifecycle.dispose(); }
 });
 
 it('enforces the complete Snapshot byte limit directly', () => {
     const input = boundaryFixture();
-    const checked = validatePreparedSnapshot(input, { ...DEFAULT_SNAPSHOT_LIMITS, maxSnapshotBytes: canonicalBytes(input) - 1 });
+    const checked = validatePreparedSnapshot(input, { ...DEFAULT_SNAPSHOT_LIMITS, maxSnapshotBytes: logicalBytes(input) - 1 });
     expect(checked).toMatchObject({ ok: false, issue: {
-        code: 'SNAPSHOT_SERIALIZATION_ERROR', path: '$', message: 'Snapshot byte budget exceeded',
+        code: 'SNAPSHOT_CAPACITY', path: expect.any(String), message: expect.stringContaining('byte'),
     } });
 });

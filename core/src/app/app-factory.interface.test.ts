@@ -1,9 +1,10 @@
 import { it, expect, vi } from 'vitest';
 import { isTUIAppFactory, readAppFactory, VIEW_TYPE_TOOL_PROTOCOL, type TUIAppFactory } from './app-factory.interface.js';
+import { APP_LIFECYCLE_PROTOCOL } from './app-lifecycle.interface.js';
 
 function createMockFactory(name: string): TUIAppFactory {
     return {
-        appLifecycleSupport: 'app-lifecycle-v3',
+        appLifecycleSupport: APP_LIFECYCLE_PROTOCOL,
         toolAuthoringProtocol: VIEW_TYPE_TOOL_PROTOCOL,
         app_name: name,
         initialize: vi.fn(async () => {}),
@@ -24,16 +25,16 @@ it('accepts the App factory contract with its declared initialization', () => {
     const { appLifecycleSupport: _lifecycle, ...withoutLifecycle } = factory;
     expect(isTUIAppFactory(withoutLifecycle)).toBe(false);
     expect(isTUIAppFactory({ ...factory, appLifecycleSupport: 'legacy' })).toBe(false);
-    expect(readAppFactory({ ...factory, appLifecycleSupport: 'app-lifecycle-v2' })).toBe('APP_LIFECYCLE_UNSUPPORTED');
+    expect(readAppFactory({ ...factory, appLifecycleSupport: 'app-lifecycle-v3' })).toBe('APP_LIFECYCLE_UNSUPPORTED');
     const accessorMarker = { ...factory };
-    Object.defineProperty(accessorMarker, 'appLifecycleSupport', { get: () => 'app-lifecycle-v3' });
+    Object.defineProperty(accessorMarker, 'appLifecycleSupport', { get: () => APP_LIFECYCLE_PROTOCOL });
     expect(isTUIAppFactory(accessorMarker)).toBe(false);
 });
 
 it('requires an own data property with the supported tool authoring protocol', () => {
     const { toolAuthoringProtocol, ...factory } = createMockFactory('test');
     expect(isTUIAppFactory(factory)).toBe(false);
-    expect(isTUIAppFactory({ ...factory, toolAuthoringProtocol: 'view-type-tools-v7' })).toBe(false);
+    expect(isTUIAppFactory({ ...factory, toolAuthoringProtocol: 'view-type-tools-v9' })).toBe(false);
     const readProtocol = vi.fn(() => toolAuthoringProtocol);
     const accessor = Object.defineProperty({ ...factory }, 'toolAuthoringProtocol', { get: readProtocol });
     expect(isTUIAppFactory(accessor)).toBe(false);
