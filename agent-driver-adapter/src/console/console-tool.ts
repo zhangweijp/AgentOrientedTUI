@@ -1,6 +1,5 @@
-import { createHash } from 'node:crypto';
 import { jsonSchema, type Tool, type ToolResult } from '@aotui/agent-driver-v2';
-import type { ActiveTurn, InvocationReceipt } from '@aotui/runtime';
+import type { Receipt, Turn } from '@aotui/runtime';
 import type { PresentedRef } from '@aotui/runtime/adapters';
 import type { PendingAppReceipt } from '../semantic-aotui-driven-source.js';
 import { consoleDeclarations, RUN_CODE, type ConsoleToolDeclaration } from './declarations.js';
@@ -11,7 +10,7 @@ import { record } from './program-wire.js';
 import { consoleInputCapacity, prepareConsoleInputs } from './inputs.js';
 
 export { RUN_CODE };
-export interface ConsoleRoutedCall { result: ToolResult; receipt?: InvocationReceipt; pending?: PendingAppReceipt; executionPhase?: InvocationReceipt['executionPhase'] }
+export interface ConsoleRoutedCall { result: ToolResult; receipt?: Receipt; pending?: PendingAppReceipt; admitted?: boolean }
 type Dispatch = (name: string, args: Record<string, unknown>, id: string, signal: AbortSignal) => Promise<ConsoleRoutedCall>;
 
 const reject = (id: string, code: string, message: string): ToolResult =>
@@ -30,11 +29,12 @@ function argsSchema(scoped: boolean) {
     };
 }
 
-export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs: readonly PresentedRef[], executor: ConsoleExecutor): {
+export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs: readonly PresentedRef[], executor: ConsoleExecutor,
+    identifyInvocation: (callId: string, slot: number) => string): {
     schema: ReturnType<typeof argsSchema>;
     tool: Tool;
     bindingsMessage: string;
-    execute(args: unknown, id: string, turn: Pick<ActiveTurn, 'readPublicRefs'>, signal: AbortSignal, dispatch: Dispatch,
+    execute(args: unknown, id: string, turn: Pick<Turn, 'readPublicRefs'>, signal: AbortSignal, dispatch: Dispatch,
         remember: (locator: PendingAppReceipt, result: ToolResult) => void): Promise<ToolResult>;
 } {
     const sdk = consoleDeclarations(tools, refs);
@@ -58,11 +58,11 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
     ].join('\n');
     const calls = new Map<string, { readonly fingerprint: string; readonly result: Promise<ToolResult> }>();
 
-    async function run(code: string, imports: readonly string[] | undefined, reset: boolean, callId: string, turn: Pick<ActiveTurn, 'readPublicRefs'>,
+    async function run(code: string, imports: readonly string[] | undefined, reset: boolean, callId: string, turn: Pick<Turn, 'readPublicRefs'>,
         signal: AbortSignal, dispatch: Dispatch, remember: (locator: PendingAppReceipt, result: ToolResult) => void): Promise<ToolResult> {
         const inputs = await prepareConsoleInputs(turn, imports);
         if (inputs.status === 'rejected') return reject(callId, inputs.issue.code, inputs.issue.message);
-        const receipts: Array<{ invocationId: string; toolName: string; status: string; phase: string; code?: string }> = [];
+        const subcalls: Array<{ invocationId: string; toolName: string; status: string; admitted?: boolean; code?: string }> = [];
         const pending: PendingAppReceipt[] = [];
         const result = await executor({
             code, ...(reset ? { reset: true } : {}), names: sdk.names, inputs, signal,
@@ -73,13 +73,13 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
                 if (current.status === 'rejected') return current.issue;
             },
             async invoke(name, args, slot, cancellation) {
-                const id = 'console:' + createHash('sha256').update(callId).digest('hex') + ':' + slot;
+                const id = identifyInvocation(callId, slot);
                 if (!bindings.has(name)) return reject(id, 'TOOL_NOT_AVAILABLE', 'Choose a Tool declared for this program.');
                 const called = await dispatch(name, args, id, cancellation);
                 const { result, receipt } = called;
                 if (called.pending) pending.push(called.pending);
-                receipts.push({ invocationId: id, toolName: name, status: result.outcomeStatus ?? 'unknown',
-                    phase: receipt?.executionPhase ?? called.executionPhase ?? 'unknown',
+                subcalls.push({ invocationId: id, toolName: name, status: receipt?.status ?? (called.pending ? 'pending' : result.outcomeStatus ?? 'unknown'),
+                    ...(called.admitted === undefined ? {} : { admitted: called.admitted }),
                     ...(result.error ? { code: result.error.code } : {}) });
                 return result;
             },
@@ -88,7 +88,7 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
             ? ' All Console local variables and closures were lost. Recreate them in a fresh run and check original child receipts before repeating writes.' : '';
         const output: ToolResult = { toolName: RUN_CODE, toolCallId: callId, outcomeStatus: result.error ? 'failed' : 'succeeded',
             result: { output: result.output, ...(result.truncated ? { truncated: true } : {}),
-                ...(result.scope ? { scope: result.scope } : {}), subcalls: receipts },
+                ...(result.scope ? { scope: result.scope } : {}), subcalls },
             ...(result.error ? { error: { code: result.error.code, message: result.error.message + recovery } } : {}) };
         for (const locator of pending) remember(locator, output);
         return output;
@@ -96,7 +96,7 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
 
     return {
         schema, bindingsMessage, tool: { description, inputSchema: jsonSchema(schema) },
-        execute(args: unknown, id: string, turn: Pick<ActiveTurn, 'readPublicRefs'>, signal: AbortSignal, dispatch: Dispatch,
+        execute(args: unknown, id: string, turn: Pick<Turn, 'readPublicRefs'>, signal: AbortSignal, dispatch: Dispatch,
             remember: (locator: PendingAppReceipt, result: ToolResult) => void): Promise<ToolResult> {
             let input: Record<string, unknown>;
             try {
@@ -118,7 +118,7 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
             const prior = calls.get(id);
             if (prior) return prior.fingerprint === fingerprint ? prior.result :
                 Promise.resolve(reject(id, 'INVOCATION_ID_CONFLICT', 'This call ID already ran a different Console program.'));
-            if (calls.size >= 16) return Promise.resolve(reject(id, 'CONSOLE_CALL_CAPACITY', 'Prepare a new observation before running more programs.'));
+            if (calls.size >= 16) return Promise.resolve(reject(id, 'CONSOLE_CALL_CAPACITY', 'Prepare a new turn before running more programs.'));
             const selected = imports === undefined ? undefined : [...imports as string[]];
             const result = run(code, selected, reset === true, id, turn, signal, dispatch, remember)
                 .catch(() => reject(id, 'CONSOLE_UNAVAILABLE', 'The program environment could not be prepared.'));
