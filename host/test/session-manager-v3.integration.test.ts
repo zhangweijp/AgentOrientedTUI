@@ -52,7 +52,7 @@ vi.mock('../src/skills/skill-driven-source.js', () => ({ SkillDrivenSource: clas
     async getContext(): Promise<DrivenSourceContext> { return { messages: [], tools: {} }; }
 } }));
 vi.mock('@aotui/agent-driver-adapter', () => ({ SemanticAOTUIDrivenSource: class {
-    name = 'AOTUI'; setAppsEnabled() {} setAppEnabled() {}
+    name = 'AOTUI'; setAppsEnabled() {} setAppEnabled() {} resetStaticPresentation() {}
     onUpdate() { return () => {}; }
     async getContext(): Promise<DrivenSourceContext> { return {
         messages: [
@@ -115,7 +115,7 @@ describe('SessionManager V3 Integration', () => {
 
         // Create SessionManager
         const desktopManager = { createDesktop: vi.fn(async (id: string) => {
-            const key = (await mockKernel.createDesktop(createDesktopId(id))).id;
+            const key = (await mockKernel.createDesktop({ id: createDesktopId(id) })).id;
             return mockKernel.getDesktop(key);
         }) };
         vi.spyOn(LLMClient.prototype, 'call').mockResolvedValue({ toolCalls: [], });
@@ -147,7 +147,44 @@ describe('SessionManager V3 Integration', () => {
             expect(session.desktop).toBeDefined();
             expect(session.agentDriver).toBeDefined();
             expect(session.state).toBe('active');
-            expect(mockKernel.createDesktop).toHaveBeenCalledWith(topicId);
+            expect(mockKernel.createDesktop).toHaveBeenCalledWith({ id: topicId });
+        });
+
+        it.each(['agent_state', 'snapshot'] as const)('releases a Topic owner after its %s notification fails', async fault => {
+            const topicId = 'topic_startup_failure';
+            const startupError = new Error('startup observer failed');
+            const cleanupError = new Error('source cleanup failed');
+            const desktopId = createDesktopId(topicId);
+            let releases = 0;
+            const fail = (event: { topicId: string; type: string }) => {
+                if (event.topicId !== topicId || event.type !== fault) return;
+                const session = sessionManager.getSession(topicId);
+                if (!session) throw new Error('The Topic owner must be visible during startup notification.');
+                expect(session.desktop).toBe(mockKernel.getDesktop(desktopId));
+                vi.spyOn(session.sources.aotui, 'dispose').mockImplementation(async () => {
+                    releases++;
+                    if (fault === 'snapshot') throw cleanupError;
+                });
+                throw startupError;
+            };
+            sessionManager.on('message', fail);
+            try {
+                const opening = sessionManager.ensureSession(topicId);
+                if (fault === 'snapshot') {
+                    await expect(opening).rejects.toMatchObject({ cause: startupError, errors: [startupError, cleanupError] });
+                } else {
+                    await expect(opening).rejects.toBe(startupError);
+                }
+            } finally {
+                sessionManager.off('message', fail);
+            }
+
+            expect(releases).toBe(1);
+            expect(sessionManager.getSession(topicId)).toBeUndefined();
+            expect(() => mockKernel.getDesktop(desktopId)).toThrow(expect.objectContaining({ code: 'DESKTOP_NOT_FOUND' }));
+            const reopened = await sessionManager.ensureSession(topicId);
+            expect(reopened.desktop).toBe(mockKernel.getDesktop(desktopId));
+            expect(reopened.state).toBe('active');
         });
 
         it('configures the request budget for the effective Topic model override', async () => {
@@ -354,8 +391,8 @@ describe('SessionManager V3 Integration', () => {
             expect(await sessionManager.switchTopic(topic2)).toBe(second);
 
             // Assert
-            expect(mockKernel.createDesktop).toHaveBeenCalledWith(topic1);
-            expect(mockKernel.createDesktop).toHaveBeenCalledWith(topic2);
+            expect(mockKernel.createDesktop).toHaveBeenCalledWith({ id: topic1 });
+            expect(mockKernel.createDesktop).toHaveBeenCalledWith({ id: topic2 });
             expect(mockKernel.createDesktop).toHaveBeenCalledTimes(2);
         });
     });

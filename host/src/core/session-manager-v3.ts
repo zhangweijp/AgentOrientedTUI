@@ -14,7 +14,7 @@
  * - **资源管理**: 空闲清理 + 并发限制，防止内存泄漏
  */
 
-import { AOTUIError, createDesktopId, type DesktopCloseHandle, type ReceiptAccess } from '@aotui/runtime';
+import { AOTUIError, createDesktopId, type CloseHandle, type ReceiptAccess } from '@aotui/runtime';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import { AgentDriverV2, ModelInputError, ProviderToolSchemaError, type LLMConfig, type ToolResult } from '@aotui/agent-driver-v2';
 import type { ModelMessage } from 'ai';
@@ -35,6 +35,7 @@ import { Config } from '../config/config.js';
 import { applySourceControlsToSources, createSourceControlsFromAgent, normalizeSourceControlsSnapshot, type SourceControlsSnapshot } from './source-controls.js';
 import { PendingAppReceipts, type AppReceiptMessageQuery } from './pending-app-receipts.js';
 import { checkCloseTasks, checkDesktopClose, DesktopCloseError, rethrowAfterCleanup, rethrowAfterDesktopClose } from './desktop-close.js';
+import { isCompactionAnchor } from './compaction-receipt.js';
 
 type SourceControl = { enabled: boolean; disabledItems: Set<string> };
 type TopicSourceControls = {
@@ -42,7 +43,7 @@ type TopicSourceControls = {
     mcp: SourceControl & { allowedServers?: Set<string> };
     skill: SourceControl;
 };
-type ClosingSession = { started: Promise<DesktopCloseHandle | undefined>; completion: Promise<void> };
+type ClosingSession = { started: Promise<CloseHandle | undefined>; completion: Promise<void> };
 type OpeningSession = { completion: Promise<Session>; closing?: ClosingSession };
 
 /**
@@ -112,7 +113,9 @@ export class SessionManagerV3 extends EventEmitter {
 
     async readAppReceipt(topicId: string, query: AppReceiptMessageQuery, timeoutMs?: number): Promise<ReceiptAccess> {
         const session = this.sessions.get(topicId);
-        if (!session || session.closing) return { kind: 'unavailable', code: 'RECEIPT_LOCATOR_UNAVAILABLE', message: 'The owning topic session is unavailable.' };
+        if (!session || session.closing) return { status: 'unavailable', issue: {
+            code: 'RECEIPT_LOCATOR_UNAVAILABLE', message: 'The owning topic session is unavailable.',
+        } };
         return session.appReceipts.read(query, {
             desktop: session.desktop,
             isCurrent: () => this.sessions.get(topicId) === session && !session.closing,
@@ -529,6 +532,7 @@ export class SessionManagerV3 extends EventEmitter {
             modelHint: topicModelHint,
         });
         if (fallbackCompaction.compacted) {
+            session.sources.aotui.resetStaticPresentation();
             for (const syntheticMessage of fallbackCompaction.syntheticMessages) {
                 const eventType = syntheticMessage.role === 'tool' ? 'tool' : 'assistant';
                 const event: GuiUpdateEvent = {
@@ -793,6 +797,7 @@ export class SessionManagerV3 extends EventEmitter {
         // call did not change a View. Schedule observation of that result;
         // this does not replay the Tool call. Final assistant text is not a trigger.
         if (type === 'tool') {
+            if (isCompactionAnchor(message)) session?.sources.aotui.resetStaticPresentation();
             session?.sources.host.notifyNewMessage();
         }
 

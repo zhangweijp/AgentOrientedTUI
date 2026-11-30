@@ -2,7 +2,7 @@ import { cp, mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import Database from 'better-sqlite3';
-import { createRuntime } from '@aotui/runtime';
+import { createDesktopId, createRuntime, type IDesktop } from '@aotui/runtime';
 import { afterAll, describe, expect, it } from 'vitest';
 import { AppCatalog } from '../src/app-distribution/app-catalog.js';
 import { DesktopManager } from '../src/core/desktop-manager.js';
@@ -60,42 +60,33 @@ function seedLegacyPlanningSqlite(dbPath: string, desktopId: string): void {
     }
 }
 
-function getPlanningApp(desktop: Awaited<ReturnType<DesktopManager['createDesktop']>>['desktop']) {
+function getPlanningApp(desktop: IDesktop) {
     const info = desktop.listApps().find(a => a.installationId === 'planning');
-    if (!info?.appId || !info.appInstanceId) {
+    if (info?.status !== 'running') {
         throw new Error(`Planning app not running: ${JSON.stringify(info)}`);
     }
-    const found = desktop.getRunningApp(info.appId, info.appInstanceId);
+    const found = desktop.getRunningApp(info.appId, info.instanceId);
     if (found.status !== 'ready') {
         throw new Error(`Planning app unavailable: ${JSON.stringify(found)}`);
     }
     return found.app;
 }
 
-async function waitForObservedText(
-    desktop: Awaited<ReturnType<DesktopManager['createDesktop']>>['desktop'],
+async function waitForPreviewText(
+    desktop: IDesktop,
     needle: string,
     timeoutMs = 5000,
 ) {
     const running = getPlanningApp(desktop);
     const deadline = Date.now() + timeoutMs;
-    let lastObserved: unknown;
+    let lastPreview: unknown;
     while (Date.now() < deadline) {
-        const observed = await running.observe();
-        lastObserved = observed;
-        if (observed.status === 'prepared') {
-            const snapshot = observed.candidate.observation;
-            const adopted = desktop.adoptTurn({ apps: [{ candidate: observed.candidate }] });
-            if (adopted.status === 'adopted') {
-                adopted.turn.release();
-            }
-            if (JSON.stringify(snapshot.views).includes(needle)) {
-                return snapshot;
-            }
-        }
+        const preview = await running.preview();
+        lastPreview = preview;
+        if (preview.status === 'previewed' && preview.views.some(view => view.body.includes(needle))) return preview;
         await new Promise(resolveDelay => setTimeout(resolveDelay, 25));
     }
-    throw new Error(`Timed out waiting for view text: ${needle}; lastObserved=${JSON.stringify(lastObserved)}`);
+    throw new Error(`Timed out waiting for view text: ${needle}; lastPreview=${JSON.stringify(lastPreview)}`);
 }
 
 describe('planning-app upgrade through Host DesktopManager with AOTUI_DATA_DIR', () => {
@@ -110,7 +101,7 @@ describe('planning-app upgrade through Host DesktopManager with AOTUI_DATA_DIR',
         const appDir = join(root, 'planning-app-copy');
         const dataDir = join(appDir, 'data');
         const hostDataDir = join(root, 'host-data-dir');
-        const desktopId = 'legacy_host_desktop';
+        const desktopId = createDesktopId('legacy_host_desktop');
 
         await mkdir(dataDir, { recursive: true });
         for (const entry of ['dist', 'package.json', 'aoapp.json']) {
@@ -130,29 +121,29 @@ describe('planning-app upgrade through Host DesktopManager with AOTUI_DATA_DIR',
             const d1 = await manager1.createDesktop(desktopId, { AOTUI_DATA_DIR: hostDataDir });
             const running1 = getPlanningApp(d1);
 
-            await waitForObservedText(d1, 'Old User Plan');
+            await waitForPreviewText(d1, 'Old User Plan');
 
             const obs1 = await running1.observe();
-            expect(obs1.status).toBe('prepared');
-            if (obs1.status !== 'prepared') throw new Error('expected prepared');
-            const openTool = obs1.candidate.observation.tools.find(t => t.name === 'open_plan');
-            expect(openTool).toBeDefined();
-            const turn1 = d1.adoptTurn({ apps: [{ candidate: obs1.candidate }] });
-            expect(turn1.status).toBe('adopted');
-            if (turn1.status !== 'adopted') throw new Error('expected adopted');
+            if (obs1.status !== 'observed') throw new Error(JSON.stringify(obs1.issue));
+            const { snapshot } = obs1;
             try {
-                const invokeRes = await turn1.turn.invoke('planning_app', {
-                    observationId: obs1.candidate.observation.observationId,
-                    invocationId: 'open-legacy-plan',
-                    toolId: openTool!.id,
-                    input: { plan: '$ref.planning_app.plan_list.unfinished_plans[0]' },
-                });
-                expect(invokeRes.kind).toBe('receipt');
+                const openTool = snapshot.tools.find(t => t.name === 'open_plan');
+                if (!openTool) throw new Error('Expected the open_plan Tool');
+                const turn1 = d1.adoptTurn({ apps: [{ snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: [openTool.id],
+                    refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [] }] });
+                if (turn1.status !== 'adopted') throw new Error(JSON.stringify(turn1.issue));
+                try {
+                    const invokeRes = await turn1.turn.invoke({ kind: 'tool', appId: snapshot.appId,
+                        invocationId: 'open-legacy-plan', toolId: openTool.id,
+                        input: { plan: '$ref.planning_app.plan_list.unfinished_plans[0]' },
+                    });
+                    expect(invokeRes).toMatchObject({ status: 'completed', result: { success: true } });
+                } finally { turn1.turn.release(); }
             } finally {
-                turn1.turn.release();
+                snapshot.release();
             }
 
-            await waitForObservedText(d1, 'Old User Task');
+            await waitForPreviewText(d1, 'Old User Task');
             const close1 = await runtime1.beginClose().completion;
             expect(close1.ok).toBe(true);
         } finally {
@@ -167,7 +158,7 @@ describe('planning-app upgrade through Host DesktopManager with AOTUI_DATA_DIR',
                 appEntries: [{ name: 'planning', source: `local:${appDir}`, enabled: true, autoStart: true }],
             });
             const d2 = await manager2.createDesktop(desktopId, { AOTUI_DATA_DIR: hostDataDir });
-            const restored = await waitForObservedText(d2, 'Old User Task');
+            const restored = await waitForPreviewText(d2, 'Old User Task');
             const text = JSON.stringify(restored.views);
             expect(text).toContain('Old User Plan');
             expect(text).toContain('Old User Phase');

@@ -72,8 +72,8 @@ try {
     await host.ensureSessionForTopic(id);
     const desktop = runtime.getDesktop(id as IDesktop['id']);
     desktop.output.subscribe(signal => signals.push(signal));
-    const terminal = desktop.listApps().find(app => app.installationId === installation)!;
-    assert.equal(terminal.status, 'running');
+    const terminal = desktop.listApps().find(app => app.installationId === installation);
+    if (terminal?.status !== 'running') throw new Error('The installed Terminal App did not start.');
     provider.replyNext({ label: 'start', calls: [modelCall('start-task', 'terminal-TerminalConsole-new_terminal_and_send_command',
         { command: `${JSON.stringify(process.execPath)} ${JSON.stringify(command)}` })],
         beforeReply: () => provider.replyNext({ label: 'waiting-for-attention', text: waiting }) });
@@ -124,7 +124,7 @@ try {
     await delay(450);
     assert.equal(provider.requests.length, beforeLogs + 1);
     assert.deepEqual(signals.filter(signal => signal.reason === 'attention_requested').map(({ appId, instanceId }) => [appId, instanceId]),
-        [[terminal.appId, terminal.appInstanceId]]);
+        [[terminal.appId, terminal.instanceId]]);
     const history = await session.sources.host.getContext();
     assert.equal(history.messages.some(isAttention), false);
     const next = await session.sources.aotui.getContext();

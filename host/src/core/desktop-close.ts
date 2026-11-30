@@ -1,12 +1,12 @@
-import type { DesktopCloseReport, IDesktop } from '@aotui/runtime';
+import type { CloseReport, IDesktop } from '@aotui/runtime';
 
 export class DesktopCloseError extends Error {
-    constructor(readonly code: 'DESKTOP_CLOSE_FAILED' | 'CLOSE_DEADLINE_EXCEEDED', readonly report: DesktopCloseReport) {
+    constructor(readonly code: 'DESKTOP_CLOSE_FAILED' | 'CLOSE_DEADLINE_EXCEEDED', readonly report: CloseReport) {
         super(code);
     }
 }
 
-export function checkDesktopClose(report: DesktopCloseReport): void {
+export function checkDesktopClose(report: CloseReport): void {
     if (!report.ok) throw new DesktopCloseError('DESKTOP_CLOSE_FAILED', report);
 }
 

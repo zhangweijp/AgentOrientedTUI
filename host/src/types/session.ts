@@ -9,7 +9,7 @@
  * - **资源管理**: 自动清理空闲 Session
  */
 
-import type { DesktopCloseHandle, IDesktop } from '@aotui/runtime';
+import type { CloseHandle, IDesktop } from '@aotui/runtime';
 import type { AgentDriverV2, LanguageModelUsage } from '@aotui/agent-driver-v2';
 import type { SystemPromptDrivenSource } from '../adapters/system-prompt-source.js';
 import type { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
@@ -61,7 +61,7 @@ export interface Session {
         mcp: McpDrivenSource;
     };
     appReceipts: PendingAppReceipts;
-    closing?: { started: Promise<DesktopCloseHandle>; completion: Promise<void> };
+    closing?: { started: Promise<CloseHandle>; completion: Promise<void> };
 
     /** Session 状态 */
     state: SessionState;

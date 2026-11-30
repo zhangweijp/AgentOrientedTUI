@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { createRuntime } from '@aotui/runtime';
+import { createRuntime, readAppManifest } from '@aotui/runtime';
 import { watchUntil } from '../../../tests/fixtures/batch-two-support.mjs';
 
 const [author, evidence] = process.argv.slice(2);
@@ -155,7 +155,7 @@ async function runNpm(facts) {
         npm_config_fetch_retries: '0', npm_config_offline: 'false', npm_config_prefer_online: 'true', npm_config_update_notifier: 'false' };
     const sdk = join(resolve(author), 'node_modules', '@aotui', 'sdk');
     const sdkPackage = JSON.parse(await fs.readFile(join(sdk, 'package.json'), 'utf8'));
-    const sdkEntry = resolve(sdk, sdkPackage.exports['./app'].import);
+    const sdkEntry = resolve(sdk, sdkPackage.exports['.'].import);
     const bundleCommand = join(repo, 'node_modules', '.bin', 'esbuild');
     const bundles = new Map();
     for (const [version, body, entry] of [
@@ -169,13 +169,15 @@ async function runNpm(facts) {
             name: packageName, version, type: 'module', main: './app.js', files: ['app.js', 'aoapp.json'],
         }));
         await createFile(join(folder, 'aoapp.json'), JSON.stringify({ app_name: appName, version, entry: { main: entry },
-            toolAuthoringProtocol: 'view-type-tools-v9', appLifecycleSupport: 'app-lifecycle-v3' }));
+            toolAuthoringProtocol: 'view-type-tools-v10', appLifecycleSupport: 'app-lifecycle-v4' }));
         await createFile(join(folder, 'entry.mjs'), `import { createApp, createView, defineViewType } from ${JSON.stringify(sdkEntry)};
-const Notes = defineViewType({ name: 'Notes', multiplicity: 'single', region: 'dynamic' });
-export default createApp({ app_name: ${JSON.stringify(appName)}, viewTypes: [Notes],
-    initialize({ publish: publishAuthorFrame }) {
-        const note = (() => { const handle = createView(Notes); return { handle, frame: () => handle.frame({ body: ${JSON.stringify(body)} }) }; })();
-        publishAuthorFrame(() => ([note]).map(page => page.frame()));
+const Notes = defineViewType({ name: 'Notes', multiplicity: 'single' });
+export default createApp({ app_name: ${JSON.stringify(appName)},
+    initialize(app) {
+        app.defineViewTypes([Notes]);
+        const note = createView(Notes);
+        const result = app.publish(() => [note.frame({ body: ${JSON.stringify(body)} })]);
+        if (!result.ok) throw new Error(result.issue.message);
     },
 });
 `);
@@ -228,15 +230,14 @@ export default createApp({ app_name: ${JSON.stringify(appName)}, viewTypes: [Not
         try {
             for (const [installationId, entry] of Object.entries(entries)) {
                 const packageInfo = JSON.parse(await fs.readFile(join(entry.distribution.installedPath, 'package.json'), 'utf8'));
-                const registered = await desktop.registerPendingApp({ installationId, localPath: entry.distribution.installedPath,
-                    config: { AOTUI_DATA_DIR: join(home, 'runtime') } });
-                assert.equal(registered, installationId);
+                const { metadata, modulePath } = await readAppManifest(entry.distribution.installedPath);
+                desktop.registerApp({ installationId, name: metadata.app_name, modulePath, config: { AOTUI_DATA_DIR: join(home, 'runtime') } });
+                assert.equal(desktop.listApps().find(app => app.installationId === installationId)?.status, 'registered');
                 const app = await desktop.openApp(installationId);
-                const result = await app.observe();
-                assert.equal(result.status, 'prepared');
-                const body = result.candidate.observation.views[0].content.value;
+                const result = await app.preview();
+                assert.equal(result.status, 'previewed');
+                const body = result.views[0].body;
                 assert.equal(body, expected[installationId]);
-                result.candidate.discard();
                 facts.push({ installationId, appId: app.appId, body, packageVersion: packageInfo.version, path: entry.distribution.installedPath });
             }
         } finally {

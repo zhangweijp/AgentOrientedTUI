@@ -46,7 +46,8 @@ function readDisk() {
 const first = 'Preparation', second = 'Verification', taskOne = 'Read workspace', taskTwo = 'Check terminal';
 const late = 'Confirm late requirement';
 const address = (id: string) => '$ref.planning_app.plan_detail.' + id;
-const call = (id: string, name: string, input: object) => modelCall(id, 'planning_app-' + name, input);
+const call = (id: string, name: string, input: object) =>
+    modelCall(id, 'planning_app-' + (name === 'create_plan' ? 'PlanList' : 'PlanDetail') + '-' + name, input);
 const steps = [
     ['create', call('create-plan', 'create_plan', { title: 'Planning completion check', phases: [
         { title: first, tasks: [{ title: taskOne }, { title: taskTwo }] },
@@ -118,7 +119,7 @@ try {
     assert.deepEqual(receipt('after-task', 'complete-task'), { message: `Task "${taskOne}" completed.` });
 
     assert.match(requestAt('after-task').tools.find((tool: { function: { name: string } }) =>
-        tool.function.name === 'planning_app-complete_phase')?.function.description, /all its remaining pending Tasks/);
+        tool.function.name === 'planning_app-PlanDetail-complete_phase')?.function.description, /all its remaining pending Tasks/);
     assert.match(page('after-current', 'plan_list'), /1\/2/);
     assert.match(currentPhase('after-current'), /\[Verification\]\(private current_phase: Phase\)/);
     assert.match(currentPhase('after-current'), /\[Review plan\]\(pending_tasks\[0\]\)/);

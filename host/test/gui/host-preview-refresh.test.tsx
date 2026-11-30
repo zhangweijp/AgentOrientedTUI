@@ -11,9 +11,8 @@ import { TuiDesktopViewer } from '../../src/gui/components/TuiDesktopViewer.js';
 import { appRouter } from '../../src/trpc/router.js';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import { createAppInteraction, createSnapshotCore, createTurnCoordinator } from '@aotui/core/host';
-import { createViewOwnedTools } from '@aotui/core/producer';
-import type { ExecutionBinding } from '@aotui/core';
-import { createCandidateScope } from '../../../runtime/src/engine/core/candidate-scope.js';
+import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator } from '@aotui/core/producer';
+import { createDesktopId, type AppID, type IDesktop, type UpdateSignal } from '@aotui/runtime';
 
 // Existing DI boundaries: no singleton DesktopManager, user database/config,
 // Electron process/IPC, skills scan, MCP server or model is started by this test.
@@ -36,34 +35,37 @@ function deferred() {
     return { promise, resolve, reject };
 }
 function assembly(topicId: string, instanceId: string) {
-    const core = createSnapshotCore({ appId: 'preview_app', instanceId });
-    const registry = createViewOwnedTools('preview_app', instanceId);
+    const desktopId = createDesktopId(topicId);
+    const appId = 'preview_app' as AppID;
+    const identity = { appId, instanceId };
+    const core = createSnapshotCore(identity);
+    const projection = new SemanticProjectionCoordinator({ identity: () => identity });
+    const registry = createViewOwnedTools(appId, instanceId);
+    const owner = {};
     const inputSchema = { type: 'object', properties: {}, additionalProperties: false };
     let entries = 0;
     registry.defineViewTypes([{ name: "Workspace", multiplicity: 'multiple', tools: [{ name: 'inspect', description: 'Inspect current work.', inputSchema }] }]);
-    const frame = registry.prepareFrame([{ idPrefix: 'work', type: 'Workspace', owner: {}, bindings: [{
-        name: 'inspect', enabled: true, execute: () => {
-            entries++;
-            return { success: true, data: { completed: true } };
-        },
-    }] }]);
-    frame.accept();
-    const view = frame.instances[0]!;
-    const binding: ExecutionBinding = { identity: {},
-        isLive: source => registry.validateTypeToolBinding(source.tool, source.receiver).success,
-        execute: async () => { entries++; return { kind: 'tool-result', phase: 'entered-returned', result: { success: true } }; },
-    };
-    const authority = createAppInteraction(core.store, { namespace: 'preview:' + instanceId, now: Date.now, appId: 'preview_app', instanceId,
-        policy: { project: ({ source }) => ({ refs: [], toolIds: Object.keys(source.tools) }), authorize: () => true, canReadReceipt: () => true }, execution: { resolve: () => binding } });
-    const listeners = new Set<() => void>();
+    const authority = createAppInteraction(core.store, { ...identity, now: Date.now,
+        policy: { project: ({ source }) => ({ refs: [], toolIds: Object.keys(source.tools), closeViewIds: [] }), authorize: () => true, canReadReceipt: () => true },
+        execution: { retain({ sourceEpoch }) {
+            expect(projection.token().epoch).toBe(sourceEpoch);
+            const held = registry.retainExecution();
+            return { release: held.release, retainExecution: held.retainExecution, execution: {
+                resolve: source => source.kind === 'tool' ? {
+                    execute: ({ effectiveInput }) => held.invokeTypeTool(source.tool, source.receiver, effectiveInput),
+                } : null,
+            } };
+        } } });
+    const listeners = new Set<(signal: UpdateSignal) => void>();
     let hold: { started: ReturnType<typeof deferred>; resume: ReturnType<typeof deferred> } | undefined;
     const gates: Array<ReturnType<typeof deferred>> = [];
-    let sequence = 0, businessValue = '';
+    let first = true, businessValue = '';
     const turns = createTurnCoordinator();
+    const observe = vi.fn(() => turns.observe(authority));
     const app = {
-        appId: 'preview_app', instanceId,
+        ...identity,
         readReceipt: authority.readReceipt,
-        observe: () => turns.prepareObservation(authority, () => true),
+        observe,
         async preview() {
             const barrier = hold; hold = undefined;
             const result = await authority.preview();
@@ -72,30 +74,31 @@ function assembly(topicId: string, instanceId: string) {
         },
     };
     const getRunningApp = () => ({ status: 'ready' as const, app });
-    const desktop = { id: topicId, adoptTurn: turns.adoptTurn, createCandidateScope, getRunningApp,
-        output: { subscribe: (fn: () => void) => { listeners.add(fn); }, unsubscribe: (fn: () => void) => { listeners.delete(fn); } },
-        listApps: () => [{ installationId: 'preview', appId: 'preview_app', appInstanceId: instanceId, name: 'preview_app', status: 'running' }],
-        getAppWindows: () => ({ appId: 'preview_app', instanceId,
-            views: [{ viewId: view.viewId, viewInstanceId: view.viewInstanceId, type: 'Workspace',
-                name: 'Current work', region: 'dynamic', canClose: false }] }),
+    const desktop = { id: desktopId, adoptTurn: turns.adoptTurn, getRunningApp,
+        output: { subscribe: (fn: (signal: UpdateSignal) => void) => { listeners.add(fn); },
+            unsubscribe: (fn: (signal: UpdateSignal) => void) => { listeners.delete(fn); } },
+        listApps: () => [{ installationId: 'preview', ...identity, name: 'preview_app', status: 'running' as const }],
         beginClose: () => ({ completion: Promise.resolve({ ok: true }) }),
         getSystemLogs: () => [],
     };
     function publish(body: string, notify = true) {
         businessValue = body;
-        const accepted = core.committer.accept({ schemaVersion: 9, healthySince: 1, appId: 'preview_app', instanceId,
-            producerSeq: ++sequence, sourceEpoch: sequence, capturedAt: Date.now(),
-            views: [{ toolBindings: view.toolBindings, id: view.viewId, viewInstanceId: view.viewInstanceId, type: 'Workspace', region: 'dynamic', name: 'Current work',
-                content: { format: 'markdown-v1', value: body } }], refs: {},
-            tools: Object.fromEntries(frame.tools.map(tool => [tool.id, tool])),
-        });
+        const committed = commitAppFrame(projection, registry, () => ({ views: [{ owner, type: 'Workspace', idPrefix: 'work',
+            name: 'Current work', body, refs: [], bindings: [{ name: 'inspect', execute: () => {
+                entries++;
+                return { success: true, data: { completed: true } };
+            } }],
+        }] }));
+        expect(committed.ok).toBe(true);
+        const accepted = projection.publishTo(core.committer, first ? registry.viewTypes() : undefined);
         expect(accepted.status).toBe('published');
-        if (notify) for (const listener of [...listeners]) listener();
+        first = false;
+        if (notify) for (const listener of [...listeners]) listener({ ...identity, desktopId, timestamp: Date.now(), reason: 'view_updated' });
     }
     publish('Initial ' + topicId, false);
-    return { desktop, core, authority, listeners, publish, instanceId, stage(body: string) { businessValue = body; }, businessValue: () => businessValue, entries: () => entries,
+    return { desktop, core, authority, observe, listeners, publish, instanceId, stage(body: string) { businessValue = body; }, businessValue: () => businessValue, entries: () => entries,
         holdNextRead() { const barrier = { started: deferred(), resume: deferred() }; hold = barrier; gates.push(barrier.resume); return barrier; },
-        async dispose() { for (const gate of gates) gate.resolve(); turns.close(); authority.close(); await authority.whenClosed(); registry.dispose(); core.lifecycle.dispose(); },
+        async dispose() { for (const gate of gates) gate.resolve(); turns.close(); authority.close(); await authority.whenClosed(); projection.close(); registry.dispose(); core.lifecycle.dispose(); },
     };
 }
 function fixture() {
@@ -217,8 +220,8 @@ describe('current Host preview subscription', () => {
                 expect(requests).toHaveBeenCalledTimes(1);
                 await context.release?.();
             } finally { agent.dispose(); }
-            expect(app.authority.inspect().observations.observationSlots).toBe(0);
-            expect(app.authority.inspect()).toMatchObject({ activeReads: 0, borrowedSnapshots: 0 });
+            expect(app.observe).toHaveBeenCalledOnce();
+            expect(app.authority.inspect()).toMatchObject({ activeReads: 0, activeProjects: 0 });
             expect(app.core.store.inspect().activeHolds).toBe(0);
         } finally { await f.dispose(); }
     });
@@ -308,18 +311,17 @@ describe('current Host preview subscription', () => {
             await vi.waitFor(() => expect(previewBody(f.bridge.getDesktopPreview('release'))).toContain('Initial release'));
             const app = f.sessions.get('release').app, barrier = app.holdNextRead();
             app.publish('Held preview'); await barrier.started.promise;
-            expect(app.authority.inspect().observations.observationSlots).toBe(0);
+            expect(app.observe).not.toHaveBeenCalled();
             expect(app.core.store.inspect().activeHolds).toBe(0);
             const ensureCalls = f.ensure.mock.calls.length;
             const cached = f.bridge.getDesktopPreview('release');
             stop(); const eventCount = events.mock.calls.length;
             expect(f.host['events'].listenerCount('gui-update')).toBe(0);
-            // Cancellation revokes publishing; the preview has no observation to release.
-            expect(app.authority.inspect().observations.observationSlots).toBe(0);
+            // Cancellation revokes publishing. Preview does not own a formal sample.
+            expect(app.observe).not.toHaveBeenCalled();
             barrier.resume.resolve();
-            await vi.waitFor(() => expect(app.authority.inspect().observations.observationSlots).toBe(0));
-            expect(app.core.store.inspect().activeHolds).toBe(0);
-            expect(app.authority.inspect()).toMatchObject({ activeReads: 0, borrowedSnapshots: 0 });
+            await vi.waitFor(() => expect(app.core.store.inspect().activeHolds).toBe(0));
+            expect(app.authority.inspect()).toMatchObject({ activeReads: 0, activeProjects: 0 });
             expect(f.bridge.getDesktopPreview('release')).toBe(cached);
             expect(app.listeners.size).toBe(0);
             app.publish('After cancellation');
@@ -388,7 +390,8 @@ describe('current Host preview subscription', () => {
             expect(f.bridge.getMessages('error').some(message => message.content === 'Chat still alive')).toBe(true);
             discovery.mockRestore(); app.publish('Preview recovered');
             await vi.waitFor(() => expect(previewBody(f.bridge.getDesktopPreview('error'))).toContain('Preview recovered'));
-            expect(app.authority.inspect().observations.observationSlots).toBe(0);
+            expect(app.observe).not.toHaveBeenCalled();
+            expect(app.core.store.inspect().activeHolds).toBe(0);
         } finally { stop(); await f.dispose(); }
     });
 
@@ -427,7 +430,7 @@ describe('current Host preview subscription', () => {
             await vi.waitFor(() => expect(previewBody(f.bridge.getDesktopPreview('coalesce'))).toContain('Current committed value'));
             expect(seen.some(value => value.includes('Outdated push') || value.includes('Intermediate value'))).toBe(false);
             expect(calls).toHaveBeenCalledTimes(2);
-            expect(app.authority.inspect().observations.observationSlots).toBe(0);
+            expect(app.core.store.inspect().activeHolds).toBe(0);
         } finally { stop(); await f.dispose(); }
     });
 
@@ -509,7 +512,7 @@ it('restores the current preview after real Session teardown without accepting t
         await f.bridge.activateDesktop('recycled');
         const current = f.sessions.get('recycled'); expect(current).not.toBe(previous);
         // The old Desktop listener is gone; the pending preview owns only rendered data.
-        expect(app.listeners.size).toBe(0); expect(app.authority.inspect().observations.observationSlots).toBe(0);
+        expect(app.listeners.size).toBe(0); expect(app.observe).not.toHaveBeenCalled();
         expect(app.core.store.inspect().activeHolds).toBe(0);
         (f.host as any).emitGuiUpdate({ topicId: 'recycled', type: 'assistant',
             message: { role: 'assistant', content: 'Current Session reply' } });
@@ -517,8 +520,8 @@ it('restores the current preview after real Session teardown without accepting t
         current.app.publish('New incarnation page'); barrier.resume.resolve();
         await vi.waitFor(() => expect(previewBody(f.bridge.getDesktopPreview('recycled'))).toContain('New incarnation page'));
         expect(seen.some(value => value.includes('Held previous Session'))).toBe(false);
-        expect(app.listeners.size).toBe(0); expect(app.authority.inspect().observations.observationSlots).toBe(0);
-        expect(app.core.store.inspect().activeHolds).toBe(0); expect(app.authority.inspect()).toMatchObject({ activeReads: 0, borrowedSnapshots: 0 });
+        expect(app.listeners.size).toBe(0); expect(app.observe).not.toHaveBeenCalled();
+        expect(app.core.store.inspect().activeHolds).toBe(0); expect(app.authority.inspect()).toMatchObject({ activeReads: 0, activeProjects: 0 });
         app.publish('Late old Desktop notification');
         expect(previewBody(f.bridge.getDesktopPreview('recycled'))).toContain('New incarnation page');
         current.app.publish('New incarnation second update');
@@ -589,7 +592,7 @@ it('invalidates the held old result even if the replacement Desktop refuses its 
         await f.bridge.activateDesktop('rebind_closing'); barrier.resume.resolve();
         await vi.waitFor(() => expect(previewBody(f.bridge.getDesktopPreview('rebind_closing'))).toContain('Current closing snapshot'));
         expect(seen.some(value => value.includes('Held old result must not appear'))).toBe(false);
-        expect(previous.app.authority.inspect().observations.observationSlots).toBe(0);
+        expect(previous.app.observe).not.toHaveBeenCalled();
         expect(previous.app.core.store.inspect().activeHolds).toBe(0);
         (f.host as any).emitGuiUpdate({ topicId: 'rebind_closing', type: 'assistant',
             message: { role: 'assistant', content: 'Chat while preview listener is unavailable' } });

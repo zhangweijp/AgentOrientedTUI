@@ -15,7 +15,7 @@ interface ReceiptSession {
 }
 
 const receiptKey = (messageId: string, toolCallId: string, subcallId?: string) => JSON.stringify([messageId, toolCallId, subcallId]);
-const unavailable = (code: string, message: string): ReceiptAccess => ({ kind: 'unavailable', code, message });
+const unavailable = (code: string, message: string): ReceiptAccess => ({ status: 'unavailable', issue: { code, message } });
 
 /** Holds only locators for calls whose outcome the owning session still needs to verify. */
 export class PendingAppReceipts {
@@ -56,12 +56,13 @@ export class PendingAppReceipts {
         const locator = this.locators.get(key);
         if (!locator || locator.desktopId !== session.desktop.id || !session.isCurrent())
             return unavailable('RECEIPT_LOCATOR_UNAVAILABLE', 'No pending receipt belongs to this session and call.');
+        const { appId, instanceId, invocationId } = locator;
         const readAccess = () => {
             if (!session.isCurrent())
                 return { status: 'rejected' as const, issue: { code: 'RECEIPT_SESSION_CHANGED', message: 'The owning session is no longer current.' } };
-            const access = session.desktop.getRunningApp(locator.appId, locator.appInstanceId);
+            const access = session.desktop.getRunningApp(appId, instanceId);
             if (access.status === 'rejected') return access;
-            const app = session.desktop.listApps().find(app => app.appId === locator.appId && app.appInstanceId === locator.appInstanceId);
+            const app = session.desktop.listApps().find(app => app.appId === appId && app.instanceId === instanceId);
             if (!app || !session.isAppEnabled(app.installationId))
                 return { status: 'rejected' as const, issue: { code: 'APP_DISABLED', message: 'This application is disabled in the current session.' } };
             return access;
@@ -74,14 +75,14 @@ export class PendingAppReceipts {
         const access = readAccess();
         if (access.status === 'rejected') return rejected(access.issue);
         let result: ReceiptAccess;
-        try { result = await session.desktop.readReceipt({ desktopId: locator.desktopId, appId: locator.appId,
-            instanceId: locator.appInstanceId, observationId: locator.observationId, invocationId: locator.invocationId }, timeoutMs); }
+        try { result = await session.desktop.readReceipt({ appId, instanceId, invocationId }, timeoutMs === undefined ? undefined : { timeoutMs }); }
         catch { result = unavailable('RECEIPT_READ_FAILED', 'The original App receipt could not be read.'); }
         const current = readAccess();
         if (current.status === 'rejected') return rejected(current.issue);
         if (current.app !== access.app)
             return rejected({ code: 'APP_INSTANCE_MISMATCH', message: 'The original application instance is no longer current.' });
-        if (result.kind === 'receipt' || result.code === 'RESULT_UNAVAILABLE' || result.code === 'RESULT_EXPIRED') this.locators.delete(key);
+        if (result.status !== 'pending' && (result.status !== 'unavailable' || result.issue.code === 'RESULT_UNAVAILABLE'))
+            this.locators.delete(key);
         return result;
     }
 }

@@ -1,6 +1,6 @@
 import os from 'node:os';
 import path from 'node:path';
-import { AOTUIError, readAppManifest, type AppID, type AppLaunchConfig, type IDesktop } from '@aotui/runtime';
+import { AOTUIError, readAppManifest, type AppID, type AppLaunchConfig, type IDesktop, type RegisterAppOptions } from '@aotui/runtime';
 import { Config } from '../config/config.js';
 import { installNpmPackage, removeNpmCache } from './npm-installer.js';
 import { parseInstallSource } from './sources.js';
@@ -45,7 +45,7 @@ type AppSelection = {
     name?: string;
 };
 
-type AppInstallOptions = Pick<Parameters<IDesktop['registerPendingApp']>[0], 'toolsEnabled' | 'projectionLimits' | 'interactionLimits'> & AppSelection & {
+type AppInstallOptions = Pick<RegisterAppOptions, 'toolsEnabled'> & AppSelection & {
     dynamicConfig?: AppLaunchConfig;
     startAll?: boolean;
 };
@@ -221,25 +221,27 @@ export class AppCatalog {
             if (!entry.enabled) continue;
             let installationId: string | undefined;
             let localPath: string | undefined;
+            let phase: AppCatalogFailure['phase'] = 'discovery';
             try {
                 localPath = localAppPath(entry.source);
-                installationId = await desktop.registerPendingApp({ installationId: name, localPath, config,
-                    toolsEnabled: options?.toolsEnabled, projectionLimits: options?.projectionLimits, interactionLimits: options?.interactionLimits });
+                const { metadata: { app_name, ...metadata }, modulePath } = await readAppManifest(localPath);
+                phase = 'register';
+                desktop.registerApp({ installationId: name, name: app_name, ...metadata, modulePath, config,
+                    ...(options?.toolsEnabled === undefined ? {} : { toolsEnabled: options.toolsEnabled }) });
+                installationId = name;
                 if (options?.startAll || (entry.autoStart ?? true)) {
+                    phase = 'install';
                     const { appId } = await desktop.openApp(installationId);
                     results.push({ name, installationId, status: 'installed', appId });
                 } else {
                     results.push({ name, installationId, status: 'registered' });
                 }
             } catch (error) {
-                const result = failedApp(name, installationId ? 'install' : 'register', error, localPath ?? 'apps.' + name + '.source');
-                const manifestFailure = !installationId && ['APP_MANIFEST_INVALID', 'APP_IDENTITY_MISMATCH',
-                    'APP_AUTHORING_PROTOCOL_UNSUPPORTED', 'PERSISTENCE_UNAVAILABLE'].includes(result.issue.code);
-                const phase = manifestFailure || !localPath ? 'discovery' : result.phase;
+                const result = failedApp(name, phase, error, localPath ?? 'apps.' + name + '.source');
                 const appId = installationId
                     ? desktop.listApps().find(app => app.installationId === installationId)?.appId
                     : undefined;
-                results.push({ ...result, phase, ...(installationId ? { installationId } : {}), ...(appId ? { appId } : {}) });
+                results.push({ ...result, ...(installationId ? { installationId } : {}), ...(appId ? { appId } : {}) });
             }
         }
         return results;

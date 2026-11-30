@@ -7,12 +7,12 @@ import { TuiDesktopViewer } from '../../src/gui/components/TuiDesktopViewer.js';
 afterEach(cleanup);
 function fixture() {
     const apps = [
-        { installationId: 'workspace', appId: 'app_0', appInstanceId: 'app_0-run', name: 'system_ide', status: 'running' },
-        { installationId: 'shell', appId: 'app_1', appInstanceId: 'app_1-run', name: 'terminal', status: 'running' },
-        { installationId: 'browser', appId: 'app_2', appInstanceId: 'app_2-run', name: 'lite_browser', status: 'pending' },
+        { installationId: 'workspace', appId: 'app_0', instanceId: 'app_0-run', name: 'system_ide', status: 'running' },
+        { installationId: 'shell', appId: 'app_1', instanceId: 'app_1-run', name: 'terminal', status: 'running' },
+        { installationId: 'browser', name: 'lite_browser', status: 'registered' },
     ];
-    const view = (id: string, name: string, body: string) => ({ toolBindings: [], id, viewInstanceId: id + '-instance', type: name, name,
-        region: id === 'root' ? 'static' : 'dynamic', content: { format: 'markdown-v1', value: body } });
+    const view = (id: string, name: string, body: string) => ({ id, viewInstanceId: id + '-instance', type: name, name,
+        ...(id === 'root' ? { static: true } : {}), body });
     const views = new Map([
         ['app_0', [view('root', 'Root', 'IDE instructions'), view('workspace', 'Workspace', 'Workspace folders')]],
         ['app_1', [view('root', 'Root', 'Terminal instructions'), view('term_console', 'TerminalConsole', 'Terminal sessions')]],
@@ -22,7 +22,7 @@ function fixture() {
     const forbidden = vi.fn(() => { throw new Error('PREVIEW_MUST_NOT_ADOPT_OR_INVOKE'); });
     const desktop = { id: 'preview', listApps: () => apps,
         getRunningApp: vi.fn((appId: string, instanceId: string) => {
-            const client = { preview: vi.fn(async () => ({ status: 'previewed', source: { appId, instanceId, snapshotId: 'snapshot', revision: 1 },
+            const client = { preview: vi.fn(async () => ({ status: 'previewed', appId, instanceId,
                 views: views.get(appId) ?? [] })), observe: forbidden };
             clients.push(client); return { status: 'ready', app: client };
         }),
@@ -85,14 +85,18 @@ describe('Semantic Desktop preview → GUI', () => {
         f.views.get('app_0')!.splice(1, 1); ui.rerender(<TuiDesktopViewer preview={await f.preview()} />);
         expect(screen.getByText('selected file')).toBeInTheDocument();
     });
-    it('represents pending and closed apps without claiming they are running', async () => {
+    it('distinguishes all four owner states and reads views only while running', async () => {
         const f = fixture(), ui = render(<TuiDesktopViewer preview={await f.preview()} />);
         fireEvent.click(screen.getByRole('button', { name: 'lite_browser' }));
-        expect(screen.getByText('PENDING')).toBeInTheDocument(); expect(screen.queryByText('RUNNING')).toBeNull();
+        expect(screen.getByText('REGISTERED')).toBeInTheDocument(); expect(screen.queryByText('RUNNING')).toBeNull();
+        Object.assign(f.apps[2], { appId: 'app_2', instanceId: 'app_2-run', status: 'starting' });
+        ui.rerender(<TuiDesktopViewer preview={await f.preview()} />);
+        expect(screen.getByText('STARTING')).toBeInTheDocument(); expect(screen.queryByText('Browser instructions')).toBeNull();
         f.apps[2].status = 'running'; ui.rerender(<TuiDesktopViewer preview={await f.preview()} />);
         expect(screen.getByText('Browser instructions')).toBeInTheDocument(); expect(screen.getByText('RUNNING')).toBeInTheDocument();
-        f.apps[2].status = 'closed'; ui.rerender(<TuiDesktopViewer preview={await f.preview()} />);
-        expect(screen.getByText('CLOSED')).toBeInTheDocument(); expect(screen.queryByText('Browser instructions')).toBeNull();
+        f.apps[2].status = 'closing'; ui.rerender(<TuiDesktopViewer preview={await f.preview()} />);
+        expect(screen.getByText('CLOSING')).toBeInTheDocument(); expect(screen.queryByText('Browser instructions')).toBeNull();
+        expect(f.desktop.getRunningApp.mock.calls.filter(([id]) => id === 'app_2')).toEqual([['app_2', 'app_2-run']]);
     });
     it('keeps an installed app discoverable when it has no Views', async () => {
         const f = fixture(); f.views.set('app_0', []); render(<TuiDesktopViewer preview={await f.preview()} />);
