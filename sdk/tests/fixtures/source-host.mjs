@@ -1,14 +1,15 @@
 import { readAppManifest, createRuntime, createDesktopId } from '@aotui/runtime';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
+import { selectedViewId } from './core-out/work-items.js';
 
 const runtime = createRuntime();
 try {
     const appDirectory = process.argv[2];
     if (!appDirectory) throw new Error('Pass the compiled Work Items App directory');
-    const { metadata: { app_name: appName } } = await readAppManifest(appDirectory);
-    const id = (await runtime.createDesktop(createDesktopId('demo'))).id;
-    const desktop = runtime.getDesktop(id);
-    const installationId = await desktop.registerPendingApp({ installationId: appName, localPath: appDirectory,
+    const { metadata: { app_name: appName }, modulePath } = await readAppManifest(appDirectory);
+    const desktop = await runtime.createDesktop({ id: createDesktopId('demo') });
+    const installationId = appName;
+    desktop.registerApp({ installationId, name: appName, modulePath,
         config: { AOTUI_DATA_DIR: process.env.AOTUI_DATA_DIR },
     });
     const appId = (await desktop.openApp(installationId)).appId;
@@ -32,7 +33,7 @@ try {
         let receipt;
         try {
             await context.adopt();
-            receipt = await context.executeTool(inspect, { view_id: 'billing_export_2026_11_1', selected: `$ref.${appId}.billing_export_2026_11_1.selected` }, 'inspect-1');
+            receipt = await context.executeTool(inspect, { view_id: selectedViewId, selected: `$ref.${appId}.${selectedViewId}.selected` }, 'inspect-1');
             if (receipt.outcomeStatus !== 'succeeded') throw new Error(`Inspection failed: ${JSON.stringify(receipt)}`);
         } finally {
             await context.release();
@@ -45,7 +46,7 @@ try {
             await next.release();
         }
     } finally {
-        source.dispose();
+        await source.dispose();
     }
 } finally {
     const report = await runtime.beginClose().completion;

@@ -1,67 +1,68 @@
-import { createApp, createView, defineViewType } from '@aotui/sdk';
-const Root = defineViewType({ name: 'root', multiplicity: 'single', region: 'static' });
-const Detail = defineViewType<{ text: string }>()({
-    name: 'detail', multiplicity: 'multiple', region: 'dynamic',
-    tools: { read: { description: 'Read', execute({ context }) { return { success: true, data: { value: context.text } }; } } },
-});
+import { createApp, createView, defineViewType, type ViewFrame, type ViewHandle, type ViewType } from '@aotui/sdk';
+export const Guide = defineViewType({ name: 'Guide', staticText: 'Guide' });
+export const guideHandle = createView(Guide);
+export const Panel = defineViewType({ name: 'Panel', multiplicity: 'single', tools: {
+    refresh: { description: 'Refresh', execute({ input }) {
+        // @ts-expect-error Omitted schema has no business input fields.
+        input.other;
+        return { success: true };
+    } },
+} });
+// @ts-expect-error A static Handle must be opened without ordinary frame fields.
+const ordinaryPanel: ViewHandle<typeof Panel> = guideHandle;
+void ordinaryPanel;
 
-createApp({ app_name: 'static_tuple', viewTypes: [Root, Detail],
-    initialize(app, types) {
-        const [root, detail] = types;
-        const page = createView(root);
-        const file = createView(detail);
-        app.publish(() => [page.frame({ body: 'root' }), file.frame({ body: 'file', context: { text: 'A' } })]);
-        // @ts-expect-error canonical tuple is readonly
-        types[0] = Root;
-        // @ts-expect-error context is required
-        file.frame({ body: 'file' });
-        // @ts-expect-error captured config is readonly
-        if (app.launchConfig) app.launchConfig.tag = 'changed';
-    },
-});
-createApp({ app_name: 'optional_tuple',
-    viewTypes(config) { return config === undefined ? [Root] as const : [Root, Detail] as const; },
-    initialize(app, [root, detail]) {
-        const page = createView(root);
-        // @ts-expect-error optional tuple item must be narrowed
-        createView(detail).frame({ body: 'detail', context: { text: 'B' } });
-        if (detail) app.publish(() => [page.frame({body: 'root'}), createView(detail).frame({ body: 'detail', context: { text: 'B' } })]);
-    },
-});
-createApp({ app_name: 'filter',
-    viewTypes(config) { return [Root, Detail].filter(type => config !== undefined || type === Root); },
-    initialize(app, types) {
-        const detail = types.find((type): type is typeof Detail => type === Detail);
-        if (detail) app.publish(() => [createView(detail).frame({ body: 'detail', context: { text: 'C' } })]);
-    },
-});
-// @ts-expect-error asynchronous declarations are unsupported
-createApp({ app_name: 'async', viewTypes: async () => [Root], initialize() {} });
-// @ts-expect-error initializer may not require an undeclared item
-createApp({ app_name: 'widen', viewTypes: [Root], initialize(_app, _types: readonly [typeof Root, typeof Detail]) {} });
+export const app = createApp({ app_name: 'instance_declarations', async initialize(app) {
+    const directory = typeof app.launchConfig?.folder === 'string' ? app.launchConfig.folder : '/';
+    const Detail = defineDetail(directory);
+    const declarations = [Guide, Panel, Detail] as const satisfies readonly ViewType[];
+    const chosen = app.launchConfig?.details === true ? declarations : [Guide, Panel] as const;
+    const registered: void = app.defineViewTypes(chosen);
+    void registered;
+    const [guideType, panelType, detailType] = chosen;
+    const guide = createView(guideType);
+    const panel = createView(panelType);
+    const result = app.publish(() => {
+        const frames: ViewFrame[] = [guide.frame(), panel.frame({ body: 'Panel' })];
+        // @ts-expect-error Optional tuple item must be narrowed.
+        createView(detailType);
+        if (detailType) {
+            const detail = createView(detailType);
+            frames.push(detail.frame({ body: 'File', context: { file: { path: 'notes.txt' } } }));
+            // @ts-expect-error The descriptor retains its precise context after registration.
+            detail.frame({ body: 'File', context: { file: { path: 123 } } });
+        }
+        return frames;
+    });
+    if (!result.ok) throw Error(result.issue.message);
+    // @ts-expect-error An arbitrary union entry cannot be called with a guessed context.
+    createView(declarations[2] as typeof Guide | typeof Detail).frame({ body: 'File' });
+    // @ts-expect-error Captured launch configuration is readonly.
+    if (app.launchConfig) app.launchConfig.folder = 'changed';
+    const options = app.launchConfig?.options;
+    if (options && typeof options === 'object' && !Array.isArray(options)) {
+        // @ts-expect-error The shared JSON AppLaunchConfig is also deeply readonly.
+        options.folder = 'changed';
+    }
+} });
+export function defineDetail(directory: string) {
+    return defineViewType<{ file: { path: string } }>()({
+        name: 'Detail', multiplicity: 'multiple',
+        tools: { read: { description: 'Read', execute: ({ context }) => ({ success: true, data: { path: directory + context.file.path } }) } },
+    });
+}
 
-// An optional region property is not evidence that the type has a default.
-declare const optionalRegion: { name: string; multiplicity: 'single'; region?: 'static' };
-declare const uncertainRegion: 'dynamic' | undefined;
-const OptionalRegion = defineViewType(optionalRegion);
-const UncertainRegion = defineViewType({ name: 'uncertain', multiplicity: 'single', region: uncertainRegion });
-const OptionalContextRegion = defineViewType<{ text: string }>()({
-    ...optionalRegion,
-    tools: { read: { description: 'Read', execute: ({ context }) => ({ success: true, data: { value: context.text } }) } },
+const Versioned = defineViewType<{ file: { path: string; version: number } }>()({
+    name: 'Versioned', multiplicity: 'multiple',
+    tools: { read: { description: 'Read the frozen version', execute: ({ context }) => ({
+        success: true, data: { version: context.file.version },
+    }) } },
 });
-const UncertainContextRegion = defineViewType<{ text: string }>()({
-    name: 'uncertain_context', multiplicity: 'single', region: uncertainRegion,
-    tools: { read: { description: 'Read', execute: ({ context }) => ({ success: true, data: { value: context.text } }) } },
-});
-// @ts-expect-error Optional defaults require a concrete placement.
-createView(OptionalRegion);
-// @ts-expect-error A default whose value may be undefined requires a concrete placement.
-createView(UncertainRegion);
-// @ts-expect-error The same guarantee applies to contextual declarations.
-createView(OptionalContextRegion);
-// @ts-expect-error A contextual default whose value may be undefined requires placement.
-createView(UncertainContextRegion);
-createView(OptionalRegion, { region: 'dynamic' }).frame({ body: 'x' });
-createView(UncertainRegion, { region: 'static' }).frame({ body: 'x' });
-createView(OptionalContextRegion, { region: 'dynamic' }).frame({ body: 'x', context: { text: 'x' } });
-createView(UncertainContextRegion, { region: 'static' }).frame({ body: 'x', context: { text: 'x' } });
+const versioned = createView(Versioned);
+// @ts-expect-error A handle cannot forget the Context fields its actual handler requires.
+const unversioned: ViewHandle<ReturnType<typeof defineDetail>> = versioned;
+void unversioned;
+// @ts-expect-error Registration belongs to the author initializer.
+createApp({ app_name: 'outside_registration', viewTypes: [Guide], initialize() {} });
+// @ts-expect-error The factory supplies one author context.
+createApp({ app_name: 'tuple_argument', initialize(_app, _types: readonly [typeof Guide]) {} });

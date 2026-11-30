@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import Type from 'typebox';
-import { createRuntime } from '@aotui/runtime';
+import { createRuntime, readAppManifest } from '@aotui/runtime';
 import { createViewOwnedTools } from '@aotui/core/producer';
 import { projectNativeToolSchema } from '@aotui/runtime/adapters';
 import { defineViewType, refParam } from '@aotui/sdk';
@@ -21,10 +21,10 @@ const expectedActions = ['dir/a.txt', 'review task', 'dir/a.txt,dir/b.txt',
     [null, textArgs.path, textArgs.text], [[], textArgs.path, textArgs.text]].map(value => JSON.stringify(value))];
 const selections = [
   ['reorder', 'reverse', {}],
-  ['wrong-type', 'select_file', { target: '$ref.refs.tasks_1.items' }, 'REF_TYPE_MISMATCH'],
+  ['wrong-type', 'select_file', { target: '$ref.refs.tasks_2.items' }, 'REF_TYPE_MISMATCH'],
   ['wrong-shape', 'select_all', { target: '$ref.refs.files_1.items[0]' }, 'REF_VALUE_UNSUPPORTED'],
   ['file', 'select_file', { target: '$ref.refs.files_1.items[0]' }],
-  ['task', 'select_task', { target: '$ref.refs.tasks_1.items' }],
+  ['task', 'select_task', { target: '$ref.refs.tasks_2.items' }],
   ['all', 'select_all', { target: '$ref.refs.files_1.items' }],
   ['many', 'select_many', { ...textArgs, target: ['$ref.refs.files_1.items[1]', '$ref.refs.files_1.items[0]', '$ref.refs.files_1.items[1]'] }],
   ['omitted', 'select_many', textArgs],
@@ -74,16 +74,17 @@ function checkSchemaCapacity() {
 
 try {
   const capacity = checkSchemaCapacity();
-  const desktopId = (await runtime.createDesktop('ref-prompt')).id;
-  const desktop = runtime.getDesktop(desktopId);
+  const desktop = await runtime.createDesktop();
   const broken = new URL('./ref-prompt-broken/', import.meta.url);
   await mkdir(broken, { recursive: true });
   await writeFile(new URL('index.mjs', broken), "export { broken as default } from '../full-out/ref-prompt-app.js';\n");
   await writeFile(new URL('aoapp.json', broken), JSON.stringify({
-    app_name: 'refs', version: '0.1.0', toolAuthoringProtocol: 'view-type-tools-v9',
-    appLifecycleSupport: 'app-lifecycle-v3', entry: { main: './index.mjs' },
+    app_name: 'refs', version: '0.1.0', toolAuthoringProtocol: 'view-type-tools-v10',
+    appLifecycleSupport: 'app-lifecycle-v4', entry: { main: './index.mjs' },
   }));
-  const brokenId = await desktop.registerPendingApp({ installationId: 'broken_refs', localPath: fileURLToPath(broken) });
+  const brokenId = 'broken_refs';
+  const manifest = await readAppManifest(fileURLToPath(broken));
+  desktop.registerApp({ installationId: brokenId, name: manifest.metadata.app_name, modulePath: manifest.modulePath });
   const failure = await desktop.openApp(brokenId).then(() => null, error => error);
   assert.equal(failure?.code, 'INSTALL_FAILED');
   let cause = failure;
@@ -94,8 +95,9 @@ try {
   assert.doesNotMatch(detail, /dir\/a\.txt/);
   assert.match(cause.path ?? detail, /items\.0/);
 
-  const app = await desktop.installDynamicWorkerApp(new URL('./full-out/ref-prompt-app.js', import.meta.url).href,
-    { installationId: 'refs_install', name: 'refs' });
+  desktop.registerApp({ installationId: 'refs_install', name: 'refs',
+    modulePath: fileURLToPath(new URL('./full-out/ref-prompt-app.js', import.meta.url)) });
+  const app = await desktop.openApp('refs_install');
   delete process.env.AOTUI_SYSTEM_INSTRUCTION_PATH;
   const adopt = desktop.adoptTurn.bind(desktop);
   desktop.adoptTurn = selection => {
@@ -104,8 +106,8 @@ try {
     if (result.status !== 'adopted') return result;
     const { turn } = result;
     active = turn;
-    return { ...result, turn: { ...turn, get isCurrent() { return turn.isCurrent; }, async invoke(appId, request, ...options) {
-      const invoked = await turn.invoke(appId, request, ...options);
+    return { ...result, turn: { ...turn, get isCurrent() { return turn.isCurrent; }, async invoke(request, options) {
+      const invoked = await turn.invoke(request, options);
       current?.receipts.push({ request, result: invoked });
       return invoked;
     } } };
@@ -116,7 +118,7 @@ try {
     const turn = { label, window, adoptions: [], receipts: [], toolResults: [] };
     current = turn;
     runs.push(turn);
-    const replies = calls.map(([id, name, args]) => [id, toolName(name), { view_id: 'editor_1', ...args }]);
+    const replies = calls.map(([id, name, args]) => [id, toolName(name), { view_id: 'editor_3', ...args }]);
     try { await runProviderTurn(source, turn, replies, () => assert.deepEqual(turn.adoptions, ['adopted'])); }
     finally { current = undefined; }
     return turn;
@@ -146,7 +148,7 @@ try {
   assert.equal(wire.max_tokens, 256);
   const filesView = wire.messages.find(m => m.role === 'user' && m.content.startsWith('<view view_id="files_1"'));
   assert.match(filesView.content, /\[label\]\(items\[0\]\)/);
-  assert.match(filesView.content, /protected \$ref\.refs\.files_1\.items \(File\[\]\)/);
+  assert.match(filesView.content, /protected \$ref\.refs\.files_1\.items \(type File, element type File\)/);
   assert.ok(filesView.content.includes('\n- password\n'));
   if (checkListWords) {
     for (const line of ['- test.txt — View editor', '- FileDetail: edit, close', '- **Status:** ready',
@@ -161,12 +163,14 @@ try {
       rows.map((row, index) => '    ' + (index + 1) + '. ' + row + '\n').join('')));
   }
   const latest = await app.observe();
-  assert.equal(latest.status, 'prepared', JSON.stringify(latest.issue));
-  const { observation } = latest.candidate;
-  const observedSchemas = new Map(observation.tools.map(tool => [toolName(tool.name),
-    JSON.parse(JSON.stringify(projectNativeToolSchema(tool))),
-  ]));
-  latest.candidate.discard();
+  assert.equal(latest.status, 'observed', JSON.stringify(latest.issue));
+  const { snapshot } = latest;
+  let observedSchemas;
+  try {
+    observedSchemas = new Map(snapshot.tools.map(tool => [toolName(tool.name),
+      JSON.parse(JSON.stringify(projectNativeToolSchema(tool))),
+    ]));
+  } finally { assert.deepEqual(snapshot.release(), []); }
   const schemas = Object.fromEntries(wire.tools.filter(({ function: tool }) => tool.name.startsWith('refs-Editor-select_'))
     .map(({ function: tool }) => {
       assert.deepEqual(tool.parameters, observedSchemas.get(tool.name));
@@ -193,35 +197,46 @@ try {
 
 
   assert.equal(accepted.receipts.length, selections.length);
+  assert.equal(new Set(accepted.receipts.map(({ request }) => request.invocationId)).size, selections.length);
   for (const [i, [id, name, args, code]] of selections.entries()) {
     const { request, result } = accepted.receipts[i];
-    assert.equal(request.invocationId, id);
-    assert.equal(request.viewId, 'editor_1');
+    const modelResult = accepted.toolResults[i];
+    assert.equal(modelResult.toolCallId, id);
+    assert.notEqual(request.invocationId, id);
+    assert.ok(!JSON.stringify(modelResult).includes(request.invocationId));
+    assert.equal(request.viewId, 'editor_3');
     assert.deepEqual({ ...request.input }, args);
-    assert.equal(result.kind, 'receipt');
-    if (!code) assert.equal(result.receipt.outcome.status, 'succeeded', name + ': ' + JSON.stringify(result));
+    assert.equal((await app.readReceipt(id)).status, 'unavailable');
+    if (!code) {
+      assert.equal(result.status, 'completed', name + ': ' + JSON.stringify(result));
+      assert.equal(result.admitted, true);
+      assert.equal(result.result.success, true);
+      assert.deepEqual(await app.readReceipt(request.invocationId), result);
+    }
     else {
-      assert.equal(result.receipt.executionPhase, 'not-dispatched');
-      assert.equal(result.receipt.outcome.code, code);
-      assert.equal(accepted.toolResults[i].error.code, code);
-      assert.match(accepted.toolResults[i].error.message, /File|target/);
+      assert.equal(result.status, 'rejected');
+      assert.equal(result.admitted, false);
+      assert.equal(result.issue.code, code);
+      assert.equal(modelResult.error.code, code);
+      assert.match(modelResult.error.message, /File|target/);
     }
   }
   const next = await source.getContext();
   let oldSource;
   try {
     await next.adopt();
-    const updated = next.messages.find(m => m.content.startsWith('<view view_id="editor_1"'));
+    const updated = next.messages.find(m => m.content.startsWith('<view view_id="editor_3"'));
     const actions = updated.content.split('\n').find(line => line.startsWith('['));
     assert.deepEqual(JSON.parse(actions), expectedActions);
-    const original = accepted.receipts.find(({ request }) => request.invocationId === 'file').request;
-    oldSource = await originalTurn.invoke(app.appId, { ...original, invocationId: 'old-source' });
-    assert.equal(oldSource.code, 'TURN_NOT_ACTIVE', JSON.stringify(oldSource));
+    const original = accepted.receipts[selections.findIndex(([id]) => id === 'file')].request;
+    oldSource = await originalTurn.invoke({ ...original, invocationId: 'old-source' });
+    assert.equal(oldSource.issue.code, 'TURN_NOT_ACTIVE', JSON.stringify(oldSource));
+    assert.equal(oldSource.admitted, false);
   } finally { await next.release(); }
   console.log(JSON.stringify({ diagnostic, threshold, runs, oldSource, expectedActions, params, capacity,
     wireBytes: bytes(accepted.body), toolsBytes: bytes(JSON.stringify(wire.tools)) }));
 } finally {
-  source?.dispose();
+  await source?.dispose();
   const report = await runtime.beginClose().completion;
   assert.ok(report.ok && report.resourcesReleased, JSON.stringify(report));
 }

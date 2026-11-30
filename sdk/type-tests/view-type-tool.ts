@@ -1,12 +1,12 @@
 import Type from 'typebox';
-import { createApp, createView, defineViewType, ref, refParam, type ArgsOf, type JsonValue, type ProjectionLimits,
+import { createApp, createView, defineViewType, ref, refParam, type ArgsOf, type JsonValue,
     type StandardJSONSchemaV1, type ViewHandle } from '@aotui/sdk';
 // @ts-expect-error Per-page author bindings have left the root entry.
 import type { ViewBindings } from '@aotui/sdk';
 // @ts-expect-error Per-page author bindings have left the SDK.
 import type { ToolBinding } from '@aotui/sdk';
 
-type DetailContext = { record(id: string): void };
+type DetailContext = { record: { id: string } };
 const Detail = defineViewType<DetailContext>()({ multiplicity: 'multiple', name:'Detail', tools:{
     use: { description:'Use a ref',
         inputSchema:Type.Object({ selected:refParam('Item',Type.Object({ id:Type.String() })),
@@ -18,35 +18,31 @@ const Detail = defineViewType<DetailContext>()({ multiplicity: 'multiple', name:
             selected.id = 'new';
             // @ts-expect-error Resolved optional Ref arrays are readonly
             many?.push({name:'another'});
-            context.record(id);
-            return {success:true,data:{id,name:name ?? ''}};
+            return {success:true,data:{id,name:name ?? '', record: context.record.id}};
         },
     },
 } });
 const Empty = defineViewType({ multiplicity: 'multiple', name:'Empty' });
-const detailContext: DetailContext = { record() {} };
-const detail = createView(Detail,{idPrefix:'one',region:'dynamic'});
-const empty = createView(Empty,{idPrefix:'empty',region:'static'});
+const detailContext: DetailContext = { record: { id: 'current' } };
+const detail = createView(Detail, { idPrefix: 'one' });
+const empty = createView(Empty, { idPrefix: 'empty' });
 const views: readonly ViewHandle[] = [detail,empty];
-export const plain = createApp({app_name:'plain',viewTypes:[Detail,Empty],initialize(context) {
-    const limits: ProjectionLimits = context.projectionLimits;
-    // @ts-expect-error The Host owns the effective limits, including their nested values.
-    limits.metadata.maxNodes = 4;
+export const plain = createApp({app_name:'plain', initialize(context) {
+    context.defineViewTypes([Detail, Empty]);
     const ready = context.publish(() => [detail.frame({body:'Rows',context:detailContext}), empty.frame({body:'Hello'})]);
-    const opened = context.publish(() => [], {mode:'candidate'});
-    void [ready, opened];
+    void ready;
     // @ts-expect-error The old author entry was removed.
     context.publish({views});
-    // @ts-expect-error Openings use a separate author entry.
+    // @ts-expect-error The same commit operation is used for openings.
     context.publish(() => [], {opening:true});
     // @ts-expect-error No App-wide binding map
     context.publish(() => ({views,bindings:{}}));
 }});
-const oldDeclaration = { name: 'Invalid', tools: { change: { description: 'Modify state' } } };
-// @ts-expect-error Direct declarations only create tool-free ViewTypes
+const oldDeclaration = { name: 'Invalid', multiplicity: 'single' as const, tools: { change: { description: 'Modify state' } } };
+// @ts-expect-error A direct Tool must have its executable declaration.
 defineViewType(oldDeclaration);
 
-type EditorContext = { readonly writable: boolean; replace(id: string, text: string): void };
+type EditorContext = { readonly writable: boolean; file: string };
 const Editor = defineViewType<EditorContext>()({ multiplicity: 'multiple', name: 'Editor',
     tools: {
         replace: {
@@ -59,8 +55,7 @@ const Editor = defineViewType<EditorContext>()({ multiplicity: 'multiple', name:
                 tags: Type.Optional(Type.Array(refParam('Tag', Type.Object({ name: Type.String() })))),
             }),
             enabled: ({ writable }) => writable,
-            execute({ input, context: { replace } }) {
-                replace(input.target.id, input.text.toUpperCase());
+            execute({ input, context }) {
                 const tag: string | undefined = input.tags?.[0]?.name;
                 const mode: 'safe' | undefined = input.mode;
                 const segment: string = input.segments[0]!;
@@ -71,7 +66,7 @@ const Editor = defineViewType<EditorContext>()({ multiplicity: 'multiple', name:
                 // @ts-expect-error Receiver selection stays outside the business input
                 input.view_id;
                 void [tag, mode, segment];
-                return { success: true };
+                return { success: true, data: { file: context.file, id: input.target.id, text: input.text.toUpperCase() } };
             },
         },
         clear: {
@@ -99,9 +94,9 @@ const Editor = defineViewType<EditorContext>()({ multiplicity: 'multiple', name:
         },
     },
 });
-const editorContext: EditorContext = { writable: true, replace() {} };
+const editorContext: EditorContext = { writable: true, file: 'notes.txt' };
 const editorHandle = createView(Editor, {
-    idPrefix: 'editor', region: 'dynamic',
+    idPrefix: 'editor',
 });
 const heterogeneousViews: readonly ViewHandle[] = [editorHandle, detail, empty];
 const editorTool: keyof typeof Editor.tools = 'replace';
@@ -110,7 +105,7 @@ const resetArgs: ArgsOf<typeof Editor.tools.reset> = {};
 // @ts-expect-error The descriptor also retains the empty input contract
 resetArgs.extra;
 void [heterogeneousViews, editorTool, args, resetArgs];
-// @ts-expect-error A plain Tool-owning View requires context
+// @ts-expect-error This Tool-owning View requires its typed context.
 editorHandle.frame({ body: 'Content' });
 type EditorRender = Parameters<typeof editorHandle.frame>[0];
 const invalidRender: EditorRender = {
@@ -137,7 +132,7 @@ declare const standardObject: StandardJSONSchemaV1<{
 }, { must: number; optional: string; pair: [number, number] }>;
 declare const standardValue: StandardJSONSchemaV1<{ path: string }, { path: number }>;
 
-const Inputs = defineViewType<object>()({
+const Inputs = defineViewType({
     name: 'Inputs', multiplicity: 'single', tools: {
         standard: {
             description: 'Use a Standard JSON Schema', inputSchema: standardObject,
@@ -197,7 +192,7 @@ const missingRequired: ArgsOf<typeof Inputs.tools.standard> = { pair: ['a', 1] }
 const openBusiness: ArgsOf<typeof Inputs.tools.open> = { key: 'open', other: [1, false] };
 void [business, wrongBusiness, missingRequired, openBusiness];
 
-const Unions = defineViewType<object>()({
+const Unions = defineViewType({
     name: 'Unions', multiplicity: 'single', tools: {
         typebox: {
             description: 'Read a literal union',

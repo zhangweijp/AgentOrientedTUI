@@ -5,10 +5,7 @@
     "rootDir": ".",
     "strict": true,
     "exactOptionalPropertyTypes": true,
-    "skipLibCheck": false,
-    "lib": [
-      "ES2022"
-    ]
+    "skipLibCheck": false
   },
   "include": [
     "type-tests/*.ts"
