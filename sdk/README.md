@@ -1,12 +1,10 @@
 # @aotui/sdk
 
-为 Agent 编写 AOTUI App。App 持有业务状态，View 展示当前状态，Tool 发起操作并返回结果。一次完整提交同时交付页面、Ref 和工具能力。
+用 TypeScript 为 Agent 编写 AOTUI App。App 管理业务状态，View 呈现可见状态，Tool 发起真实操作并返回结果。一次提交交付 App 当前打开的全部页面、Ref 与工具绑定。
 
 ## 构建第一个 App
 
-在新的 Node ESM 项目里写一个便笺 App。示例从 `@aotui/sdk` 导入，使用 TypeScript 和普通 JSON Schema。
-
-### 初始化作者项目
+在 Node ESM 项目中初始化作者环境。下面的例子只使用普通 JSON Schema。
 
 ```sh
 npm init -y
@@ -14,65 +12,45 @@ npm pkg set name=aotui-notes type=module aotui.app_name=notes
 npm install --save-dev --save-exact typescript@7.0.2
 ```
 
-### 从 npm registry 安装 SDK
-
-在此步骤和下方的本地待发包步骤中选一种。npm 会把精确版本写入 App 的 `package.json`。
-
-```sh
-npm install --save-exact @aotui/sdk@0.9.0
-```
-
-### 使用本地待发包
-
-在初始化并装好其余依赖后，将 `aotui_sdk_tar` 和 `aotui_core_tar` 设为同批 SDK 和 Core 包的绝对路径。tarball 供作者本机编译，App 的 `dependencies` 记录 SDK 的版本号。接收方配置的 npm registry 须提供该版本的 SDK 及其依赖。待发版本也可以由内部 registry 按版本提供。
+验证待发版本时，令 `aotui_sdk_tar` 和 `aotui_core_tar` 指向同批 SDK 和 Core 制品。App 清单记录 SDK 版本，接收方需要能安装同批依赖。正式发布后可从 npm registry 安装对应版本。
 
 ```sh
 npm install --no-save --package-lock=false "$aotui_sdk_tar" "$aotui_core_tar"
 npm pkg set "dependencies.@aotui/sdk=$(node -p "require('./node_modules/@aotui/sdk/package.json').version")"
 ```
 
-registry 可以解析该版本后，作者可用 `npm install` 将 SDK 写入项目的 lockfile。
-
 ## 声明页面与工具
 
-将代码存为 `src/app.ts`。
+将代码存为 `src/app.ts`。便笺内容由当前 App 实例持有。编辑工具通过闭包访问它，页面类型和工具定义一次注册。
 
 ```ts
 import { createApp, createView, defineViewType, type ToolResult } from '@aotui/sdk';
 
-const Note = defineViewType<{ edit(text: string): ToolResult }>()({
-  name: 'Note',
-  multiplicity: 'single',
-  region: 'dynamic',
-  tools: {
-    edit: {
-      description: 'Replace the note, then read the current page.',
-      inputSchema: {
-        type: 'object', properties: { text: { type: 'string' } },
-        required: ['text'], additionalProperties: false,
-      },
-      execute({ input, context }) {
-        return context.edit(input.text);
-      },
-    },
-  },
-});
-
 export default createApp({
-  app_name: 'notes', viewTypes: [Note],
+  app_name: 'notes',
   initialize(app) {
     let text = 'Draft';
-    const page = createView(Note, { id: 'note' });
+    const Note = defineViewType({
+      name: 'Note', id: 'note', multiplicity: 'single',
+      tools: {
+        edit: {
+          description: 'Replace the note, then read the current page.',
+          inputSchema: {
+            type: 'object', properties: { text: { type: 'string' } }, required: ['text'],
+          },
+          execute({ input }): ToolResult {
+            text = input.text;
+            const result = publish();
+            return result.ok ? { success: true }
+              : { success: true, data: { projection: 'failed', issue: result.issue.code } };
+          },
+        },
+      },
+    });
+    app.defineViewTypes([Note]);
+    const page = createView(Note);
     function publish() {
-      return app.publish(() => [page.frame({
-        body: text,
-        context: { edit(next): ToolResult {
-          text = next;
-          const result = publish();
-          return result.ok ? { success: true }
-            : { success: true, data: { projection: 'failed', issue: result.issue.code } };
-        } },
-      })]);
+      return app.publish(() => [page.frame({ body: text })]);
     }
     const first = publish();
     if (!first.ok) throw first.cause ?? new Error(first.issue.message);
@@ -80,22 +58,18 @@ export default createApp({
 });
 ```
 
-首次发布失败会终止初始化。编辑已经更新了业务数据，即使发布失败，收据也会报告已完成的编辑和投影错误。发布成功表示 SDK 完成本地提交，Host 通过后续成功观察取得页面。
-
-将下方配置存为 `tsconfig.json`。
+将下方配置存为 `tsconfig.json`。`AbortSignal` 来自 SDK 的作者上下文，此配置使用标准类型库声明它。已有 Node 类型的项目可以使用自己的 Node 类型配置。
 
 ```json
 {
   "compilerOptions": {
-    "target": "ES2022", "module": "NodeNext", "lib": ["ES2022"], "types": [],
+    "target": "ES2022", "module": "NodeNext", "lib": ["ES2022", "DOM"], "types": [],
     "strict": true, "exactOptionalPropertyTypes": true, "skipLibCheck": false,
     "declaration": true, "rootDir": "src", "outDir": "dist"
   },
   "files": ["src/app.ts"]
 }
 ```
-
-### 生成制品
 
 ```sh
 npm exec -- tsc -p tsconfig.json
@@ -104,76 +78,57 @@ npm exec -- generate-aoapp .
 npm pack
 ```
 
-`generate-aoapp <app-dir>` 从 `package.json` 的 `aotui` 读取 `app_name` 和可选的 `whatItIs`、`whenToUse`，从包顶层读取 `version`、`description`、`main` 和 `types`。它检查入口文件并静态生成 `aoapp.json`。传给 `createApp` 的 `app_name` 须与清单一致，Worker 在启动业务前核对。将 `npm pack` 生成的压缩包交给宿主，例如在接收方运行 `npm install ./aotui-notes-1.0.0.tgz`。用工具 `edit` 传入 `{"text":"Reviewed"}`，下一次观察会显示新正文。宿主调用示例随 `@aotui/runtime` 的 README 提供。
+`generate-aoapp` 检查入口并生成 `aoapp.json`。它从 `aotui` 读取 `app_name`、可选的 `whatItIs` 和 `whenToUse`，从包顶层读取 `version`、`description`、`main` 和 `types`。工厂和包清单使用相同的 `app_name`。宿主可安装生成的 App 包，用 `edit` 传入 `{"text":"Reviewed"}`，在下一次成功观察中读取新正文。
 
-## 页面、实例和工具
+## 页面、工具与 Context
 
-`defineViewType` 一次声明类型、实例数和工具。页面各自提供 `context`。`createView` 可指定 `static` 或 `dynamic` 区域，也可沿用类型的默认区域。类型和页面中至少有一处指定区域。 声明的默认 region 若是可选属性或值可能为 `undefined`，创建页面时必须传入具体 region。
+`initialize(app)` 内调用一次 `app.defineViewTypes([...])`，然后开始提交。不同 App 实例可分别闭包持有文件服务、数据库连接或内存状态。Handle 由 `createView(type)` 创建，拿同一 Handle 发布更新，用新 Handle 表达重新打开。正文是 Markdown 原文，呈现层为它包装框架标记。类型名区分大小写，使用 ASCII 字母、数字、下划线，至少含一个字母。
 
-`createApp` 的 `viewTypes` 可以是静态声明数组，也可以是同步的 `(launchConfig) => declarations`。静态数组在创建 factory 时捕获；动态函数每次 App 实例初始化前只执行一次。框架验证并登记声明后，将实际冻结的声明集合作为 `initialize(app, viewTypes)` 的第二个参数，保留 tuple 与 context 推导。使用该集合中的 descriptor 创建页面。Node Worker 托管路径中，省略配置时为 `undefined`，显式空对象仍为对象；配置在执行端经有界 JSON 捕获并深冻结，声明函数与作者 initializer 使用同一份配置。
+| 页面声明 | 创建与发布 | 调用 |
+| --- | --- | --- |
+| `{ name, multiplicity: 'single', id?, tools?, onClose? }` | `createView(type)`。公开 ID 取声明的 `id` 或类型名。重开沿用公开 ID，旧调用仍属于原来的打开实例。 | 传业务参数 |
+| `{ name, multiplicity: 'multiple', tools?, onClose? }` | `createView(type, { idPrefix })`，前缀可省略。框架分配不复用的 ID。 | 选择接收页面的 `view_id` 并传业务参数 |
+| `{ name, id?, staticText }` | `createView(type)` 后调用 `handle.frame()`。适合内容固定的说明页。 | 纯文本页面 |
 
-单实例默认用类型名作 ID，挂载可传 `id`，调用只填业务参数。多实例共享一组工具，调用必须填接收页面的 XML `view_id`。多实例由框架从 1 开始按 `<prefix>_1`、`<prefix>_2` 顺序编号，挂载可传 `idPrefix`，同一挂载更新或重排时沿用原 ID，同名页关闭后重开会获得新的内部实例标识。`view_type` 区分大小写，仅使用 ASCII 字母、数字或下划线且至少包含一个 ASCII 字母（如 `x_y`、`x_4`）；`id`、`idPrefix` 仅使用 ASCII 字母、数字或下划线且至少包含一个非数字字符。
+普通页面用 `handle.frame({ body, name?, refs? })` 提供投影内容。需要实例依据时使用 `defineViewType<FileContext>()({...})`，并在该类型的每个 Frame 中传入 `context`，例如文件名、版本和可写标志。Core 同步复制并深冻结 JSON Context。`enabled(context)`、`execute({ input, context })`、`onClose.execute({ context })` 使用同次提交的冻结数据。普通 direct 声明的 `enabled()` 是零参数函数。业务服务留在 App 实例闭包里，执行时复核当前对象、权限和版本。
 
-Handle 只包含静态放置信息，可以在模块级共享；实例 context、正文、Ref、名称与业务目标 key 在 `handle.frame({...})` 中提供。收据需要引用新页面时，使用成功的 PublishResult 的 `viewId(handle)` 取得本次提交的 ID；`app.readViewId(handle)` 查询当前健康提交。
+同类型页面共用 Tool Schema。多页调用时，框架把 `view_id` 解析为接收页面，工具收到的 `input` 是校验后的业务参数。一个文件页关闭后，其他文件页仍可使用同一工具。用打开时的身份、冻结 Context 和业务版本区分可见目标与当前外部数据。[双文件 App](examples/files/author-plain.ts)
 
-打开且满足 `enabled(context)` 的页面让工具进入观察。页面的 `frame({ body, context, refs })` 提供业务 Markdown，正文由 Runtime 的呈现入口统一包装。Root 说明业务流程。当轮 Tools 提供当前可用的工具名称、说明与 Schema。
+可关闭页面在 ViewType 中声明 `onClose` 及可选 `enabled`。回调根据被冻结的原页面依据处理关闭，并提交移除该页的完整投影。Host 折叠页面时，页面仍由 App 持有。
 
-Handler 和关闭回调收到采样时发布的函数绑定和原 `context` 引用。发布后保持观察依据稳定，包括嵌套数据与闭包捕获的同类数据。状态变化时发布新的数据对象，稳定的值可以复用。Handler 从原 context 获取操作依据，例如已选对象或当时看到的版本。业务服务仍可实时运行，由 App 校验对象是否存在、权限和写入冲突。
+## 提交与资源
 
-`defineViewType` 可声明 `onClose: { execute({ context }) { ... } }`，也可设置 `enabled(context)`。关闭使用本次 Frame 提供的 context。由 App 检查业务约束并提交移除该页的新投影。关闭回调的成功收据不证明原挂载已经移除；下一次观察确认页面是否仍在。宿主收起窗口或替换预算提示时，App 继续持有页面。
+`app.publish(() => [handle.frame(...), ...])` 同步构建并提交完整投影。成功时可用返回的 `viewId(handle)` 读取本次提交的路由 ID，`app.readViewId(handle)` 查询当前健康提交。失败返回 `{ ok: false, issue, cause? }`。构建或校验失败会使投影不可正常观察，下一次完整成功提交可恢复。首次提交失败应让初始化失败。
 
-同一挂载切换业务目标时设置 `bindingKey`（字符串或安全整数，不含负零）。key 变化会更新 Tool 和 onClose 的激活资格，旧调用不会转向新目标；Ref 仍以原观察的值和可用连续期为准。
+当前默认逻辑上限为 8 MiB UTF-8 JSON，包含所有页面的投影、Ref 值、工具声明和本地 Context。完整投影超出字节边界时返回 `SNAPSHOT_CAPACITY`。App 可据此调整页面内容或导航，Host 按最终模型请求另行计算 token 预算。
 
-## Markdown 正文
+需要用开页或关页控制导航时，先计算下一份页面状态，提交后根据结果决定是否更改 App 自己的导航状态。外部写入成功后，即使投影提交失败，ToolResult 仍记录真实写入结果并附上投影故障。Host 在下一次成功观察中取得新投影。
 
-`handle.frame({ body: markdown })` 提供正文。框架保留原文的缩进、换行和空白，并在模型消息边界包装 View XML。作者在正文中直接写 Markdown 表格、代码围栏和 Mermaid。
+`app.signal` 是真实的 `AbortSignal`，可以传给支持中止的业务 API。使用 `app.registerLifecycle({ close })` 登记实例清理。关闭回调可等待 App 已开始的保存或释放资源。登记后获取资源时，关闭需要能处理部分初始化。后台任务有值得关注的变化时，提交更新后用零参数 `app.requestAttention()` 提醒 Host。
 
 ## 声明业务参数和 Ref 值
 
-用 `ref`、`arrayRef` 和 `formatRef` 发布只读 JSON。每项都要给出 `schema`，SDK 在发布时校验实际值。`private` 只供发布页使用，`protected` 可供同一 App 实例的页面使用，`public` 还允许同一轮模型请求中可见的其他 App 取值。比如通讯录发布 `public` 邮箱数组后，邮件草稿的普通 `string[]` 参数可接收 `"$ref.contacts.list.emails"`。Runtime 按原观察取值。ArrayRef 的整体和元素共用一个登记。`refType` 标记整份业务值，`itemType` 标记数组元素。
+用普通 JSON Schema、可导出 draft-2020-12 的 Standard JSON Schema v1 或 TypeBox 声明工具参数与 Ref 值。工具输入根是带有 `properties` 的对象，省略 `inputSchema` 时接受空对象。工具根上的 `additionalProperties` 缺省为 `false`，显式 `true` 允许附加属性。嵌套声明保持自身规则。`{}` 可用于接受有界 JSON 的普通字段。缺省可选键保持缺席。Core 处理实际导出的业务 Schema，自定义业务规则由 App 执行。
 
-| 页面 `app_id="notes"` `view_id="detail"` 中的标记 | 调用参数 |
-| --- | --- |
-| `[列表](protected items: Note[])` | `"$ref.notes.detail.items"` |
-| `[首项](items[0])` | `"$ref.notes.detail.items[0]"` |
+框架支持对象、数组、固定元组、`enum`、`const`、`anyOf` 和常见范围约束。Standard Schema 可放在 Tool 输入根、Ref 值或 `refParam` 值的位置，作为普通子属性时先导出 JSON Schema。格式规则可放在 App 的业务校验中。
 
-每个具名业务参数接受字面值或兼容的 Ref 地址。参数最外层或直接数组元素可以混用字面值和引用。如果字面值以一个或多个 `$` 紧跟 `ref.` 开头，就在前面再加一个 `$`。字面量 `$ref.x` 发送为 `$$ref.x`，字面量 `$$ref.x` 发送为 `$$$ref.x`。`$HOME`、`$$HOME` 和嵌套 JSON 原样交付。`refParam(refType, schema)` 适用于必须选真实已发布值的参数。handler 始终接收校验后的业务值。Runtime 绑定原观察，App 检查当前对象及外部变更。
+用 `ref`、`arrayRef`、`formatRef` 提供可选的只读 JSON。每项都声明完整值的 Schema，使用 `type`、`enum`、`const` 或带明确备选形状的 `anyOf`。Ref 可为 `private`（发布页）、`protected`（同一 App 实例）或 `public`（可跨 App）。采用的原 Snapshot 及其授予接收者的资格决定实际可用范围。
 
-工具的 `inputSchema` 根是参数对象。业务字段可用 `{}` 接收任意有界 JSON，也可用于数组元素和嵌套字段。Tool 对象的必填项、额外键策略和调用容量仍参与校验。为 Ref 或 `refParam` 声明值结构时，用 `type`、`enum` 或 `const` 约束根形状。如果根形状完全由 `anyOf` 给出，每个备选都要有明确形状，这条规则也适用于嵌套的备选。`{ type: 'object' }` 表示开放对象。Host 根据模型供应商的编码能力判断哪些参数能进入原生 Tools。
-
-地址可以沿已授权的对象键和数组下标取值。以下是普通 TypeScript 通讯录的 `contacts.list` 页使用的 Ref。把 `body` 和 `refs` 连同需要的页面 `context` 交给 `handle.frame({ body, refs, context })`，再由 `app.publish` 提交完整 Frame。
+`ref()` 和 `arrayRef()` 在构造时导出并冻结当次的 Schema 副本。修改原声明后，可用它创建采用新 Schema 的 Ref。发布时按该 Ref 的 Schema 复制、校验和冻结实际值。Ref 描述对象只接受规定的自有、可枚举数据字段。
 
 ```ts
-import { formatRef, ref } from '@aotui/sdk';
+import { arrayRef, formatRef } from '@aotui/sdk';
 
-const people = ref('people', [{ email: 'reader@example.test' }], {
-  scope: 'public',
+const people = arrayRef('people', [{ email: 'reader@example.test' }], {
+  scope: 'public', refType: 'Contacts', itemType: 'Person',
   schema: { type: 'array', items: {
     type: 'object', properties: { email: { type: 'string' } }, required: ['email'],
   } },
 });
-const body = formatRef('联系人', people);
+const body = formatRef('联系人', people) + '\n' + formatRef('第一项', people, 0);
 const refs = [people];
 ```
 
-邮件工具把 `to` 声明为字符串属性。该 Ref 对本轮可见且允许草稿页使用时，模型可传入 `{ "to": "$ref.contacts.list.people[0].email" }`，handler 收到实际邮箱字符串。`["0"]` 选择对象自有键，`[0]` 选择数组元素，`["display.name"]` 选择带点号的键。普通字段通过业务 Schema 验型。`refParam` 的来源资格限于整项 Ref 和已标记的 ArrayRef 元素。
+把 `body` 和 `refs` 交给普通页面的 Frame。若页面是 `contacts.list`，地址 `$ref.contacts.list.people` 选中整个数组，`$ref.contacts.list.people[0]` 选中首个元素，后接 `.email` 可选中邮箱字符串。`refParam('Contacts', schema)` 要求实际已发布的 `Contacts` 根值。`refParam('Person', schema)` 可选实际标记为 `Person` 的数组元素。根名义与元素名义各自声明。省略名义类型时，正文中的结构标签只供阅读。
 
-可以直接编写 JSON Schema、使用可导出 draft-2020-12 的 Standard JSON Schema v1，或在作者项目中按需安装 TypeBox。SDK 都按 JSON Schema 2020-12 的支持子集处理，包含类型、对象、数组、固定长度的元组、`enum`、`const`、`anyOf` 和常用范围约束。工具最外层 `inputSchema` 省略 `additionalProperties` 时由 SDK 默认导出 `false`，显式传 `true` 可放行额外字段。嵌套对象遵守各自声明。框架从同一份登记派生原生 Tool 与 Console 参数。Console 与原生工具使用同样的地址和转义。模型可通过 `system-inspect_ref` 查询可见 Ref 的声明结构，并读取可见 `public` Ref 在原观察中的值。
-
-Standard 实例可以作为完整 Tool 输入、Ref 值或 `refParam` 值的 Schema。普通 JSON Schema 的子属性需要先导出为 JSON Schema。Core 执行实际导出的输入规则，未导出的自定义回调约束由 App 执行。
-
-固定位置由 `prefixItems` 表达，`items: false` 禁止尾项，`minItems` 与固定元素数量一致。原生工具可以填写完整元组或选择一份获准的完整 Ref。普通数组可以在直接元素位置混合兼容的引用和字面值。缺席的可选键在调用中仍然缺席。
-
-## 投影与资源
-
-用 `app.publish(() => [handle.frame({...}), ...])` 提交全部打开的页面。默认 authoritative，失败返回 `{ ok: false, state: 'degraded', issue, cause? }`；成功为 `{ ok: true, epoch, viewId }`。只需交付业务结果时，工具直接返回 `ToolResult`。业务已写入而投影失败时，保留真实写入结果，再从当前业务状态修复页面。
-
-开新页时用 `app.publish(() => frames, { mode: 'candidate' })` 提交候选。候选拒绝返回 `{ ok: false, state: 'preserved', issue, cause? }`，上一份健康投影仍可用；本地已降级时只能用 authoritative 修复。App 可以提示先关闭一页，并在成功后提交业务侧的导航变更。用 `registerLifecycle({ close })` 登记关闭时的清理或显式保存。登记绑定本次 App 实例，返回 `void`。 [SDK 声明](dist/index.d.ts)
-
-### 同一个双文件 App
-
-目录页列出 Host 指定目录里的普通文件。可以放入 `A.txt` 和 `B.txt` 练习，打开两页后共用一个 `edit` Tool，`view_id` 选中 B 时只编辑 B。各文件页都可独立关闭。 [完整双文件 App](examples/files/author-plain.ts) · [工具声明和业务校验](examples/files/files.ts)
-
-### 提醒 Host 关注后台事件
-
-从初始化上下文取 `requestAttention()`。先更新业务状态并提交页面，再调用一次零参数方法。例如后台命令失败时，把退出码写入终端页，然后提醒 Host。Host 决定何时再观察。
+普通字段接收兼容字面值或获准的 Ref 路径。在具名参数的最外层或直接数组元素位置，以一个或多个 `$` 紧跟 `ref.` 开头的字面值需要再加一个 `$`，例如用 `$$ref.x` 传入字面量 `$ref.x`。用 `["display.name"]` 选择含点号的对象键，用 `[0]` 选择数组元素。[SDK 声明](dist/index.d.ts)

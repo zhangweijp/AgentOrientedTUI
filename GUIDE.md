@@ -22,8 +22,8 @@ Host -> Driver Adapter -> Core
 ```
 
 - `host/` is the desktop product shell. It owns the GUI, App distribution, and the `agentina` CLI.
-- `core/` defines shared projection, observation, Ref, and Tool invocation contracts.
-- `runtime/` resolves and manages App instances, Workers, and Host-facing observations.
+- `core/` defines shared Commit, Snapshot, Turn, Ref, and Tool invocation contracts.
+- `runtime/` resolves and manages App instances, executes their work, and provides Host-facing sampling and Turn adoption.
 - `sdk/` is the app authoring layer used to build AOTUI apps.
 - `agent-driver-v2/` is the model execution and tool orchestration layer used by the Host.
 - `demo-apps/` contains apps that exercise the SDK/runtime stack inside the host.
@@ -49,7 +49,7 @@ agent-driver-adapter + runtime -> host
 | Folder | What it is for |
 | --- | --- |
 | `agent-driver-v2/` | LLM execution layer: provider setup, streaming, message aggregation, and tool-call orchestration. |
-| `core/` | Portable projection, snapshot, Ref, observation, and Tool invocation semantics. |
+| `core/` | Portable Commit, Snapshot, Turn, Ref, and Tool invocation semantics. |
 | `runtime/` | Installed App instances, Workers, Desktop lifecycle, and View exposure. |
 | `sdk/` | Author API for TypeScript, including View types, Refs, and Tools. |
 | `host/` | Electron desktop shell, web UI, local services, App catalog, npm installs, and the `agentina` CLI. |
@@ -68,7 +68,7 @@ Use `pnpm -C <folder> …` for individual sibling packages. The root provides `p
 2. **Runtime**
    The execution layer owns the installed App instances and Worker lifecycle.
 3. **Core**
-   Defines the projection, observation, Ref and invocation rules shared across authoring and execution.
+   Defines the Commit, Snapshot, Turn, Ref, and invocation rules shared across authoring and execution.
 4. **SDK**
    The app authoring model. It provides `createApp`, `createView`, typed Refs and Tools for building agent-facing apps.
 5. **Apps**
