@@ -1,0 +1,246 @@
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+import type { AppSnapshot, JsonObject, Turn } from '@aotui/core';
+import type { AppInteractionPolicy, InvocationContext } from '@aotui/core/host';
+import { createAppId, createDesktopId } from '../../spi/core/id-factory.js';
+import type { AppExecutionEvent, AppExecutionRequest, ExecutionReply } from '../../spi/runtime/execution-backend.js';
+import { authorSdk, executionHostFixture } from './__tests__/execution-host-fixture.js';
+
+const ownNames = ['', '__proto__', 'constructor', 'x-aotui-ref', 'x-aotui-parameter-contract', 'line\nname'];
+const literal = { 'x-aotui-ref': { kind: 'DATA' }, 'x-aotui-parameter-contract': 'DATA', refSource: 'DATA',
+    note: '  白纸  ', nestedAddress: '$ref.example.other.text' };
+const publicValue = { label: 'public value', type: 'File', literal };
+
+const appSource = `
+import { appendFileSync } from 'node:fs';
+import { createApp, createView, defineViewType, ref, refParam, arrayRef } from ${JSON.stringify(authorSdk)};
+export default createApp({ app_name: 'reference_fixture', initialize(app) {
+    const objectSchema = { type: 'object', properties: {}, additionalProperties: true };
+    const fileSchema = { type: 'object', properties: {
+        label: { type: 'string' }, type: { type: 'string' }, literal: objectSchema,
+    }, required: ['label', 'type', 'literal'] };
+    const literal = ${JSON.stringify(literal)};
+    const publicValue = ${JSON.stringify(publicValue)};
+    const taggedFile = refParam('File', fileSchema);
+    const names = ${JSON.stringify(ownNames)};
+    function execute({ input, context }) {
+        appendFileSync(app.launchConfig.log, JSON.stringify(context.target) + '\\n');
+        return { success: true, data: {
+            args: input, target: context.target, frozen: Object.isFrozen(input),
+            nestedFrozen: Object.values(input).every(value => typeof value !== 'object' ||
+                (Object.isFrozen(value) && (!value.literal || Object.isFrozen(value.literal)))),
+        } };
+    }
+    const detail = defineViewType()({ name: 'Detail', multiplicity: 'multiple', tools: {
+        named: { description: 'Return exact named Ref slots and ordinary JSON.', inputSchema: {
+            type: 'object', additionalProperties: true,
+            properties: Object.fromEntries([...names.map(name => [name, taggedFile]),
+                ['literal', objectSchema], ['escaped', { type: 'string' }]]),
+            required: [...names, 'literal', 'escaped'],
+        }, execute },
+        select: { description: 'Return one File from the original Ref grant.', inputSchema: {
+            type: 'object', properties: { file: taggedFile }, required: ['file'],
+        }, execute },
+    } });
+    app.defineViewTypes([detail]);
+    const owner = createView(detail, { idPrefix: 'owner' });
+    const sibling = createView(detail, { idPrefix: 'sibling' });
+    const refs = [
+        ref('public', publicValue, { scope: 'public', refType: 'File', schema: fileSchema }),
+        ref('private', { label: 'private value', type: 'File', literal }, { scope: 'private', refType: 'File', schema: fileSchema }),
+        ref('protected', { label: 'protected value', type: 'File', literal }, { scope: 'protected', refType: 'File', schema: fileSchema }),
+        ref('wrongNominal', publicValue, { scope: 'public', refType: 'Data', schema: fileSchema }),
+        ref('excluded', publicValue, { scope: 'public', refType: 'File', schema: fileSchema }),
+        ref('unselected', publicValue, { scope: 'public', refType: 'File', schema: fileSchema }),
+        arrayRef('files', [publicValue], { scope: 'public', refType: 'Folder', itemType: 'File',
+            schema: { type: 'array', items: fileSchema } }),
+    ];
+    const first = app.publish(() => [
+        owner.frame({ name: 'owner', body: 'Owner', context: { target: 'owner' }, refs }),
+        sibling.frame({ name: 'sibling', body: 'Sibling', context: { target: 'sibling' } }),
+    ]);
+    if (!first.ok) throw new Error(first.issue.message);
+} });
+`;
+
+let fixture: Awaited<ReturnType<typeof executionHostFixture>>;
+const cleanup: Array<() => Promise<void>> = [];
+beforeAll(async () => { fixture = await executionHostFixture(); });
+afterEach(async () => { await Promise.all(cleanup.splice(0).reverse().map(close => close())); });
+afterAll(async () => { await fixture?.remove(); });
+
+type ToolReply = Extract<ExecutionReply, { status: 'tool' }>;
+
+async function start(route: string, interceptReply?: (reply: ToolReply, emit: (event: AppExecutionEvent) => void) => void) {
+    const app = await fixture.app(appSource), log = join(app.folder, 'entries');
+    const authorized: InvocationContext[] = [];
+    const dispatched: Array<Extract<AppExecutionRequest, { kind: 'invoke'; operation: 'tool' }>> = [];
+    let exited = false;
+    const policy: AppInteractionPolicy = {
+        project({ source }) { return {
+            toolIds: Object.keys(source.tools), closeViewIds: [],
+            refs: Object.values(source.refs).filter(ref => ref.id !== 'excluded')
+                .map(ref => ({ viewId: ref.ownerViewId, refId: ref.id })),
+        }; },
+        authorize(context) { authorized.push(context); return true; },
+        canReadReceipt: () => true,
+    };
+    const host = new fixture.AppWorkerHost({
+        appId: createAppId(route), desktopId: createDesktopId('refs'), instanceId: route + '-run',
+        name: 'reference_fixture', installationId: route, appModulePath: app.modulePath, config: { log }, policy,
+        backend: { start(launch, emit) {
+            const worker = fixture.nodeWorkerBackend.start(launch, event => {
+                if (event.kind === 'exited') exited = true;
+                if (interceptReply && event.kind === 'reply' && event.status === 'tool') return interceptReply(event, emit);
+                emit(event);
+            });
+            return { send(request) {
+                if (request.kind === 'invoke' && request.operation === 'tool') dispatched.push(request);
+                worker.send(request);
+            }, terminate: () => worker.terminate() };
+        } },
+    });
+    cleanup.push(async () => { expect((await host.beginClose().completion).resourcesReleased).toBe(true); });
+    await host.start();
+    return { host, authorized, dispatched, log, exited: () => exited };
+}
+
+function invoke(turn: Turn, snapshot: AppSnapshot, invocationId: string, tool: 'named' | 'select', input: JsonObject, view = 'owner') {
+    const viewId = snapshot.views.find(candidate => candidate.name === view)!.id;
+    const toolId = snapshot.tools.find(candidate => candidate.name === tool)!.id;
+    return turn.invoke({ kind: 'tool', appId: snapshot.appId, invocationId, toolId, viewId, input });
+}
+
+async function adopt(...hosts: Awaited<ReturnType<typeof start>>[]) {
+    const coordinator = fixture.createTurnCoordinator(), snapshots: AppSnapshot[] = [];
+    cleanup.push(async () => { expect(coordinator.close()).toEqual([]); });
+    try {
+        for (const { host } of hosts) {
+            const observed = await coordinator.observe(host.interaction);
+            if (observed.status !== 'observed') throw new Error(JSON.stringify(observed));
+            snapshots.push(observed.snapshot);
+        }
+        const result = coordinator.adoptTurn({ apps: snapshots.map(snapshot => ({
+            snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+            refs: snapshot.refs.filter(ref => ref.refId !== 'unselected').map(({ viewId, refId }) => ({ viewId, refId })),
+            closeViewIds: [],
+        })) });
+        if (result.status !== 'adopted') throw new Error(JSON.stringify(result));
+        return { turn: result.turn, snapshots };
+    } finally { snapshots.forEach(snapshot => expect(snapshot.release()).toEqual([])); }
+}
+
+const refused = (code: string) => ({ status: 'rejected', admitted: false, issue: { code } });
+const completed = (target: string, label: string) => ({
+    status: 'completed', admitted: true, result: { success: true, data: {
+        target, args: { file: { label } }, frozen: true, nestedFrozen: true,
+    } },
+});
+
+it('preserves own Ref parameter names, ordinary syntax, and exact data through the Node execution boundary', async () => {
+    const run = await start('files');
+    const { turn, snapshots: [snapshot] } = await adopt(run);
+    const owner = snapshot!.views.find(view => view.name === 'owner')!;
+    const address = '$ref.files.' + owner.id + '.public';
+    const input = Object.fromEntries([...ownNames.map(name => [name, address]), ['literal', literal],
+        ['escaped', '$$ref.example.other.text'], ['open', '  $ref.example.other.text  ']]);
+    const expected = Object.fromEntries([...ownNames.map(name => [name, publicValue]), ['literal', literal],
+        ['escaped', '$ref.example.other.text'], ['open', '  $ref.example.other.text  ']]);
+    expect(await invoke(turn, snapshot!, 'wrong-shape', 'named', { ...input, literal: '$ref.files.' + owner.id + '.files' }))
+        .toMatchObject(refused('REF_VALUE_UNSUPPORTED'));
+    const result = await invoke(turn, snapshot!, 'special-slots', 'named', input);
+    if (result.status !== 'completed' || !result.result.success) throw new Error(JSON.stringify(result));
+    const args = result.result.data?.args;
+    if (!args || typeof args !== 'object') throw new Error('The Worker did not return an argument object.');
+    expect(args).toEqual(expected);
+    expect(ownNames.every(name => Object.hasOwn(args, name))).toBe(true);
+    expect(result.result.data).toMatchObject({ target: 'owner', frozen: true, nestedFrozen: true });
+    expect(run.authorized).toHaveLength(1);
+    expect(run.authorized[0]).toMatchObject({ rawInput: input, effectiveInput: expected });
+    expect(run.authorized[0]!.refSources.map(ref => ref.param)).toEqual(ownNames);
+    expect(run.dispatched).toHaveLength(1);
+    expect(run.dispatched[0]).toMatchObject({ input: expected });
+    expect(run.dispatched[0]).not.toHaveProperty('rawInput');
+    expect(run.dispatched[0]).not.toHaveProperty('refSources');
+    expect(await readFile(run.log, 'utf8')).toBe('"owner"\n');
+});
+
+it('enforces nominal and scope grants before dispatch and uses public data after its source Worker exits', async () => {
+    const source = await start('files'), reader = await start('reader');
+    const { turn, snapshots: [original, target] } = await adopt(source, reader);
+    const view = original!.views.find(candidate => candidate.name === 'owner')!;
+    const address = (suffix: string) => '$ref.files.' + view.id + '.' + suffix;
+    expect(JSON.stringify(original!.refs)).not.toContain('private value');
+    expect(turn.inspectRef(address('private.label'), 'schema')).toEqual({ status: 'ready', schema: { type: 'string' } });
+    for (const scope of ['private', 'protected']) {
+        expect(turn.inspectRef(address(scope), 'value')).toMatchObject({ status: 'rejected', issue: { code: 'REF_VALUE_PRIVATE' } });
+        expect(await invoke(turn, target!, scope, 'select', { file: address(scope) })).toMatchObject(refused('TOOL_PERMISSION_DENIED'));
+    }
+    expect(await invoke(turn, original!, 'wrong-receiver', 'select', { file: address('private') }, 'sibling'))
+        .toMatchObject(refused('TOOL_PERMISSION_DENIED'));
+    for (const refId of ['excluded', 'unselected']) {
+        expect(await invoke(turn, target!, refId, 'select', { file: address(refId) })).toMatchObject(refused('REF_NOT_VISIBLE'));
+    }
+    expect(await invoke(turn, target!, 'literal-imitation', 'select', { file: publicValue }))
+        .toMatchObject(refused('REF_TYPE_MISMATCH'));
+    for (const refId of ['wrongNominal', 'files']) {
+        expect(await invoke(turn, target!, refId, 'select', { file: address(refId) })).toMatchObject(refused('REF_TYPE_MISMATCH'));
+    }
+    expect(source.authorized).toEqual([]);
+    expect(reader.authorized).toEqual([]);
+    expect(source.dispatched).toEqual([]);
+    expect(reader.dispatched).toEqual([]);
+
+    expect(await invoke(turn, original!, 'own-private', 'select', { file: address('private') }))
+        .toMatchObject(completed('owner', 'private value'));
+    expect(await invoke(turn, original!, 'same-app-protected', 'select', { file: address('protected') }, 'sibling'))
+        .toMatchObject(completed('sibling', 'protected value'));
+    const close = await source.host.beginClose().completion;
+    expect(close).toMatchObject({ ok: true, resourcesReleased: true });
+    expect(source.exited()).toBe(true);
+    expect(await readFile(source.log, 'utf8')).toBe('"owner"\n"sibling"\n');
+
+    expect(turn.inspectRef(address('private.label'), 'schema')).toEqual({ status: 'ready', schema: { type: 'string' } });
+    expect(turn.inspectRef(address('public'), 'value')).toEqual({ status: 'ready', value: publicValue });
+    expect(await invoke(turn, target!, 'after-exit', 'select', { file: address('files[0]') }))
+        .toMatchObject(completed('owner', 'public value'));
+    expect(reader.authorized[0]!.refSources).toEqual([expect.objectContaining({
+        appId: original!.appId, instanceId: original!.instanceId, snapshotId: original!.id,
+        viewInstanceId: view.viewInstanceId, refId: 'files', refType: 'File', path: [0], value: publicValue,
+    })]);
+    expect(reader.dispatched).toHaveLength(1);
+    expect(await readFile(reader.log, 'utf8')).toBe('"owner"\n');
+});
+
+it('settles a real Worker invocation only when its valid correlated terminal arrives', async () => {
+    let intercept!: NonNullable<Parameters<typeof start>[1]>;
+    const terminal = new Promise<{ reply: ToolReply; emit: (event: AppExecutionEvent) => void }>(resolve => {
+        intercept = (reply, emit) => resolve({ reply, emit });
+    });
+    const run = await start('files', intercept);
+    const { turn, snapshots: [snapshot] } = await adopt(run);
+    const owner = snapshot!.views.find(view => view.name === 'owner')!;
+    const file = '$ref.files.' + owner.id + '.public';
+    const actual = invoke(turn, snapshot!, 'delayed', 'select', { file });
+    const { reply, emit } = await terminal;
+    const malformed = { ...reply, extra: true };
+    const oversized = { ...reply, terminal: { status: 'completed', result: { success: true, data: { padding: 'x'.repeat(1024 * 1024) } } } } as const;
+    try {
+        for (const candidate of [
+            { ...reply, appId: createAppId('other') }, { ...reply, instanceId: 'other-instance' },
+            { ...reply, id: 'other-request' }, { kind: 'reply', status: 'done', id: reply.id, appId: reply.appId, instanceId: reply.instanceId },
+            malformed, oversized,
+        ] as const) {
+            emit(candidate);
+            expect(await run.host.interaction.readReceipt('delayed')).toMatchObject({ status: 'pending', admitted: true });
+        }
+        expect(await invoke(turn, snapshot!, 'while-pending', 'select', { file })).toMatchObject(refused('INVOCATION_BUSY'));
+    } finally { emit(reply); }
+    const receipt = await actual;
+    expect(receipt).toMatchObject(completed('owner', 'public value'));
+    emit(reply);
+    expect(await invoke(turn, snapshot!, 'delayed', 'select', { file })).toEqual(receipt);
+    expect(run.dispatched).toHaveLength(1);
+    expect(await readFile(run.log, 'utf8')).toBe('"owner"\n');
+});

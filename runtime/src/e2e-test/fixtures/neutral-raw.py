@@ -1,65 +1,57 @@
-"""Real JSONL producer for controlled protocol, seal and startup cases."""
+"""Real JSONL peer for startup, receipt drain and receiver-only cases."""
+
+from copy import deepcopy
 import json
-import sys
+import os
 from pathlib import Path
+import sys
 from time import monotonic, sleep
 
+
 mode = sys.argv[1]
+vectors = json.loads((Path(__file__).resolve().parents[3] / "examples" / "app-protocol-v3-vectors.json").read_text())
+identity = {}
+sampled = set()
+original = None
+
+
 def send(**packet):
     print(json.dumps(packet, ensure_ascii=False), flush=True)
 
-def reply(id_, status, **data):
-    send(type="reply", id=id_, status=status, **data)
 
-def verify_seal(open_id):
-    table = [{"name": "File", "multiplicity": "single"}, {"name": "Later", "multiplicity": "multiple"}]
-    def publish(seq, types, mode, declarations=None, error=None, final=False):
-        views = [dict(id="v"+str(i), viewInstanceId="m:"+str(seq*10+i), type=t, name=t,
-                      region="dynamic", body="repaired", tools=[]) for i, t in enumerate(types)]
-        frame = dict(sourceEpoch=seq, producerSeq=seq, healthySince=1, views=views, refs=[], tools=[])
-        args = {} if declarations is None else {"viewTypes": declarations}
-        if final:
-            args["requestId"] = open_id
-        send(type="publish", id="p"+str(seq), mode=mode, frame=frame, **args)
-        result = json.loads(sys.stdin.readline())
-        assert result["type"] == "publishResult" and result["id"] == "p"+str(seq), result
-        if error:
-            assert result["status"] == "rejected", result
-            assert (result["issue"]["code"], result["issue"]["path"]) == ("SNAPSHOT_INVALID", error), result
-        else:
-            assert result["status"] == "accepted", result
-        return result
-    publish(1, ["File"], "candidate", [{"name":"Discarded","multiplicity":"single"}], "$.views[0].type")
-    publish(1, ["File"], "candidate", table)
-    publish(2, [], "candidate", table, "$.viewTypes")
-    publish(2, ["File", "File"], "candidate", error="$.views[1].type")
-    publish(2, [], "candidate")
-    publish(3, ["Unknown"], "authoritative", error="$.views[0].type")
-    publish(4, [], "candidate", [{"name":"Unknown","multiplicity":"single"}], "$.viewTypes")
-    accepted = publish(4, ["Later"], "candidate", final=True)
-    reply(open_id, "done", publication=accepted["publication"])
+def reply(id_, status, **data):
+    send(type="reply", id=id_, status=status, **identity, **data)
+
+
+def wait_for(path):
+    deadline = monotonic() + 10
+    while not path.exists():
+        if monotonic() > deadline:
+            raise TimeoutError(f"The fixture did not release {path.name}")
+        sleep(.01)
+
 
 hello = json.loads(sys.stdin.readline())
-if mode == "late-hello":
-    assert json.loads(sys.stdin.readline())["type"] == "release-hello"
-send(type="hello", protocol="aotui-app", major=1 if mode == "wrong-protocol" else 2,
-     capabilities=[] if mode == "missing-retained" else ["retained-observation"], requires=[])
-original = None
-owner = None
-sampled = set()
-faulted = False
+assert hello["type"] == "hello"
+send(type="hello", protocol="aotui-app", major=vectors["incompatibleMajor"] if mode == "wrong-major" else vectors["hello"]["major"],
+     capabilities=[vectors["unknownOptional"], "attention"],
+     requires=[vectors["unknownRequired"]] if mode == "required-capability" else [])
+
+frame, declarations = deepcopy(vectors["frame"]), vectors["viewTypes"]
 for line in sys.stdin:
     req = json.loads(line)
     kind, id_ = req["type"], req.get("id")
     if kind == "initialize":
-        assert mode != "missing-retained", "Legacy peer initialized despite missing retained-observation"
-        owner = req
-        if mode == "record-limits":
-            Path(req["config"]["trace"]).write_text(json.dumps(req))
+        identity = {key: req[key] for key in ("appId", "instanceId")}
+        config = req.get("config", {})
+        folder = Path(config["folder"]) if "folder" in config else None
+        if folder is not None:
+            (folder / "initialize.json").write_text(json.dumps(req))
         if mode == "init-held":
             original = id_
         elif mode in ("init-failed", "long-message", "long-path", "forged"):
-            issue = {"code": "PROTOCOL_UNSUPPORTED" if mode == "forged" else "APP_INIT_PROBE", "message": "original init failure", "path": "$.probe"}
+            issue = {"code": "PROTOCOL_UNSUPPORTED" if mode == "forged" else "APP_INIT_PROBE",
+                     "message": "original init failure", "path": "$.probe"}
             if mode == "long-message":
                 issue["message"] = "x" * 2047 + "😀" + "end"
             if mode == "long-path":
@@ -68,61 +60,87 @@ for line in sys.stdin:
         else:
             reply(id_, "ready")
     elif kind == "open":
-        if mode == "seal-retry":
-            verify_seal(id_)
-        elif mode == "open-held":
+        if mode == "open-held":
             original = id_
-        else:
-            frame = dict(sourceEpoch=1, producerSeq=1, healthySince=1, views=[], refs=[], tools=[])
-            stamp = dict(appId=owner["appId"], instanceId=owner["instanceId"], sourceEpoch=1, producerSeq=1)
-            send(type="publish", id="frame-1", requestId=id_, mode="authoritative", frame=frame, viewTypes=owner.get("config", {}).get("types", []))
-            reply(id_, "done", publication=stamp)
+            assert folder is not None
+            (folder / "open-held").touch()
+            continue
+        if mode == "static-body":
+            frame["views"][0]["body"] = declarations[0]["staticText"]
+        elif mode == "static-ref":
+            frame["refs"] = [{"viewId": "guide", "id": "text", "scope": "public", "valueSchema": {"type": "string"}, "value": ""}]
+        elif mode == "wrong-static-id":
+            frame["views"][0]["id"] = "wrong"
+        elif mode == "wrong-type":
+            frame["views"][1]["type"] = "Undeclared"
+        elif mode == "oversized":
+            frame["views"][1]["body"] = "x" * (8 * 1024 * 1024)
+        elif mode == "long-static":
+            declarations[0]["staticText"] = "x" * (1024 * 1024)
+        elif mode == "expanded-static-over-budget":
+            declarations[0]["staticText"] = "x" * (5 * 1024 * 1024)
+        elif mode == "oversized-static":
+            declarations[0]["staticText"] = "x" * (8 * 1024 * 1024)
+        elif mode in ("line-at-boundary", "line-over-boundary"):
+            packet = dict(type="reply", id=id_, status="done", **identity, frame=frame, viewTypes=declarations)
+            wire = json.dumps(packet, ensure_ascii=False).encode("utf-8")
+            size = 16 * 1024 * 1024 + int(mode == "line-over-boundary")
+            sys.stdout.buffer.write(wire + b" " * (size - len(wire)) + b"\n")
+            sys.stdout.buffer.flush()
+            if mode == "line-over-boundary":
+                break
+            continue
+        reply(id_, "done", frame=frame, viewTypes=declarations)
+    elif kind == "observe":
+        if req["retain"]:
+            assert id_ not in sampled
+            sampled.add(id_)
+            if mode == "late-sample":
+                (folder / "sample-held").touch()
+                wait_for(folder / "release-sample")
+        args = {"viewTypes": declarations} if mode == "duplicate-declarations" else {}
+        reply(id_, "done", frame=frame, **args)
+    elif kind == "releaseSample":
+        sampled.discard(id_)
+        if folder is not None:
+            (folder / "samples.json").write_text(json.dumps(sorted(sampled)))
+    elif kind == "invoke":
+        assert req["sampleId"] in sampled and all(req[key] == value for key, value in identity.items())
+        assert req["viewId"] == "work" and req["operation"] == "tool" and req["tool"]["name"] == "touch"
+        assert folder is not None
+        (folder / "entered").touch()
+        terminal = {"status": "completed", "result": {"success": True}}
+        if mode == "command-grace":
+            (folder / "pid").write_text(str(os.getpid()))
+            wait_for(folder / "release-exit")
+        if mode == "stdout-ended-live":
+            os.close(1)
+            (folder / "stdout-closed").touch()
+            wait_for(folder / "release-exit")
+            os._exit(0)
+        if mode == "exit-tail":
+            terminal["result"]["data"] = {"text": vectors["text"] * 1000}
+            wire = json.dumps(dict(type="reply", id=id_, status="tool", terminal=terminal, **identity), ensure_ascii=False).encode("utf-8")
+            split = wire.index("🙂".encode("utf-8")) + 1
+            sys.stdout.buffer.write(wire[:split])
+            sys.stdout.buffer.flush()
+            sleep(.02)
+            sys.stdout.buffer.write(wire[split:])
+            sys.stdout.buffer.flush()
+            os._exit(0)
+        if mode == "wrong-reply-first":
+            bogus = {"status": "completed", "result": {"success": False, "error": {"code": "WRONG", "message": "incorrect report"}}}
+            send(type="reply", id=id_, status="tool", terminal=bogus, **{**identity, "instanceId": "wrong"})
+            reply("unrelated", "tool", terminal=bogus)
+        reply(id_, "tool", terminal=terminal)
     elif kind == "stop":
-        reply(id_, "done", cleanup={"state": "stopped", "issues": []})
+        reply(id_, "done")
         if original:
             if mode == "init-held":
                 reply(original, "ready")
             else:
-                reply(original, "failed", issue={"code": "APP_STOPPED", "message": "original open stopped"})
+                reply(original, "done", frame=frame, viewTypes=declarations)
             original = None
     elif kind == "close":
-        if mode == "close-held":
-            folder = Path(owner["config"]["folder"])
-            (folder / "cleanup-entered").touch()
-            deadline = monotonic() + 5
-            while not (folder / "release-cleanup").exists():
-                if monotonic() > deadline:
-                    raise TimeoutError("test did not release cleanup")
-                sleep(.01)
-        reply(id_, "done", cleanup={"state": "completed", "issues": []})
+        reply(id_, "done", cleanup={"status": "not-required"})
         break
-    elif kind == "observe":
-        if mode != "handoff":
-            send(type="projectionCurrent", id=id_, publication=req.get("known"))
-        elif req.get("retain"):
-            assert id_ not in sampled and "known" not in req
-            sampled.add(id_)
-            frame = {**frame, "producerSeq": frame["producerSeq"] + 1}
-            stamp = {**stamp, "producerSeq": frame["producerSeq"]}
-            packets = [
-                dict(type="publish", id="sample-"+id_, requestId=id_, mode="authoritative", frame=frame),
-                dict(type="reply", id=id_, status="done", publication=stamp),
-            ]
-            if not faulted:
-                faulted = True
-                packets.append(dict(type="projectionFailed", producerSeq=frame["producerSeq"]+1,
-                                    sourceEpoch=frame["sourceEpoch"], issue=dict(code="SNAPSHOT_INVALID", message="handoff fault")))
-                frame = {**frame, "producerSeq": frame["producerSeq"]+2,
-                         "sourceEpoch": frame["sourceEpoch"]+1, "healthySince": frame["sourceEpoch"]+1}
-                stamp = {**stamp, "producerSeq": frame["producerSeq"], "sourceEpoch": frame["sourceEpoch"]}
-                packets.append(dict(type="publish", id="recovered", mode="authoritative", frame=frame))
-            sys.stdout.write("".join(json.dumps(packet) + "\n" for packet in packets))
-            sys.stdout.flush()
-        else:
-            assert req.get("known") == stamp
-            Path(owner["config"]["trace"]).write_text(json.dumps(sorted(sampled)))
-            send(type="projectionCurrent", id=id_, publication=stamp)
-    elif kind == "releaseSample":
-        sampled.discard(id_)
-    elif kind == "publishResult":
-        pass

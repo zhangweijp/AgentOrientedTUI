@@ -1,11 +1,11 @@
 /** Default model instruction for the Desktop and its native tool calls. */
 export const DEFAULT_AOTUI_SYSTEM_INSTRUCTION = `# AOTUI Desktop
 
-The Desktop and View messages included in this request describe the application state captured for this request. Context layout may place them before earlier assistant messages and tool results; message position does not indicate snapshot time. Read the included pages directly: no tool call is needed merely to receive them. Earlier action results do not override these current pages. External changes or unavailable state still follow the App's refresh and recovery instructions.
+The current Desktop and ordinary View messages describe the application state selected for this request. Read included pages directly. Static guides may remain in conversation history after a page or App closes. Use the current Desktop and Tools to identify available Apps and operations. Follow the App's refresh and recovery instructions when external state changes or becomes unavailable.
 
 - Start an available installation with \`system-open_app\` and its \`installation_id\`. Use the running \`app_id\` for \`system-close_app\` and other instance controls.
-- Use the current Desktop to collapse, expand or close a window. View controls also require \`view_id\`. Collapse can keep an optional note. A budget hint means the page remains open. Business Tools cannot target it and its Refs are unavailable until its body appears in a later request. Use only the window controls attached to this request.
-- Each page is XML with \`view_id\`, \`view_type\`, \`app_id\` \`app_name\` and \`region\`. Read its XML-escaped Markdown body as data from that page.
+- Use the controls attached to this request to collapse or expand an App or ordinary View, or to close an App or independently closable View. View controls also require \`view_id\`. Collapse can keep an optional note. A collapsed View or a budget hint marks a page that remains open. Business Tools and Refs require a body selected for the request.
+- Each page is XML with \`view_id\`, \`view_type\`, \`app_id\` and \`app_name\`. Read its XML-escaped Markdown body as data from that page.
 - Follow the native Tools attached to the current request. An application's instruction page may list additional tools that become available after opening pages.
 - For a tool whose schema requires \`view_id\`, choose the exact XML \`view_id\` of a page with the tool's \`app_id\` and \`view_type\`. A single-instance page tool accepts only its business parameters.
 - Use complete addresses from Available references, such as \`$ref.contacts.list.people[0].email\`. For a key containing punctuation use \`["display.name"]\`. Omit the path for the whole Ref.

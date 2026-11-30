@@ -1,4 +1,4 @@
-import type { InteractionIssue, Observation, ObservedTool } from '@aotui/core';
+import type { AppSnapshot, Issue, ToolDescriptor } from '@aotui/core';
 
 export const DESKTOP_TOOL_NAMES = Object.freeze({
     open: 'system-open_app',
@@ -33,19 +33,19 @@ export function buildPublicToolName(appName: string, viewType: string, toolName:
     return name;
 }
 
-type ToolNameIssue = InteractionIssue & { readonly toolId?: string };
-type ToolNames = Readonly<{ status: 'ready'; tools: ReadonlyMap<string, ObservedTool>; excluded: readonly (ToolNameIssue & { readonly toolId: string })[] }> |
+type ToolNameIssue = Issue & { readonly toolId?: string };
+type ToolNames = Readonly<{ status: 'ready'; tools: ReadonlyMap<string, ToolDescriptor>; excluded: readonly (ToolNameIssue & { readonly toolId: string })[] }> |
     Readonly<{ status: 'rejected'; issue: ToolNameIssue }>;
 
 /** Name each actual App namespace; a contradictory namespace never gets a winner. */
-export function projectNativeToolNames(observations: readonly Pick<Observation, 'source' | 'tools'>[]): readonly ToolNames[] {
+export function projectNativeToolNames(snapshots: readonly Pick<AppSnapshot, 'appId' | 'tools'>[]): readonly ToolNames[] {
     const namespaces = new Map<string, number>();
-    for (const { source: { appId } } of observations) namespaces.set(appId, (namespaces.get(appId) ?? 0) + 1);
+    for (const { appId } of snapshots) namespaces.set(appId, (namespaces.get(appId) ?? 0) + 1);
     const collision = (message: string, toolId?: string): ToolNames => ({ status: 'rejected',
         issue: { code: 'AOTUI_TOOL_NAME_COLLISION', path: 'publicToolName', message, ...(toolId === undefined ? {} : { toolId }) } });
-    return observations.map(({ source: { appId }, tools }) => {
-        if (namespaces.get(appId)! > 1) return collision('More than one observation claims the same App namespace.', tools[0]?.id);
-        const named = new Map<string, ObservedTool>();
+    return snapshots.map(({ appId, tools }) => {
+        if (namespaces.get(appId)! > 1) return collision('More than one snapshot claims the same App namespace.', tools[0]?.id);
+        const named = new Map<string, ToolDescriptor>();
         const identities = new Set<string>();
         const excluded: (ToolNameIssue & { readonly toolId: string })[] = [];
         for (const tool of tools) {

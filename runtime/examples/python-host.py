@@ -20,7 +20,7 @@ class ProtocolError(RuntimeError):
 
 
 class RuntimeClient:
-    def __init__(self, executable, *, protocol="aotui-stdio", major_version=3, required=(), optional=()):
+    def __init__(self, executable, *, protocol="aotui-stdio", major_version=4, required=(), optional=()):
         required = tuple(required)
         self.process = subprocess.Popen([executable], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         text=True, encoding="utf-8")
@@ -87,7 +87,7 @@ class RuntimeClient:
             self.request_id += 1
             request_id = self.request_id
             line = json.dumps({"id": request_id, "method": method, "params": params}) + "\n"
-            self._pending[request_id] = method, future
+            self._pending[request_id] = method, params.get("turn"), future
             try:
                 self.process.stdin.write(line)
                 self.process.stdin.flush()
@@ -115,12 +115,12 @@ class RuntimeClient:
                 with self._lock:
                     if type(request_id) is not int or request_id not in self._pending:
                         raise RuntimeError(f"Unexpected Runtime reply {reply!r}")
-                    method, future = self._pending[request_id]
+                    method, requested_turn, future = self._pending[request_id]
                     if "error" not in reply:
                         result = reply["result"]
                         if method == "adoptTurn" and result["status"] == "adopted":
                             self.current_turn = result["turn"]
-                        elif method in ("releaseTurn", "shutdown"):
+                        elif method == "shutdown" or method == "releaseTurn" and requested_turn == self.current_turn:
                             self.current_turn = None
                     del self._pending[request_id]
                 if "error" in reply:
@@ -134,9 +134,17 @@ class RuntimeClient:
                 self._failure = failure
                 self.current_turn = None
                 pending, self._pending = self._pending, {}
-            for _, future in pending.values():
+            for _, _, future in pending.values():
                 future.set_exception(failure)
             self._events.put(failure)
+
+
+def register_module(client, installation_id, folder, **options):
+    folder = Path(folder).resolve()
+    manifest = json.loads((folder / "aoapp.json").read_text(encoding="utf-8"))
+    entry = (folder / manifest["entry"]["main"]).resolve()
+    return client.call("registerApp", installationId=installation_id, name=manifest["app_name"],
+                       modulePath=str(entry), **options)
 
 
 def view_key(view):
@@ -144,113 +152,118 @@ def view_key(view):
 
 
 @contextmanager
-def candidate_scope(client):
-    scope_id = client.call("beginCandidateScope")["scopeId"]
+def app_sample(client, app):
+    obtained = client.call("observe", app=app["app"])
+    if obtained["status"] != "observed":
+        raise RuntimeError(obtained)
+    snapshot = obtained["snapshot"]
+
+    def release():
+        return client.call("releaseSample", snapshotId=snapshot["id"])["cleanupIssues"]
+
     try:
-        yield scope_id
+        yield snapshot
     except BaseException as error:
         try:
-            issues = client.call("discardScope", scopeId=scope_id)["cleanupIssues"]
+            issues = release()
             if issues:
-                error.add_note(f"Candidate cleanup also failed: {issues}")
+                error.add_note(f"Sample cleanup also failed: {issues}")
         except Exception as cleanup_error:
-            error.add_note(f"Candidate cleanup also failed: {cleanup_error}")
+            error.add_note(f"Sample cleanup also failed: {cleanup_error}")
         raise
     else:
-        issues = client.call("discardScope", scopeId=scope_id)["cleanupIssues"]
+        issues = release()
         if issues:
-            warnings.warn(f"Candidate cleanup reported: {issues}", stacklevel=2)
+            warnings.warn(f"Sample cleanup reported: {issues}", stacklevel=2)
 
 
 def route_native_tool(tools, tool_name, raw_input, invocation_id):
+    def refused(code, message, path=None):
+        issue = {"code": code, "message": message}
+        if path is not None:
+            issue["path"] = path
+        return {"status": "rejected", "admitted": False, "issue": issue}
+
     tool = next((item for item in tools if item["name"] == tool_name and "toolId" in item), None)
     if tool is None:
-        return {"kind": "refused", "code": "TOOL_UNAVAILABLE", "message": "This Tool was not published in the original request."}
+        return refused("TOOL_UNAVAILABLE", "This Tool was not published in the original request.")
     if not isinstance(raw_input, dict):
-        return {"kind": "refused", "code": "INVOCATION_INVALID", "message": "Tool input must be an object."}
+        return refused("INVOCATION_INVALID", "Tool input must be an object.")
     has_view_id = "view_id" in raw_input
     view_id = raw_input.get("view_id")
     multiple = tool["multiplicity"] == "multiple"
     if (multiple and (not isinstance(view_id, str) or not view_id)) or (not multiple and has_view_id):
-        msg = ("Choose the receiving page with its string view_id ($.view_id)." if multiple
-               else "This single-instance tool takes no view_id ($.view_id).")
-        return {"kind": "refused", "code": "TOOL_INVALID_ARGS", "message": msg, "path": "$.view_id"}
-    business_input = {k: v for k, v in raw_input.items() if k != "view_id"} if has_view_id else dict(raw_input)
-    invocation = {"observationId": tool["observationId"], "toolId": tool["toolId"], "invocationId": invocation_id, "input": business_input}
+        message = ("Choose the receiving page with its string view_id ($.view_id)." if multiple
+                   else "This single-instance tool takes no view_id ($.view_id).")
+        return refused("TOOL_INVALID_ARGS", message, "$.view_id")
+    business_input = {key: value for key, value in raw_input.items() if key != "view_id"}
+    invocation = {"kind": "tool", "appId": tool["appId"], "toolId": tool["toolId"],
+                  "invocationId": invocation_id, "input": business_input}
     if multiple:
         invocation["viewId"] = view_id
-    return {"kind": "routed", "invocation": invocation}
+    return {"status": "ready", "invocation": invocation}
 
 
 def prepare_turn(client, app, *, budget_hints=()):
-    with candidate_scope(client) as scope_id:
-        prepared = client.call("observe", app=app["app"], scopeId=scope_id)
-        if prepared["status"] != "prepared":
-            raise RuntimeError(prepared)
-        observation = prepared["observation"]
+    with app_sample(client, app) as snapshot:
         folded = app.setdefault("folded", {})
-        mounts = {view_key(view) for view in observation["views"]}
+        mounts = {view_key(view) for view in snapshot["views"] if not view.get("static")}
         for key in list(folded):
             if key is not None and key not in mounts:
                 del folded[key]
         views = []
-        for view in observation["views"]:
-            choice = {"viewInstanceId": view["viewInstanceId"], "kind": "body"}
-            if view_key(view) in folded:
-                choice.update(kind="collapsed", note=folded[view_key(view)])
+        for view in snapshot["views"]:
+            if view.get("static"):
+                continue
+            key = view_key(view)
+            if key in folded:
+                views.append({"viewInstanceId": key[1], "kind": "collapsed", "note": folded[key]})
             elif view["id"] in budget_hints:
-                choice.update(kind="hint")
-            views.append(choice)
-        item = {"candidate": prepared["candidate"], "views": views, "collapsed": None in folded}
+                views.append({"viewInstanceId": key[1], "kind": "hint"})
+        item = {"snapshotId": snapshot["id"], "views": views, "collapsed": None in folded}
         if None in folded:
             item["note"] = folded[None]
         catalog = [entry["installationId"] for entry in client.call("listApps")
-                   if entry.get("appInstanceId") == app["instanceId"]]
+                   if entry.get("instanceId") == app["instanceId"]]
         app["installationId"] = catalog[0] if catalog else None
         plan = {"apps": [item], "catalog": catalog,
                 "capabilities": ["open", "close", "collapse", "expand", "collapseView", "expandView", "closeView", "inspectRef"]}
-        presented = client.call("presentTurn", scopeId=scope_id, **plan)
+        presented = client.call("presentTurn", **plan)
         if presented.get("status") != "ready":
             raise RuntimeError(presented)
-        pages = [{"role": "user", "content": view["content"], "region": view["region"]} for view in presented["views"]]
-        messages = [{"role": "user", "content": presented["instruction"]},
-                    *[page for page in pages if page["region"] == "static"],
-                    {"role": "user", "content": presented["desktop"]},
-                    *[page for page in pages if page["region"] == "dynamic"]]
-        adopted = client.call("adoptTurn", scopeId=scope_id, apps=presented["apps"])
+
+        def message(content):
+            return {"role": "user", "content": content}
+
+        messages = [message(presented["instruction"]),
+                    *[message(view["content"]) for view in presented["views"] if view.get("static")],
+                    message(presented["desktop"]),
+                    *[message(view["content"]) for view in presented["views"] if not view.get("static")]]
+        adopted = client.call("adoptTurn", apps=presented["apps"])
         if adopted["status"] != "adopted":
             raise RuntimeError(adopted)
         if adopted["cleanupIssues"]:
             warnings.warn(f"Previous turn cleanup reported: {adopted['cleanupIssues']}", stacklevel=2)
-        return adopted["turn"], {**observation, "closeRoutes": presented["closeRoutes"]}, messages, presented["tools"]
+        return adopted["turn"], {**snapshot, "closeRoutes": presented["closeRoutes"]}, messages, presented["tools"]
 
 
 def close_only(client, app, target, invocation_id):
-    """At a serial Host boundary, close one original mount, without business/Ref grants.
-
-    The caller must have finished model output and ToolCalls consumption, including
-    saving results, and released its actual turn. This helper does not replace one.
-    """
+    """Close one opening after the caller has finished and released its model Turn."""
     if client.current_turn is not None:
         raise RuntimeError("Finish and release the current model turn before close-only preparation.")
-    with candidate_scope(client) as scope_id:
-        prepared = client.call("observe", app=app["app"], scopeId=scope_id)
-        if prepared["status"] != "prepared":
-            raise RuntimeError(prepared)
-        observation = prepared["observation"]
-        if not any(view["id"] == target["viewId"] and view["viewInstanceId"] == target["viewInstanceId"]
-                   and view.get("canClose") for view in observation["views"]):
-            raise RuntimeError("The original mount is no longer closable.")
-        adopted = client.call("adoptTurn", scopeId=scope_id, apps=[{
-            "candidate": prepared["candidate"],
-            "windows": {"activeViews": [], "closeViews": [{"viewId": target["viewId"], "viewInstanceId": target["viewInstanceId"]}]},
-            "toolIds": [],
+    with app_sample(client, app) as snapshot:
+        if not any(view_key(view) == (target["viewId"], target["viewInstanceId"]) and view["canClose"]
+                   for view in snapshot["views"]):
+            raise RuntimeError("The original opening is no longer closable.")
+        adopted = client.call("adoptTurn", apps=[{
+            "snapshotId": snapshot["id"], "viewIds": [], "toolIds": [], "refs": [], "closeViewIds": [target["viewId"]],
         }])
         if adopted["status"] != "adopted":
             raise RuntimeError(adopted)
         turn = adopted["turn"]
         try:
-            return client.call("closeView", turn=turn, invocationId=invocation_id, target=target)
+            return client.call("invoke", turn=turn, kind="closeView", appId=app["appId"],
+                               viewId=target["viewId"], invocationId=invocation_id)
         finally:
             issues = client.call("releaseTurn", turn=turn)["cleanupIssues"]
             if issues:
@@ -258,9 +271,9 @@ def close_only(client, app, target, invocation_id):
 
 
 def apply_window_tool(client, app, prepared, tool_name, *, app_id=None, installation_id=None, view_id=None, note="", invocation_id=None):
-    turn, observation, _, tools = prepared
+    turn, snapshot, _, tools = prepared
     if turn != client.current_turn:
-        raise RuntimeError({"error": {"code": "TURN_NOT_ACTIVE"}})
+        raise RuntimeError({"status": "rejected", "issue": {"code": "TURN_NOT_ACTIVE"}})
     if not any(tool["name"] == tool_name and "toolId" not in tool for tool in tools):
         raise ValueError("Choose a window action from this request.")
     if tool_name == "system-open_app":
@@ -272,36 +285,23 @@ def apply_window_tool(client, app, prepared, tool_name, *, app_id=None, installa
     if tool_name == "system-close_app":
         return client.call("closeApp", appId=app["appId"], instanceId=app["instanceId"])
     if tool_name == "system-close_view":
-        view = next((item for item in observation.get("closeRoutes", []) if item["viewId"] == view_id
-                     and item["appId"] == app["appId"] and item["instanceId"] == app["instanceId"]), None)
-        if view is None or not invocation_id:
+        route = next((item for item in snapshot["closeRoutes"] if item["viewId"] == view_id and item["appId"] == app["appId"]), None)
+        if route is None or not invocation_id:
             raise ValueError("Choose an original close target and pass the model call ID.")
-        # The original observation is authoritative for the request target.
-        # Never read the latest inventory before an exact repeated invocation.
-        return client.call("closeView", turn=turn, invocationId=invocation_id, target={
-            "appId": app["appId"], "instanceId": app["instanceId"],
-            "viewId": view["viewId"], "viewInstanceId": view["viewInstanceId"],
-        })
-    target = {"app": app["app"], "turn": turn}
+        return client.call("invoke", turn=turn, kind="closeView", invocationId=invocation_id, **route)
+
     key = None
-    live = client.call("getAppWindows", app=app["app"])
-    if live is None:
-        raise ValueError("This App is no longer running.")
     if tool_name.endswith("_view"):
-        view = next((item for item in observation["views"] if item["id"] == view_id), None)
+        view = next((item for item in snapshot["views"] if item["id"] == view_id and not item.get("static")), None)
         if view is None:
-            raise ValueError("Choose a View ID from this request.")
+            raise ValueError("Choose an ordinary View ID from this request.")
         key = view_key(view)
-        target.update(viewId=key[0], viewInstanceId=key[1])
-        if not any((item["viewId"], item["viewInstanceId"]) == key for item in live["views"]):
-            raise ValueError("This View has been closed or replaced.")
     folded = app["folded"]
     if key is not None and None in folded:
         raise ValueError("Expand this App before managing its Views.")
     if tool_name.startswith("system-collapse_"):
         if key in folded or not isinstance(note, str):
             raise ValueError("Collapse an open window and supply a string note if needed.")
-        client.call("revokeWindowAccess", **target, channel="all" if key is None else "body")
         folded[key] = note
     else:
         if key not in folded:
@@ -310,20 +310,20 @@ def apply_window_tool(client, app, prepared, tool_name, *, app_id=None, installa
     return {"status": "succeeded"}
 
 
-def invoke(client, app, prepared, tool_name, invocation, **args):
+def invoke(client, prepared, tool_name, invocation_id, **args):
     turn, _, _, tools = prepared
-    tool = next((item for item in tools if item["name"] == tool_name), None)
-    if tool is None:
-        raise ValueError("Choose a tool name from this request.")
     if tool_name == "system-inspect_ref":
+        if not any(tool["name"] == tool_name for tool in tools):
+            raise ValueError("Choose a Tool from this request.")
         return client.call("inspectRef", turn=turn, **args)
-    if "toolId" not in tool:
-        raise ValueError("Choose an App tool, or use the window action handler.")
-    routed = route_native_tool(tools, tool_name, args, invocation)
-    if routed["kind"] == "refused":
-        raise RuntimeError(routed)
-    receipt = client.call("invoke", turn=turn, **routed["invocation"])
-    if receipt["kind"] != "receipt" or receipt["receipt"]["outcome"]["status"] != "succeeded":
+    routed = route_native_tool(tools, tool_name, args, invocation_id)
+    if routed["status"] == "rejected":
+        return routed
+    return client.call("invoke", turn=turn, **routed["invocation"])
+
+
+def completed(receipt):
+    if receipt["status"] != "completed" or not receipt["result"]["success"]:
         raise RuntimeError(receipt)
     return receipt
 
@@ -337,43 +337,34 @@ def main():
         folder = Path(temp)
         for name, value in (("a.txt", "Alpha"), ("b.txt", "Bravo")):
             (folder / name).write_text(value, encoding="utf-8")
-        client.call("registerApp", installationId="files", localPath=str(args.app.resolve()), config={"folder": temp})
+        register_module(client, "files", args.app, config={"folder": temp})
         app = client.call("openApp", installationId="files")
-        app["name"] = next(item["name"] for item in client.call("listApps") if item.get("appId") == app["appId"])
         open_file = f"{app['appId']}-Directory-open_file"
         edit = f"{app['appId']}-File-edit"
         first = prepare_turn(client, app)
         assert all(tool["name"] != edit for tool in first[3])
-        invoke(client, app, first, open_file, "open-a", name="a.txt")
-        invoke(client, app, first, open_file, "open-b", name="b.txt")
+        completed(invoke(client, first, open_file, "open-a", name="a.txt"))
+        completed(invoke(client, first, open_file, "open-b", name="b.txt"))
         prepared = prepare_turn(client, app)
         assert sum(tool["name"] == edit for tool in prepared[3]) == 1
-        target = next(view["id"] for view in prepared[1]["views"] if view["name"] == "b.txt")
-        address = f"$ref.{app['appId']}.{target}.text"
-        assert invoke(client, app, prepared, "system-inspect_ref", "inspect-b", address=address, mode="value") == {"status": "ready", "value": "Bravo"}
+        target = next(view for view in prepared[1]["views"] if view["name"] == "b.txt")
+        address = f"$ref.{app['appId']}.{target['id']}.text"
+        assert invoke(client, prepared, "system-inspect_ref", "inspect-b", address=address, mode="value") == {"status": "ready", "value": "Bravo"}
         batch = client.call("readPublicRefs", turn=prepared[0], addresses=[address])
         assert batch["status"] == "ready" and [item["value"] for item in batch["refs"]] == ["Bravo"]
-        receipt = invoke(client, app, prepared, edit, "edit-b", view_id=target, expected=address, text="Bravo updated")
+        receipt = completed(invoke(client, prepared, edit, "edit-b", view_id=target["id"], expected=address, text="Bravo updated"))
         shown = prepare_turn(client, app)
-        recovered = client.call("readReceipt", app=app["app"], observationId=prepared[1]["observationId"], invocationId="edit-b")
-        assert recovered == receipt
+        assert client.call("readReceipt", app=app["app"], invocationId="edit-b") == receipt
         disk = {name: (folder / name).read_text(encoding="utf-8") for name in ("a.txt", "b.txt")}
         assert disk == {"a.txt": "Alpha", "b.txt": "Bravo updated"}
         assert sum("Bravo updated" in message["content"] for message in shown[2]) == 1
-        # Model output and its operation consumption have finished. Retire the actual
-        # Turn before preparing the narrowly scoped management operation.
-        chosen = next(route for route in shown[1]["closeRoutes"] if route["viewId"] == target)
         client.call("releaseTurn", turn=shown[0])
-        closed = close_only(client, app, {key: chosen[key] for key in
-                            ("appId", "instanceId", "viewId", "viewInstanceId")}, "close-b")
-        assert closed["kind"] == "receipt" and closed["receipt"]["outcome"]["status"] == "succeeded"
+        closed = completed(close_only(client, app, {"viewId": target["id"], "viewInstanceId": target["viewInstanceId"]}, "close-b"))
         assert client.current_turn is None
-        # An actual close callback result is not evidence of physical App release.
-        directory = next(entry for entry in client.call("listApps") if entry["installationId"] == "files")
-        report = client.call("closeApp", appId=directory["appId"], instanceId=directory["appInstanceId"])
-        assert report["resourcesReleased"]
-        print(json.dumps({"messages": prepared[2], "tools": prepared[3], "receipt": receipt["receipt"],
-                          "files": disk, "closeReceipt": closed["receipt"], "closeReport": report}))
+        report = client.call("closeApp", appId=app["appId"], instanceId=app["instanceId"])
+        assert report["status"] == "settled" and report["report"]["resourcesReleased"]
+        print(json.dumps({"messages": prepared[2], "tools": prepared[3], "receipt": receipt,
+                          "files": disk, "closeReceipt": closed, "closeReport": report["report"]}))
 
 
 if __name__ == "__main__":

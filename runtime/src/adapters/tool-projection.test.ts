@@ -126,6 +126,6 @@ it('reports exact unsupported schema paths and bounded JSON failures', () => {
         code: 'MODEL_TOOL_SCHEMA_UNSUPPORTED', path: '$["properties"]["deep"]["const"]' + '[0]'.repeat(46), message: 'Depth budget exceeded',
     }));
     expect(() => compile({ ...base, properties: { wide: { enum: Array(100_001).fill(null) } } })).toThrow(expect.objectContaining({
-        code: 'MODEL_TOOL_SCHEMA_UNSUPPORTED', path: '$["properties"]["wide"]["enum"]', message: 'Encoded JSON exceeds the byte limit',
+        code: 'MODEL_TOOL_SCHEMA_UNSUPPORTED', path: '$["properties"]["wide"]["enum"]', message: 'Node budget exceeded',
     }));
 });

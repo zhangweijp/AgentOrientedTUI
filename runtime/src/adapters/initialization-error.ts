@@ -1,12 +1,23 @@
-import type { InteractionIssue } from '@aotui/core';
+import type { Issue } from '@aotui/core';
 import { copyWireJson } from '@aotui/core';
 import { exact, invocationObject } from './worker-message-capture.js';
-import type { WorkerError, WorkerInitializationDiagnostic } from '../spi/worker-protocol/messages.js';
+interface WorkerInitializationDiagnostic {
+    readonly phase: 'INIT' | 'OPEN';
+    readonly name: string;
+    readonly message: string;
+    readonly code?: string;
+    readonly path?: string;
+    readonly stack?: string;
+    readonly truncated?: true;
+}
+interface WorkerError extends Issue {
+    readonly diagnostic?: WorkerInitializationDiagnostic;
+}
 
 // Only Runtime validation branches can establish this provenance. App issues
 // with an identical code are ordinary startup failures.
-const protocolIssues = new WeakMap<object, InteractionIssue>();
-export function runtimeProtocolError(issue: InteractionIssue): Error & InteractionIssue {
+const protocolIssues = new WeakMap<object, Issue>();
+export function runtimeProtocolError(issue: Issue): Error & Issue {
     const value = Object.freeze({ code: issue.code, message: issue.message,
         ...(issue.path === undefined ? {} : { path: issue.path }) });
     const error = Object.assign(new Error(value.message), value);
@@ -14,7 +25,7 @@ export function runtimeProtocolError(issue: InteractionIssue): Error & Interacti
     return error;
 }
 
-export function readRuntimeProtocolIssue(error: unknown): InteractionIssue | undefined {
+export function readRuntimeProtocolIssue(error: unknown): Issue | undefined {
     try { for (let depth = 0; depth < 8 && error !== null && typeof error === 'object'; depth++) {
         const issue = protocolIssues.get(error);
         if (issue) return issue;

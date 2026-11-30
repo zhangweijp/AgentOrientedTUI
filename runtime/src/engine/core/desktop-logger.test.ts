@@ -1,10 +1,12 @@
 import { expect, it } from 'vitest';
 import { defineRuntimeConfig } from '../../spi/config/index.js';
+import { createDesktopId } from '../../spi/core/id-factory.js';
 import { Desktop } from './desktop.js';
 
 it('bounds each Desktop log and preserves the other Desktop on close', async () => {
     const runtimeConfig = defineRuntimeConfig({ logger: { maxSystemLogs: 10 } });
-    const first = new Desktop('desk', { runtimeConfig }), neighbor = new Desktop('desk:a', { runtimeConfig });
+    const id = createDesktopId('desk');
+    const first = new Desktop(id, { runtimeConfig }), neighbor = new Desktop(createDesktopId('desk:a'), { runtimeConfig });
     for (let index = 0; index < 10; index++) first.logSystem('old-' + index);
     first.logSystem('warning', 'warn');
     first.logSystem('error', 'error');
@@ -18,7 +20,7 @@ it('bounds each Desktop log and preserves the other Desktop on close', async () 
     ]);
 
     await first.beginClose().completion;
-    const next = new Desktop('desk', { runtimeConfig });
+    const next = new Desktop(id, { runtimeConfig });
     first.logSystem('late');
     expect(first.getSystemLogs()).toEqual([]);
     expect(next.getSystemLogs().map(entry => entry.message)).toEqual(['Desktop initialized.']);

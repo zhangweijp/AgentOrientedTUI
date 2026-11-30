@@ -3,8 +3,9 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { readAppManifest, resolveAppModule } from './manifest.js';
-import { createRuntime } from '../../index.js';
+import { readAppManifest } from './manifest.js';
+import { APP_LIFECYCLE_PROTOCOL, VIEW_TYPE_TOOL_PROTOCOL } from '@aotui/core/producer';
+import { createRuntime } from '../../facades/facades.js';
 
 let directory: string;
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'aotui-manifest-')); });
@@ -18,7 +19,7 @@ async function app(fields: Record<string, unknown> = {}) {
     await writeFile(modulePath, 'throw new Error("Discovery must not import the App.");');
     await writeFile(manifestPath, JSON.stringify({
         app_name: '3' + 'a'.repeat(50), version: '1.0.0', description: 'Declared description',
-        toolAuthoringProtocol: 'view-type-tools-v9', appLifecycleSupport: 'app-lifecycle-v3',
+        toolAuthoringProtocol: VIEW_TYPE_TOOL_PROTOCOL, appLifecycleSupport: APP_LIFECYCLE_PROTOCOL,
         entry: { main: './dist/entry.mjs' }, ...fields,
     }));
     return { modulePath, manifestPath };
@@ -31,9 +32,6 @@ it('discovers the same immutable metadata from a directory or its generated entr
     expect(Object.isFrozen(result) && Object.isFrozen(result.metadata)).toBe(true);
     expect(await readAppManifest(modulePath)).toEqual(result);
     expect(await readAppManifest(pathToFileURL(modulePath).href)).toEqual(result);
-    expect(() => resolveAppModule(modulePath, 'other')).toThrow(expect.objectContaining({
-        code: 'APP_IDENTITY_MISMATCH', context: expect.objectContaining({ path: 'options.name' }),
-    }));
 });
 
 it('rejects unmatched and nonexistent explicit files without falling back to the declared entry', async () => {
@@ -51,7 +49,7 @@ it.each([
     [{ entry: { main: './dist/missing.mjs' } }, 'APP_MANIFEST_INVALID', 'entry.main'],
     [{ toolAuthoringProtocol: 'old' }, 'APP_AUTHORING_PROTOCOL_UNSUPPORTED', 'toolAuthoringProtocol'],
     [{ appLifecycleSupport: 'old' }, 'APP_LIFECYCLE_UNSUPPORTED', 'appLifecycleSupport'],
-    [{ appLifecycleSupport: 'app-lifecycle-v2' }, 'APP_LIFECYCLE_UNSUPPORTED', 'appLifecycleSupport'],
+    [{ appLifecycleSupport: 'app-lifecycle-v3' }, 'APP_LIFECYCLE_UNSUPPORTED', 'appLifecycleSupport'],
 ] as const)('rejects invalid static fields (%s) with a located diagnostic', async (fields, code, field) => {
     const { manifestPath } = await app(fields);
     const error = await readAppManifest(directory).catch(reason => reason);
@@ -59,13 +57,17 @@ it.each([
     expect(error.path ?? error.context?.path).toContain(manifestPath + '#' + field);
 });
 
-it('requires explicit identity for a bare entry and never infers it from package.json', async () => {
+it('discovery requires a manifest and explicit bare entry registration does not import it', async () => {
     const bare = join(directory, 'bare.mjs');
     await writeFile(bare, '');
     await writeFile(join(directory, 'package.json'), '{"main":"bare.mjs"}');
     await expect(readAppManifest(directory)).rejects.toMatchObject({ code: 'APP_MANIFEST_INVALID' });
-    expect(() => resolveAppModule(bare)).toThrow(expect.objectContaining({ code: 'APP_MANIFEST_INVALID' }));
-    expect(resolveAppModule(bare, 'bare').metadata.app_name).toBe('bare');
+    const runtime = createRuntime();
+    try {
+        const desktop = await runtime.createDesktop();
+        expect(desktop.registerApp({ installationId: 'bare', name: 'bare', modulePath: bare })).toBeUndefined();
+        expect(desktop.listApps()[0]).toEqual({ installationId: 'bare', name: 'bare', status: 'registered' });
+    } finally { await runtime.beginClose().completion; }
 });
 
 it('admits two installations of the same manifest on one empty Desktop without starting either', async () => {
@@ -73,14 +75,16 @@ it('admits two installations of the same manifest on one empty Desktop without s
     const runtime = createRuntime();
     const desktop = await runtime.createDesktop();
     try {
-        await expect(desktop.registerPendingApp({ installationId: 'a', localPath: directory })).resolves.toBe('a');
-        await expect(desktop.registerPendingApp({ installationId: 'b', localPath: modulePath })).resolves.toBe('b');
-        await expect(desktop.registerPendingApp({ installationId: 'a', localPath: directory }))
-            .rejects.toMatchObject({ code: 'APP_ALREADY_EXISTS' });
+        const declaration = await readAppManifest(modulePath);
+        const { app_name: name, description } = declaration.metadata;
+        const options = { installationId: 'a', modulePath: declaration.modulePath, name, description };
+        desktop.registerApp(options);
+        desktop.registerApp({ ...options, installationId: 'b' });
+        expect(() => desktop.registerApp(options)).toThrow(expect.objectContaining({ code: 'APP_ALREADY_EXISTS' }));
         expect(desktop.listApps().map(item => [item.installationId, item.status, item.appId, item.description]))
-            .toEqual([['a', 'pending', undefined, 'Declared description'], ['b', 'pending', undefined, 'Declared description']]);
+            .toEqual([['a', 'registered', undefined, 'Declared description'], ['b', 'registered', undefined, 'Declared description']]);
     } finally {
         const report = await runtime.beginClose().completion;
-        expect(report).toMatchObject({ resourcesReleased: true, workers: { report: { total: 0 } } });
+        expect(report).toMatchObject({ resourcesReleased: true, appCleanup: [] });
     }
 });

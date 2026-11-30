@@ -1,351 +1,270 @@
+import { MessagePort, workerData } from 'node:worker_threads';
+import { captureAppMetadata, checkWireJson, isInstanceName, SnapshotDataError, type Issue } from '@aotui/core';
 import {
-    AOTUIError, APP_LIFECYCLE_PROTOCOL, VIEW_TYPE_TOOL_PROTOCOL, DEFAULT_SNAPSHOT_LIMITS,
-    captureAppMetadata, normalizeProjectionLimits, readAppFactory,
-} from '@aotui/core';
-import { WORKER_PROTOCOL } from '../spi/worker-protocol/types.js';
-import { initializationFailure } from '../adapters/initialization-error.js';
-import { captureAppLifecycleAck } from '../adapters/app-lifecycle-protocol.js';
-import { parentPort } from 'node:worker_threads';
-
-import type {
-    MainToWorkerMessage,
-    WorkerToMainMessage,
-    InitMessage,
-    WorkerError,
-    WorkerInitializationDiagnostic,
-    RequestID,
-    AppID,
-    AppEventMessage,
-} from '../spi/worker-protocol/index.js';
-
+    APP_LIFECYCLE_PROTOCOL, VIEW_TYPE_TOOL_PROTOCOL, captureSnapshotPrepareIssue, readAppFactory,
+    ViewToolContractError, type PreparedAppSnapshotDraft, type ViewToolInvocationTerminal,
+} from '@aotui/core/producer';
+import { EXECUTION_MESSAGE_LIMITS, invocationObject, text } from '../adapters/worker-message-capture.js';
 import { createAppId } from '../spi/core/id-factory.js';
-import { captureSnapshotDraftEnvelope, captureSnapshotPrepareIssue, ViewToolContractError, type SnapshotDraftEnvelope } from '@aotui/core/producer';
-
+import { captureWorkerRequest, WORKER_PROTOCOL, type MainToWorkerMessage, type WorkerToMainMessage } from '../spi/worker-protocol/index.js';
+import type { AppExecutionCleanup, AppExecutionProjection, ExecutionUpdate } from '../spi/runtime/execution-backend.js';
 import { AppKernel } from './app-kernel/AppKernel.js';
-import { invokeViewTool } from './tool-invocation.js';
-import { toolInvocationResponse } from '../adapters/tool-invocation.js';
 
-type WorkerApp = Readonly<{
-    kernel: AppKernel;
-    appId: AppID;
-    instanceId: string;
-    toolsEnabled: boolean;
-    generation: number;
-}>;
-let app: WorkerApp | undefined;
-let initAttempted = false;
-let lifecycleGeneration = 0;
-const retainedSamples = new Map<RequestID, ReturnType<AppKernel['retainExecution']>>();
+const boot: unknown = workerData;
+if (!boot || typeof boot !== 'object' || !('port' in boot) || !(boot.port instanceof MessagePort) ||
+    !('appId' in boot) || !isInstanceName(boot.appId) || !('instanceId' in boot) || !text(boot.instanceId))
+    throw new TypeError('The Worker requires a bound App execution port');
 
-function releaseSample(id: RequestID): void {
+const port = boot.port;
+const identity = { appId: createAppId(boot.appId), instanceId: boot.instanceId };
+let state: 'boot' | 'initializing' | 'ready' | 'opening' | 'running' | 'stopping' = 'boot';
+let initializing: Promise<void> | undefined;
+let app: AppKernel | undefined;
+let projectionUnsubscribe: (() => void) | undefined;
+let updateTimer: ReturnType<typeof setTimeout> | undefined;
+const retainedSamples = new Map<string, ReturnType<AppKernel['retainExecution']>>();
+
+type ReplyFields<Message = WorkerToMainMessage> = Message extends { kind: 'reply' }
+    ? Omit<Message, 'kind' | 'id' | 'appId' | 'instanceId'> : never;
+
+const stopped = { code: 'APP_STOPPED', message: 'The App is stopping' };
+const unavailable = { code: 'SNAPSHOT_UNAVAILABLE', message: 'The sampled projection is unavailable' };
+const toolsUnavailable = { code: 'TOOL_EXECUTION_UNAVAILABLE', message: 'Tool execution is unavailable for this App' };
+const mismatch = { code: 'APP_INSTANCE_MISMATCH', message: 'The request belongs to another App execution' };
+const unknownOutcome = { status: 'unknown', issue: {
+    code: 'ACTION_OUTCOME_UNKNOWN', message: 'The final business outcome could not be established',
+} } as const;
+
+function post(message: WorkerToMainMessage) {
+    checkWireJson(message, EXECUTION_MESSAGE_LIMITS);
+    port.postMessage(message);
+}
+
+function reply(id: string, fields: ReplyFields) {
+    post({ kind: 'reply', id, ...identity, ...fields });
+}
+
+function fail(id: string, issue: Issue) { reply(id, { status: 'failed', issue }); }
+function refuse(id: string, issue: Issue) { terminal(id, { status: 'rejected', issue }); }
+function terminal(id: string, result: ViewToolInvocationTerminal) {
+    reply(id, { status: 'tool', terminal: result });
+}
+
+function startupIssue(code: 'E_INIT_FAILED' | 'E_OPEN_FAILED', fallback: string, error: unknown): Issue {
+    if (text(error)) return { code, message: error.slice(0, 2048) };
+    if (error && typeof error === 'object') {
+        try {
+            const message: unknown = Object.getOwnPropertyDescriptor(error, 'message')?.value;
+            const path: unknown = Object.getOwnPropertyDescriptor(error, 'path')?.value;
+            return { code, message: text(message) ? message.slice(0, 2048) : fallback,
+                ...(text(path) && path.length <= 512 ? { path } : {}) };
+        } catch { /* An unrecoverable diagnostic cannot replace the startup failure. */ }
+    }
+    return { code, message: fallback };
+}
+
+function notify(reason: ExecutionUpdate['reason'], issue?: Issue) {
+    if (state === 'running') post({ kind: 'update', ...identity, reason, ...(issue ? { issue } : {}) });
+}
+
+function releaseSample(id: string): void {
     const sample = retainedSamples.get(id);
     if (!sample) return;
     retainedSamples.delete(id);
     sample.release();
 }
 
-const appUnmountFailure = { code: 'APP_UNMOUNT_FAILED', message: 'App cleanup did not complete successfully' };
-
-async function closeApplication(kernel: AppKernel): Promise<WorkerError | undefined> {
-    try { await kernel.onClose(); }
-    catch { return appUnmountFailure; }
-}
-
-let projectionUnsubscribe: (() => void) | undefined;
-let updateTimer: ReturnType<typeof setTimeout> | undefined;
-
-// ============================================================================
-// IPC 消息处理
-// ============================================================================
-
-parentPort?.on('message', async (msg: MainToWorkerMessage) => {
-    if (!msg || typeof msg !== 'object') return;
-    if (msg.type === 'FLUSH_PROJECTION') {
-        const current = app;
-        try {
-            if (!current || current.generation !== lifecycleGeneration) throw new Error('Projection source unavailable');
-            if (typeof msg.retain !== 'boolean' || msg.retain && Object.hasOwn(msg, 'known')) {
-                sendError(msg.requestId, 'SNAPSHOT_INVALID', 'Expected a projection retention choice and a full Frame for a retained request');
-                return;
-            }
-            const known = captureSnapshotDraftEnvelope(msg.known);
-            if (msg.retain) pushSemanticSnapshot(msg.requestId, true);
-            else if (known && Reflect.ownKeys(msg.known!).length === 4 && current.kernel.getProjectionCoordinator().confirmsPublication(known))
-                parentPort?.postMessage({ type: 'PROJECTION_CURRENT', requestId: msg.requestId, ...known } satisfies WorkerToMainMessage);
-            else pushSemanticSnapshot(msg.requestId);
-        } catch (error) {
-            if (error instanceof ViewToolContractError) sendError(msg.requestId, error.code, error.message);
-            else sendError(msg.requestId, 'PROJECTION_CLOSED', 'Projection source unavailable');
-        }
-        return;
-    }
-    if (msg.type === 'RELEASE_PROJECTION') {
-        releaseSample(msg.requestId);
-        return;
-    }
-    if (msg.type === 'VIEW_TOOL_INVOKE' || msg.type === 'VIEW_CLOSE') {
-        const current = app, sample = retainedSamples.get(msg.sampleId);
-        try {
-            const live = current?.toolsEnabled && current.generation === lifecycleGeneration;
-            let response: ReturnType<typeof toolInvocationResponse>;
-            if (msg.type === 'VIEW_TOOL_INVOKE') {
-                const kernel = current?.kernel;
-                response = await invokeViewTool(msg, current && kernel && sample ? {
-                    appId: current.appId, instanceId: current.instanceId, toolsEnabled: !!live,
-                    validateBinding: (tool, receiver) => kernel.validateBoundTypeTool(tool, receiver),
-                    isRefViewLive: (id, instanceId) => kernel.isRefViewLive(id, instanceId),
-                    refDescriptor: (id, instanceId, refId) => kernel.refDescriptor(id, instanceId, refId),
-                    invokeBinding: (tool, receiver, args, capture) =>
-                        kernel.invokeBoundTypeTool(tool, receiver, args, capture, sample),
-                } : undefined);
-            } else if (!live || !sample || current.appId !== msg.appId || current.instanceId !== msg.instanceId) {
-                response = toolInvocationResponse(msg, { phase: 'not-entered', result: { success: false,
-                    error: { code: 'VIEW_CLOSE_UNAVAILABLE', message: 'The App no longer accepts this close action.' } } });
-            } else {
-                response = await current.kernel.closeView(msg.viewId, msg.viewInstanceId, msg.closeActivationId,
-                    terminal => toolInvocationResponse(msg, terminal), sample);
-            }
-            response ??= toolInvocationResponse(msg, { phase: 'finished-unknown' });
-            if (response) parentPort?.postMessage(response);
-        } catch {
-            const response = toolInvocationResponse(msg, { phase: 'finished-unknown' });
-            if (response) parentPort?.postMessage(response);
-        }
-        return;
-    }
-    if (msg.type === 'APP_STOP' || msg.type === 'APP_CLOSE') lifecycleGeneration++;
-    // STOP revokes business admission. Final close joins any active initialization.
-    if (msg.type === 'APP_STOP') app?.kernel.stopApplication();
-    try {
-        switch (msg.type) {
-            case 'INIT':
-                await handleInit(msg);
-                break;
-            case 'APP_OPEN':
-                await handleAppOpen(msg.requestId);
-                break;
-            case 'APP_STOP':
-                sendLifecycleResponse(msg.requestId);
-                break;
-            case 'APP_CLOSE':
-                await handleAppClose(msg.requestId);
-                break;
-        }
-    } catch (error) {
-        sendError(
-            (msg as any).requestId || 'unknown',
-            'E_HANDLER_ERROR',
-            error instanceof Error ? error.message : String(error)
-        );
-    }
-});
-
-// ============================================================================
-// 消息处理函数
-// ============================================================================
-
-async function handleInit(msg: InitMessage): Promise<void> {
-    if (initAttempted) {
-        sendError(msg.requestId, 'APP_INSTANCE_REUSE_UNSUPPORTED', 'A Worker can initialize one App instance');return;
-    }
-    initAttempted = true;
-    for (const identity of [msg.appId, msg.desktopId, msg.appInstanceId]) {
-        if (typeof identity !== 'string' || !identity.trim()) {
-            sendError(msg.requestId, 'APP_INSTANCE_MISMATCH', 'App, Desktop and execution identities are required'); return;
-        }
-    }
-    if (msg.protocol !== WORKER_PROTOCOL) {
-        sendError(msg.requestId, 'WORKER_PROTOCOL_UNSUPPORTED', 'Worker requires ' + WORKER_PROTOCOL); return;
-    }
-    const { toolsEnabled } = msg;
-    if (typeof toolsEnabled !== 'boolean') {
-        sendError(msg.requestId, 'APP_INIT_INVALID', 'INIT.toolsEnabled must be a boolean'); return;
-    }
-    if (msg.config && Object.hasOwn(msg.config, 'AOTUI_APP_NAME')) {
-        sendError(msg.requestId, 'APP_CONFIG_UNSUPPORTED', 'AOTUI_APP_NAME cannot be overridden via launchConfig; App identity comes from the generated manifest');return;
-    }
-    const generation = ++lifecycleGeneration;
-    const launchConfig = msg.config;
-    try {
-        const projectionLimits = normalizeProjectionLimits(msg.projectionLimits, 'INIT.projectionLimits', true);
-        const appModule = await import(msg.appModulePath);
-        if (generation !== lifecycleGeneration) {
-            sendError(msg.requestId, 'E_INIT_INVALIDATED', 'App initialization was invalidated');
-            return;
-        }
-
-        const factory = readAppFactory(appModule.default);
-        if (factory === 'APP_INVALID_EXPORT') {
-            throw new AOTUIError(factory, { modulePath: msg.appModulePath });
-        }
-        if (factory === 'APP_LIFECYCLE_UNSUPPORTED') {
-            sendFactoryRejection(msg.requestId, factory, 'factory.appLifecycleSupport', APP_LIFECYCLE_PROTOCOL);
-            return;
-        }
-        if (factory === 'APP_AUTHORING_PROTOCOL_UNSUPPORTED') {
-            sendFactoryRejection(msg.requestId, factory, 'factory.toolAuthoringProtocol', VIEW_TYPE_TOOL_PROTOCOL);
-            return;
-        }
-        const metadata = captureAppMetadata({ app_name: factory.app_name });
-        if (msg.appName !== undefined && msg.appName !== metadata.app_name) {
-            const error = new AOTUIError('APP_IDENTITY_MISMATCH', { expected: metadata.app_name, actual: msg.appName, path: 'INIT.appName' });
-            sendError(msg.requestId, error.code, error.message);
-            return;
-        }
-        if (!captureAppLifecycleAck(msg.appLifecycle, msg.appInstanceId))
-            throw new Error('APP_LIFECYCLE_UNSUPPORTED');
-
-        const kernel = new AppKernel({ factory, launchConfig,
-            appId: msg.appId, desktopId: msg.desktopId, instanceId: msg.appInstanceId, projectionLimits,
-            requestAttention: () => emitAppEvent('attention_requested'),
-        });
-        app = { kernel, appId: msg.appId, instanceId: msg.appInstanceId, toolsEnabled, generation };
-        parentPort?.postMessage({ type: 'INIT_RESPONSE', requestId: msg.requestId, success: true,
-            appLifecycle: { protocol: APP_LIFECYCLE_PROTOCOL, instanceId: msg.appInstanceId },
-            protocol: WORKER_PROTOCOL, toolsEnabled,
-            appInstanceId: msg.appInstanceId,
-            projectionLimits,
-        } satisfies WorkerToMainMessage);
-    } catch (error) {
-        const failure = startupFailure('INIT', error);
-        if (generation === lifecycleGeneration) lifecycleGeneration++;
-        if (app) await closeApplication(app.kernel);
-        sendError(msg.requestId, failure.code, failure.message, failure.diagnostic);
-    }
-}
-
-async function handleAppOpen(requestId: RequestID): Promise<void> {
-    const openingApp = app;
-    const generation = lifecycleGeneration;
-    if (!openingApp) {
-        sendError(requestId, 'E_NOT_INITIALIZED', 'App not initialized');
-        return;
-    }
-
-    const { kernel } = openingApp;
-    try { await kernel.onOpen(); }
-    catch (error) {
-        const failure = startupFailure('OPEN', error);
-        await closeApplication(kernel);
-        sendLifecycleResponse(requestId, failure, kernel);
-        return;
-    }
-    if (generation !== lifecycleGeneration) {
-        sendError(requestId, 'E_OPEN_INVALIDATED', 'App opening was invalidated');
-        return;
-    }
-
-    projectionUnsubscribe?.();
-    const projection = kernel.getProjectionCoordinator();
-    let fault = projection.failure, epoch = projection.token().epoch;
-    projectionUnsubscribe = projection.subscribe(current => {
-        if (generation !== lifecycleGeneration) return;
-        const nextFault = projection.failure;
-        if (nextFault !== fault) {
-            clearTimeout(updateTimer);
-            updateTimer = undefined;
-            if (nextFault) pushSemanticSnapshot();
-            else emitAppEvent('projection_recovered');
-        } else if (!nextFault && current.epoch !== epoch && !updateTimer) {
-            updateTimer = setTimeout(() => {
-                updateTimer = undefined;
-                emitAppEvent('view_updated');
-            }, 16);
-        }
-        fault = nextFault;
-        epoch = current.epoch;
-    });
-    const publication = pushSemanticSnapshot(requestId);
-    if (!publication) { sendError(requestId, "SNAPSHOT_UNAVAILABLE", "Initial Frame is not healthy"); return; }
-    sendLifecycleResponse(requestId, undefined, kernel, publication);
-}
-
-async function handleAppClose(requestId: RequestID): Promise<void> {
+function stopApplication() {
+    state = 'stopping';
     projectionUnsubscribe?.();
     projectionUnsubscribe = undefined;
     clearTimeout(updateTimer);
     updateTimer = undefined;
-    const closingApp = app;
-    if (!closingApp) { sendError(requestId, 'E_NOT_INITIALIZED', 'App not initialized');return; }
-    const { kernel } = closingApp;
-    const failure = await closeApplication(kernel);
-    for (const id of retainedSamples.keys()) releaseSample(id);
-    sendLifecycleResponse(requestId, failure, kernel);
+    app?.stopApplication();
 }
 
-// ============================================================================
-// 辅助函数
-// ============================================================================
-
-function emitAppEvent(reason: AppEventMessage['reason']): void {
-    if (app?.generation === lifecycleGeneration)
-        parentPort?.postMessage({ type: 'APP_EVENT', appId: app.appId, instanceId: app.instanceId, reason } satisfies AppEventMessage);
-}
-
-let sentViewTypes = false;
-
-function pushSemanticSnapshot(requestId?: RequestID, retain = false): SnapshotDraftEnvelope | undefined {
-    if (!app || !parentPort) return;
-    const projection = app.kernel.getProjectionCoordinator();
-    if (!projection.token().ready) return;
-    const publication = projection.nextPublication();
-    const delivery = requestId ? { requestId } : {};
-    if ('draft' in publication) {
-        if (retain && requestId) {
-            if (retainedSamples.has(requestId)) throw new ViewToolContractError('SNAPSHOT_INVALID', 'Projection request is already retained');
-            retainedSamples.set(requestId, app.kernel.retainExecution());
+function monitorProjection(kernel: AppKernel) {
+    const { projection } = kernel;
+    let issue = projection.failure;
+    let epoch = projection.token().epoch;
+    projectionUnsubscribe = projection.subscribe(sample => {
+        const nextIssue = projection.failure;
+        if (nextIssue !== issue) {
+            clearTimeout(updateTimer);
+            updateTimer = undefined;
+            if (nextIssue) notify('projection_failed', captureSnapshotPrepareIssue(nextIssue));
+            else notify('projection_recovered');
+        } else if (!nextIssue && sample.epoch !== epoch && !updateTimer) {
+            updateTimer = setTimeout(() => {
+                updateTimer = undefined;
+                notify('view_updated');
+            }, 16);
         }
-        try {
-            parentPort.postMessage({ type: 'SNAPSHOT_PREPARED', draft: publication.draft, ...delivery,
-                ...(!sentViewTypes ? { viewTypes: app.kernel.getViewTypes() } : {}) } satisfies WorkerToMainMessage);
-        } catch (error) {
-            if (retain && requestId) releaseSample(requestId);
-            throw error;
+        issue = nextIssue;
+        epoch = sample.epoch;
+    });
+}
+
+function frameOf(draft: PreparedAppSnapshotDraft): AppExecutionProjection {
+    return {
+        sourceEpoch: draft.sourceEpoch,
+        views: draft.views.map(view => {
+            const { id, type, viewInstanceId, name, body, toolIds, canClose } = view;
+            const opening = { id, type, viewInstanceId };
+            return view.static ? opening : { ...opening, name, body, tools: toolIds.map(key => draft.tools[key].name), canClose };
+        }),
+        refs: Object.values(draft.refs).map(({ ownerViewId, id, scope, refType, itemType, valueSchema, target }) => ({
+            viewId: ownerViewId, id, scope, ...(refType === undefined ? {} : { refType }),
+            ...(itemType === undefined ? {} : { itemType }), valueSchema, value: target.payload,
+        })),
+    };
+}
+
+async function initialize(message: Extract<MainToWorkerMessage, { kind: 'initialize' }>) {
+    const { id, protocol, modulePath, name, config, desktopId, toolsEnabled } = message;
+    if (protocol !== WORKER_PROTOCOL) {
+        return fail(id, { code: 'WORKER_PROTOCOL_UNSUPPORTED', message: 'The Worker requires ' + WORKER_PROTOCOL });
+    }
+    if (config && Object.hasOwn(config, 'AOTUI_APP_NAME')) {
+        return fail(id, { code: 'APP_CONFIG_UNSUPPORTED', message: 'Launch configuration cannot override the App name',
+            path: 'config.AOTUI_APP_NAME' });
+    }
+    try {
+        const module = await import(modulePath);
+        if (state !== 'initializing') return fail(id, stopped);
+        const factory = readAppFactory(module.default);
+        if (factory === 'APP_AUTHORING_PROTOCOL_UNSUPPORTED') {
+            return fail(id, { code: factory, message: 'The App must use ' + VIEW_TYPE_TOOL_PROTOCOL, path: 'factory.toolAuthoringProtocol' });
         }
-        sentViewTypes = true;
-        return captureSnapshotDraftEnvelope(publication.draft);
+        if (factory === 'APP_LIFECYCLE_UNSUPPORTED') {
+            return fail(id, { code: factory, message: 'The App must use ' + APP_LIFECYCLE_PROTOCOL, path: 'factory.appLifecycleSupport' });
+        }
+        if (factory === 'APP_INVALID_EXPORT') {
+            return fail(id, { code: factory, message: 'The App module must export a valid default App factory' });
+        }
+        const { app_name } = captureAppMetadata({ app_name: factory.app_name });
+        if (name !== app_name) {
+            return fail(id, { code: 'APP_IDENTITY_MISMATCH', message: 'The registered name differs from the App factory name',
+                path: 'factory.app_name' });
+        }
+        app = new AppKernel({ ...identity, desktopId, launchConfig: config, factory, toolsEnabled,
+            requestAttention: () => notify('attention_requested') });
+        state = 'ready';
+        reply(id, { status: 'ready', protocol: WORKER_PROTOCOL });
+    } catch (error) {
+        fail(id, startupIssue('E_INIT_FAILED', 'The Worker could not load the App module or validate its factory', error));
     }
-    const { issue, ...source } = publication.failure;
-    parentPort.postMessage({
-        type: 'SNAPSHOT_PREPARE_FAILED', ...source, appId: createAppId(source.appId), ...delivery,
-        error: captureSnapshotPrepareIssue(issue),
-    } satisfies WorkerToMainMessage);
 }
 
-function sendLifecycleResponse(requestId: RequestID, failure?: WorkerError, kernel = app?.kernel, publication?: SnapshotDraftEnvelope): void {
-    const appCleanup = kernel?.getAppCleanupReport();
-    parentPort?.postMessage({
-        type: 'LIFECYCLE_RESPONSE',
-        requestId,
-        success: !failure,
-        ...(publication ? { publication } : {}),
-        ...(appCleanup ? { appCleanup } : {}),
-        ...(failure ? { error: failure } : {}),
-    } satisfies WorkerToMainMessage);
-}
-
-function sendError(requestID: RequestID, code: string, message: string, diagnostic?: WorkerInitializationDiagnostic): void {
-    parentPort?.postMessage({
-        type: 'ERROR_RESPONSE',
-        requestId: requestID,
-        success: false,
-        error: { code, message, ...(diagnostic ? { diagnostic } : {}) },
-    } as WorkerToMainMessage);
-}
-
-function sendFactoryRejection(requestId: RequestID, code: string,
-    protocolRejection: 'factory.toolAuthoringProtocol' | 'factory.appLifecycleSupport', required: string): void {
-    parentPort?.postMessage({ type: 'ERROR_RESPONSE', requestId, success: false, protocolRejection,
-        error: code === 'APP_LIFECYCLE_UNSUPPORTED' ? initializationFailure('INIT', Object.assign(new Error('This Runtime requires a TUIAppFactory using ' + required), { code, path: 'appLifecycleSupport' })) : { code, message: 'This Runtime requires a TUIAppFactory using ' + required } } satisfies WorkerToMainMessage);
-}
-
-function startupFailure(phase: 'INIT' | 'OPEN', error: unknown): WorkerError {
-    const failure = initializationFailure(phase, error);
-    const diagnostic = failure.diagnostic;
-    if (diagnostic?.code === 'VIEW_CAPACITY' && diagnostic.path === 'viewTypes' &&
-        diagnostic.message.includes('App ViewType definition limit exceeded')) {
-        return { code: 'SNAPSHOT_CAPACITY', message: 'ViewType declaration count exceeds ' + DEFAULT_SNAPSHOT_LIMITS.maxViews,
-            diagnostic: { ...diagnostic, code: 'SNAPSHOT_CAPACITY', path: '$.viewTypes' } };
+/** Return one complete local commit, acquiring any execution hold before crossing IPC. */
+function sample(id: string, kernel: AppKernel, mode: 'open' | 'preview' | 'retain'): boolean {
+    if (retainedSamples.has(id)) {
+        fail(id, { code: 'SNAPSHOT_INVALID', message: 'The sample request is already retained' });
+        return false;
     }
-    return failure;
+    const publication = kernel.projection.nextPublication();
+    if ('failure' in publication) {
+        fail(id, captureSnapshotPrepareIssue(publication.failure.issue));
+        return false;
+    }
+    try {
+        const frame = frameOf(publication.draft);
+        const fields = mode === 'open' ? { frame, viewTypes: kernel.getViewTypes() } : { frame };
+        if (mode === 'retain') retainedSamples.set(id, kernel.retainExecution());
+        reply(id, { status: 'done', ...fields });
+        return true;
+    } catch (error) {
+        releaseSample(id);
+        if (!(error instanceof ViewToolContractError) && !(error instanceof SnapshotDataError)) throw error;
+        fail(id, captureSnapshotPrepareIssue({
+            code: 'SNAPSHOT_CAPACITY', message: error.message, path: error.path,
+        }));
+        return false;
+    }
 }
+
+async function open(id: string, kernel: AppKernel) {
+    try { await kernel.onOpen(); }
+    catch (error) {
+        fail(id, state === 'stopping' ? stopped : kernel.projection.failure
+            ? captureSnapshotPrepareIssue(kernel.projection.failure)
+            : startupIssue('E_OPEN_FAILED', 'App initialization did not complete with a healthy first Frame', error));
+        return;
+    }
+    if (state === 'stopping') return fail(id, stopped);
+    if (sample(id, kernel, 'open')) {
+        state = 'running';
+        monitorProjection(kernel);
+    }
+}
+
+async function close(id: string) {
+    stopApplication();
+    await initializing?.catch(() => {});
+    let cleanup: AppExecutionCleanup;
+    try { cleanup = await app?.onClose() ?? { status: 'not-required' }; }
+    catch { cleanup = { status: 'unknown', issue: { code: 'APP_CLEANUP_UNKNOWN', message: 'The App cleanup outcome is unknown' } }; }
+    for (const sampleId of retainedSamples.keys()) releaseSample(sampleId);
+    try {
+        if ('issue' in cleanup) reply(id, { status: 'failed', issue: cleanup.issue, cleanup });
+        else reply(id, { status: 'done', cleanup });
+    } finally {
+        // Already waiting close requests can report the same cleanup before draining the port.
+        queueMicrotask(() => port.close());
+    }
+}
+
+async function receive(input: unknown) {
+    if (!invocationObject(input) || !text(input.id) || !text(input.kind)) return;
+    const { id, kind } = input;
+    const message = captureWorkerRequest(input);
+    if (input.appId !== identity.appId || input.instanceId !== identity.instanceId) {
+        if (kind === 'invoke') refuse(id, mismatch);
+        else if (kind !== 'releaseSample') fail(id, mismatch);
+        return;
+    }
+    if (!message) {
+        const issue = { code: kind === 'invoke' ? 'E_INVALID_ARGS' : 'WORKER_REQUEST_INVALID',
+            message: 'The Worker requires a complete bounded request' };
+        if (kind === 'invoke') refuse(id, issue);
+        else if (kind !== 'releaseSample') fail(id, issue);
+        return;
+    }
+    switch (message.kind) {
+        case 'initialize':
+            if (state !== 'boot') return fail(id, state === 'stopping' ? stopped : {
+                code: 'APP_INSTANCE_REUSE_UNSUPPORTED', message: 'A Worker initializes one App instance',
+            });
+            state = 'initializing';
+            initializing = initialize(message);
+            await initializing;
+            return;
+        case 'open':
+            if (!app || state !== 'ready') return fail(id, state === 'stopping' ? stopped : unavailable);
+            state = 'opening';
+            await open(id, app);
+            return;
+        case 'observe':
+            if (!app || state !== 'running') return fail(id, state === 'stopping' ? stopped : unavailable);
+            sample(id, app, message.retain ? 'retain' : 'preview');
+            return;
+        case 'releaseSample':
+            releaseSample(id);
+            return;
+        case 'invoke':
+            if (!app || state !== 'running') return refuse(id, toolsUnavailable);
+            try { await app.invoke(message, retainedSamples.get(message.sampleId), fact => terminal(id, fact)); }
+            catch { terminal(id, unknownOutcome); }
+            return;
+        case 'stop':
+            stopApplication();
+            reply(id, { status: 'done' });
+            return;
+        case 'close':
+            await close(id);
+    }
+}
+
+port.on('message', (input: unknown) => {
+    void receive(input).catch(() => port.close());
+});

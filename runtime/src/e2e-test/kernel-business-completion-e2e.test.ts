@@ -1,118 +1,132 @@
-import { APP_LIFECYCLE_PROTOCOL, DEFAULT_PROJECTION_LIMITS, type PreparedAppSnapshotDraft } from '@aotui/core';
-import { WORKER_PROTOCOL } from '../spi/worker-protocol/types.js';
-import { expect, it, vi } from 'vitest';
-import { Worker } from 'node:worker_threads';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { adopt, authorSdk, hostedNodeFixture, invoke } from './__tests__/hosted-node-fixture.js';
 
-// Exercise the actual built SDK and actual Worker. The raw IPC client deliberately
-// overlaps requests so the Worker must enforce its own business completion boundary.
-it.each(['tool', 'close'] as const)('joins actual %s and captures its terminal before lifecycle cleanup', async operation => {
-    const dir = await mkdtemp(join(tmpdir(), 'aotui-business-completion-'));
-    const sdk = new URL('../../../sdk/dist/index.js', import.meta.url).href;
-    const app = join(dir, 'app.mjs');
-    let worker: Worker | undefined;
-    try {
-        await writeFile(app, `
-            import { createApp, createView, defineViewType } from ${JSON.stringify(sdk)};
-            import { parentPort } from 'node:worker_threads';
-            const emit = (event, fields = {}) => parentPort.postMessage({ type: 'TEST_EVENT', event, ...fields });
-            const Root = defineViewType()({ name: 'Root', multiplicity: 'single', region: 'static',
-                onClose: { execute: ({ context }) => context.work() },
-                tools: { work: { description: 'work', inputSchema: { type: 'object', properties: {} },
-                    execute: ({ context }) => context.work() } } });
-            export default createApp({ app_name: 'completion', viewTypes: [Root], initialize(author) {
-                let release;
-                const gate = new Promise(resolve => { release = resolve; });
-                const result = { success: true, data: { value: 'before-cleanup' } };
-                let entered = 0, stopped = 0, cleaned = 0;
-                const receive = msg => {
-                    if (msg.type === 'TEST_RELEASE') release();
-                    if (msg.type === 'TEST_BARRIER') emit('barrier', { entered, stopped, cleaned });
-                };
-                parentPort.on('message', receive);
-                const work = async () => {
-                    entered++;
-                    emit('entered');
-                    await gate;
-                    return result;
-                };
-                const page = createView(Root);
-                author.registerLifecycle({
-                    stop() { stopped++; emit('stopped'); },
-                    close() {
-                        cleaned++;
-                        result.data.value = 'after-cleanup';
-                        emit('cleaned', { entered, stopped, cleaned });
-                        parentPort.off('message', receive);
-                    },
-                });
-                author.publish(() => [page.frame({ body: 'ready', context: { work } })]);
+let fixture: Awaited<ReturnType<typeof hostedNodeFixture>>;
+beforeAll(async () => { fixture = await hostedNodeFixture(); });
+afterAll(async () => { await fixture?.remove(); });
+
+async function start() {
+    const { folder, modulePath } = await fixture.app(`
+        import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+        import { join } from 'node:path';
+        import { setTimeout } from 'node:timers/promises';
+        import { createApp, createView, defineViewType } from ${JSON.stringify(authorSdk)};
+        export default createApp({ app_name: 'completion', initialize(author) {
+            const path = name => join(author.launchConfig.folder, name);
+            let value = 'before';
+            const result = { success: true, data: { phase: 'before-cleanup' } };
+            async function enteredWork({ context }) {
+                appendFileSync(path('entered'), context.value + '\\n');
+                while (!existsSync(path('proceed'))) await setTimeout(5);
+                writeFileSync(path('finished'), context.value);
+                return result;
+            }
+            const type = defineViewType()({ name: 'Root', multiplicity: 'single', onClose: { execute: enteredWork }, tools: {
+                advance: { description: 'Update the healthy projection', execute() {
+                    value = 'after';
+                    return { success: publish().ok };
+                } },
+                save: { description: 'Write from the original Context', execute({ context }) {
+                    appendFileSync(path('saved'), context.value + '\\n');
+                    value = context.value + ' saved';
+                    const projection = author.publish(() => { throw new Error('Projection builder failed after writing'); });
+                    if (projection.ok) throw new Error('Expected publication to fail');
+                    return { success: true, data: { saved: context.value, projection: projection.issue.code } };
+                } },
+                repair: { description: 'Repair the projection', execute() { return { success: publish().ok }; } },
+                work: { description: 'Wait for a real business operation', execute: enteredWork },
             } });
-        `);
-        worker = new Worker(new URL('../../dist/worker-runtime/index.js', import.meta.url));
-        const messages: Record<string, unknown>[] = [];
-        const errors: Error[] = [];
-        worker.on('message', value => messages.push(value));
-        worker.on('error', error => errors.push(error));
-        const send = (message: Record<string, unknown>) => worker!.postMessage(message);
-        async function received(predicate: (m: Record<string, unknown>) => boolean) {
-            return vi.waitFor(() => {
-                expect(errors).toEqual([]);
-                const message = messages.find(predicate);
-                expect(message).toBeDefined();
-                return message!;
-            }, { timeout: 3000, interval: 5 });
-        }
-        const response = (id: string) => received(m => m.requestId === id && m.type !== 'SNAPSHOT_PREPARED' && m.type !== 'SNAPSHOT_PREPARE_FAILED');
-        const event = (name: string) => received(m => m.type === 'TEST_EVENT' && m.event === name);
-        const identity = { appId: 'completion', instanceId: 'instance-completion' };
-        const sampleId = 'retained';
-        send({ type: 'INIT', requestId: 'init', appId: identity.appId, desktopId: 'desk',
-            appInstanceId: identity.instanceId, appName: 'completion', appModulePath: pathToFileURL(app).href,
-            protocol: WORKER_PROTOCOL, toolsEnabled: true, projectionLimits: DEFAULT_PROJECTION_LIMITS,
-            appLifecycle: { protocol: APP_LIFECYCLE_PROTOCOL, instanceId: identity.instanceId } });
-        expect(await response('init')).toMatchObject({ type: 'INIT_RESPONSE', success: true });
-        send({ type: 'APP_OPEN', requestId: 'open' });
-        expect(await response('open')).toMatchObject({ type: 'LIFECYCLE_RESPONSE', success: true });
-        send({ type: 'FLUSH_PROJECTION', requestId: sampleId, retain: true });
-        const draft = (await received(m => m.type === 'SNAPSHOT_PREPARED' && m.requestId === sampleId)).draft as PreparedAppSnapshotDraft;
-        const view = draft.views[0]!;
-        const binding = view.toolBindings[0]!;
-        const { id, name, viewType } = draft.tools[binding.toolId]!;
-        const tool = { type: 'VIEW_TOOL_INVOKE', ...identity, sampleId, tool: { id, name, viewType },
-            receiver: { viewId: view.id, viewInstanceId: view.viewInstanceId, activationId: binding.activationId },
-            effectiveArgs: {}, localRefs: [] };
-        const close = { type: 'VIEW_CLOSE', ...identity, sampleId, viewId: view.id, viewInstanceId: view.viewInstanceId, closeActivationId: view.closeActivationId };
-        send({ ...(operation === 'tool' ? tool : close), requestId: 'business' });
-        await event('entered');
-        send({ ...(operation === 'tool' ? close : tool), requestId: 'overlap' });
-        expect(await response('overlap')).toMatchObject({ terminal: { phase: 'not-entered' } });
-        send({ type: 'RELEASE_PROJECTION', requestId: sampleId });
-        send({ ...(operation === 'tool' ? close : tool), requestId: 'released' });
-        expect(await response('released')).toMatchObject({ terminal: { phase: 'not-entered' } });
-        send({ type: 'APP_STOP', requestId: 'stop' });
-        expect(await response('stop')).toMatchObject({ success: true });
-        await event('stopped');
-        send({ type: 'APP_CLOSE', requestId: 'close-first' });
-        send({ type: 'APP_CLOSE', requestId: 'close-second' });
-        send({ type: 'TEST_BARRIER' });
-        expect(await event('barrier')).toMatchObject({ entered: 1, stopped: 1, cleaned: 0 });
-        expect(messages.some(m => ['business', 'close-first', 'close-second'].includes(String(m.requestId)))).toBe(false);
-        send({ ...tool, requestId: 'after-stop' });
-        expect(await response('after-stop')).toMatchObject({ terminal: { phase: 'not-entered' } });
-        send({ type: 'TEST_RELEASE' });
-        expect(await response('business')).toMatchObject({ terminal: { phase: 'entered-returned',
-            result: { success: true, data: { value: 'before-cleanup' } } } });
-        expect(await event('cleaned')).toMatchObject({ entered: 1, stopped: 1, cleaned: 1 });
-        for (const id of ['close-first', 'close-second']) {
-            expect(await response(id)).toMatchObject({ success: true, appCleanup: { state: 'completed' } });
-        }
-        expect(messages.filter(m => m.event === 'cleaned')).toHaveLength(1);
-    } finally {
-        await worker?.terminate();
-        await rm(dir, { recursive: true, force: true });
+            const page = createView(type);
+            function publish() {
+                return author.publish(() => [page.frame({ body: value, context: { value } })]);
+            }
+            author.signal.addEventListener('abort', () => writeFileSync(path('stopped'), ''), { once: true });
+            author.registerLifecycle({ close() {
+                result.data.phase = 'after-cleanup';
+                writeFileSync(path('cleaned'), existsSync(path('finished')) ? 'after-work' : 'idle');
+            } });
+            author.defineViewTypes([type]);
+            publish();
+        } });
+    `);
+    const runtime = fixture.createRuntime({ worker: { timeoutMs: 3000 } });
+    try {
+        const desktop = await runtime.createDesktop();
+        desktop.registerApp({ installationId: 'completion', name: 'completion', modulePath, config: { folder } });
+        const app = await desktop.openApp('completion');
+        return { runtime, desktop, app, folder };
+    } catch (error) {
+        await runtime.beginClose().completion;
+        throw error;
     }
-}, 15000);
+}
+
+it('preserves a real write and its receipt when synchronous projection fails, then repairs publication', async () => {
+    const { runtime, desktop, app, folder } = await start();
+    try {
+        const { turn, snapshot } = await adopt(desktop, app);
+        expect(await invoke(turn, snapshot, 'advance', 'advance')).toMatchObject({ status: 'completed', result: { success: true } });
+        expect(await app.preview()).toMatchObject({ status: 'previewed', views: [{ body: 'after' }] });
+
+        const saved = await invoke(turn, snapshot, 'save', 'write-once');
+        expect(saved).toMatchObject({ status: 'completed', admitted: true, result: {
+            success: true, data: { saved: 'before', projection: 'SNAPSHOT_INVALID' },
+        } });
+        const projection = { status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } };
+        expect(await app.observe()).toMatchObject(projection);
+        expect(await app.preview()).toMatchObject(projection);
+        expect(await app.readReceipt('write-once')).toEqual(saved);
+        expect(await invoke(turn, snapshot, 'save', 'write-once')).toEqual(saved);
+        expect(await readFile(join(folder, 'saved'), 'utf8')).toBe('before\n');
+
+        expect(await invoke(turn, snapshot, 'repair', 'repair')).toMatchObject({ status: 'completed', result: { success: true } });
+        expect(await app.preview()).toMatchObject({ status: 'previewed', views: [{ body: 'before saved' }] });
+        expect(await app.readReceipt('write-once')).toEqual(saved);
+        expect(turn.release()).toEqual([]);
+    } finally {
+        expect(await runtime.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
+    }
+});
+
+it.each(['tool', 'closeView'] as const)('joins an entered %s before cleanup and preserves its original terminal', async operation => {
+    const { runtime, desktop, app, folder } = await start();
+    const proceed = join(folder, 'proceed');
+    try {
+        const { turn, snapshot } = await adopt(desktop, app);
+        const business = operation === 'tool' ? invoke(turn, snapshot, 'work', 'entered') :
+            turn.invoke({ kind: 'closeView', appId: app.appId, invocationId: 'entered', viewId: 'Root' });
+        await expect.poll(() => readFile(join(folder, 'entered'), 'utf8').catch(() => '')).toBe('before\n');
+        expect(await invoke(turn, snapshot, 'work', 'overlap')).toMatchObject({
+            status: 'rejected', admitted: false, issue: { code: 'INVOCATION_BUSY' },
+        });
+        expect(await app.readReceipt('entered', { timeoutMs: 30 })).toMatchObject({ status: 'pending', admitted: true });
+
+        const closing = app.beginClose();
+        expect(app.beginClose()).toBe(closing);
+        await expect.poll(() => readFile(join(folder, 'stopped')).then(() => true, () => false)).toBe(true);
+        expect(await closing.wait({ timeoutMs: 30 })).toMatchObject({
+            status: 'deadline', report: { state: 'closing', resourcesReleased: false,
+                unresolvedInvocations: [{ status: 'pending', invocationId: 'entered' }],
+            },
+        });
+        expect(await invoke(turn, snapshot, 'work', 'after-stop')).toMatchObject({ status: 'rejected', admitted: false });
+        await expect(readFile(join(folder, 'cleaned'))).rejects.toHaveProperty('code', 'ENOENT');
+
+        await writeFile(proceed, '');
+        expect(await business).toMatchObject({ status: 'completed', admitted: true, result: {
+            success: true, data: { phase: 'before-cleanup' },
+        } });
+        expect(await closing.completion).toMatchObject({ ok: true, resourcesReleased: true,
+            appCleanup: [{ status: 'completed' }], unresolvedInvocations: [],
+        });
+        expect(await readFile(join(folder, 'finished'), 'utf8')).toBe('before');
+        expect(await readFile(join(folder, 'cleaned'), 'utf8')).toBe('after-work');
+        expect(await readFile(join(folder, 'entered'), 'utf8')).toBe('before\n');
+        expect(turn.release()).toEqual([]);
+    } finally {
+        await writeFile(proceed, '');
+        expect(await runtime.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
+    }
+});
