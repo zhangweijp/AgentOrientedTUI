@@ -4,11 +4,11 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import { AgentDriverV2 } from '@aotui/agent-driver-v2';
-import { fixtureProvider } from '../fixtures/batch-two-support.mjs';
-import type { ActiveTurn, ObservationCandidate } from '@aotui/runtime';
+import type { AppSnapshot, Turn, TurnSelection } from '@aotui/runtime';
+import { snapshotSelection } from '../fixtures/batch-two-support.mjs';
+import { localModel, sourceContext, userText, wireTools } from '../fixtures/provider-mode-local.mjs';
 import { compileToolParameters } from '@aotui/core';
-import { createRuntime } from '@aotui/runtime';
+import { createRuntime, readAppManifest } from '@aotui/runtime';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 
 describe('Batch 1 refParam business contract and adapter projections', () => {
@@ -126,9 +126,10 @@ export const BoardType = defineViewType()({
 
 export default createApp({
     app_name: 'work_board',
-    viewTypes: [BoardType],
-    initialize({ publish: publishAuthorFrame, readViewId }) {
-        const board = (() => { const handle = createView(BoardType, { idPrefix: 'board', region: 'dynamic' }); const displayName = 'Work board'; return { handle, frame: () => handle.frame({ name: displayName, body: 'Work item ready for selection.', refs: [
+    initialize(app) {
+        app.defineViewTypes([BoardType]);
+        const { publish: publishAuthorFrame, readViewId } = app;
+        const board = (() => { const handle = createView(BoardType, { idPrefix: 'board' }); const displayName = 'Work board'; return { handle, frame: () => handle.frame({ name: displayName, body: 'Work item ready for selection.', refs: [
                     ref('work_item', ${JSON.stringify(workItem)}, {
                         scope: 'public',
                         refType: 'WorkItem',
@@ -172,10 +173,12 @@ export default createApp({
             );
             await writeAoappManifest(folder, await buildAoappManifest(folder));
 
-            const desktopId = (await runtime.createDesktop('desktop_ref_param')).id;
-            const desktop = runtime.getDesktop(desktopId);
-            const installationId = await desktop.registerPendingApp({ installationId: appName, localPath: folder });
-            const appId = (await desktop.openApp(installationId)).appId;
+            const desktop = await runtime.createDesktop();
+            const installationId = appName;
+            const manifest = await readAppManifest(folder);
+            desktop.registerApp({ installationId, name: manifest.metadata.app_name, modulePath: manifest.modulePath });
+            const running = await desktop.openApp(installationId);
+            const { appId } = running;
 
             source = new SemanticAOTUIDrivenSource(desktop, { includeInstruction: false });
             current = await source.getContext();
@@ -227,7 +230,7 @@ export default createApp({
             const parameters = (value: unknown) => ({ body: value, values: [value, null], nested: { payload: value } });
             const oversized = await current.executeTool!(toolName, { view_id: 'board_1', ...parameters(null), body: 'x'.repeat(130 * 1024) }, 'native-too-large');
             expect(oversized).toMatchObject({ outcomeStatus: 'rejected',
-                error: { code: 'ACTION_INPUT_INVALID', message: expect.stringContaining('$["body"]') } });
+                error: { code: 'INVOCATION_INVALID', message: expect.stringContaining('$["body"]') } });
             const expected = values.map((value, index) => ({ received: parameters(value), calls: index + 1,
                 type: value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value }));
             for (const [index, value] of values.entries()) {
@@ -322,9 +325,8 @@ for (const value of ${JSON.stringify(spellings)}) {
             for (const [index, expected] of [...originals, ...originals].entries())
                 expect(await readFile(join(folder, 'text-' + (index + 1)))).toEqual(Buffer.from(expected));
             await expect(readFile(join(folder, 'text-9'))).rejects.toHaveProperty('code', 'ENOENT');
-            // The first App filled its retained receipt budget. Run these cases on an independent instance.
             await current.release?.();
-            const firstInstance = desktop.listApps().find(a => a.appId === appId)!.appInstanceId!;
+            const firstInstance = running.instanceId;
             expect((await desktop.beginCloseApp(appId, firstInstance).completion).resourcesReleased).toBe(true);
             const nextInstance = await desktop.openApp(installationId);
             expect(nextInstance.appId).toBe(appId);
@@ -351,8 +353,8 @@ for (const value of ${JSON.stringify(spellings)}) {
                 .toMatchObject({ outcomeStatus: 'succeeded', result: { calls: 1, received: workItem } });
         } finally {
             await current?.release?.();
-            source?.dispose();
-            await runtime.beginClose().completion;
+            await source?.dispose();
+            expect(await runtime.beginClose().completion).toMatchObject({ resourcesReleased: true });
             await rm(folder, { recursive: true, force: true });
         }
     }, 15_000);
@@ -371,24 +373,27 @@ it('keeps Editor.save declaration stable through real mounts and Ref changes and
         await writeFile(modulePath, `
 import { createApp, createView, defineViewType, ref } from '@aotui/sdk';
 const inputSchema = { type: 'object', properties: { choice: { type: 'string', enum: ['fast', 'accurate'] } }, required: ['choice'], additionalProperties: false };
-const Editor = defineViewType()({ name: 'Editor', multiplicity: 'multiple', tools: {
-    save: { description: 'Save the selected Editor.', inputSchema, execute({ context }) { return context.advance(); } },
-} });
-const Search = defineViewType()({ name: 'Search', multiplicity: 'single', tools: {
+const Search = defineViewType({ name: 'Search', multiplicity: 'single', tools: {
     save: { description: 'Save the Search.', inputSchema, execute() { return { success: true }; } },
 } });
-export default createApp({ app_name: 'workspace', viewTypes: [Editor, Search], initialize({ publish: commit }) {
-    const first = createView(Editor, { idPrefix: 'editor', region: 'dynamic' });
-    const second = createView(Editor, { idPrefix: 'editor', region: 'dynamic' });
-    const search = createView(Search, { id: 'search', region: 'dynamic' });
+export default createApp({ app_name: 'workspace', initialize(app) {
     let step = 0;
-    const context = { advance() { step++; publish(); return { success: true, data: { step } }; } };
+    const Editor = defineViewType({ name: 'Editor', multiplicity: 'multiple', tools: {
+        save: { description: 'Save the selected Editor.', inputSchema, execute() {
+            step++; publish(); return { success: true, data: { step } };
+        } },
+    } });
+    app.defineViewTypes([Editor, Search]);
+    const first = createView(Editor, { idPrefix: 'editor' });
+    const second = createView(Editor, { idPrefix: 'editor' });
+    const search = createView(Search);
+    const commit = app.publish;
     function publish() {
         const refs = step === 0 ? [] : [ref('choice', step < 4 ? (step === 1 ? 'fast' : 'accurate') : 7,
             { scope: step < 4 ? 'public' : step === 4 ? 'protected' : 'private', schema: { type: step < 4 ? 'string' : 'integer' } })];
-        const views = [first.frame({ body: 'Editor step ' + step, refs, context })];
-        if (step >= 2 && step < 5) views.push(second.frame({ body: 'Second Editor', context }));
-        if (step >= 3 && step < 5) views.push(search.frame({ body: 'Search', context: {} }));
+        const views = [first.frame({ body: 'Editor step ' + step, refs })];
+        if (step >= 2 && step < 5) views.push(second.frame({ body: 'Second Editor' }));
+        if (step >= 3 && step < 5) views.push(search.frame({ body: 'Search' }));
         commit(() => views);
     }
     publish();
@@ -397,18 +402,20 @@ export default createApp({ app_name: 'workspace', viewTypes: [Editor, Search], i
         const badPath = join(folder, 'compiler-fault.mjs');
         await writeFile(badPath, `
 import { createApp, createView, defineViewType } from '@aotui/sdk';
-const Invalid = defineViewType()({ name: 'Draft', multiplicity: 'single', tools: {
+const Invalid = defineViewType({ name: 'Draft', multiplicity: 'single', tools: {
     revise: { description: 'A Core-valid declaration outside the model profile.', inputSchema: {
         type: 'object', properties: { choice: { type: 'array', items: { type: 'string' }, anyOf: [{ const: ['fast'] }] } }, required: ['choice'],
     }, execute() { throw Error('A compiler-excluded tool must not enter the handler'); } },
 } });
-export default createApp({ app_name: 'compiler_fault', viewTypes: [Invalid], initialize({ publish }) {
-    const draft = createView(Invalid, { id: 'draft', region: 'dynamic' });
-    publish(() => [draft.frame({ body: 'Healthy business data', context: {} })]);
+export default createApp({ app_name: 'compiler_fault', initialize(app) {
+    app.defineViewTypes([Invalid]);
+    const draft = createView(Invalid);
+    app.publish(() => [draft.frame({ body: 'Healthy business data' })]);
 } });
 `);
-        const desktop = await runtime.createDesktop('stable-declaration');
-        const running = await desktop.installDynamicWorkerApp(modulePath, { name: 'workspace', installationId: 'first' });
+        const desktop = await runtime.createDesktop();
+        desktop.registerApp({ name: 'workspace', installationId: 'first', modulePath });
+        const running = await desktop.openApp('first');
         source = new SemanticAOTUIDrivenSource(desktop, { includeInstruction: false });
         const name = running.appId + '-Editor-save';
         const schemas: unknown[] = [];
@@ -429,18 +436,20 @@ export default createApp({ app_name: 'compiler_fault', viewTypes: [Invalid], ini
             const preview = await running.preview();
             if (preview.status !== 'previewed') throw Error(preview.issue.code);
             expect(preview.views.filter(view => view.type === 'Editor')).toHaveLength(step >= 2 && step < 5 ? 2 : 1);
-            expect(preview.views.find(view => view.type === 'Editor')?.content.value).toContain('step ' + step);
+            expect(preview.views.find(view => view.type === 'Editor')?.body).toContain('step ' + step);
             if (step < 5) {
                 await context.adopt!();
                 expect(await context.executeTool!(name, { view_id: 'editor_1', choice: 'fast' }, 'step-' + step))
                     .toMatchObject({ outcomeStatus: 'succeeded', result: { step: step + 1 } });
             }
         }
-        const other = await desktop.installDynamicWorkerApp(modulePath, { name: 'workspace', installationId: 'second' });
+        desktop.registerApp({ name: 'workspace', installationId: 'second', modulePath });
+        const other = await desktop.openApp('second');
         expect(other.appId).not.toBe(running.appId);
-        const bad = await desktop.installDynamicWorkerApp(badPath, { name: 'compiler_fault', installationId: 'bad' });
+        desktop.registerApp({ name: 'compiler_fault', installationId: 'bad', modulePath: badPath });
+        const bad = await desktop.openApp('bad');
         const before = await bad.preview();
-        expect(before).toMatchObject({ status: 'previewed', views: [{ content: { value: 'Healthy business data' } }] });
+        expect(before).toMatchObject({ status: 'previewed', views: [{ body: 'Healthy business data' }] });
         const context = await observe();
         expect(context.tools[name]).toBeDefined();
         expect(context.tools[other.appId + '-Editor-save']).toBeDefined();
@@ -451,8 +460,8 @@ export default createApp({ app_name: 'compiler_fault', viewTypes: [Invalid], ini
         await context.adopt!();
         expect(await bad.preview()).toEqual(before);
         const direct = await bad.observe();
-        expect(direct).toMatchObject({ status: 'prepared' });
-        if (direct.status === 'prepared') direct.candidate.discard();
+        expect(direct).toMatchObject({ status: 'observed' });
+        if (direct.status === 'observed') expect(direct.snapshot.release()).toEqual([]);
     } finally {
         await current?.release?.();
         source?.dispose();
@@ -461,213 +470,131 @@ export default createApp({ app_name: 'compiler_fault', viewTypes: [Invalid], ini
     }
 }, 15_000);
 
-it.each(['content', 'filtered', 'all-filtered', 'budget-hint', 'v2-xml', 'v1-xml', 'revoke-tool', 'revoke-ref', 'close-view', 'unreceived-revocation'])(
-    '03.2 sends and adopts a selection from one Worker observation (%s)', async mode => {
-    const folder = await mkdtemp(join(tmpdir(), 'aotui-selection-'));
-    const runtime = createRuntime({ worker: { timeoutMs: 5000 } });
-    const provider = await fixtureProvider({ captureRaw: true });
-    let source: SemanticAOTUIDrivenSource | undefined, driver: AgentDriverV2 | undefined;
+it.each(['ordinary', 'all-filtered', 'receiver-closed'])('adopts one actual Worker sample with exactly the Provider wire grants (%s)', async mode => {
+    const folder = await mkdtemp(join(tmpdir(), 'aotui-sample-qualification-'));
+    const runtime = createRuntime();
+    const desktop = await runtime.createDesktop();
+    const source = new SemanticAOTUIDrivenSource(desktop);
+    const getContext = source.getContext.bind(source);
+    let modelContext: Awaited<ReturnType<typeof getContext>> | undefined;
+    const run = await localModel('openai', [sourceContext(source.name, async policy => modelContext = await getContext(policy))],
+        { strict: false });
     try {
         const sdk = pathToFileURL(resolve('sdk/dist/index.js')).href;
         const entry = join(folder, 'app.mjs');
         await writeFile(entry, `
 import {createApp,createView,defineViewType,ref} from ${JSON.stringify(sdk)};
 const mode = ${JSON.stringify(mode)};
-const empty = {type:'object',properties:{}};
-const numeric = {type:'object',properties:{number:{type:'integer'}},required:['number']};
 const unsupported = {type:'object',properties:{choice:{type:'array',items:{type:'string'},anyOf:[{const:['fast']}]}},required:['choice']};
-const detail = defineViewType()({name:'Detail',multiplicity:'single',region:'dynamic',tools:{
-    advance:{description:'Advance',inputSchema:mode==='all-filtered'?unsupported:empty,execute:({context})=>context.advance()},
-    read:{description:'Read a number',inputSchema:mode==='all-filtered'?unsupported:numeric,
-        enabled:({version})=>!['revoke-tool','unreceived-revocation'].includes(mode)||version===1,execute:({input})=>({success:true,data:input})},
-    revise:{description:'Incompatible',inputSchema:unsupported,enabled:({version})=>mode!=='filtered'||version===1,
-        execute:()=>{throw Error('must not dispatch an excluded tool')}},
-    late:{description:'New incompatible tool',inputSchema:unsupported,enabled:({version})=>mode==='filtered'&&version===2,
-        execute:()=>{throw Error('must not dispatch a new tool')}}
-},onClose:{execute:()=>({success:true,data:{closeCalled:true}})}});
-const page=createView(detail,{id:'detail',region:'dynamic'});
-export default createApp({app_name:'narrow',viewTypes:[detail],initialize({publish}){
+const readInput = {type:'object',properties:{number:{type:'integer'}},required:['number']};
+const empty = {type:'object',properties:{},additionalProperties:false};
+export default createApp({app_name:'narrow',initialize(app){
     let version=1;
+    const detail = defineViewType()({name:'Detail',id:'detail',multiplicity:'single',tools:{
+        advance:{description:'Advance the current page',inputSchema:mode==='all-filtered'?unsupported:empty,
+            execute(){version++;show();return {success:true,data:{version}};}},
+        read:{description:'Read from the captured page context',inputSchema:mode==='all-filtered'?unsupported:readInput,
+            enabled:context=>context.version===1,execute:({input,context})=>({success:true,data:{number:input.number,version:context.version}})},
+        excluded:{description:'Incompatible model declaration',inputSchema:unsupported,
+            execute:()=>{throw Error('Must not dispatch an excluded Tool');}},
+    },onClose:{execute:()=>({success:true,data:{closeCalled:true}})}});
+    app.defineViewTypes([detail]);
+    const page=createView(detail);
     function show() {
-        const suffix=mode==='budget-hint'?' document'.repeat(4400):
-            (mode==='v1-xml'&&version===1||mode==='v2-xml'&&version===2)?'\\0':'';
-        const result=publish(()=>mode==='close-view'&&version===2?[]:[page.frame({
-            body:'version-'+version+suffix,context:{version,advance},refs:[ref('value',version,{
-                scope:mode==='revoke-ref'&&version===2?'private':'public',refType:'Number',schema:{type:'integer'}
+        const result=app.publish(()=>mode==='receiver-closed'&&version===2?[]:[page.frame({
+            body:'version-'+version,context:{version},refs:[ref('value',version,{
+                scope:version===1?'public':'private',refType:'Number',schema:{type:'integer'}
             })]})]);
         if(!result.ok)throw Error(JSON.stringify(result));
     }
-    function advance(){version++;show();return {success:true,data:{version}};}
     show();
 }});
 `);
-        const desktop = await runtime.createDesktop('narrow');
-        const app = await desktop.installDynamicWorkerApp(entry, { name:'narrow' });
-        const original = await app.observe();
-        if (original.status !== 'prepared') throw Error(original.issue.code);
-        const old = desktop.adoptTurn({ apps: [{ candidate:original.candidate }] });
-        if (old.status !== 'adopted') throw Error(old.issue.code);
-        const prior = original.candidate.observation;
-        const advance = prior.tools.find(t=>t.name==='advance')!;
-        const candidates: ObservationCandidate[] = [];
-        const lookup = desktop.getRunningApp.bind(desktop);
-        const { AppWorkerHost } = await import('../../runtime/dist/engine/app/worker-host.js');
-        const samples = vi.spyOn(AppWorkerHost.prototype, 'prepareObservation');
-        vi.spyOn(desktop,'getRunningApp').mockImplementation((id,instance)=>{
-            const access = lookup(id,instance);
-            if (access.status !== 'ready') return access;
-            return {...access,app:{...access.app,async observe(){
-                expect(arguments).toHaveLength(0);
-                const result = await access.app.observe();
-                if (result.status !== 'prepared') throw Error(result.issue.code);
-                candidates.push(result.candidate);
-                expect(candidates).toHaveLength(1);
-                expect(old.turn.isCurrent).toBe(true);
-                expect(await old.turn.invoke(app.appId,{observationId:prior.observationId,toolId:advance.id,
-                    invocationId:'advance-world',input:mode==='all-filtered'?{choice:['fast']}:{}}))
-                    .toMatchObject({kind:'receipt',receipt:{outcome:{status:'succeeded',value:{data:{version:2}}}}});
-                if (mode === 'unreceived-revocation') return result;
-                // Observe real acceptance of v2 independently of the tool receipt and the formal candidate.
-                const latest = await access.app.preview();
-                expect(latest.status).toBe('previewed');
-                if (latest.status !== 'previewed') throw Error(latest.issue.code);
-                expect(latest.source.revision).toBeGreaterThan(result.candidate.observation.source.revision);
-                if (mode === 'close-view') expect(latest.views).toHaveLength(0);
-                else expect(latest.views[0]?.content.value).toContain('version-2');
-                return result;
-            }}};
+        desktop.registerApp({ installationId: 'narrow', name: 'narrow', modulePath: entry });
+        const running = await desktop.openApp('narrow');
+        const first = await running.observe();
+        if (first.status === 'rejected') throw new Error(first.issue.message);
+        const initial = desktop.adoptTurn({ apps: [snapshotSelection(first.snapshot)] });
+        expect(first.snapshot.release()).toEqual([]);
+        if (initial.status === 'rejected') throw new Error(initial.issue.message);
+        const advance = first.snapshot.tools.find(tool => tool.name === 'advance')!;
+        const samples: AppSnapshot[] = [];
+        const resolveRunning = desktop.getRunningApp.bind(desktop);
+        const lookup = vi.spyOn(desktop, 'getRunningApp').mockImplementation((appId, instanceId) => {
+            const result = resolveRunning(appId, instanceId);
+            if (result.status === 'rejected') return result;
+            const app = result.app;
+            return { status: 'ready', app: { ...app, async observe() {
+                const sampled = await app.observe();
+                if (sampled.status === 'rejected') return sampled;
+                samples.push(sampled.snapshot);
+                expect(samples).toHaveLength(1);
+                expect(initial.turn.isCurrent).toBe(true);
+                expect(await initial.turn.invoke({ kind: 'tool', appId, invocationId: 'advance-external', toolId: advance.id,
+                    input: mode === 'all-filtered' ? { choice: ['fast'] } : {} }))
+                    .toMatchObject({ status: 'completed', admitted: true, result: { success: true, data: { version: 2 } } });
+                const latest = await app.preview();
+                expect(latest).toMatchObject({ status: 'previewed', views: mode === 'receiver-closed' ? [] : [{ body: 'version-2' }] });
+                return sampled;
+            } } };
         });
-        let current: ActiveTurn | undefined;
+        let turn: Turn | undefined;
+        let selected: TurnSelection['apps'][number] | undefined;
         const adopt = desktop.adoptTurn.bind(desktop);
-        let selection: Parameters<typeof adopt>[0]['apps'][number] | undefined;
-        vi.spyOn(desktop,'adoptTurn').mockImplementation(input=>{
-            const result = adopt(input);
+        const adoption = vi.spyOn(desktop, 'adoptTurn').mockImplementation(selection => {
+            const result = adopt(selection);
             if (result.status === 'adopted') {
-                current = result.turn;
-                expect(input.apps).toHaveLength(1);
-                selection = input.apps[0];
+                turn = result.turn;
+                selected = selection.apps[0];
             }
             return result;
         });
-        source = new SemanticAOTUIDrivenSource(desktop);
-        const getContext = source.getContext.bind(source);
-        let finalContext: Awaited<ReturnType<typeof getContext>> | undefined;
-        const trials: string[][] = [];
-        vi.spyOn(source,'getContext').mockImplementation(async policy=>{
-            const full = await getContext(policy);
-            finalContext = full;
-            if (!full.fitModelBudget) return full;
-            return {...full,fitModelBudget:async (measure,feedback)=>{
-                const fit = await full.fitModelBudget!(async (layout, notice)=>{
-                    trials.push(Object.keys(layout.tools).filter(name=>name.startsWith('narrow-')));
-                    return measure(layout, notice);
-                },feedback);
-                finalContext = fit.context ?? full;
-                return fit;
-            }};
-        });
-        const errors: unknown[] = [];
-        driver = new AgentDriverV2({sources:[source],llm:{model:'b4-local',provider:{id:'local',baseURL:provider.url},
-            apiKey:'test-only',inputBudget:()=>({contextWindow:mode==='budget-hint'?12000:100000,maxOutputTokens:2048})},
-            onRunError:error=>errors.push(error)});
-        const shouldSend = ['content','filtered','all-filtered','budget-hint','v2-xml','unreceived-revocation'].includes(mode);
-        if (shouldSend) provider.replyNext({label:'one-observation',beforeReply:async body=>{
-            const candidate = candidates[0]!;
-            expect(selection!.candidate).toBe(candidate);
-            expect(old.turn.isCurrent).toBe(false);
-            const { observationId, tools } = candidate.observation;
-            const names = body.tools.map(tool=>tool.function.name);
-            const sent = names.filter(name=>name.startsWith('narrow-')).sort();
-            const granted = tools.filter(tool=>selection!.toolIds!.includes(tool.id));
-            expect(selection!.toolIds).toHaveLength(granted.length);
-            expect(granted.map(tool=>'narrow-Detail-'+tool.name).sort()).toEqual(sent);
-            const none = mode==='all-filtered'||mode==='budget-hint';
-            expect(sent).toEqual(none?[]:['narrow-Detail-advance','narrow-Detail-read']);
-            expect(names).toContain('system-close_view');
-            expect(names).not.toContain('narrow-Detail-late');
-            const bodyText = JSON.stringify(body.messages);
-            expect(bodyText).not.toContain('version-2');
-            const ref = '$ref.narrow.detail.value';
-            if (mode==='unreceived-revocation') {
-                const read = tools.find(tool=>tool.name==='read')!;
-                const stale = await current!.invoke(app.appId,{observationId,toolId:read.id,
-                    invocationId:'recheck-live-tool',input:{number:1}});
-                expect(stale, JSON.stringify(stale)).toMatchObject({kind:'receipt',receipt:{
-                    executionPhase:'not-dispatched',outcome:{status:'rejected',code:'TOOL_SOURCE_STALE'}
-                }});
-                return;
-            }
-            if (mode==='budget-hint') {
-                expect(trials.some(trial=>trial.length>0)).toBe(true);
-                expect(trials.at(-1)).toEqual([]);
-                expect(bodyText).not.toContain('version-1');
-                expect(selection!.windows!.activeViews).toEqual([]);
-                expect(await current!.readPublicRefs([ref])).toMatchObject({status:'rejected'});
-            } else {
-                expect(bodyText).toContain('version-1');
-                expect(await current!.readPublicRefs([ref])).toMatchObject({status:'ready',refs:[{value:1}]});
-            }
-            const read = tools.find(tool=>tool.name==='read')!;
-            const denied = tools.filter(tool=>!selection!.toolIds!.includes(tool.id));
-            expect(denied.map(tool=>tool.name)).toContain('revise');
-            const bindings = body.messages.flatMap(msg=>typeof msg.content==='string'?[msg.content]:
-                msg.content.map(part=>part.text??'')).find(text=>text.startsWith('## Console bindings'));
-            if (mode!=='budget-hint') expect(bindings).toBeDefined();
-            for (const tool of denied) {
-                const name = 'narrow-Detail-'+tool.name;
-                if (bindings) expect(bindings).not.toContain(name);
-                expect(finalContext!.tools[name]).toBeUndefined();
-                expect(await finalContext!.executeTool!(name,{},'native-'+tool.name)).toBeUndefined();
-                expect(await current!.invoke(app.appId,{observationId,toolId:tool.id,invocationId:'direct-'+tool.name,input:{}}))
-                    .toMatchObject({kind:'refused',code:'TOOL_UNAVAILABLE'});
-            }
-            if (mode!=='budget-hint') {
-                expect(names).toContain('run_code');
-                const printed = await finalContext!.executeTool!('run_code',{code:denied.map(tool=>
-                    'console.log(typeof tools['+JSON.stringify('narrow-Detail-'+tool.name)+']);').join('\n')},'console-denied');
-                expect(printed, JSON.stringify(printed)).toMatchObject({outcomeStatus:'succeeded'});
-                expect(printed?.result).toMatchObject({output:denied.map(()=>'undefined'),subcalls:[]});
-            }
-            if (!none) {
-                const native = await finalContext!.executeTool!('narrow-Detail-read',{number:ref},'read-native');
-                expect(native).toMatchObject({outcomeStatus:'succeeded',result:{number:1}});
-                const direct = await current!.invoke(app.appId,{observationId,toolId:read.id,invocationId:'read-direct',input:{number:ref}});
-                expect(direct).toMatchObject({kind:'receipt',receipt:{outcome:{value:{data:{number:1}}}}});
-                const consoleRead = await finalContext!.executeTool!('run_code',{code:
-                    'console.log((await tools["narrow-Detail-read"]({number:"$ref.narrow.detail.value"})).number);'},'read-console');
-                expect(consoleRead, JSON.stringify(consoleRead)).toMatchObject({outcomeStatus:'succeeded'});
-                expect(consoleRead?.result).toMatchObject({output:['1'],subcalls:[{toolName:'narrow-Detail-read',status:'succeeded'}]});
-            }
-            if (none) {
-                const {id:viewId,viewInstanceId} = candidate.observation.views[0]!;
-                expect(selection!.windows!.closeViews).toContainEqual({viewId,viewInstanceId});
-                const closed = await desktop.closeView({turn:current!,target:{appId:app.appId,instanceId:app.instanceId,viewId,viewInstanceId},
-                    invocationId:'close-independent'});
-                expect(closed).toMatchObject({kind:'receipt',receipt:{outcome:{value:{data:{closeCalled:true}}}}});
-            }
-        }});
-        await driver.trigger();
-        await (driver as unknown as {runInFlight:Promise<void>}).runInFlight;
-        expect(candidates).toHaveLength(1);
-        expect(samples).toHaveBeenCalledTimes(1);
-        expect(provider.failures).toEqual([]);
-        if (shouldSend) {
-            expect(errors).toEqual([]);
-            expect(provider.requests).toHaveLength(1);
-        } else {
-            expect(errors).toHaveLength(1);
-            if (mode === 'v1-xml') expect(errors[0]).toMatchObject({code:'AOTUI_XML_UNSUPPORTED'});
-            else expect(errors[0]).toMatchObject({code:'SEMANTIC_ADOPTION_FAILED',cause:{code:'OBSERVATION_WINDOW_CHANGED'}});
-            expect(provider.requests).toHaveLength(0);
-            expect(old.turn.isCurrent).toBe(true);
-        }
+        try {
+            await run.step('Use the sampled View', [], async body => {
+                expect(selected?.snapshot).toBe(samples[0]);
+                expect(initial.turn.isCurrent).toBe(false);
+                const captured = turn!;
+                const business = wireTools(body).map(({ name }: { name: string }) => name).filter((name: string) => name.startsWith('narrow-'));
+                const selectedTools = selected!.snapshot.tools.filter(tool => selected!.toolIds.includes(tool.id));
+                expect(business).toEqual(selectedTools.map(tool => 'narrow-Detail-' + tool.name));
+                expect(business).toEqual(mode === 'all-filtered' ? [] : ['narrow-Detail-advance', 'narrow-Detail-read']);
+                const text = userText(body).join('\n');
+                expect(text).toContain('version-1');
+                expect(text).not.toContain('version-2');
+                expect(text).toContain('MODEL_TOOL_SCHEMA_UNSUPPORTED');
+                const ref = '$ref.narrow.detail.value';
+                expect(captured.inspectRef(ref, 'value')).toEqual({ status: 'ready', value: 1 });
+                expect(selected!.closeViewIds).toEqual(['detail']);
+                for (const denied of selected!.snapshot.tools.filter(tool => !selected!.toolIds.includes(tool.id))) {
+                    const name = 'narrow-Detail-' + denied.name;
+                    expect(business).not.toContain(name);
+                    expect(modelContext!.tools[name]).toBeUndefined();
+                    expect(await captured.invoke({ kind: 'tool', appId: running.appId, toolId: denied.id,
+                        invocationId: 'denied-' + denied.id, input: {} })).toMatchObject({
+                        status: 'rejected', admitted: false, issue: { code: 'TOOL_UNAVAILABLE' },
+                    });
+                }
+                if (mode === 'all-filtered') return;
+                const result = await modelContext!.executeTool!('narrow-Detail-read', { number: ref }, 'native-frozen');
+                if (mode === 'receiver-closed') {
+                    expect(result).toMatchObject({ error: { code: 'VIEW_INSTANCE_REVOKED' } });
+                    return;
+                }
+                expect(result).toMatchObject({ outcomeStatus: 'succeeded', result: { number: 1, version: 1 } });
+                const console = await modelContext!.executeTool!('run_code', {
+                    code: 'inspect(typeof tools["narrow-Detail-excluded"]); inspect((await tools["narrow-Detail-read"]({ number: "$ref.narrow.detail.value" })).version);',
+                }, 'console-frozen');
+                expect(console, JSON.stringify(console)).toMatchObject({ outcomeStatus: 'succeeded',
+                    result: { output: ['undefined', '1'], scope: 'retained',
+                        subcalls: [{ toolName: 'narrow-Detail-read', status: 'completed', admitted: true }] } });
+            });
+            expect(samples).toHaveLength(1);
+            expect(adoption).toHaveBeenCalledTimes(1);
+        } finally { lookup.mockRestore(); adoption.mockRestore(); }
     } finally {
-        vi.restoreAllMocks();
-        driver?.dispose();
-        await source?.dispose();
-        await provider.close();
-        const report=await runtime.beginClose().completion;
-        expect(report.resourcesReleased).toBe(true);
-        await rm(folder,{recursive:true,force:true});
+        await run.close();
+        await source.dispose();
+        expect(await runtime.beginClose().completion).toMatchObject({ resourcesReleased: true });
+        await rm(folder, { recursive: true, force: true });
     }
-},15000);
+}, 20_000);

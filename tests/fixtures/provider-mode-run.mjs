@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { claudeBackgroundFiles, runtimeFiles, traditionalFiles } from './provider-mode-files.mjs';
+import { claudeBackgroundFiles, independentFiles, runtimeFiles, traditionalFiles } from './provider-mode-files.mjs';
 import { budget, providerIds } from './provider-mode-local.mjs';
 import { isolatedReplay, refStrategy } from './provider-mode-ref.mjs';
 
@@ -9,6 +9,7 @@ const [root, filter] = process.argv.slice(2);
 const cases = [
     ['group-0-short', folder => traditionalFiles(folder, false)],
     ['group-0-long', folder => traditionalFiles(folder, true)],
+    ['independent-host', independentFiles],
     ...providerIds.flatMap(provider => ['native', 'dispatch', 'console'].map(mode => [
         mode === 'native' ? 'group-A-' + provider : 'group-C-' + mode + '-' + provider,
         folder => runtimeFiles(folder, provider, mode),

@@ -35,17 +35,17 @@ function replaceFields(context, schemas, onlyField) {
     return { ...context, tools };
 }
 
-async function observations({ draft, contacts }) {
+async function sampleMetadata({ draft, contacts }) {
     const store = [];
     try {
         for (const app of [draft, contacts].filter(Boolean)) {
             const prepared = await app.observe();
-            assert.equal(prepared.status, 'prepared', JSON.stringify(prepared));
-            store.push(prepared.candidate);
+            assert.equal(prepared.status, 'observed', JSON.stringify(prepared));
+            store.push(prepared.snapshot);
         }
-        return store.map(candidate => candidate.observation);
+        return store.map(({ appId, instanceId, id, views, tools, refs }) => ({ appId, instanceId, id, views, tools, refs }));
     } finally {
-        for (const candidate of store) candidate.discard();
+        for (const snapshot of store) assert.deepEqual(snapshot.release(), []);
     }
 }
 
@@ -62,28 +62,27 @@ async function setup(folder, { explicit = false, includeConst = true } = {}) {
         revision: 'experiment', people: [], emails, numbers: [2, 7], score: 7,
     }));
     const runtime = createRuntime(), desktop = await runtime.createDesktop();
-    const authorizations = new Map();
-    const granted = view => ({ viewId: view.ownerViewId, viewInstanceId: view.ownerViewInstanceId, refId: view.id });
+    const granted = view => ({ viewId: view.ownerViewId, refId: view.id });
+    const authorizations = [];
     const targetPolicy = { project: ({ source }) => ({
         refs: Object.values(source.refs).map(granted),
         toolIds: Object.values(source.tools).filter(tool => includeConst || tool.name !== fields.exact).map(tool => tool.id),
-    }), authorize({ invocationId, observationId }) {
-        authorizations.set(invocationId, { invocationId, observationId });
-        return true;
-    }, canReadReceipt: () => true };
+        closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
+    }), authorize(invocation) { authorizations.push(invocation); return true; }, canReadReceipt: () => true };
     const { running: draft } = await installFixture(desktop, draftName, draftName, options('provider-mode-values'), folder, targetPolicy);
-    const without = await observations({ draft });
+    const without = await sampleMetadata({ draft });
     const view = without[0].views.find(view => view.type === 'draft');
     const receiver = { appId: draft.appId, instanceId: draft.instanceId, viewId: view.id, viewInstanceId: view.viewInstanceId };
     const contactPolicy = { project: ({ source }) => ({
         refs: Object.values(source.refs).map(view => ({ ...granted(view),
             ...(explicit && view.scope === 'public' ? { consumers: [receiver] } : {}) })),
         toolIds: Object.keys(source.tools),
+        closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
     }), authorize: () => true, canReadReceipt: () => true };
     const { running: contacts } = await installFixture(desktop, 'contacts', 'contacts', options('batch-three-contacts'), folder, contactPolicy);
-    const withContacts = await observations({ draft, contacts });
+    const withContacts = await sampleMetadata({ draft, contacts });
     const source = new SemanticAOTUIDrivenSource(desktop);
-    return { without, withContacts, source, readReceipt: id => draft.readReceipt(authorizations.get(id)), async close() {
+    return { without, withContacts, source, authorizations, readReceipt: id => draft.readReceipt(id), async close() {
         await source.dispose();
         const shutdown = await runtime.beginClose().completion;
         assert.equal(shutdown.resourcesReleased, true);
@@ -129,7 +128,7 @@ export async function isolatedReplay(folder) {
 }
 
 export async function refStrategy(folder, strategy, explicit = false) {
-    const { without, withContacts, source, readReceipt, close } = await setup(folder, { explicit });
+    const { without, withContacts, source, authorizations, readReceipt, close } = await setup(folder, { explicit });
     const empty = schemasFor(without);
     const selected = schemasFor(withContacts);
     let projection = selected;
@@ -144,17 +143,28 @@ export async function refStrategy(folder, strategy, explicit = false) {
     const writes = () => journal(folder, 'ref-writes');
     const expectWrite = async (id, field, input, expected = input) => {
         const count = (await writes()).length;
+        const beforeAuthorization = authorizations.length;
         await run.step(id, [modelCall(id, name(field), { [field]: input })]);
         const result = run.results.get(id);
         assert.equal(result?.outcomeStatus, 'succeeded', id + ': ' + JSON.stringify(result));
+        assert.equal(result.toolCallId, id);
         const value = await disk();
         assert.deepEqual(value, { field, value: expected });
         assert.equal((await writes()).length, count + 1);
-        const original = await readReceipt(id);
-        assert.equal(original.kind, 'receipt', JSON.stringify(original));
-        assert.equal(original.receipt.executionPhase, 'entered-returned');
-        assert.equal(original.receipt.outcome.status, 'succeeded');
-        return { input, value, result, receipt: original.receipt };
+        assert.equal(authorizations.length, beforeAuthorization + 1);
+        const { invocationId, source: binding, rawInput, effectiveInput } = authorizations[beforeAuthorization];
+        assert.equal(binding.tool.name, fields[field]);
+        assert.deepEqual({ ...rawInput }, { [field]: input });
+        assert.deepEqual({ ...effectiveInput }, { [field]: expected });
+        assert.notEqual(invocationId, id);
+        assert.ok(!JSON.stringify(result).includes(invocationId));
+        assert.equal((await readReceipt(id)).status, 'unavailable');
+        const original = await readReceipt(invocationId);
+        assert.equal(original.status, 'completed', JSON.stringify(original));
+        assert.equal(original.admitted, true);
+        assert.equal(original.invocationId, invocationId);
+        assert.equal(original.result.success, true);
+        return { input, value, result, receipt: original };
     };
     const expectReject = async (id, field, input, code) => {
         const before = await disk(), count = (await writes()).length;

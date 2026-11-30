@@ -1,32 +1,25 @@
 import { readFileSync } from 'node:fs';
 import { projectDesktop } from '@aotui/runtime/adapters';
 
-const { observation, plan, entry, live, appLayout } = JSON.parse(readFileSync(0, 'utf8'));
-const windows = new Map(appLayout.views.map(({ viewInstanceId, ...layout }) => [viewInstanceId, layout]));
-const projected = projectDesktop({
-    apps: [{ observation, windows }],
-    catalog: [{
-        app: entry,
-        ...(appLayout.note === undefined ? {} : { note: appLayout.note }),
-        windows: {
-            ...live,
-            expanded: !appLayout.collapsed,
-            views: live.views.map(view => ({
-                ...view,
-                expanded: windows.get(view.viewInstanceId)?.kind !== 'collapsed',
-            })),
-        },
-    }],
-    capabilities: plan.capabilities,
-    strict: plan.strict === true,
+const { snapshots, plan, directory } = JSON.parse(readFileSync(0, 'utf8'));
+const apps = plan.apps.map(({ snapshotId, views }) => ({
+    snapshot: snapshots.find(snapshot => snapshot.id === snapshotId),
+    layout: new Map(views.map(({ viewInstanceId, ...presentation }) => [viewInstanceId, presentation])),
+}));
+const catalog = plan.catalog.map(id => {
+    const app = directory.find(entry => entry.installationId === id);
+    const source = apps.find(({ snapshot }) => snapshot.instanceId === app.instanceId);
+    const options = source && plan.apps.find(item => item.snapshotId === source.snapshot.id);
+    return { app, ...(options?.collapsed === undefined ? {} : { expanded: !options.collapsed }),
+        ...(options?.note === undefined ? {} : { note: options.note }) };
 });
+const projected = projectDesktop({ apps, catalog, capabilities: plan.capabilities, compact: plan.compact === true });
 process.stdout.write(JSON.stringify({
-    views: projected.views,
-    desktop: projected.desktop,
-    instruction: projected.instruction,
+    status: projected.status, views: projected.views, desktop: projected.desktop, instruction: projected.instruction,
+    closeRoutes: projected.closeRoutes,
     tools: projected.tools.map(({ name, description, inputSchema: schema, route }) => ({
-        name, description, schema, ...(route && { toolId: route.toolId, observationId: route.observationId, multiplicity: route.multiplicity }),
+        name, description, schema, ...(route ? { appId: route.appId, toolId: route.toolId, multiplicity: route.multiplicity } : {}),
     })),
-    apps: projected.appSelections.map(({ observationId: candidate, windows, toolIds }) => ({ candidate, windows, toolIds })),
-    issues: projected.issues,
+    apps: projected.selection.apps.map(({ snapshot, ...selection }) => ({ snapshotId: snapshot.id, ...selection })),
+    issues: projected.issues, systemIssues: projected.systemIssues,
 }));

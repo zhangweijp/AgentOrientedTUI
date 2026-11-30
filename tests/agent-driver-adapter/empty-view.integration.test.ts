@@ -7,38 +7,39 @@ import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import { createRuntime, type RunningApp } from '@aotui/runtime';
 
 function appSource(): string {
-    return `import Type from 'typebox';
-        import { createApp, createView, defineViewType } from '@aotui/sdk';
-        const EmptyType = defineViewType()({ multiplicity: 'multiple', name: 'EmptyType', tools: {
-            ping: {
-                description: 'Ping the empty View type.', inputSchema: Type.Object({}, { additionalProperties: false }),
-                execute: async () => ({ success: true, data: { pong: true } }),
-            },
-            set_body: {
-                description: 'Update one View body.',
-                inputSchema: Type.Object({ body: Type.String() }, { additionalProperties: false }),
-                async execute({ input, context: { setBody } }) {
-                    setBody(input.body);
-                    return { success: true };
+    return `import { createApp, createView, defineViewType } from '@aotui/sdk';
+        export default createApp({ app_name: 'empty_app', initialize(app) {
+            const Empty = defineViewType()({ multiplicity: 'multiple', name: 'EmptyType', tools: {
+                ping: {
+                    description: 'Ping the empty View type.',
+                    execute: () => ({ success: true, data: { pong: true } }),
                 },
-            },
-        } });
-        const HealthyType = defineViewType({ multiplicity: 'multiple', name: 'HealthyType' });
-
-        export default createApp({ viewTypes: [EmptyType, HealthyType], app_name: 'empty_app',
-            initialize({ publish: publishAuthorFrame }) {
-                function page(idPrefix, initial) {
-                    let body = initial;
-                    return (() => { const handle = createView(EmptyType, { idPrefix, region: 'dynamic' }); return { handle, frame: () => handle.frame({ body, context: { setBody(next) { body = next; publish(); } } }) }; })();
-                }
-                const views = [
-                    (() => { const handle = createView(HealthyType, { idPrefix: 'healthy_view', region: 'dynamic' }); return { handle, frame: () => handle.frame({ body: 'HEALTHY_SIBLING_BODY' }) }; })(),
-                    page('no_children', ''), page('whitespace', '  \\n  '), page('conditional', ''),
-                ];
-                function publish() { publishAuthorFrame(() => (views).map(page => page.frame())); }
-                publish();
+                set_body: {
+                    description: 'Update one View body.',
+                    inputSchema: { type: 'object', properties: { body: { type: 'string' } }, required: ['body'] },
+                    execute({ input, context }) {
+                        pages[context.slot].body = input.body;
+                        const result = publish();
+                        if (!result.ok) throw new Error(result.issue.message);
+                        return { success: true };
+                    },
+                },
+            } });
+            const Healthy = defineViewType({ multiplicity: 'single', name: 'HealthyType', id: 'healthy_view' });
+            app.defineViewTypes([Healthy, Empty]);
+            const sibling = createView(Healthy);
+            const pages = [
+                ['no_children', ''], ['whitespace', '  \\n  '], ['conditional', ''],
+            ].map(([name, body]) => ({ name, body, handle: createView(Empty, { idPrefix: name }) }));
+            function publish() {
+                return app.publish(() => [
+                    sibling.frame({ body: 'HEALTHY_SIBLING_BODY' }),
+                    ...pages.map(({ name, body, handle }, slot) => handle.frame({ name, body, context: { slot } })),
+                ]);
             }
-        });
+            const first = publish();
+            if (!first.ok) throw new Error(first.issue.message);
+        } });
     `;
 }
 
@@ -46,7 +47,6 @@ async function writeApp(directory: string): Promise<string> {
     const modules = join(directory, 'node_modules');
     await mkdir(join(modules, '@aotui'), { recursive: true });
     await symlink(fileURLToPath(new URL('../../sdk/', import.meta.url)), join(modules, '@aotui/sdk'), 'dir');
-    await symlink(fileURLToPath(new URL('../../sdk/node_modules/typebox', import.meta.url)), join(modules, 'typebox'), 'dir');
     const app = join(directory, 'app.mjs');
     await writeFile(app, appSource(), 'utf8');
     return app;
@@ -78,8 +78,9 @@ describe('empty View projection in a real Worker and Semantic Source', () => {
         let source: SemanticAOTUIDrivenSource | undefined;
         let context: Awaited<ReturnType<SemanticAOTUIDrivenSource['getContext']>> | undefined;
         try {
-            const desktop = await runtime.createDesktop('empty_desktop');
-            const app = await desktop.installDynamicWorkerApp(await writeApp(directory), { name: 'empty_app' });
+            const desktop = await runtime.createDesktop();
+            desktop.registerApp({ installationId: 'empty', modulePath: await writeApp(directory), name: 'empty_app' });
+            const app = await desktop.openApp('empty');
             source = new SemanticAOTUIDrivenSource(desktop, { includeInstruction: false });
             const observe = async () => {
                 context = await source!.getContext();
@@ -100,41 +101,42 @@ describe('empty View projection in a real Worker and Semantic Source', () => {
                 'empty_app-EmptyType-ping', 'empty_app-EmptyType-set_body',
             ]));
             expect(current.messages.filter(message => String(message.content).startsWith('<view '))).toHaveLength(4);
-            expect(viewMessage(current, 'healthy_view_1')).toContain('HEALTHY_SIBLING_BODY');
+            expect(viewMessage(current, 'healthy_view')).toContain('HEALTHY_SIBLING_BODY');
             const initialViews = (await preview(app)).views;
-            expect(initialViews.find((view: any) => view.id === 'healthy_view_1')?.content.value).toContain('HEALTHY_SIBLING_BODY');
-            for (const [id, value] of Object.entries({ no_children_1: '', whitespace_1: '  \n  ', conditional_1: '' })) {
-                expect(viewBodyFromMessage(viewMessage(current, id))).toBe(value);
-                expect(initialViews.find((view: any) => view.id === id)?.content.value).toBe(value);
+            expect(initialViews.find(view => view.id === 'healthy_view')?.body).toContain('HEALTHY_SIBLING_BODY');
+            for (const [name, value] of Object.entries({ no_children: '', whitespace: '  \n  ', conditional: '' })) {
+                const page = initialViews.find(view => view.name === name)!;
+                expect(viewBodyFromMessage(viewMessage(current, page.id))).toBe(value);
+                expect(page.body).toBe(value);
             }
+            const initialPage = initialViews.find(view => view.name === 'no_children')!;
 
-            await result('empty_app-EmptyType-ping', { view_id: 'no_children_1' }, 'empty-ping');
-            const initialRevision = (await preview(app)).source.revision;
+            await result('empty_app-EmptyType-ping', { view_id: initialPage.id }, 'empty-ping');
             for (const [index, body] of ['EMPTY_VIEW_BODY_ONE', '', 'EMPTY_VIEW_BODY_TWO'].entries()) {
                 current = await observe();
                 expect(current.tools['empty_app-EmptyType-ping']).toBeDefined();
                 expect(current.tools['empty_app-EmptyType-set_body']).toBeDefined();
-                await result('empty_app-EmptyType-set_body', { view_id: 'no_children_1', body }, `set-body-${index}`);
+                await result('empty_app-EmptyType-set_body', { view_id: initialPage.id, body }, `set-body-${index}`);
                 current = await observe();
                 const snapshot = await preview(app);
-                expect(snapshot.source.revision).toBeGreaterThan(initialRevision + index);
-                expect(snapshot.views.find(view => view.id === 'no_children_1')?.content.value).toBe(body);
+                expect(snapshot.views.find(view => view.id === initialPage.id)).toMatchObject({
+                    body, viewInstanceId: initialPage.viewInstanceId,
+                });
                 expect(current.tools['empty_app-EmptyType-ping']).toBeDefined();
-                expect(viewBodyFromMessage(viewMessage(current, 'no_children_1'))).toBe(body);
-                expect(viewMessage(current, 'healthy_view_1')).toContain('HEALTHY_SIBLING_BODY');
+                expect(viewBodyFromMessage(viewMessage(current, initialPage.id))).toBe(body);
+                expect(viewMessage(current, 'healthy_view')).toContain('HEALTHY_SIBLING_BODY');
                 await current.release?.();
                 context = undefined;
             }
-            source.dispose();
+            await source.dispose();
             source = undefined;
             expect(await app.beginClose().completion).toMatchObject({
-                state: 'settled', worker: 'exited', resourcesReleased: true,
-                appCleanup: { managedApps: 1, completedApps: 1, failedApps: 0 },
-                interactions: { verified: true, retainedOperations: 0 },
+                state: 'settled', resourcesReleased: true, unresolvedInvocations: [],
+                appCleanup: [{ status: 'not-required' }],
             });
         } finally {
             await context?.release?.();
-            source?.dispose();
+            await source?.dispose();
             await runtime.beginClose().completion;
             await rm(directory, { recursive: true, force: true });
         }

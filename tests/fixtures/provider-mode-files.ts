@@ -1,58 +1,110 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createApp, createView, formatRef, ref, type ToolResult, type ViewHandle, type ViewFrame } from '@aotui/sdk';
-type FixturePage = { handle: ViewHandle; frame(): ViewFrame };
-import { fileIO } from './file-io.mjs';
-import { Directory, File, fileUnavailable, textSchema } from './files.js';
+import { createApp, createView, defineViewType, formatRef, ref, type ToolResult, type ViewHandle } from '@aotui/sdk';
+import { fileIO, type FileText } from './file-io.mjs';
+import { fileChanged, fileEncoding, fileReadOnly, fileShared, fileUnavailable, textInput, textSchema } from './files.js';
+
+type FileContext = { name: string; writable: boolean; version: string };
 
 export default createApp({
-    app_name: 'delivered_files', viewTypes: [Directory, File],
-    initialize({ launchConfig, publish: commit, registerLifecycle }) {
+    app_name: 'delivered_files',
+    initialize(app) {
+        const { launchConfig, signal } = app;
         if (typeof launchConfig?.folder !== 'string') throw new Error('A fixture folder is required');
         const io = fileIO(launchConfig.folder);
-        const signal = join(launchConfig.folder, 'background-b');
-        let files = new Map<string, FixturePage>();
-        let aWritable = true;
-        const frame = (pages = files) => ({ views: [directory, ...pages.values()] });
+        const signalPath = join(launchConfig.folder, 'background-b');
         const success = { success: true } as const;
 
-        function open(name: string, replace = false): ToolResult {
-            const current = io.read(name);
-            if (current === undefined) return fileUnavailable;
-            if (files.has(name) && !replace) return success;
-            let text = current;
-            const view = (() => { const handle = createView(File, { idPrefix: 'doc' }); const displayName = name; const closeAction = function() { files.delete(name); commit(() => frame().views.map(page => page.frame())); return success; }; return { handle, frame: () => {
+        const Directory = defineViewType({
+            name: 'directory', multiplicity: 'single', tools: {
+                open_file: {
+                    description: 'Open a file by its name in the directory.',
+                    inputSchema: { type: 'object', properties: { name: textSchema }, required: ['name'] },
+                    execute: ({ input }) => open(input.name),
+                },
+                reload_a: { description: 'Read A.txt again.', execute: () => open('A.txt', true) },
+                disable_a: { description: 'Make A.txt read-only.', execute: () => {
+                    aWritable = false;
+                    return publishChange();
+                } },
+            },
+        });
+        const File = defineViewType<FileContext>()({
+            name: 'file', multiplicity: 'multiple',
+            onClose: { execute: ({ context }) => close(context.name) },
+            tools: {
+                edit: { description: 'Write exact text to the selected file.', inputSchema: textInput,
+                    enabled: ({ writable }) => writable, execute: ({ context, input }) => write(context, input.text) },
+                inspect_text: { description: 'Report the selected text value.', inputSchema: textInput,
+                    execute: ({ input }) => ({ success: true, data: { text: input.text } }) },
+            },
+        });
+        app.defineViewTypes([Directory, File]);
+        const directory = createView(Directory);
+        type OpenFile = FileText & { view: ViewHandle<typeof File> };
+        let files = new Map<string, OpenFile>();
+        let aWritable = true;
+
+        function publish(pages = files) {
+            return app.publish(() => [
+                directory.frame({ body: 'Files A.txt and B.txt.' }),
+                ...Array.from(pages, ([name, { text, version, view }]) => {
                     const writable = name !== 'A.txt' || aWritable;
                     const content = ref('content', text, { scope: writable ? 'public' : 'private', schema: textSchema });
-                    return handle.frame({ name: displayName, body: name + '\n' + text + '\n' + formatRef('Content', content), refs: [content], context: { ...({ writable, write(next) {
-                            if (!io.write(name, next)) return fileUnavailable;
-                            text = next;
-                            commit(() => ((frame()).views).map(page => page.frame()));
-                            return success;
-                        } }), close: closeAction } });
-                } }; })();
-            const pages = new Map(files).set(name, view);
-            const prepared = commit(() => ((frame(pages)).views).map(page => page.frame()), { mode: 'candidate' });
-            if (!prepared.ok)
-                return { success: false, error: { code: prepared.issue.code, message: prepared.issue.message } };
+                    return view.frame({ name, body: name + '\n' + text + '\n' + formatRef('Content', content), refs: [content],
+                        context: { name, version, writable } });
+                }),
+            ]);
+        }
+        function publishChange(journalWritten = true): ToolResult {
+            const result = publish();
+            return result.ok && journalWritten ? success : { success: true, data: {
+                ...(!result.ok ? { projection: result.issue.code } : {}),
+                ...(!journalWritten ? { journal: 'failed' } : {}),
+            } };
+        }
+        function updatePages(pages: Map<string, OpenFile>): ToolResult {
+            const result = publish(pages);
+            if (!result.ok) return { success: false, error: { code: result.issue.code, message: result.issue.message } };
             files = pages;
             return success;
         }
+        function open(name: string, replace = false): ToolResult {
+            const content = io.read(name);
+            if (!content) return fileUnavailable;
+            if (!replace && files.has(name)) return success;
+            return updatePages(new Map(files).set(name, { ...content, view: createView(File, { idPrefix: 'doc' }) }));
+        }
+        function close(name: string): ToolResult {
+            const pages = new Map(files);
+            pages.delete(name);
+            return updatePages(pages);
+        }
+        function write({ name, version }: FileContext, text: string): ToolResult {
+            const live = files.get(name);
+            if (!live) return fileUnavailable;
+            if (name === 'A.txt' && !aWritable) return fileReadOnly;
+            if (live.version !== version) return fileChanged;
+            const saved = io.write(name, version, text);
+            if (saved === undefined) return fileUnavailable;
+            if (saved === 'changed') return fileChanged;
+            if (saved === 'encoding') return fileEncoding;
+            if (saved === 'shared') return fileShared;
+            files.set(name, { ...live, ...saved.file });
+            return publishChange(saved.journalWritten);
+        }
 
-        const directory = (() => { const handle = createView(Directory); return { handle, frame: () => handle.frame({ body: 'Files A.txt and B.txt.', context: {
-            open,
-            reload: () => open('A.txt', true),
-            disable() { aWritable = false; commit(() => ((frame()).views).map(page => page.frame())); return success; },
-        } }) }; })();
-        commit(() => ((frame()).views).map(page => page.frame()));
+        const first = publish();
+        if (!first.ok) throw first.cause ?? new Error(first.issue.message);
         let lastSignal: string | undefined;
-        const poll = setInterval(() => {
-            if (!existsSync(signal)) return;
-            const token = readFileSync(signal, 'utf8');
+        let poll: ReturnType<typeof setInterval> | undefined;
+        app.registerLifecycle({ close: () => clearInterval(poll) });
+        poll = setInterval(() => {
+            if (signal.aborted || !existsSync(signalPath)) return;
+            const token = readFileSync(signalPath, 'utf8');
             if (token === lastSignal) return;
             lastSignal = token;
             open('B.txt', true);
         }, 15);
-        registerLifecycle({ stop: () => clearInterval(poll) });
     },
 });

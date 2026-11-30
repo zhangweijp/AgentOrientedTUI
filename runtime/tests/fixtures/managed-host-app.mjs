@@ -2,12 +2,13 @@ import Type from 'typebox';
 import { createApp, createView, defineViewType, formatRef, ref, refParam } from '@aotui/sdk';
 
 const FileSchema = Type.Object({ filePath: Type.String(), text: Type.String() }, { additionalProperties: false });
-const Guide = defineViewType({ multiplicity: 'multiple', name: 'Root' });
-const FileDetail = defineViewType()({ multiplicity: 'multiple', name: 'Detail', tools: {
+const Guide = defineViewType({ name: 'Root', staticText:
+  '# File Application Instruction\n\nSelect the receiving View by view_id. Use the published File Ref address.' });
+const fileDetail = edit => defineViewType()({ multiplicity: 'multiple', name: 'Detail', tools: {
   ordinary: {
     description: 'Apply text to the selected file. Read the updated Detail.',
     inputSchema: Type.Object({ text: Type.String() }, { additionalProperties: false }),
-    async execute({ input, context: { edit } }) {
+    async execute({ input }) {
       edit(input.text);
       return { success: true, data: { message: 'Change completed.' } };
     },
@@ -22,18 +23,20 @@ const FileDetail = defineViewType()({ multiplicity: 'multiple', name: 'Detail', 
     },
   },
 } });
-const viewTypes = [Guide, FileDetail];
-
-export default createApp({ app_name: 'interaction_example', viewTypes,
-  initialize({ publish: commit }) {
+export default createApp({ app_name: 'interaction_example',
+  initialize({ defineViewTypes, publish: commit }) {
     let count = 0, text = 'original';
     const filePath = '/open/note.txt';
-    const root = (() => { const handle = createView(Guide, { idPrefix: 'root', region: 'static' }); return { handle, frame: () => handle.frame({ body: '# File Application Instruction\n\nSelect the receiving View by view_id. Use the published File Ref address.' }) }; })();
-    const detail = (() => { const handle = createView(FileDetail, { idPrefix: 'detail', region: 'dynamic' }); return { handle, frame: () => {
+    const FileDetail = fileDetail(value => { text = value; count++; publish(); });
+    defineViewTypes([Guide, FileDetail]);
+    const root = createView(Guide);
+    const detail = createView(FileDetail, { idPrefix: 'detail' });
+    function publish() {
       const file = ref('file', { filePath, text }, { scope: 'protected', refType: 'File', schema: FileSchema });
-      return handle.frame({ refs: [file], body: ['Open file: ' + filePath, formatRef('Current file value', file), text, 'Completed actions: ' + count].join('\n\n'), context: { filePath, edit(value) { text = value; count++; publish(); } } });
-    } }; })();
-    function publish() { commit(() => ([root, detail]).map(page => page.frame())); }
+      const result = commit(() => [root.frame(), detail.frame({ refs: [file],
+        body: ['Open file: ' + filePath, formatRef('Current file value', file), text, 'Completed actions: ' + count].join('\n\n'), context: { filePath } })]);
+      if (!result.ok) throw Object.assign(new Error(result.issue.message), result.issue);
+    }
     publish();
   },
 });
