@@ -1,7 +1,7 @@
 {
   "name": "@aotui/core",
   "version": "0.1.0",
-  "description": "Portable AOTUI projection, observation and invocation contracts",
+  "description": "Portable AOTUI projection, snapshot, turn and invocation contracts",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -30,7 +30,7 @@
   "files": ["dist", "examples/public-core.ts", "patches/typebox-1.4.3.patch", "REF-ADDRESS.md", "src/tool/schema-contract-vectors.json", "src/tool/ref-conformance-vectors.json"],
   "license": "Apache-2.0",
   "publishConfig": { "access": "public" },
-  "dependencies": { "acorn": "8.19.0", "typebox": "1.4.3" },
+  "dependencies": { "typebox": "1.4.3" },
   "bundleDependencies": ["typebox"],
   "devDependencies": {
     "typescript": "7.0.2",
