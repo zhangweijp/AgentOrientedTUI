@@ -11,7 +11,7 @@ function toText(message: { content: any }): string {
 }
 
 describe('context-regions', () => {
-  it('orders messages by region before timestamp', () => {
+  it('merges settled history with Static by time and keeps the active tool group after dynamic pages', () => {
     const messages: MessageWithTimestamp[] = [
       { role: 'user', content: 'dynamic-view', timestamp: 50, region: 'dynamic' },
       { role: 'user', content: 'static-msg', timestamp: 100, region: 'static' },
@@ -30,13 +30,31 @@ describe('context-regions', () => {
       },
     ];
 
-    expect(assembleContextRegions(messages).map(toText)).toEqual([
-      'static-msg',
+    expect(assembleContextRegions(messages).messages.map(toText)).toEqual([
       'session-old',
+      'static-msg',
       'dynamic-view',
       'tool_tail',
       'tool_tail',
     ]);
+  });
+
+  it('appends newly settled history and Static when the previous prefix is still active', () => {
+    const message = (content: string, timestamp: number, region?: MessageWithTimestamp['region']): MessageWithTimestamp =>
+      ({ role: 'user', content, timestamp, region });
+    const guide = message('Guide', 40, 'static');
+    const first = message('First request', 30);
+    const firstRequest = assembleContextRegions([first, guide, message('First page', 50, 'dynamic')]);
+    expect(firstRequest.messages.map(toText)).toEqual(['Guide', 'First page', 'First request']);
+
+    const help = message('Help', 90, 'static');
+    const second = message('Second request', 80);
+    const secondRequest = assembleContextRegions([help, first, second, guide, message('Second page', 110, 'dynamic')], firstRequest.order);
+    expect(secondRequest.messages.map(toText)).toEqual(['Guide', 'First request', 'Help', 'Second page', 'Second request']);
+
+    const compacted = assembleContextRegions([message('Summary', 90), message('Guide', 120, 'static'), second], secondRequest.order);
+    expect(compacted.messages.map(toText)).toEqual(['Second request', 'Guide', 'Summary']);
+    expect(compacted.order).not.toContain(firstRequest.order[0]);
   });
 
   it('moves the latest tool-call/tool-result suffix into active tail', () => {

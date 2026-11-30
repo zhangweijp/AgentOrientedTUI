@@ -4,7 +4,7 @@ import { openai } from '@ai-sdk/openai';
 import { google } from '@ai-sdk/google';
 import { AgentDriverV2 } from '../../src/core/agent-driver-v2.js';
 import { LLMClient } from '../../src/core/llm-client.js';
-import type { ContextDrivenSource, DrivenSourceContext, LLMConfig } from '../../src/core/interfaces.js';
+import type { ContextDrivenSource, DrivenSourceContext, LLMConfig, MessageWithTimestamp } from '../../src/core/interfaces.js';
 
 const messages = [{ role: 'user' as const, content: 'Check the current context.' }];
 const schema = { type: 'object' as const, properties: { value: {type:'string' as const} }, required: ['value'], additionalProperties: false };
@@ -78,6 +78,82 @@ const strictChat: LLMConfig = {...chat, provider:{id:'openai',baseURL:'https://f
 const googleConfig: LLMConfig = {model:'gemini-2.5-flash',apiKey:'test-only',provider:{id:'google',baseURL:'https://google.invalid/v1beta'}};
 const callPart = (id: string) => ({type:'tool-call' as const,toolCallId:id,toolName:'historical',input:{}});
 const resultPart = (id: string) => ({type:'tool-result' as const,toolCallId:id,toolName:'historical',output:{type:'text' as const,value:'old-result-'+id}});
+
+it('keeps each reused Provider ID with its own Tool group through stable append and history compaction', async () => {
+    const id = 'provider-request-local';
+    const call = (value: string, timestamp: number): MessageWithTimestamp => ({
+        role: 'assistant', timestamp, content: [{ ...callPart(id), input: { value } }],
+    });
+    const result = (value: string, timestamp: number): MessageWithTimestamp => ({
+        role: 'tool', timestamp, content: [{ ...resultPart(id), output: { type: 'text', value } }],
+    });
+    const guide: MessageWithTimestamp = { role: 'user', region: 'static', content: 'First App guide', timestamp: 3 };
+    const recent = [call('B', 9), result('result B', 11)];
+    const history: MessageWithTimestamp[] = [
+        { role: 'user', content: 'First request', timestamp: 1 }, call('A', 2), guide, result('result A', 4),
+        { role: 'user', content: 'Second request', timestamp: 6 },
+    ];
+    const from = source('history', { messages: history, tools: {} });
+    const fetch = vi.fn(async (_url: string, _init: RequestInit) => chatReply());
+    vi.stubGlobal('fetch', fetch);
+    const f = driver([from.value]);
+    const captured = (index: number) => {
+        const body = JSON.parse(String(fetch.mock.calls[index]![1].body)) as { messages: {
+            role: string; content: string; tool_call_id?: string;
+            tool_calls?: { id: string; function: { arguments: string } }[];
+        }[] };
+        return body.messages.map(message => message.tool_calls?.length
+            ? ['call', message.tool_calls[0]!.id, JSON.parse(message.tool_calls[0]!.function.arguments).value]
+            : message.role === 'tool' ? ['result', message.tool_call_id, message.content] : [message.role, message.content]);
+    };
+    await f.run();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const first = captured(0);
+    expect(first).toEqual([
+        ['user', 'First request'], ['call', id, 'A'], ['result', id, 'result A'], ['user', 'First App guide'],
+        ['user', 'Second request'],
+    ]);
+
+    history.push(...recent, { role: 'user', region: 'static', content: 'New App guide', timestamp: 10 },
+        { role: 'user', content: 'Third request', timestamp: 12 });
+    await f.run();
+    expect(f.onRunError).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(captured(1)).toEqual([...first, ['call', id, 'B'], ['result', id, 'result B'], ['user', 'New App guide'],
+        ['user', 'Third request']]);
+
+    history.splice(0, history.length, { role: 'user', content: 'Compacted history', timestamp: 8 }, ...recent,
+        { ...guide, timestamp: 13 }, { role: 'user', content: 'After compaction', timestamp: 14 });
+    await f.run();
+    expect(f.onRunError).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(captured(2)).toEqual([
+        ['user', 'Compacted history'], ['call', id, 'B'], ['result', id, 'result B'], ['user', 'First App guide'],
+        ['user', 'After compaction'],
+    ]);
+});
+
+it('repairs a timestamp-skewed Tool group and drops duplicate and orphan result parts', async () => {
+    const from = source('history', { tools: {}, messages: [
+        { role: 'user', content: 'First request', timestamp: 1 },
+        { role: 'tool', content: [resultPart('early'), resultPart('orphan')], timestamp: 2 },
+        { role: 'assistant', content: [callPart('early'), callPart('later')], timestamp: 3 },
+        { role: 'tool', content: [{ ...resultPart('early'), output: { type: 'text', value: 'duplicate' } }, resultPart('later')], timestamp: 4 },
+        { role: 'user', content: 'Next request', timestamp: 5 },
+    ] });
+    const fetch = vi.fn(async (_url: string, init: RequestInit) => {
+        const { messages } = JSON.parse(String(init.body)) as { messages: { role: string; content: string; tool_call_id?: string }[] };
+        expect(messages.map(message => message.role)).toEqual(['user', 'assistant', 'tool', 'tool', 'user']);
+        expect(messages.filter(message => message.role === 'tool').map(message => [message.tool_call_id, message.content]))
+            .toEqual([['early', 'old-result-early'], ['later', 'old-result-later']]);
+        return chatReply();
+    });
+    vi.stubGlobal('fetch', fetch);
+    const f = driver([from.value]);
+    await f.run();
+    expect(f.onRunError).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledOnce();
+});
 
 it('C2-T02 preserves only recovery history from nonselected sources, without their schema/protection policy',async()=>{
     const first=source('directory',{managementOnly:true,preserveTools:false});

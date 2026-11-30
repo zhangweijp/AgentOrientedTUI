@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { ModelMessage } from 'ai';
 import type { ContextRegion, MessageWithTimestamp } from './interfaces.js';
 
@@ -28,7 +29,7 @@ export function getToolResultIds(message: ModelMessage): string[] {
     part?.type === 'tool-result' && typeof part.toolCallId === 'string' ? [part.toolCallId] : []);
 }
 
-function findMatchingAssistantIndex(messages: ModelMessage[], toolIndex: number): number | null {
+function findMatchingAssistantIndex(messages: readonly ModelMessage[], toolIndex: number): number | null {
   const toolResultIds = new Set(getToolResultIds(messages[toolIndex]));
   if (toolResultIds.size === 0) {
     return null;
@@ -51,7 +52,7 @@ function findMatchingAssistantIndex(messages: ModelMessage[], toolIndex: number)
   return null;
 }
 
-function maybeExpandAssistantTail(messages: ModelMessage[], assistantIndex: number): number {
+function maybeExpandAssistantTail(messages: readonly ModelMessage[], assistantIndex: number): number {
   const assistantMessage = messages[assistantIndex];
   if (assistantMessage.role !== 'assistant' || getClientToolCallIds(assistantMessage).length > 0) {
     return assistantIndex;
@@ -85,9 +86,9 @@ function maybeExpandAssistantTail(messages: ModelMessage[], assistantIndex: numb
   return matched ? candidateAssistantIndex : assistantIndex;
 }
 
-export function splitActiveTail(messages: ModelMessage[]): {
-  sessionMessages: ModelMessage[];
-  activeTailMessages: ModelMessage[];
+export function splitActiveTail<T extends ModelMessage>(messages: readonly T[]): {
+  sessionMessages: T[];
+  activeTailMessages: T[];
 } {
   if (messages.length === 0) {
     return {
@@ -120,16 +121,15 @@ export function splitActiveTail(messages: ModelMessage[]): {
   };
 }
 
-export function assembleContextRegions(messages: MessageWithTimestamp[]): ModelMessage[] {
+export function assembleContextRegions(messages: readonly MessageWithTimestamp[], previous: readonly string[] = []) {
+  const byTime = (left: MessageWithTimestamp, right: MessageWithTimestamp) => left.timestamp - right.timestamp;
   const staticMessages = messages
     .filter((message) => normalizeRegion(message.region) === 'static')
-    .sort((a, b) => a.timestamp - b.timestamp)
-    .map(stripTiming);
+    .sort(byTime);
 
   const sessionMessages = messages
     .filter((message) => normalizeRegion(message.region) === 'session')
-    .sort((a, b) => a.timestamp - b.timestamp)
-    .map(stripTiming);
+    .sort(byTime);
 
   const dynamicMessages = messages
     .filter((message) => normalizeRegion(message.region) === 'dynamic')
@@ -142,12 +142,24 @@ export function assembleContextRegions(messages: MessageWithTimestamp[]): ModelM
     .map(stripTiming);
 
   const { sessionMessages: compactedSessionMessages, activeTailMessages } = splitActiveTail(sessionMessages);
+  const instructions = staticMessages.filter(message => message.role === 'system').map(stripTiming);
+  const stable = [...staticMessages.filter(message => message.role !== 'system'), ...compactedSessionMessages].sort(byTime);
+  const repeats = new Map<string, number>();
+  const entries = new Map(stable.map(message => {
+    const modelMessage = stripTiming(message);
+    const digest = createHash('sha256').update(JSON.stringify([normalizeRegion(message.region), message.timestamp, modelMessage])).digest('base64url');
+    const occurrence = repeats.get(digest) ?? 0;
+    repeats.set(digest, occurrence + 1);
+    return [digest + ':' + occurrence, modelMessage] as const;
+  }));
+  // A newly settled request can predate a Static page first shown with it.
+  // Keep their adopted order, rebuilding only when an earlier entry was removed.
+  const order = previous.every(key => entries.has(key))
+    ? [...new Set([...previous, ...entries.keys()])]
+    : [...entries.keys()];
 
-  return [
-    ...staticMessages,
-    ...compactedSessionMessages,
-    ...dynamicMessages,
-    ...activeTailMessages,
-    ...requestMessages,
-  ];
+  return { order, messages: [
+    ...instructions, ...order.map(key => entries.get(key)!), ...dynamicMessages,
+    ...activeTailMessages.map(stripTiming), ...requestMessages,
+  ] };
 }
