@@ -1,178 +1,167 @@
-import { compileToolParameters, SNAPSHOT_SCHEMA_VERSION, type ExecutionBinding, type ExecutionFact,
-  type JsonValue, type ToolResult, type ObservationGrant } from '@aotui/core';
-import { createAppInteraction, createSnapshotCore } from '@aotui/core/host';
-import { createViewOwnedTools, SemanticProjectionCoordinator } from '@aotui/core/producer';
+// Run from an installed @aotui/core package in an ES2022 ESM project.
+import type { AppSnapshot, Invocation, RefGrant, ToolResult, Turn } from '@aotui/core';
+import { createAppInteraction, createSnapshotCore, createTurnCoordinator, type ExecutionResolver } from '@aotui/core/host';
+import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator,
+    type AppProjectionFrame, type AppViewTypeDefinition } from '@aotui/core/producer';
 
 function check(value: unknown, message: string): asserts value {
-  if (!value) throw new Error(message);
+    if (!value) throw new Error(message);
 }
 
-const appId = 'notes', instanceId = 'tutorial-run-1';
-const snapshots = createSnapshotCore({ appId, instanceId, now: () => 0 });
-const previewLimits = { maxViews: 0 };
-const previewInstanceId = 'tutorial-preview-1';
-const preview = createSnapshotCore({ appId, instanceId: previewInstanceId, limits: previewLimits });
-previewLimits.maxViews = 1;
-const registry = createViewOwnedTools(appId, instanceId);
-const owner = {};
-const view = { idPrefix: 'detail', viewId: 'detail_1', viewType: 'Note' };
-
-const addSchema = {
-  type: 'object', properties: { n: { type: 'number' } },
-  required: ['n'], additionalProperties: false,
-};
-// This is the JSON annotation produced by SDK refParam('Note', NoteSchema).
-const readSchema = {
-  type: 'object', properties: {
-    note: { 'x-aotui-ref-kind': 'Note',
-      'x-aotui-ref-value': { type: 'object', properties: { text: { type: 'string' } },
-        required: ['text'], additionalProperties: false } },
-    suffix: { type: 'string' },
-  }, required: ['note', 'suffix'], additionalProperties: false,
-};
-check(compileToolParameters(addSchema).ok, 'Add Schema');
-check(compileToolParameters(readSchema).ok, 'Ref Schema');
-
-let count = 1, noteText = 'old', handlerEntries = 0, addEnabled = true;
-const projection = new SemanticProjectionCoordinator({ identity: () => ({ appId, instanceId }) });
-const witness: Array<{ text: string; frozen: boolean }> = [];
-async function add(args: Readonly<Record<string, unknown>>): Promise<ToolResult> {
-  check(typeof args.n === 'number', 'Expected validated number');
-  handlerEntries++; count += args.n; publish(noteText);
-  return { success: true, data: { completed: true } };
-}
-async function read(args: Readonly<Record<string, unknown>>, publishedText: string): Promise<ToolResult> {
-  const note = args.note;
-  check(note !== null && typeof note === 'object' && 'text' in note && typeof note.text === 'string', 'Resolved Note');
-  check(typeof args.suffix === 'string' && Object.isFrozen(note), 'Validated frozen Ref');
-  check(note.text === publishedText, 'Ref and handler context belong to the same publication');
-  handlerEntries++; witness.push({ text: note.text + args.suffix, frozen: Object.isFrozen(note) });
-  // Business text is already in the View; the receipt does not duplicate it.
-  return { success: true, data: { completed: true } };
-}
-registry.defineViewTypes([{ name: "Note", multiplicity: 'multiple', tools: [{ name: 'add', description: 'Add to the counter', inputSchema: addSchema }, { name: 'read', description: 'Inspect a displayed Note', inputSchema: readSchema }] }]);
-const registration = {};
-function bindingFor(target: Pick<typeof registry, 'invokeTypeTool'>, healthySince: number | undefined): ExecutionBinding {
-  return {
-    identity: registration,
-    isLive: source => healthySince !== undefined && projection.healthySince === healthySince &&
-      source.kind === "tool" && registry.validateTypeToolBinding(source.tool, source.receiver).success,
-    execute: async context => {
-      check(context.source.kind === "tool", "Only Tool operations are granted by this example");
-      const terminal = await target.invokeTypeTool(context.source.tool, context.source.receiver, context.effectiveInput);
-      if (terminal.result.success) check(terminal.result.data?.completed === true, 'Expected a concise completion receipt');
-      return { kind: 'tool-result', ...terminal } satisfies ExecutionFact;
-    },
-  };
-}
-function publish(text: string, declarations?: ReturnType<typeof registry.viewTypes>) {
-  const prepared = projection.commit(() => {
-    noteText = text;
-    const candidate = registry.prepareFrame([{ idPrefix: view.idPrefix, type: view.viewType, owner, bindings: [
-      { name: 'add', enabled: addEnabled, execute: add },
-      { name: 'read', enabled: true, execute: args => read(args, text) },
-    ] }]);
-    const published = candidate.instances[0]; check(published, 'Expected the Note View');
-    const { viewId, viewInstanceId, toolBindings } = published;
+function localApp(appId: string, instanceId: string, types: readonly AppViewTypeDefinition[]) {
+    const identity = { appId, instanceId };
+    const core = createSnapshotCore(identity);
+    const projection = new SemanticProjectionCoordinator({ identity: () => identity });
+    const pages = createViewOwnedTools(appId, instanceId);
+    pages.defineViewTypes(types);
+    let firstFrame = true;
+    const interaction = createAppInteraction(core.store, {
+        ...identity,
+        policy: {
+            project: ({ source }) => ({
+                toolIds: Object.keys(source.tools),
+                refs: Object.values(source.refs).map(ref => ({ viewId: ref.ownerViewId, refId: ref.id })),
+                closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
+            }),
+            authorize: () => true,
+            canReadReceipt: () => true,
+        },
+        execution: { retain({ sourceEpoch }) {
+            check(projection.healthy && projection.token().epoch === sourceEpoch,
+                'The sampled data and its execution table must belong to the same publication');
+            const table = pages.retainExecution();
+            const execution: ExecutionResolver = {
+                resolve: source => ({ execute({ effectiveInput }) {
+                    return source.kind === 'closeView'
+                        ? table.closeView(source.receiver.viewId, source.receiver.viewInstanceId)
+                        : table.invokeTypeTool(source.tool, source.receiver, effectiveInput);
+                } }),
+            };
+            return { execution, retainExecution: table.retainExecution, release: table.release };
+        } },
+    });
     return {
-      views: [{ id: viewId, viewInstanceId, type: view.viewType, name: 'Note', region: 'dynamic',
-        content: { format: 'markdown-v1', value: `Counter: ${count}\nNote: ${noteText}` }, toolBindings }],
-      refs: [{ valueSchema: { type: 'object' }, viewId, viewInstanceId, id: 'selected', scope: 'private', refType: 'Note', value: { text } }],
-      tools: candidate.tools, accept: candidate.accept,
+        interaction, core, pages,
+        publish(build: () => AppProjectionFrame) {
+            const commit = commitAppFrame(projection, pages, build);
+            if (!commit.ok) throw new Error(commit.issue.message);
+            const received = projection.publishTo(core.committer, firstFrame ? pages.viewTypes() : undefined);
+            if (received.status === 'rejected') throw new Error(received.issue.message);
+            firstFrame = false;
+            return commit;
+        },
+        async close() {
+            core.lifecycle.stop();
+            interaction.close();
+            await interaction.whenClosed();
+            projection.close();
+            pages.dispose();
+            core.lifecycle.dispose();
+        },
     };
-  });
-  check(prepared.ok, 'Expected a complete View, Ref and Tool frame');
-  const result = projection.publishTo(snapshots.committer, declarations);
-  check(result.status === 'published', 'Expected a new source version');
 }
-publish('old', registry.viewTypes());
-const sample = snapshots.store.readLatest(appId);
-check(sample.status === 'ready', 'Expected a published Note');
+
+const documentSchema = { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] };
+const source = localApp('library', 'library-run', [{ name: 'List', multiplicity: 'single', tools: [] }]);
+const editor = localApp('editor', 'editor-run', [{ name: 'Detail', multiplicity: 'single', tools: [{
+    name: 'insert', description: 'Insert the selected document title into this draft.',
+    inputSchema: { type: 'object', properties: { document: {
+        'x-aotui-ref-kind': 'Document', 'x-aotui-ref-value': documentSchema,
+    } }, required: ['document'] },
+}] }]);
+const desktop = createTurnCoordinator();
+const sourceOwner = {}, draftOwner = {};
+const changes: string[] = [];
+function showEditor(owner: object, file: string, enabled: boolean) {
+    editor.publish(() => ({ views: [{
+        type: 'Detail', owner, body: file, context: { file }, refs: [],
+        bindings: [{
+            name: 'insert', enabled: () => enabled,
+            execute({ document }, context): ToolResult {
+                check(document && typeof document === 'object' && 'title' in document && typeof document.title === 'string',
+                    'A document argument must satisfy the business schema');
+                check(typeof context?.file === 'string', 'Expected the original target file');
+                changes.push(context.file + ': ' + document.title);
+                return { success: true };
+            },
+        }],
+    }] }));
+}
+function select(snapshot: AppSnapshot) {
+    const refs: RefGrant[] = snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId }));
+    return { snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+        refs, closeViewIds: [] };
+}
+
+function showLibrary(title: string) {
+    source.publish(() => ({ views: [{ type: 'List', owner: sourceOwner, body: '[' + title + '](doc)', bindings: [], refs: [{
+        id: 'doc', refType: 'Document', scope: 'public', valueSchema: documentSchema, value: { title },
+    }] }] }));
+}
+
+async function observePair(): Promise<{ turn: Turn; draft: AppSnapshot }> {
+    const results = await Promise.allSettled([desktop.observe(source.interaction), desktop.observe(editor.interaction)]);
+    const obtained = results.flatMap(sample => sample.status === 'fulfilled' && sample.value.status === 'observed'
+        ? [sample.value.snapshot] : []);
+    try {
+        check(obtained.length === 2, 'Both sources must be available');
+        const adopted = desktop.adoptTurn({ apps: obtained.map(select) });
+        check(adopted.status === 'adopted', 'Expected the original sources and grants to be available');
+        if (adopted.cleanupIssues.length) {
+            adopted.turn.release();
+            throw new Error(adopted.cleanupIssues[0].message);
+        }
+        return { turn: adopted.turn, draft: obtained[1] };
+    } finally {
+        const issues = obtained.flatMap(snapshot => snapshot.release());
+        check(issues.length === 0, 'Sample cleanup failed');
+    }
+}
+
+const address = '$ref.library.List.doc';
+function insert(draft: AppSnapshot, invocationId: string): Invocation {
+    return { kind: 'tool', appId: draft.appId, toolId: draft.tools[0].id, invocationId, input: { document: address } };
+}
 try {
-  const { views, refs, tools } = sample.snapshot;
-  const result = preview.committer.accept({ healthySince: 1,  schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId, instanceId: previewInstanceId,
-    producerSeq: 1, sourceEpoch: 1, capturedAt: 0, views, refs, tools }, 'authoritative', registry.viewTypes());
-  check(result.status === 'rejected' && result.issue.path === '$.views', 'The Core retained maxViews: 0');
-} finally { preview.lifecycle.dispose(); }
+    showLibrary('Guide v1');
+    showEditor(draftOwner, 'first.md', true);
+    const first = await observePair();
+    showLibrary('Guide v2');
+    showEditor(draftOwner, 'second.md', true);
+    const firstReceipt = await first.turn.invoke(insert(first.draft, 'first-insert'));
+    check(firstReceipt.status === 'completed' && firstReceipt.result.success, 'Expected a completed first edit');
+    const current = await observePair();
+    check(!first.turn.isCurrent && first.draft.id !== current.draft.id, 'New adoption must retire the original turn');
+    check(first.turn.release().length === 0, 'Retired handle cleanup failed');
+    await source.close();
+    const read = current.turn.inspectRef(address, 'value');
+    check(read.status === 'ready' && 'value' in read && JSON.stringify(read.value) === '{"title":"Guide v2"}',
+        'Original public data must remain readable after the source App exits');
 
-let authorizations = 0;
-const authority = createAppInteraction(snapshots.store, { namespace: 'tutorial:tutorial-run-1', now: () => 0, appId, instanceId, policy: {
-  project: ({ source }): ObservationGrant => ({
-    refs: Object.values(source.refs).map(ref => ({ viewId: ref.ownerViewId, viewInstanceId: ref.ownerViewInstanceId, refId: ref.id })),
-    toolIds: Object.keys(source.tools),
-  }),
-  authorize: () => { authorizations++; return true; }, canReadReceipt: () => true,
-}, execution: {
-  retain({ sourceEpoch }) {
-    const healthySince = projection.healthySince;
-    check(healthySince !== undefined && projection.token().epoch === sourceEpoch, 'Producer has not delivered the accepted epoch');
-    const held = registry.retainExecution();
-    const originalBinding = bindingFor(held, healthySince);
-    return { execution: { resolve: () => originalBinding }, retainExecution: held.retainExecution, release: held.release };
-  },
-} });
-const client = authority;
-async function observe() {
-  const result = await client.observe();
-  check(result.status === 'observed', 'Expected an observation');
-  check(client.adoptObservation(result.observation.observationId).status === 'adopted', 'Expected adoption');
-  return result.observation;
-}
-function request(observation: Awaited<ReturnType<typeof observe>>, name: string, invocationId: string,
-  input: Readonly<Record<string, JsonValue>>) {
-  const tool = observation.tools.find(item => item.name === name);
-  check(tool, 'Expected an observed Tool');
-  return { invocationId, observationId: observation.observationId, toolId: tool.id, viewId: view.viewId, input };
-}
-async function completed(observation: Awaited<ReturnType<typeof observe>>, name: string, id: string,
-  input: Readonly<Record<string, JsonValue>>) {
-  const result = await client.invoke(request(observation, name, id, input));
-  check(result.kind === 'receipt' && result.receipt.outcome.status === 'succeeded', 'Expected business success');
-  const value = result.receipt.outcome.value;
-  check(value !== null && typeof value === 'object' && 'success' in value && value.success === true && 'data' in value,
-    'Expected a ToolResult receipt');
-  const data = value.data;
-  check(data !== null && typeof data === 'object' && 'completed' in data && data.completed === true && Object.keys(data).length === 1,
-    'Receipt contains completion, not the Note text or counter');
-}
-let beforeClosed = 0;
-const noteAddress = '$ref.' + appId + '.' + view.viewId + '.selected';
-try {
-  const old = await observe();
-  await completed(old, 'add', 'add-1', { n: 2 });
-  check(count === 3, 'Ordinary dispatch changed business state once');
-  publish('new');
-  await completed(old, 'read', 'old-ref', { note: noteAddress, suffix: '!' });
-  const fresh = await observe();
-  await completed(fresh, 'read', 'new-ref', { note: noteAddress, suffix: '!' });
-  check(witness.length === 2 && witness[0]?.text === 'old!' && witness[1]?.text === 'new!' && witness.every(item => item.frozen),
-    'Independent witness confirms original frozen values');
-  const current = fresh.views[0]?.content;
-  check(current?.format === 'markdown-v1' && current.value === 'Counter: 3\nNote: new', 'Current data is presented in the View');
-  const prior = await client.readReceipt({ observationId: old.observationId, invocationId: 'add-1' });
-  check(prior.kind === 'receipt' && prior.receipt.outcome.status === 'succeeded' && count === 3,
-    'Reading the original receipt after adoption preserves the counter');
+    showEditor(draftOwner, 'third.md', false);
+    const request = insert(current.draft, 'second-insert');
+    const receipt = await current.turn.invoke(request);
+    check(receipt.status === 'completed' && receipt.result.success, 'Expected a completed second edit');
+    check(changes.length === 2 && changes[0] === 'first.md: Guide v1' && changes[1] === 'second.md: Guide v2',
+        'Each edit must use the context and Ref from its own sample');
 
-  addEnabled = false; publish(noteText);
-  addEnabled = true; publish(noteText);
-  const stale = await client.invoke(request(fresh, 'add', 'old-binding', { n: 2 }));
-  check(stale.kind === 'refused' && stale.code === 'TOOL_SOURCE_STALE' && !('locator' in stale) && handlerEntries === 3, 'Old activation cannot enter or redirect');
-
-  beforeClosed = authorizations;
-  snapshots.lifecycle.stop();
-  authority.close(); await authority.whenClosed();
-  check((await client.invoke(request(fresh, 'read', 'closed', { note: noteAddress, suffix: '!' }))).kind === 'refused', 'Closed Client rejects');
-  check(authorizations === beforeClosed && handlerEntries === 3, 'Closed authority does not authorize or enter handlers');
-  check(authority.inspect().observations.observationSlots === 0 &&
-    snapshots.store.inspect().activeHolds === 0,
-    'Observation slots and Snapshot holds released');
+    showEditor({}, 'reopened.md', true);
+    const rejected = await current.turn.invoke({ ...request, invocationId: 'new-insert' });
+    check(rejected.status === 'rejected' && rejected.admitted, 'Producer must reject entry to the replaced page');
+    const duplicate = await current.turn.invoke(request);
+    check(duplicate.status === 'completed' && changes.length === 2, 'Replaying an admitted call must read its original receipt');
+    check(current.turn.release().length === 0, 'Releasing the turn failed');
+    check((await editor.interaction.readReceipt(request.invocationId)).status === 'completed',
+        'An authorized receipt read must survive turn release');
 } finally {
-  snapshots.lifecycle.stop();
-  authority.close(); await authority.whenClosed();
-  projection.close(); registry.dispose(); snapshots.lifecycle.dispose();
+    const issues = desktop.close();
+    await Promise.all([source.close(), editor.close()]);
+    check(issues.length === 0, 'Desktop cleanup failed');
 }
-check(registry.inspect().bindings === 0 && snapshots.store.inspect().activeHolds === 0, 'Registry and Snapshot cleanup');
-
-export const coreFixtureFacts = { handlerEntries, authorizations: beforeClosed, witness,
-  observationSlots: authority.inspect().observations.observationSlots,
-  leases: snapshots.store.inspect().activeHolds, bindings: registry.inspect().bindings };
+export const coreFixtureFacts = {
+    changes, leases: editor.core.store.inspect().activeHolds + source.core.store.inspect().activeHolds,
+    bindings: editor.pages.inspect().bindings + source.pages.inspect().bindings,
+    activeInvocations: editor.interaction.inspect().activeInvocations,
+};
+check(coreFixtureFacts.leases === 0 && coreFixtureFacts.bindings === 0 && coreFixtureFacts.activeInvocations === 0,
+    'Execution and data holds must be released');

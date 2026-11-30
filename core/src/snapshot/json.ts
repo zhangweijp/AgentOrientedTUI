@@ -1,13 +1,14 @@
-import type { JsonValue, SnapshotIssueCode } from './types.js';
+import type { Issue } from '../errors.js';
+import type { JsonValue } from './types.js';
 
 const snapshotError = Symbol.for('@aotui/core/snapshot-data-error');
 
 /** Parsing/normalization errors, never a business Tool error. */
-export class SnapshotDataError extends Error {
+export class SnapshotDataError extends Error implements Issue {
     readonly [snapshotError] = true;
 
     constructor(
-        readonly code: SnapshotIssueCode,
+        readonly code: string,
         readonly path: string,
         message: string,
     ) {
@@ -22,7 +23,7 @@ export function isSnapshotDataError(value: unknown): value is SnapshotDataError 
 
 /** Internal reason for a strict JSON copy budget rejection. */
 export class JsonCopyLimitError extends SnapshotDataError {
-    constructor(path: string, message: string) {
+    constructor(readonly limit: 'bytes' | 'nodes' | 'depth', path: string, message: string) {
         super('SNAPSHOT_SERIALIZATION_ERROR', path, message);
     }
 }
@@ -57,7 +58,12 @@ export function checkJsonLimits(input: unknown, limits: JsonCopyLimits): void {
 type WireLimits = JsonCopyLimits & { readonly maxCanonicalBytes: number };
 
 export function copyWireJson(input: unknown, limits: WireLimits): JsonValue {
-    return createJsonWalker(limits, true, false, limits.maxCanonicalBytes)(input);
+    return createWireJsonCopier(limits)(input);
+}
+
+/** Capture several values under one cumulative encoded JSON budget. */
+export function createWireJsonCopier(limits: WireLimits): (input: unknown) => JsonValue {
+    return createJsonWalker(limits, true, false, limits.maxCanonicalBytes);
 }
 
 /** Validate bounded JSON and report whether the checked tree is frozen. */
@@ -77,20 +83,20 @@ function createJsonWalker(limits: JsonCopyLimits, clone: boolean, freeze = false
     function reserve(bytes: number, path: string): void {
         measuredBytes += bytes;
         if (measuredBytes > byteLimit) {
-            throw new JsonCopyLimitError(path, wire ? 'Encoded JSON exceeds the byte limit' : 'Approximate input byte budget exceeded');
+            throw new JsonCopyLimitError('bytes', path, wire ? 'Encoded JSON exceeds the byte limit' : 'Approximate input byte budget exceeded');
         }
     }
     function walk(value: unknown, path: string, depth: number): JsonValue {
         if (!wire) reserve(2, path);
         if (++nodes > limits.maxNodes) {
-            throw new JsonCopyLimitError(path, 'Node budget exceeded');
+            throw new JsonCopyLimitError('nodes', path, 'Node budget exceeded');
         }
         if (depth > limits.maxDepth) {
-            throw new JsonCopyLimitError(path, 'Depth budget exceeded');
+            throw new JsonCopyLimitError('depth', path, 'Depth budget exceeded');
         }
         if (typeof value === 'string') {
             if (value.length > byteLimit) {
-                throw new JsonCopyLimitError(path, 'String exceeds input byte budget');
+                throw new JsonCopyLimitError('bytes', path, 'String exceeds input byte budget');
             }
             reserve(utf8Size(wire ? JSON.stringify(value) : value), path);
             return value;
@@ -117,20 +123,25 @@ function createJsonWalker(limits: JsonCopyLimits, clone: boolean, freeze = false
         }
         ancestors.add(value);
         try {
-            const descriptors = Object.getOwnPropertyDescriptors(value);
-            const keys = Reflect.ownKeys(descriptors);
+            // A dense array has at least one node per element. Reject impossible
+            // input before enumerating/materializing its property descriptors.
+            const length = array ? (value as unknown[]).length : 0;
+            if (array && length > limits.maxNodes - nodes)
+                throw new JsonCopyLimitError('nodes', path, 'Node budget exceeded');
+            const keys = Reflect.ownKeys(value);
+            if (keys.length - (array ? 1 : 0) > limits.maxNodes - nodes)
+                throw new JsonCopyLimitError('nodes', path, 'Node budget exceeded');
             if (keys.some(key => typeof key !== 'string')) {
                 throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', path, 'Symbol properties are forbidden');
             }
             if (array) {
-                const length = (value as unknown[]).length;
                 if (keys.length !== length + 1) {
                     throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', path, 'Sparse array or extra properties');
                 }
                 if (wire) reserve(2 + Math.max(length - 1, 0), path);
                 const result: JsonValue[] | undefined = clone ? [] : undefined;
                 for (let i = 0; i < length; i++) {
-                    const descriptor = descriptors[String(i)];
+                    const descriptor = Object.getOwnPropertyDescriptor(value, String(i));
                     if (!descriptor || !descriptor.enumerable || !('value' in descriptor)) {
                         throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', path + '[' + i + ']', 'Invalid array element');
                     }
@@ -143,14 +154,14 @@ function createJsonWalker(limits: JsonCopyLimits, clone: boolean, freeze = false
             if (wire) reserve(2 + Math.max(keys.length - 1, 0), path);
             const result: Record<string, JsonValue> | undefined = clone ? Object.create(null) : undefined;
             for (const key of keys as string[]) {
-                const descriptor = descriptors[key]!;
+                if (key.length > byteLimit) {
+                    throw new JsonCopyLimitError('bytes', path, 'Object key exceeds byte budget');
+                }
+                const descriptor = Object.getOwnPropertyDescriptor(value, key);
                 const encodedKey = JSON.stringify(key);
                 const fieldPath = path + '[' + encodedKey + ']';
-                if (key.length > byteLimit) {
-                    throw new JsonCopyLimitError(fieldPath, 'Object key exceeds byte budget');
-                }
                 reserve(wire ? utf8Size(encodedKey) + 1 : utf8Size(key) + 4, fieldPath);
-                if (!descriptor.enumerable || !('value' in descriptor)) {
+                if (!descriptor || !descriptor.enumerable || !('value' in descriptor)) {
                     throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', fieldPath, 'Accessors/hidden properties are forbidden');
                 }
                 const child = walk(descriptor.value, fieldPath, depth + 1);

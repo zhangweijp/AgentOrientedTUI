@@ -6,6 +6,12 @@
  * @module @aotui/core
  */
 
+export interface Issue {
+    readonly code: string;
+    readonly message: string;
+    readonly path?: string;
+}
+
 const ERROR_MESSAGES = {
     // Desktop
     DESKTOP_NOT_FOUND: (c) => `Desktop '${c.desktopId ?? 'unknown'}' not found`,

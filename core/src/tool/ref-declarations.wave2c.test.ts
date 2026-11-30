@@ -1,16 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
+import { SNAPSHOT_SCHEMA_VERSION } from '../snapshot/types.js';
 import { validatePreparedSnapshot } from '../snapshot/validate-snapshot.js';
 import { compileToolParameters } from './tool-parameters.js';
-import { createViewOwnedTools } from './view-owned-tools.js';
+import { createViewOwnedTools, prepareMountedFrame } from './view-owned-tools.js';
 const field = (refType = 'File') => ({ 'x-aotui-ref-kind': refType, 'x-aotui-ref-value': { type: 'object' } });
 const input = (refType = 'File') => ({ type: 'object', properties: { file: field(refType) }, required: ['file'], additionalProperties: true });
 function schema(refType = 'File'): any {
     const c = compileToolParameters(input(refType)); if (!c.ok) throw Error('fixture'); return c.contract.schema;
 }
-function draft(inputSchema = schema(), activationId = 'a:1', sequence = 1): any {
+function draft(inputSchema = schema(), sequence = 1): any {
     const id = JSON.stringify(['app', 'FileDetail', 'inspect']);
-    return { healthySince: 1,  schemaVersion: 9, appId: 'app', instanceId: 'run', producerSeq: sequence, sourceEpoch: sequence, capturedAt: sequence,
-        views: [{ toolBindings: [{ toolId: id, activationId }], id: 'fd_A', viewInstanceId: 'm:1', type: 'FileDetail', name: 'A', region: 'dynamic', content: { format: 'markdown-v1', value: 'A' } }], refs: {},
+    return { schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId: 'app', instanceId: 'run', sourceEpoch: sequence, capturedAt: sequence,
+        views: [{ toolIds: [id], canClose: false, id: 'fd_1', viewInstanceId: 'm:1', type: 'FileDetail', name: 'A', body: 'A' }], refs: {},
         tools: { [id]: { multiplicity: 'multiple', id, name: 'inspect', viewType: 'FileDetail',  description: 'Inspect', inputSchema } } };
 }
 const setup = () => createViewOwnedTools('app', 'run');
@@ -18,9 +19,9 @@ function register(registry: ReturnType<typeof setup>, inputSchema: Readonly<Reco
     registry.defineViewTypes([{ name: "FileDetail", multiplicity: 'multiple', tools: [{ name: 'inspect', description: 'Inspect', inputSchema }] }]);
 }
 function publish(registry: ReturnType<typeof setup>) {
-    const frame = registry.prepareFrame([1, 2].map(() => ({
+    const frame = prepareMountedFrame(registry, [1, 2].map(() => ({
         idPrefix: 'fd', type: 'FileDetail', owner: {},
-        bindings: [{ name: 'inspect', enabled: true, execute: () => ({ success: true }) }],
+        bindings: [{ name: 'inspect', enabled: () => true, execute: () => ({ success: true }) }],
     })));
     frame.accept();
     return frame;
@@ -50,8 +51,8 @@ describe('shared versioned Ref declaration boundary', () => {
         const r = setup(); register(r, a.contract.schema);
         const frame = publish(r);
         expect(frame.tools).toHaveLength(1);
-        expect(frame.instances.map(view => view.toolBindings[0]!.toolId)).toEqual([frame.tools[0]!.id, frame.tools[0]!.id]);
-        expect(frame.instances[0]!.toolBindings[0]!.activationId).not.toBe(frame.instances[1]!.toolBindings[0]!.activationId);
+        expect(frame.instances.map(view => view.toolIds[0])).toEqual([frame.tools[0]!.id, frame.tools[0]!.id]);
+        expect(frame.instances[0]!.viewInstanceId).not.toBe(frame.instances[1]!.viewInstanceId);
         r.dispose();
     });
     it('admits Ref name arrays through the same Snapshot and registration contract', () => {
@@ -87,7 +88,7 @@ describe('shared versioned Ref declaration boundary', () => {
         const r = setup(); register(r); const before = publish(r);
         for (const kind of ['File', 'Todo']) expect(() => register(r, input(kind))).toThrow(expect.objectContaining({ code: 'TOOL_DUPLICATE' }));
         expect(r.inspect().views).toBe(before.instances.length);
-        for (const { toolBindings: _, ...view } of before.instances) expect(r.getView(view.viewId)).toEqual(view);
+        for (const { viewId, viewType, viewInstanceId } of before.instances) expect(r.getView(viewId)).toEqual({ viewId, viewType, viewInstanceId });
         r.dispose();
     });
     it('rejects registration getters without publishing a ghost', () => {

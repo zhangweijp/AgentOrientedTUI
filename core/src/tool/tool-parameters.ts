@@ -1,7 +1,7 @@
 import { Compile, type XSchema } from 'typebox/schema';
 import { canonicalJson, checkJsonLimits, checkWireJson, copyJson, copyWireJson, JsonCopyLimitError, SnapshotDataError, utf8Size } from '../snapshot/json.js';
 import type { JsonValue } from '../snapshot/types.js';
-import { RESOLVED_TOOL_ARGUMENT_LIMITS } from '../snapshot/snapshot-support.js';
+import { RESOLVED_TOOL_ARGUMENT_LIMITS, TOOL_SCHEMA_COMPILATION_BYTES } from '../snapshot/snapshot-support.js';
 
 type JsonObject = Readonly<Record<string, JsonValue>>;
 type DeclarationCode = 'PARAMETER_DECLARATION_INVALID' | 'PARAMETER_DECLARATION_UNSUPPORTED' | 'PARAMETER_DECLARATION_CAPACITY';
@@ -17,7 +17,7 @@ export type ToolParameterCompileResult =
   | Readonly<{ ok: true; contract: ToolParameterContract }>
   | Readonly<{ ok: false; issue: Readonly<{ code: DeclarationCode; message: string; path: string }> }>;
 
-const DECLARATION = { maxDepth: 24, maxNodes: 5_000, maxApproxBytes: 64 * 1024 };
+const DECLARATION = { maxDepth: 24, maxNodes: 5_000, maxApproxBytes: TOOL_SCHEMA_COMPILATION_BYTES };
 const REF_VALUE = 'x-aotui-ref-value';
 const REF_KIND = 'x-aotui-ref-kind';
 const object = (value: JsonValue | undefined): value is JsonObject =>
@@ -201,7 +201,7 @@ function compileValue(field: JsonValue, path: string, position: Position): JsonO
       if (object(field.additionalProperties)) unsupported(childPath(path, 'additionalProperties'));
       invalid(childPath(path, 'additionalProperties'));
     }
-    if (position === 'root') schema.additionalProperties = field.additionalProperties ?? true;
+    if (position === 'root') schema.additionalProperties = field.additionalProperties ?? false;
   }
 
   if (type === 'array') {

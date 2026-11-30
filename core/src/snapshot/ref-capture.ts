@@ -1,9 +1,10 @@
+import type { Issue } from '../errors.js';
 import { createJsonCopier, SnapshotDataError } from './json.js';
 import { DEFAULT_SNAPSHOT_LIMITS } from './snapshot-support.js';
-import type { JsonValue, SnapshotIssue } from './types.js';
+import type { JsonValue } from './types.js';
 
 export type RefValueCheck = (value: JsonValue) => Readonly<{ path: string; message: string }> | void;
-export type RefCapture = { readonly value: JsonValue } | { readonly issue: SnapshotIssue };
+export type RefCapture = { readonly value: JsonValue } | { readonly issue: Issue };
 const limits = { ...DEFAULT_SNAPSHOT_LIMITS, maxApproxBytes: DEFAULT_SNAPSHOT_LIMITS.maxSnapshotBytes * 2 };
 
 /** A producer creates one bounded capture function per render or frame. */

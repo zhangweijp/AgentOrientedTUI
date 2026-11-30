@@ -1,6 +1,5 @@
-import type { AppSnapshot, JsonValue, RefScope, ViewToolReceiver } from '../snapshot/types.js';
-import { REF_VALUE_LIMITS, refKey } from '../snapshot/snapshot-support.js';
-import type { RefConsumer } from '../invocation/observation-types.js';
+import type { JsonValue, RefScope } from '../snapshot/types.js';
+import type { RefConsumer } from '../invocation/app-interaction-types.js';
 
 export const REF_ADDRESS_PREFIX = '$ref.';
 const refLiteralPrefix = /^\$+ref\./;
@@ -19,7 +18,7 @@ export function decodeRefLiteral(value: string): string {
 }
 
 export const MAX_REF_ADDRESS_BYTES = 4096;
-export const MAX_REF_PATH_SEGMENTS = REF_VALUE_LIMITS.maxDepth;
+export const MAX_REF_PATH_SEGMENTS = 44;
 type JsonObject = Readonly<Record<string, JsonValue>>;
 export type RefPath = readonly (string | number)[];
 
@@ -31,7 +30,6 @@ export interface RefAddress {
 }
 export interface LocalRefUse {
     readonly param: string;
-    readonly since: number;
     readonly index?: number;
     readonly viewId: string;
     readonly viewInstanceId: string;
@@ -85,23 +83,9 @@ export function refConsumerAllowed(consumers: readonly RefConsumer[] | undefined
 }
 
 export function checkRefViews(sources: readonly LocalRefUse[],
-    isLive: (viewId: string, viewInstanceId: string) => boolean) {
+    isGranted: (viewId: string, viewInstanceId: string) => boolean) {
     for (const { param, index, viewId, viewInstanceId } of sources) {
-        if (!isLive(viewId, viewInstanceId)) return { code: 'REF_VIEW_UNAVAILABLE',
-            message: 'The original View is closed or was reopened. Choose a Ref from a current observation.', path: refPath(param, index) };
-    }
-}
-
-export function refLane(publisher: string, receiver: string, sameApp: boolean): 0 | 1 | 2 {
-    return !sameApp ? 2 : publisher === receiver ? 0 : 1;
-}
-
-export function checkCurrentRefScopes(sources: readonly LocalRefUse[], receiver: Pick<ViewToolReceiver, 'viewInstanceId'>,
-    current: Readonly<Pick<AppSnapshot, 'refs'>>, sameApp = true) {
-    for (const { param, index, viewId, viewInstanceId, refId, since } of sources) {
-        const ref = current.refs[refKey(viewId, viewInstanceId, refId)];
-        if (!ref || !scopeAllows(ref.scope, viewInstanceId, receiver.viewInstanceId, sameApp) || !since || ref.continuity[refLane(viewInstanceId, receiver.viewInstanceId, sameApp)] !== since) return {
-            code: 'REF_NOT_VISIBLE', message: 'The publishing View no longer grants access to this Ref.', path: refPath(param, index),
-        };
+        if (!isGranted(viewId, viewInstanceId)) return { code: 'REF_VIEW_UNAVAILABLE',
+            message: 'The original Ref is no longer granted by the active selection.', path: refPath(param, index) };
     }
 }

@@ -1,42 +1,57 @@
 import { describe, expect, it, vi } from 'vitest';
-import { commitAppFrame, SemanticProjectionCoordinator, type AppFrameRef, type CompleteProjectionFrame } from './coordinator.js';
-import { hostedObservationCapacityIssue } from '../invocation/observation-projection.js';
-import { createSnapshotCore } from '../snapshot/store.js';
+import { commitAppFrame, commitPreparedFrame, SemanticProjectionCoordinator, type AppFrameRef, type CompleteProjectionFrame } from './coordinator.js';
+import { createSnapshotCore, currentPublishedEpoch } from '../snapshot/store.js';
 import type { JsonValue, ViewSnapshot } from '../snapshot/types.js';
-import type { ProjectionOptions } from './coordinator.js';
 import { createViewOwnedTools } from '../tool/view-owned-tools.js';
 import { viewToolReceiver } from '../tool/source-binding.js';
 import { SnapshotDataError } from '../snapshot/json.js';
+import { DEFAULT_SNAPSHOT_LIMITS } from '../snapshot/snapshot-support.js';
 
 const aa = { viewId: 'aa', viewInstanceId: 'm:1' };
 const bb = { viewId: 'bb', viewInstanceId: 'm:2' };
 const view = (owner = aa, value = 'body'): ViewSnapshot => ({
-    toolBindings: [], id: owner.viewId, name: owner.viewId, type: 'File', viewInstanceId: owner.viewInstanceId,
-    region: 'dynamic', content: { format: 'markdown-v1', value },
+    toolIds: [], canClose: false, id: owner.viewId, name: owner.viewId, type: owner.viewId === 'bb' ? 'Other' : 'File', viewInstanceId: owner.viewInstanceId,
+    body: value,
 });
 const ref = (owner: typeof aa, id: string, value: JsonValue) => ({ ...owner, id, value, scope: 'protected' as const,
     valueSchema: { anyOf: [{ type: 'null' }, { type: 'number' }, { type: 'boolean' }, { type: 'string' }, { type: 'object' }] } });
 
-function fixture(checkCapacity?: typeof hostedObservationCapacityIssue) {
+function fixture() {
     const identity = () => ({ appId: 'app', instanceId: 'run' });
-    const c = new SemanticProjectionCoordinator({ identity, ...(checkCapacity ? { checkCapacity } : {}) });
+    const c = new SemanticProjectionCoordinator({ identity });
     const core = createSnapshotCore(identity());
+    const declarations = [{ name: 'File', multiplicity: 'single', id: 'aa', tools: [] }, { name: 'Other', multiplicity: 'single', id: 'bb', tools: [] }] as const;
     const frame = (views = [view(), view(bb)], refs: CompleteProjectionFrame['refs'] = [], accept?: () => void) =>
-        ({ views, tools: [], refs, ...(accept ? { accept } : {}) });
-    return { c, frame, core, publish: () => c.publishTo(core.committer, core.store.inspect().currentSnapshots ? undefined : [{ name: 'File', multiplicity: 'multiple' }]) };
+        ({ views, tools: [], refs, viewTypes: declarations, ...(accept ? { accept } : {}) });
+    return { c, frame, core, declarations, publish: () => c.publishTo(core.committer, core.store.inspect().currentSnapshots ? undefined : declarations) };
 }
 
-const preparedRefs = (projection: SemanticProjectionCoordinator) => Object.values(projection['prepared']?.refs ?? {});
+function publishedRefs(core: ReturnType<typeof createSnapshotCore>) {
+    const latest = core.store.readLatest('app');
+    if (latest.status !== 'ready') throw Error('Expected the currently published Refs');
+    return Object.values(latest.snapshot.refs);
+}
 
 describe('shared complete projection frame', () => {
+    it('omits absent issue paths when the App reuses a projection issue in a JSON result', () => {
+        const { c } = fixture();
+        const registry = createViewOwnedTools('app', 'run');
+        registry.defineViewTypes([{ name: 'File', multiplicity: 'single', tools: [] }]);
+        const result = commitAppFrame(c, registry, () => ({
+            views: [{}, {}].map(owner => ({ owner, type: 'File', body: '', refs: [], bindings: [] })),
+        }));
+        if (result.ok) throw new Error('Expected the duplicate single View to be refused');
+        expect(result.issue.code).toBe('SNAPSHOT_INVALID');
+        expect(Object.hasOwn(result.issue, 'path')).toBe(false);
+    });
+
     it('reads the routing ID of the actual mounted owner even when names match', () => {
         const { c } = fixture();
         const registry = createViewOwnedTools('app', 'run');
         registry.defineViewTypes([{ name: 'File', multiplicity: 'multiple', tools: [] }]);
         const a = {}, b = {}, unused = {};
         const commit = (owners: readonly object[]) => commitAppFrame(c, registry, () => ({
-            views: owners.map(owner => ({ owner, type: 'File', name: 'index.ts', region: 'dynamic',
-                content: { format: 'markdown-v1', value: '' }, refs: [], bindings: [] })),
+            views: owners.map(owner => ({ owner, type: 'File', name: 'index.ts', body: '', refs: [], bindings: [] })),
         }));
         expect(c.readViewId(a, registry)).toBeUndefined();
         expect(commit([a, b])).toMatchObject({ok:true});
@@ -45,7 +60,7 @@ describe('shared complete projection frame', () => {
         expect(c.readViewId(unused, registry)).toBeUndefined();
         commit([a]);
         expect(c.readViewId(b, registry)).toBeUndefined();
-        c.commit(() => { throw new Error('render fault'); });
+        commitAppFrame(c, registry, () => { throw new Error('render fault'); });
         expect(c.readViewId(a, registry)).toBeUndefined();
         commit([a]);
         expect(c.readViewId(a, registry)).toBe('File_1');
@@ -53,52 +68,57 @@ describe('shared complete projection frame', () => {
         expect(c.readViewId(a, registry)).toBeUndefined();
         registry.dispose();
     });
-    it('confirms only a healthy publication and retains the actual identity of an unchanged delivery', () => {
-        const { c, frame, core } = fixture();
-        const publish = () => {
+    it('reuses the same frame on resampling and advances the execution epoch on an identical Commit', () => {
+        const { c, frame, core, declarations } = fixture();
+        const draft = () => {
             const publication = c.nextPublication();
             if (!('draft' in publication)) throw new Error('Expected a prepared projection');
-            return core.committer.accept(publication.draft, 'authoritative', core.store.inspect().currentSnapshots ? undefined : [{ name: 'File', multiplicity: 'multiple' }]);
+            return publication.draft;
         };
-        expect(core.currentPublication()).toBeUndefined();
-        c.commit(() => frame());
-        const initial = publish();
+        expect(core.store.readLatest('app').status).toBe('unready');
+        commitPreparedFrame(c, () => frame());
+        const first = draft();
+        expect(first.sourceEpoch).toBe(1);
+        const initial = core.committer.accept(first, declarations);
         if (initial.status !== 'published') throw new Error('Expected the initial snapshot');
-        const first = core.currentPublication()!;
-        expect(first).toEqual({ appId: 'app', instanceId: 'run', producerSeq: 1, sourceEpoch: 1 });
-        expect(c.confirmsPublication(first)).toBe(true);
-        expect(c.confirmsPublication({ ...first, producerSeq: 2 })).toBe(false);
-        c.commit(() => {
-            expect(c.confirmsPublication(first)).toBe(false);
+        expect(draft()).toBe(first);
+        expect(core.committer.accept(draft())).toEqual({ status: 'unchanged', snapshot: initial.snapshot });
+        expect(currentPublishedEpoch(initial.snapshot)).toBe(1);
+        commitPreparedFrame(c, () => {
+            expect(c.healthy).toBe(false);
+            expect(draft).toThrow('Projection commit is still active');
             return frame();
         });
-        expect(c.confirmsPublication(first)).toBe(false);
-        const unchanged = publish();
-        expect(unchanged).toEqual({ status: 'unchanged', snapshot: initial.snapshot });
-        const latest = core.currentPublication()!;
-        expect(latest).toEqual({ ...first, producerSeq: 2, sourceEpoch: 2 });
-        expect(c.confirmsPublication(latest)).toBe(true);
-        c.commit(() => { throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', '$.views', 'fixture fault'); });
-        expect(c.confirmsPublication(latest)).toBe(false);
+        expect(draft().sourceEpoch).toBe(2);
+        expect(currentPublishedEpoch(initial.snapshot)).toBe(1);
+        expect(core.committer.accept(draft())).toEqual({ status: 'unchanged', snapshot: initial.snapshot });
+        expect(currentPublishedEpoch(initial.snapshot)).toBe(2);
+        commitPreparedFrame(c, () => { throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', '$.views', 'fixture fault'); });
+        expect(c.nextPublication()).toEqual({ failure: {
+            appId: 'app', instanceId: 'run', sourceEpoch: 2, issue: c.failure,
+        } });
         expect(c.publishTo(core.committer)).toMatchObject({ status: 'rejected' });
-        expect(core.currentPublication()).toBeUndefined();
-        c.commit(() => frame());
-        expect(publish()).toMatchObject({ status: 'published', snapshot: { revision: 2, admissionSinceRevision: 2 } });
-        expect(core.currentPublication()).toEqual({ ...first, producerSeq: 4, sourceEpoch: 3 });
+        expect(currentPublishedEpoch(initial.snapshot)).toBeUndefined();
+        commitPreparedFrame(c, () => frame());
+        expect(draft().sourceEpoch).toBe(3);
+        expect(core.committer.accept(draft())).toMatchObject({ status: 'published', snapshot: { revision: 2 } });
+        expect(currentPublishedEpoch(initial.snapshot)).toBe(3);
         c.close();
-        expect(c.confirmsPublication(core.currentPublication()!)).toBe(false);
+        expect(c.healthy).toBe(false);
+        expect(draft).toThrow();
         core.lifecycle.stop();
-        expect(core.currentPublication()).toBeUndefined();
+        expect(currentPublishedEpoch(initial.snapshot)).toBeUndefined();
     });
 
     it('installs live handlers only after their complete App frame passes validation', async () => {
-        const { c, core, publish } = fixture();
+        const { c, core } = fixture();
         const registry = createViewOwnedTools('app', 'run');
         registry.defineViewTypes([{ name: "File", multiplicity: 'multiple', tools: [{ name: 'read', description: 'Read the current file', inputSchema: { type: 'object', properties: {}, additionalProperties: false } }] }]);
+        const publish = () => c.publishTo(core.committer, core.store.inspect().currentSnapshots ? undefined : registry.viewTypes());
         const owner = {};
         const commit = (mount: object, file: string, refs: readonly AppFrameRef[] = []) => commitAppFrame(c, registry, () => ({
-            views: [{ idPrefix: 'editor', type: 'File', name: 'Editor', region: 'dynamic', content: { format: 'markdown-v1', value: 'Editor' },
-                owner: mount, refs, bindings: [{ name: 'read', enabled: true, execute: () => ({ success: true, data: { file } }) }] }],
+            views: [{ idPrefix: 'editor', type: 'File', name: 'Editor', body: 'Editor',
+                owner: mount, refs, bindings: [{ name: 'read', enabled: () => true, execute: () => ({ success: true, data: { file } }) }] }],
         }));
         try {
             expect(commit(owner, 'test.txt')).toMatchObject({ok:true});
@@ -107,11 +127,12 @@ describe('shared complete projection frame', () => {
             if (source.status !== 'ready') throw new Error('Expected a published editor');
             const tool = Object.values(source.snapshot.tools)[0]!;
             const receiver = viewToolReceiver(source.snapshot.views[0]!, tool.id)!;
+            const held = registry.retainExecution();
             const selected = { id: 'selected', value: 1, valueSchema: { type: 'number' }, scope: 'private' as const };
 
             // A replacement mount is valid in the registry. Its duplicate Ref fails in the coordinator.
             expect(commit({}, 'discarded.txt', [selected, selected])).toMatchObject({
-                ok: false, state: 'degraded', issue: { code: 'SNAPSHOT_INVALID', path: '$.refs' },
+                ok: false, issue: { code: 'SNAPSHOT_INVALID', path: '$.refs' },
             });
             expect(publish().status).toBe('rejected');
             expect(registry.getView('editor_1')?.viewInstanceId).toBe(receiver.viewInstanceId);
@@ -124,7 +145,8 @@ describe('shared complete projection frame', () => {
             if (recovered.status !== 'ready') throw new Error('Expected the recovered editor');
             const recoveredReceiver = viewToolReceiver(recovered.snapshot.views[0]!, tool.id)!;
             expect(recoveredReceiver.viewInstanceId).toBe(receiver.viewInstanceId);
-            expect(await registry.invokeTypeTool(tool, receiver, {})).toMatchObject({ result: { error: { code: 'TOOL_SOURCE_STALE' } } });
+            expect(await held.invokeTypeTool(tool, receiver, {})).toMatchObject({ result: { data: { file: 'test.txt' } } });
+            held.release();
             expect(await registry.invokeTypeTool(tool, recoveredReceiver, {})).toMatchObject({ result: { data: { file: 'notes.txt' } } });
         } finally {
             c.close();
@@ -133,93 +155,86 @@ describe('shared complete projection frame', () => {
         }
     });
 
-    it('reports real failures and preserves their diagnostic on a reversible staged opening', () => {
-        const { c, frame, core, publish } = fixture(hostedObservationCapacityIssue);
+    it('publishes a single explicit failure state and recovers on the next valid frame', () => {
+        const { c, frame, core, publish } = fixture();
         const accept = vi.fn();
-        const complete = (views: ViewSnapshot[], options?: ProjectionOptions) => c.commit(() => frame(views, [], accept), options);
+        const complete = (views: ViewSnapshot[]) => commitPreparedFrame(c, () => frame(views, [], accept));
         expect(complete([view()])).toMatchObject({ ok: true });
         expect(publish().status).toBe('published');
-        const large = [view(aa, 'a'.repeat(400 * 1024)), view(bb, 'b'.repeat(400 * 1024))];
-
-        const preserved = complete([view(aa), view(bb, 'b'.repeat(513 * 1024))], { mode: 'candidate' });
-        expect(preserved).toMatchObject({ok:false,state:'preserved'});
-        expect(c.failure).toBeUndefined();
-        const failure = complete([view(aa), view(bb, 'b'.repeat(513 * 1024))]);
-        expect(failure).toMatchObject({ ok: false, state: 'degraded' });
+        const failure = complete([view(), view(bb, 'b'.repeat(DEFAULT_SNAPSHOT_LIMITS.maxSnapshotBytes))]);
+        expect(failure).toMatchObject({ ok: false });
         const diagnostic = c.failure;
-        expect(diagnostic).toMatchObject({ code: 'SNAPSHOT_SERIALIZATION_ERROR' });
-        expect(publish()).toMatchObject({ status: 'rejected', issue: diagnostic });
-        const whileFailed = vi.fn(() => frame(large));
-        expect(c.commit(whileFailed, { mode: 'candidate' })).toMatchObject({ok:false,state:'preserved',issue:{code:'SNAPSHOT_UNREADY'}});
-        expect(complete([view(), view(bb)], { mode: 'candidate' })).toMatchObject({ok:false,state:'preserved',issue:{code:'SNAPSHOT_UNREADY'}});
-        expect(whileFailed).not.toHaveBeenCalled();
-        expect(c.failure).toBe(diagnostic);
+        expect(diagnostic).toMatchObject({ code: 'SNAPSHOT_CAPACITY' });
         expect(publish()).toMatchObject({ status: 'rejected', issue: diagnostic });
         expect(c.token().epoch).toBe(1);
         expect(accept).toHaveBeenCalledTimes(1);
-        expect(core.store.readLatest('app')).toMatchObject({ status: 'degraded', lastGood: { views: [view()] } });
+        expect(core.store.readLatest('app')).toMatchObject({ status: 'degraded' });
+        expect(core.store.readLatest('app')).not.toHaveProperty('lastGood');
         expect(complete([view()])).toMatchObject({ ok: true });
-        expect(publish()).toMatchObject({ status: 'published', snapshot: { revision: 2, admissionSinceRevision: 2 } });
+        expect(publish()).toMatchObject({ status: 'published', snapshot: { revision: 2 } });
         c.close();
-        expect(complete(large, {mode:'candidate'})).toMatchObject({ok:false,state:'preserved',issue:{code:'APP_STOPPED'}});
+        expect(complete([view()])).toMatchObject({ok:false,issue:{code:'APP_STOPPED'}});
     });
 
-    it('keeps observation admission in the managed assembly', () => {
+    it('accepts a complete frame without a virtual Observation preflight', () => {
         const views = [view(aa, 'a'.repeat(400 * 1024)), view(bb, 'b'.repeat(400 * 1024))];
-        const direct = fixture(), hosted = fixture(hostedObservationCapacityIssue);
-        expect(direct.c.commit(() => direct.frame(views))).toMatchObject({ ok: true });
-        expect(direct.publish().status).toBe('published');
-        expect(hosted.c.commit(() => hosted.frame(views))).toMatchObject({ ok: false, state: 'degraded' });
-        expect(hosted.publish()).toMatchObject({ status: 'rejected', issue: { code: 'OBSERVATION_CAPACITY' } });
+        const { c, frame, publish } = fixture();
+        expect(commitPreparedFrame(c, () => frame(views))).toMatchObject({ ok: true });
+        expect(publish().status).toBe('published');
     });
 
-    it.each([false, true])('keeps the prior frame on a capacity rejection (same-route replacement: %s)', replace => {
+    it.each([false, true])('keeps the prior installed frame on real capacity rejection (same-route replacement: %s)', replace => {
         const before = view(aa, 'a'.repeat(300 * 1024));
-        const { c, frame, core, publish } = fixture(hostedObservationCapacityIssue);
-        const opening = { mode: 'candidate' } as const;
-        expect(c.commit(() => frame([before]), opening)).toMatchObject({ ok: true });
+        const { c, frame, core, publish } = fixture();
+        expect(commitPreparedFrame(c, () => frame([before]))).toMatchObject({ ok: true });
         expect(publish().status).toBe('published');
         const first = replace ? { ...before, viewInstanceId: 'm:3' } : before;
         const accept = vi.fn();
-        expect(c.commit(() => frame([first, view(bb, 'b'.repeat(450 * 1024))], [], accept), opening))
-            .toMatchObject({ ok:false,state:'preserved', issue: { code: 'OBSERVATION_CAPACITY' } });
+        expect(commitPreparedFrame(c, () => frame([first, view(bb, 'b'.repeat(DEFAULT_SNAPSHOT_LIMITS.maxSnapshotBytes))], [], accept)))
+            .toMatchObject({ ok:false });
         expect(accept).not.toHaveBeenCalled();
-        expect(publish().status).toBe('unchanged');
+        expect(publish().status).toBe('rejected');
         expect(c.token().epoch).toBe(1);
-        expect(core.store.readLatest('app')).toMatchObject({ status: 'ready', snapshot: { views: [before] } });
-        expect(c.commit(() => frame([first, view(bb)]), opening)).toMatchObject({ ok: true });
+        expect(core.store.readLatest('app')).toMatchObject({ status: 'degraded' });
+        expect(commitPreparedFrame(c, () => frame([first, view(bb)]))).toMatchObject({ ok: true });
         expect(publish().status).toBe('published');
         expect(core.store.readLatest('app')).toMatchObject({ status: 'ready', snapshot: { views: [first, view(bb)] } });
     });
 
-    it.each([false, true])('preserves candidates regardless of prior healthy frame (prior healthy frame: %s)', hasBaseline => {
-        const { c, frame } = fixture(hostedObservationCapacityIssue);
-        if (hasBaseline) c.commit(() => frame());
-        const large = [view(aa, 'a'.repeat(400 * 1024)), view(bb, 'b'.repeat(400 * 1024))];
-        expect(c.commit(() => frame(large), { mode: 'candidate' }))
-            .toMatchObject({ ok: false, state: 'preserved', issue: { code: 'OBSERVATION_CAPACITY' } });
+    it.each([false, true])('rejects an oversized frame without installing it (prior healthy frame: %s)', hasBaseline => {
+        const { c, frame } = fixture();
+        if (hasBaseline) commitPreparedFrame(c, () => frame());
+        const accept = vi.fn();
+        const half = DEFAULT_SNAPSHOT_LIMITS.maxSnapshotBytes / 2;
+        const large = [view(aa, 'a'.repeat(half)), view(bb, 'b'.repeat(half))];
+        expect(commitPreparedFrame(c, () => frame(large, [], accept)))
+            .toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_CAPACITY' } });
+        expect(accept).not.toHaveBeenCalled();
+        expect(c.token().epoch).toBe(hasBaseline ? 1 : 0);
     });
 
-    it('reports other capacity errors and a close during admission through the failure path', () => {
-        const hardLimit = { code: 'SNAPSHOT_CAPACITY', message: 'Hard limit reached' } as const;
-        const capacity = vi.fn<typeof hostedObservationCapacityIssue>(() => undefined);
-        const { c, frame } = fixture(capacity);
-        c.commit(() => frame([view()]));
-        capacity.mockReturnValueOnce(hardLimit);
-        expect(c.commit(() => frame(), { mode: 'candidate' })).toMatchObject({ ok: false, state: 'preserved', issue: hardLimit });
-        c.commit(() => frame([view()]));
-        capacity.mockImplementationOnce(() => {
-            c.close();
-            return { code: 'OBSERVATION_CAPACITY', message: 'Observation limit reached' };
-        });
-        expect(c.commit(() => frame(), { mode: 'candidate' }))
-            .toMatchObject({ ok:false,state:'preserved',issue:{code:'APP_STOPPED'} });
+    it('fails closed if installation cannot be certified, and rejects close during preparation', () => {
+        const { c, frame, publish } = fixture();
+        expect(commitPreparedFrame(c, () => frame([view()]))).toMatchObject({ ok: true });
+        expect(publish().status).toBe('published');
+        expect(commitPreparedFrame(c, () => frame([view()], [], () => { throw Error('install failed'); })))
+            .toMatchObject({ ok:false });
+        expect(c.healthy).toBe(false);
+        expect(publish().status).toBe('rejected');
+        const retry = vi.fn(() => frame());
+        expect(commitPreparedFrame(c, retry)).toMatchObject({ ok:false, issue:{code:'APP_STOPPED'} });
+        expect(retry).not.toHaveBeenCalled();
+        const other = fixture();
+        const install = vi.fn();
+        expect(commitPreparedFrame(other.c, () => { other.c.close(); return other.frame([], [], install); }))
+            .toMatchObject({ ok:false, issue:{code:'APP_STOPPED'} });
+        expect(install).not.toHaveBeenCalled();
     });
 
     it('keeps first null and non-null → null transitions, including falsy replacements', () => {
         const { c, frame, publish, core } = fixture();
         for (const value of [null, 7, null, false, 0, ''] as const) {
-            expect(c.commit(() => frame([view()], [ref(aa, 'selected', value)]))).toMatchObject({ ok: true });
+            expect(commitPreparedFrame(c, () => frame([view()], [ref(aa, 'selected', value)]))).toMatchObject({ ok: true });
             expect(publish().status).toBe('published');
             const snapshot = core.store.readLatest('app');
             if (snapshot.status !== 'ready') throw Error('Expected a published value');
@@ -229,26 +244,27 @@ describe('shared complete projection frame', () => {
 
     it('rejects async producers and disguised Promise results without accepting their frames', () => {
         const { c, frame, core, publish } = fixture();
-        c.commit(() => frame());
+        commitPreparedFrame(c, () => frame());
         expect(publish().status).toBe('published');
-        const latest = core.store.readLatest('app');
         const native = vi.fn();
         const operation = async () => { native(); return frame(); };
         // @ts-expect-error A candidate builder is synchronous.
-        expect(c.commit(operation)).toMatchObject({ ok: false, state: 'degraded', issue: { message: expect.stringContaining('must be synchronous') } });
+        expect(commitPreparedFrame(c, operation)).toMatchObject({ ok: false, issue: { message: expect.stringContaining('must be synchronous') } });
         expect(native).not.toHaveBeenCalled();
         const disguised = () => Promise.reject(new Error('rejected author work')) as unknown as CompleteProjectionFrame;
-        expect(c.commit(disguised)).toMatchObject({ ok: false, state: 'degraded', issue: { message: expect.stringContaining('must be synchronous') } });
+        expect(commitPreparedFrame(c, disguised)).toMatchObject({ ok: false, issue: { message: expect.stringContaining('must be synchronous') } });
         expect(publish().status).toBe('rejected');
-        expect(core.store.readLatest('app')).toMatchObject({ status: 'degraded', lastGood: latest.status === 'ready' ? latest.snapshot : undefined });
+        expect(core.store.readLatest('app')).toMatchObject({ status: 'degraded' });
+        expect(core.store.readLatest('app')).not.toHaveProperty('lastGood');
     });
 
-    it('discards its prepared payload on close and rejects late submissions', () => {
+    it('revokes access to the prepared payload on close and rejects late submissions', () => {
         const { c, frame } = fixture();
-        c.commit(() => frame([view()], [ref(aa, 'selected', { value: 1 })]));
+        commitPreparedFrame(c, () => frame([view()], [ref(aa, 'selected', { value: 1 })]));
+        expect(c.refDescriptor(aa.viewId, aa.viewInstanceId, 'selected')?.target.payload).toEqual({ value: 1 });
         c.close();
-        expect(preparedRefs(c)).toEqual([]);
-        expect(c.commit(() => frame())).toMatchObject({ok:false,state:'preserved',issue:{code:'APP_STOPPED'}});
+        expect(c.refDescriptor(aa.viewId, aa.viewInstanceId, 'selected')).toBeUndefined();
+        expect(commitPreparedFrame(c, () => frame())).toMatchObject({ok:false,issue:{code:'APP_STOPPED'}});
         expect(() => c.nextPublication()).toThrow(expect.objectContaining({ code: 'PROJECTION_CLOSED' }));
     });
 
@@ -257,8 +273,8 @@ describe('shared complete projection frame', () => {
         const seen: number[] = [];
         c.subscribe(() => { throw new Error('Listener failure'); });
         const unsubscribe = c.subscribe(token => seen.push(token.epoch));
-        c.commit(() => frame());
-        c.commit(() => {
+        commitPreparedFrame(c, () => frame());
+        commitPreparedFrame(c, () => {
             expect(c.token()).toEqual({ epoch: 1, ready: false });
             expect(seen).toEqual([]);
             return frame();
@@ -266,53 +282,59 @@ describe('shared complete projection frame', () => {
         await Promise.resolve();
         expect(seen).toEqual([2]);
         unsubscribe();
-        c.commit(() => frame());
+        commitPreparedFrame(c, () => frame());
         await Promise.resolve();
         expect(seen).toEqual([2]);
     });
 
     it('detaches Ref payloads and resends only the accepted frame without calling the producer', () => {
-        const { c, frame, publish } = fixture();
+        const { c, frame, publish, core } = fixture();
         const a = { value: 1 };
         const b = { value: 2 };
         const build = vi.fn(() => frame([view(), view(bb)], [ref(aa, 'items', a), ref(bb, 'selected', b)]));
-        c.commit(build);
+        commitPreparedFrame(c, build);
         expect(publish().status).toBe('published');
         a.value = 3;
         expect(publish().status).toBe('unchanged');
         expect(build).toHaveBeenCalledTimes(1);
-        expect(preparedRefs(c).map(ref => ref.target.payload)).toEqual([{ value: 1 }, { value: 2 }]);
+        expect(publishedRefs(core).map(ref => ref.target.payload)).toEqual([{ value: 1 }, { value: 2 }]);
         b.value = 4;
-        c.commit(build);
+        commitPreparedFrame(c, build);
         expect(publish().status).toBe('published');
-        expect(preparedRefs(c).map(ref => ref.target.payload)).toEqual([{ value: 3 }, { value: 4 }]);
+        expect(publishedRefs(core).map(ref => ref.target.payload)).toEqual([{ value: 3 }, { value: 4 }]);
         expect(Object.isFrozen(a)).toBe(false);
     });
 
     it('rejects reentrant submissions even when the producer swallows the exception', () => {
-        const { c, frame, publish } = fixture();
-        c.commit(() => frame([view()], [ref(aa, 'selected', { value: 1 })]));
-        expect(publish().status).toBe('published');
-        const accept = vi.fn();
-        expect(c.commit(() => {
-            expect(c.commit(() => frame([], [], accept))).toMatchObject({ok:false,state:'preserved',issue:{message:expect.stringContaining('cannot change during preparation')}});
-            return frame([view(aa, 'uncommitted')], [ref(aa, 'selected', { value: 2 })], accept);
-        })).toMatchObject({ ok: false, state: 'degraded' });
-        expect(publish().status).toBe('rejected');
-        expect(accept).not.toHaveBeenCalled();
-        expect(preparedRefs(c)[0]?.target.payload).toEqual({ value: 1 });
+        const { c, frame, publish, core } = fixture();
+        commitPreparedFrame(c, () => frame([view()], [ref(aa, 'selected', { value: 1 })]));
+        const initial = publish();
+        if (initial.status !== 'published') throw Error('Expected the original frame');
+        const retained = core.store.acquire(initial.snapshot.id);
+        if (retained.status !== 'acquired') throw Error(retained.issue.message);
+        try {
+            const accept = vi.fn();
+            expect(commitPreparedFrame(c, () => {
+                expect(commitPreparedFrame(c, () => frame([], [], accept))).toMatchObject({ok:false,issue:{message:expect.stringContaining('cannot change during preparation')}});
+                return frame([view(aa, 'uncommitted')], [ref(aa, 'selected', { value: 2 })], accept);
+            })).toMatchObject({ ok: false });
+            expect(publish().status).toBe('rejected');
+            expect(accept).not.toHaveBeenCalled();
+            expect(c.refDescriptor(aa.viewId, aa.viewInstanceId, 'selected')).toBeUndefined();
+            expect(Object.values(retained.hold.snapshot.refs)[0]?.target.payload).toEqual({ value: 1 });
+        } finally { retained.hold.release(); }
     });
 
     it('requires unambiguous IDs while keeping dotted keys in JSON values', () => {
-        const { c, frame, publish } = fixture();
+        const { c, frame, publish, core } = fixture();
         for (const id of ['items.0', 'items[0]']) {
-            expect(c.commit(() => frame([view()], [ref(aa, id, {})]))).toMatchObject({ ok: false, state: 'degraded' });
+            expect(commitPreparedFrame(c, () => frame([view()], [ref(aa, id, {})]))).toMatchObject({ ok: false });
         }
-        expect(c.commit(() => frame([view({ ...aa, viewId: 'a.b' })]))).toMatchObject({ ok: false, state: 'degraded' });
+        expect(commitPreparedFrame(c, () => frame([view({ ...aa, viewId: 'a.b' })]))).toMatchObject({ ok: false });
         expect(c.nextPublication()).toMatchObject({ failure: { issue: { code: 'SNAPSHOT_INVALID' } } });
-        expect(c.commit(() => frame([view()], [ref(aa, 'items', { 'file.path': 'notes/a.txt' })])))
+        expect(commitPreparedFrame(c, () => frame([view()], [ref(aa, 'items', { 'file.path': 'notes/a.txt' })])))
             .toMatchObject({ ok: true });
         expect(publish().status).toBe('published');
-        expect(preparedRefs(c)).toMatchObject([{ id: 'items', target: { payload: { 'file.path': 'notes/a.txt' } } }]);
+        expect(publishedRefs(core)).toMatchObject([{ id: 'items', target: { payload: { 'file.path': 'notes/a.txt' } } }]);
     });
 });

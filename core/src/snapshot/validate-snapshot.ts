@@ -1,13 +1,16 @@
-import { isInstanceName, isRefId, isViewTypeName, MARKDOWN_VIEW_FORMAT, SNAPSHOT_SCHEMA_VERSION } from './types.js';
-import { canonicalJson, checkJsonLimits, copyJson, copyWireJson, JsonCopyLimitError, SnapshotDataError, utf8Size } from './json.js';
-import { DEFAULT_SNAPSHOT_LIMITS, MAX_VIEW_TOOL_BINDINGS, REF_VALUE_LIMITS, VIEW_METADATA_BYTES, refKey } from './snapshot-support.js';
+import type { Issue } from '../errors.js';
+import { isInstanceName, isRefId, isViewTypeName, SNAPSHOT_SCHEMA_VERSION } from './types.js';
+import { canonicalJson, checkWireJson, copyWireJson, JsonCopyLimitError, SnapshotDataError, utf8Size } from './json.js';
+import { DEFAULT_SNAPSHOT_LIMITS, deliveryMetadataBytes, refKey } from './snapshot-support.js';
+import { MAX_REF_ADDRESS_BYTES, REF_ADDRESS_PREFIX } from '../tool/ref-path.js';
 import { compileCapturedToolParameters, compileValueSchema } from '../tool/tool-parameters.js';
 import type { SnapshotDraftEnvelope, MinimalViewType, ViewTypeSeal } from './types.js';
 import type {
-    JsonValue, PreparedAppSnapshotDraft, SnapshotIssue, SnapshotLimits, ToolDescriptor,
+    JsonValue, PreparedAppSnapshotDraft, SnapshotLimits, ToolDescriptor,
 } from './types.js';
 
 type Plain = Readonly<Record<string, JsonValue>>;
+type SnapshotValidationFailure = Readonly<{ ok: false; issue: Issue; envelope?: SnapshotDraftEnvelope }>;
 type SnapshotValidation =
     | Readonly<{ ok: true; value: Readonly<{
         draft: PreparedAppSnapshotDraft;
@@ -15,7 +18,8 @@ type SnapshotValidation =
         contentBytes: Uint8Array;
         bytes: number;
     }> }>
-    | Readonly<{ ok: false; issue: SnapshotIssue; envelope?: SnapshotDraftEnvelope }>;
+    | SnapshotValidationFailure;
+type CapturedDraft = Readonly<{ ok: true; draft: PreparedAppSnapshotDraft }> | SnapshotValidationFailure;
 
 function fail(path: string, message: string): never {
     throw new SnapshotDataError('SNAPSHOT_INVALID', path, message);
@@ -46,14 +50,7 @@ function exact(value: Plain, fields: readonly string[], path: string, optional: 
         if (!fields.includes(field) && !optional.includes(field)) fail(path + '.' + field, 'Unknown Snapshot field');
     }
 }
-function withinBytes(value: JsonValue, max: number, path: string): string {
-    const canonical = canonicalJson(value);
-    if (utf8Size(canonical) > max) {
-        throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', path, 'Serialized byte budget exceeded');
-    }
-    return canonical;
-}
-export function monotonicId(value: string, prefix: 'a:' | 'm:', path: string): number {
+export function monotonicId(value: string, prefix: 'm:', path: string): number {
     const suffix = value.slice(2);
     const n = Number(suffix);
     if (!value.startsWith(prefix) || !Number.isSafeInteger(n) || n <= 0 || String(n) !== suffix)
@@ -63,29 +60,27 @@ export function monotonicId(value: string, prefix: 'a:' | 'm:', path: string): n
 export function captureSnapshotDraftEnvelope(input: unknown): SnapshotDraftEnvelope | undefined {
     if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
     try {
-        const props = Object.getOwnPropertyDescriptors(input);
         const val = (key: string): unknown => {
-            const prop = props[key];
+            const prop = Object.getOwnPropertyDescriptor(input, key);
             return prop?.enumerable && 'value' in prop ? prop.value : undefined;
         };
         const appId = val('appId');
         const instanceId = val('instanceId');
-        const producerSeq = val('producerSeq');
         const sourceEpoch = val('sourceEpoch');
         if (typeof appId !== 'string' || !appId.trim() ||
             typeof instanceId !== 'string' || !instanceId.trim() ||
-            typeof producerSeq !== 'number' || !Number.isSafeInteger(producerSeq) || producerSeq <= 0 ||
             typeof sourceEpoch !== 'number' || !Number.isSafeInteger(sourceEpoch) || sourceEpoch < 0) {
             return undefined;
         }
-        return Object.freeze({ appId, instanceId, producerSeq, sourceEpoch });
+        return Object.freeze({ appId, instanceId, sourceEpoch });
     } catch {
         return undefined;
     }
 }
-function rejected(error: unknown, envelope?: SnapshotDraftEnvelope): SnapshotValidation {
-    const issue: SnapshotIssue = error instanceof SnapshotDataError
-        ? Object.freeze({ code: error.code, path: error.path, message: error.message })
+function rejected(error: unknown, envelope?: SnapshotDraftEnvelope): SnapshotValidationFailure {
+    const issue: Issue = error instanceof SnapshotDataError
+        ? Object.freeze({ code: error instanceof JsonCopyLimitError && error.limit === 'bytes' ? 'SNAPSHOT_CAPACITY' : error.code,
+            path: error.path, message: error.message })
         : Object.freeze({
             code: 'SNAPSHOT_SERIALIZATION_ERROR',
             path: '$',
@@ -97,44 +92,66 @@ function rejected(error: unknown, envelope?: SnapshotDraftEnvelope): SnapshotVal
 /** One bounded minimal declaration table, independent of active Tool visibility. */
 export function captureViewTypes(input: unknown, limits: Parameters<typeof copyWireJson>[1]): readonly MinimalViewType[] {
     if (!Array.isArray(input)) fail('$.viewTypes', 'The first complete publication requires viewTypes');
-    if (input.length > DEFAULT_SNAPSHOT_LIMITS.maxViews)
-        throw new SnapshotDataError('SNAPSHOT_CAPACITY', '$.viewTypes', 'ViewType declaration count exceeds ' + DEFAULT_SNAPSHOT_LIMITS.maxViews);
     let captured: JsonValue;
     try {
-        checkJsonLimits(input, limits);
         captured = copyWireJson(input, limits);
     } catch (error) {
         if (error instanceof JsonCopyLimitError)
-            throw new SnapshotDataError('SNAPSHOT_CAPACITY', '$.viewTypes', 'ViewType declaration exceeds metadata limits: ' + error.message +
+            throw new SnapshotDataError('SNAPSHOT_CAPACITY', '$.viewTypes', 'ViewType declaration exceeds the frame data boundary: ' + error.message +
                 ' (maxDepth=' + limits.maxDepth + ', maxNodes=' + limits.maxNodes + ', maxApproxBytes=' + limits.maxApproxBytes +
                 ', maxCanonicalBytes=' + limits.maxCanonicalBytes + ')');
         if (error instanceof SnapshotDataError) throw new SnapshotDataError('SNAPSHOT_INVALID', '$.viewTypes' + error.path.slice(1), error.message);
         throw error;
     }
     const names = new Set<string>();
+    const fixedIds = new Set<string>();
     for (const [i, raw] of list(captured, '$.viewTypes').entries()) {
         const path = '$.viewTypes[' + i + ']';
         const type = obj(raw, path);
-        exact(type, ['name', 'multiplicity'], path);
         if (!isViewTypeName(type.name) || names.has(type.name)) fail(path + '.name', 'Invalid or duplicate ViewType name');
-        if (type.multiplicity !== 'single' && type.multiplicity !== 'multiple') fail(path + '.multiplicity', 'Invalid ViewType multiplicity');
         names.add(type.name);
+        if (Object.hasOwn(type, 'staticText')) {
+            exact(type, ['name', 'id', 'staticText'], path);
+            if (typeof type.staticText !== 'string') fail(path + '.staticText', 'Expected static text');
+        } else {
+            if (type.multiplicity !== 'single' && type.multiplicity !== 'multiple') fail(path + '.multiplicity', 'Invalid ViewType multiplicity');
+            exact(type, ['name', 'multiplicity', 'tools', ...(type.multiplicity === 'single' ? ['id'] : [])], path);
+            const toolNames = new Set<string>();
+            for (const [j, rawTool] of list(type.tools, path + '.tools').entries()) {
+                const toolPath = path + '.tools[' + j + ']';
+                const tool = obj(rawTool, toolPath);
+                exact(tool, ['name', 'description', 'inputSchema'], toolPath);
+                const name = str(tool.name, toolPath + '.name');
+                if (toolNames.has(name)) fail(toolPath + '.name', 'Duplicate Tool name');
+                toolNames.add(name);
+                str(tool.description, toolPath + '.description');
+                const schema = obj(tool.inputSchema, toolPath + '.inputSchema');
+                const canonical = canonicalJson(schema);
+                if (!compileCapturedToolParameters(schema, canonical)) fail(toolPath + '.inputSchema', 'Expected supported normalized Tool parameter schema');
+            }
+        }
+        if (Object.hasOwn(type, 'id')) {
+            if (!isInstanceName(type.id) || fixedIds.has(type.id)) fail(path + '.id', 'Invalid or duplicate fixed View ID');
+            fixedIds.add(type.id);
+        }
     }
     return captured as unknown as readonly MinimalViewType[];
 }
 
-/** Validate cross-View identities and type activation references, never any Handler. */
-export function validatePreparedSnapshot(
+/** Capture the same bounded, validated data for both producer and receiver.
+ * Producer installation does not need the receiver's serialized identity material. */
+export function capturePreparedSnapshot(
     input: unknown,
     limits: SnapshotLimits = DEFAULT_SNAPSHOT_LIMITS,
     previousTools?: (appId: string, instanceId: string) => Readonly<Record<string, ToolDescriptor>> | undefined,
     seal?: ViewTypeSeal,
-): SnapshotValidation {
+): CapturedDraft {
     const envelope = captureSnapshotDraftEnvelope(input);
     let copied: JsonValue;
     try {
-        copied = copyJson(input, {
-            maxDepth: limits.maxDepth, maxNodes: limits.maxNodes, maxApproxBytes: limits.maxSnapshotBytes * 2,
+        copied = copyWireJson(input, {
+            maxDepth: limits.maxDepth, maxNodes: limits.maxNodes,
+            maxCanonicalBytes: limits.maxSnapshotBytes + deliveryMetadataBytes(input),
         });
     } catch (error) {
         return rejected(error, envelope);
@@ -142,90 +159,87 @@ export function validatePreparedSnapshot(
 
     try {
         const root = obj(copied, '$');
-        exact(root, ['schemaVersion', 'appId', 'instanceId', 'producerSeq', 'sourceEpoch',
-            'healthySince', 'capturedAt', 'views', 'refs', 'tools'], '$');
+        exact(root, ['schemaVersion', 'appId', 'instanceId', 'sourceEpoch', 'capturedAt', 'views', 'refs', 'tools'], '$');
         if (root.schemaVersion !== SNAPSHOT_SCHEMA_VERSION) fail('$.schemaVersion', 'Unsupported Snapshot schema version');
         const appId = str(root.appId, '$.appId');
         if (!isInstanceName(appId)) fail('$.appId', 'Invalid App ID');
         const instanceId = str(root.instanceId, '$.instanceId');
         const previous = previousTools?.(appId, instanceId);
-        const producerSeq = int(root.producerSeq, '$.producerSeq', 1);
-        const sourceEpoch = int(root.sourceEpoch, '$.sourceEpoch', 1);
-        const healthySince = int(root.healthySince, '$.healthySince', 1);
-        if (healthySince > sourceEpoch) fail('$.healthySince', 'Health period cannot start after the publication epoch');
-        const capturedAt = int(root.capturedAt, '$.capturedAt');
+        int(root.sourceEpoch, '$.sourceEpoch', 1);
+        int(root.capturedAt, '$.capturedAt');
 
         const views = list(root.views, '$.views');
-        if (views.length > limits.maxViews) fail('$.views', 'View capacity exceeded');
-        const mounted = new Map<string, { instanceId: string; type: string }>();
+        const mounted = new Map<string, { instanceId: string; type: string; static: boolean }>();
         const countsByType = new Map<string, number>();
-        const declaredTypes = seal && new Map(seal.types.map(type => [type.name, type.multiplicity]));
+        const declaredTypes = seal && new Map(seal.types.map(type => [type.name, type]));
+        const declaredTools = new Map(seal?.types.flatMap(type => 'tools' in type
+            ? type.tools.map(tool => [JSON.stringify([type.name, tool.name]), tool] as const) : []));
+        const fixedIds = new Set(seal?.types.flatMap(type => 'id' in type ? [type.id] : []));
         const ids = new Set<string>();
         for (const [index, value] of views.entries()) {
             const path = '$.views[' + index + ']';
             const view = obj(value, path);
-            exact(view, ['id', 'viewInstanceId', 'type', 'name', 'region', 'content', 'toolBindings'], path, ['closeActivationId']);
+            exact(view, ['id', 'viewInstanceId', 'type', 'name', 'body', 'toolIds', 'canClose'], path, ['static']);
             const id = str(view.id, path + '.id');
             if (!isInstanceName(id)) fail(path + '.id', 'Invalid View ID');
             const instanceId = str(view.viewInstanceId, path + '.viewInstanceId');
-            monotonicId(instanceId, 'm:', path + '.viewInstanceId');
+            const mount = monotonicId(instanceId, 'm:', path + '.viewInstanceId');
             const type = str(view.type, path + '.type');
             if (!isViewTypeName(type)) fail(path + '.type', 'Invalid ViewType name');
-            if (declaredTypes && !declaredTypes.has(type)) fail(path + '.type', 'ViewType is not declared');
-            if (declaredTypes?.get(type) === 'single' && countsByType.has(type)) fail(path + '.type', 'Single ViewType already mounted');
+            const declaration = declaredTypes?.get(type);
+            if (declaredTypes && !declaration) fail(path + '.type', 'ViewType is not declared');
+            if (declaration && 'id' in declaration) {
+                if (id !== declaration.id || countsByType.has(type)) fail(path + '.id', 'Single ViewType must use its fixed ID once');
+            } else if (declaration) {
+                const suffix = '_' + mount;
+                if (fixedIds.has(id) || !id.endsWith(suffix) || !isInstanceName(id.slice(0, -suffix.length)))
+                    fail(path + '.id', 'Multiple View ID must use its mount sequence and an unreserved prefix');
+            }
             if (mounted.has(id) || ids.has(instanceId)) fail(path + '.id', 'Duplicate View instance or viewId');
             const name = str(view.name, path + '.name');
-            if (view.region !== 'static' && view.region !== 'dynamic') fail(path + '.region', 'Unknown View region');
-            withinBytes({ id, viewInstanceId: instanceId, type, name, region: view.region,
-                ...(view.closeActivationId === undefined ? {} : { closeActivationId: view.closeActivationId }) }, VIEW_METADATA_BYTES, path);
-            const content = obj(view.content, path + '.content');
-            exact(content, ['format', 'value'], path + '.content');
-            if (content.format !== MARKDOWN_VIEW_FORMAT) fail(path + '.content.format', 'Unknown View content format');
-            if (typeof content.value !== 'string') fail(path + '.content.value', 'Markdown content must be string');
-            withinBytes(content.value, limits.maxViewContentBytes, path + '.content.value');
-            mounted.set(id, { instanceId, type });
+            const isStatic = declaration !== undefined && 'staticText' in declaration;
+            if (typeof view.body !== 'string') fail(path + '.body', 'Expected string body');
+            if (typeof view.canClose !== 'boolean') fail(path + '.canClose', 'Expected boolean close capability');
+            const toolIds = list(view.toolIds, path + '.toolIds');
+            if (isStatic) {
+                if (view.static !== true || view.name !== id || view.body !== declaration.staticText || toolIds.length || view.canClose)
+                    fail(path, 'Static View must derive solely from its sealed declaration');
+            } else if (Object.hasOwn(view, 'static')) fail(path + '.static', 'Only a sealed static View may be static');
+            mounted.set(id, { instanceId, type, static: isStatic });
             countsByType.set(type, (countsByType.get(type) ?? 0) + 1);
             ids.add(instanceId);
         }
 
         const refs = obj(root.refs, '$.refs');
-        if (Object.keys(refs).length > limits.maxRefs) fail('$.refs', 'Ref capacity exceeded');
-        for (const [key, value] of Object.entries(refs)) {
+        const refEntries = Object.entries(refs);
+        for (const [key, value] of refEntries) {
             const path = '$.refs[' + JSON.stringify(key) + ']';
             const ref = obj(value, path);
-            exact(ref, ['id', 'ownerViewId', 'ownerViewInstanceId', 'refType', 'scope', 'continuity', 'target', 'valueSchema',
-                ...(Object.hasOwn(ref, 'array') ? ['array'] : [])], path);
+            exact(ref, ['id', 'ownerViewId', 'ownerViewInstanceId', 'scope', 'target', 'valueSchema'], path, ['refType', 'itemType']);
             const id = ref.id;
             if (!isRefId(id)) fail(path + '.id', 'Ref ID must match [A-Za-z_][A-Za-z0-9_]*.');
             const owner = str(ref.ownerViewId, path + '.ownerViewId');
             const instanceId = str(ref.ownerViewInstanceId, path + '.ownerViewInstanceId');
-            str(ref.refType, path + '.refType');
+            if (Object.hasOwn(ref, 'refType')) str(ref.refType, path + '.refType');
+            if (Object.hasOwn(ref, 'itemType')) str(ref.itemType, path + '.itemType');
             if (ref.scope !== 'private' && ref.scope !== 'protected' && ref.scope !== 'public')
                 fail(path + '.scope', 'Unknown Ref scope');
-            const continuity = list(ref.continuity, path + '.continuity');
-            if (continuity.length !== 3) fail(path + '.continuity', 'Expected three continuity lanes');
-            for (const [i, raw] of continuity.entries()) {
-                const start = int(raw, path + '.continuity[' + i + ']');
-                const allowed = i === 0 || i === 1 && ref.scope !== 'private' || i === 2 && ref.scope === 'public';
-                if (allowed ? start < healthySince || start > sourceEpoch : start !== 0)
-                    fail(path + '.continuity[' + i + ']', 'Ref lane conflicts with scope or health period');
-            }
             if (key !== refKey(owner, instanceId, id)) fail(path, 'Ref key does not match its owning View mount');
-            if (mounted.get(owner)?.instanceId !== instanceId) fail(path, 'Ref has stale or missing View instance');
+            if (mounted.get(owner)?.instanceId !== instanceId || mounted.get(owner)?.static) fail(path, 'Ref requires an ordinary current View instance');
+            // The validated IDs are ASCII. The prefix already includes its dot.
+            const rootAddressBytes = REF_ADDRESS_PREFIX.length + appId.length + owner.length + id.length + 2;
+            if (rootAddressBytes > MAX_REF_ADDRESS_BYTES) {
+                const entry = refEntries.findIndex(([refEntryKey]) => refEntryKey === key) + 1;
+                fail(path + '.id', 'Ref entry ' + entry + ' in $.refs needs shorter App, View, or Ref IDs to fit a complete address within ' +
+                    MAX_REF_ADDRESS_BYTES + ' UTF-8 bytes.');
+            }
             const target = obj(ref.target, path + '.target');
             if (target.kind !== 'snapshot-value') fail(path + '.target.kind', 'Unknown Ref target kind');
             exact(target, ['kind', 'payload'], path + '.target');
-            if (Object.hasOwn(ref, 'array') && (ref.array !== true || !Array.isArray(target.payload)))
-                fail(path + '.array', 'ArrayRef requires an array payload');
+            if (Object.hasOwn(ref, 'itemType') && !Array.isArray(target.payload))
+                fail(path + '.itemType', 'An itemType requires an array value');
             const payloadPath = path + '.target.payload';
-            withinBytes(target.payload!, Math.min(limits.maxRefPayloadBytes, REF_VALUE_LIMITS.maxCanonicalBytes), payloadPath);
-            try { checkJsonLimits(target.payload, REF_VALUE_LIMITS); }
-            catch (error) {
-                if (error instanceof SnapshotDataError) throw new SnapshotDataError(error.code, payloadPath + error.path.slice(1), error.message);
-                throw error;
-            }
             const schema = obj(ref.valueSchema, path + '.valueSchema');
-            withinBytes(schema, limits.maxToolSchemaBytes, path + '.valueSchema');
             const compiled = compileValueSchema(schema);
             if (!compiled.ok) {
                 const issuePath = path + '.valueSchema' + compiled.issue.path.slice(1);
@@ -238,32 +252,18 @@ export function validatePreparedSnapshot(
         }
 
         const tools = obj(root.tools, '$.tools');
-        if (Object.keys(tools).length > limits.maxTools) fail('$.tools', 'Tool capacity exceeded');
-        const activationIds = new Set<string>();
         const activeTools = new Set<string>();
         for (const [index, value] of views.entries()) {
-            const view = value as Plain;
-            const path = '$.views[' + index + '].toolBindings';
-            if (view.closeActivationId !== undefined) {
-                const close = str(view.closeActivationId, '$.views[' + index + '].closeActivationId');
-                monotonicId(close, 'a:', '$.views[' + index + '].closeActivationId');
-                if (activationIds.has(close)) fail(path, 'Duplicate close activation');
-                activationIds.add(close);
-            }
+            const view = obj(value, '$.views[' + index + ']');
+            const path = '$.views[' + index + '].toolIds';
             const names = new Set<string>();
-            for (const [offset, entry] of list(view.toolBindings, path).entries()) {
+            for (const [offset, entry] of list(view.toolIds, path).entries()) {
                 const bindingPath = path + '[' + offset + ']';
-                const binding = obj(entry, bindingPath);
-                exact(binding, ['toolId', 'activationId'], bindingPath);
-                const id = str(binding.toolId, bindingPath + '.toolId');
-                const activation = str(binding.activationId, bindingPath + '.activationId');
-                monotonicId(activation, 'a:', bindingPath + '.activationId');
+                const id = str(entry, bindingPath);
                 if (!Object.hasOwn(tools, id) || obj(tools[id]!, bindingPath).viewType !== view.type)
                     fail(bindingPath, 'Binding requires a Tool from the same ViewType');
-                if (names.has(id) || activationIds.has(activation)) fail(bindingPath, 'Duplicate Tool binding or activation');
+                if (names.has(id)) fail(bindingPath, 'Duplicate Tool binding');
                 names.add(id);
-                activationIds.add(activation);
-                if (activationIds.size > MAX_VIEW_TOOL_BINDINGS) fail(path, 'View Tool binding capacity exceeded');
                 activeTools.add(id);
             }
         }
@@ -278,7 +278,9 @@ export function validatePreparedSnapshot(
             if (!isViewTypeName(viewType)) fail(path + '.viewType', 'Invalid ViewType name');
             const multiplicity = tool.multiplicity;
             if (declaredTypes && !declaredTypes.has(viewType)) fail(path + '.viewType', 'ViewType is not declared');
-            if (declaredTypes && declaredTypes.get(viewType) !== multiplicity) fail(path + '.multiplicity', 'Tool multiplicity differs from sealed ViewType');
+            const declaration = declaredTypes?.get(viewType);
+            if (declaration && (!('tools' in declaration) || declaration.multiplicity !== multiplicity))
+                fail(path + '.multiplicity', 'Tool multiplicity differs from sealed ViewType');
             if ((multiplicity !== 'single' && multiplicity !== 'multiple') ||
                 (multiplicity === 'single' && countsByType.get(viewType) !== 1) ||
                 (multiplicities.has(viewType) && multiplicities.get(viewType) !== multiplicity))
@@ -290,36 +292,46 @@ export function validatePreparedSnapshot(
             str(tool.description, path + '.description');
             const schema = obj(tool.inputSchema, path + '.inputSchema');
             if (schema.type !== 'object') fail(path + '.inputSchema.type', 'Tool inputs must have an object JSON schema');
-            const canonical = withinBytes(schema, limits.maxToolSchemaBytes, path + '.inputSchema');
+            const canonical = canonicalJson(schema);
             if (!compileCapturedToolParameters(schema, canonical, previous?.[id]?.inputSchema)) fail(path + '.inputSchema', 'Expected a supported normalized Tool parameter schema');
+            if (declaration && 'tools' in declaration) {
+                const definition = declaredTools.get(JSON.stringify([viewType, name]));
+                if (!definition || definition.description !== tool.description || canonicalJson(definition.inputSchema) !== canonical)
+                    fail(path, 'Tool differs from sealed business declaration');
+            }
             if (!activeTools.has(id)) fail(path, 'Tool requires at least one enabled View binding');
         }
-        const canonicalContent = canonicalJson({
-            schemaVersion: SNAPSHOT_SCHEMA_VERSION, healthySince, views: root.views!, refs: root.refs!, tools: root.tools!,
+        if (seal?.first) checkWireJson({ ...root, viewTypes: seal.types }, {
+            maxDepth: limits.maxDepth, maxNodes: limits.maxNodes,
+            maxCanonicalBytes: limits.maxSnapshotBytes + deliveryMetadataBytes(root),
         });
-        const contentBytes = new TextEncoder().encode(canonicalContent);
-        const envelopeBytes = utf8Size(canonicalJson({ appId, instanceId, producerSeq, sourceEpoch, capturedAt }));
-        // Both objects are nonempty and their keys are disjoint. Joining them
-        // replaces the two inner braces with one comma. Key order costs no bytes.
-        const declarationBytes = seal?.first ? utf8Size(canonicalJson({ viewTypes: seal.types })) - 1 : 0;
-        if (seal?.first) checkJsonLimits({ ...root, viewTypes: seal.types }, {
-            maxDepth: limits.maxDepth, maxNodes: limits.maxNodes, maxApproxBytes: limits.maxSnapshotBytes * 2,
-        });
-        const bytes = contentBytes.byteLength + envelopeBytes - 1 + declarationBytes;
-        if (bytes > limits.maxSnapshotBytes) {
-            throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', '$',
-                'Snapshot byte budget exceeded');
-        }
-        return Object.freeze({
-            ok: true,
-            value: Object.freeze({
-                draft: copied as unknown as PreparedAppSnapshotDraft,
-                canonicalContent,
-                contentBytes,
-                bytes,
-            }),
-        });
+        return Object.freeze({ ok: true, draft: copied as unknown as PreparedAppSnapshotDraft });
     } catch (error) {
         return rejected(error, envelope);
+    }
+}
+
+/** Receiver identity/digest material, derived only from the validated captured draft. */
+export function validatePreparedSnapshot(
+    input: unknown,
+    limits: SnapshotLimits = DEFAULT_SNAPSHOT_LIMITS,
+    previousTools?: (appId: string, instanceId: string) => Readonly<Record<string, ToolDescriptor>> | undefined,
+    seal?: ViewTypeSeal,
+): SnapshotValidation {
+    const captured = capturePreparedSnapshot(input, limits, previousTools, seal);
+    if (!captured.ok) return captured;
+    const { draft } = captured;
+    try {
+        const { schemaVersion, views, refs, tools, appId, instanceId, sourceEpoch, capturedAt } = draft;
+        const canonicalContent = canonicalJson({ schemaVersion, views, refs, tools } as unknown as JsonValue);
+        const contentBytes = new TextEncoder().encode(canonicalContent);
+        const envelopeBytes = utf8Size(canonicalJson({ appId, instanceId, sourceEpoch, capturedAt }));
+        const declarationBytes = seal?.first ? utf8Size(canonicalJson({ viewTypes: seal.types } as unknown as JsonValue)) - 1 : 0;
+        const bytes = contentBytes.byteLength + envelopeBytes - 1 + declarationBytes;
+        if (bytes - deliveryMetadataBytes(draft) > limits.maxSnapshotBytes)
+            throw new SnapshotDataError('SNAPSHOT_CAPACITY', '$', 'Snapshot byte budget exceeded');
+        return Object.freeze({ ok: true, value: Object.freeze({ draft, canonicalContent, contentBytes, bytes }) });
+    } catch (error) {
+        return rejected(error, captureSnapshotDraftEnvelope(draft));
     }
 }

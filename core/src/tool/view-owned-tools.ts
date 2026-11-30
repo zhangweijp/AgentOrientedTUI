@@ -1,8 +1,9 @@
-import type { ToolResult, ToolResultData } from './tool-result.js';
-import { canonicalJson, checkJsonLimits, copyJson, SnapshotDataError, utf8Size } from '../snapshot/json.js';
-import { DEFAULT_SNAPSHOT_LIMITS, MAX_VIEW_TOOL_BINDINGS, VIEW_METADATA_BYTES } from '../snapshot/snapshot-support.js';
-import type { JsonValue, ToolDescriptor, ToolRoute, ViewToolBinding, ViewToolReceiver } from '../snapshot/types.js';
-import { isInstanceName, isViewTypeName, type ViewMultiplicity } from '../snapshot/types.js';
+import type { ToolResult } from './tool-result.js';
+import { mapExecutionFact, unknownOutcome } from '../invocation/invocation-outcome.js';
+import { canonicalJson, checkWireJson, copyWireJson, createWireJsonCopier, SnapshotDataError, utf8Size } from '../snapshot/json.js';
+import { DEFAULT_SNAPSHOT_LIMITS, deliveryMetadataBytes } from '../snapshot/snapshot-support.js';
+import type { JsonObject, JsonValue, MinimalViewType, PreparedAppSnapshotDraft, ToolDescriptor, ToolRoute, ViewToolReceiver } from '../snapshot/types.js';
+import { isInstanceName, isViewTypeName } from '../snapshot/types.js';
 import { compileToolParameters, type ToolParameterContract } from './tool-parameters.js';
 import type { ViewToolInvocationTerminal } from './invocation-terminal.js';
 
@@ -12,18 +13,21 @@ interface AppTypeToolDefinition {
     readonly description: string;
     readonly inputSchema: Readonly<Record<string, unknown>>;
 }
-export interface AppViewTypeDefinition {
-    readonly name: string;
-    readonly multiplicity: ViewMultiplicity;
-    readonly tools: readonly AppTypeToolDefinition[];
-}
+export type AppViewTypeDefinition =
+    | Readonly<{ name: string; multiplicity: 'single'; id?: string; tools: readonly AppTypeToolDefinition[] }>
+    | Readonly<{ name: string; multiplicity: 'multiple'; tools: readonly AppTypeToolDefinition[] }>
+    | Readonly<{ name: string; id?: string; staticText: string }>;
 
-/** One candidate handler on one View. Functions stay in the App execution environment. */
 export interface AppFrameBinding {
     readonly name: string;
-    readonly enabled: boolean;
-    readonly execute: (args: Readonly<Record<string, unknown>>) => ToolResult | Promise<ToolResult>;
+    readonly enabled?: (context?: JsonObject) => boolean;
+    readonly execute: (args: JsonObject, context?: JsonObject) => ToolResult | Promise<ToolResult>;
 }
+
+type CloseBinding = {
+    readonly enabled?: AppFrameBinding['enabled'];
+    readonly execute: (context?: JsonObject) => ToolResult | Promise<ToolResult>;
+};
 
 export interface ViewInstance {
     readonly viewId: string;
@@ -31,9 +35,7 @@ export interface ViewInstance {
     readonly viewInstanceId: string;
 }
 
-export interface ViewOwnedToolLimits {
-    readonly maxViews: number;
-    readonly maxBindings: number;
+interface ViewOwnedToolLimits {
     readonly maxRetainedBytes: number;
 }
 export interface ViewOwnedToolsStats {
@@ -44,25 +46,42 @@ export interface ViewOwnedToolsStats {
 }
 
 type Tool = { readonly descriptor: ToolDescriptor; readonly contract: ToolParameterContract };
-type Binding = ViewToolBinding & Pick<AppFrameBinding, 'execute'>;
 type Mounted = {
     readonly owner: object;
     readonly view: ViewInstance;
-    readonly bindings: ReadonlyMap<string, Binding>;
+    readonly bindings: ReadonlyMap<string, (args: JsonObject) => ToolResult | Promise<ToolResult>>;
     readonly naming: string;
-    readonly bindingKey?: string | number;
-    readonly closeActivationId?: string;
-    readonly onClose?: ViewCandidate['onClose'];
-};
-type ViewCandidate = {
-    readonly id?: string;
-    readonly idPrefix?: string;
-    readonly type: string;
-    readonly owner: object;
-    readonly bindings: readonly AppFrameBinding[];
-    readonly bindingKey?: string | number;
     readonly onClose?: () => ToolResult | Promise<ToolResult>;
 };
+type ViewCandidate = {
+    readonly type: string;
+    readonly owner: object;
+    readonly idPrefix?: string;
+    readonly context?: JsonObject;
+    readonly bindings?: readonly AppFrameBinding[];
+    readonly onClose?: CloseBinding;
+};
+
+interface MountPlan {
+    readonly instances: readonly (ViewInstance & {
+        readonly toolIds: readonly string[];
+        readonly canClose: boolean;
+        readonly staticText: string | undefined;
+    })[];
+    readonly tools: readonly ToolDescriptor[];
+    checkLocalData(draft: PreparedAppSnapshotDraft, declarations?: readonly MinimalViewType[]): void;
+    accept(): void;
+}
+
+const mountPreparers = new WeakMap<object, (views: readonly ViewCandidate[]) => MountPlan>();
+
+export function prepareMountedFrame(registry: ReturnType<typeof createViewOwnedTools>, views: readonly ViewCandidate[]): MountPlan {
+    const prepare = mountPreparers.get(registry);
+    if (!prepare) fail('VIEW_INVALID', 'Expected an original View registry');
+    return prepare(views);
+}
+
+type DeclaredType = { declaration: MinimalViewType; tools: ReadonlyMap<string, Tool> };
 
 export class ViewToolContractError extends Error {
     constructor(readonly code: string, message: string, readonly path?: string) {
@@ -75,24 +94,69 @@ function fail(code: string, message: string): never {
     throw new ViewToolContractError(code, message);
 }
 
-function rejected(code: string, message: string): ToolResultData {
+function rejected(code: string, message: string): Extract<ToolResult, { success: false }> {
     return { success: false, error: { code, message } };
+}
+
+async function executeHandler(call: () => ToolResult | Promise<ToolResult>): Promise<ViewToolInvocationTerminal> {
+    try { return mapExecutionFact({ status: 'completed', result: await call() }); }
+    catch { return unknownOutcome; }
+}
+
+// A live binding must not capture preparation's previous mount table.
+function bindTool(execute: AppFrameBinding['execute'], context: JsonObject | undefined) {
+    return (args: JsonObject) => context === undefined ? execute(args) : execute(args, context);
+}
+
+function bindClose(execute: CloseBinding['execute'], context: JsonObject | undefined) {
+    return () => context === undefined ? execute() : execute(context);
+}
+
+function ownDataRecord(value: unknown, fields: readonly string[], path: string): void {
+    if (!value || typeof value !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(value)))
+        throw new SnapshotDataError('TOOL_BINDING_INVALID', path, 'Expected a plain record');
+    for (const key of Reflect.ownKeys(value)) {
+        const prop = Object.getOwnPropertyDescriptor(value, key);
+        if (typeof key !== 'string' || !fields.includes(key) || !prop?.enumerable || !('value' in prop))
+            throw new SnapshotDataError('TOOL_BINDING_INVALID', path, 'Unexpected or non-data field');
+    }
 }
 
 function nonEmpty(value: unknown): value is string {
     return typeof value === 'string' && value.trim().length > 0;
 }
 
+export function ignoreNativePromiseRejection(value: unknown): boolean {
+    if (value === null || typeof value !== 'object') return false;
+    const ignore = () => {};
+    try {
+        // The native brand check works across realms without reading a thenable's .then.
+        void Promise.prototype.then.call(value, ignore, ignore);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function isEnabled(test: AppFrameBinding['enabled'], context: JsonObject | undefined, path: string): boolean {
+    if (test === undefined) return true;
+    if (typeof test !== 'function') throw new SnapshotDataError('TOOL_BINDING_INVALID', path, 'Expected an enabled callback');
+    const result: unknown = context === undefined ? test() : test(context);
+    if (typeof result === 'boolean') return result;
+    ignoreNativePromiseRejection(result);
+    throw new SnapshotDataError('TOOL_BINDING_INVALID', path, 'enabled must return a boolean');
+}
+
 /** Owns the committed View identities and their enabled operations for one App instance. */
 export function createViewOwnedTools(appId: string, appInstanceId: string, limits: Partial<ViewOwnedToolLimits> = {}) {
     const ceilings: ViewOwnedToolLimits = {
-        maxViews: DEFAULT_SNAPSHOT_LIMITS.maxViews, maxBindings: MAX_VIEW_TOOL_BINDINGS, maxRetainedBytes: 32 * 1024 * 1024,
+        maxRetainedBytes: 32 * 1024 * 1024,
     };
     for (const key of Reflect.ownKeys(limits)) {
         if (typeof key !== 'string' || !Object.hasOwn(ceilings, key)) throw new RangeError('Unknown View-owned limit');
     }
-    const { maxViews = ceilings.maxViews, maxBindings = ceilings.maxBindings, maxRetainedBytes = ceilings.maxRetainedBytes } = limits;
-    for (const [key, value] of Object.entries({ maxViews, maxBindings, maxRetainedBytes })) {
+    const { maxRetainedBytes = ceilings.maxRetainedBytes } = limits;
+    for (const [key, value] of Object.entries({ maxRetainedBytes })) {
         if (!Number.isSafeInteger(value) || value < 0 || value > ceilings[key as keyof ViewOwnedToolLimits])
             throw new RangeError(key + ' must be a safe integer within its hard limit');
     }
@@ -104,10 +168,9 @@ export function createViewOwnedTools(appId: string, appInstanceId: string, limit
     let disposed = false;
     let defined = false;
     let mounted = new Map<string, Mounted>();
-    let declared = new Map<string, { multiplicity: ViewMultiplicity; tools: ReadonlyMap<string, Tool> }>();
-    let sequences = new Map<string, number>();
+    let declared = new Map<string, DeclaredType>();
+    let fixedIds = new Set<string>();
     let mountSequence = 0;
-    let activationSequence = 0;
     let bindingCount = 0;
     let liveBytes = 0;
     let liveBindingBytes = 0;
@@ -154,74 +217,70 @@ export function createViewOwnedTools(appId: string, appInstanceId: string, limit
         return Object.freeze({ viewId: id, viewType: type, viewInstanceId: 'm:' + sequence });
     }
 
-    function current(tool: ToolRoute, receiver: ViewToolReceiver) {
-        const view = mounted.get(receiver.viewId);
-        if (view?.view.viewInstanceId !== receiver.viewInstanceId || view.view.viewType !== tool.viewType)
-            return { error: rejected('VIEW_INSTANCE_REVOKED', 'The receiving View was closed or replaced. Observe the current Views.') };
-        const binding = view.bindings.get(tool.id);
-        if (!binding || binding.activationId !== receiver.activationId)
-            return { error: rejected('TOOL_SOURCE_STALE', 'The receiving View no longer has this Tool activation. Observe the current Tools.') };
-        const declaration = declared.get(tool.viewType)?.tools.get(tool.name);
-        if (!declaration || declaration.descriptor.id !== tool.id)
-            return { error: rejected('TOOL_SOURCE_CONFLICT', 'Tool definition does not match the current ViewType') };
-        return { binding, contract: declaration.contract };
+    function opening(viewId: string, viewInstanceId: string) {
+        if (mounted.get(viewId)?.view.viewInstanceId !== viewInstanceId)
+            return rejected('VIEW_INSTANCE_REVOKED', 'The receiving View was closed or replaced.');
     }
 
     async function closeFrom(table: ReadonlyMap<string, Mounted> | undefined,
-        viewId: string, viewInstanceId: string, closeActivationId: string): Promise<ViewToolInvocationTerminal> {
-        const live = mounted.get(viewId);
-        if (live?.view.viewInstanceId !== viewInstanceId)
-            return { phase: 'not-entered', result: rejected('VIEW_INSTANCE_REVOKED', 'The selected View closed or was replaced.') };
+        viewId: string, viewInstanceId: string): Promise<ViewToolInvocationTerminal> {
         const original = table?.get(viewId);
-        const close = original?.onClose;
-        if (!close || original.view.viewInstanceId !== viewInstanceId || original.closeActivationId !== closeActivationId ||
-            live.closeActivationId !== closeActivationId)
-            return { phase: 'not-entered', result: rejected('VIEW_CLOSE_SOURCE_STALE', 'The original close activation is no longer current.') };
-        return { phase: 'entered-returned', result: await close() };
+        const error = opening(viewId, viewInstanceId);
+        if (error) return { status: 'rejected', issue: error.error };
+        if (original?.view.viewInstanceId !== viewInstanceId || !original.onClose)
+            return { status: 'rejected', issue: { code: 'VIEW_CLOSE_NOT_GRANTED', message: 'The sampled View has no close action.' } };
+        return executeHandler(original.onClose);
     }
 
-    async function invokeFrom(readTable: () => ReadonlyMap<string, Mounted> | undefined, tool: ToolRoute, receiver: ViewToolReceiver,
-        args: Readonly<Record<string, unknown>>): Promise<ViewToolInvocationTerminal> {
-        const initial = current(tool, receiver);
-        if (initial.error) return { phase: 'not-entered', result: initial.error };
-        const validated = initial.contract!.validateResolvedInput(args);
+    async function invokeFrom(readTable: () => ReadonlyMap<string, Mounted> | undefined, tool: ToolRoute,
+        receiver: ViewToolReceiver, args: unknown): Promise<ViewToolInvocationTerminal> {
+        const definition = declared.get(tool.viewType)?.tools.get(tool.name);
+        if (!definition || definition.descriptor.id !== tool.id)
+            return { status: 'rejected', issue: { code: 'TOOL_SOURCE_CONFLICT', message: 'Unknown ViewType operation' } };
+        const validated = definition.contract.validateResolvedInput(args);
         if (!validated.ok || Object.hasOwn(validated.value, 'view_id'))
-            return { phase: 'not-entered', result: rejected('E_INVALID_ARGS', 'Expected only valid business arguments') };
-        const selected = current(tool, receiver);
-        if (selected.error) return { phase: 'not-entered', result: selected.error };
-        const view = readTable()?.get(receiver.viewId);
-        const binding = view?.bindings.get(tool.id);
-        if (view?.view.viewInstanceId !== receiver.viewInstanceId || binding?.activationId !== receiver.activationId)
-            return { phase: 'not-entered', result: rejected('TOOL_SOURCE_STALE', 'The original Tool activation is unavailable.') };
-        const result = await binding.execute(validated.value);
-        return { phase: 'entered-returned', result };
+            return { status: 'rejected', issue: { code: 'E_INVALID_ARGS', message: 'Expected only valid business arguments' } };
+        const original = readTable()?.get(receiver.viewId);
+        const error = opening(receiver.viewId, receiver.viewInstanceId);
+        if (error) return { status: 'rejected', issue: error.error };
+        const execute = original?.bindings.get(tool.id);
+        if (!original || !execute || original.view.viewInstanceId !== receiver.viewInstanceId || original.view.viewType !== tool.viewType)
+            return { status: 'rejected', issue: { code: 'TOOL_UNAVAILABLE', message: 'The sampled View did not enable this operation.' } };
+        return executeHandler(() => execute(validated.value));
     }
 
-    return Object.freeze({
+    const { prepareFrame, ...registry } = {
         defineViewTypes(definitions: readonly AppViewTypeDefinition[]): void {
             assertActive();
             if (defined) fail('TOOL_DUPLICATE', 'App Tool definitions were already supplied');
-            if (!Array.isArray(definitions) || definitions.length > DEFAULT_SNAPSHOT_LIMITS.maxViews)
-                fail('VIEW_CAPACITY', 'App ViewType definition limit exceeded');
-            const types = new Map<string, { multiplicity: ViewMultiplicity; tools: Map<string, Tool> }>();
+            if (!Array.isArray(definitions)) fail('VIEW_INVALID', 'Expected ViewType declarations');
+            const captured = copyWireJson(definitions, { ...DEFAULT_SNAPSHOT_LIMITS, maxCanonicalBytes: DEFAULT_SNAPSHOT_LIMITS.maxSnapshotBytes }) as unknown as readonly AppViewTypeDefinition[];
+            const types = new Map<string, DeclaredType>();
+            const reserved = new Set<string>();
             let bytes = staticBytes;
-            let toolCount = 0;
-            for (const input of definitions) {
-                const definition = copyJson(input, { maxDepth: 48, maxNodes: 120_000, maxApproxBytes: maxRetainedBytes }) as unknown as AppViewTypeDefinition;
-                if (!definition || typeof definition !== 'object' || Array.isArray(definition) ||
-                    Object.keys(definition).length !== 3 || !isViewTypeName(definition.name) ||
-                    (definition.multiplicity !== 'single' && definition.multiplicity !== 'multiple') || !Array.isArray(definition.tools))
-                    fail('VIEW_INVALID', 'Expected a ViewType name, multiplicity and Tool list');
-                const { name: viewType, multiplicity } = definition;
+            for (const definition of captured) {
+                if (!definition || typeof definition !== 'object' || Array.isArray(definition) || !isViewTypeName(definition.name))
+                    fail('VIEW_INVALID', 'Expected a valid ViewType declaration');
+                const viewType = definition.name;
                 if (types.has(viewType)) fail('VIEW_DUPLICATE', 'Duplicate ViewType ' + viewType);
-                bytes += utf8Size(canonicalJson({ viewType, multiplicity }));
+                const isStatic = 'staticText' in definition;
+                const multiplicity = isStatic ? 'single' : definition.multiplicity;
+                if (multiplicity !== 'single' && multiplicity !== 'multiple') fail('VIEW_INVALID', 'Invalid ViewType multiplicity');
+                const fields = isStatic ? ['name', 'staticText', 'id'] : ['name', 'multiplicity', 'tools', ...(multiplicity === 'single' ? ['id'] : [])];
+                if (Object.keys(definition).some(key => !fields.includes(key)) ||
+                    (isStatic ? typeof definition.staticText !== 'string' : !Array.isArray(definition.tools)))
+                    fail('VIEW_INVALID', 'Unexpected fields on ViewType ' + viewType);
+                const id = 'id' in definition ? definition.id : viewType;
+                if (!isInstanceName(id)) fail('VIEW_INVALID', 'Invalid fixed View ID');
+                if (multiplicity === 'single') {
+                    if (reserved.has(id)) fail('VIEW_DUPLICATE', 'Duplicate fixed View ID ' + id);
+                    reserved.add(id);
+                }
                 const tools = new Map<string, Tool>();
-                for (const tool of definition.tools) {
-                    if (++toolCount > DEFAULT_SNAPSHOT_LIMITS.maxTools) fail('TOOL_CAPACITY', 'App Tool definition limit exceeded');
+                for (const tool of isStatic ? [] : definition.tools) {
                     if (!tool || typeof tool !== 'object' || Array.isArray(tool) || Object.keys(tool).length !== 3 ||
                         !nonEmpty(tool.name) || !nonEmpty(tool.description) || !Object.hasOwn(tool, 'inputSchema'))
                         fail('TOOL_INVALID', 'Expected a Tool name, description and input schema');
-                    checkJsonLimits(tool as unknown as JsonValue, { maxDepth: 48, maxNodes: 10_000, maxApproxBytes: 128 * 1024 });
                     const { name, description } = tool;
                     if (tools.has(name)) fail('TOOL_DUPLICATE', 'Duplicate Tool ' + viewType + '.' + name);
                     const compiled = compileToolParameters(tool.inputSchema);
@@ -235,140 +294,148 @@ export function createViewOwnedTools(appId: string, appInstanceId: string, limit
                     if (bytes > maxRetainedBytes) fail('TOOL_CAPACITY', 'App Tool definitions exceed retention limit');
                     tools.set(name, { descriptor, contract: compiled.contract });
                 }
+                const declarations = Object.freeze([...tools.values()].map(({ descriptor: { name, description, inputSchema } }) =>
+                    Object.freeze({ name, description, inputSchema })));
+                const declaration: MinimalViewType = isStatic
+                    ? Object.freeze({ name: viewType, id, staticText: definition.staticText })
+                    : multiplicity === 'single'
+                        ? Object.freeze({ name: viewType, multiplicity, id, tools: declarations })
+                        : Object.freeze({ name: viewType, multiplicity, tools: declarations });
+                bytes += utf8Size(canonicalJson(declaration));
                 if (bytes > maxRetainedBytes) fail('TOOL_CAPACITY', 'App Tool definitions exceed retention limit');
-                types.set(viewType, { multiplicity, tools });
+                types.set(viewType, { declaration, tools });
             }
+            checkWireJson([...types.values()].map(type => type.declaration), {
+                ...DEFAULT_SNAPSHOT_LIMITS, maxCanonicalBytes: DEFAULT_SNAPSHOT_LIMITS.maxSnapshotBytes,
+            });
             assertActive();
             if (defined || mounted.size) fail('TOOL_DUPLICATE', 'App Tool definitions must precede View publication');
             for (const type of types.values()) for (const { descriptor } of type.tools.values()) Object.freeze(descriptor);
             declared = types;
+            fixedIds = reserved;
             staticBytes = bytes;
             defined = true;
         },
 
         /** Build the entire next inventory without changing any currently executable handler. */
-        prepareFrame(views: readonly ViewCandidate[], resetActivations = false) {
+        prepareFrame(views: readonly ViewCandidate[]): MountPlan {
             assertActive();
-            if (!Array.isArray(views) || views.length > maxViews) fail('VIEW_CAPACITY', 'App frame exceeds the View limit');
+            if (!defined) fail('VIEW_INVALID', 'Supply ViewType declarations before the first Frame');
+            if (!Array.isArray(views) || views.length > DEFAULT_SNAPSHOT_LIMITS.maxNodes) fail('VIEW_CAPACITY', 'App frame exceeds the JSON node boundary');
             const previous = mounted;
             const next = new Map<string, Mounted>();
             const previousByOwner = new Map([...previous.values()].map(entry => [entry.owner, entry]));
-            const occupied = new Set(views.flatMap(({ owner }) => {
-                const prior = previousByOwner.get(owner);
-                return prior ? [prior.view.viewId] : [];
-            }));
-            const nextSequences = new Map(sequences);
+            const jsonLimits = { ...DEFAULT_SNAPSHOT_LIMITS, maxCanonicalBytes: DEFAULT_SNAPSHOT_LIMITS.maxSnapshotBytes };
+            const copyContext = createWireJsonCopier(jsonLimits);
+            const contexts: JsonObject[] = [];
             let nextMountSequence = mountSequence;
-            let nextActivationSequence = activationSequence;
             const owners = new Set<object>();
-            const singles = new Set<string>();
             const tools = new Map<string, ToolDescriptor>();
-            let bytes = 0;
-            let count = 0;
-            let entries = 0;
-
-            // Pass 1: validate every candidate and reserve fixed single-instance IDs
-            // before allocating any multi-instance sequences, so frame order never collides.
-            const staged = views.map(({ id: override, idPrefix, type, owner, bindings, onClose, bindingKey }, index) => {
-                if (owners.has(owner)) fail('VIEW_DUPLICATE', 'Duplicate View owner for ' + type);
+            let bytes = 0, count = 0, entries = 0;
+            const remaining = maxRetainedBytes - staticBytes - retainedBytes(undefined);
+            if (Reflect.ownKeys(views).length !== views.length + 1)
+                throw new SnapshotDataError('SNAPSHOT_INVALID', '$.views', 'Expected a dense View array');
+            // Capture every page before a predicate can change author-owned records for another page.
+            const capturedViews = Array.from({ length: views.length }, (_, index) => {
+                const entry = Object.getOwnPropertyDescriptor(views, String(index));
+                if (!entry?.enumerable || !('value' in entry))
+                    throw new SnapshotDataError('SNAPSHOT_INVALID', '$.views', 'Expected own View data');
+                const candidate: ViewCandidate = entry.value;
+                const path = '$.views[' + index + ']';
+                ownDataRecord(candidate, ['owner','type','body','name','bindings','context','refs','onClose','idPrefix'], path);
+                const { owner, type } = candidate;
                 if (!owner || typeof owner !== 'object') fail('VIEW_INVALID', 'View requires a stable owner');
+                if (owners.has(owner)) fail('VIEW_DUPLICATE', 'Duplicate View owner for ' + type);
                 owners.add(owner);
-                if (bindingKey !== undefined) {
-                    const path = '$.views[' + index + '].bindingKey';
-                    if (!(typeof bindingKey === 'string' || typeof bindingKey === 'number' && Number.isSafeInteger(bindingKey) && !Object.is(bindingKey, -0)))
-                        throw new SnapshotDataError('TOOL_BINDING_INVALID', path, 'Expected a string or safe integer other than negative zero');
-                    if (utf8Size(canonicalJson(bindingKey)) > VIEW_METADATA_BYTES)
-                        throw new SnapshotDataError('TOOL_BINDING_INVALID', path, 'Binding key exceeds View metadata budget');
-                    bytes += utf8Size(canonicalJson(bindingKey));
-                }
-                const definition = declared.get(type);
-                if (!definition) fail('VIEW_INVALID', 'Register ViewType ' + type + ' before mounting it');
-                const single = definition.multiplicity === 'single';
-                if (single && idPrefix !== undefined || !single && override !== undefined)
-                    fail('VIEW_INVALID', 'ViewType ' + type + ' requires naming options matching its multiplicity');
-                if (single && singles.has(type)) fail('VIEW_DUPLICATE', 'Single ViewType ' + type + ' already has a mount');
-                if (single) singles.add(type);
-                const naming = (single ? override : idPrefix) ?? type;
-                if (!isInstanceName(naming)) fail('VIEW_INVALID', 'Invalid ID or prefix for ViewType ' + type);
+                const declaredType = declared.get(type);
+                if (!declaredType) fail('VIEW_INVALID', 'Register ViewType ' + type + ' before opening it');
+                const { declaration, tools: definitions } = declaredType;
+                const isStatic = 'staticText' in declaration;
+                const single = 'id' in declaration;
+                const allowed = isStatic ? ['owner','type'] : ['owner','type','body','name','bindings','context','refs','onClose',
+                    ...(single ? [] : ['idPrefix'])];
+                if (Reflect.ownKeys(candidate).some(key => typeof key !== 'string' || !allowed.includes(key)))
+                    throw new SnapshotDataError('SNAPSHOT_INVALID', path, 'Unexpected instance field for ' + type);
+                const naming = single ? declaration.id : candidate.idPrefix ?? type;
+                if (!isInstanceName(naming)) fail('VIEW_INVALID', 'Invalid View ID or prefix');
                 const continuous = previousByOwner.get(owner);
-                if (continuous && (continuous.view.viewType !== type || continuous.naming !== naming))
-                    fail('VIEW_INVALID', 'Remount ViewType ' + type + ' to change its ID or prefix');
-                if (!continuous && single) {
-                    if (occupied.has(naming)) {
-                        throw new SnapshotDataError('SNAPSHOT_INVALID', 'ViewType ' + type + '.id', 'View ID already occupied: ' + naming);
+                if (continuous && (continuous.view.viewType !== type || naming !== continuous.naming))
+                    fail('VIEW_INVALID', 'Use a new handle to change ViewType or prefix');
+                let context: JsonObject | undefined;
+                if (Object.hasOwn(candidate, 'context')) {
+                    try {
+                        const captured = copyContext(candidate.context);
+                        if (!captured || typeof captured !== 'object' || Array.isArray(captured))
+                            throw new SnapshotDataError('SNAPSHOT_INVALID', '$', 'Expected a JSON context object');
+                        context = captured as JsonObject;
+                    } catch (error) {
+                        if (error instanceof SnapshotDataError)
+                            throw new SnapshotDataError(error.code, path + '.context' + error.path.slice(1), error.message);
+                        throw error;
                     }
-                    occupied.add(naming);
+                    contexts.push(context);
+                    bytes += utf8Size(canonicalJson(context));
+                    if (bytes > remaining) fail('TOOL_CAPACITY', 'View Tool retention limit exceeded');
                 }
-                return { definition, single, naming, continuous, type, owner, bindings, onClose, bindingKey };
-            });
-
-            // Pass 2: assign sequential IDs for newly opened multi-instance Views and bind Tools.
-            const instances = staged.map(({ definition, single, naming, continuous, type, owner, bindings, onClose, bindingKey }) => {
-                let id = continuous?.view.viewId ?? naming;
-                if (!continuous && !single) {
-                    let sequence = nextSequences.get(naming) ?? 0;
-                    do {
-                        sequence++;
-                        if (!Number.isSafeInteger(sequence)) fail('VIEW_CAPACITY', 'View sequence exhausted for ' + naming);
-                        id = naming + '_' + sequence;
-                    } while (occupied.has(id));
-                    nextSequences.set(naming, sequence);
-                    occupied.add(id);
-                }
-                const view = continuous?.view ?? identity(id, type, ++nextMountSequence);
-                if (onClose !== undefined && typeof onClose !== 'function')
-                    throw new SnapshotDataError('SNAPSHOT_INVALID', `View ${id}.onClose`, 'Expected a close callback');
-                const definitions = definition.tools;
-                if (!Array.isArray(bindings) || bindings.length !== (definitions?.size ?? 0))
-                    throw new SnapshotDataError('TOOL_BINDING_INVALID', `View ${id}`, 'Expected one binding for each ViewType operation');
+                const bindings = candidate.bindings ?? [];
+                if (!Array.isArray(bindings) || bindings.length !== definitions.size)
+                    throw new SnapshotDataError('TOOL_BINDING_INVALID', path + '.bindings', 'Expected one binding per ViewType Tool');
                 entries += bindings.length;
-                if (entries > maxBindings) fail('TOOL_CAPACITY', 'App frame exceeds the View Tool binding limit');
-                bytes += utf8Size(canonicalJson(view as unknown as JsonValue));
-                const reset = resetActivations || !Object.is(continuous?.bindingKey, bindingKey);
-                const active = new Map<string, Binding>();
+                if (entries > DEFAULT_SNAPSHOT_LIMITS.maxNodes) fail('TOOL_CAPACITY', 'App frame exceeds the JSON node boundary');
+                if (Reflect.ownKeys(bindings).length !== bindings.length + 1)
+                    throw new SnapshotDataError('TOOL_BINDING_INVALID', path + '.bindings', 'Expected a dense binding array');
                 const seen = new Set<string>();
-                const toolBindings: ViewToolBinding[] = [];
-                for (const { name, execute, enabled } of bindings) {
-                    const tool = definitions?.get(name);
-                    if (!tool || seen.has(name) || typeof execute !== 'function' || typeof enabled !== 'boolean')
-                        throw new SnapshotDataError('TOOL_BINDING_INVALID', `View ${id}`, 'Invalid or duplicate View Tool binding');
+                const capturedBindings: { tool: ToolDescriptor; execute: AppFrameBinding['execute']; predicate: AppFrameBinding['enabled'] }[] = [];
+                for (let index = 0; index < bindings.length; index++) {
+                    const entry = Object.getOwnPropertyDescriptor(bindings, String(index));
+                    if (!entry?.enumerable || !('value' in entry))
+                        throw new SnapshotDataError('TOOL_BINDING_INVALID', path + '.bindings', 'Expected own binding data');
+                    ownDataRecord(entry.value, ['name', 'execute', 'enabled'], path + '.bindings[' + index + ']');
+                    const { name, execute, enabled: predicate } = entry.value as AppFrameBinding;
+                    const tool = definitions.get(name);
+                    if (!tool || seen.has(name) || typeof execute !== 'function')
+                        throw new SnapshotDataError('TOOL_BINDING_INVALID', path, 'Invalid or duplicate Tool binding');
                     seen.add(name);
-                    if (!enabled) continue;
-                    const toolId = tool.descriptor.id;
-                    // A recovered frame needs a newly adopted tool binding even on an unchanged mount.
-                    const old = reset ? undefined : continuous?.bindings.get(toolId);
-                    if (!old && nextActivationSequence >= Number.MAX_SAFE_INTEGER) fail('TOOL_CAPACITY', 'Tool activation sequence exhausted');
-                    const activationId = old?.activationId ?? 'a:' + ++nextActivationSequence;
-                    const reference = Object.freeze({ toolId, activationId });
-                    bytes += utf8Size(canonicalJson(reference));
-                    count++;
-                    active.set(toolId, { ...reference, execute });
-                    tools.set(toolId, tool.descriptor);
-                    toolBindings.push(reference);
+                    capturedBindings.push({ tool: tool.descriptor, execute, predicate });
                 }
-                let closeActivationId: string | undefined;
-                if (onClose) {
-                    if (!reset && continuous?.closeActivationId) closeActivationId = continuous.closeActivationId;
-                    else {
-                        if (nextActivationSequence >= Number.MAX_SAFE_INTEGER) fail('TOOL_CAPACITY', 'Close activation sequence exhausted');
-                        closeActivationId = 'a:' + ++nextActivationSequence;
-                    }
-                    bytes += utf8Size(closeActivationId);
-                    if (++entries > maxBindings) fail('TOOL_CAPACITY', 'App frame exceeds the View binding limit');
-                    count++;
+                const close = candidate.onClose;
+                if (Object.hasOwn(candidate, 'onClose')) {
+                    ownDataRecord(close, ['execute', 'enabled'], path + '.onClose');
+                    if (typeof close?.execute !== 'function')
+                        throw new SnapshotDataError('TOOL_BINDING_INVALID', path + '.onClose', 'Expected a close action');
                 }
-                if (bytes + staticBytes > maxRetainedBytes) fail('TOOL_CAPACITY', 'View Tool retention limit exceeded');
-                next.set(id, { owner, view, naming, bindings: active, ...(bindingKey === undefined ? {} : { bindingKey }),
-                    ...(onClose ? { onClose, closeActivationId: closeActivationId! } : {}) });
-                return { ...view, toolBindings: Object.freeze(toolBindings), ...(closeActivationId ? { closeActivationId } : {}) };
+                return { owner, type, naming, single, continuous, context, bindings: capturedBindings,
+                    close: close && { execute: close.execute, enabled: close.enabled }, staticText: isStatic ? declaration.staticText : undefined };
             });
-            const bindingBytes = bytes;
-            // Prefix counters survive unmounts. Charge every retained pair, including
-            // counter digit growth, before the inventory and its accounting are installed.
-            for (const entry of nextSequences) {
-                bytes += utf8Size(canonicalJson(entry));
-                if (bytes + staticBytes > maxRetainedBytes) fail('TOOL_CAPACITY', 'View Tool retention limit exceeded');
-            }
+            const instances = capturedViews.map(({ owner, type, naming, single, continuous, context, bindings, close, staticText }, index) => {
+                let view = continuous?.view;
+                if (!view) {
+                    do {
+                        if (nextMountSequence === Number.MAX_SAFE_INTEGER) fail('VIEW_CAPACITY', 'View sequence exhausted');
+                        nextMountSequence++;
+                    } while (!single && fixedIds.has(naming + '_' + nextMountSequence));
+                    view = identity(single ? naming : naming + '_' + nextMountSequence, type, nextMountSequence);
+                }
+                const id = view.viewId;
+                if (next.has(id)) fail('VIEW_DUPLICATE', 'Duplicate View ID ' + id);
+                const path = '$.views[' + index + ']';
+                const active = new Map<string, (input: JsonObject) => ToolResult | Promise<ToolResult>>();
+                for (const [offset, { tool, execute, predicate }] of bindings.entries()) {
+                    if (!isEnabled(predicate, context, path + '.bindings[' + offset + '].enabled')) continue;
+                    active.set(tool.id, bindTool(execute, context));
+                    tools.set(tool.id, tool);
+                }
+                const closeFn = close && isEnabled(close.enabled, context, path + '.onClose.enabled') ? close.execute : undefined;
+                const onClose = closeFn && bindClose(closeFn, context);
+                entries += onClose ? 1 : 0;
+                if (entries > DEFAULT_SNAPSHOT_LIMITS.maxNodes) fail('TOOL_CAPACITY', 'App frame exceeds the JSON node boundary');
+                count += active.size + (onClose ? 1 : 0);
+                const toolIds = Object.freeze([...active.keys()]);
+                bytes += utf8Size(canonicalJson({ ...view, toolIds, canClose: !!onClose }));
+                if (bytes > remaining) fail('TOOL_CAPACITY', 'View Tool retention limit exceeded');
+                next.set(id, { owner, view, naming, bindings: active, onClose });
+                return { ...view, toolIds, canClose: !!onClose, staticText };
+            });
             function checkRetention() {
                 if (staticBytes + bytes + retainedBytes(undefined) > maxRetainedBytes)
                     fail('TOOL_CAPACITY', 'View Tool retention limit exceeded');
@@ -377,37 +444,47 @@ export function createViewOwnedTools(appId: string, appInstanceId: string, limit
             return {
                 instances,
                 tools: [...tools.values()].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+                // Context stays in the producer. Its real JSON cost shares the
+                // local frame budget, never appears in the receiver payload.
+                checkLocalData(draft: PreparedAppSnapshotDraft, declarations?: readonly MinimalViewType[]) {
+                    if (contexts.length) checkWireJson({ ...draft, ...(declarations ? { viewTypes: declarations } : {}), contexts }, {
+                        ...jsonLimits, maxCanonicalBytes: jsonLimits.maxCanonicalBytes + deliveryMetadataBytes(draft),
+                    });
+                    assertActive();
+                    if (mounted !== previous) fail('VIEW_INVALID', 'Prepared View inventory was superseded');
+                    checkRetention();
+                },
                 accept() {
                     assertActive();
                     if (mounted !== previous) fail('VIEW_INVALID', 'Prepared View inventory was superseded');
                     checkRetention();
                     mounted = next;
-                    sequences = nextSequences;
                     mountSequence = nextMountSequence;
-                    activationSequence = nextActivationSequence;
                     liveBytes = bytes;
-                    liveBindingBytes = bindingBytes;
+                    liveBindingBytes = bytes;
                     bindingCount = count;
                 },
             };
         },
 
         viewTypes() {
-            return Object.freeze([...declared].map(([name, { multiplicity }]) => Object.freeze({ name, multiplicity })));
+            return Object.freeze([...declared.values()].map(type => type.declaration));
         },
         getView(id: string): ViewInstance | undefined { return mounted.get(id)?.view; },
         readViewId(owner: object): string | undefined {
             for (const entry of mounted.values()) if (entry.owner === owner) return entry.view.viewId;
         },
-        closeView(viewId: string, viewInstanceId: string, closeActivationId: string): Promise<ViewToolInvocationTerminal> {
-            return closeFrom(mounted, viewId, viewInstanceId, closeActivationId);
+        closeView(viewId: string, viewInstanceId: string): Promise<ViewToolInvocationTerminal> {
+            return closeFrom(mounted, viewId, viewInstanceId);
         },
         inspect(): ViewOwnedToolsStats {
             return { state: disposed ? 'disposed' : 'active', views: mounted.size, bindings: bindingCount,
                 retainedBytes: staticBytes + liveBytes + retainedBytes(mounted) };
         },
-        validateTypeToolBinding(tool: ToolRoute, receiver: ViewToolReceiver): ToolResultData {
-            return current(tool, receiver).error ?? { success: true };
+        validateTypeToolBinding(tool: ToolRoute, receiver: ViewToolReceiver): ToolResult {
+            return opening(receiver.viewId, receiver.viewInstanceId) ??
+                (mounted.get(receiver.viewId)?.view.viewType === tool.viewType && declared.get(tool.viewType)?.tools.get(tool.name)?.descriptor.id === tool.id
+                    ? { success: true } : rejected('TOOL_SOURCE_CONFLICT', 'Unknown ViewType operation'));
         },
         invokeTypeTool(tool: ToolRoute, receiver: ViewToolReceiver,
             args: Readonly<Record<string, unknown>>): Promise<ViewToolInvocationTerminal> {
@@ -418,14 +495,25 @@ export function createViewOwnedTools(appId: string, appInstanceId: string, limit
             const record = held.get(mounted) ?? { table: mounted, users: 0, bytes: liveBindingBytes };
             const release = retainTable(record);
             let released = false;
+            let inFlight = 0;
+            const originalTable = () => !released || inFlight > 0 ? record.table : undefined;
             return Object.freeze({
+                getView: (viewId: string): ViewInstance | undefined => originalTable()?.get(viewId)?.view,
                 invokeTypeTool: (tool: ToolRoute, receiver: ViewToolReceiver, args: Readonly<Record<string, unknown>>) =>
-                    invokeFrom(() => record.table, tool, receiver, args),
-                closeView: (viewId: string, viewInstanceId: string, closeActivationId: string) =>
-                    closeFrom(record.table, viewId, viewInstanceId, closeActivationId),
+                    invokeFrom(originalTable, tool, receiver, args),
+                closeView: (viewId: string, viewInstanceId: string) =>
+                    closeFrom(originalTable(), viewId, viewInstanceId),
                 retainExecution() {
                     if (released) fail('VIEW_REGISTRY_CLOSED', 'View Tool bindings have been released');
-                    return retainTable(record);
+                    const end = retainTable(record);
+                    inFlight++;
+                    let ended = false;
+                    return () => {
+                        if (ended) return;
+                        ended = true;
+                        inFlight--;
+                        end();
+                    };
                 },
                 release() {
                     released = true;
@@ -438,11 +526,13 @@ export function createViewOwnedTools(appId: string, appInstanceId: string, limit
             disposed = true;
             mounted = new Map();
             declared.clear();
-            sequences.clear();
+            fixedIds.clear();
             for (const record of held.values()) record.table = undefined;
             held.clear();
             staticBytes = liveBytes = liveBindingBytes = bindingCount = handles = 0;
             appId = appInstanceId = '';
         },
-    });
+    };
+    mountPreparers.set(registry, prepareFrame);
+    return Object.freeze(registry);
 }

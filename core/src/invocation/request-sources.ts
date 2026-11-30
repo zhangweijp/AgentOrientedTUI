@@ -1,210 +1,222 @@
 import { plainConfigObject } from '../snapshot/projection-limits.js';
-import type { AppSnapshot } from '../snapshot/types.js';
+import { isAppId, isInstanceName } from '../snapshot/types.js';
+import { viewToolReceiver } from '../tool/source-binding.js';
 import type { RefArgumentSource } from '../tool/snapshot-value-arguments.js';
-import type { ActiveTurn, AdoptTurnResult, AppInteraction, InvocationRequest, CancellationSignal, InvokeResult,
-    Issue, ObservationCandidate, PrepareObservationResult, InspectRefMode, InspectRefResult, ReadPublicRefsResult, TurnSelection } from './app-interaction-types.js';
-import type { ObservedRef, ViewIdentity } from './observation-types.js';
-import { installObservationAdoptions, noObservationCleanupIssues, releaseObservationHolds, type ObservationAdoption } from './observation-registry.js';
+import type {
+    AdoptTurnResult, AppSnapshot, ExecutionResolver, InspectRefMode, InstanceInteraction, Invocation, InvocationSource, InvokeResult,
+    Issue, ObserveResult, Turn, TurnSelection, WaitOptions,
+} from './app-interaction-types.js';
+import { selectSnapshot, SnapshotRequestError } from './snapshot-selection.js';
+import { collectCleanup, getSnapshotOwner, noCleanupIssues, transferSnapshotOwner, type SnapshotOwner } from './snapshot-sampling.js';
 import { inspectTurnRef, readTurnPublicRefs } from './public-refs.js';
 
-export interface RefSourceHold {
-    readonly source: RefArgumentSource;
-    readonly snapshot: AppSnapshot;
-    refresh?(): Promise<void>;
-    current(): AppSnapshot | undefined;
-    isRefView(viewId: string, viewInstanceId: string): boolean;
-    stillEligible(viewId: string, viewInstanceId: string): boolean;
-    markDispatched(): void;
-    release(): void;
+export interface SelectedApp extends RefArgumentSource {
+    readonly viewIds: ReadonlySet<string>;
+    readonly toolIds: ReadonlySet<string>;
+    readonly closeViewIds: ReadonlySet<string>;
+    isExecutable(): boolean;
+    execution(): ExecutionResolver | undefined;
+    retainExecution(): (() => void) | { issue: Issue } | undefined;
+}
+
+export interface BoundTurn {
+    readonly identity: symbol;
+    readonly apps: ReadonlyMap<string, SelectedApp>;
+    isCurrent(): boolean;
 }
 
 export interface RequestSourceAuthority {
-    readonly appId: string;
-    acquire(observationId: string): RefSourceHold | { issue: Issue };
-    prepare(observationId: string, windows: unknown, ...tools: [] | [unknown]): { status: 'ready'; plan: ObservationAdoption } | { status: 'rejected'; issue: Issue };
-    revokeWindows(target?: ViewIdentity, channel?: 'body' | 'close' | 'all'): void;
-    detach(observationId: string): (() => void) | undefined;
+    observe(): Promise<ObserveResult>;
+    isLive(): boolean;
+    invoke(request: unknown, options: WaitOptions | undefined, turn: BoundTurn, app: SelectedApp): Promise<InvokeResult>;
+    retireTurn(identity: symbol): void;
 }
 
-type RequestSourceClient = Pick<AppInteraction, 'observe' | 'invoke'>;
+const authorities = new WeakMap<InstanceInteraction, RequestSourceAuthority>();
 
-interface BoundApp {
-    readonly client: WeakRef<RequestSourceClient>;
+export function registerRequestSource(interaction: InstanceInteraction, authority: RequestSourceAuthority): void {
+    authorities.set(interaction, authority);
+}
+
+const inactive: Issue = Object.freeze({ code: 'TURN_NOT_ACTIVE', message: 'Use the current adopted Desktop turn.' });
+const invalidTurn: Issue = Object.freeze({ code: 'TURN_SELECTION_INVALID', message: 'Select one unused sample per App from this Desktop.' });
+const unavailable: Issue = Object.freeze({ code: 'SNAPSHOT_UNAVAILABLE', message: 'The original App sample is unavailable.' });
+const invalidInvocation: Issue = Object.freeze({ code: 'INVOCATION_INVALID', message: 'Supply the target App ID in the invocation.' });
+const unknownTarget: Issue = Object.freeze({ code: 'TOOL_UNAVAILABLE', message: 'The App is absent from the adopted turn.' });
+const sampleFailed: Issue = Object.freeze({ code: 'SNAPSHOT_SAMPLE_FAILED', message: 'The App sample could not be captured.' });
+const reject = (issue: Issue) => Object.freeze({ status: 'rejected' as const, issue });
+const refuse = (issue: Issue): InvokeResult => Object.freeze({ status: 'rejected', admitted: false, issue });
+
+function rejectOperation(code: string, message: string, path?: string) {
+    return reject(Object.freeze({ code, message, ...(path === undefined ? {} : { path }) }));
+}
+
+export function captureOperation(app: SelectedApp, request: Invocation) {
+    const { appId, instanceId, views, tools } = app.snapshot;
+    if (request.appId !== appId) return rejectOperation('APP_INSTANCE_MISMATCH', 'The request belongs to a different App.');
+    const origin = { appId, instanceId, snapshotId: app.snapshotId };
+    if (request.kind === 'closeView') {
+        const view = app.closeViewIds.has(request.viewId) && views.find(view => view.id === request.viewId);
+        if (!view || !view.canClose) return rejectOperation('VIEW_CLOSE_NOT_GRANTED', 'The adopted turn did not select this close action.', '$.viewId');
+        const source: InvocationSource = Object.freeze({ ...origin, kind: 'closeView', viewType: view.type,
+            receiver: Object.freeze({ viewId: view.id, viewInstanceId: view.viewInstanceId }) });
+        return Object.freeze({ status: 'found' as const, source });
+    }
+
+    const tool = app.toolIds.has(request.toolId) && tools[request.toolId];
+    if (!tool) return rejectOperation('TOOL_UNAVAILABLE', 'The adopted turn did not select this Tool.');
+    const single = tool.multiplicity === 'single';
+    if (single ? request.viewId !== undefined : !isInstanceName(request.viewId))
+        return rejectOperation('TOOL_INVALID_ARGS',
+            single ? 'Omit the receiving View ID for a single-instance ViewType.' : 'Supply the receiving View ID.',
+            '$.viewId');
+    const view = views.find(candidate => candidate.type === tool.viewType && (single || candidate.id === request.viewId));
+    const receiver = view && app.viewIds.has(view.id) ? viewToolReceiver(view, tool.id) : undefined;
+    if (!receiver) return rejectOperation('TOOL_UNAVAILABLE', 'The selected View cannot receive this Tool in the adopted turn.', '$.viewId');
+    const source: InvocationSource = Object.freeze({ ...origin, kind: 'tool', tool, receiver });
+    return Object.freeze({ status: 'found' as const, source });
+}
+
+interface SampleOrigin {
     readonly authority: WeakRef<RequestSourceAuthority>;
-    readonly observationId: string;
-    readonly instanceId: string;
-    readonly visibleRefs: readonly ObservedRef[];
     readonly isLive: () => boolean;
 }
-export interface BoundRequestSources {
-    readonly identity: symbol;
-    readonly apps: Map<string, BoundApp>;
-    readonly isCurrent: () => boolean;
+interface TurnApp extends SelectedApp {
+    readonly owner: SnapshotOwner;
+    readonly origin: SampleOrigin;
+}
+interface InstalledTurn extends BoundTurn {
+    readonly apps: Map<string, TurnApp>;
 }
 
-const authorities = new WeakMap<RequestSourceClient, RequestSourceAuthority>();
-const bindings = new WeakMap<ActiveTurn, BoundRequestSources>();
+const selectionFields = ['snapshot', 'viewIds', 'toolIds', 'refs', 'closeViewIds'] as const;
+const alwaysLive = () => true;
 
-export function registerRequestSource(client: RequestSourceClient, authority: RequestSourceAuthority): void {
-    authorities.set(client, authority);
-}
-
-export function requestSourcesFor(token: ActiveTurn, target: RequestSourceAuthority, observationId: string): BoundRequestSources | undefined {
-    const binding = bindings.get(token);
-    const app = binding?.apps.get(target.appId);
-    return binding?.isCurrent() && app?.authority.deref() === target && app.observationId === observationId ? binding : undefined;
-}
-
-export function requestAppIsAvailable(binding: BoundRequestSources, appId: string): boolean {
-    const entry = binding.apps.get(appId);
-    return binding.isCurrent() && !!entry?.client.deref() && entry.isLive() && binding.isCurrent();
-}
-
-export function acquireRequestSource(binding: BoundRequestSources, appId: string): RefSourceHold | { issue: Issue } | undefined {
-    const entry = binding.apps.get(appId);
-    const client = entry?.client.deref();
-    const authority = entry?.authority.deref();
-    if (!entry || !client || !authority || !requestAppIsAvailable(binding, appId)) return;
-    const hold = authority.acquire(entry.observationId);
-    if ('issue' in hold) return hold;
-    return { ...hold, current: () => requestAppIsAvailable(binding, appId) ? hold.current() : undefined };
-}
-
-const inactive = Object.freeze({ code: 'TURN_NOT_ACTIVE', message: 'Use the current adopted Desktop turn.' });
-const invalidTurn = Object.freeze({ code: 'TURN_SELECTION_INVALID', message: 'Select one retained candidate per App from this Desktop.' });
-const unavailable = Object.freeze({ code: 'OBSERVATION_UNAVAILABLE', message: 'The original observation is no longer available.' });
-const rejectTurn = (issue: Issue) => Object.freeze({ status: 'rejected' as const, issue });
-const refused = (issue: Issue): InvokeResult => Object.freeze({ kind: 'refused', ...issue });
-
-type PreparedSource = Omit<BoundApp, 'visibleRefs'>;
-
-/** One authority for the complete set of Apps exposed to a model turn. */
+/** One owner for the complete set of Apps selected into a model request. */
 export function createTurnCoordinator() {
-    const candidates = new WeakMap<ObservationCandidate, PreparedSource>();
-    let current: BoundRequestSources | undefined;
+    const samples = new WeakMap<SnapshotOwner, SampleOrigin>();
+    let current: InstalledTurn | undefined;
     let revision = Symbol();
     let closed = false;
 
-    function retire(previous: BoundRequestSources | undefined, next?: BoundRequestSources): readonly Issue[] {
-        if (!previous) return noObservationCleanupIssues;
-        const releases: (() => void)[] = [];
-        // Detach every obsolete source before invoking any release callback.
-        for (const [appId, entry] of previous.apps) {
-            const retained = next?.apps.get(appId);
-            const authority = entry.authority.deref();
-            if (retained?.observationId === entry.observationId && retained.authority.deref() === authority) continue;
-            const release = authority?.detach(entry.observationId);
-            if (release) releases.push(release);
-        }
-        previous.apps.clear();
-        return releaseObservationHolds(releases);
+    function retire(binding: InstalledTurn | undefined): readonly Issue[] {
+        if (!binding) return noCleanupIssues;
+        const obsolete = [...binding.apps.values()].map(app => ({ authority: app.origin.authority, release: app.owner.detach() }));
+        binding.apps.clear();
+        const issues = obsolete.flatMap(({ authority, release }) => [
+            ...collectCleanup([() => authority.deref()?.retireTurn(binding.identity)]),
+            ...(release?.() ?? noCleanupIssues),
+        ]);
+        return issues.length ? Object.freeze(issues) : noCleanupIssues;
     }
 
-    function release(binding: BoundRequestSources): readonly Issue[] {
-        if (current !== binding) return noObservationCleanupIssues;
+    function release(binding: InstalledTurn): readonly Issue[] {
+        if (current !== binding) return noCleanupIssues;
         current = undefined;
         revision = Symbol();
         return retire(binding);
     }
 
-    async function prepareObservation(client: RequestSourceClient, isLive: () => boolean): Promise<PrepareObservationResult> {
-        if (arguments.length > 2) return rejectTurn(Object.freeze({
-            code: 'OBSERVATION_INVALID', message: 'Prepare observation takes no options. Select ordinary tools at adoption.',
-        }));
-        if (closed || !isLive()) return rejectTurn(unavailable);
-        const result = await client.observe();
-        if (result.status === 'rejected') return result;
-        const authority = authorities.get(client);
-        if (!authority) return rejectTurn(unavailable);
-        const observation = result.observation;
-        const observationId = observation.observationId;
-        const discard = () => {
-            const active = current?.apps.get(authority.appId);
-            if (active?.authority.deref() === authority && active.observationId === observationId) return noObservationCleanupIssues;
-            const drop = authority.detach(observationId);
-            return releaseObservationHolds([drop]);
-        };
-        if (closed || !isLive()) { discard(); return rejectTurn(unavailable); }
-        const candidate = Object.freeze({ observation, discard });
-        candidates.set(candidate, { client: new WeakRef(client), authority: new WeakRef(authority),
-            observationId, instanceId: observation.source.instanceId, isLive });
-        return Object.freeze({ status: 'prepared', candidate });
+    async function observe(client: InstanceInteraction, isLive = alwaysLive): Promise<ObserveResult> {
+        if (arguments.length > 2 || typeof isLive !== 'function') return reject(invalidTurn);
+        let returned: AppSnapshot | undefined;
+        let failure = unavailable;
+        try {
+            const authority = authorities.get(client);
+            if (!authority || closed || !isLive() || !authority.isLive() || closed) return reject(unavailable);
+            const result = await authority.observe();
+            if (result.status === 'rejected') return result;
+            returned = result.snapshot;
+            const owner = getSnapshotOwner(returned);
+            if (owner && !closed && isLive() && authority.isLive() && !closed && owner.isAvailable()) {
+                samples.set(owner, { authority: new WeakRef(authority), isLive });
+                return result;
+            }
+        } catch { failure = sampleFailed; }
+        const cleanup = returned?.release();
+        return reject(cleanup?.length ? Object.freeze({ ...failure, message: failure.message + ' Releasing the late sample also failed.' }) : failure);
     }
 
     function adoptTurn(input: TurnSelection): AdoptTurnResult {
-        if (closed) return rejectTurn(inactive);
+        if (closed) return reject(inactive);
         const start = revision;
-        const apps = new Map<string, BoundApp>();
-        const plans: ObservationAdoption[] = [];
+        const apps = new Map<string, TurnApp>();
+        const transfers: { snapshot: AppSnapshot; owner: SnapshotOwner }[] = [];
         try {
-            const supplied = plainConfigObject(input, ['apps'], '$').apps;
-            if (!Array.isArray(supplied)) return rejectTurn(invalidTurn);
-            for (let index = 0; index < supplied.length; index++) {
-                const element = Object.getOwnPropertyDescriptor(supplied, String(index));
-                const selection = plainConfigObject(
+            const entries = plainConfigObject(input, ['apps'], '$').apps;
+            if (!Array.isArray(entries)) return reject(invalidTurn);
+            const length: unknown = Object.getOwnPropertyDescriptor(entries, 'length')?.value;
+            if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 0 ||
+                Reflect.ownKeys(entries).length !== length + 1) return reject(invalidTurn);
+            for (let index = 0; index < length; index++) {
+                const element = Object.getOwnPropertyDescriptor(entries, String(index));
+                const { snapshot: candidate, ...selection } = plainConfigObject(
                     element?.enumerable && 'value' in element ? element.value : undefined,
-                    ['candidate', 'windows', 'toolIds'],
-                    `$.apps[${index}]`,
+                    selectionFields,
+                    '$.apps[' + index + ']',
                 );
-                const entry = candidates.get(selection.candidate as ObservationCandidate);
-                const authority = entry?.authority.deref();
-                if (!entry || !authority || apps.has(authority.appId)) return rejectTurn(invalidTurn);
-                if (!entry.client.deref() || !entry.isLive()) return rejectTurn(unavailable);
-                const selected = Object.hasOwn(selection, 'toolIds')
-                    ? authority.prepare(entry.observationId, selection.windows, selection.toolIds)
-                    : authority.prepare(entry.observationId, selection.windows);
-                if (selected.status === 'rejected') return selected;
-                plans.push(selected.plan);
-                apps.set(authority.appId, { ...entry, visibleRefs: selected.plan.visibleRefs });
+                const snapshot = candidate as AppSnapshot;
+                const owner = getSnapshotOwner(snapshot);
+                const origin = owner && samples.get(owner);
+                const source = owner?.source();
+                if (!owner || !origin || !source || apps.has(source.appId)) return reject(invalidTurn);
+                const selected = selectSnapshot(snapshot, selection);
+                transfers.push({ snapshot, owner });
+                apps.set(source.appId, { ...selected, owner, origin, snapshotId: snapshot.id, snapshot: source,
+                    isExecutable: () => owner.isAvailable() && origin.isLive() && origin.authority.deref()?.isLive() === true && owner.isAvailable(),
+                    execution: owner.execution, retainExecution: owner.retainExecution });
             }
-            for (const app of apps.values()) if (!app.isLive()) return rejectTurn(unavailable);
-        } catch { return rejectTurn(invalidTurn); }
-        const failure = installObservationAdoptions(plans, () => !closed && start === revision);
-        if (failure) return rejectTurn(failure);
+            for (const app of apps.values()) {
+                if (!app.isExecutable()) return reject(unavailable);
+            }
+        } catch (error) { return reject(error instanceof SnapshotRequestError ? error.issue : invalidTurn); }
 
-        const binding: BoundRequestSources = { identity: Symbol(), apps, isCurrent: () => current === binding };
-        // The commit uses only Core-owned closures. Cleanup can reenter after this point.
+        // Adapter and input callbacks can reenter. Only current Core-owned state
+        // is checked and transferred from this point until the new turn is installed.
+        if (closed || revision !== start) return reject(inactive);
+        for (const { snapshot, owner } of transfers) {
+            if (getSnapshotOwner(snapshot) !== owner || !owner.isAvailable()) return reject(unavailable);
+        }
+        const binding: InstalledTurn = { identity: Symbol(), apps, isCurrent: () => current === binding };
         const previous = current;
+        for (const { snapshot } of transfers) transferSnapshotOwner(snapshot);
         current = binding;
         revision = Symbol();
-        async function readPublicRefs(addresses?: readonly string[]): Promise<ReadPublicRefsResult> {
-            if (!binding.isCurrent()) return rejectTurn(inactive);
-            const result = await readTurnPublicRefs(apps, id => acquireRequestSource(binding, id), addresses);
-            return binding.isCurrent() ? result : rejectTurn(inactive);
-        }
-        const turn: ActiveTurn = Object.freeze({
+
+        const turn: Turn = Object.freeze({
             get isCurrent() { return binding.isCurrent(); },
-            invoke(appId: string, request: InvocationRequest, timeoutMs?: number, signal?: CancellationSignal) {
-                const client = apps.get(appId)?.client.deref();
-                if (!binding.isCurrent()) return Promise.resolve(refused(inactive));
-                if (!client || !requestAppIsAvailable(binding, appId)) return Promise.resolve(refused(unavailable));
-                return client.invoke(request, timeoutMs, turn, signal);
+            invoke(request: Invocation, options?: WaitOptions): Promise<InvokeResult> {
+                if (!binding.isCurrent()) return Promise.resolve(refuse(inactive));
+                try {
+                    const appId = request && Object.getOwnPropertyDescriptor(request, 'appId');
+                    if (!appId?.enumerable || !('value' in appId) || !isAppId(appId.value))
+                        return Promise.resolve(refuse(invalidInvocation));
+                    const app = apps.get(appId.value);
+                    const authority = app?.origin.authority.deref();
+                    if (!app || !authority) return Promise.resolve(refuse(binding.isCurrent() ? unknownTarget : inactive));
+                    if (!binding.isCurrent()) return Promise.resolve(refuse(inactive));
+                    return authority.invoke(request, options, binding, app);
+                } catch { return Promise.resolve(refuse(invalidInvocation)); }
             },
-            readPublicRefs,
-            async inspectRef(address: string, mode: InspectRefMode): Promise<InspectRefResult> {
-                if (!binding.isCurrent()) return rejectTurn(inactive);
-                const result = await inspectTurnRef(apps, id => acquireRequestSource(binding, id), address, mode);
-                return binding.isCurrent() ? result : rejectTurn(inactive);
+            readPublicRefs(addresses?: readonly string[]) {
+                if (!binding.isCurrent()) return reject(inactive);
+                const result = readTurnPublicRefs(apps, addresses);
+                return binding.isCurrent() ? result : reject(inactive);
+            },
+            inspectRef(address: string, mode: InspectRefMode) {
+                return binding.isCurrent() ? inspectTurnRef(apps, address, mode) : reject(inactive);
             },
             release: () => release(binding),
         });
-        bindings.set(turn, binding);
-        return Object.freeze({ status: 'adopted', turn, cleanupIssues: retire(previous, binding) });
+        return Object.freeze({ status: 'adopted', turn, cleanupIssues: retire(previous) });
     }
 
-    return Object.freeze({ prepareObservation, adoptTurn,
-        locate(turn: ActiveTurn, appId: string) {
-            const source = bindings.get(turn)?.apps.get(appId);
-            return source && { instanceId: source.instanceId, observationId: source.observationId };
+    return Object.freeze({
+        observe, adoptTurn,
+        close() {
+            closed = true;
+            revision = Symbol();
+            return current ? release(current) : noCleanupIssues;
         },
-        revokeWindowAccess(turn: ActiveTurn, client: RequestSourceClient, view?: ViewIdentity, channel?: 'body' | 'close' | 'all'): Issue | undefined {
-            const target = view && { viewId: view.viewId, viewInstanceId: view.viewInstanceId };
-            if (!current || bindings.get(turn) !== current) return inactive;
-            const authority = authorities.get(client);
-            if (!authority) return unavailable;
-            authority.revokeWindows(target, channel);
-        },
-        eligibilityChanged: () => { revision = Symbol(); },
-        close: () => { closed = true; return current ? release(current) : noObservationCleanupIssues; },
     });
 }

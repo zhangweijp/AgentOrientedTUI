@@ -1,45 +1,49 @@
-import type { JsonValue, RefScope, SnapshotStore } from '../snapshot/types.js';
+import { refKey } from '../snapshot/snapshot-support.js';
+import type { JsonValue, RefScope, StoredSnapshot } from '../snapshot/types.js';
 import type { ToolParameterContract } from './tool-parameters.js';
-import type { InvocationSource, Issue } from '../invocation/app-interaction-types.js';
-import type { RefConsumer, RefGrant } from '../invocation/observation-types.js';
+import type { RefConsumer, RefGrant } from '../invocation/app-interaction-types.js';
 import { parseRefAddress } from './ref-parameters.js';
-import { REF_ADDRESS_PREFIX, decodeRefLiteral, isArrayElementPath, readRefPath, refConsumerAllowed, refPath, scopeAllows, refLane,
+import { REF_ADDRESS_PREFIX, decodeRefLiteral, isArrayElementPath, readRefPath, refConsumerAllowed, refPath, scopeAllows,
     type LocalRefUse, type RefAddress } from './ref-path.js';
 
 type JsonObject = Readonly<Record<string, JsonValue>>;
 type Slot = Readonly<{ param: string; index?: number }>;
+export type SelectedRefGrant = Readonly<RefGrant & { viewInstanceId: string }>;
 export interface RefArgumentSource {
-    readonly appId: string;
-    readonly instanceId: string;
+    readonly snapshot: StoredSnapshot;
+    /** Identity of the adopted sample of this Snapshot. */
     readonly snapshotId: string;
-    readonly observationId: string;
-    readonly visibleRefs: readonly RefGrant[];
-    readonly store: Pick<SnapshotStore, 'resolveRef'>;
+    /** The adopted grants, keyed by their viewId + '.' + refId. */
+    readonly refs: ReadonlyMap<string, SelectedRefGrant>;
 }
 export interface SnapshotValueRefSource extends LocalRefUse, RefAddress {
+    readonly appId: StoredSnapshot['appId'];
     readonly address: string;
     readonly refType?: string;
     readonly scope: RefScope;
     readonly instanceId: string;
     readonly snapshotId: string;
-    readonly observationId: string;
     readonly value: JsonValue;
+}
+
+export function refSelectionKey(viewId: string, refId: string): string {
+    return viewId + '.' + refId;
+}
+
+export function grantedRefDescriptor(source: RefArgumentSource, grant: SelectedRefGrant) {
+    const key = refKey(grant.viewId, grant.viewInstanceId, grant.refId);
+    const refs = source.snapshot.refs;
+    return Object.hasOwn(refs, key) ? refs[key] : undefined;
 }
 
 function schemaObject(value: JsonValue | undefined): JsonObject | undefined {
     return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : undefined;
 }
 
-/** Resolve only complete argument slots using the retained original observations. */
+/** Resolve complete argument slots against the original adopted Snapshot data. */
 export function prepareViewTypeParameters(
-    store: SnapshotStore, source: Pick<InvocationSource, 'appId' | 'instanceId' | 'snapshotId'> & { readonly receiver: Pick<InvocationSource['receiver'], 'viewId' | 'viewInstanceId'> }, contract: ToolParameterContract, input: JsonObject,
-    visibleRefs: readonly RefGrant[], observationId: string,
-    external?: (appId: string) => RefArgumentSource | { issue: Issue } | undefined,
+    sources: ReadonlyMap<string, RefArgumentSource>, receiver: RefConsumer, contract: ToolParameterContract, input: JsonObject,
 ) {
-    const origins = new Map<string, RefArgumentSource>();
-    origins.set(source.appId, { ...source, observationId, visibleRefs, store });
-    const receiver: RefConsumer = { appId: source.appId, instanceId: source.instanceId,
-        viewId: source.receiver.viewId, viewInstanceId: source.receiver.viewInstanceId };
     const refSources: SnapshotValueRefSource[] = [];
 
     function resolve(value: JsonValue, slot: Slot, schema?: JsonObject): JsonValue {
@@ -51,29 +55,25 @@ export function prepareViewTypeParameters(
         const address = parseRefAddress(value);
         if (!address) fail('TOOL_INVALID_ARGS', 'Use a complete $ref.app_id.view_id.ref_id address. To quote literal text starting with dollar signs followed by ref., add one leading $.', slot);
         const { appId, viewId, refId, path } = address;
-        const origin = origins.get(appId) ?? external?.(appId);
-        if (!origin) fail('REF_NOT_VISIBLE', 'Choose a Ref from an App in this request.', slot);
-        if ('issue' in origin) fail(origin.issue.code, origin.issue.message, slot);
-        origins.set(appId, origin);
-        const owner = origin.visibleRefs.find(ref => ref.viewId === viewId && ref.refId === refId);
+        const origin = sources.get(appId);
+        if (!origin || origin.snapshot.appId !== appId) fail('REF_NOT_VISIBLE', 'Choose a Ref from an App in this turn.', slot);
+        const owner = origin.refs.get(refSelectionKey(viewId, refId));
         if (!owner || !refConsumerAllowed(owner.consumers, receiver))
-            fail('REF_NOT_VISIBLE', 'Choose a Ref granted to the receiving View in this observation.', slot);
-        const resolved = origin.store.resolveRef({ appId, instanceId: origin.instanceId,
-            snapshotId: origin.snapshotId, refId, viewId, viewInstanceId: owner.viewInstanceId });
-        if (resolved.status === 'rejected') fail(resolved.issue.code, 'Original Ref source is unavailable.', slot);
-        const { scope } = resolved.ref;
+            fail('REF_NOT_VISIBLE', 'Choose a Ref granted to the receiving View in this turn.', slot);
+        const ref = grantedRefDescriptor(origin, owner);
+        if (!ref) fail('REF_NOT_VISIBLE', 'Choose a Ref granted to the receiving View in this turn.', slot);
+        const { scope } = ref;
+        const { instanceId } = origin.snapshot;
         if (!scopeAllows(scope, owner.viewInstanceId, receiver.viewInstanceId,
-            appId === receiver.appId && origin.instanceId === receiver.instanceId))
+            appId === receiver.appId && instanceId === receiver.instanceId))
             fail('TOOL_PERMISSION_DENIED', 'This Ref does not grant access to the receiving View.', slot);
-        const refType = !path.length || resolved.ref.array && isArrayElementPath(path) ? resolved.ref.refType : undefined;
+        const refType = !path.length ? ref.refType : isArrayElementPath(path) ? ref.itemType : undefined;
         if (expectedType !== undefined && refType !== expectedType)
             fail('REF_TYPE_MISMATCH', 'Choose a published Ref of type ' + expectedType + '.', slot);
-        const selected = readRefPath(resolved.target.payload, path);
+        const selected = readRefPath(ref.target.payload, path);
         if (!selected.found) fail('REF_TARGET_UNSUPPORTED', 'Ref path segment ' + (selected.segment + 1) + ' ' + selected.reason + '.', slot);
-        const since = resolved.ref.continuity[refLane(owner.viewInstanceId, receiver.viewInstanceId, appId === receiver.appId && origin.instanceId === receiver.instanceId)];
-        if (!since) fail('REF_NOT_VISIBLE', 'The original Ref is not granted to this receiver.', slot);
-        refSources.push(Object.freeze({ ...address, ...slot, since, address: value, scope, ...(refType === undefined ? {} : { refType }),
-            instanceId: origin.instanceId, snapshotId: origin.snapshotId, observationId: origin.observationId,
+        refSources.push(Object.freeze({ ...address, ...slot, appId: origin.snapshot.appId, address: value, scope, ...(refType === undefined ? {} : { refType }),
+            instanceId, snapshotId: origin.snapshotId,
             viewInstanceId: owner.viewInstanceId, value: selected.value }));
         return selected.value;
     }
