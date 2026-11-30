@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { facts, factsFile, working, apps, start, scope, snapshot, fileView, invoke, close } from './ide-test-harness.mjs';
+import { facts, factsFile, working, apps, finish, start, scope, snapshot, fileView, invoke, close } from './ide-test-harness.mjs';
 const execute = promisify(execFile), MiB = 1024 * 1024, samplerPIDs = new Set();
 facts.profile = 'scoped-ide-view-type-parameters-v1'; facts.rounds = []; facts.node = process.version; facts.platform = process.platform;
 const budgets = { smallObserve: 250, typicalObserve: 750, smallCall: 750, typicalOpen: 3000, search: 3000, warmLSP: 3000, boundaryObserve: 3000, close: 5000, coldLSP: 15000 };
@@ -40,30 +40,27 @@ async function samples(round, name, action) {
     for (let i = 0; i < 12; i++) { const time = performance.now(); await action(i); if (i >= 2) values.push(performance.now() - time); }
     round.metrics[name] = distribution(values); assert.ok(round.metrics[name].p95 <= budgets[name], `${name} p95 ${round.metrics[name].p95} > ${budgets[name]}`);
 }
-// Core retains its existing 256 KiB observation and 256-binding limits. A
-// complete large workspace is traversed with explicit four-View selections.
-// The measured duration covers every page, including full content and tools.
+// Time one complete retained sample, including full content and its tools.
 async function observe(x) {
     const snapshotViews = snapshot(x).views;
     const client = scope(x);
-    const result = await client.prepare();
-    assert.equal(result.status, 'prepared', JSON.stringify(result));
-    const observation = result.candidate.observation;
+    const result = await client.observe();
+    assert.equal(result.status, 'observed', JSON.stringify(result.issue));
+    const sampled = result.snapshot;
     try {
-        assert.deepEqual(observation.views.map(view => view.id), snapshotViews.map(view => view.id));
-        for (const [index, view] of observation.views.entries()) {
-            assert.deepEqual(view.content, snapshotViews[index].content, 'Complete retained View content');
+        assert.deepEqual(sampled.views.map(view => view.id), snapshotViews.map(view => view.id));
+        for (const [index, view] of sampled.views.entries()) {
+            assert.equal(view.body, snapshotViews[index].body, 'Complete retained View content');
         }
-        const contentBytes = observation.views.reduce((sum, view) => sum + Buffer.byteLength(view.content.value), 0);
+        const contentBytes = sampled.views.reduce((sum, view) => sum + Buffer.byteLength(view.body), 0);
         return {
-            viewIds: observation.views.map(view => view.id), contentBytes,
-            pages: [{ views: observation.views.length, tools: observation.tools.length, contentBytes,
-                bytes: Buffer.byteLength(JSON.stringify(observation)) }],
+            viewIds: sampled.views.map(view => view.id), contentBytes,
+            snapshotBytes: Buffer.byteLength(JSON.stringify(sampled)), viewCount: sampled.views.length, toolCount: sampled.tools.length,
         };
-    } finally { result.candidate.discard(); }
+    } finally { assert.deepEqual(sampled.release(), []); }
 }
 function composition(x) { const s = snapshot(x); return { views: s.views.filter(view => view.type !== 'Root').length, instructionViews: s.views.filter(view => view.type === 'Root').length, tools: Object.keys(s.tools).length, refs: Object.keys(s.refs).length,
-    contentBytes: s.views.reduce((sum, view) => sum + Buffer.byteLength(view.content.value), 0), refBytes: Buffer.byteLength(JSON.stringify(s.refs)) }; }
+    contentBytes: s.views.reduce((sum, view) => sum + Buffer.byteLength(view.body), 0), refBytes: Buffer.byteLength(JSON.stringify(s.refs)) }; }
 try {
     const root = path.join(working, 'workload'); await fs.mkdir(root);
     const files = [];
@@ -73,9 +70,9 @@ try {
     }
     await fs.writeFile(path.join(root, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true }, include: ['*.ts'] }));
     facts.workload = { files: files.length, bytesPerFile: (await fs.stat(files[0])).size, linesPerFile: 220, rounds: 3, warmup: 2, samples: 10, budgets,
-        observationPolicy: { viewsPerPage: 4, fullTraversalTimed: true, retainedContentCompared: true, coreLimitsUnchanged: true } };
+        sampling: { complete: true, retainedContentCompared: true } };
     for (let roundIndex = 0; roundIndex < 3; roundIndex++) {
-        const round = { round: roundIndex + 1, metrics: {}, observations: {}, memory: [], phases: [], processChecks: [], closedProcesses: [], complete: false }; facts.rounds.push(round);
+        const round = { round: roundIndex + 1, metrics: {}, snapshots: {}, memory: [], phases: [], processChecks: [], closedProcesses: [], complete: false }; facts.rounds.push(round);
         const stage = name => { phase = name; round.phases.push({ phase, at: performance.now() }); };
         stage('startup');
         let sampling, busy = false; const pendingSamples = new Set();
@@ -84,19 +81,19 @@ try {
         try {
             const app = await start(root, 'perf-' + roundIndex, { slices: false });
             await invoke(app, 'multi_open_file', { filePaths: [files[0]] }); round.small = composition(app); assert.equal(round.small.views, 2);
-            await samples(round, 'smallObserve', async () => { round.observations.small = await observe(app); });
+            await samples(round, 'smallObserve', async () => { round.snapshots.small = await observe(app); });
             const writable = await fs.readFile(files[0], 'utf8');
             await samples(round, 'smallCall', async () => invoke(app, 'write_file', { content: writable }, { view: fileView(app, files[0]).id, changes: false }));
             await samples(round, 'typicalOpen', index => invoke(app, 'multi_open_file', { filePaths: files.slice(0, 8) }, { changes: index === 0 })); round.typical = composition(app);
-            await samples(round, 'typicalObserve', async () => { round.observations.typical = await observe(app); });
+            await samples(round, 'typicalObserve', async () => { round.snapshots.typical = await observe(app); });
             await samples(round, 'search', () => invoke(app, 'search_files_by_content', { pattern: 'needle', include: 'file-[0-7].ts' }));
-            const query = (changes = false) => invoke(app, 'lsp_hover', { file_path: files[0], line: 1, character: 15 }, { view: fileView(app, files[0]).id, changes });
+            const query = (changes = false) => invoke(app, 'lsp_hover', { line: 1, character: 15 }, { view: fileView(app, files[0]).id, changes });
             stage('coldLSP');
             const cold = performance.now(); await query(true); round.metrics.coldLSP = { count: 1, max: performance.now() - cold }; assert.ok(round.metrics.coldLSP.max <= budgets.coldLSP);
             await samples(round, 'warmLSP', () => query());
             stage('boundaryOpen');
             await invoke(app, 'multi_open_file', { filePaths: files.slice(0, 64) }); round.boundary = composition(app); assert.equal(snapshot(app).views.filter(view => view.type === 'FileDetail').length, 64);
-            await samples(round, 'boundaryObserve', async () => { round.observations.boundary = await observe(app); });
+            await samples(round, 'boundaryObserve', async () => { round.snapshots.boundary = await observe(app); });
             await invoke(app, 'multi_open_file', { filePaths: [files[64]] }, { status: 'failed', changes: false }); assert.equal(snapshot(app).views.filter(view => view.type === 'FileDetail').length, 64);
             stage('boundaryClose');
             await invoke(app, 'multi_close_file', { filePaths: files.slice(0, 64) });
@@ -104,8 +101,8 @@ try {
             for (let i = 0; i < 60; i++) {
                 stage('longRun-' + i);
                 await invoke(app, 'multi_open_file', { filePaths: [files[i]] });
-                await invoke(app, 'lsp_hover', { file_path: files[i], line: 1, character: 15 }, { view: fileView(app, files[i]).id });
-                await invoke(app, 'close_file_detail', {}, { view: fileView(app, files[i]).id });
+                await invoke(app, 'lsp_hover', { line: 1, character: 15 }, { view: fileView(app, files[i]).id });
+                await invoke(app, 'closeView', {}, { view: fileView(app, files[i]).id });
                 assert.equal(snapshot(app).views.filter(view => view.type === 'FileDetail').length, 0); loopRSS.push((await memory()).rss);
             }
             round.longRun = { iterations: 60, first20Median: distribution(loopRSS.slice(0, 20)).p50, last20Median: distribution(loopRSS.slice(-20)).p50, rss: loopRSS };
@@ -119,7 +116,7 @@ try {
                 stage('cycle-' + i + '-open');
                 const cycle = await start(root, `cycle-${roundIndex}-${i}`, { slices: false }); await invoke(cycle, 'multi_open_file', { filePaths: [files[0]] });
                 stage('cycle-' + i + '-query');
-                await invoke(cycle, 'lsp_hover', { file_path: files[0], line: 1, character: 15 }, { view: fileView(cycle, files[0]).id });
+                await invoke(cycle, 'lsp_hover', { line: 1, character: 15 }, { view: fileView(cycle, files[0]).id });
                 stage('cycle-' + i + '-close');
                 const current = await memory(), started = performance.now(); await close(cycle); cycleTimes.push(performance.now() - started);
                 assert.ok(cycleTimes.at(-1) <= budgets.close); verifyClosed(round, current, 'cycle-' + i);
@@ -132,7 +129,7 @@ try {
     facts.passed = true;
 } catch (error) { facts.failure = { message: String(error), stack: error.stack }; console.error(error); process.exitCode = 1; }
 finally {
-    for (const app of apps) if (!app.closed) { try { await close(app); } catch { app.host.terminate(); await app.host.waitForResourceRelease(); } }
+    for (const app of apps) if (!app.closed) await finish(app);
     facts.finishedAt = new Date().toISOString(); if (factsFile) await fs.writeFile(factsFile, JSON.stringify(facts, null, 2));
     console.log('PERF_FACTS', JSON.stringify({ passed: facts.passed, rounds: facts.rounds.length, factsFile, working }));
 }

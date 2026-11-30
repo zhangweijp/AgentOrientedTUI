@@ -16,6 +16,10 @@ import { mergeWorkspaceFolders } from '../tui/workspace-folders.js';
 export type IDEProjectionState = Pick<IDESession, 'files' | 'search' | 'roots' | 'unavailableRoots' | 'trees' | 'warnings'>;
 export interface IDEFile { key: string; observed: ObservedFile; offset: number; limit: number; page: string;
     diagnostics: LoadedDiagnosticsState; panels: Record<string, unknown> }
+export type LoadedFileTarget = Readonly<{ key: string; path: string; stamp: string }>;
+export function loadedFileTarget({ key, observed }: IDEFile): LoadedFileTarget {
+    return { key, path: observed.path, stamp: observed.stamp };
+}
 export const fileViewName = (filePath: string) => 'File: ' + filePath;
 type Root = { path: string; identity: string; creator: WorkspaceFileCreator };
 export interface IDEOptions { sessionKey: string; sessionPath?: string; historyPath: string; projectPath?: string }
@@ -24,6 +28,7 @@ const fail = (error: IDEError): ToolResult => ({
     ...(error.details ? { data: error.details } : {}),
 });
 const success = (data: NonNullable<ToolResult['data']> = {}): ToolResult => ({ success: true, data });
+export const diskProjectionWarning = 'Disk effect completed; view synchronization did not complete';
 const textPath = (input: unknown): string => {
     requireIDE(typeof input === 'string' && input.length > 0 && !input.includes('\0') && Buffer.byteLength(input) <= 4096 && path.isAbsolute(input), 'IDE_PATH_INVALID');
     return path.resolve(input);
@@ -68,7 +73,7 @@ export class IDESession {
     private startup?: Promise<void>;
     private completion?: Promise<void>;
     private cleanupFailed = false;
-    constructor(readonly options: IDEOptions, private changed: (candidate?: Partial<IDEProjectionState>) => void,
+    constructor(readonly options: IDEOptions, private changed: (next?: Partial<IDEProjectionState>) => void,
         private readonly readFileViewId?: (key: string) => string | undefined) {
         requireIDE(/^[a-zA-Z0-9_.-]{1,128}$/.test(options.sessionKey), 'IDE_SESSION_KEY_REQUIRED');
         this.history = new IDEHistory(options.historyPath);
@@ -80,13 +85,14 @@ export class IDESession {
         this.pending.add(promise); void promise.finally(() => this.pending.delete(promise)).catch(() => {}); return promise;
     }
     private warn(code: string): void { if (!this.warnings.includes(code)) { this.warnings.push(code); if (this.warnings.length > 8) this.warnings.shift(); } }
-    private publish(): void {
-        if (!this.live) return;
-        try { this.changed(); } catch { /* Runtime retains the projection fault. */ }
+    private publish(): boolean {
+        if (!this.live) return false;
+        try { this.changed(); return true; }
+        catch { return false; }
     }
-    private draw(candidate?: Partial<IDEProjectionState>): void {
+    private draw(next?: Partial<IDEProjectionState>): void {
         this.current();
-        try { this.changed(candidate); }
+        try { this.changed(next); }
         catch (error) {
             if (error instanceof IDEError) throw error;
             throw Object.defineProperty(new IDEError('IDE_PROJECTION_FAILED'), 'cause', { value: error });
@@ -142,9 +148,8 @@ export class IDESession {
         );
         void this.track(saved);
     }
-    private commitWorkspace(render = true): void {
+    private commitWorkspace(): void {
         this.current(); this.workspaceVersion = nextVersion(this.workspaceVersion); this.persist();
-        if (render) this.publish();
     }
     private async root(input: string): Promise<Root> {
         const candidate = textPath(input), canonical = await fs.realpath(candidate); this.current();
@@ -254,12 +259,12 @@ export class IDESession {
                 const guard = this.workspaceGuard();
                 try { await this.openRecords(restored, guard); }
                 catch (error) {
-                    if (!(error instanceof IDEError) || error.code !== 'OBSERVATION_CAPACITY') throw error;
+                    if (!(error instanceof IDEError) || error.code !== 'SNAPSHOT_CAPACITY') throw error;
                     await this.present(() => { this.warn('RESTORED_FILE_CAPACITY'); });
                     for (const record of restored) {
                         try { await this.openRecords([record], guard); }
                         catch (failure) {
-                            if (!(failure instanceof IDEError) || failure.code !== 'OBSERVATION_CAPACITY') throw failure;
+                            if (!(failure instanceof IDEError) || failure.code !== 'SNAPSHOT_CAPACITY') throw failure;
                         }
                     }
                 }
@@ -283,35 +288,73 @@ export class IDESession {
         const guard = () => { this.current(); requireIDE(this.ready && version < Number.MAX_SAFE_INTEGER && this.workspaceVersion === version, 'IDE_WORKSPACE_STALE'); };
         guard(); return guard;
     }
-    private fileGuard(file: string): { record: IDEFile; guard: () => void } {
-        const record = this.files.get(file); requireIDE(record, 'IDE_FILE_NOT_LOADED');
-        const guard = () => { this.current(); requireIDE(this.files.get(file) === record, 'IDE_FILE_STALE'); };
+    private fileGuard({ path: file, key, stamp }: LoadedFileTarget): { record: IDEFile; guard: () => void } {
+        const record = this.files.get(file);
+        requireIDE(record?.key === key, 'IDE_FILE_VIEW_CLOSED');
+        requireIDE(record.observed.stamp === stamp, 'IDE_FILE_VIEW_STALE');
+        const root = this.roots.find(root => root.path === record.observed.root && root.identity === record.observed.rootIdentity);
+        requireIDE(root, 'WORKSPACE_REMOVED');
+        const guard = () => {
+            this.current();
+            requireIDE(this.files.get(file) === record, 'IDE_FILE_VIEW_STALE');
+            requireIDE(this.roots.includes(root), 'WORKSPACE_REMOVED');
+        };
         guard(); return { record, guard };
     }
-    invoke(name: string, args: Readonly<Record<string, any>>, target = 'workspace'): Promise<ToolResult> {
-        if (!this.live || !this.ready) return Promise.resolve(fail(new IDEError('IDE_NOT_READY')));
-        return this.track(this.execute(name, args, target).catch(error => {
+    private runTool(operation: () => Promise<ToolResult>, requiresReady = true): Promise<ToolResult> {
+        if (!this.live || requiresReady && !this.ready) return Promise.resolve(fail(new IDEError('IDE_NOT_READY')));
+        return this.track(operation().catch(error => {
             if (/CLEANUP|CLOSE_UNCERTAIN/.test(error?.code ?? '')) this.cleanupFailed = true;
             return fail(error instanceof IDEError ? error : ['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR', 'ELOOP'].includes(error?.code)
                 ? new IDEError('IDE_IO_' + error.code) : /^(RESOURCE_UNSUPPORTED|RESOURCE_SCOPE_DENIED|RESOURCE_SCOPE_CHANGED|RESOURCE_PARENT_INVALID|RESOURCE_CHANGED_DURING_READ)(:|$)/.test(error?.message ?? '')
                     ? new IDEError(error.message.split(':')[0]) : new IDEError('IDE_TOOL_UNKNOWN', 'unknown'));
         }));
     }
+    invoke(name: string, args: Readonly<Record<string, any>>, observedFiles: readonly LoadedFileTarget[] = []): Promise<ToolResult> {
+        return this.runTool(() => this.execute(name, args, observedFiles));
+    }
+    invokeFile(name: string, args: Readonly<Record<string, any>>, target: LoadedFileTarget): Promise<ToolResult> {
+        return this.runTool(() => this.executeFile(name, args, target));
+    }
+    closeFile(key: string): Promise<ToolResult> {
+        return this.runTool(async () => {
+            const file = [...this.files.values()].find(file => file.key === key);
+            requireIDE(file, 'IDE_FILE_VIEW_CLOSED');
+            return success(await this.closeFiles([file.observed.path]));
+        }, false);
+    }
+    closeSearch(incarnation: number): Promise<ToolResult> {
+        return this.runTool(async () => {
+            requireIDE(this.search?.incarnation === incarnation, 'IDE_SEARCH_STALE');
+            this.draw({ search: null });
+            this.search = null;
+            if (this.ready) this.commitWorkspace();
+            return success({ closed: 1 });
+        }, false);
+    }
+    private async closeFiles(closing: readonly string[]) {
+        const files = new Map(this.files);
+        for (const file of closing) files.delete(file);
+        this.draw({ files });
+        this.files = files;
+        if (this.ready) this.commitWorkspace();
+        const cleanup = await Promise.allSettled(closing.map(file => this.lsp.closeDocument(file)));
+        return { closed: closing.length, warnings: cleanup.some(result => result.status === 'rejected') ? ['LSP_DOCUMENT_CLOSE_FAILED'] : [] };
+    }
     /** Read the committed FileDetail ID for a loaded file. */
-    getLoadedFileViewId(filePath: string): string | undefined {
+    getLoadedFileViewId(filePath: string, key: string): string | undefined {
         if (!this.live || !this.ready) return undefined;
         try {
             const file = this.files.get(textPath(filePath));
-            return file && this.readFileViewId?.(file.key);
+            return file?.key === key ? this.readFileViewId?.(key) : undefined;
         }
         catch { return undefined; }
     }
     /** Return only the receipt metadata; diagnostics themselves stay in the committed FileDetail View. */
-    readLoadedDiagnostics(filePath: string): ToolResult {
+    readLoadedDiagnostics(target: LoadedFileTarget): ToolResult {
         if (!this.live || !this.ready) return fail(new IDEError('IDE_NOT_READY'));
         try {
-            const file = this.files.get(textPath(filePath));
-            requireIDE(file, 'IDE_FILE_NOT_LOADED');
+            const { record: file } = this.fileGuard(target);
             return success({
                 message: 'Read the loaded diagnostics from this FileDetail View.',
                 filePath: file.observed.path,
@@ -322,13 +365,13 @@ export class IDESession {
             return fail(error instanceof IDEError ? error : new IDEError('IDE_TOOL_UNKNOWN'));
         }
     }
-    /** Resolve the explicit workspacePath input to this App's current authorized creator. */
-    createWorkspaceFile(workspacePath: string, relativePath: string, content: string): Promise<ToolResult> {
+    /** Resolve the observed workspace to this App's current authorized creator. */
+    createWorkspaceFile(workspace: Pick<Root, 'path' | 'identity'>, relativePath: string, content: string): Promise<ToolResult> {
         return this.track((async () => {
             if (!this.live || !this.ready) return fail(new IDEError('IDE_NOT_READY'));
             try {
-                const root = this.roots.find(candidate => candidate.path === textPath(workspacePath));
-                requireIDE(root && this.roots.includes(root), 'IDE_WORKSPACE_NOT_OPEN');
+                const root = this.roots.find(root => root.path === workspace.path && root.identity === workspace.identity);
+                requireIDE(root, 'IDE_WORKSPACE_NOT_OPEN');
                 const outcome = await root.creator({ relativePath, content });
                 const result = mapWorkspaceFileCreationResult(outcome);
                 let refreshFailed = false;
@@ -361,7 +404,6 @@ export class IDESession {
     }
     private async finishDisk(record: IDEFile | undefined, file: string, expected: string | undefined, guard: () => void, action: string, effect: { cleanupWarning?: string }) {
         const warnings: string[] = effect.cleanupWarning ? [effect.cleanupWarning] : [];
-        const syncWarning = 'Disk effect completed; view synchronization did not complete';
         let viewOpened = action === 'create' ? false : undefined;
         let committedWorkspaceVersion: number | undefined;
         if (effect.cleanupWarning) this.cleanupFailed = true;
@@ -384,13 +426,16 @@ export class IDESession {
                     viewOpened = true;
                 }
             }
-            this.commitWorkspace(false); committedWorkspaceVersion = this.workspaceVersion;
+            this.commitWorkspace(); committedWorkspaceVersion = this.workspaceVersion;
             if (record || action === 'delete') {
                 const [projection, cleanup] = await Promise.allSettled([
                     this.present(() => {}), this.lsp.closeDocument(record?.observed.path ?? file),
                 ]);
-                if (projection.status === 'rejected') warnings.push(syncWarning);
-                if (cleanup.status === 'rejected') throw cleanup.reason;
+                if (projection.status === 'rejected') warnings.push(diskProjectionWarning);
+                if (cleanup.status === 'rejected') {
+                    if (/CLEANUP|CLOSE_UNCERTAIN/.test(cleanup.reason?.code ?? '')) this.cleanupFailed = true;
+                    warnings.push('LSP_DOCUMENT_CLOSE_FAILED');
+                }
             }
             if (observed && this.live) {
                 try { await this.history.add(observed.root, observed.path); }
@@ -398,33 +443,17 @@ export class IDESession {
             }
         } catch (error: any) {
             if (/CLEANUP|CLOSE_UNCERTAIN/.test(error?.code ?? '')) this.cleanupFailed = true;
-            if (viewOpened === false && (error?.code === 'OBSERVATION_CAPACITY' || error?.code === 'IDE_FILE_CAPACITY')) {
+            if (viewOpened === false && (error?.code === 'SNAPSHOT_CAPACITY' || error?.code === 'IDE_FILE_CAPACITY')) {
                 warnings.push('File created. Close an open View before opening this file.');
-            } else if (!warnings.includes(syncWarning)) warnings.push(syncWarning);
+            }
+            if (!warnings.includes(diskProjectionWarning)) warnings.push(diskProjectionWarning);
         }
         return { result: success({ action, filePath: file, diskCommitted: true,
             ...(viewOpened === undefined ? {} : { viewOpened }), warnings }), committedWorkspaceVersion };
     }
-    private async execute(name: string, args: Readonly<Record<string, any>>, target: string): Promise<ToolResult> {
-        if (target !== 'workspace') return this.executeView(name, args, target);
-        if (['edit_file', 'delete_file', 'rename_file'].includes(name) || name === 'write_file' && this.files.has(textPath(args.filePath))) {
-            const file = textPath(name === 'rename_file' ? args.oldPath : args.filePath), { record, guard } = this.fileGuard(file);
-            if (name === 'delete_file') return (await this.finishDisk(record, file, undefined, guard, 'delete', await deleteObservedFile(record.observed, guard))).result;
-            if (name === 'rename_file') {
-                const destination = textPath(args.newPath), root = this.rootFor(destination);
-                const current = () => { guard(); requireIDE(this.roots.includes(root), 'WORKSPACE_REMOVED'); };
-                const effect = await renameObservedFile(record.observed, destination, current, root.path, root.identity);
-                return (await this.finishDisk(record, destination, record.observed.content, current, 'rename', effect)).result;
-            }
-            let next: string;
-            try { next = name === 'edit_file' ? applyEditReplacement(record.observed.content, args.oldString, args.newString, args.replaceAll ?? false) : args.content; }
-            catch { throw new IDEError('IDE_EDIT_NOT_MATCHED'); }
-            requireIDE(typeof next === 'string', 'IDE_CONTENT_INVALID');
-            const effect = await replaceObservedFile(record.observed, next, guard);
-            return (await this.finishDisk(record, file, next, guard, 'write', effect)).result;
-        }
+    private async execute(name: string, args: Readonly<Record<string, any>>, observedFiles: readonly LoadedFileTarget[]): Promise<ToolResult> {
         const guard = this.workspaceGuard();
-        if (name === 'create_file' || name === 'write_file') {
+        if (name === 'create_file') {
             const file = textPath(args.filePath), root = this.rootFor(file);
             requireIDE(typeof args.content === 'string', 'IDE_CONTENT_INVALID');
             const effect = await createFileWithParents(root.path, root.identity, file, args.content, guard);
@@ -438,7 +467,7 @@ export class IDESession {
             for (const file of [...new Set(files)]) { const observed = await this.observe(file, guard); records.push(this.record(observed, offset, limit, this.files.get(file))); }
             guard(); const opened = records.filter(record => !this.files.has(record.observed.path)).length;
             await this.openRecords(records, guard);
-            this.commitWorkspace(false);
+            this.commitWorkspace();
             for (const record of records) {
                 try { await this.history.add(record.observed.root, record.observed.path); }
                 catch { this.warn('HISTORY_UPDATE_FAILED'); this.publish(); }
@@ -447,9 +476,7 @@ export class IDESession {
         }
         if (name === 'multi_close_file') {
             const files = list(args.filePaths), closing = [...new Set(files)].filter(file => this.files.has(file)); guard();
-            for (const file of closing) this.files.delete(file); this.commitWorkspace();
-            const cleanup = await Promise.allSettled(closing.map(file => this.lsp.closeDocument(file)));
-            return success({ closed: closing.length, unchanged: files.length - closing.length, warnings: cleanup.some(result => result.status === 'rejected') ? ['LSP_DOCUMENT_CLOSE_FAILED'] : [] });
+            return success({ ...await this.closeFiles(closing), unchanged: files.length - closing.length });
         }
         if (name.startsWith('search_files_by_')) {
             requireIDE(typeof args.pattern === 'string' && args.pattern.length > 0 && (!('include' in args) || typeof args.include === 'string' && args.include.length > 0), 'SEARCH_PATTERN_INVALID');
@@ -469,9 +496,9 @@ export class IDESession {
             this.draw({ search });
             this.search = search;
             this.searchSequence = incarnation;
-            guard(); this.commitWorkspace(false); return success(result);
+            guard(); this.commitWorkspace(); return success(result);
         }
-        if (name === 'batch_edit') return this.batch(args.edits, guard);
+        if (name === 'batch_edit') return this.batch(args.edits, observedFiles, guard);
         if (name === 'add_folder_to_workspace') {
             const requested = textPath(args.folderPath), root = await this.root(requested); guard();
             const existing = this.roots.some(item => item.path === root.path);
@@ -487,23 +514,36 @@ export class IDESession {
             this.draw({ roots, unavailableRoots: unavailable, trees: tree, warnings });
             this.roots = roots; this.unavailableRoots = unavailable; this.expanded = expanded;
             this.trees = tree; this.warnings = warnings;
-            guard(); this.lsp.setRoots(roots); this.commitWorkspace(false); return success({ added: existing ? 0 : 1, ...(restored ? { restored } : {}) });
+            guard(); this.lsp.setRoots(roots); this.commitWorkspace(); return success({ added: existing ? 0 : 1, ...(restored ? { restored } : {}) });
         }
         if (name === 'remove_folder_from_workspace') {
             const folder = textPath(args.folderPath), root = this.roots.find(root => root.path === folder);
             if (!root && !this.unavailableRoots.includes(folder)) return success({ removed: 0, unchanged: 1 });
-            guard(); this.setUnavailableRoots(this.unavailableRoots.filter(item => item !== folder));
-            if (!root) { this.commitWorkspace(); return success({ removed: 1, closedFiles: 0, warnings: [...this.warnings] }); }
-            this.roots = this.roots.filter(item => item !== root);
+            const unavailableRoots = this.unavailableRoots.filter(item => item !== folder);
+            const warnings = this.unavailableWarnings(unavailableRoots);
+            if (!root) {
+                guard();
+                this.draw({ unavailableRoots, warnings });
+                this.unavailableRoots = unavailableRoots; this.warnings = warnings;
+                this.commitWorkspace(); return success({ removed: 1, closedFiles: 0, warnings: [...warnings] });
+            }
+            const roots = this.roots.filter(item => item !== root);
+            const closed = [...this.files.keys()].filter(file => inside(folder, file) && !roots.some(item => inside(item.path, file)));
+            const files = new Map(this.files);
+            for (const file of closed) files.delete(file);
+            const trees = new Map(this.trees);
+            trees.delete(folder);
+            guard();
+            this.draw({ roots, files, trees, unavailableRoots, warnings });
+            this.roots = roots; this.files = files; this.trees = trees; this.unavailableRoots = unavailableRoots; this.warnings = warnings;
             this.expanded = this.expanded.filter(directory => !inside(folder, directory));
-            const closed = [...this.files.keys()].filter(file => inside(folder, file) && !this.roots.some(item => inside(item.path, file)));
-            for (const file of closed) this.files.delete(file);
             const retiring = this.lsp.removeRoot(folder); this.commitWorkspace();
             try { await retiring; } catch { this.warn('LSP_ROOT_CLEANUP_FAILED'); }
             if (!this.live) return success({ removed: 1, closedFiles: closed.length, warnings: ['IDE_STOPPED_AFTER_COMMIT'] });
             try {
                 const version = this.workspaceVersion, tree = await this.readTree(this.roots, this.expanded, () => { this.current(); requireIDE(this.workspaceVersion === version, 'IDE_WORKSPACE_STALE'); });
-                this.trees = tree; this.publish();
+                this.draw({ trees: tree });
+                this.trees = tree;
             } catch (error: any) { if (/CLEANUP|CLOSE_UNCERTAIN/.test(error?.code ?? '')) this.cleanupFailed = true; this.warn('WORKSPACE_TREE_REFRESH_FAILED'); }
             return success({ removed: 1, closedFiles: closed.length, warnings: [...this.warnings] });
         }
@@ -517,15 +557,19 @@ export class IDESession {
             requireIDE(expanded.length <= 512, 'IDE_DIRECTORY_CAPACITY');
             const tree = await this.readTree(this.roots, expanded, guard); guard();
             const changed = new Set([...this.expanded.filter(value => !expanded.includes(value)), ...expanded.filter(value => !this.expanded.includes(value))]).size;
-            this.expanded = expanded; this.trees = tree; this.commitWorkspace(); return success({ changed, unchanged: Math.max(0, directories.length - changed) });
+            this.draw({ trees: tree });
+            this.expanded = expanded; this.trees = tree; this.commitWorkspace();
+            return success({ changed, unchanged: Math.max(0, directories.length - changed) });
         }
         throw new IDEError('IDE_TOOL_UNKNOWN');
     }
-    private async batch(input: unknown, initialGuard: () => void): Promise<ToolResult> {
+    private async batch(input: unknown, observedFiles: readonly LoadedFileTarget[], initialGuard: () => void): Promise<ToolResult> {
         requireIDE(Array.isArray(input) && input.length <= 64, 'IDE_BATCH_INVALID');
+        const observed = new Map(observedFiles.map(file => [file.path, file]));
         const edits = input.map(item => {
             requireIDE(item && typeof item === 'object' && !Array.isArray(item) && Object.keys(item).length === 3 && ['filePath', 'oldString', 'newString'].every(key => typeof item[key] === 'string'), 'IDE_BATCH_INVALID');
-            const file = textPath(item.filePath), record = this.files.get(file); requireIDE(record, 'IDE_FILE_NOT_LOADED');
+            const file = textPath(item.filePath), target = observed.get(file); requireIDE(target, 'IDE_FILE_NOT_LOADED');
+            const { record } = this.fileGuard(target);
             return { file, oldString: item.oldString, newString: item.newString, record };
         });
         initialGuard();
@@ -533,8 +577,9 @@ export class IDESession {
         let workspaceVersion = this.workspaceVersion;
         for (const [index, edit] of edits.entries()) {
             const record = known.get(edit.file)!;
-            const guard = () => { this.current(); requireIDE(this.workspaceVersion === workspaceVersion && this.files.get(edit.file) === record, 'IDE_BATCH_STALE'); };
             try {
+                const loadedGuard = this.fileGuard(loadedFileTarget(record)).guard;
+                const guard = () => { requireIDE(this.workspaceVersion === workspaceVersion, 'IDE_BATCH_STALE'); loadedGuard(); };
                 guard(); const content = applyEditReplacement(record.observed.content, edit.oldString, edit.newString, false);
                 const effect = await replaceObservedFile(record.observed, content, guard);
                 const update = await this.finishDisk(record, edit.file, content, guard, 'write', effect);
@@ -550,28 +595,28 @@ export class IDESession {
                 return fail(new IDEError(issue.code, issue.effects, { results }));
             }
         }
-        this.lastBatch = boundedJSON(results); this.publish(); return success({ results });
+        this.lastBatch = boundedJSON(results);
+        if (this.publish()) return success({ results });
+        return results.length ? success({ results, warnings: [diskProjectionWarning] }) : fail(new IDEError('IDE_PROJECTION_FAILED'));
     }
-    private async executeView(name: string, args: Readonly<Record<string, any>>, target: string): Promise<ToolResult> {
-        if (target === 'search') {
-            const current = this.search; requireIDE(current && name === 'close_search_view', 'IDE_SEARCH_STALE');
-            this.current(); this.search = null; this.commitWorkspace(); return success({ closed: 1 });
+    private async executeFile(name: string, args: Readonly<Record<string, any>>, target: LoadedFileTarget): Promise<ToolResult> {
+        const { record, guard } = this.fileGuard(target);
+        const file = target.path;
+        if (name === 'delete_file') return (await this.finishDisk(record, file, undefined, guard, 'delete', await deleteObservedFile(record.observed, guard))).result;
+        if (name === 'rename_file') {
+            const destination = textPath(args.newPath), root = this.rootFor(destination);
+            const current = () => { guard(); requireIDE(this.roots.includes(root), 'WORKSPACE_REMOVED'); };
+            const effect = await renameObservedFile(record.observed, destination, current, root.path, root.identity);
+            return (await this.finishDisk(record, destination, record.observed.content, current, 'rename', effect)).result;
         }
-        const record = [...this.files.values()].find(file => file.key === target); requireIDE(record, 'IDE_FILE_VIEW_CLOSED');
-        const guard = () => { this.current(); requireIDE(this.files.get(record.observed.path) === record, 'IDE_FILE_VIEW_STALE'); };
-        guard();
-        if (['write_file', 'edit_file', 'delete_file', 'rename_file'].includes(name)) {
-            // A supplied business path must agree with the captured View binding.
-            const param = name === 'rename_file' ? 'oldPath' : 'filePath';
-            if (Object.prototype.hasOwnProperty.call(args, param)) requireIDE(textPath(args[param]) === record.observed.path, 'IDE_WRONG_FILE');
-            return this.execute(name, { ...args, filePath: record.observed.path, oldPath: record.observed.path }, 'workspace');
+        if (name === 'write_file' || name === 'edit_file') {
+            let next: string;
+            try { next = name === 'edit_file' ? applyEditReplacement(record.observed.content, args.oldString, args.newString, args.replaceAll ?? false) : args.content; }
+            catch { throw new IDEError('IDE_EDIT_NOT_MATCHED'); }
+            requireIDE(typeof next === 'string', 'IDE_CONTENT_INVALID');
+            const effect = await replaceObservedFile(record.observed, next, guard);
+            return (await this.finishDisk(record, file, next, guard, 'write', effect)).result;
         }
-        if (name === 'close_file_detail') {
-            this.files.delete(record.observed.path); this.commitWorkspace();
-            try { await this.lsp.closeDocument(record.observed.path); return success({ closed: 1 }); }
-            catch { return success({ closed: 1, warnings: ['LSP_DOCUMENT_CLOSE_FAILED'] }); }
-        }
-        requireIDE(textPath(args.file_path) === record.observed.path, 'IDE_WRONG_FILE');
         const kind = ({ lsp_hover: 'hover', lsp_goto_definition: 'definition', lsp_find_references: 'references', lsp_get_diagnostics: 'diagnostics', lsp_document_symbol: 'symbols', lsp_incoming_calls: 'incoming', lsp_outgoing_calls: 'outgoing' } as Record<string, LSPQuery>)[name];
         requireIDE(kind, 'IDE_TOOL_UNKNOWN');
         let result: any;
@@ -585,10 +630,16 @@ export class IDESession {
             try { diagnostics = transitionLoadedDiagnostics(record.diagnostics, record.observed.path, 'success', result.value); }
             catch { throw new IDEError('LSP_DIAGNOSTICS_INVALID'); }
         }
+        const files = new Map(this.files);
+        files.set(file, { ...record, panels, diagnostics });
+        this.draw({ files });
         record.panels = panels; record.diagnostics = diagnostics;
-        this.publish(); return success(result);
+        return success(result);
     }
-    stop(): void { this.live = false; this.lsp.stop(); this.searchWorker.stop(); this.history.stop(); }
+    stop(): void {
+        if (!this.live) return;
+        this.live = false; this.lsp.stop(); this.searchWorker.stop(); this.history.stop();
+    }
     close(): Promise<void> {
         if (this.completion) return this.completion; this.stop();
         this.completion = (async () => {

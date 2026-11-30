@@ -3,14 +3,15 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { Worker } from 'node:worker_threads';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const factsFile = process.argv[2];
 const facts = { profile: 'scoped-ide-view-type-parameters-v1', startedAt: new Date().toISOString(), cases: [], calls: [], cleanup: [], passed: false };
 const working = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'aotui-full-ide-')));
 const consumer = process.env.AOTUI_IDE_CONSUMER ?? path.join(working, 'consumer'), modules = path.join(consumer, 'node_modules');
 const apps = [];
-let Host, connectNodeWorker, createTurnCoordinator, defaultProjectionLimits, entry, sequence = 0;
+const threads = createRequire(import.meta.url)('node:worker_threads');
+let createRuntime, nodeWorkerBackend, entry, sequence = 0;
 async function setup() {
     if (!process.env.AOTUI_IDE_CONSUMER) {
     await fs.mkdir(path.join(modules, '@aotui'), { recursive: true });
@@ -31,9 +32,10 @@ async function setup() {
         }
     }
     }
-    Host = (await import(pathToFileURL(path.join(modules, '@aotui/runtime/dist/engine/app/worker-host.js')))).AppWorkerHost;
-    ({ connectNodeWorker } = await import(pathToFileURL(path.join(modules, '@aotui/runtime/dist/adapters/node-worker-transport.js'))));
-    ({ DEFAULT_PROJECTION_LIMITS: defaultProjectionLimits } = await import(pathToFileURL(path.join(modules, '@aotui/core/dist/index.js'))));
+    const runtime = pathToFileURL(path.join(modules, '@aotui/runtime/package.json'));
+    const { exports } = JSON.parse(await fs.readFile(runtime, 'utf8'));
+    ({ createRuntime } = await import(new URL(exports['.'].import, runtime).href));
+    ({ nodeWorkerBackend } = await import(new URL('./dist/adapters/node-worker-transport.js', runtime).href));
     const idePackage = path.join(modules, '@agentina/aotui-ide');
     const ideManifest = JSON.parse(await fs.readFile(path.join(idePackage, 'package.json'), 'utf8'));
     const packageMain = ideManifest.main;
@@ -48,15 +50,7 @@ async function setup() {
     }
     entry = pathToFileURL(await fs.realpath(ideMainPath)).href;
     const ideModule = await import(entry);
-    const coreManifest = pathToFileURL(path.join(modules, '@aotui/core/package.json'));
-    const { exports: coreExports } = JSON.parse(await fs.readFile(coreManifest, 'utf8'));
-    const { isTUIAppFactory, hasViewTypeToolAuthoringProtocol } = await import(new URL(coreExports['.'].import, coreManifest).href);
-    ({ createTurnCoordinator } = await import(new URL(coreExports['./host'].import, coreManifest).href));
-    const factory = ideModule.default;
-    if (!isTUIAppFactory(factory) || !hasViewTypeToolAuthoringProtocol(factory) ||
-        Object.hasOwn(ideModule, 'ideEntryForRoute')) {
-        throw new Error('IDE package main must default-export the managed TUIAppFactory');
-    }
+    assert.ok(ideModule.default && !Object.hasOwn(ideModule, 'ideEntryForRoute'), 'IDE package exposes its managed App');
 }
 async function eventually(read, label, ms = 15000) {
     const end = Date.now() + ms;
@@ -67,91 +61,130 @@ async function eventually(read, label, ms = 15000) {
     }
 }
 function eventuallyProjected(x, read, label) {
-    const client = scope(x);
     return eventually(async () => {
-        await client.preview();
+        const sampled = await scope(x).observe();
+        if (sampled.status === 'rejected') return false;
+        assert.deepEqual(sampled.snapshot.release(), []);
         return read();
     }, label);
 }
-const snapshot = x => x.host.snapshotReceiver?.core.store.readLatest(x.id)?.snapshot;
-const toolNames = x => Object.values(snapshot(x)?.tools ?? {}).map(tool => tool.name);
-const viewText = (x, id) => snapshot(x)?.views.find(view => view.id === id)?.content.value ?? '';
-function fileView(x, file) { return snapshot(x)?.views.find(view => view.type === 'FileDetail' && view.content.value.includes(file)); }
+const snapshot = x => x.latest;
+const toolNames = x => (snapshot(x)?.tools ?? []).map(tool => tool.name);
+const viewText = (x, id) => snapshot(x)?.views.find(view => view.id === id)?.body ?? '';
+function fileView(x, file) { return snapshot(x)?.views.find(view => view.type === 'FileDetail' && view.body.includes(file)); }
+function selection(snapshot) {
+    return { snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+        refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })),
+        closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id) };
+}
+
+// Fault fixtures customize the actual Worker and inspect its physical exit.
+// Keep the packaged Node transport responsible for wire validation and channel drain.
+function trackedBackend(x, options) {
+    return { start(launch, emit) {
+        const Worker = threads.Worker;
+        threads.Worker = class FixtureWorker extends Worker {
+            constructor(script, boot) {
+                const fixture = options.worker;
+                super(fixture?.script ?? process.env.AOTUI_IDE_WORKER_SCRIPT ?? script,
+                    { ...boot, ...fixture?.options, stdout: true, stderr: true,
+                        workerData: { ...fixture?.options?.workerData, ...boot.workerData } });
+                x.worker = this;
+                for (const stream of [this.stdout, this.stderr]) stream.on('data', buffer => {
+                    x.logs.push(String(buffer));
+                    if (x.logs.length > 30) x.logs.shift();
+                });
+                x.exited = new Promise(resolve => this.once('exit', resolve));
+                fixture?.started?.(this);
+            }
+        };
+        syncBuiltinESMExports();
+        try { return nodeWorkerBackend.start(launch, emit); }
+        finally { threads.Worker = Worker; syncBuiltinESMExports(); }
+    } };
+}
 async function start(root, id, options = {}) {
     const data = options.data ?? path.join(working, id, 'data'); await fs.mkdir(data, { recursive: true });
-    const worker = options.worker ?? new Worker(process.env.AOTUI_IDE_WORKER_SCRIPT ?? path.join(modules, '@aotui/runtime/dist/worker-runtime/index.js'), { stdout: true, stderr: true });
-    const logs = [], messages = [];
-    worker.stdout?.on('data', buffer => { logs.push(String(buffer)); if (logs.length > 30) logs.shift(); });
-    worker.stderr?.on('data', buffer => { logs.push(String(buffer)); if (logs.length > 30) logs.shift(); });
-    worker.on('message', message => { if (message.type !== 'SNAPSHOT_PREPARED') messages.push(message.type); });
-    const appId = id.replaceAll('-', '_');
-    const host = new Host({ appId, desktopId: 'test', appModulePath: entry, toolsEnabled: true, projectionLimits: defaultProjectionLimits,
-        runtimeConfig: { worker: { timeoutMs: 45000, maxWorkers: 1 } },
+    const x = { id, logs: [], data, closed: false, updates: 0 }; apps.push(x);
+    x.runtime = createRuntime({ worker: { timeoutMs: options.timeoutMs ?? 45_000, maxWorkers: 1 },
+        executionBackends: { fixture: trackedBackend(x, options) } });
+    x.desktop = await x.runtime.createDesktop();
+    x.desktop.output.subscribe(signal => {
+        if (signal.reason === 'view_updated' || signal.reason === 'projection_recovered') x.updates++;
+    });
+    x.desktop.registerApp({ installationId: id, name: 'system_ide', modulePath: entry, backend: 'fixture',
         config: { projectPath: root, ideSessionKey: options.sessionKey ?? id,
             ideHistoryPath: options.historyPath ?? path.join(working, 'history', id + '.json'),
             enableDiagnosticsRead: options.slices !== false, enableWorkspaceCreate: options.slices !== false, AOTUI_DATA_DIR: data },
     });
-    host.startExecution = emit => connectNodeWorker(worker, host.executionOptions, emit, host.acceptFrame, host.kindOf, host.name);
-    const x = { id: appId, host, worker, logs, messages, data, turns: createTurnCoordinator(), closed: false }; apps.push(x);
-    await host.start(); await host.open();
+    x.app = await x.desktop.openApp(id);
     try { await eventuallyProjected(x, () => toolNames(x).includes('multi_open_file'), id + ' ready'); }
-    catch (error) { console.error('APP DEBUG', logs, await host.preview()); throw error; }
+    catch (error) { console.error('APP DEBUG', x.logs, await x.app.preview()); throw error; }
     return x;
 }
 function scope(x) {
-    const opened = x.host.getAppInteraction();
-    assert.equal(opened.status, 'ready', JSON.stringify(opened));
     return {
-        preview: () => x.host.preview(),
-        prepare: () => x.host.prepareObservation(client =>
-            x.turns.prepareObservation(client, () => x.host.getAppInteraction().status === 'ready')),
-        adopt(candidate) {
-            const result = x.turns.adoptTurn({ apps: [{ candidate }] });
-            if (result.status !== 'adopted') {
-                candidate.discard();
-                throw Error(JSON.stringify(result.issue));
-            }
-            return result.turn;
+        preview: () => x.app.preview(),
+        async observe() {
+            const result = await x.app.observe();
+            if (result.status === 'observed') x.latest = result.snapshot;
+            return result;
         },
+        adopt(sampled) { return adopt(x.desktop, sampled); },
     };
 }
-async function invoke(x, name, args, { view = 'workspace', status = 'succeeded', changes = true, observation, turn } = {}) {
+function adopt(desktop, sampled) {
+    try {
+        const result = desktop.adoptTurn({ apps: [selection(sampled)] });
+        assert.equal(result.status, 'adopted', JSON.stringify(result.issue));
+        assert.deepEqual(result.cleanupIssues, []);
+        return result.turn;
+    } finally { assert.deepEqual(sampled.release(), []); }
+}
+async function invoke(x, name, args, { view = 'workspace', status = 'succeeded', changes = true, sampled, turn } = {}) {
     const ownsTurn = !turn;
     if (ownsTurn) {
-        const client = scope(x), prepared = await client.prepare();
-        assert.equal(prepared.status, 'prepared', JSON.stringify(prepared.issue));
-        observation = prepared.candidate.observation;
-        turn = client.adopt(prepared.candidate);
+        const client = scope(x), observed = await client.observe();
+        assert.equal(observed.status, 'observed', JSON.stringify(observed.issue));
+        sampled = observed.snapshot;
+        turn = client.adopt(sampled);
     }
     try {
-        const receiver = observation.views.find(page => page.id === view);
-        const tool = observation.tools.find(tool => tool.name === name && tool.viewType === receiver?.type &&
-            (!tool.eligibleViewIds || tool.eligibleViewIds.includes(view)));
-        assert.ok(tool, 'Tool ' + name + ' is available on ' + view);
-        const beforeRevision = snapshot(x).revision, started = performance.now();
-        const reply = await turn.invoke(x.id, { invocationId: 'ide-' + ++sequence, observationId: observation.observationId, toolId: tool.id,
-            ...(tool.multiplicity === 'multiple' ? { viewId: view } : {}), input: args });
-        assert.equal(reply.kind, 'receipt', name + ': ' + JSON.stringify(reply));
-        const outcome = reply.receipt.outcome;
-        facts.calls.push({ name, view, status: outcome.status, elapsedMs: performance.now() - started, outcome });
-        assert.equal(outcome.status, status, name + ': ' + JSON.stringify(outcome));
-        // Callers disable this for tool calls whose displayed state is unchanged.
-        // A Tool receipt completes its handler; rendering may publish afterwards.
+        const receiver = sampled.views.find(page => page.id === view);
+        const tool = sampled.tools.find(tool => tool.name === name && receiver?.toolIds.includes(tool.id));
+        assert.ok(name === 'closeView' ? receiver?.canClose : tool, name + ' is available on ' + view);
+        const before = x.updates, started = performance.now();
+        const identity = { appId: sampled.appId, invocationId: 'ide-' + ++sequence };
+        const reply = await turn.invoke(name === 'closeView' ? { ...identity, kind: 'closeView', viewId: view } :
+            { ...identity, kind: 'tool', toolId: tool.id, ...(tool.multiplicity === 'multiple' ? { viewId: view } : {}), input: args });
+        const outcome = reply.status === 'completed' ? reply.result.success ? 'succeeded' : 'failed' : reply.status;
+        facts.calls.push({ name, view, status: outcome, elapsedMs: performance.now() - started, reply });
+        assert.equal(outcome, status, name + ': ' + JSON.stringify(reply));
         if (changes && status === 'succeeded')
-            await eventuallyProjected(x, () => snapshot(x).revision > beforeRevision, name + ' published snapshot');
-        return outcome;
+            await eventuallyProjected(x, () => x.updates > before, name + ' published snapshot');
+        return reply;
     } finally { if (ownsTurn) turn.release(); }
 }
 async function close(x) {
-    await x.host.close();
-    const report = await x.host.waitForResourceRelease(); facts.cleanup.push({ id: x.id, report });
-    if (report.appCleanup?.support === 'managed') assert.deepEqual([report.appCleanup.report.state, report.appCleanup.report.issues], ['completed', []]);
+    const report = await x.app.beginClose().completion;
+    facts.cleanup.push({ id: x.id, report });
+    assert.equal(report.ok, true, JSON.stringify(report));
+    assert.deepEqual(report.appCleanup.map(cleanup => cleanup.status), ['completed']);
     assert.equal(report.resourcesReleased, true);
-    assert.equal(report.worker, 'exited');
     assert.equal(x.worker.threadId, -1);
+    await finish(x);
+    return report;
+}
+async function finish(x) {
+    let report = await x.runtime.beginClose().completion;
+    if (!report.resourcesReleased) {
+        if (x.worker?.threadId > 0) await x.worker.terminate();
+        report = await x.runtime.beginClose().completion;
+    }
+    assert.equal(report.resourcesReleased, true, JSON.stringify(report));
     x.closed = true;
     return report;
 }
 async function runCase(name, run) { const started = performance.now(); await run(); facts.cases.push({ name, elapsedMs: performance.now() - started, passed: true }); console.log('PASS', name); }
 await setup();
-export { repo, factsFile, facts, working, consumer, modules, apps, start, scope, snapshot, toolNames, viewText, fileView, invoke, close, eventuallyProjected, runCase };
+export { repo, factsFile, facts, working, consumer, modules, apps, start, scope, adopt, snapshot, toolNames, viewText, fileView, invoke, close, finish, eventuallyProjected, runCase };

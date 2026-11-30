@@ -1,146 +1,408 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createApp, createView } from '@aotui/sdk';
-import { WorkspaceType, FileDetailType, SearchResultType, WorkspaceCreateType } from '../dist/tui/ide-tool-contracts.js';
+import { SnapshotDataError } from '../../../core/dist/index.js';
+import { createAppInteraction, createSnapshotCore, createTurnCoordinator } from '../../../core/dist/host.js';
+import * as producer from '../../../core/dist/producer.js';
+import { bindAuthor } from '../../../sdk/tests/fixtures/static-tool-cases.mjs';
+import ide from '../dist/index.js';
+import { IDESession, loadedFileTarget } from '../dist/core/ide-session.js';
+import { ScopedLSP } from '../dist/core/scoped-lsp.js';
+import { defineIDEToolViews } from '../dist/tui/ide-tool-contracts.js';
 
-async function prepareTools(type, viewId, context) {
-  let bindings;
-  const factory = createApp({
-    app_name: 'ide_tool_fixture',
-    viewTypes: [type],
-    initialize({ publish }) {
-      publish(() => [createView(type, { ...(type.multiplicity === 'single' ? { id: viewId } : { idPrefix: viewId }), region: 'dynamic' }).frame({body:'',context})]);
-    },
-  });
-  await factory.initialize({
-    appLifecycle: { protocol: factory.appLifecycleSupport, register() {} },
-    defineViewTypes() {},
-    signal: new AbortController().signal,
-    publishFrame(build) {
-      bindings = build().views[0].bindings;
-      return { ok: true, epoch: 1, viewId: () => viewId };
-    },
-  });
-  return Object.fromEntries(bindings.map(binding => [binding.name, binding]));
+async function fixture(t, factory = ide, launchConfig = {}) {
+    const working = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'aotui-ide-author-')));
+    const projectPath = path.join(working, 'project');
+    await fs.mkdir(projectPath);
+    const identity = { appId: 'ide_author_test', instanceId: 'run' };
+    const run = bindAuthor(producer, {
+        ...identity,
+        launchConfig: { AOTUI_DATA_DIR: path.join(working, 'data'), projectPath, enableWorkspaceCreate: true, ...launchConfig },
+    });
+    const { controller, context, projection, registry: pages } = run;
+    const samples = [];
+    const registrations = [];
+    const result = {
+        identity, projectPath, controller, projection, pages, registrations, rejectPublication: false,
+        initialize: () => factory.initialize({
+            ...context,
+            appLifecycle: { ...context.appLifecycle, register(callbacks) {
+                registrations.push(callbacks);
+                context.appLifecycle.register(callbacks);
+            } },
+            publishFrame: build => context.publishFrame(() => {
+                const frame = build();
+                if (result.rejectPublication) throw new SnapshotDataError('SNAPSHOT_CAPACITY', '$.views', 'Fixture frame limit');
+                return frame;
+            }),
+        }),
+        async ready() {
+            for (let attempt = 0; attempt < 500; attempt++) {
+                const publication = projection.nextPublication();
+                if (publication.draft && Object.values(publication.draft.tools).some(tool => tool.name === 'multi_open_file')) return;
+                await delay(10);
+            }
+            assert.fail('IDE did not reach a published ready state');
+        },
+        sample() {
+            const publication = projection.nextPublication();
+            assert.ok(publication.draft, JSON.stringify(publication.failure));
+            const { views, tools } = publication.draft;
+            const table = pages.retainExecution();
+            samples.push(table);
+            return {
+                views, tools: Object.values(tools),
+                invoke(name, input, viewId = 'workspace') {
+                    const view = views.find(page => page.id === viewId);
+                    const tool = Object.values(tools).find(tool => tool.name === name && view?.toolIds.includes(tool.id));
+                    assert.ok(view && tool, `${name} is available on ${viewId}`);
+                    return table.invokeTypeTool(tool, { viewId, viewInstanceId: view.viewInstanceId }, input);
+                },
+                close(viewId) {
+                    const view = views.find(page => page.id === viewId);
+                    assert.equal(view?.canClose, true);
+                    return table.closeView(viewId, view.viewInstanceId);
+                },
+            };
+        },
+    };
+    t.after(async () => {
+        for (const sample of samples) sample.release();
+        try { await run.close(); }
+        finally { await fs.rm(working, { recursive: true, force: true }); }
+    });
+    return result;
 }
 
-const prepareFileTools = (owner, path, viewId, diagnostics = true) =>
-  prepareTools(FileDetailType, viewId, { owner, file: { observed: { path }, key: 'slot:' + path }, diagnostics });
-
-async function main() {
-  let createResult = { success: true, data: { filePath: '/work/new.txt' } };
-  let hoverValue = { contents: 'secret LSP payload' };
-  const createCalls = [];
-  const loadedViews = new Map([
-    ['/work/open.ts', 'fd_actual_17'],
-    ['/work/rename.ts', 'fd_actual_23'],
-  ]);
-  const success = data => ({ success: true, data });
-  const owner = {
-    roots: ['/work'], files: loadedViews, live: true, ready: true,
-    invoke: async (name, args, receiver) => {
-      const path = receiver?.startsWith('slot:') ? receiver.slice('slot:'.length) : undefined;
-      if (name === 'lsp_hover') return success({ documentVersion: 1, value: hoverValue });
-      if (name === 'search_files_by_pattern') return success({ paths: ['/work/a.ts'], total: 1 });
-      if (name === 'search_files_by_content') return success({ paths: ['/work/a.ts'], matches: [{ line: 1, text: 'secret match payload' }] });
-      if (name === 'batch_edit') return success({ results: [{ index: 0, status: 'succeeded', content: 'secret edited content' }] });
-      if (name === 'edit_file') return success({ filePath: path, diskCommitted: true, warnings: [] });
-      if (name === 'delete_file') {
-        loadedViews.delete(path);
-        return success({ filePath: path, diskCommitted: true, warnings: [] });
-      }
-      if (name === 'rename_file') {
-        const viewId = loadedViews.get(path);
-        loadedViews.delete(path);
-        if (viewId) loadedViews.set(args.newPath, viewId);
-        return success({ filePath: args.newPath, diskCommitted: true, warnings: [] });
-      }
-      if (name === 'close_file_detail') {
-        loadedViews.delete(path);
-        return success({ closed: 1 });
-      }
-      return success({});
-    },
-    getLoadedFileViewId: filePath => loadedViews.get(filePath),
-    readLoadedDiagnostics: () => ({ success: true, data: {} }),
-    createWorkspaceFile: async (...args) => { createCalls.push(args); return createResult; },
-  };
-
-  for (const definition of [WorkspaceType, FileDetailType, SearchResultType]) {
-    assert.ok(Object.keys(definition.tools).length > 0);
-  }
-  const bindings = await prepareTools(WorkspaceType, 'workspace', { owner, state: owner });
-  const opened = await prepareFileTools(owner, '/work/open.ts', 'fd_actual_17');
-  const rename = await prepareFileTools(owner, '/work/rename.ts', 'fd_actual_23', false);
-  assert.equal(opened.read_loaded_diagnostics.enabled, true);
-  assert.equal(rename.read_loaded_diagnostics.enabled, false);
-  const batchEdit = WorkspaceType.tools.batch_edit;
-  assert.deepEqual({ ...batchEdit.inputSchema.properties.edits.items }, { type: 'object' },
-    'batch fields stay opaque and are validated by IDESession');
-
-  const expectedReceipt = (name, viewId) => ({
-    success: true,
-    data: {
-      message: `${name} completed. Read the current IDE Views for the updated state.`,
-      view_id: viewId,
-    },
-  });
-
-  const patternResult = await bindings.search_files_by_pattern.execute({ pattern: '**/*.ts' });
-  assert.deepEqual(patternResult, expectedReceipt('search_files_by_pattern', 'search'),
-    'pattern search returns a receipt, not the business result collection');
-  const contentResult = await bindings.search_files_by_content.execute({ pattern: 'secret' });
-  assert.deepEqual(contentResult, expectedReceipt('search_files_by_content', 'search'),
-    'content search results are projected through SearchResult only');
-  const batchResult = await bindings.batch_edit.execute({ edits: [{ oldString: 'x', newString: 'y' }] });
-  assert.deepEqual(batchResult, expectedReceipt('batch_edit', 'workspace'),
-    'batch contents stay in the View and do not leak in the receipt');
-
-  const lspResult = await opened.lsp_hover.execute({ line: 1, character: 1 });
-  assert.deepEqual(lspResult, { success: true, data: {
-    message: 'Hover information available at 1:1. See FileDetail fd_actual_17, hover section.', view_id: 'fd_actual_17',
-  } },
-    'LSP receipt points to the actual FileDetail View and omits its result payload');
-  hoverValue = null;
-  assert.deepEqual(await opened.lsp_hover.execute({ line: 2, character: 1 }), { success: true, data: {
-    message: 'No hover information at 2:1. See FileDetail fd_actual_17, hover section.', view_id: 'fd_actual_17',
-  } });
-  const editResult = await opened.edit_file.execute({ oldString: 'x', newString: 'y' });
-  assert.equal(editResult.data.view_id, 'fd_actual_17', 'edit receipt points to the existing FileDetail View');
-  const writeResult = await opened.write_file.execute({ content: 'updated' });
-  assert.equal(writeResult.data.view_id, 'fd_actual_17', 'write receipt points to the existing FileDetail View');
-  const renameResult = await rename.rename_file.execute({ newPath: '/work/renamed.ts' });
-  assert.equal(renameResult.data.view_id, 'fd_actual_23', 'rename receipt follows the preserved FileDetail View identity');
-  const deleteResult = await opened.delete_file.execute({});
-  assert.equal(deleteResult.data.view_id, 'workspace', 'delete receipt points to Workspace after FileDetail closes');
-  const renamed = await prepareFileTools(owner, '/work/renamed.ts', 'fd_actual_23');
-  const closeResult = await renamed.close_file_detail.execute({});
-  assert.equal(closeResult.data.view_id, 'workspace', 'close receipt points to Workspace after FileDetail closes');
-
-  owner.invoke = async () => success({ filePath: '/work/open.ts', diskCommitted: true, warnings: ['Disk effect completed; view synchronization did not complete'] });
-  const unsyncedResult = await opened.edit_file.execute({ oldString: 'x', newString: 'y' });
-  assert.equal(unsyncedResult.data.view_id, 'workspace', 'a failed projection does not claim the stale FileDetail as current');
-  assert.ok(unsyncedResult.data.warnings.includes('Disk effect completed; view synchronization did not complete'),
-    "the receipt preserves the application's honest synchronization warning");
-
-  const createFile = (await prepareTools(WorkspaceCreateType, 'create_0', { owner, path: '/work' })).create_file_if_absent;
-  const created = await createFile.execute({ relativePath: 'new.txt', content: 'body' });
-  assert.deepEqual(createCalls, [['/work', 'new.txt', 'body']]);
-  assert.deepEqual(created, {
-    success: true,
-    data: {
-      filePath: '/work/new.txt',
-      message: 'create_file_if_absent completed. Read the current IDE Views for the updated state.',
-      view_id: 'workspace',
-    },
-  });
-
-  createResult = {
-    success: false,
-    error: { code: 'RESOURCE_WRITE_FAILED', message: 'Some file bytes were written.' },
-  };
-  const partial = await createFile.execute({ relativePath: 'partial.txt', content: 'body' });
-  assert.deepEqual(partial, createResult, "the Tool must preserve the application's recovery message");
-  console.log('IDE ViewType Tools: receipt, View identity, create, and recovery assertions passed');
+async function completed(terminal) {
+    const response = await terminal;
+    assert.equal(response.status, 'completed', JSON.stringify(response));
+    return response.result;
 }
 
-await main();
+async function call(app, name, input, viewId) {
+    return completed(app.sample().invoke(name, input, viewId));
+}
+
+function fileView(app, file) {
+    const view = app.sample().views.find(page => page.type === 'FileDetail' && page.name === 'File: ' + file);
+    assert.ok(view, 'Expected an open FileDetail');
+    return view;
+}
+
+test('real IDE publishes mutable Root, shared tools and concise receipts', async t => {
+    const app = await fixture(t);
+    const file = path.join(app.projectPath, 'a.txt');
+    const renamed = path.join(app.projectPath, 'renamed.txt');
+    await fs.writeFile(file, 'original');
+    await app.initialize();
+    const root = app.sample().views.find(view => view.id === 'root');
+    assert.equal(root.static ?? false, false);
+    assert.match(root.body, /Restoring the IDE session/);
+    await app.ready();
+    assert.doesNotMatch(app.sample().views.find(view => view.id === 'root').body, /Restoring the IDE session/);
+    assert.equal((await call(app, 'multi_open_file', { filePaths: [file] })).success, true);
+    const view = fileView(app, file);
+    assert.ok(app.sample().tools.some(tool => tool.name === 'read_loaded_diagnostics'));
+    assert.ok(app.sample().tools.some(tool => tool.name === 'multi_close_file'));
+    assert.ok(app.sample().tools.every(tool => !['close_file_detail', 'close_search_view'].includes(tool.name)));
+
+    const pattern = await call(app, 'search_files_by_pattern', { pattern: '*.txt' });
+    assert.deepEqual({ ...pattern.data }, {
+        message: 'search_files_by_pattern completed. Read the current IDE Views for the updated state.', view_id: 'search',
+    });
+    const firstSearch = app.sample();
+    assert.match(firstSearch.views.find(page => page.id === 'search').body, /a\.txt/);
+    const content = await call(app, 'search_files_by_content', { pattern: 'original' });
+    assert.deepEqual({ ...content.data }, {
+        message: 'search_files_by_content completed. Read the current IDE Views for the updated state.', view_id: 'search',
+    });
+    const lateSearchClose = await firstSearch.close('search');
+    assert.equal(lateSearchClose.status, 'rejected');
+    assert.equal(lateSearchClose.issue.code, 'VIEW_INSTANCE_REVOKED');
+    assert.equal((await completed(app.sample().close('search'))).data.view_id, 'workspace');
+    assert.ok(!app.sample().views.some(page => page.id === 'search'));
+
+    let hoverValue = { contents: 'published LSP payload' };
+    t.mock.method(ScopedLSP.prototype, 'query', async () => ({ documentVersion: 1, value: hoverValue }));
+    const hover = await call(app, 'lsp_hover', { line: 1, character: 1 }, view.id);
+    assert.deepEqual({ ...hover.data }, {
+        message: `Hover information available at 1:1. See FileDetail ${view.id}, hover section.`, view_id: view.id,
+    });
+    assert.match(fileView(app, file).body, /published LSP payload/);
+    hoverValue = null;
+    const empty = await call(app, 'lsp_hover', { line: 2, character: 1 }, view.id);
+    assert.match(empty.data.message, /No hover information at 2:1/);
+    assert.equal((await call(app, 'edit_file', { oldString: 'original', newString: 'updated' }, view.id)).data.view_id, view.id);
+    assert.equal((await call(app, 'write_file', { content: 'written' }, view.id)).data.view_id, view.id);
+    const batch = await call(app, 'batch_edit', { edits: [{ filePath: file, oldString: 'written', newString: 'batched' }] });
+    assert.deepEqual({ ...batch.data }, {
+        message: 'batch_edit completed. Read the current IDE Views for the updated state.', view_id: 'workspace',
+    });
+    assert.equal(await fs.readFile(file, 'utf8'), 'batched');
+    assert.equal((await call(app, 'rename_file', { newPath: renamed }, view.id)).data.view_id, view.id);
+    assert.equal(fileView(app, renamed).viewInstanceId, view.viewInstanceId);
+    assert.equal((await call(app, 'delete_file', {}, view.id)).data.view_id, 'workspace');
+
+    const creation = app.sample().views.find(page => page.type === 'WorkspaceCreate');
+    const created = await call(app, 'create_file_if_absent', { relativePath: 'new.txt', content: 'body' }, creation.id);
+    assert.equal(created.success, true);
+    assert.equal(created.data.view_id, 'workspace');
+    assert.equal(await fs.readFile(path.join(app.projectPath, 'new.txt'), 'utf8'), 'body');
+    t.mock.method(IDESession.prototype, 'createWorkspaceFile', async () => ({
+        success: false, error: { code: 'RESOURCE_WRITE_FAILED', message: 'Some file bytes were written.' },
+    }));
+    const partial = await call(app, 'create_file_if_absent', { relativePath: 'partial.txt', content: 'body' }, creation.id);
+    assert.equal(partial.error.message, 'Some file bytes were written.');
+});
+
+test('old FileDetail and Workspace batch calls cannot write a newer file version', async t => {
+    const app = await fixture(t, ide, { enableDiagnosticsRead: false });
+    const file = path.join(app.projectPath, 'versioned.txt');
+    const other = path.join(app.projectPath, 'other.txt');
+    await fs.writeFile(file, 'original');
+    await fs.writeFile(other, 'untouched');
+    await app.initialize();
+    await app.ready();
+    await call(app, 'multi_open_file', { filePaths: [file, other] });
+    const view = fileView(app, file), original = app.sample();
+    assert.ok(!original.tools.some(tool => tool.name === 'read_loaded_diagnostics'));
+    assert.equal(original.tools.filter(tool => tool.name === 'write_file').length, 1);
+    await fs.writeFile(file, 'external');
+    const conflict = await completed(original.invoke('write_file', { content: 'incorrect' }, view.id));
+    assert.equal(conflict.error.code, 'RESOURCE_CONFLICT');
+    assert.equal((await call(app, 'multi_open_file', { filePaths: [file] })).success, true);
+    assert.equal(fileView(app, file).viewInstanceId, view.viewInstanceId);
+    const oldWrite = await completed(original.invoke('write_file', { content: 'incorrect' }, view.id));
+    assert.equal(oldWrite.error.code, 'IDE_FILE_VIEW_STALE');
+    const oldBatch = await completed(original.invoke('batch_edit', { edits: [
+        { filePath: other, oldString: 'untouched', newString: 'incorrect' },
+        { filePath: file, oldString: 'external', newString: 'incorrect' },
+    ] }));
+    assert.equal(oldBatch.error.code, 'IDE_FILE_VIEW_STALE');
+    assert.equal(await fs.readFile(file, 'utf8'), 'external');
+    assert.equal(await fs.readFile(other, 'utf8'), 'untouched');
+    assert.equal((await call(app, 'write_file', { content: 'authorized' }, view.id)).success, true);
+    assert.equal(await fs.readFile(file, 'utf8'), 'authorized');
+    assert.equal((await completed(original.close(view.id))).data.view_id, 'workspace');
+    assert.ok(app.sample().views.every(page => page.id !== view.id));
+    await call(app, 'multi_open_file', { filePaths: [file] });
+    assert.notEqual(fileView(app, file).id, view.id);
+    assert.equal((await original.invoke('write_file', { content: 'incorrect' }, view.id)).issue.code, 'VIEW_INSTANCE_REVOKED');
+});
+
+test('an adopted Workspace bulk close targets the current file at a reopened path', async t => {
+    const app = await fixture(t);
+    const file = path.join(app.projectPath, 'a.txt');
+    const other = path.join(app.projectPath, 'b.txt');
+    await fs.writeFile(file, 'original');
+    await fs.writeFile(other, 'untouched');
+    await app.initialize();
+    await app.ready();
+    assert.equal((await call(app, 'multi_open_file', { filePaths: [file, other] })).success, true);
+
+    const { identity, pages, projection } = app;
+    const core = createSnapshotCore(identity);
+    const turns = createTurnCoordinator();
+    const interaction = createAppInteraction(core.store, {
+        ...identity,
+        policy: {
+            project: ({ source }) => ({ toolIds: Object.keys(source.tools), refs: [],
+                closeViewIds: source.views.filter(view => view.canClose).map(view => view.id) }),
+            authorize: () => true,
+            canReadReceipt: () => true,
+        },
+        execution: { retain({ sourceEpoch }) {
+            assert.equal(projection.token().epoch, sourceEpoch);
+            const table = pages.retainExecution();
+            const execution = { resolve: source => ({ execute({ effectiveInput }) {
+                const { receiver } = source;
+                return source.kind === 'closeView' ? table.closeView(receiver.viewId, receiver.viewInstanceId)
+                    : table.invokeTypeTool(source.tool, receiver, effectiveInput);
+            } }) };
+            return { execution, retainExecution: table.retainExecution, release: table.release };
+        } },
+    });
+    try {
+        assert.equal(projection.publishTo(core.committer, pages.viewTypes()).status, 'published');
+        const observed = await turns.observe(interaction);
+        assert.equal(observed.status, 'observed', JSON.stringify(observed));
+        const { snapshot } = observed;
+        const adopted = turns.adoptTurn({ apps: [{ snapshot, viewIds: snapshot.views.map(view => view.id),
+            toolIds: snapshot.tools.map(tool => tool.id), refs: [],
+            closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id) }] });
+        assert.deepEqual(snapshot.release(), []);
+        assert.equal(adopted.status, 'adopted', JSON.stringify(adopted));
+        const { turn } = adopted;
+        assert.deepEqual(adopted.cleanupIssues, []);
+        const original = snapshot.views.find(view => view.name === 'File: ' + file);
+        const untouched = snapshot.views.find(view => view.name === 'File: ' + other);
+        assert.ok(original && untouched);
+
+        function closeDetail(invocationId) {
+            return turn.invoke({ kind: 'closeView', appId: identity.appId, invocationId, viewId: original.id });
+        }
+        function workspaceTool(name) {
+            const tool = snapshot.tools.find(candidate => candidate.name === name);
+            assert.ok(tool, 'Expected Workspace tool ' + name);
+            return completed(turn.invoke({ kind: 'tool', appId: identity.appId, invocationId: name,
+                toolId: tool.id, input: { filePaths: [file] } }));
+        }
+
+        assert.equal((await completed(closeDetail('close-original'))).data.closed, 1);
+        assert.ok(projection.nextPublication().draft.views.every(view => view.id !== original.id));
+        assert.equal((await workspaceTool('multi_open_file')).data.opened, 1);
+        const reopened = fileView(app, file);
+        assert.notEqual(reopened.id, original.id);
+        assert.notEqual(reopened.viewInstanceId, original.viewInstanceId);
+        assert.equal(projection.publishTo(core.committer).status, 'published');
+        assert.equal(turn.isCurrent, true);
+
+        const rejected = await closeDetail('close-old-opening');
+        assert.equal(rejected.status, 'rejected');
+        assert.equal(rejected.admitted, true);
+        assert.equal(rejected.issue.code, 'VIEW_INSTANCE_REVOKED');
+        assert.equal(fileView(app, file).viewInstanceId, reopened.viewInstanceId);
+
+        const closed = await workspaceTool('multi_close_file');
+        assert.equal(closed.success, true);
+        assert.equal(closed.data.closed, 1);
+        const remaining = app.sample().views.filter(view => view.type === 'FileDetail');
+        assert.deepEqual(remaining.map(view => view.viewInstanceId), [untouched.viewInstanceId]);
+    } finally {
+        assert.deepEqual(turns.close(), []);
+        core.lifecycle.stop();
+        interaction.close();
+        await interaction.whenClosed();
+        assert.equal(core.store.inspect().activeHolds, 0);
+        core.lifecycle.dispose();
+    }
+});
+
+test('removing the observed root revokes file writes until the file is loaded under another authorized root', async t => {
+    const app = await fixture(t);
+    const nested = path.join(app.projectPath, 'nested');
+    const file = path.join(nested, 'a.txt');
+    await fs.mkdir(nested);
+    await fs.writeFile(file, 'original');
+    await app.initialize();
+    await app.ready();
+    assert.equal((await call(app, 'add_folder_to_workspace', { folderPath: nested })).success, true);
+    assert.equal((await call(app, 'multi_open_file', { filePaths: [file] })).success, true);
+    const view = fileView(app, file), original = app.sample();
+    assert.equal((await call(app, 'remove_folder_from_workspace', { folderPath: nested })).success, true);
+    assert.equal(fileView(app, file).viewInstanceId, view.viewInstanceId);
+    const denied = await completed(original.invoke('write_file', { content: 'incorrect' }, view.id));
+    assert.equal(denied.error.code, 'WORKSPACE_REMOVED');
+    assert.equal(await fs.readFile(file, 'utf8'), 'original');
+    assert.equal((await call(app, 'multi_open_file', { filePaths: [file] })).success, true);
+    assert.equal((await call(app, 'write_file', { content: 'reloaded' }, view.id)).success, true);
+    assert.equal(await fs.readFile(file, 'utf8'), 'reloaded');
+});
+
+test('a rejected publication preserves the opening and a completed write keeps its disk receipt', async t => {
+    const app = await fixture(t);
+    const file = path.join(app.projectPath, 'open.txt');
+    const other = path.join(app.projectPath, 'closed.txt');
+    await fs.writeFile(file, 'original');
+    await fs.writeFile(other, 'second');
+    await app.initialize();
+    await app.ready();
+    assert.equal((await call(app, 'multi_open_file', { filePaths: [file] })).success, true);
+    const view = fileView(app, file), original = app.sample();
+    app.rejectPublication = true;
+    const failed = await completed(original.invoke('multi_open_file', { filePaths: [other] }));
+    assert.equal(failed.error.code, 'SNAPSHOT_CAPACITY');
+    assert.equal(failed.data.projectionIssue.path, '$.views');
+    assert.equal(app.projection.nextPublication().failure.issue.code, 'SNAPSHOT_CAPACITY');
+    assert.equal(app.pages.getView(view.id).viewInstanceId, view.viewInstanceId);
+    const failedClose = await completed(original.close(view.id));
+    assert.equal(failedClose.error.code, 'SNAPSHOT_CAPACITY');
+    assert.equal(app.pages.getView(view.id).viewInstanceId, view.viewInstanceId);
+    const written = await completed(original.invoke('write_file', { content: 'committed' }, view.id));
+    assert.equal(written.success, true);
+    assert.equal(written.data.diskCommitted, true);
+    assert.equal(written.data.view_id, 'workspace');
+    assert.ok(written.data.warnings.includes('Disk effect completed; view synchronization did not complete'));
+    assert.equal(await fs.readFile(file, 'utf8'), 'committed');
+    const createdFile = path.join(app.projectPath, 'created.txt');
+    const created = await completed(original.invoke('create_file', { filePath: createdFile, content: 'created' }));
+    assert.equal(created.success, true);
+    assert.equal(created.data.diskCommitted, true);
+    assert.equal(created.data.viewOpened, false);
+    assert.equal(await fs.readFile(createdFile, 'utf8'), 'created');
+    app.rejectPublication = false;
+    const recovered = await completed(original.invoke('multi_open_file', { filePaths: [file] }));
+    assert.equal(recovered.data.reloaded, 1);
+    assert.match(fileView(app, file).body, /committed/);
+    assert.deepEqual(app.sample().views.filter(page => page.type === 'FileDetail').map(page => page.id), [view.id]);
+});
+
+test('a loaded page can close during initialization failure while file tools stay disabled', async t => {
+    let filePath;
+    let historyPath;
+    const factory = createApp({
+        app_name: 'ide_author_test',
+        async initialize(app) {
+            const owner = new IDESession({ sessionKey: 'unready', historyPath, projectPath: app.launchConfig.projectPath }, render);
+            app.registerLifecycle({ close: () => owner.close() });
+            const { FileDetailType } = defineIDEToolViews(owner, true);
+            app.defineViewTypes([FileDetailType]);
+            const view = createView(FileDetailType);
+            function render(next) {
+                const result = app.publish(() => [...(next?.files ?? owner.files).values()].map(file =>
+                    view.frame({ body: file.page, context: { ready: owner.ready, file: loadedFileTarget(file) } })));
+                assert.equal(result.ok, true);
+            }
+            await owner.start();
+            const opened = await owner.invoke('multi_open_file', { filePaths: [filePath] });
+            assert.equal(opened.success, true);
+            await owner.sessionStore.flush();
+            // Simulate a restore error after this page was loaded.
+            owner.ready = false;
+            render();
+        },
+    });
+    const app = await fixture(t, factory);
+    filePath = path.join(app.projectPath, 'open.txt');
+    historyPath = path.join(path.dirname(app.projectPath), 'history.json');
+    await fs.writeFile(filePath, 'loaded');
+    await app.initialize();
+    const observed = app.sample();
+    assert.deepEqual(observed.tools, []);
+    assert.equal((await completed(observed.close(observed.views[0].id))).success, true);
+    assert.deepEqual(app.sample().views, []);
+    const saved = JSON.parse(await fs.readFile(path.join(path.dirname(historyPath), 'session.json'), 'utf8'));
+    assert.deepEqual(saved.activeFiles, [filePath]);
+});
+
+test('standard abort notifies the IDE synchronously and cleanup is registered before first publication', async t => {
+    const stop = t.mock.method(IDESession.prototype, 'stop');
+    const alreadyStopped = await fixture(t);
+    alreadyStopped.controller.abort();
+    await assert.rejects(alreadyStopped.initialize());
+    assert.equal(alreadyStopped.registrations.length, 0);
+
+    const failedStartup = await fixture(t);
+    failedStartup.rejectPublication = true;
+    await assert.rejects(failedStartup.initialize(), { code: 'SNAPSHOT_CAPACITY' });
+    assert.equal(failedStartup.registrations.length, 1);
+    assert.deepEqual(Object.keys(failedStartup.registrations[0]), ['close']);
+    const before = stop.mock.callCount();
+    failedStartup.controller.abort();
+    assert.equal(stop.mock.callCount(), before + 1);
+    assert.equal(stop.mock.calls.at(-1).this.live, false);
+    await failedStartup.registrations[0].close();
+
+    const starting = await fixture(t);
+    await starting.initialize();
+    const startCalls = stop.mock.callCount();
+    starting.controller.abort();
+    assert.equal(stop.mock.callCount(), startCalls + 1);
+    await starting.registrations[0].close();
+    assert.equal(stop.mock.calls.at(-1).this.inspect().pending, 0);
+});

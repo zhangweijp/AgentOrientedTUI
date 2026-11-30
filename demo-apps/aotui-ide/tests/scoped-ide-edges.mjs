@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { IDESession, filePage } from '../dist/core/ide-session.js';
+import { IDESession, filePage, loadedFileTarget } from '../dist/core/ide-session.js';
 import { IDEHistory } from '../dist/core/ide-history.js';
 import { ScopedSearch } from '../dist/core/scoped-search.js';
 import { ScopedLSP } from '../dist/core/scoped-lsp.js';
@@ -32,7 +32,7 @@ async function session(root, options = {}) {
         const orig = owner.sessionStore.read.bind(owner.sessionStore);
         owner.sessionStore.read = () => options.wrapRead(orig);
     }
-    const call = (name, args, view = 'workspace') => owner.invoke(name, args, view);
+    const call = (name, args) => owner.invoke(name, args);
     const close = async () => {
         try { await owner.close(); return { ok: true, unmount: 'completed' }; }
         catch { return { ok: false, unmount: 'failed' }; }
@@ -74,7 +74,7 @@ try {
                 return handle;
             };
             try {
-                const outcome = await x.call('write_file', { filePath: file, content: 'after' });
+                const outcome = await x.owner.invokeFile('write_file', { content: 'after' }, loadedFileTarget(x.owner.files.get(file)));
                 assert.equal(acquired.length, 1); assert.equal(acquired[0].handle.fd === -1, physicallyClosed);
                 facts.stagingClose ??= []; facts.stagingClose.push({ physicallyClosed, outcome, descriptorOpen: acquired[0].handle.fd !== -1 });
                 assert.equal(outcome.success, false); assert.equal(Object.hasOwn(outcome, 'effects'), false); assert.equal(outcome.error.code, 'RESOURCE_CLOSE_UNCERTAIN'); assert.equal(await fs.readFile(file, 'utf8'), 'before');
@@ -130,13 +130,14 @@ try {
     await run('batch prevalidation, partial stop and concurrent workspace commit are exact', async () => {
         const root = await workspace('batch'), file = path.join(root, 'a.ts'); await fs.writeFile(file, 'one');
         const x = await session(root); await x.owner.start(); await x.call('multi_open_file', { filePaths: [file] });
-        const invalid = await x.call('batch_edit', { edits: [{ filePath: file, oldString: 'one', newString: 'two' }, { filePath: file, oldString: 1, newString: 'bad' }] });
+        const batch = edits => x.owner.invoke('batch_edit', { edits }, [...x.owner.files.values()].map(loadedFileTarget));
+        const invalid = await batch([{ filePath: file, oldString: 'one', newString: 'two' }, { filePath: file, oldString: 1, newString: 'bad' }]);
         assert.equal(invalid.success, false); assert.equal(Object.hasOwn(invalid, 'effects'), false); assert.equal(await fs.readFile(file, 'utf8'), 'one');
-        const partial = await x.call('batch_edit', { edits: [{ filePath: file, oldString: 'one', newString: 'two' }, { filePath: file, oldString: 'missing', newString: 'bad' }, { filePath: file, oldString: 'two', newString: 'three' }] });
+        const partial = await batch([{ filePath: file, oldString: 'one', newString: 'two' }, { filePath: file, oldString: 'missing', newString: 'bad' }, { filePath: file, oldString: 'two', newString: 'three' }]);
         assert.equal(partial.success, false); assert.equal(Object.hasOwn(partial, 'effects'), false); assert.equal(await fs.readFile(file, 'utf8'), 'two'); assert.deepEqual(x.owner.lastBatch.map(item => item.status), ['succeeded', 'failed', 'not-run']);
         const entered = gate(), release = gate(), add = x.owner.history.add.bind(x.owner.history);
         x.owner.history.add = async (...args) => { entered.resolve(); await release.promise; return add(...args); };
-        const pending = x.call('batch_edit', { edits: [{ filePath: file, oldString: 'two', newString: 'three' }, { filePath: file, oldString: 'three', newString: 'four' }] });
+        const pending = batch([{ filePath: file, oldString: 'two', newString: 'three' }, { filePath: file, oldString: 'three', newString: 'four' }]);
         await entered.promise; const extra = await workspace('batch-other'); assert.equal((await x.call('add_folder_to_workspace', { folderPath: extra })).success, true);
         release.resolve(); const concurrent = await pending; assert.equal(concurrent.success, false); assert.equal(Object.hasOwn(concurrent, 'effects'), false); assert.equal(await fs.readFile(file, 'utf8'), 'three');
         assert.equal((await x.close()).ok, true);
@@ -156,22 +157,23 @@ try {
     await run('independent language panels coexist while a replaced file rejects a late response', async () => {
         const root = await workspace('language-panels'), file = path.join(root, 'a.ts'); await fs.writeFile(file, 'const x = 1;');
         const x = await session(root); await x.owner.start(); await x.call('multi_open_file', { filePaths: [file] });
-        const record = x.owner.files.get(file), entered = gate(), release = gate();
+        const record = x.owner.files.get(file), target = loadedFileTarget(record), entered = gate(), release = gate();
+        const position = { line: 1, character: 1 };
         try {
             x.owner.lsp.query = async kind => {
                 if (kind === 'hover') { entered.resolve(); await release.promise; }
                 return { documentVersion: 1, value: kind };
             };
-            const hover = x.call('lsp_hover', { file_path: file, line: 1, character: 1 }, record.key);
+            const hover = x.owner.invokeFile('lsp_hover', position, target);
             await entered.promise;
-            assert.equal((await x.call('lsp_goto_definition', { file_path: file, line: 1, character: 1 }, record.key)).success, true);
+            assert.equal((await x.owner.invokeFile('lsp_goto_definition', position, target)).success, true);
             release.resolve(); assert.equal((await hover).success, true);
             assert.deepEqual(Object.keys(record.panels).sort(), ['definition', 'hover']);
 
             const lateEntered = gate(), lateRelease = gate();
             try {
                 x.owner.lsp.query = async () => { lateEntered.resolve(); await lateRelease.promise; return { documentVersion: 1, value: 'obsolete' }; };
-                const late = x.call('lsp_hover', { file_path: file, line: 1, character: 1 }, record.key);
+                const late = x.owner.invokeFile('lsp_hover', position, target);
                 await lateEntered.promise;
                 await fs.writeFile(file, 'const x = 2;');
                 assert.equal((await x.call('multi_open_file', { filePaths: [file] })).success, true);
@@ -179,7 +181,7 @@ try {
                 lateRelease.resolve(); const rejected = await late;
                 assert.equal(rejected.error.code, 'IDE_FILE_VIEW_STALE'); assert.equal(Object.hasOwn(rejected, 'effects'), false); assert.deepEqual(current.panels, {});
                 x.owner.lsp.query = async (_kind, _file, content) => ({ documentVersion: 2, value: content });
-                const fresh = await x.call('lsp_hover', { file_path: file, line: 1, character: 1 }, current.key);
+                const fresh = await x.owner.invokeFile('lsp_hover', position, loadedFileTarget(current));
                 assert.equal(fresh.success, true); assert.equal(fresh.data.value, 'const x = 2;');
             } finally { lateRelease.resolve(); }
         } finally { release.resolve(); await x.close(); }
@@ -189,7 +191,7 @@ try {
         const x = await session(root); await x.owner.start(); await x.call('multi_open_file', { filePaths: [file] });
         const record = x.owner.files.get(file), before = JSON.stringify(record);
         x.owner.lsp.query = async () => ({ documentVersion: 1, value: [{ range: { start: { line: -1, character: 0 }, end: { line: 0, character: 1 } }, message: 'bad' }] });
-        const result = await x.call('lsp_get_diagnostics', { file_path: file }, record.key);
+        const result = await x.owner.invokeFile('lsp_get_diagnostics', {}, loadedFileTarget(record));
         assert.equal(result.error.code, 'LSP_DIAGNOSTICS_INVALID'); assert.equal(Object.hasOwn(result, 'effects'), false); assert.equal(JSON.stringify(record), before); await x.close();
     });
     await run('queued history cancellation has no disk effect and is a healthy close', async () => {
@@ -246,7 +248,7 @@ try {
             assert.deepEqual(restored.owner.unavailableRoots, [extra]); assert.equal(restored.owner.lsp.inspect().roots, 1);
             assert.ok(restored.owner.warnings.includes('RESTORED_WORKSPACE_UNAVAILABLE')); assert.ok(restored.owner.warnings.includes('RESTORED_FILE_UNAVAILABLE'));
             assert.deepEqual([...restored.owner.files.keys()], [file]); assert.ok(restored.owner.expanded.includes(nested)); assert.ok(!restored.owner.expanded.includes(extra));
-            assert.equal((await restored.call('write_file', { filePath: file, content: 'after' })).success, true);
+            assert.equal((await restored.owner.invokeFile('write_file', { content: 'after' }, loadedFileTarget(restored.owner.files.get(file)))).success, true);
             assert.equal(await fs.readFile(file, 'utf8'), 'after'); await restored.owner.sessionStore.flush();
             assert.deepEqual(await savedValue(restored, 'workspaceFolders'), [root, extra]); await restored.close();
 
@@ -362,7 +364,7 @@ try {
             await h.invoke(second, 'add_folder_to_workspace', { folderPath: root }); await h.close(second);
             facts.recoveryUI = { unavailableOnlyTools: names, cleanup: h.facts.cleanup };
         } finally {
-            for (const app of h.apps) if (!app.closed) { app.host.terminate(); await app.worker.terminate(); await app.host.waitForResourceRelease(); app.closed = true; }
+            for (const app of h.apps) if (!app.closed) await h.finish(app);
         }
     });
     await run('restores managed state and ignores unknown history metadata without rewriting the file', async () => {
