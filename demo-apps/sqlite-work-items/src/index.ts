@@ -22,37 +22,6 @@ const writeCounts = Type.Array(Type.Object({
 type Item = Type.Static<typeof row>;
 type ItemSelector = Readonly<Type.Static<typeof selector>>;
 type ItemStatus = Type.Static<typeof status>;
-type WorkListContext = { available: boolean; openItem: (id: number) => Promise<ToolResult>; refresh: () => Promise<ToolResult> };
-type WorkDetailContext = { available: boolean; id: number; setStatus: (id: number, item: ItemSelector, status: ItemStatus) => Promise<ToolResult>;
-    closeItem: () => Promise<ToolResult> };
-
-export const WorkInstructionsType = defineViewType({ name: 'WorkInstructions', multiplicity: 'single', region: 'static' });
-
-export const WorkListType = defineViewType<WorkListContext>()({ name: 'WorkList', multiplicity: 'single', region: 'dynamic', tools: {
-        open_item: { description: 'Open a work item from the current list.',
-            inputSchema: Type.Object({ item: refParam('WorkItem', selector) }, { additionalProperties: false }),
-            enabled: ({ available }) => available,
-            execute: ({ input, context }) => context.openItem(input.item.id),
-        },
-        refresh: { description: 'Read the latest list and selected item from SQLite.',
-            inputSchema: Type.Object({}, { additionalProperties: false }),
-            execute: ({ context }) => context.refresh(),
-        },
-} });
-
-export const WorkDetailType = defineViewType<WorkDetailContext>()({ name: 'WorkDetail', multiplicity: 'single', region: 'dynamic', tools: {
-        set_status: { description: 'Set the status of the currently selected work item.',
-            inputSchema: Type.Object({ item: refParam('WorkItem', selector), status }, { additionalProperties: false }),
-            enabled: ({ available }) => available,
-            execute: ({ input, context }) => context.setStatus(context.id, input.item, input.status),
-        },
-        close_item: { description: 'Close the selected work item.',
-            inputSchema: Type.Object({}, { additionalProperties: false }),
-            execute: ({ context }) => context.closeItem(),
-        },
-} });
-
-export const workViewTypes = [WorkInstructionsType, WorkListType, WorkDetailType] as const;
 
 const instructions = [
     'Each page type has one instance. Supply the business parameters shown in the native tool.',
@@ -74,36 +43,69 @@ function literalBlock(text: string): string {
 }
 
 export default createApp({
-    ...pkg.aotui,
-    viewTypes: workViewTypes,
-    async initialize({ launchConfig, publish: commit, registerLifecycle, signal }) {
-        const sqlite = openSqlite(launchConfig?.databasePath, launchConfig?.sqliteExecutable);
-        registerLifecycle({ stop: sqlite.stop, close: sqlite.close });
+    app_name: pkg.aotui.app_name,
+    async initialize(app) {
+        const { launchConfig, publish: commit, registerLifecycle, signal } = app;
+        const sqlite = openSqlite(launchConfig?.databasePath, launchConfig?.sqliteExecutable, signal);
+        registerLifecycle({ close: sqlite.close });
+        const WorkInstructionsType = defineViewType({ name: 'WorkInstructions', id: 'root', staticText: instructions });
+        const WorkListType = defineViewType({ name: 'WorkList', multiplicity: 'single', id: 'items', tools: {
+            open_item: { description: 'Open a work item from the current list.',
+                inputSchema: Type.Object({ item: refParam('WorkItem', selector) }, { additionalProperties: false }),
+                enabled: () => state.available,
+                execute: ({ input }) => openItem(input.item.id),
+            },
+            refresh: { description: 'Read the latest list and selected item from SQLite.',
+                execute: refreshReceipt,
+            },
+        } });
+        const WorkDetailType = defineViewType<{ id: number }>()({ name: 'WorkDetail', multiplicity: 'single', id: 'detail', tools: {
+            set_status: { description: 'Set the status of the currently selected work item.',
+                inputSchema: Type.Object({ item: refParam('WorkItem', selector), status }, { additionalProperties: false }),
+                enabled: () => state.available,
+                execute: ({ input, context }) => setStatus(context.id, input.item, input.status),
+            },
+        }, onClose: {
+            execute: ({ context }) => closeItem(context.id),
+        } });
+        app.defineViewTypes([WorkInstructionsType, WorkListType, WorkDetailType]);
         type Content = { readonly body: string; readonly refs?: readonly PublishedRef[] };
         type Detail = { id: number; content: Content; view: ViewHandle<typeof WorkDetailType> };
         type WorkState = { available: boolean; list: Content; detail?: Detail | undefined };
         let state: WorkState = { available: false, list: { body: 'Loading work items.' } };
-        const root = createView(WorkInstructionsType, { id: 'root' });
-        const list = createView(WorkListType, { id: 'items' });
+        const root = createView(WorkInstructionsType);
+        const list = createView(WorkListType);
         const frames = (next: WorkState) => [
-            root.frame({ name: 'SQLite work items', body: instructions }),
-            list.frame({ name: 'Work items', ...next.list,
-                context: { available: next.available, openItem, refresh: refreshReceipt } }),
+            root.frame(),
+            list.frame({ name: 'Work items', ...next.list }),
             ...(next.detail ? [next.detail.view.frame({ name: 'Work item detail', ...next.detail.content,
-                bindingKey: next.detail.id, context: { available: next.available, id: next.detail.id, setStatus, closeItem } })] : []),
+                context: { id: next.detail.id } })] : []),
         ];
 
         async function openItem(id: number): Promise<ToolResult> {
+            if (!state.available) return unavailableItem();
             const issue = await refresh(id, true);
             return issue ? failure(issue) : { success: true };
         }
 
-        async function closeItem(): Promise<ToolResult> {
-            show({ ...state, detail: undefined });
-            return refreshReceipt();
+        async function closeItem(id: number): Promise<ToolResult> {
+            if (state.detail?.id !== id) return failure({
+                code: 'WORK_ITEM_NOT_SELECTED', message: 'The selected work item is already closed.',
+            });
+            const issue = show({ ...state, detail: undefined });
+            if (issue) return failure(issue);
+            const refreshIssue = await refresh();
+            return refreshIssue
+                ? { success: true, data: { closed: true, refreshed: false, refreshIssue } }
+                : { success: true };
+        }
+
+        function unavailableItem(): ToolResult {
+            return failure({ code: 'WORK_ITEMS_UNAVAILABLE', message: 'Use refresh to read the current work items from SQLite.' });
         }
 
         async function setStatus(id: number, item: ItemSelector, nextStatus: ItemStatus): Promise<ToolResult> {
+            if (!state.available) return unavailableItem();
             if (item.id !== id || id !== state.detail?.id) return failure({
                 code: 'WORK_ITEM_NOT_SELECTED', message: 'Use the item Ref from the current detail View.',
             });
@@ -133,14 +135,9 @@ SELECT changes() AS direct, total_changes() AS total;`);
                 : { written: true, refreshed: true } };
         }
 
-        function createDetail(_id: number): ViewHandle<typeof WorkDetailType> {
-            return createView(WorkDetailType, { id: 'detail' });
-        }
-
-        function show(next: WorkState, opening = false): SqliteIssue | undefined {
-            if (!opening) state = next;
-            const result = commit(() => frames(next), { mode: opening ? 'candidate' : 'authoritative' });
-            if (!result.ok) return { code: result.issue.code, message: 'The selected item does not fit in the current projection.' };
+        function show(next: WorkState): SqliteIssue | undefined {
+            const result = commit(() => frames(next));
+            if (!result.ok) return { code: result.issue.code, message: result.issue.message };
             state = next;
         }
 
@@ -148,9 +145,11 @@ SELECT changes() AS direct, total_changes() AS total;`);
             if (signal.aborted) return issue;
             const body = `Work item data is unavailable (${issue.code}). ${issue.message} Use refresh to read SQLite.`;
             const detail = state.detail && { ...state.detail, content: { body: 'Detail unavailable. Use refresh to read it again.' } };
-            if (show({ available: false, list: { body }, detail }))
-                return { code: 'WORK_ITEMS_PROJECTION_FAILED', message: 'Could not publish the refresh issue.' };
-            return issue;
+            state = { available: false, list: { body }, detail };
+            const projection = show(state);
+            return projection
+                ? { ...issue, message: issue.message + ' The diagnostic Views could not be displayed. ' + projection.message }
+                : issue;
         }
 
         function unknownWrite(issue: SqliteIssue): ToolResult {
@@ -186,7 +185,7 @@ CASE WHEN id = ${selectedId ?? 'NULL'} THEN body ELSE NULL END AS body FROM work
                 const current = ref('current', { id: selected.id, revision: selected.revision }, { scope: 'private', refType: 'WorkItem', schema: selector });
                 detail = {
                     id: selected.id,
-                    view: state.detail?.id === selected.id ? state.detail.view : createDetail(selected.id),
+                    view: state.detail?.id === selected.id ? state.detail.view : createView(WorkDetailType),
                     content: {
                         body: `${itemLine(selected, formatRef(selected.title, current))}\n\n${literalBlock(selected.body)}`,
                         refs: [current],
@@ -194,7 +193,9 @@ CASE WHEN id = ${selectedId ?? 'NULL'} THEN body ELSE NULL END AS body FROM work
                 };
             }
             try {
-                const issue = show({ available: true, list: listContent, detail }, opening);
+                const next = { available: true, list: listContent, detail };
+                if (!opening) state = next;
+                const issue = show(next);
                 return issue ?? (missing ? missingIssue : undefined);
             } catch {
                 return unavailable({ code: 'WORK_ITEMS_PROJECTION_FAILED', message: 'Could not publish work item data.' });
@@ -206,7 +207,8 @@ CASE WHEN id = ${selectedId ?? 'NULL'} THEN body ELSE NULL END AS body FROM work
             return issue ? failure(issue) : { success: true };
         }
 
-        show(state);
+        const first = show(state);
+        if (first) throw Object.assign(new Error(first.message), { code: first.code });
         await refresh();
     },
 });

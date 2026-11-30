@@ -1,11 +1,10 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { homedir } from 'node:os';
 import pkg from '../../package.json' with { type: 'json' };
-import { createApp, createView, type ToolResult, type ViewHandle } from '@aotui/sdk';
-import { rootBody } from './RootView.js';
+import { createApp, createView, type Issue, type ToolResult, type ViewHandle } from '@aotui/sdk';
 import { terminalConsoleBody } from './TerminalConsoleView.js';
 import { terminalBody } from './TerminalView.js';
-import { RootType, TerminalType, TerminalConsoleType, terminalViewTypes } from './TerminalTools.js';
+import { defineTerminalViews } from './TerminalTools.js';
 import type { TerminalSession, CommandRecord } from '../types.js';
 import { DEFAULT_TAIL_LINES, hasChainedCd, isPathWithinProject, parseCdCommand, resolveNextCwd, splitLines } from '../core/terminal-utils.js';
 
@@ -39,34 +38,46 @@ function stopCommand(command: RunningCommand): void {
     command.stopping = true;
 }
 
+function projectionFailure({ code, message, path }: Issue): ToolResult {
+    return { success: false, error: { code, message, ...(path ? { context: { path } } : {}) } };
+}
+
+function projectionWarning({ code, message, path }: Issue, warning: string) {
+    return { projectionWarning: warning, projectionIssue: { code, message, ...(path === undefined ? {} : { path }) } };
+}
+
 export default createApp({
-    ...pkg.aotui,
-    viewTypes: terminalViewTypes,
-    initialize({ launchConfig, publish: commit, requestAttention, registerLifecycle, signal }) {
+    app_name: pkg.aotui.app_name,
+    initialize(app) {
+        const { launchConfig, publish: commit, requestAttention, registerLifecycle, signal } = app;
         const projectPath = typeof launchConfig?.projectPath === 'string' && launchConfig.projectPath || homedir();
+        const { RootType, TerminalConsoleType, TerminalType } = defineTerminalViews({
+            closeTerminal, sendCommand, sendCommandNewTerminal, setOutputTail,
+        });
+        app.defineViewTypes([RootType, TerminalConsoleType, TerminalType]);
         type OpenTerminal = { session: TerminalSession; view: ViewHandle<typeof TerminalType> };
         let terminals: OpenTerminal[] = [];
         let terminalCounter = 0;
         const processes = new Map<string, RunningCommand>();
 
-        const root = createView(RootType, { id: 'root' });
-        const consoleView = createView(TerminalConsoleType, { id: 'term_console' });
+        const root = createView(RootType);
+        const consoleView = createView(TerminalConsoleType);
         const frames = (entries: readonly OpenTerminal[]) => [
-            root.frame({ body: rootBody, name: 'Root' }),
+            root.frame(),
             consoleView.frame({ name: 'TerminalConsole',
                 body: terminalConsoleBody(projectPath, entries.map(({session}) => session)),
-                context: { onSendCommandNewTerminal: sendCommandNewTerminal },
             }),
             ...entries.map(({view,session}) => view.frame({ name: session.id, body: terminalBody(session),
-                bindingKey: session.id, context: { terminal: { id: session.id, status: session.status },
-                    onSendCommand: sendCommand, onLoadMoreOutput: setOutputTail, onCloseTerminal: closeTerminal },
+                context: { id: session.id, status: session.status, cwd: session.cwd },
             })),
         ];
         const publish = () => commit(() => frames(terminals));
 
-        function publishCommand(): string | undefined {
-            if (signal.aborted) return;
-            if (!publish().ok) return 'The command state changed. The Terminal projection could not be prepared.';
+        function publishCommand() {
+            if (signal.aborted) return {};
+            const result = publish();
+            return result.ok ? {}
+                : projectionWarning(result.issue, 'The command state changed. The Terminal projection could not be prepared.');
         }
 
         registerLifecycle({
@@ -77,30 +88,41 @@ export default createApp({
             },
         });
 
-        async function closeTerminal(id: string): Promise<boolean> {
+        async function closeTerminal(id: string): Promise<ToolResult> {
             const terminal = terminals.find(entry => entry.session.id === id);
-            if (!terminal) return false;
+            if (!terminal) return { success: false, error: { code: 'TERMINAL_NOT_FOUND', message: 'Terminal is already closed.' } };
             const running = processes.get(id);
             if (running) stopCommand(running);
-            terminals = terminals.filter(entry => entry !== terminal);
-            publish();
+            const next = terminals.filter(entry => entry !== terminal);
+            const result = commit(() => frames(next));
+            if (!result.ok && !running) return projectionFailure(result.issue);
+            terminals = next;
             await running?.closed;
-            return true;
+            return { success: true, data: {
+                message: 'Terminal closed.',
+                ...(!result.ok && projectionWarning(result.issue, 'The command stopped. Terminal Views could not be updated.')),
+            } };
         }
 
-        function setOutputTail(id: string, lines: number): boolean {
+        function setOutputTail(id: string, lines: number): ToolResult {
             const terminal = terminals.find(entry => entry.session.id === id);
-            if (!terminal) return false;
+            if (!terminal) return { success: false, error: { code: 'TERMINAL_NOT_FOUND', message: 'Terminal is closed.' } };
+            const previous = terminal.session.outputTail;
             terminal.session.outputTail += lines;
-            publish();
-            return true;
+            const result = publish();
+            if (result.ok) return { success: true, data: { message: 'Visible output expanded.' } };
+            terminal.session.outputTail = previous;
+            return projectionFailure(result.issue);
         }
 
-        async function sendCommand(id: string, command: string): Promise<ToolResult> {
+        async function sendCommand(id: string, cwd: string, command: string): Promise<ToolResult> {
             const terminal = terminals.find(entry => entry.session.id === id)?.session;
             if (!terminal) return commandRejected('Terminal not found.');
             if (terminal.status === 'running') return commandRejected('Terminal is busy running another command.');
-            const plan = planCommand(terminal.cwd, projectPath, command);
+            if (terminal.cwd !== cwd) return { success: false, error: {
+                code: 'TERMINAL_CWD_CHANGED', message: 'The working directory changed. Observe this Terminal again before sending a command.',
+            } };
+            const plan = planCommand(cwd, projectPath, command);
             if ('error' in plan) return commandRejected(plan.error);
 
             const record: CommandRecord = {
@@ -112,12 +134,10 @@ export default createApp({
                     outputLines: ['Changed directory to ' + plan.cwd],
                 });
                 terminal.cwd = plan.cwd;
-                const projectionWarning = publishCommand();
-                return { success: true, data: { message: 'Directory changed to ' + plan.cwd + '.',
-                    ...(projectionWarning ? { projectionWarning } : {}) } };
+                return { success: true, data: { message: 'Directory changed to ' + plan.cwd + '.', ...publishCommand() } };
             }
 
-            const child = spawn(command, { cwd: terminal.cwd, shell: true, env: process.env, detached: separateGroup });
+            const child = spawn(command, { cwd, shell: true, env: process.env, detached: separateGroup });
             child.stdin.end();
             terminal.commands.push(record);
             terminal.status = 'running';
@@ -143,14 +163,13 @@ export default createApp({
                 if (code !== 0) requestAttention();
             });
 
-            const projectionWarning = publishCommand();
+            const publication = publishCommand();
             const error = await new Promise<Error | undefined>(resolve => {
                 child.once('spawn', () => resolve(undefined));
                 child.once('error', resolve);
             });
             if (error) return commandRejected(error.message);
-            return { success: true, data: { message: 'Command started in ' + id + '.',
-                ...(projectionWarning ? { projectionWarning } : {}) } };
+            return { success: true, data: { message: 'Command started in ' + id + '.', ...publication } };
         }
 
         function commandRejected(message: string): ToolResult {
@@ -166,16 +185,16 @@ export default createApp({
             };
             const view = createView(TerminalType, { idPrefix: 'terminal' });
             const next = [...terminals, { session, view }];
-            const opened = commit(() => frames(next), { mode: 'candidate' });
-            if (!opened.ok) return { success: false, error: { code: opened.issue.code,
-                message: 'Close a Terminal View before opening a new session.' } };
+            const opened = commit(() => frames(next));
+            if (!opened.ok) return projectionFailure(opened.issue);
             terminals = next;
             terminalCounter++;
             const viewId = opened.viewId(view);
             if (!viewId) return { success: false, error: { code: 'TERMINAL_VIEW_MISSING', message: 'The new Terminal View was not published.' } };
-            const result = await sendCommand(session.id, command);
+            const result = await sendCommand(session.id, session.cwd, command);
             return result.success ? { success: true, data: { ...result.data, view_id: viewId } } : result;
         }
-        publish();
+        const first = publish();
+        if (!first.ok) throw Object.assign(new Error(first.issue.message), { code: first.issue.code });
     },
 });

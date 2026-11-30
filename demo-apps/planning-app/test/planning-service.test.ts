@@ -5,27 +5,60 @@ import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeAll, afterAll, describe, expect, it } from 'vitest';
-import { planningService } from '../src/core/planning-service.js';
+import { createPlanningService } from '../src/core/planning-service.js';
+import { DEFAULT_PLANNING_DB_FILE } from '../src/db/index.js';
 
 const TEST_DESKTOP = 'planning_test_desktop_1';
 const OTHER_DESKTOP = 'planning_test_desktop_2';
 let tempDir = '';
 let testDbFile = '';
+let planningService: ReturnType<typeof createPlanningService>;
+
+it('keeps default planning.sqlite path independent of AOTUI_DATA_DIR', () => {
+    const prev = process.env.AOTUI_DATA_DIR;
+    process.env.AOTUI_DATA_DIR = '/tmp/unrelated-aotui-data-dir';
+    try {
+        expect(DEFAULT_PLANNING_DB_FILE).toMatch(/demo-apps[\\/]planning-app[\\/]data[\\/]planning\.sqlite$/);
+    } finally {
+        if (prev === undefined) {
+            delete process.env.AOTUI_DATA_DIR;
+        } else {
+            process.env.AOTUI_DATA_DIR = prev;
+        }
+    }
+});
 
 describe('planning service with sqlite', () => {
     beforeAll(async () => {
         tempDir = mkdtempSync(join(tmpdir(), 'planning-service-test-'));
         testDbFile = join(tempDir, 'planning.sqlite');
-        await planningService.init(testDbFile);
+        planningService = createPlanningService(testDbFile);
+        await planningService.init();
         for (const desktop of [TEST_DESKTOP, OTHER_DESKTOP]) {
             for (const plan of await planningService.getPlans(desktop)) await planningService.deletePlan(desktop, plan.id);
         }
     });
 
     afterAll(() => {
-        planningService.close();
+        planningService?.close();
         if (tempDir) {
             rmSync(tempDir, { recursive: true, force: true });
+        }
+    });
+
+    it('keeps different database paths isolated within one process even when the first service closes', async () => {
+        const left = createPlanningService(join(tempDir, 'left.sqlite'));
+        const right = createPlanningService(join(tempDir, 'right.sqlite'));
+        try {
+            await Promise.all([left.init(), right.init()]);
+            const first = await left.createPlan(TEST_DESKTOP, 'Left plan');
+            const second = await right.createPlan(TEST_DESKTOP, 'Right plan');
+            expect((await left.getPlans(TEST_DESKTOP)).map(plan => plan.id)).toEqual([first.id]);
+            left.close();
+            expect((await right.getPlans(TEST_DESKTOP)).map(plan => plan.id)).toEqual([second.id]);
+        } finally {
+            left.close();
+            right.close();
         }
     });
 

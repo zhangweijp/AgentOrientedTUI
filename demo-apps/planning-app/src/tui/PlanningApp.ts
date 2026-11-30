@@ -1,78 +1,82 @@
 import pkg from '../../package.json' with { type: 'json' };
-import { createApp, createView, type ViewHandle } from '@aotui/sdk';
+import { createApp, createView, type Issue, type PublishResult, type ToolResult, type ViewHandle } from '@aotui/sdk';
 import type { Plan, Phase, PhaseInput, TaskInput, TaskItem } from '../types.js';
-import { rootBody } from './RootView.js';
 import { planListContent } from './PlanListView.js';
 import { planDetailContent } from './PlanDetailView.js';
-import { planningService } from '../core/planning-service.js';
-import { RootType, PlanListType, PlanDetailType, planningViewTypes } from './planning-tools.js';
+import { createPlanningService } from '../core/planning-service.js';
+import { definePlanningViews } from './planning-tools.js';
+
+function issueData({ code, message, path }: Issue) {
+    return { code, message, ...(path === undefined ? {} : { path }) };
+}
 
 export default createApp({
-    ...pkg.aotui,
-    viewTypes: planningViewTypes,
-    async initialize({ desktopId, launchConfig, publish: commit, registerLifecycle, signal }) {
+    app_name: pkg.aotui.app_name,
+    async initialize(app) {
+        const { desktopId, launchConfig, publish: commit, registerLifecycle, signal } = app;
         const dbPath = typeof launchConfig?.planningDbPath === 'string' && launchConfig.planningDbPath || undefined;
-        planningService.configure(dbPath);
-        registerLifecycle({ close: () => planningService.close() });
+        const planningService = createPlanningService(dbPath);
+        let restoring: Promise<void> | undefined;
+        registerLifecycle({ close: async () => {
+            await restoring;
+            planningService.close();
+        } });
 
         let plans: Plan[] = [];
         let activePlanId: string | null = null;
         let detail: ViewHandle<typeof PlanDetailType> | undefined;
-        const activePlan = () => plans.find(plan => plan.id === activePlanId) ?? null;
 
-        function publish(warning = 'Planning changes were saved. The new pages could not be prepared.'): { projectionWarning?: string } {
+        function publish(warning = 'Planning changes were saved. The new pages could not be prepared.') {
             const result = commit(() => frames(activePlanId, detail));
-            if (!result.ok) return { projectionWarning: warning };
+            if (!result.ok) return { projectionWarning: warning, projectionIssue: issueData(result.issue) };
             return {};
         }
 
-        function setPlans(update: (previous: Plan[]) => Plan[]): void {
+        function setPlans(update: (previous: Plan[]) => Plan[]) {
             plans = update(plans);
-            publish();
+            return publish();
         }
 
-        function showSelection(id: string): void {
-            const next = detail ?? createView(PlanDetailType, { id: 'plan_detail' });
-            const result = commit(() => frames(id, next), { mode: 'candidate' });
-            if (!result.ok) throw Object.assign(new Error('The selected Plan Detail does not fit. Shorten the plan before opening it.'), { code: result.issue.code });
-            detail = next;
-            activePlanId = id;
-        }
-
-        async function selectPlan(id: string | null): Promise<void> {
-            if (id === null) {
-                await planningService.setActivePlanId(desktopId, null);
-                detail = undefined;
-                activePlanId = null;
-                publish();
-                return;
+        function showSelection(id: string): PublishResult {
+            const next = activePlanId === id && detail ? detail : createView(PlanDetailType);
+            const result = commit(() => frames(id, next));
+            if (result.ok) {
+                detail = next;
+                activePlanId = id;
             }
-            showSelection(id);
-            await planningService.setActivePlanId(desktopId, id);
+            return result;
+        }
+
+        async function selectPlan(id: string) {
+            const result = showSelection(id);
+            if (!result.ok) return { status: 'projectionFailed' as const, issue: result.issue };
+            try {
+                await planningService.setActivePlanId(desktopId, id);
+                return { status: 'saved' as const };
+            } catch (error) {
+                return { status: 'saveFailed' as const, error };
+            }
         }
 
         const createPlan = async (title: string, description?: string, phases: PhaseInput[] = []) => {
             const plan = await planningService.createPlan(desktopId, title, description ?? '', phases);
             plans = [...plans, plan];
-            try {
-                await selectPlan(plan.id);
-                return { planId: plan.id, selectionSaved: true };
-            } catch (error) {
-                publish();
-                return {
-                    planId: plan.id,
-                    selectionSaved: false,
-                    selectionError: error instanceof Error ? error.message : String(error),
-                };
+            const selected = await selectPlan(plan.id);
+            if (selected.status === 'saved') return { planId: plan.id, selectionSaved: true as const };
+            if (selected.status === 'projectionFailed') {
+                return { planId: plan.id, selectionSaved: false as const, selectionOpened: false as const,
+                    projectionIssue: issueData(selected.issue) };
             }
+            return { planId: plan.id, selectionSaved: false as const, selectionOpened: true as const,
+                selectionError: selected.error instanceof Error ? selected.error.message : String(selected.error) };
         };
 
         const updatePlan = async (planId: string, updates: { title?: string; description?: string }) => {
             const updated = await planningService.updatePlan(desktopId, planId, updates);
             if (!updated) {
-                return false;
+                return null;
             }
-            setPlans((prev: Plan[]) =>
+            return setPlans((prev: Plan[]) =>
                 prev.map((plan: Plan) => {
                     if (plan.id !== planId) {
                         return plan;
@@ -84,7 +88,6 @@ export default createApp({
                     };
                 })
             );
-            return true;
         };
 
         const deletePlan = async (planId: string) => {
@@ -95,33 +98,37 @@ export default createApp({
             plans = plans.filter(plan => plan.id !== planId);
             if (activePlanId === planId) {
                 try {
-                    await selectPlan(null);
+                    return { deleted: true, selectionCleared: true, ...await closePlan(planId) };
                 } catch (error) {
                     detail = undefined;
                     activePlanId = null;
-                    publish();
                     return {
                         deleted: true,
                         selectionCleared: false,
                         selectionError: error instanceof Error ? error.message : String(error),
+                        ...publish(),
                     };
                 }
-            } else publish();
-            return { deleted: true, selectionCleared: true };
+            }
+            return { deleted: true, selectionCleared: true, ...publish() };
         };
 
-        const openPlan = async (planId: string) => {
-            const exists = plans.some(plan => plan.id === planId);
-            if (exists) {
-                await selectPlan(planId);
+        const openPlan = async (planId: string): Promise<ToolResult> => {
+            const selected = await selectPlan(planId);
+            if (selected.status === 'saveFailed') throw selected.error;
+            if (selected.status === 'projectionFailed') {
+                const { code, message, path } = selected.issue;
+                return { success: false, error: { code, message, ...(path ? { context: { path } } : {}) } };
             }
-            return exists;
+            return { success: true, data: { message: 'Plan opened.' } };
         };
 
         const closePlan = async (planId: string) => {
-            if (activePlanId !== planId) return false;
-            await selectPlan(null);
-            return true;
+            if (activePlanId !== planId) return null;
+            await planningService.setActivePlanId(desktopId, null);
+            detail = undefined;
+            activePlanId = null;
+            return publish('The active plan selection was cleared on disk. The new pages could not be prepared.');
         };
 
         const addPhase = async (planId: string, title: string, description?: string, tasks: TaskInput[] = []) => {
@@ -132,7 +139,7 @@ export default createApp({
             if (!phase) {
                 return null;
             }
-            setPlans((prev: Plan[]) =>
+            return setPlans((prev: Plan[]) =>
                 prev.map((plan: Plan) => {
                     if (plan.id !== planId) {
                         return plan;
@@ -143,7 +150,6 @@ export default createApp({
                     };
                 })
             );
-            return phase.id;
         };
 
         const findPhaseLocation = (phaseId: string): { planId: string; phaseId: string } | null => {
@@ -159,14 +165,14 @@ export default createApp({
         const deletePhase = async (phaseId: string) => {
             const location = findPhaseLocation(phaseId);
             if (!location) {
-                return false;
+                return null;
             }
             const { planId } = location;
             const deleted = await planningService.deletePhase(desktopId, phaseId);
             if (!deleted) {
-                return false;
+                return null;
             }
-            setPlans((prev: Plan[]) =>
+            return setPlans((prev: Plan[]) =>
                 prev.map((plan: Plan) => {
                     if (plan.id !== planId) {
                         return plan;
@@ -175,7 +181,6 @@ export default createApp({
                     return { ...plan, phases: nextPhases };
                 })
             );
-            return true;
         };
 
         const refreshCompletedPlans = async () => {
@@ -184,13 +189,18 @@ export default createApp({
                 return publish('The completion was saved. The Planning pages could not be refreshed.');
             } catch (error) {
                 console.warn('Unable to refresh Planning pages after saving a completion', error);
-                return { projectionWarning: 'The completion was saved. The Planning pages could not be refreshed.' };
+                const code = (error as { code?: unknown } | null)?.code;
+                return {
+                    projectionWarning: 'The completion was saved. The Planning pages could not be refreshed.',
+                    projectionIssue: { code: typeof code === 'string' ? code : 'PLANNING_REFRESH_FAILED',
+                        message: error instanceof Error ? error.message : String(error) },
+                };
             }
         };
 
-        const completePhase = async (phaseId: string) => {
-            if (!activePlanId) return null;
-            const completed = await planningService.completePhase(desktopId, activePlanId, phaseId);
+        const completePhase = async (planId: string, phaseId: string) => {
+            if (activePlanId !== planId) return null;
+            const completed = await planningService.completePhase(desktopId, planId, phaseId);
             if (!completed || (!completed.phaseChanged && completed.tasksCompleted === 0)) return completed;
             return { ...completed, ...await refreshCompletedPlans() };
         };
@@ -205,7 +215,7 @@ export default createApp({
             if (!task) {
                 return null;
             }
-            setPlans((prev: Plan[]) =>
+            return setPlans((prev: Plan[]) =>
                 prev.map((plan: Plan) => {
                     if (plan.id !== planId) {
                         return plan;
@@ -219,7 +229,6 @@ export default createApp({
                     return { ...plan, phases: nextPhases };
                 })
             );
-            return task.id;
         };
 
         const findTaskLocation = (taskId: string): { planId: string; phaseId: string } | null => {
@@ -239,14 +248,14 @@ export default createApp({
         ) => {
             const location = findTaskLocation(taskId);
             if (!location) {
-                return false;
+                return null;
             }
             const { planId, phaseId } = location;
             const updated = await planningService.updateTask(desktopId, taskId, updates);
             if (!updated) {
-                return false;
+                return null;
             }
-            setPlans((prev: Plan[]) =>
+            return setPlans((prev: Plan[]) =>
                 prev.map((plan: Plan) => {
                     if (plan.id !== planId) {
                         return plan;
@@ -270,20 +279,19 @@ export default createApp({
                     return { ...plan, phases: nextPhases };
                 })
             );
-            return true;
         };
 
         const deleteTask = async (taskId: string) => {
             const location = findTaskLocation(taskId);
             if (!location) {
-                return false;
+                return null;
             }
             const { planId, phaseId } = location;
             const deleted = await planningService.deleteTask(desktopId, taskId);
             if (!deleted) {
-                return false;
+                return null;
             }
-            setPlans((prev: Plan[]) =>
+            return setPlans((prev: Plan[]) =>
                 prev.map((plan: Plan) => {
                     if (plan.id !== planId) {
                         return plan;
@@ -298,7 +306,6 @@ export default createApp({
                     return { ...plan, phases: nextPhases };
                 })
             );
-            return true;
         };
 
         const completeTask = async (taskId: string) => {
@@ -308,33 +315,50 @@ export default createApp({
             return refreshCompletedPlans();
         };
 
-        const root = createView(RootType, { id: 'root' });
-        const list = createView(PlanListType, { id: 'plan_list' });
+        const { RootType, PlanListType, PlanDetailType } = definePlanningViews({
+            getPlans: () => plans,
+            getActivePlan: id => activePlanId === id ? plans.find(plan => plan.id === id) ?? null : null,
+            createPlan, updatePlan, deletePlan, openPlan, closePlan,
+            addPhase, deletePhase, completePhase, addTask, updateTask, deleteTask, completeTask,
+        });
+        app.defineViewTypes([RootType, PlanListType, PlanDetailType]);
+        const root = createView(RootType);
+        const list = createView(PlanListType);
         function frames(id: string | null, selected?: ViewHandle<typeof PlanDetailType>) {
             const plan = plans.find(plan => plan.id === id) ?? null;
-            return [root.frame({ name: 'Root', body: rootBody }), list.frame({
+            return [root.frame(), list.frame({
                 ...planListContent(plans, plan),
                 name: plan ? 'Plan List (Active Plan Open)' : 'Plan List',
-                context: { plans, activePlan: plan, createPlan, updatePlan, deletePlan, openPlan, closePlan },
+                context: { activePlanId: id },
             }), ...(selected && plan ? [selected.frame({
-                ...planDetailContent(plan), name: 'Plan: ' + plan.title, bindingKey: plan.id,
-                context: { activePlan: plan, addPhase, deletePhase, completePhase, addTask, updateTask, deleteTask, completeTask },
+                ...planDetailContent(plan), name: 'Plan: ' + plan.title,
+                context: { planId: plan.id },
             })] : [])];
         }
 
-        publish();
-        try {
-            await planningService.init(dbPath);
-            const [loaded, previous] = await Promise.all([
-                planningService.getPlans(desktopId),
-                planningService.getActivePlanId(desktopId),
-            ]);
-            if (signal.aborted) return;
-            plans = loaded;
-            publish();
-            if (previous && plans.some(plan => plan.id === previous)) showSelection(previous);
-        } catch (error) {
-            console.warn('Unable to restore the Planning session from SQLite', error);
+        const first = commit(() => frames(null));
+        if (!first.ok) throw Object.assign(new Error(first.issue.message), { code: first.issue.code });
+        restoring = restore();
+        await restoring;
+
+        async function restore() {
+            try {
+                await planningService.init();
+                if (signal.aborted) return;
+                const loaded = await planningService.getPlans(desktopId);
+                const previous = await planningService.getActivePlanId(desktopId);
+                if (signal.aborted) return;
+                plans = loaded;
+                if (previous && plans.some(plan => plan.id === previous)) {
+                    const result = showSelection(previous);
+                    if (!result.ok) console.warn('Unable to display the saved Planning selection', result.issue);
+                } else {
+                    const result = commit(() => frames(null));
+                    if (!result.ok) console.warn('Unable to display the saved plans', result.issue);
+                }
+            } catch (error) {
+                console.warn('Unable to restore the Planning session from SQLite', error);
+            }
         }
     },
 });

@@ -21,14 +21,13 @@ function absolutePath(value: unknown, name: string): string {
     throw Object.assign(new Error(`${name} must be an absolute path`), { code: 'SQLITE_CONFIG_INVALID' });
 }
 
-export function openSqlite(databasePath: unknown, sqliteExecutable: unknown) {
+export function openSqlite(databasePath: unknown, sqliteExecutable: unknown, signal: AbortSignal) {
     const database = pathToFileURL(absolutePath(databasePath, 'databasePath'));
     const executable = sqliteExecutable === undefined ? 'sqlite3' : absolutePath(sqliteExecutable, 'sqliteExecutable');
-    const cancellation = new AbortController();
     let childClosed: Promise<SqliteResult> | undefined;
 
     function query(mode: 'ro' | 'rw', sql: string): Promise<SqliteResult> {
-        if (cancellation.signal.aborted) return Promise.resolve({
+        if (signal.aborted) return Promise.resolve({
             started: false, issue: { code: 'SQLITE_CANCELLED', message: 'The App is closing.' },
         });
         if (childClosed) throw new Error('SQLite commands must run serially');
@@ -37,7 +36,7 @@ export function openSqlite(databasePath: unknown, sqliteExecutable: unknown) {
             let started = false;
             let result: SqliteResult;
             const child = execFile(executable, ['-batch', '-bail', '-json', '-init', devNull, database.href, sql], {
-                encoding: 'utf8', maxBuffer: outputLimit, signal: cancellation.signal,
+                encoding: 'utf8', maxBuffer: outputLimit, signal,
             }, (error, stdout) => {
                 if (error) {
                     result = { started, issue: commandIssue(started, error.code) };
@@ -61,6 +60,5 @@ export function openSqlite(databasePath: unknown, sqliteExecutable: unknown) {
         return childClosed;
     }
 
-    function stop() { cancellation.abort(); }
-    return { query, stop, async close() { stop(); await childClosed; } };
+    return { query, async close() { await childClosed; } };
 }
