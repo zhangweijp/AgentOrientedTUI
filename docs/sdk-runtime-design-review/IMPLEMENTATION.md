@@ -32,6 +32,8 @@
 
 ## 2. 波次 1：语义与协议地基
 
+研发执行入口：[Wave 1 任务书与独立验收](WAVE-1.md) · [Gemini 开发交接 Prompt](WAVE-1-GEMINI-PROMPT.md)。本波源码由 Gemini 实施，候选交付由研发负责人独立 CR 与验收，未通过不得进入下一波。
+
 实施顺序：
 
 1. 从 [#01](protocol.md#topic-01) 固定普通 ViewType 行为和 `contextual: boolean`、一次注册开始。SDK 保持 #05 的作者写法；Core Producer 以实际注册的行为生成当前 Frame 及资格。完整数据先权威捕获/复制/冻结，再运行 enabled，原子安装；不逐帧携带行为。对 #07 合并 SDK 内部数据捕获与 Core 的实际提交路径，不增加 TrustedJson/认证层。
