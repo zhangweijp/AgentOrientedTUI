@@ -7,11 +7,7 @@ backup
 context-compact-migration
 multi-im-migration-report
 openclaw
-docs
-# Track only the confirmed SDK/Runtime design baseline under root docs.
-!/docs/
-/docs/*
-!/docs/sdk-runtime-design-review/
+docs/
 packages
 .DS_Store
 
