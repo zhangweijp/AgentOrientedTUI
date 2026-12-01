@@ -56,6 +56,8 @@
 
 ## 3. 波次 2：Host 生命周期与呈现
 
+研发执行入口：[Wave 2 并行任务书与独立验收](WAVE-2.md) · [Gemini 并行开发 Prompt](WAVE-2-GEMINI-PROMPT.md)。基于已验收的 Wave 1 独立提交 `97f8699e5`，主代理协调八个独立工作包；共享接口先统一、文件归属唯一、按依赖合流、验收后再进入 Wave 3。
+
 实施顺序：
 
 1. [#04](runtime.md#topic-04)：把独立可持有 Snapshot 公共所有权收归 Turn。beginTurn 先创建 Preparing 身份，一次 observe(apps)，反复预算试算用同一冻结观察，adopt 显式最终选择，release 统一释放。一个 Active + 一个 Preparing；无隐式最新观察、无独立样本 release/transfer。选择定位用原 appId + instanceId，不传 snapshotId。真实内部身份与 Receipt 保留。
@@ -141,4 +143,4 @@
 
 各波次提交只包含对应一致改造与同步测试/文档，使用 Git 历史而非生产兼容代码保留旧设计。目标方案、实测证据、未实施/未验证项分别记录；更新 Index 状态时需区分已实现、已验证与保持现状。最后确认公共导出、旧协议/路径退役、实际安装产物、真实消费者与跨语言合同、资源释放和文档一致。若实际反例要求改变已确认语义，先修订分类设计及依赖记录再实施，不能悄悄增加兜底。
 
-**Wave 1 已通过独立验收并形成独立 Git 基线，四项 CR 全部关闭。** [最终复验及证据边界](WAVE-1-CR.md)。
+**Wave 1 已通过独立验收并形成 Git 基线 `97f8699e5`，四项 CR 全部关闭。** [最终复验及证据边界](WAVE-1-CR.md)。Wave 2 并行任务书及交接 Prompt 已准备，待 Gemini 实施与负责人独立 CR；尚未实施或验收 Wave 2。
