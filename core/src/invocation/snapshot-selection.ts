@@ -3,9 +3,8 @@ import { LOCAL_JSON_LIMITS } from '../snapshot/snapshot-support.js';
 import { isAppId, isInstanceName, isRefId, type StoredSnapshot } from '../snapshot/types.js';
 import { refConsumerAllowed } from '../tool/ref-path.js';
 import { refSelectionKey } from '../tool/snapshot-value-arguments.js';
-import type { AppInteractionPolicy, AppObservation, Issue, RefConsumer, RefGrant } from './app-interaction-types.js';
+import type { AppObservation, Issue, RefConsumer, RefGrant } from './app-interaction-types.js';
 
-type ProjectGrant = Awaited<ReturnType<AppInteractionPolicy['project']>>;
 type SnapshotMetadata = Pick<AppObservation, 'views' | 'tools' | 'refs'>;
 
 export class SnapshotRequestError {
@@ -78,13 +77,6 @@ function readRefGrants(input: unknown, invalid: Invalid) {
     }
     return grants;
 }
-
-// Internal permissive policy used by low-level assembly fixtures.
-export const projectCompleteViews = ({ source }: { source: Pick<StoredSnapshot, 'views' | 'refs' | 'tools'> }): ProjectGrant => ({
-    refs: Object.values(source.refs).map(ref => ({ viewId: ref.ownerViewId, refId: ref.id })),
-    toolIds: Object.keys(source.tools),
-    closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
-});
 
 export function projectSnapshot(source: StoredSnapshot, input: unknown, canExposeTools?: () => boolean): SnapshotMetadata {
     const grant = jsonRecord(input, ['refs', 'toolIds', 'closeViewIds'], invalidProject, '$');

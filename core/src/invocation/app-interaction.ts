@@ -1,4 +1,4 @@
-import { canonicalJson, copyJson, isSnapshotDataError, JsonCopyLimitError, measureJson, measureWireJson, utf8Size } from '../snapshot/json.js';
+import { canonicalJson, copyJson, isSnapshotDataError, JsonCopyLimitError, measureJson, measureWireJson } from '../snapshot/json.js';
 import { originalViewContext } from '../snapshot/store.js';
 import { plainConfigObject } from '../snapshot/projection-limits.js';
 import { EXECUTION_ALLOCATION_LIMITS, INVOCATION_INPUT_LIMITS, REF_SOURCE_ESTIMATE_BYTES } from '../snapshot/snapshot-support.js';

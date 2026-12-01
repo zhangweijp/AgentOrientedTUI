@@ -1,10 +1,9 @@
 import { runInNewContext } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
-import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator, type AppFrameView, type AppViewTypeDefinition } from '../producer.js';
+import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator, type AppFrameView, type AppProjectionFrame, type AppViewTypeDefinition } from '../producer.js';
 import { createSnapshotCore } from '../host.js';
 import type { JsonObject } from '../snapshot/types.js';
 import { LOCAL_JSON_LIMITS } from '../snapshot/snapshot-support.js';
-import { commitPreparedFrame } from './coordinator.js';
 import * as viewTools from '../tool/view-owned-tools.js';
 
 const identity = { appId: 'app', instanceId: 'run' };
@@ -243,21 +242,15 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
         } finally { f.dispose(); }
     });
 
-    it('rejects foreign promises in public and internal preparation without reading thenables', () => {
+    it('rejects foreign promises during preparation without reading thenables', () => {
         const getThen = vi.fn(() => { throw Error('unexpected then getter'); });
         const thenable = Object.defineProperty({}, 'then', { get: getThen, enumerable: true });
         const f = fixture({ read: { execute, enabled: () => thenable as never } });
-        const build = <T,>(): T => rejectInAnotherRealm() as unknown as T;
+        const build = (): AppProjectionFrame => rejectInAnotherRealm() as unknown as AppProjectionFrame;
         try {
-            for (const result of [
-                commitPreparedFrame(f.projection, build),
-                commitAppFrame(f.projection, f.registry, build),
-            ]) {
-                expect(result).toMatchObject({ ok: false, issue: {
-                    code: 'SNAPSHOT_INVALID', path: '$.build', message: 'Projection builder must be synchronous',
-                } });
-            }
-            expect(commitPreparedFrame(f.projection, () => thenable as never).ok).toBe(false);
+            expect(commitAppFrame(f.projection, f.registry, build)).toMatchObject({ ok: false, issue: {
+                code: 'SNAPSHOT_INVALID', path: '$.build', message: 'Projection builder must be synchronous',
+            } });
             expect(commitAppFrame(f.projection, f.registry, () => thenable as never).ok).toBe(false);
             expect(f.commit(page({})).ok).toBe(false);
             expect(getThen).not.toHaveBeenCalled();
