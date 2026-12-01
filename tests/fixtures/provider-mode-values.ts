@@ -2,7 +2,7 @@ import { appendFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { threadId } from 'node:worker_threads';
 import Type from 'typebox';
-import { createApp, createView, defineViewType, formatRef, ref, type ToolResult } from '@aotui/sdk';
+import { createApp, createView, defineViewType, type ToolResult } from '@aotui/sdk';
 
 export default createApp({
     app_name: 'reference_draft',
@@ -36,10 +36,13 @@ export default createApp({
         app.defineViewTypes([Options, Draft]);
         const options = createView(Options);
         const draft = createView(Draft);
-        const mode = ref('mode', 'fast', { scope: 'protected', schema: Type.String() });
+        const modeSchema = Type.String();
         function publish() {
             const result = app.publish(() => [
-                options.frame({ body: 'Preferred mode: ' + formatRef('fast', mode), refs: [mode] }),
+                options.frame(({ ref }) => {
+                    const mode = ref('mode', 'fast', { scope: 'protected', schema: modeSchema });
+                    return { body: 'Preferred mode: ' + mode.link('fast') };
+                }),
                 draft.frame({ body: content }),
             ]);
             if (!result.ok) throw new Error(result.issue.message);

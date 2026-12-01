@@ -1,6 +1,12 @@
 import Type from 'typebox';
-import { createApp, createView, defineViewType, formatRef, ref, refParam } from '@aotui/sdk';
-import { defineViewType as defineInCopy, ref as copyRef } from '@aotui/sdk-copy';
+import { createApp, createView, defineViewType, refParam } from '@aotui/sdk';
+import { defineViewType as defineInCopy, type FrameRef as CopiedFrameRef } from '@aotui/sdk-copy';
+
+const valueOptions = { scope: 'private', refType: 'CopyValue', schema: Type.String() } as const;
+
+function selectLink(ref: CopiedFrameRef, word: string) {
+  return ref('value', word, valueOptions).link('Select');
+}
 
 function declareFile(define: typeof defineViewType, select: (value: string) => void, name = 'file') {
   return define({
@@ -29,12 +35,12 @@ export function copyApp(mode: 'local' | 'direct' | 'explicit' | 'same-name' | 'o
         ? declareFile(defineInCopy, select, mode === 'other-name' ? 'other' : 'file') : Registered;
       defineViewTypes([Registered]);
       const handle = createView(Page);
-      const value = (mode === 'explicit' ? copyRef : ref)('value', String(launchConfig?.word), {
-        scope: 'private', refType: 'CopyValue', schema: Type.String(),
-      });
+      const word = String(launchConfig?.word);
       function publish() {
-        const result = commit(() => [handle.frame({ refs: [value],
-          body: appId + ' ' + formatRef('Select', value) + '\n\nSelected ' + selected })]);
+        const result = commit(() => [handle.frame(({ ref }) => {
+          const link = mode === 'explicit' ? selectLink(ref, word) : ref('value', word, valueOptions).link('Select');
+          return { body: appId + ' ' + link + '\n\nSelected ' + selected };
+        })]);
         if (!result.ok) throw Object.assign(new Error(result.issue.message), result.issue);
       }
       publish();

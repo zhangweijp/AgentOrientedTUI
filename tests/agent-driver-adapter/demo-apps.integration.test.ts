@@ -131,11 +131,17 @@ it('creates a real persisted Planning record and presents its detail on the next
 it('presents real Terminal output and routes tail updates to the selected opening', async () => {
     const app = await demo('terminal-app', async projectPath => ({ projectPath }));
     try {
-        await app.invoke('TerminalConsole-new_terminal_and_send_command', 'start fixture terminal', { command: 'printf AOTUI-DEMO-OUTPUT' });
+        await app.invoke('TerminalConsole-new_terminal_and_send_command', 'start fixture terminal', {
+            command: "printf '\\033[31mAOTUI-DEMO-OUTPUT\\033[0m'",
+        });
         const terminal = await watchUntil(async () => (await preview(app.running)).find(view =>
             view.type === 'Terminal' && view.body.includes('AOTUI-DEMO-OUTPUT') && !view.body.includes('Status:** running')));
+        expect(terminal.body).toContain('\u001b[31mAOTUI-DEMO-OUTPUT\u001b[0m');
         const after = await app.run.step('Read completed Terminal');
-        expect(views(after.body)).toContainEqual(expect.stringMatching(/view_type="Terminal"[\s\S]*AOTUI-DEMO-OUTPUT/));
+        const terminalMarkup = views(after.body).find(content => content.includes('AOTUI-DEMO-OUTPUT'));
+        expect(terminalMarkup).toContain('view_type="Terminal"');
+        expect(terminalMarkup).toContain('\\u{001b}[31mAOTUI-DEMO-OUTPUT\\u{001b}[0m');
+        expect(terminalMarkup).not.toContain('\u001b');
         expect((await preview(app.running)).find(view => view.id === terminal.id)?.viewInstanceId).toBe(terminal.viewInstanceId);
 
         await app.invoke('TerminalConsole-new_terminal_and_send_command', 'start second terminal', { command: 'printf SECOND-TERMINAL' });
@@ -174,5 +180,22 @@ it('presents real Terminal output and routes tail updates to the selected openin
                 expect(await outputTails()).toEqual({ [terminal.id]: 50, [reopened.id]: 50 });
             }
         } finally { expect(turn.release()).toEqual([]); }
+
+        await app.invoke('TerminalConsole-new_terminal_and_send_command', 'start cancellable Terminal command', {
+            command: 'printf "%s" "$$" > live-terminal.pid; exec sleep 20',
+        });
+        const pid = await watchUntil(async () => Number(await readFile(join(app.folder, 'live-terminal.pid'), 'utf8').catch(error => {
+            if (error.code === 'ENOENT') return '';
+            throw error;
+        })));
+        expect(process.kill(pid, 0)).toBe(true);
+        const live = await watchUntil(async () => (await preview(app.running)).find(view => view.type === 'Terminal' &&
+            view.body.includes('live-terminal.pid') && view.body.includes('Status:** running')));
+        await app.run.step('Stop the running child by closing its Terminal', [
+            modelCall('cancel-terminal', 'system-close_view', { app_id: app.appId, view_id: live.id }),
+        ]);
+        expect(app.run.results.get('cancel-terminal')).toMatchObject({ outcomeStatus: 'succeeded' });
+        expect((await preview(app.running)).some(view => view.id === live.id)).toBe(false);
+        expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
     } finally { await app.close(); }
 }, 20_000);

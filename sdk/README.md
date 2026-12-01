@@ -12,7 +12,7 @@ npm pkg set name=aotui-notes type=module aotui.app_name=notes
 npm install --save-dev --save-exact typescript@7.0.2
 ```
 
-验证待发版本时，令 `aotui_sdk_tar` 和 `aotui_core_tar` 指向同批 SDK 和 Core 制品。App 清单记录 SDK 版本，接收方需要能安装同批依赖。正式发布后可从 npm registry 安装对应版本。
+验证待发版本时，令 `aotui_sdk_tar` 和 `aotui_core_tar` 指向同批 SDK 和 Core 制品。App 的 `package.json` 记录 SDK 依赖版本，接收方需要能安装同批依赖。正式发布后可从 npm registry 安装对应版本。
 
 ```sh
 npm install --no-save --package-lock=false "$aotui_sdk_tar" "$aotui_core_tar"
@@ -82,7 +82,7 @@ npm pack
 
 ## 页面、工具与 Context
 
-`initialize(app)` 内调用一次 `app.defineViewTypes([...])`，然后开始提交。不同 App 实例可分别闭包持有文件服务、数据库连接或内存状态。Handle 由 `createView(type)` 创建，拿同一 Handle 发布更新，用新 Handle 表达重新打开。正文是 Markdown 原文，呈现层为它包装框架标记。类型名区分大小写，使用 ASCII 字母、数字、下划线，至少含一个字母。
+`initialize(app)` 内调用一次 `app.defineViewTypes([...])`，然后开始提交。不同 App 实例可分别闭包持有文件服务、数据库连接或内存状态。Handle 由 `createView(type)` 创建，拿同一 Handle 发布更新，用新 Handle 表达重新打开。正文直接传入 Markdown 原文，呈现边界统一包装并转义 XML，保留 Markdown 字面量。工具与 Ref 使用原业务值。类型名区分大小写，使用 ASCII 字母、数字、下划线，至少含一个字母。
 
 | 页面声明 | 创建与发布 | 调用 |
 | --- | --- | --- |
@@ -90,7 +90,7 @@ npm pack
 | `{ name, multiplicity: 'multiple', tools?, onClose? }` | `createView(type, { idPrefix })`，前缀可省略。框架分配不复用的 ID。 | 选择接收页面的 `view_id` 并传业务参数 |
 | `{ name, id?, staticText }` | `createView(type)` 后调用 `handle.frame()`。适合内容固定的说明页。 | 纯文本页面 |
 
-普通页面用 `handle.frame({ body, name?, refs? })` 提供投影内容。需要实例依据时使用 `defineViewType<FileContext>()({...})`，并在该类型的每个 Frame 中传入 `context`，例如文件名、版本和可写标志。Core 同步复制并深冻结 JSON Context。`enabled(context)`、`execute({ input, context })`、`onClose.execute({ context })` 使用同次提交的冻结数据。普通 direct 声明的 `enabled()` 是零参数函数。业务服务留在 App 实例闭包里，执行时复核当前对象、权限和版本。
+没有 Ref 的普通页面用 `handle.frame({ body, name? })`。需要实例依据时使用 `defineViewType<FileContext>()({...})`，并在该类型的每个 Frame 中传入 `context`，例如文件名、版本和可写标志。Core 同步复制并深冻结 JSON Context。`enabled(context)`、`execute({ input, context })`、`onClose.execute({ context })` 使用同次提交的冻结数据。普通 direct 声明的 `enabled()` 是零参数函数。业务服务留在 App 实例闭包里，执行时复核当前对象、权限和版本。
 
 两种普通 ViewType 声明写法（有 Context 时注意中间的 `()`）：
 
@@ -145,25 +145,29 @@ Context 是 App 自有的 JSON 执行依据，不是 Tool Input Schema 或默认
 
 默认使用普通 JSON Schema（TypeScript 中可用 `as const` 保留字面类型）声明工具参数与 Ref 值。也接受可导出 draft-2020-12 的 Standard JSON Schema v1；现有 TypeBox 作者用法继续受支持，但新 App 和示例优先普通 JSON Schema，无须为此安装 TypeBox。工具输入根是带有 `properties` 的对象，省略 `inputSchema` 时接受空对象。工具根上的 `additionalProperties` 缺省为 `false`，显式 `true` 允许附加属性。嵌套声明保持自身规则。`{}` 可用于接受有界 JSON 的普通字段。缺省可选键保持缺席。Core 处理实际导出的业务 Schema，自定义业务规则由 App 执行。
 
-框架支持对象、数组、固定元组、`enum`、`const`、`anyOf` 和常见范围约束。Standard Schema 可放在 Tool 输入根、Ref 值或 `refParam` 值的位置，作为普通子属性时先导出 JSON Schema。格式规则可放在 App 的业务校验中。
+框架支持对象、数组、固定元组、`enum`、`const`、`anyOf` 和常见范围约束。Standard Schema 可放在 Tool 输入根、Ref 值或 `refParam` 值的位置，作为普通子属性时先导出 JSON Schema。Schema 声明中使用 `pattern` 关键字会报错。App 可以使用同名普通业务字段，并自行校验格式。
 
-用 `ref`、`arrayRef`、`formatRef` 提供可选的只读 JSON。每项都声明完整值的 Schema，使用 `type`、`enum`、`const` 或带明确备选形状的 `anyOf`。Ref 可为 `private`（发布页）、`protected`（同一 App 实例）或 `public`（可跨 App）。`formatRef` 在正文写出 `[标签](id)` 或 `[标签](id[index])`。实际可用范围由原观察、采用时的选择及授予接收者的资格决定。
+在同一个 `handle.frame(({ ref }) => ...)` 回调中声明 Ref 并构建正文。回调同步执行一次，返回 `body`、可选的 `name`，以及 ViewType 要求的 `context`。`ref(id, value, { scope, schema, refType?, itemType? })` 把只读 JSON 值登记到该 Frame。`link(label)` 生成 `[标签](id)`。数组的 `link(label, index)` 必须在同一回调内调用，生成 `[标签](id[index])`。一项 Ref 只声明一次，可以生成多个标记，也可以省略标记。复杂页面可把 `ref` 传给同步辅助函数，参数类型用 SDK 导出的 `FrameRef`。
 
-`ref()` 和 `arrayRef()` 在构造时导出并冻结当次的 Schema 副本。修改原声明后，可用它创建采用新 Schema 的 Ref。发布时按该 Ref 的 Schema 复制、校验和冻结实际值。Ref 描述对象只接受规定的自有、可枚举数据字段。
+每项 Ref 都声明完整值的 Schema，使用 `type`、`enum`、`const` 或带明确备选形状的 `anyOf`。在回调内登记时捕获 Schema，Core 提交时复制、校验并冻结实际值。同一 Frame 内重复 ID 会报错，回调结束后登记函数失效。Ref 的 scope 为 `private`（发布页）、`protected`（同一 App 实例）或 `public`（可跨 App）。实际可用范围取决于原观察、采用时的选择及接收者授权。
 
 ```ts
-import { arrayRef, formatRef } from '@aotui/sdk';
+import { createView, defineViewType } from '@aotui/sdk';
 
-const people = arrayRef('people', [{ email: 'reader@example.test' }], {
-  scope: 'public', refType: 'Contacts', itemType: 'Person',
-  schema: { type: 'array', items: {
-    type: 'object', properties: { email: { type: 'string' } }, required: ['email'],
-  } },
+const PersonSchema = {
+  type: 'object', properties: { email: { type: 'string' } }, required: ['email'],
+} as const;
+const PeopleSchema = { type: 'array', items: PersonSchema } as const;
+const Contacts = defineViewType({ name: 'Contacts', id: 'list', multiplicity: 'single' });
+const page = createView(Contacts);
+page.frame(({ ref }) => {
+  const people = ref('people', [{ email: 'reader@example.test' }], {
+    scope: 'public', schema: PeopleSchema, refType: 'Contacts', itemType: 'Person',
+  });
+  return { body: `${people.link('联系人')}\n${people.link('第一项', 0)}` };
 });
-const body = formatRef('联系人', people) + '\n' + formatRef('第一项', people, 0);
-const refs = [people];
 ```
 
-把 `body` 和 `refs` 交给普通页面的 Frame。若页面是 `contacts.list`，地址 `$ref.contacts.list.people` 选中整个数组，`$ref.contacts.list.people[0]` 选中首个元素，后接 `.email` 可选中邮箱字符串。`refParam('Contacts', schema)` 要求实际已发布的 `Contacts` 根值。`refParam('Person', schema)` 可选实际标记为 `Person` 的数组元素。根名义与元素名义各自声明。省略名义类型时，正文中的结构标签只供阅读。
+若 App ID 为 `contacts`，该页的地址 `$ref.contacts.list.people` 选中整个数组，`$ref.contacts.list.people[0]` 选中首个元素，后接 `.email` 可选中邮箱字符串。`refParam('Contacts', PeopleSchema)` 要求实际已发布的 `Contacts` 根值。`refParam('Person', PersonSchema)` 可选实际标记为 `Person` 的数组元素。根名义与元素名义分别由 `refType` 和 `itemType` 声明。
 
 普通字段接收兼容字面值或获准的 Ref 路径。在具名参数的最外层或直接数组元素位置，以一个或多个 `$` 紧跟 `ref.` 开头的字面值需要再加一个 `$`，例如用 `$$ref.x` 传入字面量 `$ref.x`。用 `["display.name"]` 选择含点号的对象键，用 `[0]` 选择数组元素。[SDK 声明](dist/index.d.ts)

@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { arrayRef, createApp, createView, defineViewType, formatRef, ref } from '@aotui/sdk';
+import { createApp, createView, defineViewType } from '@aotui/sdk';
 
 const string = { type: 'string' };
 const people = { type: 'array', items: {
@@ -52,14 +52,14 @@ export default createApp({ app_name: 'stdio_files', initialize(app) {
     function render(current = pages) {
         return app.publish(() => {
             if (exists('projection-fault')) throw Error('Test publication fault');
-            return [index.frame(), ...current.map(({ name, view }) => {
+            return [index.frame(), ...current.map(({ name, view }) => view.frame(({ ref }) => {
                 const data = readFileSync(path(name), 'utf8');
-                const list = arrayRef('people', [{ 'display.name': '小梅 & Team' }], {
+                ref('content', data, { schema: string, scope: 'public' });
+                const list = ref('people', [{ 'display.name': '小梅 & Team' }], {
                     schema: people, scope: 'public', itemType: 'Person',
                 });
-                const refs = [ref('content', data, { schema: string, scope: 'public' }), list];
-                return view.frame({ name, body: data + '\n' + formatRef('小梅', list, 0), refs, context: { name } });
-            })];
+                return { name, body: data + '\n' + list.link('小梅', 0), context: { name } };
+            }))];
         });
     }
     const published = render();

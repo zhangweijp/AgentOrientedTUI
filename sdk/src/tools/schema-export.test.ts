@@ -4,7 +4,7 @@ import Type from 'typebox';
 import schemaContractVectors from '../../../core/src/tool/schema-contract-vectors.json' with { type: 'json' };
 import { exportSchema } from './schema-export.js';
 import { defineViewType, refParam } from './view-type-tool.js';
-import { arrayRef, readFrameRef, formatRef, ref } from '../app-factory/refs.js';
+import { collectFrameRefs } from '../app-factory/refs.js';
 import type { JsonSchemaObject, StandardJSONSchemaV1 } from './schema-types.js';
 
 function standard(declaration: JsonSchemaObject, targets: string[] = []): StandardJSONSchemaV1 {
@@ -349,28 +349,31 @@ it('checks Ref IDs and preserves the declared Schema while formatting simple loc
   const person = standard({ type: 'object', properties: { 'display.name': { type: 'string' } }, required: ['display.name'] }, targets);
   const payload = { 'display.name': '小梅' };
   const options = { scope: 'protected', schema: person } as const;
-  for (const id of ['2fa', 'items[0]', 'items.name', '$note', '名字']) {
-    expect(() => ref(id, payload, options)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref ' + id }));
-  }
-  const published = ref('_person2', payload, options);
-  expect(formatRef('小梅', { ...published, schema: person })).toBe('[小梅](_person2)');
+  const listOptions = { scope: 'protected', itemType: 'Person',
+    schema: standard({ type: 'array', items: { type: 'object' } }) } as const;
+  const { refs: [captured, array, typed] } = collectFrameRefs(({ ref }) => {
+    for (const id of ['2fa', 'items[0]', 'items.name', '$note', '名字']) {
+      expect(() => ref(id, payload, options)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref ' + id }));
+    }
+    const published = ref('_person2', payload, options);
+    expect(published.link('小梅')).toBe('[小梅](_person2)');
+    const list = ref('people', [payload], listOptions);
+    expect(list.link('People')).toBe('[People](people)');
+    const typedRoot = ref('team', [payload], { ...listOptions, refType: 'People' });
+    expect(typedRoot.link('Team')).toBe('[Team](team)');
+    expect(typedRoot.link('小梅', 0)).toBe('[小梅](team[0])');
+    expect(() => ref('person', payload, { ...options, itemType: 'Person' }))
+      .toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref person.itemType' }));
+    expect(list.link('小梅', 0)).toBe('[小梅](people[0])');
+    expect(list.link('First [note]\nNext', 0)).toBe('[First \\[note\\]&#10;Next](people[0])');
+    expect(() => list.link('Missing', 1)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID' }));
+  });
   expect(targets).toEqual(['draft-2020-12']);
-  const captured = readFrameRef('list', published, 0);
   expect(captured).toMatchObject({
-    id: '_person2', value: payload, valueSchema: { type: 'object', properties: { 'display.name': { type: 'string' } } },
+    id: '_person2', scope: 'protected', value: payload,
+    valueSchema: { type: 'object', properties: { 'display.name': { type: 'string' } } },
   });
   expect(captured).not.toHaveProperty('refType');
-  const list = arrayRef('people', [payload], { scope: 'protected', itemType: 'Person',
-    schema: standard({ type: 'array', items: { type: 'object' } }) });
-  expect(formatRef('People', list)).toBe('[People](people)');
-  expect(readFrameRef('list', list, 0)).toMatchObject({ itemType: 'Person' });
-  const typedRoot = ref('people', [payload], { ...list, refType: 'People' });
-  expect(formatRef('Team', typedRoot)).toBe('[Team](people)');
-  expect(formatRef('小梅', typedRoot, 0)).toBe('[小梅](people[0])');
-  expect(readFrameRef('list', typedRoot, 0)).toMatchObject({ refType: 'People', itemType: 'Person' });
-  expect(() => readFrameRef('list', ref('person', payload, { ...options, itemType: 'Person' }), 0))
-    .toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref list.person.itemType' }));
-  expect(formatRef('小梅', list, 0)).toBe('[小梅](people[0])');
-  expect(formatRef('First [note]\nNext', list, 0)).toBe('[First \\[note\\]&#10;Next](people[0])');
-  expect(() => formatRef('Missing', list, 1)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID' }));
+  expect(array).toMatchObject({ id: 'people', scope: 'protected', itemType: 'Person' });
+  expect(typed).toMatchObject({ id: 'team', scope: 'protected', refType: 'People', itemType: 'Person' });
 });

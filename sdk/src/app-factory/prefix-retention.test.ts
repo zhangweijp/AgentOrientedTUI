@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import * as producer from '@aotui/core/producer';
 import { bindAuthor } from '../../tests/fixtures/static-tool-cases.mjs';
-import { createApp, createView, defineViewType, ref, type AppAuthorContext, type PublishResult } from '../index.js';
+import { createApp, createView, defineViewType, type AppAuthorContext, type PublishResult } from '../index.js';
 
 it('uses one opening sequence and preserves sampled operations across a recoverable capacity fault', async () => {
     let author!: AppAuthorContext, writes = 0, closes = 0;
@@ -18,9 +18,9 @@ it('uses one opening sequence and preserves sampled operations across a recovera
     const stable = createView(File, { idPrefix: 'stable' });
     const overflow = createView(File, { idPrefix: 'overflow' });
     function frame(handle: typeof stable, payload = '') {
-        return handle.frame({
-            body: String(writes), refs: [ref('value', writes, { scope: 'public', schema: { type: 'number' } })],
-            context: { payload },
+        return handle.frame(({ ref }) => {
+            ref('value', writes, { scope: 'public', schema: { type: 'number' } });
+            return { body: String(writes), context: { payload } };
         });
     }
     const run = bindAuthor(producer, { instanceId: 'prefix-run' });

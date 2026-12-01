@@ -60,6 +60,10 @@ const CloseOnly = defineViewType<{ target: string }>()({
     name: 'CloseOnly', multiplicity: 'single',
     onClose: { execute({ context }) { return { success: true, data: { target: context.target } }; } },
 });
+const EmptyContext = defineViewType<Record<string, never>>()({
+    name: 'EmptyContext', multiplicity: 'single',
+    onClose: { execute() { return { success: true }; } },
+});
 const Panel = defineViewType({
     name: 'Panel', multiplicity: 'single',
     tools: {
@@ -75,12 +79,21 @@ const guide = createView(Guide);
 const detail = createView(Detail, { idPrefix: 'fd' });
 const close = createView(CloseOnly);
 const panel = createView(Panel);
+const empty = createView(EmptyContext);
 const original = { file: { text: 'A' }, tags: ['first'] } as const;
 const frames: ViewFrame[] = [
     guide.frame(),
     detail.frame({ body: 'File', context: original }),
     close.frame({ body: 'Close', context: { target: 'notes.txt' } }),
     panel.frame({ body: 'Panel' }),
+    detail.frame(({ ref }) => ({
+        body: ref('file', original.file.text, { scope: 'public', schema: { type: 'string' } }).link('File'),
+        name: 'File detail',
+        context: original,
+    })),
+    panel.frame(() => ({ body: 'Panel' })),
+    empty.frame({ body: 'Empty', context: {} }),
+    empty.frame(() => ({ body: 'Empty', context: {} })),
 ];
 const identity: ViewHandle = detail;
 void identity;
@@ -89,12 +102,24 @@ void identity;
 createView(Panel, { render: () => ({ body: 'wrong' }) });
 // @ts-expect-error A static frame only indicates opening.
 guide.frame({ body: 'wrong' });
+// @ts-expect-error Static pages have no frame callback.
+guide.frame(() => ({ body: 'wrong' }));
 // @ts-expect-error Direct frames do not carry a context.
 panel.frame({ body: 'Panel', context: {} });
+// @ts-expect-error Direct frame callbacks also omit context.
+panel.frame(() => ({ body: 'Panel', context: {} }));
+// @ts-expect-error A context field with undefined is still a field.
+panel.frame(() => ({ body: 'Panel', context: undefined }));
 // @ts-expect-error Typed frames require context.
 detail.frame({ body: 'File' });
+// @ts-expect-error Typed frame callbacks require context.
+detail.frame(() => ({ body: 'File' }));
+// @ts-expect-error An empty typed Context is still required.
+empty.frame(() => ({ body: 'Empty' }));
 // @ts-expect-error Typed contexts have their declared shape.
 detail.frame({ body: 'File', context: { file: { text: 2 }, tags: [] } });
+// @ts-expect-error Callback Context has the same declared shape.
+detail.frame(() => ({ body: 'File', context: { file: { text: 2 }, tags: [] } }));
 // @ts-expect-error Close-only declarations also require typed Context.
 close.frame({ body: 'Close' });
 // @ts-expect-error Routing ID belongs to the declaration.
@@ -103,6 +128,14 @@ panel.frame({ body: 'Panel', id: 'other' });
 panel.frame({ body: 'Panel', onClose: () => ({ success: true }) });
 // @ts-expect-error Binding keys were retired.
 detail.frame({ body: 'File', context: original, bindingKey: 'wrong' });
+// @ts-expect-error The frame must register refs using its callback function.
+panel.frame({ body: 'Panel', refs: [] });
+// @ts-expect-error Frame callbacks cannot return a manual publication array.
+panel.frame(() => ({ body: 'Panel', refs: [] }));
+// @ts-expect-error Frame callbacks return the same frame data fields as the object form.
+panel.frame(() => ({ body: 'Panel', extra: true }));
+// @ts-expect-error Frame callbacks run synchronously.
+panel.frame(async () => ({ body: 'Panel' }));
 // @ts-expect-error Typed Context is used by at least one tool or close operation.
 defineViewType<Context>()({ name: 'Invalid', multiplicity: 'single' });
 // @ts-expect-error Empty tools establish no use for typed Context.

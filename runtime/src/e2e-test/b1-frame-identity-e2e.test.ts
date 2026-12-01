@@ -7,7 +7,7 @@ afterAll(async () => { await fixture?.remove(); });
 
 it('isolates real Worker samples and keeps original Ref and Context through a same-ID View reopening', async () => {
     const { modulePath } = await fixture.app(`
-        import { createApp, createView, defineViewType, ref } from ${JSON.stringify(authorSdk)};
+        import { createApp, createView, defineViewType } from ${JSON.stringify(authorSdk)};
         export default createApp({ app_name: 'identity', initialize(author) {
             let target = 'A';
             const prefix = author.launchConfig.prefix;
@@ -41,9 +41,9 @@ it('isolates real Worker samples and keeps original Ref and Context through a sa
             function publish() {
                 const text = prefix + target;
                 const enabled = target === 'A';
-                return author.publish(() => [root.frame({ body: 'Panel' }), ...(page ? [page.frame({
-                    body: text, context: { target: text, enabled },
-                    refs: [ref('value', text, { scope: enabled ? 'public' : 'private', schema: { type: 'string' } })],
+                return author.publish(() => [root.frame({ body: 'Panel' }), ...(page ? [page.frame(({ ref }) => {
+                    ref('value', text, { scope: enabled ? 'public' : 'private', schema: { type: 'string' } });
+                    return { body: text, context: { target: text, enabled } };
                 })] : [])]);
             }
             author.defineViewTypes([detail, panel]);

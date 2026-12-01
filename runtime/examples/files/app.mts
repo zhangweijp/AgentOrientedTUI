@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, ftruncateSync, openSync,
   readdirSync, readFileSync, realpathSync, unwatchFile, watchFile, writeSync, type BigIntStats } from 'node:fs';
 import { join } from 'node:path';
-import { createApp, createView, defineViewType, formatRef, ref, type ToolResult, type ViewHandle } from '@aotui/sdk';
+import { createApp, createView, defineViewType, type ToolResult, type ViewHandle } from '@aotui/sdk';
 
 type FileVersion = Readonly<{ value: string; version: string }>;
 type FileContext = Readonly<{ name: string; version: string; writable: boolean }>;
@@ -106,10 +106,12 @@ export default createApp({
           '\n\nOpen: ' + ([...open.keys()].join(', ') || 'none'),
       }), ...Array.from(open, ([name, entry]) => {
         if (testTrace && existsSync(fault)) throw faultError;
-        const current = ref('text', entry.value, { scope: 'public', schema: text });
-        return entry.view.frame({
-          name, body: '# ' + name + '\n\n' + entry.value + '\n\n' + formatRef('Current text', current),
-          refs: [current], context: { name, version: entry.version, writable: entry.writable },
+        return entry.view.frame(({ ref }) => {
+          const current = ref('text', entry.value, { scope: 'public', schema: text });
+          return {
+            name, body: '# ' + name + '\n\n' + entry.value + '\n\n' + current.link('Current text'),
+            context: { name, version: entry.version, writable: entry.writable },
+          };
         });
       })];
     }

@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
+import { runInNewContext } from 'node:vm';
 import * as producer from '@aotui/core/producer';
 import { bindAuthor } from '../../tests/fixtures/static-tool-cases.mjs';
 import * as SDK from '../index.js';
-import { arrayRef, createApp, createView, defineViewType, formatRef, ref, type AppAuthorContext, type ViewType } from '../index.js';
+import { createApp, createView, defineViewType, type AppAuthorContext, type FrameRef, type ViewType } from '../index.js';
 
 const Guide = defineViewType({ name: 'Guide', id: 'instructions', staticText: '# Fixed guide' });
 const Directory = defineViewType({ name: 'Directory', multiplicity: 'single' });
@@ -18,8 +19,7 @@ function draftOf(app: ReturnType<typeof bind>) {
 describe('TypeScript App factory', () => {
     it('exports the SDK author API and captures factory metadata without reading accessors', () => {
         expect(Object.keys(SDK).sort()).toEqual([
-            'AOTUIError', 'ViewMultiplicity', 'arrayRef', 'createApp', 'createView',
-            'defineViewType', 'formatRef', 'ref', 'refParam',
+            'AOTUIError', 'ViewMultiplicity', 'createApp', 'createView', 'defineViewType', 'refParam',
         ]);
         const initialize = vi.fn();
         const readName = vi.fn(() => 'file_app');
@@ -193,10 +193,10 @@ describe('TypeScript App factory', () => {
         const first = createView(File, { idPrefix: 'fd' }), second = createView(File, { idPrefix: 'fd' });
         const reserved = defineViewType({ name: 'Reserved', multiplicity: 'single', id: 'fd_2' });
         const fileData = { 'file.path': 'src/index.ts' };
-        const firstFrame = () => {
-            const item = ref('file', fileData, { scope: 'public', schema: { type: 'object' } });
-            return first.frame({ name: title, body: '<view>Literal</view>\n' + formatRef('File', item), refs: [item] });
-        };
+        const firstFrame = () => first.frame(({ ref }) => ({
+            name: title,
+            body: '<view>Literal</view>\n' + ref('file', fileData, { scope: 'public', schema: { type: 'object' } }).link('File'),
+        }));
         const secondFrame = () => second.frame({ name: 'index.ts', body: 'second' });
         const run = bind();
         try {
@@ -270,21 +270,216 @@ describe('TypeScript App factory', () => {
         } finally { await Promise.all([main.close(), other.close()]); }
     });
 
-    it('validates each new Ref with the Schema captured when it was created', async () => {
-        const schema: { type: string; minLength?: number } = { type: 'string' };
-        const original = ref('entry', 'a', { scope: 'public', schema });
-        schema.minLength = 10;
-        const short = ref('entry', 'a', { scope: 'public', schema });
-        delete schema.minLength;
-        schema.type = 'number';
-        const numeric = ref('entry', 42, { scope: 'public', schema });
+    it('registers a Ref once for multiple links and closes the registration scope before returning', async () => {
         const page = createView(Directory);
+        const options = { scope: 'public', schema: { type: 'string' } } as const;
+        let escaped!: FrameRef;
+        let link!: (label: string) => string;
+        const render = vi.fn(({ ref }: { ref: FrameRef }) => {
+            escaped = ref;
+            const item = ref('entry', 'selected', options);
+            link = item.link;
+            expect(() => ref('entry', 'duplicate', options)).toThrow(/entry/);
+            ref('unlinked', 'known address', options);
+            return { body: item.link('First [label]\nLine') + '\n' + item.link('Second') + '\n[Handwritten](other)' };
+        });
+        const frame = page.frame(render);
+        expect(render).toHaveBeenCalledOnce();
+        expect(() => escaped('later', 'escaped', options)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID' }));
+        expect(link('Third')).toBe('[Third](entry)');
+
         const run = bind();
         try {
             await createApp({ app_name: 'files', initialize(app) {
                 app.defineViewTypes([Directory]);
-                const publish = (entry: SDK.PublishedRef) =>
-                    app.publish(() => [page.frame({ body: 'Directory', refs: [entry] })]);
+                expect(app.publish(() => [frame]).ok).toBe(true);
+            } }).initialize(run.context);
+            const draft = draftOf(run);
+            expect(draft.views[0]?.body).toBe('[First \\[label\\]&#10;Line](entry)\n[Second](entry)\n[Handwritten](other)');
+            expect(Object.values(draft.refs)).toMatchObject([
+                { id: 'entry', scope: 'public', target: { payload: 'selected' } },
+                { id: 'unlinked', scope: 'public', target: { payload: 'known address' } },
+            ]);
+            expect(render).toHaveBeenCalledOnce();
+        } finally { await run.close(); }
+    });
+
+    it('rejects a repeated Ref ID before its Schema can reenter and keeps the prior opening and epoch', async () => {
+        const first = createView(File), second = createView(File);
+        const options = { scope: 'public', schema: { type: 'string' } } as const;
+        const firstFrame = () => first.frame(({ ref }) => ({
+            body: ref('entry', 'first', options).link('First'),
+        }));
+        const duplicateExport = vi.fn(() => ({ type: 'string' }));
+        const duplicateSchema: SDK.StandardJSONSchemaV1<string> = { '~standard': {
+            version: 1, vendor: 'test', jsonSchema: { input: duplicateExport, output: duplicateExport },
+        } };
+        const run = bind();
+        try {
+            let author!: AppAuthorContext;
+            await createApp({ app_name: 'files', initialize(app) {
+                author = app;
+                app.defineViewTypes([File]);
+                expect(app.publish(() => [firstFrame()]).ok).toBe(true);
+            } }).initialize(run.context);
+            const before = draftOf(run);
+            const failed = author.publish(() => [firstFrame(), second.frame(({ ref }) => {
+                ref('entry', 'partial', options);
+                ref('entry', 'duplicate', { scope: 'public', schema: duplicateSchema });
+                return { body: 'Unreachable' };
+            })]);
+            expect(failed).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_INVALID', path: 'Ref entry', message: expect.stringContaining('entry') } });
+            expect(duplicateExport).not.toHaveBeenCalled();
+            expect(run.projection.nextPublication()).toMatchObject({ failure: { issue: failed.ok ? undefined : failed.issue } });
+
+            const reentrantExport = vi.fn(() => {
+                expect(() => register('entry', 'duplicate', { scope: 'public', schema: duplicateSchema }))
+                    .toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref entry' }));
+                return { type: 'string' };
+            });
+            let register!: FrameRef;
+            expect(author.publish(() => [firstFrame(), second.frame(({ ref }) => {
+                register = ref;
+                const entry = ref('entry', 'second', { scope: 'public', schema: { '~standard': {
+                    version: 1, vendor: 'test', jsonSchema: { input: reentrantExport, output: reentrantExport },
+                } } });
+                return { body: entry.link('Second') };
+            })]).ok).toBe(true);
+            expect(reentrantExport).toHaveBeenCalledOnce();
+            expect(duplicateExport).not.toHaveBeenCalled();
+            const after = draftOf(run);
+            expect(after.sourceEpoch).toBe(before.sourceEpoch + 1);
+            expect(after.views).toMatchObject([
+                { id: 'File_1', viewInstanceId: before.views[0]!.viewInstanceId, body: '[First](entry)' },
+                { id: 'File_2', viewInstanceId: 'm:2', body: '[Second](entry)' },
+            ]);
+            expect(Object.values(after.refs).map(ref => [ref.ownerViewId, ref.id, ref.target.payload])).toEqual([
+                ['File_1', 'entry', 'first'], ['File_2', 'entry', 'second'],
+            ]);
+        } finally { await run.close(); }
+    });
+
+    it('closes registration on callback errors and invalid output before microtasks and output inspection', async () => {
+        const page = createView(Directory);
+        const options = { scope: 'public', schema: { type: 'string' } } as const;
+        const boom = Error('frame callback failed');
+        const then = vi.fn(() => { throw Error('unexpected then access'); });
+        const body = vi.fn(() => 'unexpected body access');
+        const fail = () => { throw boom; };
+        let refuseObserver = false;
+        class OwnedPromise extends Promise<unknown> {
+            static get [Symbol.species]() {
+                if (refuseObserver) throw Error('The App owns this rejection');
+                return Promise;
+            }
+        }
+        const appOwned = OwnedPromise.reject(Error('handled by the App'));
+        void appOwned.catch(() => {});
+        refuseObserver = true;
+        const invalidOutputs = [
+            fail,
+            () => null,
+            () => ({ body: 'Thenable', get then() { return then(); } }),
+            () => ({ get body() { return body(); } }),
+            () => Promise.reject(Error('local rejection')),
+            () => runInNewContext('Promise.reject(new Error("foreign rejection"))'),
+            () => Object.setPrototypeOf(Promise.reject(Error('rejection with a null prototype')), null),
+            () => appOwned,
+        ];
+        for (const output of invalidOutputs) {
+            let escaped!: FrameRef;
+            let later!: Promise<void>;
+            let calls = 0;
+            const build = ({ ref }: { ref: FrameRef }) => {
+                calls++;
+                escaped = ref;
+                ref('before', 'discarded', options);
+                later = Promise.resolve().then(() => {
+                    expect(() => ref('microtask', 'discarded', options))
+                        .toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: '$.frame.ref' }));
+                });
+                return output();
+            };
+            expect(() => page.frame(build as never)).toThrow(output === fail ? boom : expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: '$.frame' }));
+            expect(calls).toBe(1);
+            expect(() => escaped('later', 'discarded', options)).toThrow(expect.objectContaining({ path: '$.frame.ref' }));
+            await later;
+        }
+        expect(then).not.toHaveBeenCalled();
+        expect(body).not.toHaveBeenCalled();
+
+        const asyncBody = vi.fn();
+        expect(() => page.frame((async () => { asyncBody(); return { body: 'Async' }; }) as never))
+            .toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', message: 'Frame callback must be synchronous' }));
+        expect(asyncBody).not.toHaveBeenCalled();
+        const foreignAsync = runInNewContext('(async () => { entered(); return { body: "Async" }; })', { entered: asyncBody });
+        expect(() => page.frame(foreignAsync))
+            .toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', message: 'Frame callback must be synchronous' }));
+        expect(asyncBody).not.toHaveBeenCalled();
+
+        const checkScope = vi.fn();
+        page.frame(({ ref }) => new Proxy({ body: 'Synchronous' }, {
+            ownKeys(target) {
+                checkScope();
+                expect(() => ref('late', 'active only during build', options))
+                    .toThrow(expect.objectContaining({ path: '$.frame.ref' }));
+                return Reflect.ownKeys(target);
+            },
+        }));
+        expect(checkScope).toHaveBeenCalledOnce();
+        // Let the test runner observe any unhandled rejection from an invalid return.
+        await new Promise<void>(resolve => setImmediate(resolve));
+    });
+
+    it('validates array link indexes against the actual value without reading elements', () => {
+        const page = createView(Directory);
+        let escaped!: (label: string, index?: number) => string;
+        page.frame(({ ref }) => {
+            const arrayOptions = { scope: 'protected', schema: { type: 'array', items: { type: 'string' } } } as const;
+            const list = ref('entries', ['first', 'second'], arrayOptions);
+            escaped = list.link;
+            expect(list.link('All')).toBe('[All](entries)');
+            expect(list.link('First', 0)).toBe('[First](entries[0])');
+            expect(list.link('Second', 1)).toBe('[Second](entries[1])');
+            for (const index of [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, 2, '0', null]) {
+                expect(() => Reflect.apply(list.link, undefined, ['Invalid', index]))
+                    .toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref entries' }));
+            }
+            const sparse = ref('sparse', new Array<string>(1), arrayOptions);
+            expect(() => sparse.link('Missing', 0)).toThrow(expect.objectContaining({ path: 'Ref sparse' }));
+            const scalar = ref('entry', 'not an array', { scope: 'private', schema: { type: 'string' } });
+            expect(() => Reflect.apply(scalar.link, undefined, ['Invalid', 0]))
+                .toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref entry' }));
+
+            const read = vi.fn(() => 'value');
+            const array = Object.defineProperty(['value'], '0', { get: read });
+            const linked = ref('with_accessor', array, arrayOptions);
+            expect(linked.link('First', 0)).toBe('[First](with_accessor[0])');
+            expect(read).not.toHaveBeenCalled();
+            return { body: list.link('First', 0) };
+        });
+        expect(escaped('All')).toBe('[All](entries)');
+        expect(() => escaped('First', 0)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref entries' }));
+    });
+
+    it('validates each new Ref with the Schema captured when it was created', async () => {
+        const schema: { type: string; minLength?: number } = { type: 'string' };
+        const page = createView(Directory);
+        const makeFrame = (value: string | number) => page.frame(({ ref }) => {
+            ref('entry', value, { scope: 'public', schema });
+            return { body: 'Directory' };
+        });
+        const original = makeFrame('a');
+        schema.minLength = 10;
+        const short = makeFrame('a');
+        delete schema.minLength;
+        schema.type = 'number';
+        const numeric = makeFrame(42);
+        const run = bind();
+        try {
+            await createApp({ app_name: 'files', initialize(app) {
+                app.defineViewTypes([Directory]);
+                const publish = (frame: SDK.ViewFrame) => app.publish(() => [frame]);
                 expect(publish(original).ok).toBe(true);
                 const [previous] = Object.values(draftOf(run).refs);
                 expect(previous).toMatchObject({ valueSchema: { type: 'string' }, target: { payload: 'a' } });
@@ -302,17 +497,20 @@ describe('TypeScript App factory', () => {
     it('captures nested ArrayRef Schema at declaration and copies the data at publish time', async () => {
         const schema = { type: 'array', items: { type: 'string', minLength: 1 } };
         const values = ['initial'];
-        const original = arrayRef('entries', values, { scope: 'public', itemType: 'Entry', schema });
-        schema.items.minLength = 10;
-        const stricter = arrayRef('entries', values, { scope: 'public', itemType: 'Entry', schema });
-        values[0] = 'first';
         const page = createView(Directory);
+        const makeFrame = () => page.frame(({ ref }) => {
+            ref('entries', values, { scope: 'public', itemType: 'Entry', schema });
+            return { body: 'Directory' };
+        });
+        const original = makeFrame();
+        schema.items.minLength = 10;
+        const stricter = makeFrame();
+        values[0] = 'first';
         const run = bind();
         try {
             await createApp({ app_name: 'files', initialize(app) {
                 app.defineViewTypes([Directory]);
-                const publish = (entry: SDK.PublishedRef) =>
-                    app.publish(() => [page.frame({ body: 'Directory', refs: [entry] })]);
+                const publish = (frame: SDK.ViewFrame) => app.publish(() => [frame]);
                 expect(publish(original).ok).toBe(true);
                 const [previous] = Object.values(draftOf(run).refs);
                 expect(previous).toMatchObject({
@@ -333,32 +531,38 @@ describe('TypeScript App factory', () => {
         } finally { await run.close(); }
     });
 
-    it('rejects a Ref accessor before formatting its Markdown marker', () => {
+    it('rejects a Ref options accessor during registration before formatting a marker', () => {
         const read = vi.fn(() => 'getter ran');
-        const malformed: SDK.PublishedRef = {
-            id: 'entry', scope: 'public', schema: { type: 'string' },
-            get value() { return read(); },
+        const options = {
+            scope: 'public' as const, schema: { type: 'string' } as const,
+            get refType() { return read(); },
         };
-        expect.soft(() => formatRef('Entry', malformed)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID' }));
+        const page = createView(Directory);
+        expect.soft(() => page.frame(({ ref }) => ({ body: ref('entry', 'value', options).link('Entry') })))
+            .toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref entry.options' }));
         expect(read).not.toHaveBeenCalled();
     });
 
     it.each(['an accessor', 'a hidden field', 'an unknown field', 'a symbol field'] as const)(
-        'rejects a Ref with %s before replacing the installed frame',
+        'rejects Ref options with %s before replacing the installed frame',
         async kind => {
             const read = vi.fn(() => 'getter ran');
             const close = vi.fn(() => ({ success: true as const }));
             const Detail = defineViewType({ name: 'Detail', multiplicity: 'multiple', onClose: { execute: close } });
             const first = createView(Detail), second = createView(Detail);
-            const initial: SDK.PublishedRef = { id: 'entry', value: 'retained', scope: 'public', schema: { type: 'string' } };
+            const options = { scope: 'public', schema: { type: 'string' } } as const;
             const faults = {
-                'an accessor': () => Object.defineProperty({ ...initial }, 'value', { get: read }),
-                'a hidden field': () => Object.defineProperty({ ...initial }, 'refType', { value: 'Entry' }),
-                'an unknown field': () => ({ ...initial, extra: true }),
-                'a symbol field': () => ({ ...initial, [Symbol('extra')]: true }),
+                'an accessor': () => Object.defineProperty({ ...options }, 'schema', { get: read }),
+                'a hidden field': () => Object.defineProperty({ ...options }, 'refType', { value: 'Entry' }),
+                'an unknown field': () => ({ ...options, extra: true }),
+                'a symbol field': () => ({ ...options, [Symbol('extra')]: true }),
             };
             const malformed = faults[kind]();
-            const initialFrame = () => first.frame({ body: 'Initial', refs: [initial] });
+            const frame = (handle: typeof first, body: string, definition = options) => handle.frame(({ ref }) => {
+                ref('entry', 'retained', definition);
+                return { body };
+            });
+            const initialFrame = () => frame(first, 'Initial');
             const run = bind();
             try {
                 let author!: AppAuthorContext;
@@ -370,20 +574,25 @@ describe('TypeScript App factory', () => {
                 const old = draftOf(run);
                 const view = old.views[0]!;
                 {
-                    const failed = author.publish(() => [second.frame({ body: 'Malformed', refs: [malformed] })]);
+                    const failed = author.publish(() => [frame(second, 'Malformed', malformed)]);
                     expect.soft(read).not.toHaveBeenCalled();
                     expect(failed).toMatchObject({
-                        ok: false, issue: { code: 'SNAPSHOT_INVALID', path: expect.stringContaining('View Detail.refs[0]') },
+                        ok: false, issue: { code: 'SNAPSHOT_INVALID', path: 'Ref entry.options' },
                     });
                     if (failed.ok) throw Error('Expected rejection');
                     expect(run.projection.nextPublication()).toMatchObject({ failure: { issue: failed.issue } });
                     expect(await run.registry.closeView(view.type, { viewId: view.id, viewInstanceId: view.viewInstanceId })).toMatchObject({ status: 'completed' });
                     expect(close).toHaveBeenCalledOnce();
                     expect(Object.values(old.refs)[0]).toMatchObject({ target: { payload: 'retained' } });
-                    expect(author.publish(() => [initialFrame(), second.frame({ body: 'Healthy', refs: [initial] })]).ok).toBe(true);
-                    expect(draftOf(run).views).toMatchObject([
+                    expect(author.publish(() => [initialFrame(), frame(second, 'Healthy')]).ok).toBe(true);
+                    const repaired = draftOf(run);
+                    expect(repaired.sourceEpoch).toBe(old.sourceEpoch + 1);
+                    expect(repaired.views).toMatchObject([
                         { id: view.id, viewInstanceId: view.viewInstanceId, body: 'Initial' },
                         { id: 'Detail_2', viewInstanceId: 'm:2', body: 'Healthy' },
+                    ]);
+                    expect(Object.values(repaired.refs).map(ref => [ref.ownerViewId, ref.id])).toEqual([
+                        [view.id, 'entry'], ['Detail_2', 'entry'],
                     ]);
                 }
             } finally { await run.close(); }
@@ -413,6 +622,37 @@ describe('TypeScript App factory', () => {
             expect(execute.mock.calls).toEqual([[{ input: {} }]]);
             expect(closeEnabled.mock.calls).toEqual([[]]);
             expect(close.mock.calls).toEqual([[]]);
+        } finally { await run.close(); }
+    });
+
+    it('applies the same Context presence contract to object frames and synchronous callbacks', async () => {
+        const Empty = defineViewType<Record<string, never>>()({
+            name: 'Empty', multiplicity: 'single', onClose: { execute: () => ({ success: true }) },
+        });
+        const ordinary = createView(Directory), contextual = createView(Empty), guide = createView(Guide);
+        const run = bind();
+        try {
+            await createApp({ app_name: 'files', initialize(app) {
+                app.defineViewTypes([Directory, Empty, Guide]);
+                expect(app.publish(() => [
+                    guide.frame(), ordinary.frame({ body: 'Ordinary' }), contextual.frame({ body: 'Contextual', context: {} }),
+                ]).ok).toBe(true);
+                const objectDraft = draftOf(run);
+                expect(objectDraft.viewContexts).toEqual({ Empty: {} });
+                for (const context of [{}, undefined]) {
+                    expect(app.publish(() => [ordinary.frame((() => ({ body: 'Invalid', context })) as never)]))
+                        .toMatchObject({ ok: false, issue: { code: 'TOOL_BINDING_INVALID', path: 'View Directory.context' } });
+                }
+                expect(app.publish(() => [contextual.frame((() => ({ body: 'Missing' })) as never)]))
+                    .toMatchObject({ ok: false, issue: { code: 'TOOL_BINDING_INVALID', path: 'View Empty.context' } });
+                expect(app.publish(() => [
+                    guide.frame(), ordinary.frame(() => ({ body: 'Ordinary' })),
+                    contextual.frame(() => ({ body: 'Contextual', context: {} })),
+                ]).ok).toBe(true);
+                const callbackDraft = draftOf(run);
+                expect(callbackDraft.views).toEqual(objectDraft.views);
+                expect(callbackDraft.viewContexts).toEqual(objectDraft.viewContexts);
+            } }).initialize(run.context);
         } finally { await run.close(); }
     });
 
@@ -520,6 +760,86 @@ describe('TypeScript App factory', () => {
         } finally { await run.close(); }
     });
 
+    it('leaves Ref and Context capture to Core before enabled callbacks, including on recovery', async () => {
+        const refValue = { title: 'Original' }, contextValue = { title: 'Original' };
+        const enumerateRef = vi.fn(Reflect.ownKeys), enumerateContext = vi.fn(Reflect.ownKeys);
+        const value = new Proxy(refValue, { ownKeys: enumerateRef });
+        const context = new Proxy(contextValue, { ownKeys: enumerateContext });
+        const exportToolSchema = vi.fn(() => ({ type: 'object', properties: {} }));
+        const toolSchema: SDK.StandardJSONSchemaV1 = { '~standard': {
+            version: 1, vendor: 'test', jsonSchema: { input: exportToolSchema, output: exportToolSchema },
+        } };
+        let author!: AppAuthorContext;
+        let reenter = false;
+        const enabled = vi.fn(() => {
+            refValue.title = 'Mutation from enabled';
+            contextValue.title = 'Mutation from enabled';
+            if (reenter) expect(author.publish(() => [])).toMatchObject({ ok: false });
+            return true;
+        });
+        const Control = defineViewType({ name: 'Control', multiplicity: 'single', tools: {
+            read: { description: 'Read', inputSchema: toolSchema, enabled, execute: () => ({ success: true }) },
+        } });
+        const Detail = defineViewType<typeof contextValue>()({
+            name: 'Detail', multiplicity: 'multiple', onClose: { execute: () => ({ success: true }) },
+        });
+        const control = createView(Control), detail = createView(Detail);
+        const options = { scope: 'private', schema: { type: 'object', properties: { title: { type: 'string' } },
+            required: ['title'] } } as const;
+        const buildDetail = (payload: typeof refValue) => detail.frame(({ ref }) => ({
+            body: ref('entry', payload, options).link('Entry'),
+            context,
+        }));
+        const detailFrame = buildDetail(value);
+        expect(enumerateRef).not.toHaveBeenCalled();
+        expect(enumerateContext).not.toHaveBeenCalled();
+        const controlFrame = control.frame({ body: 'Control' });
+        const run = bind();
+        try {
+            await createApp({ app_name: 'files', initialize(app) {
+                author = app;
+                app.defineViewTypes([Control, Detail]);
+                expect(app.publish(() => [controlFrame, detailFrame]).ok).toBe(true);
+            } }).initialize(run.context);
+            expect(enumerateRef).toHaveBeenCalledOnce();
+            expect(enumerateContext).toHaveBeenCalledOnce();
+            const before = draftOf(run);
+            const originalDetail = before.views[1]!;
+            const [record] = Object.values(before.refs);
+            expect(record).toMatchObject({ scope: 'private', target: { payload: { title: 'Original' } } });
+            expect(before.viewContexts?.[originalDetail.id]).toEqual({ title: 'Original' });
+            expect(Object.isFrozen(record!.target.payload)).toBe(true);
+            expect(Object.isFrozen(refValue)).toBe(false);
+
+            const getTitle = vi.fn(() => 'Accessed getter');
+            const getValue = Object.defineProperty({ title: 'Getter' }, 'title', { get: getTitle });
+            const cycle = { title: 'Cycle', next: null as object | null };
+            cycle.next = cycle;
+            for (const malformed of [getValue, cycle, { title: 'Non-JSON', extra: () => {} }]) {
+                expect(author.publish(() => [controlFrame, buildDetail(malformed)])).toMatchObject({
+                    ok: false, issue: { code: 'SNAPSHOT_SERIALIZATION_ERROR', path: expect.stringContaining('$.views[1].refs[0]["value"]') },
+                });
+            }
+            expect(getTitle).not.toHaveBeenCalled();
+            expect(enabled).toHaveBeenCalledOnce();
+
+            reenter = true;
+            expect(author.publish(() => [controlFrame, detailFrame])).toMatchObject({
+                ok: false, issue: { code: 'SNAPSHOT_INVALID', path: '$.build' },
+            });
+            reenter = false;
+            expect(author.publish(() => [controlFrame, detailFrame]).ok).toBe(true);
+            const repaired = draftOf(run);
+            expect(repaired.sourceEpoch).toBe(before.sourceEpoch + 1);
+            expect(repaired.views[1]).toMatchObject({ id: originalDetail.id, viewInstanceId: originalDetail.viewInstanceId });
+            expect(exportToolSchema).toHaveBeenCalledOnce();
+            expect(enumerateRef).toHaveBeenCalledTimes(3);
+            expect(enumerateContext).toHaveBeenCalledTimes(3);
+            expect(Object.values(repaired.refs)[0]?.target.payload).toEqual({ title: 'Mutation from enabled' });
+            expect(record?.target.payload).toEqual({ title: 'Original' });
+        } finally { await run.close(); }
+    });
+
     it('rejects forbidden static fields and instance options, dense-frame violations and reentry', async () => {
         for (const extra of [{ multiplicity: 'single' }, { tools: {} }, { onClose: {} }, { region: 'static' }, { updateMode: 'static' }]) {
             expect(() => defineViewType({ name: 'Static', staticText: '', ...extra } as never))
@@ -537,11 +857,13 @@ describe('TypeScript App factory', () => {
                 for (const options of [{ id: 'other' }, { idPrefix: 'other' }, { region: 'static' }]) {
                     expect(app.publish(() => [createView(Directory, options as never).frame({ body: '' })]).ok).toBe(false);
                 }
-                for (const data of [{ body: 'wrong' }, { name: 'wrong' }, { refs: [] }, { context: {} }, undefined]) {
+                for (const data of [{ body: 'wrong' }, { name: 'wrong' }, { refs: [] }, { context: {} }, undefined, () => ({ body: 'wrong' })]) {
                     expect(app.publish(() => [(guide.frame as (...args: unknown[]) => SDK.ViewFrame)(data)]).ok).toBe(false);
                 }
-                for (const extra of [{ context: {} }, { context: undefined }, { bindingKey: 'old' }, { name: null }]) {
-                    expect(app.publish(() => [page.frame({ body: '', ...extra } as never)]).ok).toBe(false);
+                for (const extra of [{ context: {} }, { context: undefined }, { refs: [] }, { bindingKey: 'old' }, { name: null }]) {
+                    const output = { body: '', ...extra };
+                    expect(app.publish(() => [page.frame(output as never)]).ok).toBe(false);
+                    expect(app.publish(() => [page.frame((() => output) as never)]).ok).toBe(false);
                 }
                 const asyncBuild = vi.fn();
                 expect(app.publish((async () => { asyncBuild(); return []; }) as never)).toMatchObject({

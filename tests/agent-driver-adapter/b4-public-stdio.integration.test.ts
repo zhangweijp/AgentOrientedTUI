@@ -17,7 +17,7 @@ type Plan = { status: string; selection: { turnId: string; apps: Selection[] }; 
     closeRoutes: { appId: string; viewId: string }[]; desktop: string; issues: unknown[]; systemIssues: unknown[] };
 const consumer = process.env.AOTUI_PACKAGE_CONSUMER_DIR;
 const cli = resolve(consumer ?? '.', consumer ? 'node_modules/@aotui/runtime/dist/stdio.js' : 'runtime/dist/stdio.js');
-const sdk = pathToFileURL(resolve(consumer ?? '.', consumer ? 'node_modules/@aotui/sdk/dist/index.js' : 'sdk/dist/index.js')).href;
+const sdk = consumer ? '@aotui/sdk' : pathToFileURL(resolve('sdk/dist/index.js')).href;
 const late = resolve('runtime/src/e2e-test/fixtures/neutral-raw.py');
 const examples = resolve(consumer ?? '.', consumer ? 'node_modules/@aotui/runtime/examples' : 'runtime/examples');
 
@@ -69,7 +69,7 @@ function bridge() {
 const vectors = JSON.parse(readFileSync(join(examples, 'stdio-v5-vectors.json'), 'utf8'));
 const hello: { protocol: string; majorVersion: number } = vectors.initialize.params;
 const source = `
-import { createApp, createView, defineViewType, ref } from ${JSON.stringify(sdk)};
+import { createApp, createView, defineViewType } from ${JSON.stringify(sdk)};
 import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
@@ -86,16 +86,18 @@ export default createApp({ app_name: 'narrow', initialize(app) {
         }, required: ['choice'] }, execute() { return { success: false, error: { code: 'BAD', message: 'Not scheduled' } }; } },
     }, onClose: { execute() { return { success: true, data: { calls: ++calls } }; } } });
     app.defineViewTypes([Guide, Detail]);
-    const refs = [ref('data', 'alpha', { scope: 'public', refType: 'Text', schema: string }),
-        ref('limited', 'secret', { scope: 'protected', schema: string }),
-        ref('numbers', [1, 2], { scope: 'public', itemType: 'Score', schema: { type: 'array', items: number } })];
-    if (app.launchConfig?.large) refs.push(ref('large', 'x'.repeat(2_100_000), { scope: 'public', schema: string }));
     if (app.launchConfig?.holdClose) app.registerLifecycle({ async close() {
         writeFileSync(join(app.launchConfig.folder, 'cleanup-entered'), '');
         while (!existsSync(join(app.launchConfig.folder, 'cleanup-release'))) await setTimeout(5);
     } });
     const guide = createView(Guide), page = createView(Detail);
-    const published = app.publish(() => [guide.frame(), page.frame({ body: 'Original <&> body', refs })]);
+    const published = app.publish(() => [guide.frame(), page.frame(({ ref }) => {
+        ref('data', 'alpha', { scope: 'public', refType: 'Text', schema: string });
+        ref('limited', 'secret', { scope: 'protected', schema: string });
+        ref('numbers', [1, 2], { scope: 'public', itemType: 'Score', schema: { type: 'array', items: number } });
+        if (app.launchConfig?.large) ref('large', 'x'.repeat(2_100_000), { scope: 'public', schema: string });
+        return { body: 'Original <&> body' };
+    })]);
     if (!published.ok) throw Error(published.issue.message);
 } });
 `;
@@ -124,7 +126,7 @@ function choose(sample: AppObservation): Selection {
 }
 
 it('switches directly to major 5 and adopts exactly the selected native Tools, Ref and close actions', async () => {
-    const folder = await mkdtemp(join(tmpdir(), 'aotui-stdio-v5-'));
+    const folder = await mkdtemp(join(consumer ?? tmpdir(), 'aotui-stdio-v5-'));
     const client = bridge();
     const modulePath = join(folder, 'app.mjs');
     await writeFile(modulePath, source);
@@ -254,7 +256,7 @@ it('switches directly to major 5 and adopts exactly the selected native Tools, R
 }, 15000);
 
 it('keeps frozen cross-App data across close waits and the original physical exit', async () => {
-    const folder = await mkdtemp(join(tmpdir(), 'aotui-stdio-close-'));
+    const folder = await mkdtemp(join(consumer ?? tmpdir(), 'aotui-stdio-close-'));
     const client = bridge();
     const modulePath = join(folder, 'app.mjs');
     await writeFile(modulePath, source);
@@ -319,7 +321,7 @@ it('releases the Preparing Turn after the stdio input ends during a real Command
 }, 15000);
 
 it('bounds the complete public Ref result while retaining each selected source', async () => {
-    const folder = await mkdtemp(join(tmpdir(), 'aotui-stdio-ref-bytes-'));
+    const folder = await mkdtemp(join(consumer ?? tmpdir(), 'aotui-stdio-ref-bytes-'));
     const client = bridge();
     const modulePath = join(folder, 'app.mjs');
     await writeFile(modulePath, source);
@@ -355,7 +357,7 @@ it('bounds the complete public Ref result while retaining each selected source',
 }, 15000);
 
 it('preserves bounded startup diagnostics and actual cleanup reports over major 5', async () => {
-    const folder = await mkdtemp(join(tmpdir(), 'aotui-stdio-startup-'));
+    const folder = await mkdtemp(join(consumer ?? tmpdir(), 'aotui-stdio-startup-'));
     const client = bridge();
     try {
         await client.call('initialize', hello);

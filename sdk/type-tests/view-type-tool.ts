@@ -1,5 +1,5 @@
 import Type from 'typebox';
-import { createApp, createView, defineViewType, ref, refParam, type ArgsOf, type JsonValue,
+import { createApp, createView, defineViewType, refParam, type ArgsOf, type JsonValue,
     type StandardJSONSchemaV1, type ViewHandle } from '@aotui/sdk';
 // @ts-expect-error Per-page author bindings have left the root entry.
 import type { ViewBindings } from '@aotui/sdk';
@@ -224,6 +224,9 @@ const Unions = defineViewType({
 void Unions;
 
 const choice = { anyOf: [{ const: 'fast' }, { const: 'accurate' }] } as const;
-ref('current_choice', 'fast', { scope: 'public', schema: choice });
-// @ts-expect-error A pure anyOf publication must match a declared branch.
-ref('current_choice', 'turbo', { scope: 'public', schema: choice });
+createView(Unions).frame(({ ref }) => {
+    const current = ref('current_choice', 'fast', { scope: 'public', schema: choice });
+    // @ts-expect-error A pure anyOf publication must match a declared branch.
+    ref('current_choice', 'turbo', { scope: 'public', schema: choice });
+    return { body: current.link('Current') };
+});

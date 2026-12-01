@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createApp, createView, defineViewType, formatRef, ref, type ToolResult, type ViewHandle } from '@aotui/sdk';
+import { createApp, createView, defineViewType, type ToolResult, type ViewHandle } from '@aotui/sdk';
 import { fileIO, type FileText } from './file-io.mjs';
 import { fileChanged, fileEncoding, fileReadOnly, fileShared, fileUnavailable, textInput, textSchema } from './files.js';
 
@@ -48,12 +48,12 @@ export default createApp({
         function publish(pages = files) {
             return app.publish(() => [
                 directory.frame({ body: 'Files A.txt and B.txt.' }),
-                ...Array.from(pages, ([name, { text, version, view }]) => {
+                ...Array.from(pages, ([name, { text, version, view }]) => view.frame(({ ref }) => {
                     const writable = name !== 'A.txt' || aWritable;
                     const content = ref('content', text, { scope: writable ? 'public' : 'private', schema: textSchema });
-                    return view.frame({ name, body: name + '\n' + text + '\n' + formatRef('Content', content), refs: [content],
-                        context: { name, version, writable } });
-                }),
+                    return { name, body: name + '\n' + text + '\n' + content.link('Content'),
+                        context: { name, version, writable } };
+                })),
             ]);
         }
         function publishChange(journalWritten = true): ToolResult {

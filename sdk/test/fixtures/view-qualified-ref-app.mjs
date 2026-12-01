@@ -1,4 +1,4 @@
-import { arrayRef, createApp, createView, defineViewType, formatRef, refParam } from '@aotui/sdk';
+import { createApp, createView, defineViewType, refParam } from '@aotui/sdk';
 
 const Phase = {
     type: 'object', properties: { owner: { type: 'string' }, title: { type: 'string' } },
@@ -31,14 +31,14 @@ export default createApp({
         const guide = createView(Guide);
         function plan(name, readOwner) {
             const handle = createView(Plan, { idPrefix: name });
-            return () => {
+            return () => handle.frame(({ ref }) => {
                 const owner = readOwner();
                 const title = 'Design ' + owner;
-                const phases = arrayRef('completed_phases', [{ owner, title }], {
+                const phases = ref('completed_phases', [{ owner, title }], {
                     schema: Phases, scope: 'protected', refType: 'PhaseList', itemType: 'Phase',
                 });
-                return handle.frame({ name, body: formatRef('Completed phases', phases) + '\n' + formatRef(title, phases, 0), refs: [phases] });
-            };
+                return { name, body: phases.link('Completed phases') + '\n' + phases.link(title, 0) };
+            });
         }
         const a = plan('plan_a', () => 'A');
         const b = plan('plan_b', () => ownerB);

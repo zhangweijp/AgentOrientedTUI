@@ -1,6 +1,6 @@
 ---
 name: aotui-app-builder
-description: Use when designing or implementing an AOTUI application with @aotui/sdk, especially Root instructions, shared ViewType tools and page context, typed Ref/ArrayRef selection, and progressive disclosure.
+description: Use when designing or implementing an AOTUI application with @aotui/sdk, especially Root instructions, shared ViewType tools and page context, typed Ref selection, and progressive disclosure.
 ---
 
 # AOTUI App Builder
@@ -31,11 +31,13 @@ For the standard native Tool adapter choose ASCII letters, digits and underscore
 
 For a business object published as a Ref, show a meaningful label and its local Ref marker. The model passes `$ref.app_id.view_id.local_ref`, using the App and View IDs from the publishing page XML. Core resolves against the adopted Turn's original Snapshot. The handler receives deeply readonly business parameters. IDs can remain inside App state and Ref payloads.
 
-Publish every Ref with its scope and value schema. Use `private` for the owning page, `protected` for pages in the same App instance, or `public` for authorized cross-App use in the Turn. Use `ref('current', value, { scope: 'protected', refType: 'Note', schema: NoteSchema })` or `arrayRef('notes', values, { scope: 'protected', refType: 'NotebookNotes', itemType: 'Note', schema: { type: 'array', items: NoteSchema } as const })`. `refType` labels the root value. `itemType` independently labels array elements. Declare an array once and use its element markers to label individual selections.
+Declare Refs and build the body in one `page.frame(({ ref }) => ...)` callback. The callback runs once synchronously and returns the ordinary Frame fields, including `context` when required. Each `ref(id, value, options)` registers one Ref for that Frame. Pass `ref` to synchronous helpers using the SDK's exported `FrameRef` type.
 
-Use `formatRef('Notes', notes)` for the collection marker and `formatRef('Draft', notes, 0)` for the element marker `[Draft](notes[0])`. In App `journal`, View `notes_view`, the full address is `$ref.journal.notes_view.notes[0]`. For an object key containing a dot, use a JSON-quoted member after the Ref ID, such as `$ref.journal.notes_view.current["file.name"]`. Ordinary named business fields accept a literal or a full Ref address. Add one leading `$` when a literal argument or direct array element starts with one or more dollar signs followed by `ref.`. Send literal `$ref.x` as `$$ref.x` and literal `$$ref.x` as `$$$ref.x`. Other leading dollar signs, nested JSON, and text containing `$ref.` in the middle are ordinary data. Use `refParam` where the App requires a published source.
+Every Ref declares a value schema and scope. Use `private` for the owning page, `protected` for pages in the same App instance, or `public` for authorized cross-App use in the Turn. Register a single object with `ref('current', value, { scope: 'protected', refType: 'Note', schema: NoteSchema })`. For an array, use `const notes = ref('notes', values, { scope: 'protected', refType: 'NotebookNotes', itemType: 'Note', schema: NoteListSchema })`. `refType` labels the root value. `itemType` independently labels array elements.
 
-For an ordinary string parameter, the Agent can select a granted field such as `$ref.journal.notes_view.notes[0].title`. Object keys use dot notation or JSON-quoted brackets, and array indices use numbers. A `refParam` parameter requires a whole published Ref or a declared ArrayRef element with its nominal label. Host policy can restrict each visible Ref to particular receiving mounts. The Agent can inspect the declared schema of any visible Ref and directly read a visible public value through `system-inspect_ref`.
+Use `notes.link('Notes')` for the collection marker. Inside the same callback, call `notes.link('Draft', 0)` for the element marker `[Draft](notes[0])`. In App `journal`, View `notes_view`, the full address is `$ref.journal.notes_view.notes[0]`. For an object key containing a dot, use a JSON-quoted member after the Ref ID, such as `$ref.journal.notes_view.current["file.name"]`. Ordinary named business fields accept a literal or a full Ref address. Add one leading `$` when a literal argument or direct array element starts with one or more dollar signs followed by `ref.`. Send literal `$ref.x` as `$$ref.x` and literal `$$ref.x` as `$$$ref.x`. Other leading dollar signs, nested JSON, and text containing `$ref.` in the middle are ordinary data. Use `refParam` where the App requires a published source.
+
+For an ordinary string parameter, the Agent can select a granted field such as `$ref.journal.notes_view.notes[0].title`. Object keys use dot notation or JSON-quoted brackets, and array indices use numbers. A `refParam` parameter requires a whole published Ref or an array element with a nominal type declared by `itemType`. Host policy can restrict each visible Ref to particular receiving mounts. The Agent can inspect the declared schema of any visible Ref and directly read a visible public value through `system-inspect_ref`.
 
 ```ts
 import { defineViewType, refParam } from '@aotui/sdk';
@@ -79,7 +81,7 @@ export function defineNotes(
 // whole is the original readonly list when supplied.
 ```
 
-- `refParam(type, ObjectSchema)` selects one object, including a natural ArrayRef element.
+- `refParam(type, ObjectSchema)` selects a whole object Ref or an object element of an array Ref with that type.
 - `refParam(type, { type: "array", items: ObjectSchema } as const)` selects a complete list whose root `refType` matches. Its model input is one string.
 - `{ type: "array", items: refParam(...) }` takes an array of complete Ref or element addresses. Order and duplicates remain. `[]` is a supplied empty selection.
 - Omit optional property names from `required`; omitted fields remain absent. An explicit Ref input must be a valid address string even when the selected JSON value is null.
@@ -92,7 +94,7 @@ The App still checks that resolved objects exist, belong to the intended current
 
 ## Views and instructions
 
-A View is an independent Agent work page. For fixed guidance use `defineViewType({ name, id, staticText })` and call `handle.frame()` without arguments. For current work use an ordinary ViewType and supply raw Markdown `body` in each frame. A `single` page takes its declared `id` or type name, including across separate openings. `multiple` pages get fresh `<prefix>_<n>` IDs using the type name or the supplied `idPrefix`. Use a new handle to represent a new opening.
+A View is an independent Agent work page. For fixed guidance use `defineViewType({ name, id, staticText })` and call `handle.frame()` without arguments. Ordinary pages without Refs can pass `{ body, name? }` directly to `handle.frame`, with `context` for a contextual ViewType. A `single` page takes its declared `id` or type name, including across separate openings. `multiple` pages get fresh `<prefix>_<n>` IDs using the type name or the supplied `idPrefix`. Use a new handle to represent a new opening.
 
 When an open receipt needs a routing ID, use the successful `PublishResult.viewId(handle)`. For the current healthy local frame use `app.readViewId(handle)`.
 

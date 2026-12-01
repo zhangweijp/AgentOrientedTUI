@@ -1,6 +1,6 @@
 {
   "name": "@aotui/sdk",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Build Agent-Oriented TUI Apps with TypeScript",
   "type": "module",
   "main": "dist/index.js",

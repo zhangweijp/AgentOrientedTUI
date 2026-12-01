@@ -40,7 +40,15 @@ const ideLifecycleSupport: 'app-lifecycle-v4' = ideFactory.appLifecycleSupport;
 const ideToolAuthoringProtocol: 'view-type-tools-v11' = ideFactory.toolAuthoringProtocol;
 void [ideLifecycleSupport, ideToolAuthoringProtocol, ideFactory];`;
     await fs.writeFile(path.join(folder, 'sdk-types.ts'), `import { Type } from 'typebox';
-import { createApp, createView, defineViewType, formatRef, ref, refParam, type ArgsOf, type AppLifecycleCallbacks } from '@aotui/sdk';
+import { createApp, createView, defineViewType, refParam, type ArgsOf, type AppLifecycleCallbacks, type FrameRef } from '@aotui/sdk';
+// @ts-expect-error Ref registration is scoped to the Frame callback.
+import { ref } from '@aotui/sdk';
+// @ts-expect-error One scoped declaration handles object and array Refs.
+import { arrayRef } from '@aotui/sdk';
+// @ts-expect-error Local links are produced by the scoped Ref handle.
+import { formatRef } from '@aotui/sdk';
+// @ts-expect-error Ref handles are inferred from their scoped declarations.
+import type { PublishedRef } from '@aotui/sdk';
 ${refOnly ? '' : ideTypeImports}
 import type { TUIAppFactory } from '@aotui/core/producer';
 const Counter = defineViewType({ name: 'Counter', multiplicity: 'multiple', tools: {
@@ -74,14 +82,23 @@ const Counter = defineViewType({ name: 'Counter', multiplicity: 'multiple', tool
 export type CounterRefArgs = ArgsOf<typeof Counter.tools.inspect_record>;
 const owner: AppLifecycleCallbacks = { async close() {} };
 ${refOnly ? '' : ideTypeAssertions}
+const RecordSchema = Type.Object({ id: Type.String() });
+function recordLink(ref: FrameRef) {
+ return ref('current_record', { id: 'record-1' }, { scope: 'protected', refType: 'Record', schema: RecordSchema }).link('Current record');
+}
+function rejectOldFrames(handle: ReturnType<typeof createView<typeof Counter>>) {
+ // @ts-expect-error Frame objects accept only page data.
+ handle.frame({ body: 'Record', refs: [] });
+ // @ts-expect-error Frame callbacks return only page data.
+ handle.frame(() => ({ body: 'Record', refs: [] }));
+}
 const factory = createApp({
  app_name: 'package_types',
  initialize(app) {
   app.defineViewTypes([Counter]);
   app.registerLifecycle(owner);
   const handle = createView(Counter, { idPrefix: 'counter' });
-  const selected = ref('current_record', { id: 'record-1' }, { scope: 'protected', refType: 'Record', schema: Type.Object({ id: Type.String() }) });
-  app.publish(() => [handle.frame({ body: formatRef('Current record', selected), refs: [selected] })]);
+  app.publish(() => [handle.frame(({ ref }) => ({ body: recordLink(ref) }))]);
  },
 });
 const lifecycleSupport: 'app-lifecycle-v4' = factory.appLifecycleSupport;
@@ -122,7 +139,7 @@ export const findApp = (desktop: IDesktop, appId: AppID, instanceId: string) => 
     await fs.writeFile(witnessPath, '', { flag: 'wx' });
     await fs.writeFile(toolAppPath, `import { appendFileSync } from 'node:fs';
 import Type from 'typebox';
-import { createApp, createView, defineViewType, formatRef, ref, refParam } from '@aotui/sdk';
+import { createApp, createView, defineViewType, refParam } from '@aotui/sdk';
 const filePath = '/open/a.txt';
 // This test-only witness is outside Tool Result and the App projection.
 const witnessFile = ${JSON.stringify(witnessPath)};
@@ -165,12 +182,11 @@ export default createApp({
   app.registerLifecycle({ close() {} });
   const guide = createView(Guide), page = createView(File, { idPrefix: 'file_a' });
   function publish() {
-   return app.publish(() => {
+   return app.publish(() => [guide.frame(), page.frame(({ ref }) => {
     const current = ref('current_file', { filePath, content }, { scope: 'protected', refType: 'File',
       schema: Type.Object({ filePath: Type.String(), content: Type.String() }) });
-    return [guide.frame(), page.frame({ body: formatRef('Current file', current) + '\\n\\n' + content,
-      refs: [current], context: { filePath } })];
-   });
+    return { body: current.link('Current file') + '\\n\\n' + content, context: { filePath } };
+   })]);
   }
   const first = publish();
   if (!first.ok) throw new Error(first.issue.message);

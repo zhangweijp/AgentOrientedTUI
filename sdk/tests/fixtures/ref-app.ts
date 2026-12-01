@@ -1,5 +1,5 @@
 import Type from 'typebox';
-import { arrayRef, createApp, createView, defineViewType, formatRef, ref, refParam, type ToolResult, type ViewHandle, type ViewFrame } from '@aotui/sdk';
+import { createApp, createView, defineViewType, refParam, type ToolResult, type ViewHandle, type ViewFrame } from '@aotui/sdk';
 type FixturePage = { handle: ViewHandle; frame(): ViewFrame };
 
 const NoteSchema = Type.Object({ id: Type.String(), title: Type.String(), text: Type.String() },
@@ -76,15 +76,15 @@ export default createApp({
     }
     function setOpened(want: boolean): ToolResult {
       if (want && !detail) {
-        const proposed = (() => { const handle = createView(NoteDetailType, { idPrefix: 'detail' }); const displayName = 'Notes'; return { handle, frame: () => {
+        const proposed = (() => { const handle = createView(NoteDetailType, { idPrefix: 'detail' }); const displayName = 'Notes'; return { handle, frame: () => handle.frame(({ ref }) => {
             const current = ref('current', notes[0]!, noteRefOptions);
-            const list = arrayRef('notes', notes, notesRefOptions);
-            return handle.frame({ name: displayName, refs: [current, list], body: [
-                formatRef('Current note: First note', current), formatRef('All notes', list),
-                ...notes.flatMap((note, index) => [formatRef(note.title, list, index), note.text]),
+            const list = ref('notes', notes, notesRefOptions);
+            return { name: displayName, body: [
+                current.link('Current note: First note'), list.link('All notes'),
+                ...notes.flatMap((note, index) => [list.link(note.title, index), note.text]),
                 '## Inspection', inspection,
-              ].join('\n\n') });
-          } }; })();
+              ].join('\n\n') };
+          }) }; })();
         opening = true;
         try {
           const result = commit(() => [root.frame(), workspace.frame(), proposed.frame()]);

@@ -204,6 +204,58 @@ describe('planning-app self-managed sqlite persistence (Worker E2E)', () => {
         }
     }, 30000);
 
+    it('persists updates and completions to the Plan, Phase and Task selected through published Refs', async () => {
+        const root = makeTempDir('planning-ref-selection-');
+        const dbPath = join(root, 'planning.sqlite');
+        const desktopId = createDesktopId('ref-selection');
+        const db = createPlanningDatabase(dbPath);
+        const runtime = createRuntime({ worker: { timeoutMs: 10000 } });
+        try {
+            const desktop = await runtime.createDesktop({ id: desktopId });
+            const running = await openPlanning(desktop, 'planning-selection', { planningDbPath: dbPath });
+            const listRef = `$ref.${running.appId}.plan_list`;
+            const detailRef = `$ref.${running.appId}.plan_detail`;
+            const success = { status: 'completed', admitted: true, result: { success: true } };
+
+            expect(await callTool(desktop, running, 'create_plan', { title: 'Release', phases: [
+                { title: 'Design', tasks: [{ title: 'Unchanged' }, { title: 'Draft' }] },
+                { title: 'Review', tasks: [{ title: 'Sign off' }] },
+            ] })).toMatchObject(success);
+            const before = await waitForObservedText(desktop, running, '[Draft](pending_tasks[1])');
+            const detailBefore = before.views.find(view => view.id === 'plan_detail')!;
+            expect(detailBefore.body).toContain('[Review](upcoming_phases[0])');
+
+            expect(await callTool(desktop, running, 'update_plan', { plan: `${listRef}.active_plan`, title: 'Release v2' })).toMatchObject(success);
+            expect(await callTool(desktop, running, 'update_task', { task: `${detailRef}.pending_tasks[1]`, title: 'Ship' })).toMatchObject(success);
+            expect(await callTool(desktop, running, 'complete_task', { task: `${detailRef}.pending_tasks[1]` })).toMatchObject(success);
+            expect(await callTool(desktop, running, 'complete_phase', { phase: `${detailRef}.upcoming_phases[0]` })).toMatchObject({
+                ...success, result: { success: true, data: { tasksCompleted: 1 } },
+            });
+
+            const after = await waitForObservedText(desktop, running, '[Review](completed_phases[0])');
+            const detailAfter = after.views.find(view => view.id === detailBefore.id)!;
+            expect(detailAfter.viewInstanceId).toBe(detailBefore.viewInstanceId);
+            expect(detailAfter.body).toContain('[Release v2](plan_detail_current)');
+            expect(detailAfter.body).toContain('[Design](current_phase)');
+            expect(detailAfter.body).toContain('[Unchanged](pending_tasks[0])');
+            expect(detailAfter.body).toContain('[Ship](completed_tasks[0])');
+            expect(detailAfter.body).not.toContain('[Draft]');
+            expect((await desktop.beginClose().completion).ok).toBe(true);
+
+            await db.initDatabase();
+            expect(await db.getPlans(desktopId)).toMatchObject([{ title: 'Release v2', phases: [
+                { title: 'Design', status: 'pending', tasks: [
+                    { title: 'Unchanged', status: 'pending' },
+                    { title: 'Ship', status: 'completed' },
+                ] },
+                { title: 'Review', status: 'completed', tasks: [{ title: 'Sign off', status: 'completed' }] },
+            ] }]);
+        } finally {
+            db.closeDatabase();
+            await runtime.beginClose().completion;
+        }
+    }, 30000);
+
     it('protects concurrent dual-Worker writers on the same sqlite file so every reported-success write is readable', async () => {
         const root = makeTempDir('planning-dual-');
         const dbPath = join(root, 'planning.sqlite');
