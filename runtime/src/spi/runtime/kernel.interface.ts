@@ -1,6 +1,6 @@
 import type {
-    AdoptTurnResult, AppID, AppLaunchConfig, DesktopID, Issue, ObserveResult, PreviewResult,
-    ReceiptAccess, ReceiptLocator, TurnSelection, WaitOptions,
+    AppID, AppLaunchConfig, DesktopID, Issue, PreviewResult,
+    ReceiptAccess, ReceiptLocator, Turn, WaitOptions,
 } from '@aotui/core';
 import type { AppInteractionPolicy } from '@aotui/core/host';
 import type { UpdateSignal } from '../core/signals.js';
@@ -44,7 +44,6 @@ interface AppIdentity {
 }
 
 export interface RunningApp extends AppIdentity {
-    observe(): Promise<ObserveResult>;
     preview(): Promise<PreviewResult>;
     readReceipt(invocationId: string, options?: WaitOptions): Promise<ReceiptAccess>;
     beginClose(): CloseHandle;
@@ -72,7 +71,7 @@ export interface IDesktop {
     openApp(installationId: string, options?: OpenAppOptions): Promise<RunningApp>;
     listApps(): readonly AppDiscoveryInfo[];
     getRunningApp(appId: AppID, instanceId: string): RunningAppResult;
-    adoptTurn(selection: TurnSelection): AdoptTurnResult;
+    beginTurn(): Turn<RunningApp>;
     readReceipt(locator: ReceiptLocator, options?: WaitOptions): Promise<ReceiptAccess>;
     beginCloseApp(appId: AppID, instanceId: string): CloseHandle;
     beginClose(): CloseHandle;

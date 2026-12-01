@@ -6,23 +6,31 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SemanticAOTUIDrivenSourceOptions } from './semantic-aotui-driven-source.js';
 import type {
-    AppID, AppDiscoveryInfo, AppSnapshot, IDesktop, Invocation, InvokeResult, Issue,
-    PreviewResult, Receipt, Turn, TurnSelection, UpdateSignal, ViewSnapshot, WaitOptions,
+    AdoptTurnResult, AppID, AppDiscoveryInfo, AppObservation, AppObserveResult, IDesktop, Invocation, InvokeResult, Issue,
+    PreviewResult, Receipt, RunningApp, Turn, TurnSelection, UpdateSignal, ViewSnapshot, WaitOptions,
 } from '@aotui/runtime';
 import { createProviderToolSchemaPolicy, type MeasureModelRequest } from '@aotui/agent-driver-v2';
+
+// The Adapter unit fixture injects Desktop outcomes, including intentionally
+// malformed metadata. The Worker E2E uses the real Core Turn and Presenter.
+const settled = vi.hoisted(() => new WeakMap<Turn<never>, readonly AppObserveResult[]>());
+vi.mock('@aotui/core/host', async importOriginal => ({
+    ...await importOriginal<typeof import('@aotui/core/host')>(),
+    getTurnObservations: (turn: Turn<never>) => settled.get(turn),
+}));
 
 const app = (id: string, status: AppDiscoveryInfo['status'] = 'running', instanceId = id + '-instance'): AppDiscoveryInfo =>
     status === 'registered' ? { installationId: id, name: id, status } :
         { installationId: id, name: id, status, appId: id as AppID, instanceId };
 
-function snapshot(appId: string, revision = 1, name = 'multi_open_file'): AppSnapshot {
+type FixtureSnapshot = AppObservation & Readonly<{ id: string }>;
+function snapshot(appId: string, revision = 1, name = 'multi_open_file'): FixtureSnapshot {
     return {
         id: appId + '-snapshot-' + revision, appId: appId as AppID, instanceId: appId + '-instance',
         views: [{ id: 'workspace', viewInstanceId: appId + '-view', type: 'AnyView', name: 'Workspace',
             body: 'current ' + appId + ' revision ' + revision, toolIds: ['tool'], canClose: false }],
         refs: [], tools: [{ multiplicity: 'single', id: 'tool', name, viewType: 'AnyView', description: 'Current View Tool',
             inputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false } }],
-        release: () => [],
     };
 }
 
@@ -34,25 +42,25 @@ function harness(installed = [app('one')], options: SemanticAOTUIDrivenSourceOpt
     const updates = new Set<(signal: UpdateSignal) => void>();
     type Probe = { appId: string; client: ReturnType<typeof clientFor> };
     const clients: Probe[] = [];
-    const releases = new WeakMap<AppSnapshot, () => readonly Issue[]>();
-    let current: Turn | undefined;
-    const adopted = new WeakSet<AppSnapshot>();
+    const held = new WeakMap<Turn<never>, Map<AppID, () => readonly Issue[]>>();
+    let preparing: Turn<RunningApp> | undefined, current: Turn<RunningApp> | undefined;
+    type Sample = Readonly<{ status: 'observed'; observation: AppObservation; cleanup: () => readonly Issue[] }> |
+        Readonly<{ status: 'rejected'; issue: Issue }>;
+    const inactive = { status: 'rejected' as const, issue: { code: 'TURN_NOT_ACTIVE', message: 'The Turn was released.' } };
     function clientFor(appId: string) {
         const results = new Map<string, Receipt>();
         const release = vi.fn((_id: string): readonly Issue[] => []);
         const identify = () => installed.find(app => app.appId === appId)?.instanceId ?? appId + '-instance';
         return {
-            observe: vi.fn(async (): Promise<{ status: 'observed'; snapshot: AppSnapshot } | { status: 'rejected'; issue: Issue }> => {
-                const original = snapshots.get(appId)!;
+            observe: vi.fn(async (): Promise<Sample> => {
+                const { id, ...original } = snapshots.get(appId)!;
                 let supplied = false;
                 const cleanup = () => {
                     if (supplied) return [];
                     supplied = true;
-                    return release(original.id);
+                    return release(id);
                 };
-                const snapshot = { ...original, instanceId: identify(), release: () => adopted.has(snapshot) ? [] : cleanup() };
-                releases.set(snapshot, cleanup);
-                return { status: 'observed', snapshot };
+                return { status: 'observed', observation: Object.freeze({ ...original, instanceId: identify() }), cleanup };
             }),
             preview: vi.fn(async (): Promise<PreviewResult> => ({
                 status: 'previewed', appId: appId as AppID, instanceId: identify(),
@@ -69,24 +77,65 @@ function harness(installed = [app('one')], options: SemanticAOTUIDrivenSourceOpt
             }),
         };
     }
+    const adopt = vi.fn((selection: TurnSelection): AdoptTurnResult => {
+        const candidate = preparing;
+        if (!candidate || selection.turn !== candidate || !settled.has(candidate)) return inactive;
+        const prior = current;
+        current = candidate;
+        preparing = undefined;
+        settled.delete(candidate);
+        const selected = new Set(selection.apps.map(({ appId }) => appId));
+        const cleanupIssues = [...(prior?.release() ?? [])];
+        const releases = held.get(candidate)!;
+        for (const [appId, cleanup] of releases) {
+            if (selected.has(appId)) continue;
+            releases.delete(appId);
+            cleanupIssues.push(...cleanup());
+        }
+        return { status: 'adopted', cleanupIssues };
+    });
     const desktop = {
         id: 'desktop' as IDesktop['id'], listApps: vi.fn(() => installed),
-        adoptTurn: vi.fn((selection: TurnSelection): ReturnType<IDesktop['adoptTurn']> => {
-            current?.release();
-            for (const { snapshot } of selection.apps) adopted.add(snapshot);
-            const turn: Turn = {
+        beginTurn: vi.fn((): Turn<RunningApp> => {
+            if (preparing) throw Object.assign(new Error('A Turn is already preparing.'), { code: 'TURN_PREPARING_EXISTS' });
+            const releases = new Map<AppID, () => readonly Issue[]>();
+            let attempted = false;
+            const turn: Turn<RunningApp> = {
                 get isCurrent() { return current === turn; },
+                async observe(apps) {
+                    if (preparing !== turn) return inactive;
+                    if (attempted) return { status: 'rejected', issue: { code: 'TURN_ALREADY_OBSERVED', message: 'The Turn already observed.' } };
+                    attempted = true;
+                    const outcomes: AppObserveResult[] = [];
+                    for (const { appId, instanceId } of apps) {
+                        const result = await clients.find(client => client.appId === appId)!.client.observe();
+                        if (preparing !== turn) return { ...inactive,
+                            ...(result.status === 'observed' ? { cleanupIssues: result.cleanup() } : {}) };
+                        if (result.status === 'rejected') outcomes.push({ ...result, appId, instanceId });
+                        else {
+                            releases.set(appId, result.cleanup);
+                            outcomes.push({ status: 'observed', observation: result.observation });
+                        }
+                    }
+                    settled.set(turn, Object.freeze(outcomes));
+                    return { status: 'observed', apps: outcomes };
+                },
+                adopt(selection) { return adopt(selection); },
                 invoke: (request, options) => clients.find(client => client.appId === request.appId)!.client.invoke(request, options),
                 inspectRef: () => ({ status: 'rejected', issue: { code: 'REF_NOT_VISIBLE', message: 'No mock data' } }),
                 readPublicRefs: () => ({ status: 'ready', refs: [] }),
                 release() {
-                    if (current !== turn) return [];
-                    current = undefined;
-                    return selection.apps.flatMap(({ snapshot }) => releases.get(snapshot)?.() ?? []);
+                    if (preparing === turn) preparing = undefined;
+                    if (current === turn) current = undefined;
+                    settled.delete(turn);
+                    const cleanup = [...releases.values()];
+                    releases.clear();
+                    return cleanup.flatMap(release => release());
                 },
             };
-            current = turn;
-            return { status: 'adopted', turn, cleanupIssues: [] };
+            held.set(turn, releases);
+            preparing = turn;
+            return turn;
         }),
         getSystemLogs: vi.fn((): Array<{timestamp: number; message: string}> => []),
         openApp: vi.fn(async (id: string) => {
@@ -100,11 +149,12 @@ function harness(installed = [app('one')], options: SemanticAOTUIDrivenSourceOpt
         getRunningApp: vi.fn((appId: string, instanceId: string) => {
             let probe = clients.find(entry => entry.appId === appId);
             if (!probe) { probe = { appId, client: clientFor(appId) }; clients.push(probe); }
-            return { status: 'ready', app: { ...probe.client, appId, instanceId, beginClose: () => ({ completion: desktop.beginAppClose(appId, instanceId) }) } };
+            return { status: 'ready', app: { preview: probe.client.preview, readReceipt: probe.client.readReceipt,
+                appId, instanceId, beginClose: () => ({ completion: desktop.beginAppClose(appId, instanceId) }) } };
         }),
     };
     const source = new SemanticAOTUIDrivenSource(desktop as unknown as IDesktop, options);
-    return { source, desktop, snapshots, clients, installed, updates };
+    return { source, desktop, snapshots, clients, installed, updates, adopt };
 }
 async function consume(source: SemanticAOTUIDrivenSource) {
     const context = await source.getContext(); await context.adopt!(); return context;
@@ -144,17 +194,23 @@ describe('SemanticAOTUIDrivenSource', () => {
         const h = harness(), first = await consume(h.source), name = findTool(first, '-multi_open_file');
         h.snapshots.set('one', snapshot('one', 2));
         const preview = await h.source.getContext();
+        expect(JSON.stringify(first.messages)).toContain('current one revision 1');
+        expect(JSON.stringify(preview.messages)).toContain('current one revision 2');
         expect((await preview.executeTool!(name, {}, 'preview'))?.error?.code).toBe('SEMANTIC_CONTEXT_NOT_ADOPTED');
         expect((await preview.executeTool!('system-close_app', { app_id: 'one' }, 'preview-close'))?.error?.code).toBe('SEMANTIC_CONTEXT_NOT_ADOPTED');
         expect(h.desktop.beginAppClose).not.toHaveBeenCalled();
         await first.executeTool!(name, {}, 'before');
         expect(h.clients[0].client.invoke).toHaveBeenCalledTimes(1);
         await preview.adopt!(); await preview.adopt!();
-        expect(h.desktop.adoptTurn).toHaveBeenCalledTimes(2);
+        expect(h.adopt).toHaveBeenCalledTimes(2);
         expect((await first.executeTool!(name, {}, 'old'))?.error?.code).toBe('SEMANTIC_CONTEXT_RELEASED');
         expect((await first.executeTool!('system-close_app', { app_id: 'one' }, 'old-close'))?.error?.code).toBe('SEMANTIC_CONTEXT_RELEASED');
         await preview.executeTool!(name, {}, 'after');
-        expect(h.desktop.adoptTurn.mock.calls.map(([selection]) => selection.apps[0]?.snapshot.id)).toEqual(['one-snapshot-1', 'one-snapshot-2']);
+        const selections = h.adopt.mock.calls.map(([selection]) => selection);
+        expect(selections.map(({ apps }) => apps[0])).toMatchObject([
+            { appId: 'one', instanceId: 'one-instance' }, { appId: 'one', instanceId: 'one-instance' },
+        ]);
+        expect(selections[0]?.turn).not.toBe(selections[1]?.turn);
         await preview.release!(); h.source.dispose();
     });
 
@@ -162,7 +218,7 @@ describe('SemanticAOTUIDrivenSource', () => {
         const h = harness(), first = await consume(h.source), name = findTool(first, '-multi_open_file');
         h.snapshots.set('one', snapshot('one', 2));
         const next = await h.source.getContext();
-        h.desktop.adoptTurn.mockReturnValueOnce({ status: 'rejected', issue: { code: 'OBSERVATION_UNAVAILABLE', message: 'gone' } } as never);
+        h.adopt.mockReturnValueOnce({ status: 'rejected', issue: { code: 'OBSERVATION_UNAVAILABLE', message: 'gone' } } as never);
         expect(() => next.adopt!()).toThrow(expect.objectContaining({ code: 'SEMANTIC_ADOPTION_FAILED' }));
 
         expect((await first.executeTool!(name, {}, 'still-current'))?.outcomeStatus).toBe('succeeded');
@@ -174,8 +230,8 @@ describe('SemanticAOTUIDrivenSource', () => {
         const cleanup = { code: 'OBSERVATION_INTERNAL_ERROR', message: 'retirement failed' };
         const onCleanupIssues = vi.fn();
         const h = harness([app('one')], { onCleanupIssues });
-        const adopt = h.desktop.adoptTurn.getMockImplementation()!;
-        h.desktop.adoptTurn.mockImplementationOnce(selection => ({ ...adopt(selection), cleanupIssues: [cleanup] }));
+        const adopt = h.adopt.getMockImplementation()!;
+        h.adopt.mockImplementationOnce(selection => ({ ...adopt(selection), cleanupIssues: [cleanup] }));
         const context = await consume(h.source);
         expect(onCleanupIssues).toHaveBeenCalledExactlyOnceWith([cleanup]);
         expect(await context.executeTool!('one-AnyView-multi_open_file', {}, 'after-cleanup')).toMatchObject({ outcomeStatus: 'succeeded' });
@@ -218,7 +274,7 @@ describe('SemanticAOTUIDrivenSource', () => {
         const context = await h.source.getContext();
         h.clients[0]!.client.release.mockReturnValueOnce([cleanup]);
         const rejected = { code: 'OBSERVATION_UNAVAILABLE', message: 'gone' };
-        h.desktop.adoptTurn.mockReturnValueOnce({ status: 'rejected', issue: rejected } as never);
+        h.adopt.mockReturnValueOnce({ status: 'rejected', issue: rejected } as never);
         expect(() => context.adopt!()).toThrow(expect.objectContaining({
             code: cleanup.code, issues: [cleanup],
             cause: expect.objectContaining({ code: 'SEMANTIC_ADOPTION_FAILED', cause: rejected }),
@@ -230,10 +286,10 @@ describe('SemanticAOTUIDrivenSource', () => {
     it('submits the complete list and keeps the old turn on an invalid App candidate', async () => {
         const h = harness([app('one'), app('two')]), first = await consume(h.source);
         const next = await h.source.getContext();
-        h.desktop.adoptTurn.mockReturnValueOnce({ status: 'rejected', issue: { code: 'OBSERVATION_UNAVAILABLE', message: 'gone' } } as never);
+        h.adopt.mockReturnValueOnce({ status: 'rejected', issue: { code: 'OBSERVATION_UNAVAILABLE', message: 'gone' } } as never);
         expect(() => next.adopt!()).toThrow(expect.objectContaining({ code: 'SEMANTIC_ADOPTION_FAILED',
             cause: { code: 'OBSERVATION_UNAVAILABLE', message: 'gone' } }));
-        expect(h.desktop.adoptTurn.mock.calls[1]?.[0].apps).toHaveLength(2);
+        expect(h.adopt.mock.calls[1]?.[0].apps).toHaveLength(2);
         expect((await first.executeTool!('one-AnyView-multi_open_file', {}, 'old'))?.outcomeStatus).toBe('succeeded');
         for (const item of h.clients) expect(item.client.release).toHaveBeenCalled();
         await next.release!(); await h.source.dispose();
@@ -300,10 +356,14 @@ describe('SemanticAOTUIDrivenSource', () => {
         const h = harness(), before = snapshot('one');
         h.snapshots.set('one', before);
         const prepared = await h.source.getContext();
+        const turn = h.desktop.beginTurn.mock.results[0]!.value!;
         h.snapshots.set('one', { ...before, id: 'replaced', views: [{ ...before.views[0]!, viewInstanceId: 'new-opening' }] });
         try {
+            expect(settled.get(turn)?.[0]).toMatchObject({
+                status: 'observed', observation: { views: [{ viewInstanceId: 'one-view' }] },
+            });
             await prepared.adopt!();
-            expect(h.desktop.adoptTurn.mock.calls[0]?.[0].apps[0]?.snapshot.views[0]?.viewInstanceId).toBe('one-view');
+            expect(h.adopt.mock.calls[0]?.[0].turn).toBe(turn);
             expect(h.clients[0]?.client.preview).not.toHaveBeenCalled();
             expect(prepared.messages.some(message => String(message.content).includes('current one revision 1'))).toBe(true);
         } finally { await prepared.release?.(); await h.source.dispose(); }
@@ -319,8 +379,9 @@ describe('SemanticAOTUIDrivenSource', () => {
         const base = h.desktop.getRunningApp.getMockImplementation()!;
         h.desktop.getRunningApp.mockImplementationOnce((id, instanceId) => {
             const result = base(id, instanceId);
-            const observe = result.app.observe.getMockImplementation()!;
-            result.app.observe.mockImplementationOnce(async () => {
+            const capture = h.clients[0]!.client.observe;
+            const observe = capture.getMockImplementation()!;
+            capture.mockImplementationOnce(async () => {
                 entered();
                 await proceed;
                 return observe();
@@ -335,8 +396,8 @@ describe('SemanticAOTUIDrivenSource', () => {
             resume();
             expect(await pending).toEqual({ messages: [], tools: {} });
             expect(h.clients[0]!.client.release).toHaveBeenCalledExactlyOnceWith('one-snapshot-1');
-            expect(h.desktop.getRunningApp).toHaveBeenCalledTimes(1);
-            expect(h.desktop.adoptTurn).not.toHaveBeenCalled();
+            expect(h.clients[1]!.client.observe).not.toHaveBeenCalled();
+            expect(h.adopt).not.toHaveBeenCalled();
             expect(onCleanupIssues).toHaveBeenCalledExactlyOnceWith([cleanup]);
         } finally { resume(); await h.source.dispose(); }
     });
@@ -350,7 +411,7 @@ describe('SemanticAOTUIDrivenSource', () => {
         const edit = findTool(initial, '-multi_open_file');
         const target = { app_id: 'one', view_id: 'workspace' };
         try {
-            expect(h.desktop.adoptTurn.mock.calls[0]?.[0].apps[0]).toMatchObject({
+            expect(h.adopt.mock.calls[0]?.[0].apps[0]).toMatchObject({
                 viewIds: ['workspace'], toolIds: ['tool'], refs: [{ viewId: 'workspace', refId: 'selected' }], closeViewIds: ['workspace'],
             });
             expect(await initial.executeTool!('system-collapse_view', { ...target, note: 'Keep selection' }, 'fold')).toMatchObject({ outcomeStatus: 'succeeded' });
@@ -359,7 +420,7 @@ describe('SemanticAOTUIDrivenSource', () => {
             expect(folded.tools[edit]).toBeUndefined();
             expect(JSON.stringify(folded.messages)).toContain('Keep selection');
             expect(JSON.stringify(folded.messages)).not.toContain('$ref.one.workspace.selected');
-            expect(h.desktop.adoptTurn.mock.calls.at(-1)?.[0].apps[0]).toMatchObject({
+            expect(h.adopt.mock.calls.at(-1)?.[0].apps[0]).toMatchObject({
                 viewIds: [], toolIds: [], refs: [], closeViewIds: ['workspace'],
             });
             expect(await folded.executeTool!('system-close_view', target, 'independent-close')).toMatchObject({ outcomeStatus: 'succeeded' });
@@ -401,6 +462,35 @@ describe('SemanticAOTUIDrivenSource', () => {
             await collapsed.release?.();
             h.source.dispose();
         }
+    });
+
+    it('releases an aborted expansion preparation while the budget callback is still running', async () => {
+        const h = harness(), target = { app_id: 'one', view_id: 'workspace' };
+        const initial = await consume(h.source);
+        await initial.executeTool!('system-collapse_view', { ...target, note: 'keep' }, 'collapse');
+        const folded = await consume(h.source), active = h.adopt.mock.calls.at(-1)![0].turn!;
+        const controller = new AbortController();
+        let ready!: () => void, resume!: () => void;
+        const entered = new Promise<void>(resolve => { ready = resolve; });
+        const proceed = new Promise<void>(resolve => { resume = resolve; });
+        const result = folded.executeTool!('system-expand_view', target, 'expand', { async checkExpansion() {
+            ready();
+            await proceed;
+            return { method: 'utf8-bytes', inputBytes: 1, estimated: 1, safety: 0, inputLimit: 100, outputReserved: 10 };
+        } }, controller.signal);
+        try {
+            await Promise.race([entered, result.then(() => { throw new Error('Expansion did not measure the candidate.'); })]);
+            await expect(h.source.getContext()).rejects.toMatchObject({ code: 'TURN_PREPARING_EXISTS' });
+            controller.abort();
+            const successor = await h.source.getContext();
+            expect(active.isCurrent).toBe(true);
+            expect(JSON.stringify(successor.messages)).toContain('keep');
+            await successor.release?.();
+            resume();
+            expect(await result).toMatchObject({ outcomeStatus: 'rejected', error: { code: 'WINDOW_EXPANSION_UNAVAILABLE' } });
+            expect(h.adopt).toHaveBeenCalledTimes(2);
+            expect(active.isCurrent).toBe(true);
+        } finally { resume(); await result; await h.source.dispose(); }
     });
 
     it('binds close, collapse and expand to the observed instance and keeps the layout in the Source', async () => {
@@ -555,7 +645,7 @@ describe('SemanticAOTUIDrivenSource', () => {
         const create = h.desktop.getRunningApp.getMockImplementation()!;
         h.desktop.getRunningApp.mockImplementation((appId, instanceId) => {
             const scope = create(appId, instanceId);
-            if (appId === 'two') scope.app.observe.mockResolvedValueOnce({
+            if (appId === 'two') h.clients.find(item => item.appId === appId)!.client.observe.mockResolvedValueOnce({
                 status: 'rejected',
                 issue: { code: 'SNAPSHOT_INVALID', message: 'Unexpected <value>&\nRetry', path: '$.<ref&>' },
             });
@@ -649,8 +739,10 @@ describe('SemanticAOTUIDrivenSource', () => {
         send('attention_requested');
         expect(listener).not.toHaveBeenCalled();
         h.source.setAppEnabled('one', true);
-        const contexts = await Promise.all(Array.from({ length: 2 }, () => h.source.getContext()));
-        await expect(h.source.getContext()).rejects.toThrow('SEMANTIC_CONTEXT_CAPACITY');
+        const first = await consume(h.source);
+        const second = h.source.getContext();
+        await expect(h.source.getContext()).rejects.toMatchObject({ code: 'TURN_PREPARING_EXISTS' });
+        const contexts = [first, await second];
         h.source.dispose(); unsubscribe();
         expect(h.desktop.output.unsubscribe).toHaveBeenCalledTimes(1);
         expect(h.clients[0].client.release).toHaveBeenCalledTimes(2);
@@ -670,7 +762,7 @@ describe('SemanticAOTUIDrivenSource', () => {
         await invalid.adopt?.();
         const badClient = h.clients.find(entry => entry.appId === 'bad')!.client;
         expect(badClient.release).not.toHaveBeenCalled();
-        expect(h.desktop.adoptTurn.mock.calls[0]![0].apps.find(item => item.snapshot.appId === 'bad')?.toolIds).toEqual([]);
+        expect(h.adopt.mock.calls[0]![0].apps.find(item => item.appId === 'bad')?.toolIds).toEqual([]);
 
         h.snapshots.set('bad', snapshot('bad', 2, 'read'));
         await invalid.release!();
@@ -781,7 +873,7 @@ it('withdraws hinted business routes and fixed optional Console according to the
         expect(hinted.context.tools.run_code?.inputSchema).toEqual(complete.tools.run_code?.inputSchema);
         expect(hinted.context.messages.some(message => String(message.content).includes('input tokens'))).toBe(false);
         await hinted.context.adopt?.();
-        expect(h.desktop.adoptTurn.mock.calls.at(-1)?.[0].apps).toMatchObject([
+        expect(h.adopt.mock.calls.at(-1)?.[0].apps).toMatchObject([
             { viewIds: [], toolIds: [], refs: [], closeViewIds: ['workspace'] },
         ]);
         expect(hinted.context.tools.run_code).toBeDefined();
@@ -829,7 +921,7 @@ describe('model-visible presentation contract', () => {
             h.installed[0] = app('one', 'registered');
             const closed = await consume(h.source);
             expect(texts(closed)).toEqual(stable);
-            expect(h.desktop.adoptTurn.mock.calls.at(-1)?.[0].apps).toEqual([]);
+            expect(h.adopt.mock.calls.at(-1)?.[0].apps).toEqual([]);
             await closed.release!();
 
             h.installed[0] = app('one', 'running', 'new-instance');
@@ -897,7 +989,7 @@ describe('model-visible presentation contract', () => {
         const body = '# Content\n\n```xml\n<record id="business">keep</record>\n```';
         h.snapshots.set('one', { ...source, views: [
             { ...source.views[0]!, id: 'guide', type: 'Guide', viewInstanceId: 'guide-instance', static: true, toolIds: [], body },
-            { ...source.views[0]!, body },
+            { ...source.views[0]!, body: body + '\n\n[Items](items)' },
         ], refs: [{ viewId: 'workspace', refId: 'items', scope: 'protected',
             itemType: 'Item', valueSchema: { type: 'array', items: { type: 'object' } } }] });
         const context = await consume(h.source);
@@ -911,7 +1003,9 @@ describe('model-visible presentation contract', () => {
             expect(message.content).toContain('app_id="one" app_name="one"');
         }
         expect(views.map(view => view.region)).toEqual(['static', 'dynamic']);
-        expect(views[1].content).toMatch(/protected \$ref\.one\.workspace\.items.*shape array.*element type Item/);
+        expect(views[1].content).toContain('[Items](items)');
+        expect(views[1].content).not.toContain('Available references');
+        expect(context.tools['system-inspect_ref']).toBeDefined();
         expect(Object.keys(context.tools)).toContain('one-AnyView-multi_open_file');
         expect((context.tools['one-AnyView-multi_open_file'].inputSchema as any).jsonSchema).toEqual(source.tools[0].inputSchema);
         await context.release!(); h.source.dispose();
@@ -1014,9 +1108,9 @@ describe('model-visible presentation contract', () => {
     it('exposes one Tool for many Views and forwards the requested receiver and business arguments', async () => {
         const h = harness(), source = snapshot('one');
         const schema = { type: 'object', properties: { filePath: { type: 'string' } }, required: ['filePath'], additionalProperties: false };
-        const single: AppSnapshot = { ...source, tools: [{ ...source.tools[0]!, multiplicity: 'multiple', inputSchema: schema }] };
+        const single: FixtureSnapshot = { ...source, tools: [{ ...source.tools[0]!, multiplicity: 'multiple', inputSchema: schema }] };
         h.snapshots.set('one', single);
-        const one = await h.source.getContext(), name = 'one-AnyView-multi_open_file';
+        const one = await consume(h.source), name = 'one-AnyView-multi_open_file';
         h.snapshots.set('one', { ...single, id: 'two-views',
             views: [...source.views, { ...source.views[0]!, id: 'second', viewInstanceId: 'second-instance' }],
         });
@@ -1189,7 +1283,7 @@ it('B4-T04 rejects a required system schema before adopting, and validates actua
             return properties && Object.hasOwn(properties, 'installation_id')
                 ? { path: '$.properties.installation_id', reason: 'required control cannot be represented' } : undefined;
         }})).rejects.toMatchObject({ code: 'MODEL_TOOL_SCHEMA_UNSUPPORTED' });
-        expect(h.desktop.adoptTurn).toHaveBeenCalledTimes(1);
+        expect(h.adopt).toHaveBeenCalledTimes(1);
         const getter = vi.fn(() => 'console.log(1)');
         for (const [index, input] of [
             {}, { code: ' ' }, { code: 'x'.repeat(24 * 1024 + 1) },
@@ -1231,7 +1325,7 @@ it('measures multiple layouts and adopts the selected Tools from a single origin
         expect(client.observe).toHaveBeenCalledTimes(1);
         await trial.context!.adopt!();
         expect(client.observe).toHaveBeenCalledTimes(1);
-        expect(h.desktop.adoptTurn).toHaveBeenCalledTimes(1);
+        expect(h.adopt).toHaveBeenCalledTimes(1);
         await prepared.release!();
     } finally { await h.source.dispose(); }
 });

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import type { IDesktop, Invocation, RunningApp } from '../index.js';
-import { authorSdk, hostedNodeFixture } from '../e2e-test/__tests__/hosted-node-fixture.js';
+import { authorSdk, hostedNodeFixture, observeOne } from '../e2e-test/__tests__/hosted-node-fixture.js';
 
 const consumer = process.env.AOTUI_PACKAGE_CONSUMER_DIR;
 const sdkEntry = consumer ? pathToFileURL(join(consumer, 'node_modules/@aotui/sdk/dist/index.js')).href : authorSdk;
@@ -90,11 +90,13 @@ export default createApp({
 }
 
 async function adopt(desktop: IDesktop, app: RunningApp, closeOnly = false) {
-    const observed = await app.observe();
-    if (observed.status !== 'observed') throw new Error(JSON.stringify(observed));
-    const { snapshot } = observed;
+    const turn = desktop.beginTurn();
     try {
-        const selection = desktop.adoptTurn({ apps: [{ snapshot, viewIds: closeOnly ? [] : snapshot.views.map(view => view.id),
+        const observed = await observeOne(turn, app);
+        if (observed.status !== 'observed') throw new Error(JSON.stringify(observed));
+        const snapshot = observed.observation;
+        const selection = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId,
+            viewIds: closeOnly ? [] : snapshot.views.map(view => view.id),
             toolIds: closeOnly ? [] : snapshot.tools.map(tool => tool.id), refs: [],
             closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id) }] });
         if (selection.status !== 'adopted') throw new Error(JSON.stringify(selection));
@@ -109,8 +111,8 @@ async function adopt(desktop: IDesktop, app: RunningApp, closeOnly = false) {
         const close = (invocationId: string): Invocation => ({
             kind: 'closeView', appId: app.appId, viewId: 'detail', invocationId,
         });
-        return { snapshot, turn: selection.turn, change, work, close };
-    } finally { expect(snapshot.release()).toEqual([]); }
+        return { snapshot, turn, change, work, close };
+    } finally { if (!turn.isCurrent) expect(turn.release()).toEqual([]); }
 }
 
 const success = { status: 'completed', admitted: true, result: { success: true } };

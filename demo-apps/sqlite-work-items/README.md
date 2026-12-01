@@ -21,7 +21,7 @@ node demo-apps/sqlite-work-items/demo.mjs "$demo_db_dir/work-items.sqlite"
 sqlite3 -json "$demo_db_dir/work-items.sqlite" 'SELECT title, status, revision FROM work_items ORDER BY id;'
 ```
 
-`demo.mjs` 从 App 清单取得模块入口，通过公开的 Desktop 接口登记和启动 App。每次调用前从 `RunningApp.observe()` 取得同源 Snapshot，按实际呈现的 View、Tool 和 Ref 采用 Turn，再调用 `open_item` 和 `set_status`。第一项应显示 `done` 和 `revision 1`。脚本输出 View 与收据，随后释放 Turn 并关闭 Runtime。示例数据库保留在 `demo_db_dir`，供独立查询。
+`demo.mjs` 从 App 清单取得模块入口，通过公开的 Desktop 接口登记和启动 App。每次调用前用 `desktop.beginTurn()` 开始准备，通过 `turn.observe([app])` 取得同源观察，选取实际呈现的 View、Tool 和 Ref 后采用同一个 Turn，再调用 `open_item` 和 `set_status`。第一项应显示 `done` 和 `revision 1`。脚本输出 View 与收据，随后释放 Turn 并关闭 Runtime。示例数据库保留在 `demo_db_dir`，供独立查询。
 
 已有仓库依赖的离线环境可以复用根目录链接的 Runtime 和 SDK，并用下面的命令替代示例 App 的 `install` 和 `build`。
 

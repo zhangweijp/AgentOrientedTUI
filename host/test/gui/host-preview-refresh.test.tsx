@@ -50,9 +50,11 @@ function assembly(topicId: string, instanceId: string) {
             return { success: true, data: { completed: true } };
         },
     }] }]);
+    const observe = vi.fn();
     const { interaction: authority } = createHostedAppInteraction(core.store, { ...identity, now: Date.now,
         policy: { project: ({ source }) => ({ refs: [], toolIds: Object.keys(source.tools), closeViewIds: [] }), authorize: () => true, canReadReceipt: () => true },
         async sampleProjection() {
+            observe();
             const latest = core.store.readLatest(identity.appId);
             if (latest.status !== 'ready') throw new Error('Expected a current Snapshot');
             const acquired = core.store.acquire(latest.snapshot.id);
@@ -67,12 +69,9 @@ function assembly(topicId: string, instanceId: string) {
     let hold: { started: ReturnType<typeof deferred>; resume: ReturnType<typeof deferred> } | undefined;
     const gates: Array<ReturnType<typeof deferred>> = [];
     let first = true, businessValue = '';
-    const turns = createTurnCoordinator();
-    const observe = vi.fn(() => turns.observe(authority));
     const app = {
         ...identity,
         readReceipt: authority.readReceipt,
-        observe,
         async preview() {
             const barrier = hold; hold = undefined;
             const result = await authority.preview();
@@ -81,7 +80,8 @@ function assembly(topicId: string, instanceId: string) {
         },
     };
     const getRunningApp = () => ({ status: 'ready' as const, app });
-    const desktop = { id: desktopId, adoptTurn: turns.adoptTurn, getRunningApp,
+    const turns = createTurnCoordinator<typeof app>(source => source === app ? authority : undefined);
+    const desktop = { id: desktopId, beginTurn: turns.beginTurn, getRunningApp,
         output: { subscribe: (fn: (signal: UpdateSignal) => void) => { listeners.add(fn); },
             unsubscribe: (fn: (signal: UpdateSignal) => void) => { listeners.delete(fn); } },
         listApps: () => [{ installationId: 'preview', ...identity, name: 'preview_app', status: 'running' as const }],

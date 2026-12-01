@@ -1,4 +1,4 @@
-import { SnapshotDataError, type AppSnapshot, type Invocation, type InvokeResult, type Issue, type Receipt, type ReceiptLocator, type RefDescriptor,
+import { SnapshotDataError, type AppObservation, type Invocation, type InvokeResult, type Issue, type Receipt, type ReceiptLocator, type RefDescriptor,
   type ToolParameterCompileResult, type ToolResult, type Turn } from '@aotui/core';
 import { captureSnapshotPrepareIssue, commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator,
   validatePreparedSnapshot, type SnapshotDraftEnvelope,
@@ -98,10 +98,14 @@ export function describeRef(ref: RefDescriptor) {
   ref.target;
   return ref.valueSchema;
 }
-export function inspectSnapshot(sample: AppSnapshot) {
+export function inspectObservation(sample: AppObservation) {
   // @ts-expect-error Snapshot metadata does not expose Context or handlers.
   sample.views[0].context;
-  return sample.id;
+  // @ts-expect-error A read-only observation has no independent release.
+  sample.release();
+  // @ts-expect-error A read-only observation has no public sample identity.
+  sample.id;
+  return sample.instanceId;
 }
 export function readReceipt(receipt: Receipt) {
   if (receipt.status === 'completed') return receipt.result;

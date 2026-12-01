@@ -16,7 +16,7 @@ it('exposes shared validation, producer operations and trusted Host operations o
     ].sort());
     expect(Object.keys(host).sort()).toEqual([
         'INVOCATION_INPUT_LIMITS', 'REF_ADDRESS_PREFIX', 'captureSnapshotDraftEnvelope', 'captureSnapshotPrepareIssue', 'createAppInteraction',
-        'createHostedAppInteraction', 'createSnapshotCore', 'createTurnCoordinator', 'encodeRefLiteral', 'formatRefPath', 'parseRefAddress',
+        'createHostedAppInteraction', 'createSnapshotCore', 'createTurnCoordinator', 'encodeRefLiteral', 'formatRefPath', 'getTurnObservations', 'parseRefAddress',
         'prepareViewTypeParameters', 'refConsumerAllowed', 'refPath', 'scopeAllows',
     ].sort());
 });
@@ -26,11 +26,10 @@ it('distinguishes stored metadata, terminal receipts, admission and waiting in t
     expectTypeOf<core.Receipt['status']>().toEqualTypeOf<'completed' | 'rejected' | 'unknown'>();
     expectTypeOf<core.Turn['inspectRef']>().returns.toEqualTypeOf<core.InspectRefResult>();
     expectTypeOf<core.Turn['readPublicRefs']>().returns.toEqualTypeOf<core.ReadPublicRefsResult>();
-    expectTypeOf<core.AppSnapshot['refs'][number]>().toEqualTypeOf<core.RefDescriptor>();
-    expectTypeOf<core.TurnSelection['apps'][number]>().toEqualTypeOf<Readonly<{
-        snapshot: core.AppSnapshot; viewIds: readonly string[]; toolIds: readonly string[];
-        refs: readonly core.RefGrant[]; closeViewIds: readonly string[];
-    }>>();
+    expectTypeOf<core.AppObservation['refs'][number]>().toEqualTypeOf<core.RefDescriptor>();
+    expectTypeOf<keyof core.AppObservation>().toEqualTypeOf<'appId' | 'instanceId' | 'views' | 'tools' | 'refs'>();
+    expectTypeOf<keyof core.TurnSelection['apps'][number]>().toEqualTypeOf<
+        'appId' | 'instanceId' | 'viewIds' | 'toolIds' | 'refs' | 'closeViewIds'>();
 });
 
 it('dispatches the original committed binding only through its adopted turn, then reads the flat receipt', async () => {
@@ -65,26 +64,32 @@ it('dispatches the original committed binding only through its adopted turn, the
     });
     const desktop = host.createTurnCoordinator();
     try {
-        const observed = await desktop.observe(interaction);
+        const turn = desktop.beginTurn();
+        const observed = await turn.observe([interaction]);
         if (observed.status !== 'observed') throw Error(observed.issue.message);
-        const { snapshot } = observed;
+        const app = observed.apps[0]!;
+        if (app.status !== 'observed') throw Error(app.issue.message);
+        const snapshot = app.observation;
         expect(JSON.stringify(snapshot)).not.toContain('private content');
         expect(snapshot.refs[0]).not.toHaveProperty('target');
         const { id } = snapshot.views[0];
-        const adopted = desktop.adoptTurn({ apps: [{
-            snapshot, viewIds: [id], toolIds: [snapshot.tools[0].id], refs: [{ viewId: id, refId: 'secret' }], closeViewIds: [],
+        const adopted = turn.adopt({ apps: [{
+            appId: snapshot.appId, instanceId: snapshot.instanceId, viewIds: [id], toolIds: [snapshot.tools[0].id],
+            refs: [{ viewId: id, refId: 'secret' }], closeViewIds: [],
         }] });
         if (adopted.status !== 'adopted') throw Error(adopted.issue.message);
-        expect(snapshot.release()).toEqual([]);
-        expect(adopted.turn.inspectRef('$ref.app.doc_1.secret', 'schema')).toMatchObject({ status: 'ready' });
-        expect(adopted.turn.inspectRef('$ref.app.doc_1.secret', 'value')).toMatchObject({ status: 'rejected' });
+        expect(snapshot).not.toHaveProperty('release');
+        expect(desktop).not.toHaveProperty('adoptTurn');
+        expect(desktop).not.toHaveProperty('observe');
+        expect(turn.inspectRef('$ref.app.doc_1.secret', 'schema')).toMatchObject({ status: 'ready' });
+        expect(turn.inspectRef('$ref.app.doc_1.secret', 'value')).toMatchObject({ status: 'rejected' });
         const request: core.Invocation = { appId: snapshot.appId, kind: 'tool', toolId: snapshot.tools[0].id, viewId: id, invocationId: 'call', input: {} };
-        const result = await adopted.turn.invoke(request);
+        const result = await turn.invoke(request);
         expect(result).toEqual({ appId: 'app', instanceId: 'instance', invocationId: 'call', admitted: true,
             status: 'completed', result: { success: true, data: { version: 19 } } });
-        expect(await adopted.turn.invoke(request)).toEqual(result);
+        expect(await turn.invoke(request)).toEqual(result);
         expect(calls).toBe(1);
-        expect(adopted.turn.release()).toEqual([]);
+        expect(turn.release()).toEqual([]);
         expect(await interaction.readReceipt('call')).toEqual(result);
         expect(interaction).not.toHaveProperty('invoke');
         expect(interaction).not.toHaveProperty('adoptObservation');

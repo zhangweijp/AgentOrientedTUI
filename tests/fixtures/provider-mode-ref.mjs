@@ -35,18 +35,16 @@ function replaceFields(context, schemas, onlyField) {
     return { ...context, tools };
 }
 
-async function sampleMetadata({ draft, contacts }) {
-    const store = [];
+async function sampleMetadata(desktop, { draft, contacts }) {
+    const turn = desktop.beginTurn();
     try {
-        for (const app of [draft, contacts].filter(Boolean)) {
-            const prepared = await app.observe();
+        const batch = await turn.observe([draft, contacts].filter(Boolean));
+        assert.equal(batch.status, 'observed', JSON.stringify(batch));
+        return batch.apps.map(prepared => {
             assert.equal(prepared.status, 'observed', JSON.stringify(prepared));
-            store.push(prepared.snapshot);
-        }
-        return store.map(({ appId, instanceId, id, views, tools, refs }) => ({ appId, instanceId, id, views, tools, refs }));
-    } finally {
-        for (const snapshot of store) assert.deepEqual(snapshot.release(), []);
-    }
+            return prepared.observation;
+        });
+    } finally { assert.deepEqual(turn.release(), []); }
 }
 
 function schemasFor([draft]) {
@@ -70,7 +68,7 @@ async function setup(folder, { explicit = false, includeConst = true } = {}) {
         closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
     }), authorize(invocation) { authorizations.push(invocation); return true; }, canReadReceipt: () => true };
     const { running: draft } = await installFixture(desktop, draftName, draftName, options('provider-mode-values'), folder, targetPolicy);
-    const without = await sampleMetadata({ draft });
+    const without = await sampleMetadata(desktop, { draft });
     const view = without[0].views.find(view => view.type === 'draft');
     const receiver = { appId: draft.appId, instanceId: draft.instanceId, viewId: view.id, viewInstanceId: view.viewInstanceId };
     const contactPolicy = { project: ({ source }) => ({
@@ -80,7 +78,7 @@ async function setup(folder, { explicit = false, includeConst = true } = {}) {
         closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
     }), authorize: () => true, canReadReceipt: () => true };
     const { running: contacts } = await installFixture(desktop, 'contacts', 'contacts', options('batch-three-contacts'), folder, contactPolicy);
-    const withContacts = await sampleMetadata({ draft, contacts });
+    const withContacts = await sampleMetadata(desktop, { draft, contacts });
     const source = new SemanticAOTUIDrivenSource(desktop);
     return { without, withContacts, source, authorizations, readReceipt: id => draft.readReceipt(id), async close() {
         await source.dispose();

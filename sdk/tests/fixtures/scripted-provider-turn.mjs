@@ -26,8 +26,8 @@ export async function runProviderTurn(source, turn, calls, onRequest) {
   const driver = new AgentDriverV2({
     sources: [{ name: 'history', onUpdate: () => () => {}, getContext: () => ({
       messages: [{ role: 'user', content: 'Select visible items.', timestamp: 2 }], tools: {},
-    }) }, { name: source.name, onUpdate: () => () => {}, async getContext() {
-      const context = await source.getContext();
+    }) }, { name: source.name, onUpdate: () => () => {}, async getContext(toolSchema, signal) {
+      const context = await source.getContext(toolSchema, signal);
       return { ...context, async release() { await context.release(); finished.resolve(); },
         async executeTool(...args) {
           const result = await context.executeTool(...args);

@@ -63,7 +63,6 @@ measure('large', 1202, MiB, 650 * 1024, 256 * 1024);
 measure('near-capacity', 300, 2 * MiB, MiB, 768 * 1024, 100);
 
 function sampledInteraction(identity, projection, registry, receiver) {
-    const coordinator = createTurnCoordinator();
     const { interaction } = createHostedAppInteraction(receiver.store, { ...identity, policy: {
         project: ({ source }) => ({
             refs: Object.values(source.refs).map(ref => ({ viewId: ref.ownerViewId, refId: ref.id })),
@@ -85,20 +84,26 @@ function sampledInteraction(identity, projection, registry, receiver) {
     } });
     return {
         async sample() {
-            const result = await coordinator.observe(interaction);
-            assert.equal(result.status, 'observed', JSON.stringify(result.issue));
-            return result.snapshot;
+            // Each measured hold belongs to a separate low-level test owner.
+            const turn = createTurnCoordinator().beginTurn();
+            try {
+                const result = await turn.observe([interaction]);
+                assert.equal(result.status, 'observed', JSON.stringify(result.issue));
+                const outcome = result.apps[0];
+                assert.equal(outcome.status, 'observed', JSON.stringify(outcome.issue));
+                return { turn, snapshot: outcome.observation };
+            } catch (error) { turn.release(); throw error; }
         },
-        adopt(snapshot) {
-            const result = coordinator.adoptTurn({ apps: [{
-                snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+        adopt({ turn, snapshot }) {
+            const result = turn.adopt({ apps: [{
+                appId: snapshot.appId, instanceId: snapshot.instanceId,
+                viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
                 refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [],
             }] });
             assert.equal(result.status, 'adopted', JSON.stringify(result.issue));
-            return result.turn;
+            return turn;
         },
         async close() {
-            assert.deepEqual(coordinator.close(), []);
             interaction.close();
             await interaction.whenClosed();
         },
@@ -145,7 +150,7 @@ async function measureRetention(label, bodyBytes, refBytes, contextBytes, expect
                     sourceEpoch:publication.draft.sourceEpoch};
                 break;
             }
-            holds.push({ snapshot: await interaction.sample(), storedId: sampled.snapshot.id });
+            holds.push({ ...await interaction.sample(), storedId: sampled.snapshot.id });
             if(i%4===3){global.gc?.();observations.push({holds:holds.length,memory:memory(),registry:registry.inspect(),store:receiver.store.inspect()});}
         }
         assert.ok(rejection,'expected a real retention boundary');
@@ -155,9 +160,10 @@ async function measureRetention(label, bodyBytes, refBytes, contextBytes, expect
         const count=holds.length;
         assert.equal(atBoundary.store.activeHolds, count);
         // Adopt each original sample once. Verify its own Context and Ref before releasing it.
-        for (const [i, { snapshot, storedId }] of holds.entries()) {
+        for (const [i, sample] of holds.entries()) {
+            const { snapshot, storedId } = sample;
             assert.equal(receiver.store.getById(storedId).status, 'found');
-            const turn = interaction.adopt(snapshot);
+            const turn = interaction.adopt(sample);
             try {
                 const receipt = await turn.invoke(toolRequest(snapshot, 'generation-' + i));
                 assert.equal(receipt.status, 'completed', JSON.stringify(receipt.issue));
@@ -189,7 +195,7 @@ async function measureRetention(label, bodyBytes, refBytes, contextBytes, expect
             recovered:{sourceEpoch},
             before,observations,atBoundary,afterRelease,elapsedMs:round(performance.now()-start),cpuMs:round((()=>{const c=process.cpuUsage(cpu);return c.user+c.system})()/1000)}));
     } finally {
-        for (const { snapshot } of holds) snapshot.release();
+        for (const { turn } of holds) turn.release();
         try { await interaction.close(); }
         finally { projection.close(); registry.dispose(); receiver.lifecycle.dispose(); }
     }
@@ -222,8 +228,9 @@ async function measureExpansion(){
         }] })).ok, true);
         const pub=projection.nextPublication();assert.ok('draft' in pub);
         const received=receiver.committer.accept(pub.draft,registry.viewTypes());assert.equal(received.status,'published');
-        const snapshot = await interaction.sample();
-        const turn = interaction.adopt(snapshot);
+        const sample = await interaction.sample();
+        const { snapshot } = sample;
+        const turn = interaction.adopt(sample);
         const run = (n, i) => turn.invoke(toolRequest(snapshot, n + '-' + i, { values: Array(n).fill('$ref.measure.view.value') }));
         global.gc?.();const before=memory(),durations=[],start=performance.now(),cpu=process.cpuUsage();
         for(let i=0;i<50;i++){

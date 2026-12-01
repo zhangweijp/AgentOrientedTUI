@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { checkJsonLimits, checkWireJson, type AppID, type AppLaunchConfig, type DesktopID, type Issue, type JsonObject, type PreviewResult } from '@aotui/core';
+import { checkJsonLimits, checkWireJson, type AppID, type AppLaunchConfig, type CancellationSignal, type DesktopID, type Issue, type JsonObject, type PreviewResult } from '@aotui/core';
 import type { AppInteractionPolicy, ExecutionFact, InstanceInteraction, InvocationContext, ExecutionResolver, SnapshotHold } from '@aotui/core/host';
 import { startExecutionBackend, type ExecutionConnection, type TransportEvent } from '../../adapters/execution-transport.js';
 import { executionStartupError } from '../../adapters/initialization-error.js';
@@ -39,7 +39,7 @@ const maxOutstandingObserves = 4;
 type ControlKind = 'initialize' | 'open' | 'observe' | 'stop' | 'close';
 type PendingControl = {
     readonly kind: ControlKind;
-    readonly retain: boolean;
+    readonly observeSignal: CancellationSignal | undefined;
     readonly resolve: (result: ControlResult) => void;
     timer?: ReturnType<typeof setTimeout>;
     timedOut?: true;
@@ -48,6 +48,7 @@ type Business = Readonly<{
     id: string; invocationId: string; resolve: (fact: ExecutionFact) => void;
 }>;
 const unavailable = Object.freeze({ code: 'APP_STOPPED', message: 'The App execution is unavailable.' });
+const abandonedObservation = Object.freeze({ code: 'TURN_NOT_ACTIVE', message: 'Use the current adopted Desktop turn.' });
 const protocolInvalid = Object.freeze({ code: 'APP_PROTOCOL_INVALID', message: 'The App reply does not match its request.' });
 const unknown = Object.freeze({ code: 'RESULT_UNKNOWN', message: 'The execution ended without a confirmed business result.' });
 const sameIssue = (left: Issue, right: Issue) => left.code === right.code && left.message === right.message && left.path === right.path;
@@ -112,7 +113,7 @@ export class AppWorkerHost {
         this.appInstanceId = instanceId;
         this.timeout = (options.runtimeConfig?.worker ?? WORKER_DEFAULTS).timeoutMs;
         this.receiver = new SemanticSnapshotReceiver(appId, instanceId);
-        const hosted = this.receiver.interaction(policy ?? defaultPolicy, () => this.sample(), toolsEnabled, (source, input, context) => {
+        const hosted = this.receiver.interaction(policy ?? defaultPolicy, signal => this.sample(signal), toolsEnabled, (source, input, context) => {
             const request = this.operation('00000000-0000-0000-0000-000000000000', source, input, context);
             const { appId, instanceId } = this.identity;
             if (this.options.command && !this.options.backend) {
@@ -177,22 +178,23 @@ export class AppWorkerHost {
         return result.ok ? this.interaction.preview() : { status: 'rejected', issue: result.issue };
     }
 
-    private async sample(): Promise<Sample | { status: 'rejected'; issue: Issue }> {
+    private async sample(signal: CancellationSignal): Promise<Sample | { status: 'rejected'; issue: Issue }> {
         if (!this.running) return { status: 'rejected', issue: unavailable };
-        const result = await this.request('observe', true);
+        const result = await this.request('observe', signal);
         if (!result.ok) return { status: 'rejected', issue: result.issue };
         return result.sample ?? { status: 'rejected', issue: protocolInvalid };
     }
 
-    private request(kind: ControlKind, retain = false): Promise<ControlResult> {
+    private request(kind: ControlKind, observeSignal?: CancellationSignal): Promise<ControlResult> {
         if (!this.connection || this.closedChannel) return Promise.resolve({ ok: false, issue: unavailable });
+        if (observeSignal?.aborted) return Promise.resolve({ ok: false, issue: abandonedObservation });
         if (kind === 'observe' && [...this.pending.values()].filter(request => request.kind === 'observe').length >= maxOutstandingObserves)
             return Promise.resolve({ ok: false, issue: {
                 code: 'SNAPSHOT_CAPACITY', message: 'The App has no receive capacity for an additional outstanding observation.',
             } });
         const id = randomUUID();
         return new Promise(resolve => {
-            const pending: PendingControl = { kind, retain, resolve };
+            const pending: PendingControl = { kind, observeSignal, resolve };
             this.pending.set(id, pending);
             if (kind !== 'stop' && kind !== 'close') pending.timer = setTimeout(() => {
                 const issue = { code: 'APP_REQUEST_TIMEOUT', message: 'No reply was received for ' + kind + '.' };
@@ -309,7 +311,7 @@ export class AppWorkerHost {
             this.pending.delete(id);
             return;
         }
-        const { kind, retain } = pending;
+        const { kind, observeSignal } = pending;
         let result: ControlResult = { ok: false, issue: protocolInvalid };
         let supersededSample = false;
         if (status === 'failed' && (!reply.cleanup || kind === 'close')) {
@@ -330,11 +332,16 @@ export class AppWorkerHost {
                 result = { ok: true };
             } else if ((kind === 'open' || kind === 'observe') && reply.frame !== undefined && !reply.cleanup &&
                        ((kind === 'open') === (reply.viewTypes !== undefined))) {
+                // Keep the outstanding pull charged until this reply, then discard its abandoned frame.
+                if (observeSignal?.aborted) {
+                    this.complete(id, { ok: false, issue: abandonedObservation });
+                    return;
+                }
                 const accepted = this.receiver.accept(reply.frame, reply.viewTypes);
                 if (accepted.status === 'rejected') {
                     result = { ok: false, issue: accepted.issue };
                     supersededSample = accepted.issue.code === 'SNAPSHOT_SEQUENCE_STALE';
-                } else if (retain) {
+                } else if (observeSignal) {
                     const held = this.receiver.hold(accepted.snapshot.id);
                     result = held.status === 'acquired' ? { ok: true, sample: { status: 'sampled', hold: held.hold, execution: this.execution } }
                         : { ok: false, issue: held.issue };
@@ -342,7 +349,7 @@ export class AppWorkerHost {
             }
         }
         this.complete(id, result);
-        if (kind === 'observe' && !supersededSample && !this.closing) {
+        if (kind === 'observe' && !observeSignal?.aborted && !supersededSample && !this.closing) {
             const previous = this.issue;
             if (result.ok) this.currentIssue = undefined;
             // A failed reply can also describe a protocol or frame preparation error.

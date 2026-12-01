@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import type { AppSnapshot } from '@aotui/core';
+import type { AppObservation } from '@aotui/core';
 import { createAppId } from '../spi/core/id-factory.js';
 import { buildPublicToolName, DESKTOP_TOOL_NAMES, projectNativeToolNames } from './public-tool-name.js';
 
-function snapshot(appId: string, ...pairs: [viewType: string, name: string][]): Pick<AppSnapshot, 'appId' | 'tools'> {
+function snapshot(appId: string, ...pairs: [viewType: string, name: string][]): Pick<AppObservation, 'appId' | 'tools'> {
     return { appId: createAppId(appId), tools: pairs.map(([viewType, name]) => ({
         id: JSON.stringify([appId, viewType, name]), viewType, name, description: name, multiplicity: 'multiple',
         inputSchema: { type: 'object', properties: {}, required: [] },

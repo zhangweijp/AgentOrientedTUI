@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { SNAPSHOT_SCHEMA_VERSION } from '../snapshot/types.js';
-import { canonicalJson, compileToolParameters, utf8Size, type AppSnapshot, type JsonObject } from '../index.js';
+import { canonicalJson, compileToolParameters, utf8Size, type AppObservation, type JsonObject } from '../index.js';
 import { createAppInteraction, createSnapshotCore, createTurnCoordinator, prepareViewTypeParameters } from '../host.js';
 import { createViewOwnedTools } from '../producer.js';
 import { refKey } from '../snapshot/snapshot-support.js';
@@ -28,7 +28,7 @@ function fixture(fields: Record<string, any> = { a: ref(), b: ref() }, required 
     const { contract } = compiled;
     const core = createSnapshotCore({ appId: 'app', instanceId: 'run' }), registry = createViewOwnedTools('app', 'run');
     cleanup.push(() => { registry.dispose(); core.lifecycle.dispose(); });
-    const entries: any[] = [], dispatches: any[] = [];
+    const entries: any[] = [], dispatches: any[] = [], projected: string[] = [];
     registry.defineViewTypes([{ name: 'NoteView', multiplicity: 'multiple', contextual: false, tools: [{
         name: 'inspect', description: 'Inspect refs', inputSchema: schema, execute(args) {
             frozen(args); entries.push(args);
@@ -55,9 +55,11 @@ function fixture(fields: Record<string, any> = { a: ref(), b: ref() }, required 
     const original = publish();
     const turns = createTurnCoordinator();
     const client = createAppInteraction(core.store, { now: () => 0, appId: 'app', instanceId: 'run', policy: {
-        project: ({ source }) => ({
-            refs: Object.values(source.refs).map(r => ({ viewId: r.ownerViewId, refId: r.id })),
-            toolIds: Object.keys(source.tools), closeViewIds: [] }),
+        project({ source }) {
+            projected.push(source.id);
+            return { refs: Object.values(source.refs).map(r => ({ viewId: r.ownerViewId, refId: r.id })),
+                toolIds: Object.keys(source.tools), closeViewIds: [] };
+        },
         authorize: () => true, canReadReceipt: () => true,
     }, execution: { retain() {
         return { retainExecution: () => () => {}, release() {}, execution: {
@@ -85,37 +87,39 @@ function fixture(fields: Record<string, any> = { a: ref(), b: ref() }, required 
         if (p.status !== 'prepared') throw Error(p.issue.code); return p;
     }
     async function observe() {
-        const observed = await turns.observe(client);
+        const turn = turns.beginTurn();
+        const observed = await turn.observe([client]);
         if (observed.status !== 'observed') throw new Error(observed.issue.message);
-        return observed.snapshot;
+        const app = observed.apps[0]!;
+        if (app.status !== 'observed') throw new Error(app.issue.message);
+        return { turn, snapshot: app.observation };
     }
-    const selection = (snapshot: AppSnapshot) => ({ snapshot, viewIds: snapshot.views.map(view => view.id),
+    const selection = (snapshot: AppObservation) => ({ appId: snapshot.appId, instanceId: snapshot.instanceId, viewIds: snapshot.views.map(view => view.id),
         toolIds: snapshot.tools.map(tool => tool.id), refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [] });
-    function adopt(snapshot: AppSnapshot) {
-        const result = turns.adoptTurn({ apps: [selection(snapshot)] });
+    function adopt({ turn, snapshot }: Awaited<ReturnType<typeof observe>>) {
+        const result = turn.adopt({ apps: [selection(snapshot)] });
         if (result.status !== 'adopted') throw new Error(result.issue.message);
-        return result.turn;
+        return turn;
     }
     const request = (invocationId: string, input: JsonObject = { a: '$ref.app.aa_1.a', b: '$ref.app.aa_1.b' }) => ({
         kind: 'tool' as const, appId: original.appId, invocationId, toolId: tool.id, viewId: view.viewId, input,
     });
-    return { core, view, original, publish, entries, dispatches, prepare, prepared, client, turns, observe, selection, adopt, request };
+    return { core, view, original, publish, entries, dispatches, projected, prepare, prepared, client, turns, observe, selection, adopt, request };
 }
 
 describe('sample adoption with object and array Refs', () => {
-    it('keeps independently sampled data while previewing the latest publication', async () => {
+    it('keeps the original Preparing observation while previewing the latest publication', async () => {
         const f = fixture();
         const original = await f.observe();
         f.publish({ a: notes[1], b: notes[0] });
         expect(await f.client.preview()).toMatchObject({ status: 'previewed', views: [{ body: 'Current notes 2' }] });
-        const fresh = await f.observe();
-        const empty = f.turns.adoptTurn({ apps: [] });
-        if (empty.status !== 'adopted') throw Error(empty.issue.message);
-        expect(await empty.turn.invoke(f.request('not-adopted'))).toMatchObject({ status: 'rejected', admitted: false });
+        expect(await original.turn.invoke(f.request('not-adopted'))).toMatchObject({ status: 'rejected', admitted: false });
         expect(f.entries).toHaveLength(0);
-        fresh.release();
         expect(await f.adopt(original).invoke(f.request('original'))).toMatchObject({ status: 'completed', admitted: true });
         expect(f.entries).toEqual([{ a: notes[0], b: notes[1] }]);
+        const fresh = await f.observe();
+        expect(fresh.turn.adopt({ apps: [] })).toMatchObject({ status: 'adopted' });
+        expect(await fresh.turn.invoke(f.request('empty-turn'))).toMatchObject({ status: 'rejected', admitted: false });
     });
     it('switches the selected original refs only on adoption and keeps the first receipt readable', async () => {
         const f = fixture({ a: ref(), b: list() }, ['a', 'b'], { a: notes[0], b: notes });
@@ -131,7 +135,7 @@ describe('sample adoption with object and array Refs', () => {
         expect(f.entries).toHaveLength(1); // A receipt remains readable; it does not execute again.
         expect(await current.invoke(f.request('current'))).toMatchObject({ status: 'completed', admitted: true });
         expect(f.entries[1]).toMatchObject({ a: notes[1], b: [notes[1]] });
-        expect(f.turns.adoptTurn({ apps: [f.selection(first)] })).toMatchObject({ status: 'rejected' });
+        expect(first.turn.adopt({ apps: [f.selection(first.snapshot)] })).toMatchObject({ status: 'rejected' });
         expect(f.core.store.getById(f.original.id).status).toBe('rejected');
         expect(f.core.store.inspect()).toMatchObject({ heldSnapshots: 0, heldSnapshotBytes: 0 });
     });
@@ -152,19 +156,21 @@ describe('sample adoption with object and array Refs', () => {
         } finally { shared.hold.release(); }
     });
 
-    it('leaves the original selection active after failed adoption and sample release', async () => {
+    it('leaves the original selection active after failed adoption and Preparing Turn release', async () => {
         const f = fixture();
         const old = f.adopt(await f.observe());
         f.publish({ a: notes[1], b: notes[0] });
         const unadopted = await f.observe();
-        const selection = f.selection(unadopted);
-        expect(f.turns.adoptTurn({ apps: [{ ...selection, viewIds: ['missing'] }] })).toMatchObject({ status: 'rejected' });
-        unadopted.release();
-        expect(f.turns.adoptTurn({ apps: [selection] })).toMatchObject({ status: 'rejected' });
+        const selection = f.selection(unadopted.snapshot);
+        expect(unadopted.turn.adopt({ apps: [{ ...selection, viewIds: ['missing'] }] })).toMatchObject({ status: 'rejected' });
+        unadopted.turn.release();
+        expect(unadopted.turn.adopt({ apps: [selection] })).toMatchObject({ status: 'rejected' });
         expect(await old.invoke(f.request('still-original'))).toMatchObject({ status: 'completed', admitted: true });
         expect(f.entries[0]).toMatchObject({ a: notes[0], b: notes[1] });
         f.client.close();
-        expect((await f.turns.observe(f.client)).status).toBe('rejected');
+        const stopped = f.turns.beginTurn();
+        expect(await stopped.observe([f.client])).toMatchObject({ status: 'observed', apps: [{ status: 'rejected' }] });
+        stopped.release();
         expect(f.core.store.inspect()).toMatchObject({ heldSnapshots: 0, heldSnapshotBytes: 0, activeHolds: 0 });
     });
 });
@@ -183,7 +189,7 @@ describe('multi/optional: actual registration, original source, and instance inv
         expect(f.entries).toEqual([{ ...values as any, ordinary: 'keep' }]); expect(f.dispatches).toHaveLength(1);
         expect(f.dispatches[0].rawInput).toEqual({ a: '$ref.app.aa_1.a', b: '$ref.app.aa_1.b', ordinary: 'keep' });
         expect(f.dispatches[0].refSources).toEqual(['b', 'a'].map(param => expect.objectContaining({ param, refId: param,
-            refType: (fields as any)[param]['x-aotui-ref-kind'], snapshotId: sample.id, viewId: f.view.viewId, viewInstanceId: f.view.viewInstanceId })));
+            refType: (fields as any)[param]['x-aotui-ref-kind'], snapshotId: f.projected[0], viewId: f.view.viewId, viewInstanceId: f.view.viewInstanceId })));
         frozen(f.entries[0]); turn.release();
         expect(await turn.invoke(f.request('released'))).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'TURN_NOT_ACTIVE' } });
         expect(f.entries).toHaveLength(1);

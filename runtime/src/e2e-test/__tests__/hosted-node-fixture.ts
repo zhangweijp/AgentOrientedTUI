@@ -3,7 +3,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { JsonObject } from '@aotui/core';
 import { build } from 'esbuild';
 import { expect } from 'vitest';
-import type { AppSnapshot, IDesktop, RunningApp, Turn, WaitOptions } from '../../index.js';
+import type { AppObservation, IDesktop, RunningApp, Turn, WaitOptions } from '../../index.js';
 import { executionHostFixture } from '../../engine/app/__tests__/execution-host-fixture.js';
 
 export { authorSdk } from '../../engine/app/__tests__/execution-host-fixture.js';
@@ -26,15 +26,20 @@ export async function hostedNodeFixture() {
     }
 }
 
-export async function observe(app: RunningApp): Promise<AppSnapshot> {
-    const result = await app.observe();
-    if (result.status !== 'observed') throw new Error(result.issue.message, { cause: result.issue });
-    return result.snapshot;
+export async function observeOne<App>(turn: Turn<App>, app: App) {
+    const result = await turn.observe([app]);
+    return result.status === 'observed' ? result.apps[0]! : result;
 }
 
-export function selection(snapshot: AppSnapshot) {
+export async function inspectObservation<App>(owner: { beginTurn(): Turn<App> }, app: App) {
+    const turn = owner.beginTurn();
+    try { return await observeOne(turn, app); }
+    finally { expect(turn.release()).toEqual([]); }
+}
+
+export function selection(snapshot: AppObservation) {
     return {
-        snapshot,
+        appId: snapshot.appId, instanceId: snapshot.instanceId,
         viewIds: snapshot.views.map(view => view.id),
         toolIds: snapshot.tools.map(tool => tool.id),
         refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })),
@@ -43,16 +48,19 @@ export function selection(snapshot: AppSnapshot) {
 }
 
 export async function adopt(desktop: IDesktop, app: RunningApp) {
-    const snapshot = await observe(app);
+    const turn = desktop.beginTurn();
     try {
-        const result = desktop.adoptTurn({ apps: [selection(snapshot)] });
+        const observed = await observeOne(turn, app);
+        if (observed.status !== 'observed') throw new Error(observed.issue.message, { cause: observed.issue });
+        const snapshot = observed.observation;
+        const result = turn.adopt({ apps: [selection(snapshot)] });
         if (result.status !== 'adopted') throw new Error(result.issue.message, { cause: result.issue });
         expect(result.cleanupIssues).toEqual([]);
-        return { turn: result.turn, snapshot };
-    } finally { expect(snapshot.release()).toEqual([]); }
+        return { turn, snapshot };
+    } finally { if (!turn.isCurrent) expect(turn.release()).toEqual([]); }
 }
 
-export function invoke(turn: Turn, snapshot: AppSnapshot, toolName: string, invocationId: string, input: JsonObject = {}, wait?: WaitOptions) {
+export function invoke(turn: Turn<never>, snapshot: AppObservation, toolName: string, invocationId: string, input: JsonObject = {}, wait?: WaitOptions) {
     const tool = snapshot.tools.find(candidate => candidate.name === toolName);
     if (!tool) throw new Error('Expected sampled Tool ' + toolName);
     return turn.invoke({ kind: 'tool', appId: snapshot.appId, invocationId, toolId: tool.id, input }, wait);

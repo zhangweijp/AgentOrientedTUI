@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
-import type { AppSnapshot, JsonObject, Turn } from '@aotui/core';
+import type { AppObservation, JsonObject, Turn } from '@aotui/core';
 import type { AppInteractionPolicy, InvocationContext } from '@aotui/core/host';
 import { createAppId, createDesktopId } from '../../spi/core/id-factory.js';
 import type { AppExecutionEvent, AppExecutionRequest, ExecutionReply } from '../../spi/runtime/execution-backend.js';
@@ -113,29 +113,31 @@ async function start(route: string, interceptReply?: (reply: ToolReply, emit: (e
     return { host, authorized, dispatched, log, exited: () => exited };
 }
 
-function invoke(turn: Turn, snapshot: AppSnapshot, invocationId: string, tool: 'named' | 'select' | 'count', input: JsonObject, view = 'owner') {
+function invoke(turn: Turn, snapshot: AppObservation, invocationId: string, tool: 'named' | 'select' | 'count', input: JsonObject, view = 'owner') {
     const viewId = snapshot.views.find(candidate => candidate.name === view)!.id;
     const toolId = snapshot.tools.find(candidate => candidate.name === tool)!.id;
     return turn.invoke({ kind: 'tool', appId: snapshot.appId, invocationId, toolId, viewId, input });
 }
 
 async function adopt(...hosts: Awaited<ReturnType<typeof start>>[]) {
-    const coordinator = fixture.createTurnCoordinator(), snapshots: AppSnapshot[] = [];
+    const coordinator = fixture.createTurnCoordinator(), turn = coordinator.beginTurn();
     cleanup.push(async () => { expect(coordinator.close()).toEqual([]); });
     try {
-        for (const { host } of hosts) {
-            const observed = await coordinator.observe(host.interaction);
-            if (observed.status !== 'observed') throw new Error(JSON.stringify(observed));
-            snapshots.push(observed.snapshot);
-        }
-        const result = coordinator.adoptTurn({ apps: snapshots.map(snapshot => ({
-            snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+        const observed = await turn.observe(hosts.map(({ host }) => host.interaction));
+        if (observed.status !== 'observed') throw new Error(JSON.stringify(observed));
+        const snapshots = observed.apps.map(result => {
+            if (result.status !== 'observed') throw new Error(JSON.stringify(result));
+            return result.observation;
+        });
+        const result = turn.adopt({ apps: snapshots.map(snapshot => ({
+            appId: snapshot.appId, instanceId: snapshot.instanceId,
+            viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
             refs: snapshot.refs.filter(ref => ref.refId !== 'unselected').map(({ viewId, refId }) => ({ viewId, refId })),
             closeViewIds: [],
         })) });
         if (result.status !== 'adopted') throw new Error(JSON.stringify(result));
-        return { turn: result.turn, snapshots };
-    } finally { snapshots.forEach(snapshot => expect(snapshot.release()).toEqual([])); }
+        return { turn, snapshots };
+    } finally { if (!turn.isCurrent) expect(turn.release()).toEqual([]); }
 }
 
 const refused = (code: string) => ({ status: 'rejected', admitted: false, issue: { code } });
@@ -223,6 +225,8 @@ it('enforces nominal and scope grants before dispatch and uses public data after
         .toMatchObject(completed('owner', 'private value'));
     expect(await invoke(turn, original!, 'same-app-protected', 'select', { file: address('protected') }, 'sibling'))
         .toMatchObject(completed('sibling', 'protected value'));
+    const originalSampleId = source.authorized[0]!.source.snapshotId;
+    expect(typeof originalSampleId).toBe('string');
     const close = await source.host.beginClose().completion;
     expect(close).toMatchObject({ ok: true, resourcesReleased: true });
     expect(source.exited()).toBe(true);
@@ -233,7 +237,7 @@ it('enforces nominal and scope grants before dispatch and uses public data after
     expect(await invoke(turn, target!, 'after-exit', 'select', { file: address('files[0]') }))
         .toMatchObject(completed('owner', 'public value'));
     expect(reader.authorized[0]!.refSources).toEqual([expect.objectContaining({
-        appId: original!.appId, instanceId: original!.instanceId, snapshotId: original!.id,
+        appId: original!.appId, instanceId: original!.instanceId, snapshotId: originalSampleId,
         viewInstanceId: view.viewInstanceId, refId: 'files', refType: 'File', path: [0], value: publicValue,
     })]);
     expect(reader.dispatched).toHaveLength(1);

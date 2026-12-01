@@ -183,7 +183,7 @@ class FilesApp:
             refs = []
             for page in files.values():
                 scope = self.scope(page.name)
-                body = f"{page.name}\n{page.text}\n[Content]({scope} content: string)"
+                body = f"{page.name}\n{page.text}\n[Content](content)"
                 tools = ["edit", "inspect_text"] if self.edit_enabled(page.name) else ["inspect_text"]
                 views.append({"id": page.view_id, "type": "file", "name": page.name, "body": body,
                               "viewInstanceId": page.mount, "tools": tools, "canClose": True,

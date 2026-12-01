@@ -5,7 +5,7 @@ export { createDesktopId } from './spi/core/id-factory.js';
 export { readAppManifest, type AppManifest } from './engine/app/manifest.js';
 export { AOTUIError } from '@aotui/core';
 export type {
-    AdoptTurnResult, AppID, AppLaunchConfig, AppSnapshot, DesktopID, ErrorCode, InspectRefMode, InspectRefResult,
+    AdoptTurnResult, AppID, AppLaunchConfig, AppObservation, AppObserveResult, DesktopID, ErrorCode, InspectRefMode, InspectRefResult,
     Invocation, InvokeResult, Issue, JsonValue, ObserveResult, PreviewResult, PublicRefValue, ReadPublicRefsResult,
     Receipt, ReceiptAccess, ReceiptLocator, RefConsumer, RefDescriptor, RefGrant, RefIdentity, RefPath, ToolDescriptor,
     ToolError, ToolResult, Turn, TurnSelection, ViewSnapshot, WaitOptions,

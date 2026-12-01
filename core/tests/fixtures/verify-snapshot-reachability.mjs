@@ -81,7 +81,7 @@ function fixture(instanceId) {
     const registry = createViewOwnedTools(identity.appId, instanceId);
     const turns = createTurnCoordinator();
     const owner = {};
-    const payloads = new Map();
+    let projectedPayload;
     registry.defineViewTypes([{ name: 'File', multiplicity: 'single', contextual: true,
         tools: [{ ...definition, execute: (_args, context) => ({ success: true, data: context.label }) }],
         onClose: { execute: context => ({ success: true, data: context.label }) },
@@ -91,7 +91,7 @@ function fixture(instanceId) {
             const [ref] = Object.values(source.refs);
             assert.equal(ref.scope, 'private');
             // Observe the actual frozen Receiver value, without retaining it in the fixture.
-            payloads.set(source.id, new WeakRef(ref.target.payload));
+            projectedPayload = new WeakRef(ref.target.payload);
             return { refs: [{ viewId: 'File', refId: ref.id }], toolIds: Object.keys(source.tools), closeViewIds: ['File'] };
         },
         authorize: () => true,
@@ -119,14 +119,16 @@ function fixture(instanceId) {
             const accepted = projection.publishTo(core.committer, core.store.inspect().currentSnapshots ? undefined : registry.viewTypes());
             assert.equal(accepted.status, 'published', accepted.issue?.message);
             const context = new WeakRef(originalViewContext(accepted.snapshot, 'File'));
-            const observed = await turns.observe(interaction);
+            const turn = turns.beginTurn();
+            const observed = await turn.observe([interaction]);
             assert.equal(observed.status, 'observed', observed.issue?.message);
-            const { snapshot } = observed;
-            const payload = payloads.get(snapshot.id);
+            assert.equal(observed.apps[0].status, 'observed', observed.apps[0].issue?.message);
+            const snapshot = observed.apps[0].observation;
+            const payload = projectedPayload;
             assert.ok(payload);
-            payloads.delete(snapshot.id);
+            projectedPayload = undefined;
             assert.equal(Object.hasOwn(snapshot.refs[0], 'target'), false);
-            return { snapshot, weak: { payload, context } };
+            return { turn, snapshot, weak: { payload, context } };
         },
         async stop() {
             if (stopped) return;
@@ -144,27 +146,34 @@ function fixture(instanceId) {
     };
 }
 
-function adopt(turns, snapshot) {
-    const apps = snapshot ? [{ snapshot, viewIds: ['File'], toolIds: snapshot.tools.map(tool => tool.id),
+function adopt(turn, snapshot) {
+    const apps = snapshot ? [{ appId: snapshot.appId, instanceId: snapshot.instanceId,
+        viewIds: ['File'], toolIds: snapshot.tools.map(tool => tool.id),
         refs: [{ viewId: 'File', refId: 'secret' }], closeViewIds: ['File'] }] : [];
-    const result = turns.adoptTurn({ apps });
+    const result = turn.adopt({ apps });
     assert.equal(result.status, 'adopted', result.issue?.message);
     assert.deepEqual(result.cleanupIssues, []);
-    return result.turn;
+    return turn;
+}
+
+async function adoptEmpty(turns) {
+    const turn = turns.beginTurn();
+    assert.deepEqual(await turn.observe([]), { status: 'observed', apps: [] });
+    adopt(turn);
 }
 
 async function verifyLiveSource(adopted) {
-    const label = adopted ? 'retired turn/live source' : 'released snapshot/live source';
+    const label = adopted ? 'retired turn/live source' : 'released preparation/live source';
     const app = fixture(label);
     try {
         const first = await app.sample('A');
-        const turn = adopted ? adopt(app.turns, first.snapshot) : undefined;
-        assert.deepEqual(first.snapshot.release(), []);
+        const turn = adopted ? adopt(first.turn, first.snapshot) : undefined;
+        if (!turn) assert.deepEqual(first.turn.release(), []);
         const latest = await app.sample('B');
-        assert.deepEqual(latest.snapshot.release(), []);
+        assert.deepEqual(latest.turn.release(), []);
         if (turn) {
             await verify('active turn/original sample', () => reachability(first.weak), present);
-            adopt(app.turns);
+            await adoptEmpty(app.turns);
         }
         await verify(label + '/original sample', () => reachability(first.weak), absent);
         await verify(label + '/current sample control', () => reachability(latest.weak), present);
@@ -178,8 +187,8 @@ async function verifyStoppedSource(mode) {
     const app = fixture(mode);
     try {
         const first = await app.sample('A');
-        const turn = mode === 'unadopted' ? undefined : adopt(app.turns, first.snapshot);
-        if (mode === 'retired before stop') adopt(app.turns);
+        const turn = mode === 'unadopted' ? undefined : adopt(first.turn, first.snapshot);
+        if (mode === 'retired before stop') await adoptEmpty(app.turns);
         await app.stop();
         if (mode === 'active at stop') {
             assert.equal(turn.isCurrent, true);
@@ -189,7 +198,7 @@ async function verifyStoppedSource(mode) {
             assert.deepEqual(turn.release(), []);
         }
         await verify('stopped source/' + mode + '/final', () => reachability(first.weak), absent);
-        assert.deepEqual(first.snapshot.release(), []);
+        assert.deepEqual(first.turn.release(), []);
         assert.equal(first.snapshot.views[0].body, 'A');
         if (turn) assert.equal(turn.isCurrent, false);
     } finally { app.turns.close(); await app.stop(); }

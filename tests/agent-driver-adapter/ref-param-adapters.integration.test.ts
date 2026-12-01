@@ -4,10 +4,11 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import type { AppSnapshot, Turn, TurnSelection } from '@aotui/runtime';
-import { snapshotSelection } from '../fixtures/batch-two-support.mjs';
+import type { AppObservation, RunningApp, Turn } from '@aotui/runtime';
+import { inspectObservation, observationSelection, observeOne } from '../fixtures/batch-two-support.mjs';
 import { localModel, sourceContext, userText, wireTools } from '../fixtures/provider-mode-local.mjs';
 import { compileToolParameters } from '@aotui/core';
+import { getTurnObservations } from '@aotui/core/host';
 import { createRuntime, readAppManifest } from '@aotui/runtime';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 
@@ -462,9 +463,8 @@ export default createApp({ app_name: 'compiler_fault', initialize(app) {
         expect(JSON.stringify(context.messages)).toContain('Healthy business data');
         await context.adopt!();
         expect(await bad.preview()).toEqual(before);
-        const direct = await bad.observe();
+        const direct = await inspectObservation(desktop, bad);
         expect(direct).toMatchObject({ status: 'observed' });
-        if (direct.status === 'observed') expect(direct.snapshot.release()).toEqual([]);
     } finally {
         await current?.release?.();
         source?.dispose();
@@ -480,7 +480,16 @@ it.each(['ordinary', 'all-filtered', 'receiver-closed'])('adopts one actual Work
     const source = new SemanticAOTUIDrivenSource(desktop);
     const getContext = source.getContext.bind(source);
     let modelContext: Awaited<ReturnType<typeof getContext>> | undefined;
-    const run = await localModel('openai', [sourceContext(source.name, async policy => modelContext = await getContext(policy))],
+    let afterObservation: (() => Promise<void>) | undefined;
+    const run = await localModel('openai', [sourceContext(source.name, async (policy, signal) => {
+        const context = await getContext(policy, signal);
+        try {
+            const update = afterObservation;
+            afterObservation = undefined;
+            await update?.();
+            return modelContext = context;
+        } catch (error) { await context.release?.(); throw error; }
+    })],
         { strict: false });
     try {
         const sdk = pathToFileURL(resolve('sdk/dist/index.js')).href;
@@ -515,51 +524,35 @@ export default createApp({app_name:'narrow',initialize(app){
 `);
         desktop.registerApp({ installationId: 'narrow', name: 'narrow', modulePath: entry });
         const running = await desktop.openApp('narrow');
-        const first = await running.observe();
+        const initial = desktop.beginTurn();
+        const first = await observeOne(initial, running);
         if (first.status === 'rejected') throw new Error(first.issue.message);
-        const initial = desktop.adoptTurn({ apps: [snapshotSelection(first.snapshot)] });
-        expect(first.snapshot.release()).toEqual([]);
-        if (initial.status === 'rejected') throw new Error(initial.issue.message);
-        const advance = first.snapshot.tools.find(tool => tool.name === 'advance')!;
-        const samples: AppSnapshot[] = [];
-        const resolveRunning = desktop.getRunningApp.bind(desktop);
-        const lookup = vi.spyOn(desktop, 'getRunningApp').mockImplementation((appId, instanceId) => {
-            const result = resolveRunning(appId, instanceId);
-            if (result.status === 'rejected') return result;
-            const app = result.app;
-            return { status: 'ready', app: { ...app, async observe() {
-                const sampled = await app.observe();
-                if (sampled.status === 'rejected') return sampled;
-                samples.push(sampled.snapshot);
-                expect(samples).toHaveLength(1);
-                expect(initial.turn.isCurrent).toBe(true);
-                expect(await initial.turn.invoke({ kind: 'tool', appId, invocationId: 'advance-external', toolId: advance.id,
-                    input: mode === 'all-filtered' ? { choice: ['fast'] } : {} }))
-                    .toMatchObject({ status: 'completed', admitted: true, result: { success: true, data: { version: 2 } } });
-                const latest = await app.preview();
-                expect(latest).toMatchObject({ status: 'previewed', views: mode === 'receiver-closed' ? [] : [{ body: 'version-2' }] });
-                return sampled;
-            } } };
-        });
-        let turn: Turn | undefined;
-        let selected: TurnSelection['apps'][number] | undefined;
-        const adopt = desktop.adoptTurn.bind(desktop);
-        const adoption = vi.spyOn(desktop, 'adoptTurn').mockImplementation(selection => {
-            const result = adopt(selection);
-            if (result.status === 'adopted') {
-                turn = result.turn;
-                selected = selection.apps[0];
-            }
-            return result;
-        });
+        const selection = initial.adopt({ apps: [observationSelection(first.observation)] });
+        if (selection.status === 'rejected') throw new Error(selection.issue.message);
+        const advance = first.observation.tools.find(tool => tool.name === 'advance')!;
+        const begin = vi.spyOn(desktop, 'beginTurn');
+        let turn: Turn<RunningApp> | undefined;
+        let sampled: AppObservation | undefined;
+        afterObservation = async () => {
+            turn = begin.mock.results[0]!.value;
+            const original = getTurnObservations(turn!)!;
+            expect(original).toHaveLength(1);
+            if (original[0]?.status !== 'observed') throw new Error('Expected the original observation');
+            sampled = original[0].observation;
+            expect(sampled.views[0]?.body).toBe('version-1');
+            expect(initial.isCurrent).toBe(true);
+            expect(await initial.invoke({ kind: 'tool', appId: running.appId, invocationId: 'advance-external', toolId: advance.id,
+                input: mode === 'all-filtered' ? { choice: ['fast'] } : {} }))
+                .toMatchObject({ status: 'completed', admitted: true, result: { success: true, data: { version: 2 } } });
+            expect(await running.preview()).toMatchObject({ status: 'previewed', views: mode === 'receiver-closed' ? [] : [{ body: 'version-2' }] });
+        };
         try {
             await run.step('Use the sampled View', [], async body => {
-                expect(selected?.snapshot).toBe(samples[0]);
-                expect(initial.turn.isCurrent).toBe(false);
+                expect(sampled?.instanceId).toBe(running.instanceId);
+                expect(initial.isCurrent).toBe(false);
                 const captured = turn!;
+                expect(captured.isCurrent).toBe(true);
                 const business = wireTools(body).map(({ name }: { name: string }) => name).filter((name: string) => name.startsWith('narrow-'));
-                const selectedTools = selected!.snapshot.tools.filter(tool => selected!.toolIds.includes(tool.id));
-                expect(business).toEqual(selectedTools.map(tool => 'narrow-Detail-' + tool.name));
                 expect(business).toEqual(mode === 'all-filtered' ? [] : ['narrow-Detail-advance', 'narrow-Detail-read']);
                 const text = userText(body).join('\n');
                 expect(text).toContain('version-1');
@@ -567,8 +560,7 @@ export default createApp({app_name:'narrow',initialize(app){
                 expect(text).toContain('MODEL_TOOL_SCHEMA_UNSUPPORTED');
                 const ref = '$ref.narrow.detail.value';
                 expect(captured.inspectRef(ref, 'value')).toEqual({ status: 'ready', value: 1 });
-                expect(selected!.closeViewIds).toEqual(['detail']);
-                for (const denied of selected!.snapshot.tools.filter(tool => !selected!.toolIds.includes(tool.id))) {
+                for (const denied of sampled!.tools.filter(tool => !business.includes('narrow-Detail-' + tool.name))) {
                     const name = 'narrow-Detail-' + denied.name;
                     expect(business).not.toContain(name);
                     expect(modelContext!.tools[name]).toBeUndefined();
@@ -577,6 +569,10 @@ export default createApp({app_name:'narrow',initialize(app){
                         status: 'rejected', admitted: false, issue: { code: 'TOOL_UNAVAILABLE' },
                     });
                 }
+                const close = await captured.invoke({ kind: 'closeView', appId: running.appId, viewId: 'detail', invocationId: 'close-original' });
+                expect(close).toMatchObject(mode === 'receiver-closed'
+                    ? { status: 'rejected', admitted: true, issue: { code: 'VIEW_INSTANCE_REVOKED' } }
+                    : { status: 'completed', admitted: true, result: { success: true, data: { closeCalled: true } } });
                 if (mode === 'all-filtered') return;
                 const result = await modelContext!.executeTool!('narrow-Detail-read', { number: ref }, 'native-frozen');
                 if (mode === 'receiver-closed') {
@@ -591,9 +587,9 @@ export default createApp({app_name:'narrow',initialize(app){
                     result: { output: ['undefined', '1'], scope: 'retained',
                         subcalls: [{ toolName: 'narrow-Detail-read', status: 'completed', admitted: true }] } });
             });
-            expect(samples).toHaveLength(1);
-            expect(adoption).toHaveBeenCalledTimes(1);
-        } finally { lookup.mockRestore(); adoption.mockRestore(); }
+            expect(begin).toHaveBeenCalledTimes(1);
+            expect(turn!.isCurrent).toBe(false);
+        } finally { begin.mockRestore(); }
     } finally {
         await run.close();
         await source.dispose();

@@ -12,14 +12,21 @@ async function openModule(desktop, installationId, name, entry, config) {
     desktop.registerApp({ installationId, name, modulePath: fileURLToPath(entry), ...(config ? { config } : {}) });
     return desktop.openApp(installationId);
 }
-async function sample(app) {
-    const result = await app.observe();
+async function sample(turn, apps) {
+    const result = await turn.observe(apps);
     assert.equal(result.status, 'observed', JSON.stringify(result));
-    return result.snapshot;
+    return result.apps.map(entry => {
+        assert.equal(entry.status, 'observed', JSON.stringify(entry));
+        assert.ok(Object.isFrozen(entry.observation));
+        assert.equal('id' in entry.observation, false);
+        assert.equal('release' in entry.observation, false);
+        return entry.observation;
+    });
 }
-function selection(snapshot) {
-    return { snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
-        refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [] };
+function selection(observation) {
+    return { appId: observation.appId, instanceId: observation.instanceId,
+        viewIds: observation.views.map(view => view.id), toolIds: observation.tools.map(tool => tool.id),
+        refs: observation.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [] };
 }
 
 
@@ -37,24 +44,26 @@ try {
  await fs.writeFile(entry, 'import { workItemsApp } from "./core-out/work-items-plain.js";\n' +
    'export default workItemsApp(' + JSON.stringify(appId) + ');\n');
  const app = await openModule(desktop, appId, appId, entry);
- let snapshot, turn;
+ let observation, turn;
  async function observe() {
-  const next = await sample(app);
+  const candidate = desktop.beginTurn();
   try {
-   const adopted = desktop.adoptTurn({ apps: [selection(next)] });
+   const [next] = await sample(candidate, [app]);
+   const adopted = candidate.adopt({ apps: [selection(next)] });
    assert.equal(adopted.status, 'adopted', JSON.stringify(adopted));
-   snapshot = next;
-   turn = adopted.turn;
+   assert.deepEqual(adopted.cleanupIssues, []);
+   observation = next;
+   turn = candidate;
    return next;
-  } finally { assert.deepEqual(next.release(), []); }
+  } finally { if (!candidate.isCurrent) assert.deepEqual(candidate.release(), []); }
  }
  try {
   const first = await observe();
   const selectedView = first.views.find(view => view.id === selectedViewId);
-  for (const marker of ['(protected selected: Data)', '(protected items: Data)', '(items[0])']) {
+  for (const marker of ['(selected)', '(items)', '(items[0])']) {
    assert.ok(selectedView.body.includes(marker), marker);
   }
-  assert.deepEqual(first.refs.filter(ref => ref.refId === 'items').map(ref => [ref.refType, ref.itemType]), [['Data', 'Data']]);
+  assert.deepEqual(first.refs.filter(ref => ref.refId === 'items').map(ref => [ref.scope, ref.refType, ref.itemType]), [['protected', 'Data', 'Data']]);
   const selections = [
    [otherViewId, '$ref.' + appId + '.' + otherViewId + '.selected', false],
    [selectedViewId, '$ref.' + appId + '.' + selectedViewId + '.selected', null],
@@ -62,7 +71,7 @@ try {
    [otherViewId, '$ref.' + appId + '.' + selectedViewId + '.items', [0, false, '', null, { nested: [1, [false]] }]],
   ];
   for (const [index, [id, selected, expected]] of selections.entries()) {
-   const current = snapshot;
+   const current = observation;
    assert.deepEqual(current.views.filter(view => view.type === 'Item').map(view => view.id), [otherViewId, selectedViewId]);
    const tools = current.tools.filter(tool => tool.name === 'inspect');
    assert.equal(tools.length, 1);
@@ -79,7 +88,7 @@ try {
   facts.workItemsExamples.push({ author: 'plain', views: [otherViewId, selectedViewId],
    selectedValues: selections.map(([, , value]) => value) });
  } finally {
-  turn?.release();
+  if (turn) assert.deepEqual(turn.release(), []);
   assert.equal((await app.beginClose().completion).ok, true);
  }
 } finally {
@@ -130,34 +139,40 @@ if (profile === 'full') {
    for (const mode of ['local', 'explicit']) {
     const app = await install(mode);
     const { appId } = app;
-    const current = await sample(app);
-    assert.deepEqual(current.views.map(view => [view.id, view.type]), [['detail', 'file']]);
-    assert.match(current.views[0].body, /\[Select\]\(private value: CopyValue\)/);
-    assert.match(current.views[0].body, /Selected none/);
-    assert.ok(current.views[0].body.includes(appId));
-    assert.equal(current.refs[0].refId, 'value');
-    const [tool] = current.tools;
-    assert.equal(tool.name, 'choose');
-    assert.deepEqual(tool.inputSchema.required, ['value']);
-    pages.push({ mode, app, appId, current, tool });
+    pages.push({ mode, app, appId });
    }
    assert.deepEqual(pages.map(page => page.appId), ['copy_views', 'copy_views_1']);
-   const adopted = desktop.adoptTurn({ apps: pages.map(({ current }) => selection(current)) });
-   assert.equal(adopted.status, 'adopted');
-   for (const { mode, app, appId, current, tool } of pages) {
-    current.release();
-    const request = { kind: 'tool', appId, toolId: tool.id,
-      invocationId: 'select-' + mode, input: { value: '$ref.' + appId + '.detail.value' } };
-    const result = await adopted.turn.invoke(request);
-    assert.equal(result.status, 'completed', JSON.stringify(result));
-    assert.equal(result.result.success, true);
-    const next = await sample(app);
-    assert.ok(next.views[0].body.includes('Selected ' + mode), 'Only this App receives its page value');
-    assert.equal(next.views[0].viewInstanceId, current.views[0].viewInstanceId);
-    assert.deepEqual(next.release(), []);
-    facts.sdkCopies.push({ mode, appId, view: next.views[0], receipt: result });
-   }
-   assert.deepEqual(adopted.turn.release(), []);
+   const turn = desktop.beginTurn();
+   try {
+    const observations = await sample(turn, pages.map(({ app }) => app));
+    const adopted = turn.adopt({ apps: observations.map(selection) });
+    assert.equal(adopted.status, 'adopted');
+    assert.deepEqual(adopted.cleanupIssues, []);
+    for (const [index, { mode, app, appId }] of pages.entries()) {
+     const current = observations[index];
+     assert.equal(current.appId, appId);
+     assert.deepEqual(current.views.map(view => [view.id, view.type]), [['detail', 'file']]);
+     assert.match(current.views[0].body, /\[Select\]\(value\)/);
+     assert.match(current.views[0].body, /Selected none/);
+     assert.ok(current.views[0].body.includes(appId));
+     assert.deepEqual(current.refs.map(ref => [ref.refId, ref.scope, ref.refType]), [['value', 'private', 'CopyValue']]);
+     const [tool] = current.tools;
+     assert.equal(tool.name, 'choose');
+     assert.deepEqual(tool.inputSchema.required, ['value']);
+     const request = { kind: 'tool', appId, toolId: tool.id,
+       invocationId: 'select-' + mode, input: { value: '$ref.' + appId + '.detail.value' } };
+     const result = await turn.invoke(request);
+     assert.equal(result.status, 'completed', JSON.stringify(result));
+     assert.equal(result.result.success, true);
+     const probe = desktop.beginTurn();
+     try {
+      const [next] = await sample(probe, [app]);
+      assert.ok(next.views[0].body.includes('Selected ' + mode), 'Only this App receives its page value');
+      assert.equal(next.views[0].viewInstanceId, current.views[0].viewInstanceId);
+      facts.sdkCopies.push({ mode, appId, view: next.views[0], receipt: result });
+     } finally { assert.deepEqual(probe.release(), []); }
+    }
+   } finally { assert.deepEqual(turn.release(), []); }
    facts.rejectedCopyDeclarations = [];
    for (const mode of ['direct', 'same-name', 'other-name']) {
     await assert.rejects(install(mode), error => {
@@ -258,7 +273,8 @@ if (profile === 'full') {
    assert.ok(!context.tools['notes_example-NoteDetail-inspect_note']);
    assert.equal((await context.executeTool('notes_example-Workspace-open_notes', { view_id: 'workspace_2' }, 'notes-open')).outcomeStatus, 'succeeded');
    context = await observe(c => c.tools['notes_example-NoteDetail-inspect_note'] && c.tools['notes_example-NoteDetail-inspect_notes']);
-   for (const ref of ['private current: Note', 'private notes: NoteList', '(notes[0])', 'element type Note']) assert.ok(text(context).includes(ref), ref);
+   for (const ref of ['(current)', '(notes)', '(notes[0])']) assert.ok(text(context).includes(ref), ref);
+   assert.doesNotMatch(text(context), /Available references|private current: Note|element type Note/);
    for (const [tool, args, expected] of [
     ['inspect_note', { note: '$ref.notes_example.detail_3.current' }, 'First note: First line'],
     ['inspect_notes', { notes: '$ref.notes_example.detail_3.notes' }, 'Second note: Another note'],

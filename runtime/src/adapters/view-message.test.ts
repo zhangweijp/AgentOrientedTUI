@@ -23,26 +23,15 @@ describe('buildViewMessageMarkup', () => {
             `${body}\n</view>`);
     });
 
-    it('shows complete root addresses and escaping without including Ref values or Schema data', () => {
+    it('preserves only the authored local links and similarly named Markdown', () => {
         const page: Parameters<typeof buildViewMessageMarkup>[0] = {
-            appId: 'contacts', appName: 'Contacts', viewId: 'list', viewType: 'list', markup: '# Contacts',
-            refs: [
-                { viewId: 'list', refId: 'teams', itemType: 'Team', scope: 'public',
-                    valueSchema: { type: 'array', items: { type: 'object' } } },
-                { viewId: 'list', refId: 'private_value', refType: 'Value', scope: 'private',
-                    valueSchema: { type: 'string', default: 'Do not render payload' } },
-                { viewId: 'list', refId: 'group', refType: 'Group', itemType: 'Team', scope: 'protected',
-                    valueSchema: { anyOf: [{ type: 'array' }, { type: 'object' }] } },
-            ],
+            appId: 'contacts', appName: 'Contacts', viewId: 'list', viewType: 'List',
+            markup: '# Contacts\n\nAvailable references\n- [Teams](teams)\n- [First team](teams[0])',
         };
         const markup = buildViewMessageMarkup(page);
-        expect(markup.split('\n').filter(line => line.startsWith('- '))).toEqual([
-            '- public $ref.contacts.list.teams (shape array, element type Team)',
-            '- private $ref.contacts.list.private_value (type Value)',
-            '- protected $ref.contacts.list.group (type Group, element type Team)',
-        ]);
-        expect(markup).not.toContain('Do not render payload');
-        expect(page.refs?.[0]).not.toHaveProperty('refType');
+        expect(markup).toContain(`\n${page.markup}\n</view>`);
+        expect(markup.match(/Available references/g)).toHaveLength(1);
+        expect(markup).not.toContain('$ref.');
     });
 });
 
@@ -77,25 +66,36 @@ it.each([
     } finally { window.close(); }
 });
 
-it('B4-T06 validates actual rendered XML fields, never changing legal Markdown or business data',async()=>{
-    const {JSDOM}=await import('jsdom');
-    const parser=new (new JSDOM().window.DOMParser)();
-    const fields={appId:'app',appName:'App\t\n\r&"',viewId:'file',viewType:'File'};
-    const body='\r\n\r\t\n~~~ts\n<view id="fake">&amp;</view> ]]> 日本語 😀\n~~~\n';
-    const rendered=parser.parseFromString(buildViewMessageMarkup({...fields,markup:body}),'text/xml');
-    expect(rendered.querySelector('parsererror')).toBeNull();
-    expect(rendered.documentElement.textContent).toBe('\n'+body+'\n');
-    expect(rendered.documentElement.getAttribute('app_name')).toBe(fields.appName);
-    for(const value of ['\0','\u001f','\ud800','\udfff','\ufffe','\uffff']) {
-        expect(()=>buildViewMessageMarkup({...fields,markup:'before'+value+'after'}))
-            .toThrow(expect.objectContaining({code:'AOTUI_XML_UNSUPPORTED',path:'$.view.content',appId:'app',viewId:'file'}));
-        expect(()=>buildViewMessageMarkup({...fields,appName:'bad'+value,markup:body}))
-            .toThrow(expect.objectContaining({code:'AOTUI_XML_UNSUPPORTED',path:'$.view.attributes.app_name'}));
-    }
-    expect(()=>buildViewMessageMarkup({...fields,markup:body,refs:[{viewId:'file',refId:'value',
-        refType:'bad\0type',scope:'public',valueSchema:{type:'string'}}]}))
-        .toThrow(expect.objectContaining({code:'AOTUI_XML_UNSUPPORTED',path:'$.refs[0].refType'}));
-    expect(()=>buildViewMessageMarkup({...fields,markup:body,refs:[{viewId:'file',refId:'value',
-        itemType:'bad\0type',scope:'public',valueSchema:{type:'array'}}]}))
-        .toThrow(expect.objectContaining({code:'AOTUI_XML_UNSUPPORTED',path:'$.refs[0].itemType'}));
+it('visibly escapes unsupported XML text and preserves ordinary Markdown and legal code literals', async () => {
+    const { JSDOM } = await import('jsdom');
+    const window = new JSDOM().window;
+    try {
+        const parser = new window.DOMParser();
+        const fields = { appId: 'app', appName: 'App\t\n\r&"', viewId: 'file', viewType: 'File' };
+        const body = '\r\n\r\t\n~~~ts\n<view id="fake">&amp;</view> ]]> 日本語 😀\n' +
+            "const ESC = '\\u{001b}';\n~~~\n";
+        const rendered = parser.parseFromString(buildViewMessageMarkup({ ...fields, markup: body }), 'text/xml');
+        expect(rendered.querySelector('parsererror')).toBeNull();
+        expect(rendered.documentElement.textContent).toBe('\n' + body + '\n');
+        expect(rendered.documentElement.getAttribute('app_name')).toBe(fields.appName);
+        for (const [raw, visible] of [
+            ['\0', '\\u{0000}'], ['\u001b', '\\u{001b}'], ['\u001f', '\\u{001f}'],
+            ['\ud800', '\\u{d800}'], ['\udfff', '\\u{dfff}'], ['\ufffe', '\\u{fffe}'], ['\uffff', '\\u{ffff}'],
+        ]) {
+            const original = Object.freeze({ ...fields, appName: fields.appName + raw, markup: body + 'before' + raw + 'after' });
+            const document = parser.parseFromString(buildViewMessageMarkup(original), 'text/xml');
+            expect(document.querySelector('parsererror')).toBeNull();
+            expect(document.documentElement.textContent).toBe('\n' + body + 'before' + visible + 'after\n');
+            expect(document.documentElement.getAttribute('app_name')).toBe(fields.appName + visible);
+            expect(original.markup).toBe(body + 'before' + raw + 'after');
+        }
+    } finally { window.close(); }
+});
+
+it('rejects invalid routing identities instead of substituting a spelling into XML', () => {
+    const fields = { appId: 'app', appName: 'App', viewId: 'file', viewType: 'File', markup: 'Valid' };
+    for (const [field, path, value] of [
+        ['appId', 'app_id', 'app\0'], ['viewId', 'view_id', 'file\u001b'], ['viewType', 'view_type', 'File&'],
+    ]) expect(() => buildViewMessageMarkup({ ...fields, [field]: value }))
+        .toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: '$.view.attributes.' + path }));
 });

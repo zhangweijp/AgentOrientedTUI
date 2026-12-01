@@ -290,7 +290,7 @@ export class AgentDriverV2 {
     private async captureSource(source: ContextDrivenSource, signal?: AbortSignal): Promise<DrivenSourceContext> {
         const policy = await this.llmClient.toolSchemaPolicy();
         signal?.throwIfAborted();
-        return source.getContext(policy);
+        return source.getContext(policy, signal);
     }
 
     private async prepareRequest(captured: readonly CapturedSourceContext[], batch?: ToolBatch, feedback?: object) {
@@ -692,7 +692,7 @@ export class AgentDriverV2 {
                         const captured: CapturedSourceContext[] = [];
                         try {
                             for (const active of this.getActiveSources()) {
-                                captured.push({ source: active, context: active === source ? candidate : await this.captureSource(active) });
+                                captured.push({ source: active, context: active === source ? candidate : await this.captureSource(active, signal) });
                             }
                             const results = [...previous, proposed, ...response.toolCalls.slice(previous.length + 1)
                                 .map(call => ({ toolName: call.toolName, toolCallId: call.toolCallId, result: { pending: true } }))];

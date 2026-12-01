@@ -2,10 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createRuntime } from '../../../runtime/dist/index.js';
-import { adopt, apps, close, finish, eventuallyProjected, facts, factsFile, fileView, invoke, modules, runCase, scope, start, viewText, working } from './ide-test-harness.mjs';
-
-const entry = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../dist/index.js');
+import { adopt, apps, capture, close, createRuntime, entry, finish, eventuallyProjected, facts, factsFile, fileView,
+    invoke, modules, observe, runCase, start, viewText, working } from './ide-test-harness.mjs';
 
 const delayRenameBootstrap = path.join(working, 'delay-session-rename-worker.mjs');
 await fs.writeFile(delayRenameBootstrap, `
@@ -40,19 +38,18 @@ const faultWorker = (workerData, started, env) => ({ script: delayRenameBootstra
     options: { ...(env ? { env } : {}), workerData: { entry: workerEntry, ...workerData } } });
 
 async function callWorkspaceTool(desktop, running, toolName, input) {
-    const observed = await running.observe();
-    assert.equal(observed.status, 'observed', JSON.stringify(observed));
-    const turn = adopt(desktop, observed.snapshot);
-    const tool = observed.snapshot.tools.find(item => item.name === toolName);
-    assert.ok(tool, `Missing tool ${toolName}`);
+    const { turn, observation } = await capture({ desktop, app: running });
     try {
+        adopt(turn, observation);
+        const tool = observation.tools.find(item => item.name === toolName);
+        assert.ok(tool, `Missing tool ${toolName}`);
         return await turn.invoke({ kind: 'tool', appId: running.appId,
             invocationId: `${toolName}-${Date.now()}-${Math.random()}`,
             toolId: tool.id,
             input,
         });
     } finally {
-        turn.release();
+        assert.deepEqual(turn.release(), []);
     }
 }
 
@@ -117,23 +114,20 @@ try {
         try {
             const d1 = await runtime.createDesktop();
             const d2 = await runtime.createDesktop();
-            d1.registerApp({ installationId: 'ide1', name: 'system_ide', modulePath: pathToFileURL(entry).href,
+            d1.registerApp({ installationId: 'ide1', name: 'system_ide', modulePath: entry,
                 config: { projectPath: root, ideSessionKey: 'dual', ideSessionPath: sessionPath, ideHistoryPath: path.join(working, 'dual-shared', 'h1.json') },
             });
-            d2.registerApp({ installationId: 'ide2', name: 'system_ide', modulePath: pathToFileURL(entry).href,
+            d2.registerApp({ installationId: 'ide2', name: 'system_ide', modulePath: entry,
                 config: { projectPath: root, ideSessionKey: 'dual', ideSessionPath: sessionPath, ideHistoryPath: path.join(working, 'dual-shared', 'h2.json') },
             });
             const app1 = await d1.openApp('ide1'), app2 = await d2.openApp('ide2');
 
             // Wait until both are ready (workspace tools projected)
-            for (const app of [app1, app2]) {
+            for (const [desktop, app] of [[d1, app1], [d2, app2]]) {
                 for (let i = 0; i < 40; i++) {
-                    const obs = await app.observe();
-                    if (obs.status === 'observed') {
-                        const ready = obs.snapshot.tools.some(t => t.name === 'multi_open_file');
-                        assert.deepEqual(obs.snapshot.release(), []);
-                        if (ready) break;
-                    }
+                    const { turn, result } = await observe({ desktop, app });
+                    assert.deepEqual(turn.release(), []);
+                    if (result.status === 'observed' && result.observation.tools.some(t => t.name === 'multi_open_file')) break;
                     await new Promise(r => setTimeout(r, 25));
                 }
             }
@@ -206,7 +200,7 @@ try {
         assert.equal(await fs.readFile(path.join(root, 'created.txt'), 'utf8'), 'committed disk text');
 
         await new Promise(r => setTimeout(r, 80));
-        const preview = await scope(app).preview();
+        const preview = await app.app.preview();
         assert.equal(preview.status, 'previewed');
         const rootText = preview.views.find(v => v.id === 'root')?.body ?? '';
         assert.match(rootText, /SESSION_UPDATE_FAILED/);
@@ -281,12 +275,10 @@ try {
             worker: worker1,
         });
 
-        const client = scope(app1);
-        const observed = await client.observe();
-        assert.equal(observed.status, 'observed');
-        const tool = observed.snapshot.tools.find(t => t.name === 'multi_open_file');
+        const { turn, observation } = await capture(app1);
+        const tool = observation.tools.find(t => t.name === 'multi_open_file');
         assert.ok(tool);
-        const turn = client.adopt(observed.snapshot);
+        adopt(turn, observation);
         const opening = turn.invoke({ kind: 'tool', appId: app1.app.appId,
             invocationId: 'open-with-paused-background-save',
             toolId: tool.id,
@@ -312,7 +304,7 @@ try {
         const { report: report1, reply: openResult } = await settleAfterWorkerExit(app1, opening, {
             invocationId: 'open-with-paused-background-save',
         });
-        turn.release();
+        assert.deepEqual(turn.release(), []);
         facts.pausedSessionSave = { report: report1, openResult };
 
         const app3 = await start(root, 'recover-s3', {
@@ -353,12 +345,10 @@ try {
         const view2 = fileView(app2, src);
         assert.ok(view1 && view2);
 
-        const client1 = scope(app1);
-        const observed1 = await client1.observe();
-        assert.equal(observed1.status, 'observed');
-        const renameTool1 = observed1.snapshot.tools.find(t => t.name === 'rename_file');
+        const { turn: turn1, observation } = await capture(app1);
+        const renameTool1 = observation.tools.find(t => t.name === 'rename_file');
         assert.ok(renameTool1);
-        const turn1 = client1.adopt(observed1.snapshot);
+        adopt(turn1, observation);
         const pendingRename1 = turn1.invoke({ kind: 'tool', appId: app1.app.appId,
             invocationId: 'ide-rename-hang-1',
             toolId: renameTool1.id,
@@ -378,7 +368,7 @@ try {
         const { report: report1, reply: reply1 } = await settleAfterWorkerExit(app1, pendingRename1, {
             invocationId: 'ide-rename-hang-1',
         });
-        turn1.release();
+        assert.deepEqual(turn1.release(), []);
         facts.pausedWorkspaceRename = { report: report1, interrupted: reply1, liveContention };
 
         await invoke(app2, 'rename_file', { newPath: dst }, { view: view2.id, status: 'succeeded' });

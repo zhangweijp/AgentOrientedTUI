@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import { getTurnObservations } from '@aotui/core/host';
 import { jsonSchema } from '@aotui/agent-driver-v2';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import { createRuntime } from '@aotui/runtime';
 import { projectDesktop, routeNativeInvocation } from '@aotui/runtime/adapters';
 import { appName, setupFiles } from './batch-ten-delivery.mjs';
-import { consoleBindings, fixtureProvider, installFixture, journal, modelCall, observe, watchUntil } from './batch-two-support.mjs';
+import { consoleBindings, fixtureProvider, installFixture, journal, modelCall, observeOne, watchUntil } from './batch-two-support.mjs';
 import { claudeTurn, foundTool, REGEX_SEARCH, wireBlocks } from './claude-tool-search.mjs';
 import { fileIO } from './dist/file-io.mjs';
 import { fileUnavailable } from './dist/files.js';
@@ -126,17 +127,20 @@ export async function independentFiles(folder) {
     const provider = await fixtureProvider();
     let turn;
     async function request(label, calls) {
-        const sample = await observe(running);
+        const preparing = desktop.beginTurn();
         let projected;
         try {
-            projected = projectDesktop({ apps: [{ snapshot: sample }], catalog: desktop.listApps().map(app => ({ app })),
+            const sample = await observeOne(preparing, running);
+            assert.equal(sample.status, 'observed', JSON.stringify(sample));
+            projected = projectDesktop({ turn: preparing, apps: [{ appId: running.appId, instanceId: running.instanceId }],
+                catalog: desktop.listApps().map(app => ({ app })),
                 capabilities: ['closeView', 'inspectRef'] });
             assert.equal(projected.status, 'ready');
-            const next = desktop.adoptTurn(projected.selection);
+            const next = preparing.adopt(projected.selection);
             assert.equal(next.status, 'adopted', JSON.stringify(next));
             assert.deepEqual(next.cleanupIssues, []);
-            turn = next.turn;
-        } finally { assert.deepEqual(sample.release(), []); }
+            turn = preparing;
+        } finally { if (!preparing.isCurrent) assert.deepEqual(preparing.release(), []); }
 
         provider.replyNext({ label, calls });
         const response = await fetch(provider.url + '/chat/completions', {
@@ -233,7 +237,9 @@ export async function runtimeFiles(folder, provider, mode, task = 'lifecycle') {
                 JSON.stringify(b.id) + ', text: refs.' + appName + '.' + a.id + '.content });', true)
                 : action('copy', 'edit', { view_id: b.id, text: ref });
             const request = await run.step('copy A to B', [copy]);
-            assert.ok(viewText(request.body).some(body => body.includes(ref)));
+            assert.ok(viewText(request.body).some(body => body.includes('view_id="' + a.id + '"') &&
+                body.includes('[Content](content)')));
+            assert.ok(viewText(request.body).every(body => !body.includes('Available references')));
             assertWrite(run, 'copy');
             await run.step('finish');
         } else if (task === 'long') {
@@ -352,24 +358,30 @@ export async function claudeBackgroundFiles(folder) {
     const require = createRequire(import.meta.url);
     const { anthropic } = createRequire(require.resolve('@aotui/agent-driver-v2'))('@ai-sdk/anthropic');
     const searchTool = anthropic.tools.toolSearchRegex_20251119({});
-    const adopt = desktop.adoptTurn.bind(desktop);
-    let adopted;
-    desktop.adoptTurn = selection => {
-        const result = adopt(selection);
-        if (result.status === 'adopted') adopted = selection.apps[0]?.snapshot;
-        return result;
+    const beginTurn = desktop.beginTurn.bind(desktop);
+    let preparing;
+    desktop.beginTurn = () => {
+        preparing = beginTurn();
+        return preparing;
     };
 
     function withSearch(context) {
         const liveEdit = context.tools[edit];
         const tools = { ...context.tools, [REGEX_SEARCH]: searchTool,
             ...(liveEdit ? { [edit]: { ...liveEdit, providerOptions: { anthropic: { deferLoading: true } } } } : {}) };
+        const turn = preparing;
+        const observed = turn && getTurnObservations(turn)?.find(result => result.status === 'observed' &&
+            result.observation.instanceId === running.instanceId)?.observation;
         const fit = context.fitModelBudget;
-        return { ...context, tools, ...(fit ? { async fitModelBudget(measure, withFeedback) {
+        return { ...context, tools, ...(context.adopt ? { async adopt() {
+            await context.adopt();
+            adopted = turn?.isCurrent ? observed : undefined;
+        } } : {}), ...(fit ? { async fitModelBudget(measure, withFeedback) {
             const plan = await fit((candidate, feedback) => measure(withSearch(candidate), feedback), withFeedback);
             return plan.context ? { ...plan, context: withSearch(plan.context) } : plan;
         } } : {}) };
     }
+    let adopted;
     const run = await localModel('anthropic', [sourceContext(source.name, async policy => withSearch(await source.getContext(policy)))],
         { strict: false });
     const writes = () => journal(folder, 'writes');

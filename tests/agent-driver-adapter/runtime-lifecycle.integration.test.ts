@@ -3,8 +3,8 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { AppInteractionPolicy, AppSnapshot, IDesktop, InvocationContext, RegisterAppOptions, RunningApp } from '@aotui/runtime';
-import { observe, snapshotSelection } from '../fixtures/batch-two-support.mjs';
+import type { AppInteractionPolicy, AppObservation, InvocationContext, RegisterAppOptions, RunningApp, Turn } from '@aotui/runtime';
+import { observeOne, observationSelection } from '../fixtures/batch-two-support.mjs';
 
 const consumer = process.env.AOTUI_PACKAGE_CONSUMER_DIR;
 const evidence = process.env.AOTUI_W08_C1_FACTS_DIR;
@@ -81,12 +81,10 @@ const installation = (extra: Partial<Pick<RegisterAppOptions, 'toolsEnabled' | '
 });
 const address = (app: RunningApp) => '$ref.' + app.appId + '.detail.file';
 
-function adopt(desktop: IDesktop, snapshot: AppSnapshot) {
-    try {
-        const acquired = desktop.adoptTurn({ apps: [snapshotSelection(snapshot)] });
-        if (acquired.status !== 'adopted') throw new Error(acquired.issue.message);
-        return acquired.turn;
-    } finally { expect(snapshot.release()).toEqual([]); }
+function adopt(turn: Turn<RunningApp>, observation: AppObservation) {
+    const acquired = turn.adopt({ apps: [observationSelection(observation)] });
+    if (acquired.status !== 'adopted') throw new Error(acquired.issue.message);
+    expect(acquired.cleanupIssues).toEqual([]);
 }
 
 const grants: AppInteractionPolicy['project'] = ({ source }) => ({
@@ -115,11 +113,14 @@ it.each([undefined, true, false])('preserves the fixed Host execution gate %s ov
         const preview = await app.preview();
         expect(preview).toMatchObject({ status: 'previewed', views: [{ id: 'Guide', static: true }, { id: 'detail' }] });
         expect(preview).not.toHaveProperty('tools');
-        const snapshot: AppSnapshot = await observe(app);
+        const turn = desktop.beginTurn();
+        const observed = await observeOne(turn, app);
+        if (observed.status !== 'observed') throw new Error(observed.issue.message);
+        const snapshot: AppObservation = observed.observation;
         const declared = snapshot.tools.map(tool => tool.name).sort();
         expect(declared).toEqual(toolsEnabled === false ? [] : ['choose', 'write']);
         expect(snapshot.views.find(view => view.id === 'detail')?.canClose).toBe(toolsEnabled !== false);
-        const turn = adopt(desktop, snapshot);
+        adopt(turn, snapshot);
         expect(turn.inspectRef(address(app), 'value')).toEqual({ status: 'ready', value: { name: 'original' } });
         expect(turn.release()).toEqual([]);
 
@@ -176,10 +177,13 @@ it.each(['project', 'authorize'] as const)('joins in-flight %s before physical o
             canReadReceipt: () => true,
         };
         const app = await desktop.openApp('files', { policy });
-        const operation = mode === 'project' ? app.observe() : (async () => {
-            const snapshot: AppSnapshot = await observe(app);
-            const turn = adopt(desktop, snapshot);
+        const turn = desktop.beginTurn();
+        const operation = mode === 'project' ? observeOne(turn, app) : (async () => {
             try {
+                const observed = await observeOne(turn, app);
+                if (observed.status !== 'observed') throw new Error(observed.issue.message);
+                const snapshot: AppObservation = observed.observation;
+                adopt(turn, snapshot);
                 return await turn.invoke({ kind: 'tool', appId: app.appId, invocationId: 'during-policy',
                     toolId: snapshot.tools.find(tool => tool.name === 'write')!.id, input: { text: 'must not run' } });
             } finally { expect(turn.release()).toEqual([]); }
@@ -191,6 +195,7 @@ it.each(['project', 'authorize'] as const)('joins in-flight %s before physical o
         const outcome = await operation;
         expect(outcome).toMatchObject({ status: 'rejected' });
         if (mode === 'authorize') expect(outcome).toMatchObject({ admitted: false });
+        else expect(turn.release()).toEqual([]);
         expect(await close.completion).toMatchObject({ resourcesReleased: true });
         await expect(readFile(trace)).rejects.toMatchObject({ code: 'ENOENT' });
         facts.push({ mode, pendingClose: true, noHandlerEntry: true });

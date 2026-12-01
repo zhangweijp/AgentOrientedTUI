@@ -4,13 +4,12 @@ import { createSnapshotCore } from '../snapshot/store.js';
 import { isAppId, type JsonObject, type StoredSnapshot } from '../snapshot/types.js';
 import { createViewOwnedTools } from '../tool/view-owned-tools.js';
 import { createAppInteraction } from './app-interaction.js';
-import type { AppInteractionPolicy, AppSnapshot, InvocationContext, RetainedExecution, TurnSelection } from './app-interaction-types.js';
+import type { AppInteractionPolicy, AppObservation, InstanceInteraction, InvocationContext, RetainedExecution, Turn, TurnSelection } from './app-interaction-types.js';
 import { projectCompleteViews } from './snapshot-selection.js';
-import { createTurnCoordinator } from './request-sources.js';
+import { createTurnCoordinator, getTurnObservations } from './request-sources.js';
 
 const definition = { name: 'read', description: 'Read the selected value',
     inputSchema: { type: 'object', properties: { text: { type: 'string' } } } };
-type Coordinator = ReturnType<typeof createTurnCoordinator>;
 type Choice = TurnSelection['apps'][number];
 const completed = { status: 'completed', admitted: true };
 const refused = (code: string) => ({ status: 'rejected', admitted: false, issue: { code } });
@@ -22,7 +21,7 @@ function gate() {
     return { open, ready };
 }
 
-function fixture(turns: Coordinator, appId: string, options: { multiple?: boolean; instanceId?: string; copyRead?: boolean } = {}) {
+function fixture(appId: string, options: { multiple?: boolean; instanceId?: string; copyRead?: boolean } = {}) {
     if (!isAppId(appId)) throw Error('fixture identity');
     const instanceId = options.instanceId ?? appId + '-run';
     const identity = { appId, instanceId };
@@ -45,6 +44,7 @@ function fixture(turns: Coordinator, appId: string, options: { multiple?: boolea
         project: AppInteractionPolicy['project'];
         authorize: AppInteractionPolicy['authorize'];
         readIdentity?: () => void;
+        readHold?: () => void;
         execute?: (context: InvocationContext) => Promise<void>;
         release?: () => void;
         exposeTools: boolean;
@@ -57,7 +57,15 @@ function fixture(turns: Coordinator, appId: string, options: { multiple?: boolea
             if (read.status === 'ready' && options.copyRead) return { status: 'ready' as const, snapshot: { ...read.snapshot } };
             return read;
         },
-        acquire(id: string) { acquisitions++; return core.store.acquire(id); },
+        acquire(id: string) {
+            acquisitions++;
+            const result = core.store.acquire(id);
+            if (result.status === 'rejected') return result;
+            return { status: 'acquired' as const, hold: {
+                get snapshot() { control.readHold?.(); return result.hold.snapshot; },
+                release: () => result.hold.release(),
+            } };
+        },
     };
     const instance = createAppInteraction(store, { ...identity, policy: {
         project: context => control.project(context),
@@ -103,12 +111,7 @@ function fixture(turns: Coordinator, appId: string, options: { multiple?: boolea
         physicalSampleReleases: () => physicalSampleReleases,
         replace() { requested = requested.map(() => ({})); },
         holds: () => core.store.inspect().activeHolds,
-        async sample(isLive?: () => boolean) {
-            const result = await turns.observe(instance, isLive);
-            if (result.status !== 'observed') throw Error(result.issue.code);
-            return result.snapshot;
-        },
-        invoke(snapshot: AppSnapshot, invocationId: string, text = 'literal', viewId?: string) {
+        invoke(snapshot: AppObservation, invocationId: string, text = 'literal', viewId?: string) {
             return { appId: snapshot.appId, kind: 'tool' as const, invocationId, toolId: snapshot.tools[0]!.id, input: { text },
                 ...(viewId === undefined ? {} : { viewId }) };
         },
@@ -123,34 +126,80 @@ function fixture(turns: Coordinator, appId: string, options: { multiple?: boolea
     };
 }
 
-function full(snapshot: AppSnapshot): Choice {
-    return { snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+async function observe<const Sources extends readonly InstanceInteraction[]>(turn: Turn, ...instances: Sources):
+Promise<{ [Index in keyof Sources]: AppObservation }> {
+    const result = await turn.observe(instances);
+    if (result.status !== 'observed') throw Error(result.issue.code);
+    return result.apps.map(app => {
+        if (app.status !== 'observed') throw Error(app.issue.code);
+        return app.observation;
+    }) as { [Index in keyof Sources]: AppObservation };
+}
+function full(snapshot: AppObservation): Choice {
+    return { appId: snapshot.appId, instanceId: snapshot.instanceId, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
         refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })),
         closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id) };
 }
-function adopt(turns: Coordinator, ...apps: Choice[]) {
-    const result = turns.adoptTurn({ apps });
+function adopt(turn: Turn, ...apps: Choice[]) {
+    const result = turn.adopt({ apps });
     if (result.status !== 'adopted') throw Error(result.issue.code);
-    return result;
+    return { ...result, turn };
 }
 
-describe('Atomic Snapshot adoption', () => {
+describe('Original Turn ownership', () => {
+    it('frees the preparing slot before a non-cooperative project returns', async () => {
+        const turns = createTurnCoordinator(), app = fixture('a');
+        const entered = gate(), resume = gate();
+        let projectSignal: Parameters<AppInteractionPolicy['project']>[0]['signal'] | undefined;
+        app.control.project = async context => {
+            projectSignal = context.signal;
+            entered.open();
+            await resume.ready;
+            return projectCompleteViews(context);
+        };
+        try {
+            const old = turns.beginTurn();
+            const pending = old.observe([app.instance]);
+            await entered.ready;
+            expect(() => turns.beginTurn()).toThrow(expect.objectContaining({ code: 'TURN_PREPARING_EXISTS' }));
+            expect(old.adopt({ apps: [] })).toMatchObject(rejected('TURN_OBSERVE_INCOMPLETE'));
+            expect(old.release()).toEqual([]);
+            expect(projectSignal?.aborted).toBe(true);
+            expect(app.instance.inspect().activeProjects).toBe(1);
+            const next = turns.beginTurn();
+            expect(await next.observe([])).toEqual({ status: 'observed', apps: [] });
+            expect(next.adopt({ apps: [] })).toEqual({ status: 'adopted', cleanupIssues: [] });
+            expect(old.release()).toEqual([]);
+            resume.open();
+            expect(await pending).toMatchObject(rejected('TURN_NOT_ACTIVE'));
+            expect(app.holds()).toBe(0);
+            expect(app.instance.inspect().activeProjects).toBe(0);
+            expect(next.isCurrent).toBe(true);
+        } finally { resume.open(); turns.close(); await app.dispose(); }
+    });
+
     it.each([false, true])('binds a real sample and keeps preview and low-level interaction separate, copied reads=%s', async copyRead => {
-        const turns = createTurnCoordinator(), app = fixture(turns, 'a', { copyRead });
+        const turns = createTurnCoordinator(), app = fixture('a', { copyRead });
         try {
             const preview = await app.instance.preview();
             expect(preview).toMatchObject({ status: 'previewed', appId: 'a', views: [{ id: 'File', body: 'a' }] });
             expect(app.acquisitions()).toBe(0);
             for (const escaped of ['adoptObservation', 'observe', 'invoke', 'releaseObservation'])
                 expect(app.instance).not.toHaveProperty(escaped);
-            const snapshot = await app.sample();
+            const turn = turns.beginTurn();
+            const [snapshot] = await observe(turn, app.instance);
             const before = app.acquisitions();
-            expect(await Reflect.apply(turns.observe, turns, [app.instance, () => true, {}])).toMatchObject(rejected('TURN_SELECTION_INVALID'));
-            const { turn } = adopt(turns, full(snapshot));
+            expect(await turn.observe([app.instance])).toMatchObject(rejected('TURN_ALREADY_OBSERVED'));
+            expect(await turn.invoke(app.invoke(snapshot, 'premature'))).toMatchObject(refused('TURN_NOT_ACTIVE'));
+            expect(turn.inspectRef('$ref.a.File.public', 'value')).toMatchObject(rejected('TURN_NOT_ACTIVE'));
+            expect(getTurnObservations(turn)?.[0]).toMatchObject({ observation: snapshot });
+            adopt(turn, full(snapshot));
             expect(app.acquisitions()).toBe(before);
-            expect(snapshot.release()).toEqual([]);
+            expect(snapshot).not.toHaveProperty('release');
+            expect(snapshot).not.toHaveProperty('id');
             expect(app.holds()).toBe(1);
-            expect(turns.adoptTurn({ apps: [full(snapshot)] })).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+            expect(turn.adopt({ apps: [full(snapshot)] })).toMatchObject(rejected('TURN_NOT_ACTIVE'));
+            expect(getTurnObservations(turn)).toBeUndefined();
             const result = await turn.invoke(app.invoke(snapshot, 'read', '$ref.a.File.public'));
             expect(result).toMatchObject({ ...completed, result: { data: { text: 'a' } } });
             expect(turn.release()).toEqual([]);
@@ -160,55 +209,155 @@ describe('Atomic Snapshot adoption', () => {
     });
 
     it('keeps the old turn until all choices pass and accepts empty management-only or empty App selections', async () => {
-        const turns = createTurnCoordinator(), a = fixture(turns, 'a'), b = fixture(turns, 'b'), c = fixture(turns, 'c');
+        const turns = createTurnCoordinator(), a = fixture('a'), b = fixture('b'), c = fixture('c');
         try {
-            const [firstA, firstB, firstC] = await Promise.all([a.sample(), b.sample(), c.sample()]);
-            const { turn: old } = adopt(turns, full(firstA), full(firstB), full(firstC));
-            const [nextA, nextB] = await Promise.all([a.sample(), b.sample()]);
+            const old = turns.beginTurn();
+            const [firstA, firstB, firstC] = await observe(old, a.instance, b.instance, c.instance);
+            adopt(old, full(firstA), full(firstB), full(firstC));
+            const next = turns.beginTurn();
+            const [nextA, nextB] = await observe(next, a.instance, b.instance);
             const before = [a.acquisitions(), b.acquisitions(), c.acquisitions()];
-            expect(turns.adoptTurn({ apps: [full(nextA), { ...full(nextB), toolIds: ['unknown'] }] }))
+            expect(next.adopt({ apps: [full(nextA), { ...full(nextB), toolIds: ['unknown'] }] }))
                 .toMatchObject(rejected('TURN_SELECTION_INVALID'));
-            expect(turns.adoptTurn({ apps: [full(nextA), full(nextA)] })).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+            expect(next.adopt({ apps: [full(nextA), full(nextA)] })).toMatchObject(rejected('TURN_SELECTION_INVALID'));
             expect(old.isCurrent).toBe(true);
             expect(old.inspectRef('$ref.c.File.public', 'value')).toEqual({ status: 'ready', value: 'c' });
             expect([a.acquisitions(), b.acquisitions(), c.acquisitions()]).toEqual(before);
             expect(await old.invoke(c.invoke(firstC, 'still-live'))).toMatchObject(completed);
 
-            const { turn: next } = adopt(turns, { snapshot: nextA, viewIds: [], toolIds: [], refs: [], closeViewIds: [] }, full(nextB));
+            adopt(next, { appId: nextA.appId, instanceId: nextA.instanceId, viewIds: [], toolIds: [], refs: [], closeViewIds: [] }, full(nextB));
             expect(old.isCurrent).toBe(false);
             expect(old.release()).toEqual([]);
             expect(await old.invoke(c.invoke(firstC, 'retired'))).toMatchObject(refused('TURN_NOT_ACTIVE'));
             expect(next.inspectRef('$ref.a.File.public', 'value')).toMatchObject(rejected('REF_NOT_VISIBLE'));
             expect(await next.invoke(a.invoke(nextA, 'not-selected'))).toMatchObject(refused('TOOL_UNAVAILABLE'));
             expect([a.holds(), b.holds(), c.holds()]).toEqual([1, 1, 0]);
-            const managementOnly = adopt(turns).turn;
+            const managementOnly = turns.beginTurn();
+            await observe(managementOnly);
+            adopt(managementOnly);
             expect(next.isCurrent).toBe(false);
             expect([a.holds(), b.holds(), c.holds()]).toEqual([0, 0, 0]);
             expect(managementOnly.readPublicRefs()).toEqual({ status: 'ready', refs: [] });
         } finally { turns.close(); await Promise.all([a.dispose(), b.dispose(), c.dispose()]); }
     });
 
-    it('rejects fabricated handles, cross-Desktop samples and opaque identities copied out of metadata', async () => {
-        const turns = createTurnCoordinator(), other = createTurnCoordinator();
-        const a = fixture(turns, 'a'), b = fixture(other, 'b');
+    it('rejects fabricated App handles and plans stamped for another Turn with identical identities', async () => {
+        const a = fixture('a'), b = fixture('a');
+        const turns = createTurnCoordinator<InstanceInteraction>(handle => handle === a.instance ? handle : undefined);
+        const other = createTurnCoordinator<InstanceInteraction>(handle => handle === b.instance ? handle : undefined);
         try {
-            const snapshot = await a.sample(), foreign = await b.sample();
-            for (const choice of [full(foreign), full({ ...snapshot }), { ...full(snapshot), snapshot: snapshot.id }]) {
-                expect(turns.adoptTurn({ apps: [choice] } as TurnSelection)).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+            const first = turns.beginTurn(), second = other.beginTurn();
+            for (const invalid of [[b.instance], [a.instance, a.instance], [{ ...a.instance }], [a.instance, b.instance]]) {
+                expect(await first.observe(invalid)).toMatchObject(rejected('TURN_OBSERVE_INVALID'));
             }
-            snapshot.release();
-            expect(turns.adoptTurn({ apps: [full(snapshot)] })).toMatchObject(rejected('TURN_SELECTION_INVALID'));
-            expect(a.holds()).toBe(0);
-            expect(b.holds()).toBe(1);
-            expect(adopt(other, full(foreign)).turn.isCurrent).toBe(true);
+            expect(a.acquisitions()).toBe(0);
+            const [original] = await observe(first, a.instance);
+            b.publish('b actual value', 'b actual Context');
+            const [foreign] = await observe(second, b.instance);
+            expect(full(original)).toEqual(full(foreign));
+            const plan = { turn: first, apps: [full(original)] };
+            expect(getTurnObservations({ ...first })).toBeUndefined();
+            expect(second.adopt(plan)).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+            expect(second.adopt({ apps: [{ ...full(foreign), snapshot: foreign }] } as TurnSelection)).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+            expect(first.adopt(plan)).toEqual({ status: 'adopted', cleanupIssues: [] });
+            expect(adopt(second, full(foreign)).turn.isCurrent).toBe(true);
+            expect(first.inspectRef('$ref.a.File.public', 'value')).toEqual({ status: 'ready', value: 'a' });
+            expect(second.inspectRef('$ref.a.File.public', 'value')).toEqual({ status: 'ready', value: 'b actual value' });
+            expect(await second.invoke(b.invoke(foreign, 'authentic-second'))).toMatchObject({
+                ...completed, result: { data: { target: 'b actual Context' } },
+            });
         } finally { turns.close(); other.close(); await Promise.all([a.dispose(), b.dispose()]); }
     });
 
+    it('settles one original batch, preserving healthy and failed App observations in request order', async () => {
+        const turns = createTurnCoordinator(), a = fixture('a'), b = fixture('b');
+        const entered = gate(), resume = gate();
+        const project = vi.fn(async (context: Parameters<AppInteractionPolicy['project']>[0]) => {
+            entered.open();
+            await resume.ready;
+            return projectCompleteViews(context);
+        });
+        try {
+            const active = turns.beginTurn();
+            const [original] = await observe(active, b.instance);
+            adopt(active, full(original));
+            b.core.lifecycle.invalidatePublication({ code: 'SNAPSHOT_INVALID', message: 'real projection failure' });
+            a.control.project = project;
+            const candidate = turns.beginTurn();
+            const requested = [b.instance, a.instance];
+            const pending = candidate.observe(requested);
+            requested.splice(0, 2);
+            await entered.ready;
+            expect(await candidate.observe([])).toMatchObject(rejected('TURN_ALREADY_OBSERVED'));
+            expect(candidate.adopt({ apps: [] })).toMatchObject(rejected('TURN_OBSERVE_INCOMPLETE'));
+            expect(getTurnObservations(candidate)).toBeUndefined();
+            resume.open();
+            const result = await pending;
+            expect(result).toMatchObject({ status: 'observed', apps: [
+                { status: 'rejected', ...b.identity, issue: { code: 'SNAPSHOT_INVALID', message: 'real projection failure' } },
+                { status: 'observed', observation: { ...a.identity, views: [{ body: 'a' }] } },
+            ] });
+            if (result.status !== 'observed') throw Error('Expected both App outcomes');
+            expect(getTurnObservations(candidate)).toBe(result.apps);
+            expect(project).toHaveBeenCalledOnce();
+            expect(active.isCurrent).toBe(true);
+            expect(active.inspectRef('$ref.b.File.public', 'value')).toEqual({ status: 'ready', value: 'b' });
+            const [failure, success] = result.apps;
+            expect(failure?.status).toBe('rejected');
+            if (success?.status !== 'observed') throw Error('Expected a healthy App');
+            expect(candidate.adopt({ apps: [full(original)] })).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+            adopt(candidate, full(success.observation));
+            const empty = turns.beginTurn();
+            expect(await empty.observe([b.instance])).toMatchObject({ status: 'observed', apps: [{ status: 'rejected', ...b.identity }] });
+            expect(candidate.isCurrent).toBe(true);
+            adopt(empty);
+            expect(candidate.isCurrent).toBe(false);
+            expect([a.holds(), b.holds()]).toEqual([0, 0]);
+        } finally { resume.open(); turns.close(); await Promise.all([a.dispose(), b.dispose()]); }
+    });
+
+    it('keeps the existing admission limit on abandoned projects until actual work settles', async () => {
+        const turns = createTurnCoordinator(), a = fixture('a');
+        const resume = gate();
+        const pending: ReturnType<Turn['observe']>[] = [];
+        const waits = vi.fn(async (context: Parameters<AppInteractionPolicy['project']>[0]) => {
+            await resume.ready;
+            return projectCompleteViews(context);
+        });
+        try {
+            a.control.project = waits;
+            for (let index = 0; index < 128; index++) {
+                const abandoned = turns.beginTurn();
+                pending.push(abandoned.observe([a.instance]));
+                expect(abandoned.release()).toEqual([]);
+            }
+            expect(a.instance.inspect().activeProjects).toBe(128);
+            expect(a.holds()).toBe(128);
+            expect(a.physicalSampleReleases()).toBe(128);
+            const refused = turns.beginTurn();
+            expect(await refused.observe([a.instance])).toMatchObject({ status: 'observed', apps: [
+                { status: 'rejected', ...a.identity, issue: { code: 'INVOCATION_CAPACITY' } },
+            ] });
+            expect(waits).toHaveBeenCalledTimes(128);
+            refused.release();
+            resume.open();
+            expect((await Promise.all(pending)).every(result => result.status === 'rejected' && result.issue.code === 'TURN_NOT_ACTIVE')).toBe(true);
+            expect(a.instance.inspect().activeProjects).toBe(0);
+            expect(a.holds()).toBe(0);
+            a.control.project = projectCompleteViews;
+            const recovered = turns.beginTurn();
+            const [observation] = await observe(recovered, a.instance);
+            adopt(recovered, full(observation));
+            expect(await recovered.invoke(a.invoke(observation, 'recovered'))).toMatchObject(completed);
+        } finally { resume.open(); turns.close(); await Promise.all(pending); await a.dispose(); }
+    });
+
     it('requires four dense explicit lists and rejects unknown, duplicate, null, missing and accessor entries', async () => {
-        const turns = createTurnCoordinator(), a = fixture(turns, 'a');
+        const turns = createTurnCoordinator(), a = fixture('a');
         const accessor = vi.fn(() => { throw Error('secret'); });
         try {
-            const snapshot = await a.sample();
+            const turn = turns.beginTurn();
+            const [snapshot] = await observe(turn, a.instance);
             const choice = full(snapshot);
             for (const field of ['viewIds', 'toolIds', 'refs', 'closeViewIds'] as const) {
                 const { [field]: entries, ...omitted } = choice;
@@ -216,58 +365,62 @@ describe('Atomic Snapshot adoption', () => {
                     { ...choice, [field]: [...entries, ...entries] }, { ...choice, [field]: Array(1) },
                     Object.defineProperty({ ...choice }, field, { get: accessor, enumerable: true })];
                 for (const malformed of invalid)
-                    expect(turns.adoptTurn({ apps: [malformed as Choice] })).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+                    expect(turn.adopt({ apps: [malformed as Choice] })).toMatchObject(rejected('TURN_SELECTION_INVALID'));
             }
             const noElement = Object.defineProperty([choice], '0', { get: accessor, enumerable: true });
             for (const malformed of [{}, { apps: [] , extra: true }, { apps: [choice], get field() { return accessor(); } },
                 { apps: new Array(1) }, { apps: noElement },
                 { apps: [{ ...choice, closeViewIds: ['forged'] }] }, { apps: [{ ...choice, viewIds: ['forged'] }] },
                 { apps: [{ ...choice, refs: [{ viewId: 'File', refId: 'absent' }] }] }]) {
-                expect(turns.adoptTurn(malformed as TurnSelection)).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+                expect(turn.adopt(malformed as TurnSelection)).toMatchObject(rejected('TURN_SELECTION_INVALID'));
             }
             expect(accessor).not.toHaveBeenCalled();
-            const { turn } = adopt(turns, choice);
+            adopt(turn, choice);
             expect(turn.isCurrent).toBe(true);
-            expect(snapshot.release()).toEqual([]);
+            expect(a.holds()).toBe(1);
         } finally { turns.close(); await a.dispose(); }
     });
 
     it.each(['release', 'stop', 'nested adopt'] as const)('rechecks every sample when verification of B can %s A', async action => {
-        const turns = createTurnCoordinator(), a = fixture(turns, 'a'), b = fixture(turns, 'b');
+        const turns = createTurnCoordinator(), a = fixture('a'), b = fixture('b');
         try {
-            const [firstA, firstB] = await Promise.all([a.sample(), b.sample()]);
-            const previous = adopt(turns, full(firstA), full(firstB)).turn;
-            const [nextA, nextB] = await Promise.all([a.sample(), b.sample()]);
+            const previous = turns.beginTurn();
+            const [firstA, firstB] = await observe(previous, a.instance, b.instance);
+            adopt(previous, full(firstA), full(firstB));
+            const next = turns.beginTurn();
+            const [nextA, nextB] = await observe(next, a.instance, b.instance);
             b.control.readIdentity = () => {
                 b.control.readIdentity = undefined;
-                if (action === 'release') nextA.release();
+                if (action === 'release') next.release();
                 if (action === 'stop') a.core.lifecycle.stop();
-                if (action === 'nested adopt') expect(adopt(turns).turn.isCurrent).toBe(true);
+                if (action === 'nested adopt') expect(adopt(next).turn.isCurrent).toBe(true);
             };
-            expect(turns.adoptTurn({ apps: [full(nextA), full(nextB)] }).status).toBe('rejected');
+            expect(next.adopt({ apps: [full(nextA), full(nextB)] }).status).toBe('rejected');
             expect(previous.isCurrent).toBe(action !== 'nested adopt');
             if (previous.isCurrent) {
                 expect(await previous.invoke(b.invoke(firstB, 'old-b'))).toMatchObject(completed);
                 expect(previous.inspectRef('$ref.a.File.public', 'value')).toEqual({ status: 'ready', value: 'a' });
             }
-            expect(b.holds()).toBe(action === 'nested adopt' ? 1 : 2);
-            nextA.release();
-            nextB.release();
+            expect(b.holds()).toBe(action === 'nested adopt' ? 0 : action === 'release' ? 1 : 2);
+            next.release();
         } finally { turns.close(); await Promise.all([a.dispose(), b.dispose()]); }
     });
 
     it('installs the new turn before cleanup callbacks and reports each obsolete-source cleanup failure', async () => {
-        const turns = createTurnCoordinator(), a = fixture(turns, 'a'), b = fixture(turns, 'b');
+        const turns = createTurnCoordinator(), a = fixture('a'), b = fixture('b');
         try {
-            const [aa, bb] = await Promise.all([a.sample(), b.sample()]);
-            const old = adopt(turns, full(aa), full(bb)).turn;
-            const [nextA, nextB] = await Promise.all([a.sample(), b.sample()]);
+            const old = turns.beginTurn();
+            const [aa, bb] = await observe(old, a.instance, b.instance);
+            adopt(old, full(aa), full(bb));
+            const preparing = turns.beginTurn();
+            const [nextA, nextB] = await observe(preparing, a.instance, b.instance);
             a.control.release = () => {
                 expect(old.isCurrent).toBe(false);
+                expect(preparing.isCurrent).toBe(true);
                 expect(old.release()).toEqual([]);
                 throw Error('cleanup details stay private');
             };
-            const next = adopt(turns, full(nextA), full(nextB));
+            const next = adopt(preparing, full(nextA), full(nextB));
             expect(next.cleanupIssues).toMatchObject([{ code: 'SNAPSHOT_RELEASE_FAILED' }]);
             expect(JSON.stringify(next.cleanupIssues)).not.toContain('cleanup details');
             expect([a.holds(), b.holds()]).toEqual([1, 1]);
@@ -278,14 +431,37 @@ describe('Atomic Snapshot adoption', () => {
         } finally { turns.close(); await Promise.all([a.dispose(), b.dispose()]); }
     });
 
-    it('keeps cleanup ownership when one retired source closes a second source reentrantly', async () => {
-        const turns = createTurnCoordinator(), a = fixture(turns, 'a'), b = fixture(turns, 'b');
+    it('cannot overwrite a selection installed reentrantly during the final original-hold check', async () => {
+        const turns = createTurnCoordinator(), a = fixture('a');
         try {
-            const [aa, bb] = await Promise.all([a.sample(), b.sample()]);
-            const previous = adopt(turns, full(aa), full(bb)).turn;
+            const turn = turns.beginTurn();
+            const [observation] = await observe(turn, a.instance);
+            const choice = full(observation);
+            let reads = 0;
+            a.control.readHold = () => {
+                if (++reads !== 4) return;
+                a.control.readHold = undefined;
+                expect(turn.adopt({ apps: [{ ...choice, toolIds: [] }] })).toMatchObject({ status: 'adopted', cleanupIssues: [] });
+            };
+            expect(turn.adopt({ apps: [choice] })).toMatchObject(rejected('TURN_NOT_ACTIVE'));
+            expect(turn.isCurrent).toBe(true);
+            expect(a.holds()).toBe(1);
+            expect(await turn.invoke(a.invoke(observation, 'unselected'))).toMatchObject(refused('TOOL_UNAVAILABLE'));
+            expect(a.tool).not.toHaveBeenCalled();
+        } finally { turns.close(); await a.dispose(); }
+    });
+
+    it('keeps cleanup ownership when one retired source closes a second source reentrantly', async () => {
+        const turns = createTurnCoordinator(), a = fixture('a'), b = fixture('b');
+        try {
+            const previous = turns.beginTurn();
+            const [aa, bb] = await observe(previous, a.instance, b.instance);
+            adopt(previous, full(aa), full(bb));
             a.control.release = () => { b.instance.close(); };
             b.control.release = () => { throw Error('B physical release failed'); };
-            const next = adopt(turns);
+            const empty = turns.beginTurn();
+            await observe(empty);
+            const next = adopt(empty);
             expect(next.turn.isCurrent).toBe(true);
             expect(previous.isCurrent).toBe(false);
             expect(next.cleanupIssues).toMatchObject([{ code: 'SNAPSHOT_RELEASE_FAILED' }]);
@@ -293,30 +469,48 @@ describe('Atomic Snapshot adoption', () => {
         } finally { turns.close(); await Promise.all([a.dispose(), b.dispose()]); }
     });
 
+    it('detaches both slots before Preparing cleanup can close an Active source', async () => {
+        const turns = createTurnCoordinator(), a = fixture('a'), b = fixture('b');
+        try {
+            const active = turns.beginTurn();
+            const [original] = await observe(active, a.instance);
+            adopt(active, full(original));
+            const preparing = turns.beginTurn();
+            await observe(preparing, b.instance);
+            a.control.release = () => { throw Error('private Active cleanup details'); };
+            b.control.release = () => { a.instance.close(); };
+            const cleanup = turns.close();
+            expect(cleanup).toMatchObject([{ code: 'SNAPSHOT_RELEASE_FAILED' }]);
+            expect(JSON.stringify(cleanup)).not.toContain('private Active cleanup details');
+            expect(active.isCurrent).toBe(false);
+            expect(getTurnObservations(preparing)).toBeUndefined();
+            expect([a.holds(), b.holds()]).toEqual([0, 0]);
+        } finally { turns.close(); await Promise.all([a.dispose(), b.dispose()]); }
+    });
+
     it('settles parallel samples arriving after Desktop close and reports late cleanup failures', async () => {
-        const turns = createTurnCoordinator(), a = fixture(turns, 'a'), b = fixture(turns, 'b');
+        const turns = createTurnCoordinator(), a = fixture('a'), b = fixture('b');
         const gateA = gate(), gateB = gate();
         try {
             a.control.project = async context => { await gateA.ready; return projectCompleteViews(context); };
             b.control.project = async context => { await gateB.ready; return projectCompleteViews(context); };
             a.control.release = () => { throw Error('late release'); };
-            const pending = [turns.observe(a.instance), turns.observe(b.instance)];
+            const obsolete = turns.beginTurn();
+            const pending = obsolete.observe([a.instance, b.instance]);
             expect([a.holds(), b.holds()]).toEqual([1, 1]);
             turns.close();
             gateB.open();
-            expect(await pending[1]).toMatchObject(rejected('SNAPSHOT_UNAVAILABLE'));
+            await expect.poll(b.holds).toBe(0);
             expect([a.holds(), b.holds()]).toEqual([1, 0]);
             gateA.open();
-            const results = await Promise.allSettled(pending);
-            expect(results[0]).toMatchObject({ status: 'fulfilled',
-                value: { ...rejected('SNAPSHOT_UNAVAILABLE'), issue: { code: 'SNAPSHOT_UNAVAILABLE', message: expect.stringContaining('Releasing the late sample') } } });
+            expect(await pending).toMatchObject({ ...rejected('TURN_NOT_ACTIVE'), cleanupIssues: [{ code: 'SNAPSHOT_RELEASE_FAILED' }] });
             expect([a.physicalSampleReleases(), b.physicalSampleReleases()]).toEqual([1, 1]);
             expect([a.holds(), b.holds()]).toEqual([0, 0]);
         } finally { gateA.open(); gateB.open(); turns.close(); await Promise.all([a.dispose(), b.dispose()]); }
     });
 
     it.each(['resolve', 'throw'] as const)('keeps the original JSON accounted while a closing App project waits to %s', async outcome => {
-        const turns = createTurnCoordinator(), a = fixture(turns, 'a');
+        const turns = createTurnCoordinator(), a = fixture('a');
         const finish = gate(), entered = gate();
         const settled = vi.fn();
         try {
@@ -328,7 +522,8 @@ describe('Atomic Snapshot adoption', () => {
                 if (outcome === 'throw') throw Error('Grant failed late');
                 return projectCompleteViews(context);
             };
-            const observed = turns.observe(a.instance);
+            const turn = turns.beginTurn();
+            const observed = turn.observe([a.instance]);
             await entered.ready;
             a.core.lifecycle.stop();
             a.instance.close();
@@ -338,7 +533,7 @@ describe('Atomic Snapshot adoption', () => {
             expect(a.physicalSampleReleases()).toBe(1);
             expect(a.core.store.inspect()).toMatchObject({ activeHolds: 1, heldSnapshots: 1 });
             finish.open();
-            expect(await observed).toMatchObject({ status: 'rejected' });
+            expect(await observed).toMatchObject({ status: 'observed', apps: [{ status: 'rejected', ...a.identity }] });
             await a.instance.whenClosed();
             expect(settled).toHaveBeenCalledOnce();
             expect(a.physicalSampleReleases()).toBe(1);
@@ -349,16 +544,17 @@ describe('Atomic Snapshot adoption', () => {
 
 describe('Frozen routes and retained data', () => {
     it('applies selected body to each Tool receiver and Ref while granting close independently', async () => {
-        const turns = createTurnCoordinator(), a = fixture(turns, 'a', { multiple: true });
+        const turns = createTurnCoordinator(), a = fixture('a', { multiple: true });
         try {
-            const snapshot = await a.sample();
+            const turn = turns.beginTurn();
+            const [snapshot] = await observe(turn, a.instance);
             const first = snapshot.views[0]!.id, second = snapshot.views[1]!.id;
-            expect(turns.adoptTurn({ apps: [{ ...full(snapshot), viewIds: [second], refs: [] }] }))
+            expect(turn.adopt({ apps: [{ ...full(snapshot), viewIds: [second], refs: [] }] }))
                 .toMatchObject(rejected('TURN_SELECTION_INVALID'));
-            expect(turns.adoptTurn({ apps: [{ ...full(snapshot), viewIds: [first] }] }))
+            expect(turn.adopt({ apps: [{ ...full(snapshot), viewIds: [first] }] }))
                 .toMatchObject(rejected('TURN_SELECTION_INVALID'));
             const choice = { ...full(snapshot), viewIds: [first], refs: [{ viewId: first, refId: 'public' }], closeViewIds: [second] };
-            const { turn } = adopt(turns, choice);
+            adopt(turn, choice);
             expect(await turn.invoke(a.invoke(snapshot, 'missing-view'))).toMatchObject(refused('TOOL_INVALID_ARGS'));
             expect(await turn.invoke(a.invoke(snapshot, 'disabled-view', 'literal', second))).toMatchObject(refused('TOOL_UNAVAILABLE'));
             expect(await turn.invoke(a.invoke(snapshot, 'allowed', 'literal', first))).toMatchObject(completed);
@@ -372,48 +568,51 @@ describe('Frozen routes and retained data', () => {
     });
 
     it('keeps system grant ceilings, including read-only execution, when selecting the actual turn', async () => {
-        const turns = createTurnCoordinator(), a = fixture(turns, 'a');
+        const turns = createTurnCoordinator(), a = fixture('a');
         try {
             a.control.exposeTools = false;
             a.control.project = context => ({ ...projectCompleteViews(context), refs: [{ viewId: 'File', refId: 'public' }] });
-            const snapshot = await a.sample();
+            const turn = turns.beginTurn();
+            const [snapshot] = await observe(turn, a.instance);
             const toolId = JSON.stringify(['a', 'File', 'read']);
             expect(snapshot.tools).toEqual([]);
             expect(snapshot.views[0]).toMatchObject({ canClose: false, toolIds: [] });
             for (const patch of [{ toolIds: [toolId] }, { refs: [{ viewId: 'File', refId: 'private' }] }, { closeViewIds: ['File'] }]) {
-                expect(turns.adoptTurn({ apps: [{ ...full(snapshot), ...patch }] })).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+                expect(turn.adopt({ apps: [{ ...full(snapshot), ...patch }] })).toMatchObject(rejected('TURN_SELECTION_INVALID'));
             }
-            const { turn } = adopt(turns, full(snapshot));
+            adopt(turn, full(snapshot));
             expect(turn.inspectRef('$ref.a.File.public', 'value')).toEqual({ status: 'ready', value: 'a' });
         } finally { turns.close(); await a.dispose(); }
     });
 
     it('applies restricted Ref consumer upper bounds with exact opening identity', async () => {
-        const turns = createTurnCoordinator(), a = fixture(turns, 'a'), b = fixture(turns, 'b');
+        const turns = createTurnCoordinator(), a = fixture('a'), b = fixture('b');
         try {
-            const bs = await b.sample();
-            const upper = { ...b.identity, viewId: 'File', viewInstanceId: bs.views[0]!.viewInstanceId };
+            const upper = { ...b.identity, viewId: 'File', viewInstanceId: b.registry.getView('File')!.viewInstanceId };
             a.control.project = context => ({ ...projectCompleteViews(context),
                 refs: [{ viewId: 'File', refId: 'public', consumers: [upper] }] });
-            const first = await a.sample();
+            const turn = turns.beginTurn();
+            const [first, bs] = await observe(turn, a.instance, b.instance);
             const allowed = { viewId: 'File', refId: 'public' };
             const forgery = { ...allowed, consumers: [{ ...upper, viewInstanceId: 'm:2' }] };
-            expect(turns.adoptTurn({ apps: [{ ...full(first), refs: [forgery] }, full(bs)] }))
+            expect(turn.adopt({ apps: [{ ...full(first), refs: [forgery] }, full(bs)] }))
                 .toMatchObject(rejected('TURN_SELECTION_INVALID'));
-            const { turn } = adopt(turns, { ...full(first), refs: [allowed] }, full(bs));
+            adopt(turn, { ...full(first), refs: [allowed] }, full(bs));
             expect(await turn.invoke(b.invoke(bs, 'from-a', '$ref.a.File.public')))
                 .toMatchObject({ ...completed, result: { data: { text: 'a' } } });
 
             b.replace();
             b.publish('b');
-            const freshB = await b.sample(), sameSource = await a.sample();
-            const next = adopt(turns, full(sameSource), full(freshB)).turn;
+            const next = turns.beginTurn();
+            const [sameSource, freshB] = await observe(next, a.instance, b.instance);
+            adopt(next, full(sameSource), full(freshB));
             expect(await next.invoke(b.invoke(freshB, 'old-opening-only', '$ref.a.File.public')))
                 .toMatchObject(refused('REF_NOT_VISIBLE'));
             expect(next.inspectRef('$ref.a.File.public', 'value')).toEqual({ status: 'ready', value: 'a' });
 
-            const third = await a.sample(), thirdB = await b.sample();
-            const none = adopt(turns, { ...full(third), refs: [{ ...allowed, consumers: [] }] }, full(thirdB)).turn;
+            const none = turns.beginTurn();
+            const [third, thirdB] = await observe(none, a.instance, b.instance);
+            adopt(none, { ...full(third), refs: [{ ...allowed, consumers: [] }] }, full(thirdB));
             expect(none.inspectRef('$ref.a.File.public', 'value')).toEqual({ status: 'ready', value: 'a' });
             expect(await none.invoke(b.invoke(thirdB, 'empty-consumer-list', '$ref.a.File.public')))
                 .toMatchObject(refused('REF_NOT_VISIBLE'));
@@ -421,11 +620,13 @@ describe('Frozen routes and retained data', () => {
     });
 
     it('preserves original Ref schema and public data after real source stop and Store disposal', async () => {
-        const turns = createTurnCoordinator(), a = fixture(turns, 'a'), b = fixture(turns, 'b');
-        const pending = await a.sample();
+        const turns = createTurnCoordinator(), a = fixture('a'), b = fixture('b');
         try {
-            const [aa, bb] = await Promise.all([a.sample(), b.sample()]);
-            const { turn } = adopt(turns, full(aa), full(bb));
+            const turn = turns.beginTurn();
+            const [aa, bb] = await observe(turn, a.instance, b.instance);
+            adopt(turn, full(aa), full(bb));
+            const pending = turns.beginTurn();
+            const [pendingObservation] = await observe(pending, a.instance);
             a.publish('a later');
             expect(turn.inspectRef('$ref.a.File.public', 'value')).toEqual({ status: 'ready', value: 'a' });
             a.publish('closed', 'closed', 0);
@@ -437,7 +638,8 @@ describe('Frozen routes and retained data', () => {
             await a.instance.whenClosed();
             expect(a.holds()).toBe(0);
             expect(a.physicalSampleReleases()).toBe(2);
-            expect(turns.adoptTurn({ apps: [full(pending)] }).status).toBe('rejected');
+            expect(pending.adopt({ apps: [full(pendingObservation)] })).toMatchObject(rejected('SNAPSHOT_UNAVAILABLE'));
+            pending.release();
             expect(turn.isCurrent).toBe(true);
             for (const scope of ['protected', 'private']) {
                 expect(turn.inspectRef('$ref.a.File.' + scope, 'schema')).toEqual({ status: 'ready', schema: { type: 'string' } });
@@ -450,20 +652,21 @@ describe('Frozen routes and retained data', () => {
             expect(await turn.invoke(b.invoke(bb, 'stopped-source', '$ref.a.File.public')))
                 .toMatchObject({ ...completed, result: { data: { text: 'a' } } });
             expect(await turn.invoke(a.invoke(aa, 'stopped-target'))).toMatchObject({ status: 'rejected', admitted: false });
-            const replacement = fixture(turns, 'a', { instanceId: 'successor' });
+            const replacement = fixture('a', { instanceId: 'successor' });
             try {
                 replacement.publish('new-run');
-                const fresh = await replacement.sample();
+                const fresh = turns.beginTurn();
+                await observe(fresh, replacement.instance);
                 expect(turn.inspectRef('$ref.a.File.public', 'value')).toEqual({ status: 'ready', value: 'a' });
                 expect(await turn.invoke(a.invoke(aa, 'cannot-rebind'))).toMatchObject({ status: 'rejected', admitted: false });
                 expect(replacement.tool).not.toHaveBeenCalled();
                 fresh.release();
             } finally { await replacement.dispose(); }
-        } finally { pending.release(); turns.close(); await Promise.all([a.dispose(), b.dispose()]); }
+        } finally { turns.close(); await Promise.all([a.dispose(), b.dispose()]); }
     });
 
     it('freezes different Contexts for content-identical samples and honors the actual receiving opening', async () => {
-        const turns = createTurnCoordinator(), a = fixture(turns, 'a');
+        const turns = createTurnCoordinator(), a = fixture('a');
         try {
             const dataBefore = a.core.store.readLatest('a');
             if (dataBefore.status !== 'ready') throw Error('Expected original data');
@@ -471,16 +674,18 @@ describe('Frozen routes and retained data', () => {
             const authorized: string[] = [];
             a.control.project = context => { projected.push(context.source); return projectCompleteViews(context); };
             a.control.authorize = context => { authorized.push(context.source.snapshotId); return true; };
-            const old = await a.sample();
+            const first = turns.beginTurn();
+            const [old] = await observe(first, a.instance);
+            adopt(first, full(old));
             const dataAfter = a.publish('a', 'other Context');
-            const next = await a.sample();
+            const second = turns.beginTurn();
+            const [next] = await observe(second, a.instance);
             expect(dataBefore.snapshot.id).not.toBe(dataAfter.id);
             expect(dataBefore.snapshot.views).toEqual(dataAfter.views);
             expect(dataBefore.snapshot.refs).toEqual(dataAfter.refs);
             expect(dataBefore.snapshot.tools).toEqual(dataAfter.tools);
-            expect(old.views).toEqual(next.views);
-            expect(old.id).not.toBe(next.id);
-            expect(projected.map(source => source.id)).toEqual([old.id, next.id]);
+            expect(old).toEqual(next);
+            expect(projected[0]?.id).not.toBe(projected[1]?.id);
             for (const [index, source] of projected.entries()) {
                 expect(Object.keys(source).sort()).toEqual(['appId', 'id', 'instanceId', 'refs', 'tools', 'views']);
                 const original = index === 0 ? dataBefore.snapshot : dataAfter;
@@ -490,13 +695,12 @@ describe('Frozen routes and retained data', () => {
                 expect(JSON.stringify(source)).not.toContain('other Context');
                 expect(Object.isFrozen(source)).toBe(true);
             }
-            const first = adopt(turns, full(old)).turn;
             a.core.lifecycle.invalidatePublication({ code: 'SNAPSHOT_INVALID', message: 'ordinary render error' });
-            expect(await turns.observe(a.instance)).toMatchObject(rejected('SNAPSHOT_INVALID'));
+            expect(await a.instance.preview()).toMatchObject(rejected('SNAPSHOT_INVALID'));
             expect(await first.invoke(a.invoke(old, 'captured-1'))).toMatchObject({ ...completed, result: { data: { target: 'a' } } });
-            const second = adopt(turns, full(next)).turn;
+            adopt(second, full(next));
             expect(await second.invoke(a.invoke(next, 'captured-2'))).toMatchObject({ ...completed, result: { data: { target: 'other Context' } } });
-            expect(authorized).toEqual([old.id, next.id]);
+            expect(authorized).toEqual(projected.map(source => source.id));
             a.replace();
             a.publish('a', 'future');
             const refusedByProducer = await second.invoke(a.invoke(next, 'old-opening'));
@@ -506,18 +710,21 @@ describe('Frozen routes and retained data', () => {
     });
 
     it('releases the retired turn but protects a dispatched task that has not entered its original handler', async () => {
-        const turns = createTurnCoordinator(), a = fixture(turns, 'a');
+        const turns = createTurnCoordinator(), a = fixture('a');
         const enteredTransport = gate(), receiverReady = gate();
         let running: ReturnType<ReturnType<typeof adopt>['turn']['invoke']> | undefined;
         try {
-            const snapshot = await a.sample();
-            const { turn } = adopt(turns, full(snapshot));
+            const turn = turns.beginTurn();
+            const [snapshot] = await observe(turn, a.instance);
+            adopt(turn, full(snapshot));
             a.control.execute = async () => { enteredTransport.open(); await receiverReady.ready; };
             running = turn.invoke(a.invoke(snapshot, 'dispatched'));
             await enteredTransport.ready;
             expect(a.tool).not.toHaveBeenCalled();
             expect(a.holds()).toBe(2);
-            expect(adopt(turns).turn.isCurrent).toBe(true);
+            const next = turns.beginTurn();
+            await observe(next);
+            expect(adopt(next).turn.isCurrent).toBe(true);
             expect(turn.isCurrent).toBe(false);
             expect(a.holds()).toBe(1);
             expect(a.physicalSampleReleases()).toBe(1);
@@ -530,10 +737,12 @@ describe('Frozen routes and retained data', () => {
     });
 
     it('discards Ref reads or authorizations if a supplied callback retires the original turn', async () => {
-        const turns = createTurnCoordinator(), a = fixture(turns, 'a');
+        const turns = createTurnCoordinator(), a = fixture('a');
         const authorized = gate(), proceed = gate();
         try {
-            const snapshot = await a.sample(), { turn } = adopt(turns, full(snapshot));
+            const turn = turns.beginTurn();
+            const [snapshot] = await observe(turn, a.instance);
+            adopt(turn, full(snapshot));
             a.control.authorize = async () => { authorized.open(); await proceed.ready; return true; };
             const original = turn.invoke(a.invoke(snapshot, 'awaiting-authorization'));
             await authorized.ready;

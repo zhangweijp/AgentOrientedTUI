@@ -1,3 +1,4 @@
+import { inspectObservation, observeOne, selection } from '../e2e-test/__tests__/hosted-node-fixture.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createRuntime } from '../facades/facades.js';
 import type {
@@ -100,17 +101,16 @@ it('samples an empty projection explicitly and recovers from a failed observatio
         expect(await app.preview()).toMatchObject({ status: 'previewed', views: [] });
         expect(f.peer.sent.at(-1)).toEqual({ kind: 'observe', id: expect.any(String) });
         mode = 'fault';
-        expect(await app.observe()).toEqual({ status: 'rejected', issue: fault });
+        expect(await inspectObservation(desktop, app)).toEqual({ status: 'rejected', appId: app.appId, instanceId: app.instanceId, issue: fault });
         expect(desktop.listApps()[0]).toMatchObject({ status: 'running', issue: fault });
         mode = 'undeclared';
         expect(await app.preview()).toMatchObject({ status: 'rejected', issue: { code: 'APP_PROTOCOL_INVALID' } });
         mode = 'good';
-        const observation = await app.observe();
+        const observation = await inspectObservation(desktop, app);
         expect(observation.status).toBe('observed');
         expect(desktop.listApps()[0]).not.toHaveProperty('issue');
         if (observation.status === 'observed') {
-            expect(observation.snapshot.views).toEqual([]);
-            expect(observation.snapshot.release()).toEqual([]);
+            expect(observation.observation.views).toEqual([]);
         }
     } finally { await f.runtime.beginClose().completion; }
 });
@@ -122,9 +122,9 @@ it('rejects a superseded sample and preserves the latest projection diagnostics'
         const listener = vi.fn();
         desktop.output.subscribe(listener);
 
-        const older = app.observe();
+        const older = app.preview();
         const oldRequest = f.peer.sent.at(-1)!;
-        const newer = app.observe();
+        const candidate = desktop.beginTurn(), newer = observeOne(candidate, app);
         const newRequest = f.peer.sent.at(-1)!;
         expect(oldRequest).toMatchObject({ kind: 'observe' });
         expect(newRequest).toMatchObject({ kind: 'observe' });
@@ -133,6 +133,7 @@ it('rejects a superseded sample and preserves the latest projection diagnostics'
         f.peer.reply(newRequest, { status: 'done', frame: empty(3) });
         const latest = await newer;
         if (latest.status !== 'observed') throw Error(latest.issue.message);
+        expect(candidate.adopt({ apps: [selection(latest.observation)] })).toMatchObject({ status: 'adopted' });
         try {
             f.peer.reply(oldRequest, { status: 'done', frame: empty(2) });
             expect(await older).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SEQUENCE_STALE' } });
@@ -141,16 +142,15 @@ it('rejects a superseded sample and preserves the latest projection diagnostics'
             expect(desktop.listApps()[0]).not.toHaveProperty('issue');
             expect(listener).not.toHaveBeenCalled();
 
-            const observed = app.observe();
+            const observed = inspectObservation(desktop, app);
             const active = f.peer.sent.at(-1)!;
             f.peer.reply(active, { status: 'done', frame: empty(3) });
             const sampled = await observed;
             if (sampled.status !== 'observed') throw Error(sampled.issue.message);
-            expect(sampled.snapshot.release()).toEqual([]);
-            expect(latest.snapshot.release()).toEqual([]);
+            expect(candidate.isCurrent).toBe(true);
             expect(f.peer.sent.filter(request => request.kind === 'observe').map(request => request.id))
                 .toEqual([oldRequest.id, newRequest.id, active.id]);
-        } finally { latest.snapshot.release(); }
+        } finally { expect(candidate.release()).toEqual([]); }
     } finally { await f.runtime.beginClose().completion; }
 });
 
@@ -166,7 +166,7 @@ it('reports an independent backend failure even when it uses the stale sample co
         const desktop = await f.register(), app = await desktop.openApp('neutral');
         const listener = vi.fn();
         desktop.output.subscribe(listener);
-        expect(await app.observe()).toEqual({ status: 'rejected', issue });
+        expect(await inspectObservation(desktop, app)).toEqual({ status: 'rejected', appId: app.appId, instanceId: app.instanceId, issue });
         expect(desktop.listApps()[0]).toMatchObject({ status: 'running', issue });
         expect(listener).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ appId: app.appId, reason: 'projection_failed' }));
         f.peer.emit({ kind: 'update', appId: app.appId, instanceId: app.instanceId, reason: 'projection_recovered' });
@@ -190,13 +190,14 @@ it('rejects a late invalid frame without replacing the newer healthy projection 
         const desktop = await f.register(), app = await desktop.openApp('neutral');
         const listener = vi.fn();
         desktop.output.subscribe(listener);
-        const older = app.observe(), oldRequest = f.peer.sent.at(-1)!;
-        const newer = app.observe(), newRequest = f.peer.sent.at(-1)!;
+        const older = app.preview(), oldRequest = f.peer.sent.at(-1)!;
+        const candidate = desktop.beginTurn(), newer = observeOne(candidate, app), newRequest = f.peer.sent.at(-1)!;
         const healthy = { ...empty(3), views: [page] };
         const invalid = { ...empty(2), views: [page, page] };
         f.peer.reply(newRequest, { status: 'done', frame: healthy });
         const latest = await newer;
         if (latest.status !== 'observed') throw Error(latest.issue.message);
+        expect(candidate.adopt({ apps: [selection(latest.observation)] })).toMatchObject({ status: 'adopted' });
         try {
             f.peer.reply(oldRequest, { status: 'done', frame: invalid });
             expect({
@@ -215,18 +216,18 @@ it('rejects a late invalid frame without replacing the newer healthy projection 
             f.peer.reply(previewRequest, { status: 'done', frame: healthy });
             expect(await preview).toMatchObject({ status: 'previewed', views: [expect.objectContaining({ body: 'current' })] });
 
-            const pending = app.observe(), pendingRequest = f.peer.sent.at(-1)!;
+            const pending = inspectObservation(desktop, app), pendingRequest = f.peer.sent.at(-1)!;
             f.peer.reply(pendingRequest, { status: 'done', frame: { ...invalid, sourceEpoch: 4 } });
             const result = await pending;
             expect(result).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID', path: '$.views[1].id' } });
             if (result.status !== 'rejected') throw Error('Expected the newer invalid frame to be rejected');
             expect(desktop.listApps()[0]).toMatchObject({ status: 'running', issue: result.issue });
             expect(listener).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ appId: app.appId, reason: 'projection_failed' }));
-            expect(latest.snapshot.views).toEqual([expect.objectContaining({ body: 'current' })]);
-            expect(latest.snapshot.release()).toEqual([]);
+            expect(latest.observation.views).toEqual([expect.objectContaining({ body: 'current' })]);
+            expect(candidate.isCurrent).toBe(true);
             expect(f.peer.sent.filter(request => request.kind === 'observe').map(request => request.id))
                 .toEqual([oldRequest.id, newRequest.id, previewRequest.id, pendingRequest.id]);
-        } finally { latest.snapshot.release(); }
+        } finally { expect(candidate.release()).toEqual([]); }
     } finally { await f.runtime.beginClose().completion; }
 });
 
@@ -290,14 +291,14 @@ it('discards a late reply without satisfying a later request', async () => {
     const f = controlled((_peer, request) => request.kind === 'observe');
     try {
         const desktop = await f.register(), app = await desktop.openApp('neutral');
-        const old = app.observe();
+        const old = inspectObservation(desktop, app);
         const first = f.peer.sent.at(-1)!;
         expect(first.kind).toBe('observe');
         await vi.advanceTimersByTimeAsync(1000);
         expect(await old).toMatchObject({ status: 'rejected', issue: { code: 'APP_REQUEST_TIMEOUT' } });
         expect(f.peer.sent.at(-1)).toEqual({ kind: 'observe', id: first.id });
 
-        const pending = app.observe();
+        const pending = inspectObservation(desktop, app);
         const current = f.peer.sent.at(-1)!;
         expect(current.id).not.toBe(first.id);
         let finished = false;
@@ -309,7 +310,6 @@ it('discards a late reply without satisfying a later request', async () => {
         f.peer.reply(current, { status: 'done', frame: empty() });
         const result = await pending;
         expect(result.status).toBe('observed');
-        if (result.status === 'observed') expect(result.snapshot.release()).toEqual([]);
         expect(f.peer.sent.at(-1)).toEqual({ kind: 'observe', id: current.id });
     } finally { await f.runtime.beginClose().completion; }
 });

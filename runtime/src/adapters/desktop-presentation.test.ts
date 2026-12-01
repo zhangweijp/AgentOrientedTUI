@@ -1,82 +1,182 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { AppSnapshot, ViewSnapshot } from '@aotui/core';
+import { compileToolParameters, type AppObservation, type JsonObject, type JsonValue, type ViewSnapshot } from '@aotui/core';
+import { createAppInteraction, createSnapshotCore, createTurnCoordinator } from '@aotui/core/host';
+import type { MinimalViewType, PreparedAppSnapshotDraft } from '@aotui/core/producer';
 import { createAppId } from '../spi/core/id-factory.js';
 import type { AppDiscoveryInfo } from '../spi/runtime/kernel.interface.js';
 import { DESKTOP_TOOL_NAMES, projectDesktop, routeNativeInvocation, type ViewPresentation } from './index.js';
+import { projectNativeToolNames } from './public-tool-name.js';
+
+const toolId = (appId: string, name = 'write') => JSON.stringify([appId, 'File', name]);
 
 function appFixture(id: string) {
     const appId = createAppId(id);
     const instanceId = id + '-instance';
-    const snapshot: AppSnapshot = {
-        appId, instanceId, id: id + '-snapshot',
-        release: vi.fn(() => []),
+    const snapshot: AppObservation = {
+        appId, instanceId,
         views: [
-            { id: 'a', viewInstanceId: 'mount-a', name: 'A', type: 'File', canClose: true,
-                body: 'A\r\n<original>', toolIds: ['write'] },
-            { id: 'b', viewInstanceId: 'mount-b', name: 'B', type: 'File', canClose: true,
-                body: 'B original', toolIds: ['write'] },
+            { id: 'a_1', viewInstanceId: 'm:1', name: 'A', type: 'File', canClose: true,
+                body: 'A\r\n<original>', toolIds: [toolId(appId)] },
+            { id: 'b_2', viewInstanceId: 'm:2', name: 'B', type: 'File', canClose: true,
+                body: 'B original', toolIds: [toolId(appId)] },
         ],
-        tools: [{ id: 'write', name: 'write', description: 'Write a File', viewType: 'File', multiplicity: 'multiple',
+        tools: [{ id: toolId(appId), name: 'write', description: 'Write a File', viewType: 'File', multiplicity: 'multiple',
             inputSchema: { type: 'object', properties: { value: { type: 'integer' } }, required: ['value'], additionalProperties: false } }],
         refs: [{
-            viewId: 'a', refId: 'number', refType: 'Number', scope: 'public', valueSchema: { type: 'integer' },
-            consumers: [{ appId, instanceId, viewId: 'b', viewInstanceId: 'mount-b' }],
+            viewId: 'a_1', refId: 'number', refType: 'Number', scope: 'public', valueSchema: { type: 'integer' },
+            consumers: [{ appId, instanceId, viewId: 'b_2', viewInstanceId: 'm:2' }],
         }],
     };
     const app = { appId, instanceId, installationId: id, name: id, status: 'running' } as const satisfies AppDiscoveryInfo;
     return { snapshot, app };
 }
 
+type ProjectInput = Parameters<typeof projectDesktop>[0];
+type FixtureApp = { snapshot: AppObservation; layout?: ReadonlyMap<string, ViewPresentation>; refValue?: JsonValue; context?: JsonObject };
+type FixtureInput = Omit<ProjectInput, 'turn' | 'apps'> & { apps: readonly FixtureApp[] };
+const identityOf = ({ appId, instanceId }: AppObservation) => ({ appId, instanceId });
+
+function bindApp(initial: FixtureApp) {
+    const identity = identityOf(initial.snapshot);
+    const core = createSnapshotCore(identity);
+    let source = initial.snapshot;
+    let epoch = 0;
+    const policy = vi.fn(() => ({
+        refs: source.refs.map(({ viewId, refId, consumers }) => ({ viewId, refId, ...(consumers ? { consumers } : {}) })),
+        toolIds: source.tools.map(tool => toolId(source.appId, tool.name)),
+        closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
+    }));
+    const interaction = createAppInteraction(core.store, {
+        ...identity,
+        policy: { project: policy, authorize: () => true, canReadReceipt: () => true },
+        execution: { retain: () => ({
+            execution: { resolve: () => ({ execute({ effectiveInput }, original) {
+                return { status: 'completed', result: { success: true, data: { effectiveInput, original: original ?? null } } };
+            } }) },
+            retainExecution: () => () => {}, release() {},
+        }) },
+    });
+
+    function publish({ snapshot, refValue, context }: FixtureApp) {
+        source = snapshot;
+        const tools = source.tools.map(tool => {
+            const compiled = compileToolParameters(tool.inputSchema);
+            if (!compiled.ok) throw new Error(JSON.stringify(compiled.issue));
+            return { ...tool, id: toolId(source.appId, tool.name), inputSchema: compiled.contract.schema };
+        });
+        const ids = new Map(source.tools.map((tool, index) => [tool.id, tools[index]!.id]));
+        const views = source.views.map(view => ({ ...view, toolIds: view.toolIds.map(id => ids.get(id)!) }));
+        const types = [...new Set(views.map(view => view.type))].map((name): MinimalViewType => {
+            const view = views.find(page => page.type === name)!;
+            return view.static ? { name, id: view.id, staticText: view.body } : {
+                name, multiplicity: 'multiple', contextual: context !== undefined, hasClose: true,
+                tools: tools.filter(tool => tool.viewType === name).map(({ name: toolName, description, inputSchema }) => ({
+                    name: toolName, description, inputSchema,
+                })),
+            };
+        });
+        const refs = Object.fromEntries(source.refs.map(({ refId: id, viewId, valueSchema, scope, refType, itemType }) => {
+            const owner = views.find(view => view.id === viewId)!;
+            const payload = refValue ?? (valueSchema.type === 'array' ? [] : valueSchema.type === 'string' ? 'Seven' : 7);
+            return [JSON.stringify([viewId, owner.viewInstanceId, id]), {
+                id, ownerViewId: viewId, ownerViewInstanceId: owner.viewInstanceId, valueSchema, scope,
+                ...(refType === undefined ? {} : { refType }), ...(itemType === undefined ? {} : { itemType }),
+                target: { kind: 'snapshot-value' as const, payload },
+            }];
+        }));
+        const result = core.committer.accept({ ...identity, schemaVersion: 10, sourceEpoch: ++epoch, capturedAt: epoch,
+            views, refs, tools: Object.fromEntries(tools.map(tool => [tool.id, tool])),
+            ...(context === undefined ? {} : { viewContexts: Object.fromEntries(views.filter(view => !view.static).map(view => [view.id, context])) }),
+        } satisfies PreparedAppSnapshotDraft, epoch === 1 ? types : undefined);
+        if (result.status === 'rejected') throw new Error(JSON.stringify(result.issue));
+    }
+
+    publish(initial);
+    return { core, interaction, policy, publish, async close() {
+        interaction.close();
+        await interaction.whenClosed();
+        core.lifecycle.dispose();
+    } };
+}
+
+async function usingProjection<T>(input: FixtureInput, run: (
+    ready: ProjectInput, original: readonly AppObservation[], sources: readonly ReturnType<typeof bindApp>[],
+) => T | Promise<T>): Promise<T> {
+    const sources = input.apps.map(bindApp);
+    const coordinator = createTurnCoordinator();
+    try {
+        const turn = coordinator.beginTurn();
+        const result = await turn.observe(sources.map(source => source.interaction));
+        if (result.status !== 'observed') throw new Error(JSON.stringify(result.issue));
+        const original = result.apps.map(app => {
+            if (app.status !== 'observed') throw new Error(JSON.stringify(app.issue));
+            return app.observation;
+        });
+        return await run({ ...input, turn, apps: input.apps.map(({ snapshot, layout }) => ({
+            ...identityOf(snapshot), ...(layout === undefined ? {} : { layout }),
+        })) }, original, sources);
+    } finally {
+        coordinator.close();
+        await Promise.all(sources.map(source => source.close()));
+    }
+}
+
+const projectFixture = (input: FixtureInput) => usingProjection(input, projectDesktop);
+
 describe('shared Desktop projection', () => {
-    it('derives bodies, Ref grants and independent close routes from the same sample and layout', () => {
+    it('derives bodies, Ref grants and independent close routes from the same sample and layout', async () => {
         const { snapshot, app } = appFixture('notes');
         const capabilities = ['open', 'close', 'collapseView', 'expandView', 'closeView', 'inspectRef'] as const;
-        const project = (kind: 'hint' | 'body') => projectDesktop({
-            apps: [{ snapshot, layout: new Map<string, ViewPresentation>([
-                ['mount-a', { kind }],
-                ['mount-b', { kind: 'collapsed', note: 'Keep\r&<this>' }],
-            ]) }],
-            catalog: [{ app }], capabilities,
-        });
-        const hinted = project('hint');
-        expect(hinted.views.map(view => view.kind)).toEqual(['hint', 'collapsed']);
-        expect(hinted.views[0]?.content).not.toMatch(/original|Available references|input tokens|region|mount-a/);
-        expect(hinted.views[1]?.content).toContain('Collapsed · Agent note\n\nKeep&#13;&amp;&lt;this&gt;');
-        expect(hinted.refs).toEqual([]);
-        expect(hinted.selection).toEqual({
-            apps: [{ snapshot, viewIds: [], toolIds: [], refs: [], closeViewIds: ['a', 'b'] }],
-        });
-        expect(hinted.tools.map(tool => tool.name)).toEqual([
-            'system-open_app', 'system-close_app', 'system-collapse_view', 'system-expand_view', 'system-close_view',
-        ]);
-        expect(hinted.desktop).toContain('view_id: a [open; collapse, close]');
-        expect(hinted.desktop).toContain('view_id: b [collapsed; expand, close]');
-        expect(routeNativeInvocation(hinted.tools, 'notes-File-write', { view_id: 'a', value: 7 }, 'same')).toMatchObject({
-            status: 'rejected', issue: { code: 'TOOL_UNAVAILABLE' },
-        });
-        const restored = project('body');
-        expect(restored.views[0]?.content).toContain('A&#13;\n&lt;original&gt;\n\nAvailable references\n- public $ref.notes.a.number');
-        expect(restored.selection.apps).toEqual([{
-            snapshot, viewIds: ['a'], toolIds: ['write'],
-            refs: [{ viewId: 'a', refId: 'number', consumers: snapshot.refs[0]!.consumers }],
-            closeViewIds: ['a', 'b'],
-        }]);
-        expect(restored.selection.apps[0]?.snapshot).toBe(snapshot);
-        expect(snapshot.release).not.toHaveBeenCalled();
-        expect(restored.tools.map(tool => tool.name)).toContain(DESKTOP_TOOL_NAMES.inspectRef);
-        expect(routeNativeInvocation(restored.tools, 'notes-File-write', { view_id: 'a', value: '$ref.notes.a.number' }, 'same'))
-            .toEqual({ status: 'ready', invocation: {
-                kind: 'tool', appId: 'notes', toolId: 'write', viewId: 'a', invocationId: 'same',
-                input: { value: '$ref.notes.a.number' },
-            } });
-        expect(routeNativeInvocation(restored.tools, 'notes-File-write', { value: 7 }, 'bad')).toMatchObject({
-            status: 'rejected', issue: { code: 'TOOL_INVALID_ARGS', path: '$.view_id' },
+        await usingProjection({ apps: [{ snapshot }], catalog: [{ app }], capabilities }, (input, original, sources) => {
+            const project = (kind: 'hint' | 'body') => projectDesktop({
+                ...input, apps: [{ ...identityOf(snapshot), layout: new Map<string, ViewPresentation>([
+                    ['m:1', { kind }], ['m:2', { kind: 'collapsed', note: 'Keep\r&<this>' }],
+                ]) }],
+            });
+            const hinted = project('hint');
+            expect(hinted.views.map(view => view.kind)).toEqual(['hint', 'collapsed']);
+            expect(hinted.views[0]?.content).not.toMatch(/original|Available references|input tokens|region|m:1/);
+            expect(hinted.views[1]?.content).toContain('Collapsed · Agent note\n\nKeep&#13;&amp;&lt;this&gt;');
+            expect(hinted.refs).toEqual([]);
+            expect(hinted.selection).toEqual({ turn: input.turn,
+                apps: [{ ...identityOf(snapshot), viewIds: [], toolIds: [], refs: [], closeViewIds: ['a_1', 'b_2'] }],
+            });
+            expect(hinted.tools.map(tool => tool.name)).toEqual([
+                'system-open_app', 'system-close_app', 'system-collapse_view', 'system-expand_view', 'system-close_view',
+            ]);
+            expect(hinted.desktop).toContain('view_id: a_1 [open; collapse, close]');
+            expect(hinted.desktop).toContain('view_id: b_2 [collapsed; expand, close]');
+            expect(routeNativeInvocation(hinted.tools, 'notes-File-write', { view_id: 'a_1', value: 7 }, 'same')).toMatchObject({
+                status: 'rejected', issue: { code: 'TOOL_UNAVAILABLE' },
+            });
+            const restored = project('body');
+            expect(restored.views[0]?.content).toContain('A&#13;\n&lt;original&gt;\n</view>');
+            expect(restored.views[0]?.content).not.toContain('Available references');
+            expect(restored.instruction).toContain('[First contact](people[0])');
+            expect(restored.instruction).not.toContain('Available references');
+            expect(restored.selection.apps).toEqual([{
+                ...identityOf(snapshot), viewIds: ['a_1'], toolIds: [toolId('notes')],
+                refs: [{ viewId: 'a_1', refId: 'number', consumers: original[0]?.refs[0]?.consumers }],
+                closeViewIds: ['a_1', 'b_2'],
+            }]);
+            expect(restored.selection.turn).toBe(input.turn);
+            expect(sources[0]?.policy).toHaveBeenCalledTimes(1);
+            expect(sources[0]?.core.store.inspect().activeHolds).toBe(1);
+            expect(restored.tools.map(tool => tool.name)).toContain(DESKTOP_TOOL_NAMES.inspectRef);
+            expect(routeNativeInvocation(restored.tools, 'notes-File-write', { view_id: 'a_1', value: '$ref.notes.a_1.number' }, 'same'))
+                .toEqual({ status: 'ready', invocation: {
+                    kind: 'tool', appId: 'notes', toolId: toolId('notes'), viewId: 'a_1', invocationId: 'same',
+                    input: { value: '$ref.notes.a_1.number' },
+                } });
+            expect(routeNativeInvocation(restored.tools, 'notes-File-write', { value: 7 }, 'bad')).toMatchObject({
+                status: 'rejected', issue: { code: 'TOOL_INVALID_ARGS', path: '$.view_id' },
+            });
         });
     });
 
-    it('omits a folded App from adoption while retaining its App expand and close controls', () => {
+    it('omits a folded App from adoption while retaining its App expand and close controls', async () => {
         const { app, snapshot } = appFixture('notes');
-        const folded = projectDesktop({
+        const folded = await projectFixture({
             apps: [{ snapshot }], catalog: [{ app, expanded: false, note: 'resume later' }],
             capabilities: ['open', 'close', 'collapse', 'expand', 'closeView'],
         });
@@ -86,8 +186,8 @@ describe('shared Desktop projection', () => {
         expect(folded.tools.map(tool => tool.name)).toEqual(['system-open_app', 'system-close_app', 'system-expand_app']);
     });
 
-    it('keeps fixed App controls in an empty compact Desktop', () => {
-        const projection = projectDesktop({ apps: [], catalog: [], capabilities: ['open', 'close'], compact: true });
+    it('keeps fixed App controls in an empty compact Desktop', async () => {
+        const projection = await projectFixture({ apps: [], catalog: [], capabilities: ['open', 'close'], compact: true });
         expect(projection.views).toEqual([]);
         expect(projection.instruction).toBeUndefined();
         expect(projection.desktop).toContain('No applications installed.');
@@ -95,12 +195,12 @@ describe('shared Desktop projection', () => {
         expect(projection.tools.map(tool => tool.inputSchema.required)).toEqual([['installation_id'], ['app_id']]);
     });
 
-    it('omits filtered and mismatched instances before inspecting their tools or Ref schemas', () => {
+    it('omits filtered and mismatched instances before inspecting their tools or Ref schemas', async () => {
         const visible = appFixture('visible');
         const hidden = appFixture('hidden');
         const stale = appFixture('stale');
         const checks: string[] = [];
-        const { views, desktop, tools, refs, issues, selection } = projectDesktop({
+        const { views, desktop, tools, refs, issues, selection } = await projectFixture({
             apps: [visible, { snapshot: { ...hidden.snapshot,
                 tools: [{ ...hidden.snapshot.tools[0]!, name: 'bad-tool-name' }],
             } }, stale],
@@ -111,19 +211,19 @@ describe('shared Desktop projection', () => {
         expect(checks).toEqual(['visible-File-write', 'system-open_app', 'system-close_app']);
         expect(views.map(view => view.appId)).toEqual(['visible', 'visible']);
         expect(refs.map(ref => ref.source.appId)).toEqual(['visible']);
-        expect(selection.apps.map(choice => choice.snapshot.appId)).toEqual(['visible']);
+        expect(selection.apps.map(choice => choice.appId)).toEqual(['visible']);
         expect(issues).toEqual([]);
         expect(desktop).not.toMatch(/hidden|view_id: .*stale/);
         expect(tools.map(tool => tool.name)).not.toContain('stale-File-write');
         expect(tools[0]?.inputSchema.properties).toMatchObject({ value: { anyOf: [expect.anything(), expect.anything()] } });
     });
 
-    it('uses a four-state catalog even when there are no sampled pages for an App', () => {
+    it('uses a four-state catalog even when there are no sampled pages for an App', async () => {
         const { app: registered } = appFixture('registered');
         const starting = appFixture('starting');
         const running = appFixture('running');
         const closing = appFixture('closing');
-        const { desktop, selection } = projectDesktop({
+        const { desktop, selection } = await projectFixture({
             apps: [starting, running, closing],
             catalog: [
                 { app: { installationId: registered.installationId, name: registered.name, status: 'registered' } },
@@ -134,85 +234,86 @@ describe('shared Desktop projection', () => {
         });
         expect(desktop).toMatch(/Status: registered[\s\S]+Status: starting[\s\S]+Status: running[\s\S]+Status: closing/);
         expect(desktop).toContain('CLOSE_PENDING');
-        expect(desktop.match(/view_id: a/g)).toHaveLength(1);
-        expect(selection.apps.map(app => app.snapshot.appId)).toEqual(['running']);
+        expect(desktop.match(/view_id: a_1/g)).toHaveLength(1);
+        expect(selection.apps.map(app => app.appId)).toEqual(['running']);
     });
 });
 
-it('keeps canonical Schema and original route across Ref shape, scope and receiver changes', () => {
+it('keeps canonical Schema and original route across Ref shape, scope and receiver changes', async () => {
     const { snapshot, app } = appFixture('notes');
-    const variants: AppSnapshot[] = [
+    const variants: AppObservation[] = [
         { ...snapshot, refs: [], views: [snapshot.views[0]!] },
         snapshot,
         { ...snapshot, refs: snapshot.refs.map(ref => ({ ...ref, scope: 'protected', valueSchema: { type: 'string' } })) },
         { ...snapshot, refs: snapshot.refs.map(ref => ({ ...ref, scope: 'private', valueSchema: { type: 'array', items: { type: 'integer' } } })) },
     ];
-    const results = variants.map(value => projectDesktop({ apps: [{ snapshot: value }], catalog: [{ app }], capabilities: [] }));
-    for (const result of results) {
+    const results = await Promise.all(variants.map(value => usingProjection({ apps: [{ snapshot: value }], catalog: [{ app }], capabilities: [] },
+        (input, original) => ({ result: projectDesktop(input), schema: original[0]?.tools[0]?.inputSchema }))));
+    for (const { result, schema } of results) {
         expect(result.issues).toEqual([]);
         expect(result.tools.filter(tool => tool.route)).toHaveLength(1);
         expect(result.tools[0]?.name).toBe('notes-File-write');
-        expect(result.tools[0]?.inputSchema).toEqual(results[0]?.tools[0]?.inputSchema);
+        expect(result.tools[0]?.inputSchema).toEqual(results[0]?.result.tools[0]?.inputSchema);
         expect(result.tools[0]?.inputSchema.required).toContain('view_id');
         expect(result.tools[0]?.route).toEqual({
             appId: snapshot.appId, toolId: snapshot.tools[0]?.id, multiplicity: 'multiple',
-            businessSchema: snapshot.tools[0]?.inputSchema,
+            businessSchema: schema,
         });
-        expect(result.tools[0]?.route?.businessSchema).toBe(snapshot.tools[0]?.inputSchema);
+        expect(result.tools[0]?.route?.businessSchema).toBe(schema);
     }
 });
 
-it('does not offer a Tool when only a folded page of that type enabled it in the sample', () => {
+it('does not offer a Tool when only a folded page of that type enabled it in the sample', async () => {
     const { app, snapshot } = appFixture('notes');
     const masked = { ...snapshot, views: [{ ...snapshot.views[0]!, toolIds: [] }, snapshot.views[1]!] };
-    const projection = projectDesktop({
-        apps: [{ snapshot: masked, layout: new Map([['mount-b', { kind: 'collapsed' }]]) }],
+    const projection = await projectFixture({
+        apps: [{ snapshot: masked, layout: new Map([['m:2', { kind: 'collapsed' }]]) }],
         catalog: [{ app }], capabilities: ['closeView'],
     });
     expect(projection.tools.filter(tool => tool.route)).toEqual([]);
-    expect(projection.selection.apps[0]).toMatchObject({ viewIds: ['a'], toolIds: [], closeViewIds: ['a', 'b'] });
+    expect(projection.selection.apps[0]).toMatchObject({ viewIds: ['a_1'], toolIds: [], closeViewIds: ['a_1', 'b_2'] });
 });
 
-it('separates native routing from a captured JSON business object', () => {
+it('separates native routing from a captured JSON business object', async () => {
     const { app, snapshot } = appFixture('notes');
-    const { tools } = projectDesktop({ apps: [{ snapshot }], catalog: [{ app }], capabilities: [] });
-    const input = { view_id: 'b', value: { nested: [1] } };
+    const { tools } = await projectFixture({ apps: [{ snapshot }], catalog: [{ app }], capabilities: [] });
+    const input = { view_id: 'b_2', value: { nested: [1] } };
     const routed = routeNativeInvocation(tools, 'notes-File-write', input, 'call');
     input.value.nested.push(2);
-    expect(routed).toMatchObject({ status: 'ready', invocation: { viewId: 'b', input: { value: { nested: [1] } } } });
+    expect(routed).toMatchObject({ status: 'ready', invocation: { viewId: 'b_2', input: { value: { nested: [1] } } } });
     if (routed.status !== 'ready') throw new Error('Expected captured input');
     expect(routed.invocation.input).not.toHaveProperty('view_id');
     expect(Object.isFrozen(routed.invocation.input.value)).toBe(true);
-    const get = vi.fn(() => 'b');
+    const get = vi.fn(() => 'b_2');
     const badReceiver = Object.defineProperty({ value: 1 }, 'view_id', { enumerable: true, get });
     expect(routeNativeInvocation(tools, 'notes-File-write', badReceiver, 'call')).toMatchObject({
         status: 'rejected', issue: { code: 'TOOL_INVALID_ARGS', path: '$.view_id' },
     });
-    const badValue = Object.defineProperty({ view_id: 'b' }, 'value', { enumerable: true, get });
+    const badValue = Object.defineProperty({ view_id: 'b_2' }, 'value', { enumerable: true, get });
     expect(routeNativeInvocation(tools, 'notes-File-write', badValue, 'call')).toMatchObject({
         status: 'rejected', issue: { code: 'INVOCATION_INVALID', path: '$["value"]' },
     });
     expect(get).not.toHaveBeenCalled();
 });
 
-it('preserves both Apps and filters the incompatible original Tool route', () => {
+it('preserves both Apps and filters the incompatible original Tool route', async () => {
     const bad = appFixture('bad'), good = appFixture('good');
     const invalidTool = {
-        ...bad.snapshot.tools[0]!, id: 'exact-bad-tool-id', name: 'bad',
+        ...bad.snapshot.tools[0]!, id: toolId('bad', 'bad'), name: 'bad',
         inputSchema: { type: 'object', properties: {
             choice: { type: 'array', items: { type: 'string' }, anyOf: [{ const: ['fast'] }] },
         }, required: ['choice'] },
     };
     const invalid = { ...bad.snapshot, tools: [...bad.snapshot.tools, invalidTool],
         views: bad.snapshot.views.map(view => ({ ...view, toolIds: [...view.toolIds, invalidTool.id] })),
-    } satisfies AppSnapshot;
-    const projection = projectDesktop({ apps: [{ snapshot: invalid }, good], catalog: [bad, good], capabilities: ['open', 'close'] });
-    expect(projection.issues).toEqual([{ appId: 'bad', snapshotId: invalid.id, issue: {
-        code: 'MODEL_TOOL_SCHEMA_UNSUPPORTED', toolId: 'exact-bad-tool-id', path: '$.properties.choice.anyOf',
+    } satisfies AppObservation;
+    const projection = await projectFixture({ apps: [{ snapshot: invalid }, good], catalog: [bad, good], capabilities: ['open', 'close'] });
+    expect(projection.issues).toEqual([{ ...identityOf(invalid), issue: {
+        code: 'MODEL_TOOL_SCHEMA_UNSUPPORTED', toolId: invalidTool.id, path: '$.properties.choice.anyOf',
         message: expect.stringContaining('bad-File-bad'),
     } }]);
-    expect(projection.selection.apps.map(({ snapshot, toolIds }) => [snapshot.appId, toolIds])).toEqual([
-        ['bad', ['write']], ['good', ['write']],
+    expect(projection.selection.apps.map(({ appId, toolIds }) => [appId, toolIds])).toEqual([
+        ['bad', [toolId('bad')]], ['good', [toolId('good')]],
     ]);
     expect(projection.views.map(value => value.appId)).toEqual(['bad', 'bad', 'good', 'good']);
     expect(projection.refs.map(value => value.source.appId)).toEqual(['bad', 'good']);
@@ -220,72 +321,81 @@ it('preserves both Apps and filters the incompatible original Tool route', () =>
     expect(bad.app.status).toBe('running');
 });
 
-it('does not choose a winner when two sampled instances claim one App ID', () => {
+it('does not choose a winner when two sampled instances claim one App ID', async () => {
     const first = appFixture('collision'), peer = appFixture('healthy');
-    const second = { app: { ...first.app, instanceId: 'replacement' },
-        snapshot: { ...first.snapshot, id: 'replacement-snapshot', instanceId: 'replacement' } };
-    const result = projectDesktop({ apps: [first, second, peer], catalog: [first, second, peer], capabilities: ['open', 'close'] });
-    expect(result.issues.map(({ appId, issue }) => [appId, issue.code])).toEqual([
-        ['collision', 'AOTUI_TOOL_NAME_COLLISION'], ['collision', 'AOTUI_TOOL_NAME_COLLISION'],
-    ]);
-    expect(result.status).toBe('rejected');
-    expect(result.tools.map(tool => tool.name)).toEqual(['healthy-File-write', 'system-open_app', 'system-close_app']);
-    expect(result.selection.apps.map(selection => selection.snapshot.appId)).toEqual(['healthy']);
+    const second = { snapshot: { ...first.snapshot, instanceId: 'replacement' } };
+    const naming = projectNativeToolNames([first.snapshot, second.snapshot, peer.snapshot]);
+    expect(naming.slice(0, 2)).toEqual(Array.from({ length: 2 }, () => expect.objectContaining({
+        status: 'rejected', issue: expect.objectContaining({ code: 'AOTUI_TOOL_NAME_COLLISION' }),
+    })));
+    expect(naming[2]).toMatchObject({ status: 'ready', tools: new Map([['healthy-File-write', peer.snapshot.tools[0]]]) });
+    const coordinator = createTurnCoordinator();
+    const sources = [first, second, peer].map(bindApp);
+    try {
+        const preparing = coordinator.beginTurn();
+        await expect(preparing.observe(sources.map(source => source.interaction))).resolves.toMatchObject({ status: 'rejected' });
+        expect(() => projectDesktop({ turn: preparing, apps: [], catalog: [], capabilities: [] }))
+            .toThrow(expect.objectContaining({ code: 'TURN_NOT_ACTIVE' }));
+        expect(sources.every(source => source.policy.mock.calls.length === 0)).toBe(true);
+    } finally {
+        coordinator.close();
+        await Promise.all(sources.map(source => source.close()));
+    }
 });
 
-it('keeps final original close grants in routes, directory and close-only adoption', () => {
+it('keeps final original close grants in routes, directory and close-only adoption', async () => {
     const yes = appFixture('yes'), no = appFixture('no'), missing = appFixture('missing');
     const denied = { ...no.snapshot, views: no.snapshot.views.map(view => ({ ...view, canClose: false })) };
     const input = { apps: [yes, { snapshot: denied }], catalog: [yes, no, missing],
         capabilities: ['closeView'] as const, compact: true };
-    const projected = projectDesktop(input);
-    expect(projected.closeRoutes).toEqual(['a', 'b'].map(viewId => ({ appId: 'yes', viewId })));
+    const projected = await projectFixture(input);
+    expect(projected.closeRoutes).toEqual(['a_1', 'b_2'].map(viewId => ({ appId: 'yes', viewId })));
     expect(projected.selection.apps).toEqual([
-        { snapshot: yes.snapshot, viewIds: [], toolIds: [], refs: [], closeViewIds: ['a', 'b'] },
+        { ...identityOf(yes.snapshot), viewIds: [], toolIds: [], refs: [], closeViewIds: ['a_1', 'b_2'] },
     ]);
-    expect(projected.desktop.match(/view_id: a \[open; close\]/g)).toHaveLength(1);
+    expect(projected.desktop.match(/view_id: a_1 \[open; close\]/g)).toHaveLength(1);
     expect(projected.views).toEqual([]);
-    const filtered = projectDesktop({ ...input, checkTool: () => ({ code: 'TEST_FILTER', message: 'filtered' }) });
+    const filtered = await projectFixture({ ...input, checkTool: () => ({ code: 'TEST_FILTER', message: 'filtered' }) });
     expect(filtered.closeRoutes).toEqual([]);
     expect(filtered.selection.apps).toEqual([]);
     expect(filtered.desktop).not.toMatch(/\[open; close\]|\[collapsed; close\]/);
     const bad = { ...yes.snapshot, tools: yes.snapshot.tools.map(tool => ({ ...tool, name: 'bad-tool-name' })) };
-    const broken = projectDesktop({ ...input, apps: [{ snapshot: bad }], compact: false });
+    const broken = await projectFixture({ ...input, apps: [{ snapshot: bad }], compact: false });
     expect(broken.status).toBe('ready');
-    expect(broken.issues[0]?.issue.toolId).toBe('write');
+    expect(broken.issues[0]?.issue.toolId).toBe(toolId('yes', 'bad-tool-name'));
     expect(broken.views).toHaveLength(2);
     expect(broken.refs).toHaveLength(1);
     expect(broken.closeRoutes).toEqual(projected.closeRoutes);
-    expect(broken.selection.apps[0]).toMatchObject({ viewIds: ['a', 'b'], toolIds: [], closeViewIds: ['a', 'b'] });
+    expect(broken.selection.apps[0]).toMatchObject({ viewIds: ['a_1', 'b_2'], toolIds: [], closeViewIds: ['a_1', 'b_2'] });
 });
 
-it('keeps the Static model message identical across openings and offers no page folding for it', () => {
+it('keeps the Static model message identical across openings and offers no page folding for it', async () => {
     const { app, snapshot } = appFixture('notes');
-    const page: ViewSnapshot = { id: 'guide', type: 'Guide', name: 'guide', viewInstanceId: 'guide-first',
+    const page: ViewSnapshot = { id: 'guide', type: 'Guide', name: 'guide', viewInstanceId: 'm:1',
         body: '# Static guide', static: true, toolIds: [], canClose: false };
-    const project = (view = page) => projectDesktop({
+    const project = (view = page) => projectFixture({
         apps: [{ snapshot: { ...snapshot, views: [view], tools: [], refs: [] } }],
         catalog: [{ app }], capabilities: ['collapseView', 'expandView', 'closeView'],
     });
-    const first = project();
-    const second = project({ ...page, viewInstanceId: 'guide-second' });
-    expect(first.views[0]).toMatchObject({ static: true, kind: 'body', viewInstanceId: 'guide-first' });
+    const first = await project();
+    const second = await project({ ...page, viewInstanceId: 'm:2' });
+    expect(first.views[0]).toMatchObject({ static: true, kind: 'body', viewInstanceId: 'm:1' });
     expect(second.views[0]?.content).toBe(first.views[0]?.content);
-    expect(first.views[0]?.content).not.toMatch(/region|guide-first/);
+    expect(first.views[0]?.content).not.toMatch(/region|m:1/);
     expect(first.tools.map(tool => tool.name)).toEqual(['system-open_app', 'system-close_app']);
     expect(first.desktop).toContain('view_id: guide [open]');
     expect(first.closeRoutes).toEqual([]);
 });
 
-it('requires fixed system controls and removes exactly the unoffered close route', () => {
+it('requires fixed system controls and removes exactly the unoffered close route', async () => {
     const { app, snapshot } = appFixture('notes');
     const input = { apps: [{ snapshot }], catalog: [{ app }],
         capabilities: ['open', 'close', 'closeView', 'inspectRef', 'collapse', 'readWindowBudget'] as const };
-    const normal = projectDesktop(input);
+    const normal = await projectFixture(input);
     const issue = { code: 'MODEL_TOOL_SCHEMA_UNSUPPORTED', message: 'fixture rejects' };
-    const rejected = projectDesktop({ ...input, checkTool: name => name === 'system-open_app' ? issue : undefined });
+    const rejected = await projectFixture({ ...input, checkTool: name => name === 'system-open_app' ? issue : undefined });
     expect(rejected.status).toBe('rejected');
-    const optional = projectDesktop({
+    const optional = await projectFixture({
         ...input, checkTool: name => ['system-close_view', 'system-inspect_ref'].includes(name) ? issue : undefined,
     });
     expect(optional.status).toBe('ready');
@@ -294,26 +404,132 @@ it('requires fixed system controls and removes exactly the unoffered close route
     expect(optional.refs).toEqual(normal.refs);
     expect(optional.views).toEqual(normal.views);
     expect(optional.tools.map(tool => tool.name)).not.toContain('system-inspect_ref');
-    expect(optional.desktop).not.toMatch(/view_id: [ab] .*close/);
-    expect(projectDesktop({ ...input, requiredCapabilities: ['readWindowBudget'],
+    expect(optional.desktop).not.toMatch(/view_id: [ab]_[12] .*close/);
+    await expect(projectFixture({ ...input, requiredCapabilities: ['readWindowBudget'],
         checkTool: name => name === 'system-read_window_budget' ? issue : undefined,
-    }).status).toBe('rejected');
+    })).resolves.toMatchObject({ status: 'rejected' });
 });
 
-it('rejects rendered directory and note fields without inspecting an omitted body', () => {
+it('escapes free directory, diagnostics, bodies and notes without inspecting an omitted body', async () => {
+    const { JSDOM } = await import('jsdom');
+    const window = new JSDOM().window;
     const { app, snapshot } = appFixture('notes');
     const input = { apps: [{ snapshot }], catalog: [{ app }], capabilities: ['open', 'close'] as const };
-    expect(() => projectDesktop({ ...input, catalog: [{ app: { ...app, description: 'bad\0' } }] }))
-        .toThrow(expect.objectContaining({ code: 'AOTUI_XML_UNSUPPORTED', path: '$.catalog[0].description', appId: 'notes' }));
-    const invalid = { ...snapshot, views: snapshot.views.map(view => ({ ...view, body: 'bad\0' })) };
-    expect(() => projectDesktop({ ...input, apps: [{ snapshot: invalid }] }))
-        .toThrow(expect.objectContaining({ code: 'AOTUI_XML_UNSUPPORTED', path: '$.view.content' }));
-    const omitted = projectDesktop({
-        ...input, apps: [{ snapshot: invalid, layout: new Map(invalid.views.map(view => [view.viewInstanceId, { kind: 'omitted' }])) }],
+    try {
+        const parser = new window.DOMParser();
+        const decode = (xml: string) => {
+            const document = parser.parseFromString(xml, 'text/xml');
+            expect(document.querySelector('parsererror')).toBeNull();
+            return document.documentElement.textContent;
+        };
+        const directory = await projectFixture({ ...input, catalog: [{ app: { ...app, name: 'Notes\u001b<&',
+            description: 'description\0', whenToUse: 'Use\ufffe',
+        }, issue: { code: 'ISSUE', message: 'diagnostic\uffff', path: 'path\udfff' } }], desktopSuffix: 'suffix\ud800' });
+        expect(decode(directory.desktop)).toContain('Notes\\u{001b}<&');
+        expect(decode(directory.desktop)).toContain('description\\u{0000}');
+        expect(decode(directory.desktop)).toContain('Use\\u{fffe}');
+        expect(decode(directory.desktop)).toContain('ISSUE: diagnostic\\u{ffff} (at path\\u{dfff})');
+        expect(decode(directory.desktop)).toContain('suffix\\u{d800}');
+        const collapsed = await projectFixture({ ...input, catalog: [{ app, expanded: false, note: 'App note\u001b' }] });
+        expect(decode(collapsed.desktop)).toContain('App note\\u{001b}');
+        const raw = { ...snapshot, views: snapshot.views.map(view => ({ ...view, body: 'before\0after' })) };
+        const rendered = await projectFixture({ ...input, apps: [{ snapshot: raw }] });
+        expect(decode(rendered.views[0]!.content)).toBe('\nbefore\\u{0000}after\n');
+        expect(raw.views[0]!.body).toBe('before\0after');
+        const omitted = await projectFixture({ ...input, apps: [{ snapshot: raw,
+            layout: new Map(raw.views.map(view => [view.viewInstanceId, { kind: 'omitted' }])),
+        }] });
+        expect(omitted.status).toBe('ready');
+        expect(omitted.views).toEqual([]);
+        const notes = await projectFixture({ ...input,
+            apps: [{ snapshot, layout: new Map([['m:1', { kind: 'collapsed', note: 'bad\0' }]]) }],
+        });
+        expect(decode(notes.views[0]!.content)).toContain('Collapsed · Agent note\n\nbad\\u{0000}');
+        await expect(projectFixture({ ...input, catalog: [{ app: { ...app, installationId: 'invalid\0' } }] }))
+            .rejects.toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: '$.catalog[0].installationId' }));
+    } finally { window.close(); }
+});
+
+it('leaves authored links in place without generating a Ref directory or changing grants', async () => {
+    const { app, snapshot } = appFixture('notes');
+    const body = 'Available references\n\n[Number](number) and [author link](other)';
+    const linked = { ...snapshot, views: [{ ...snapshot.views[0]!, body }, snapshot.views[1]!] };
+    const projection = await projectFixture({ apps: [{ snapshot: linked }], catalog: [{ app }], capabilities: ['inspectRef'] });
+    const markup = projection.views[0]?.content;
+    expect(markup).toContain(`\n${body}\n</view>`);
+    expect(markup?.match(/Available references/g)).toHaveLength(1);
+    expect(markup).not.toContain('$ref.');
+    expect(projection.refs.map(({ ref }) => ref.refId)).toEqual(['number']);
+    expect(projection.selection.apps[0]?.refs).toEqual([{
+        viewId: 'a_1', refId: 'number', consumers: snapshot.refs[0]!.consumers,
+    }]);
+});
+
+it('rejects non-originating layouts and presentations from an unavailable Preparing handle', async () => {
+    const { snapshot, app } = appFixture('notes');
+    await usingProjection({ apps: [{ snapshot }], catalog: [{ app }], capabilities: [] }, input => {
+        expect(() => projectDesktop({ ...input, turn: { ...input.turn } }))
+            .toThrow(expect.objectContaining({ code: 'TURN_NOT_ACTIVE' }));
+        expect(() => projectDesktop({ ...input, apps: [{ ...identityOf(snapshot), instanceId: 'replacement' }] }))
+            .toThrow(expect.objectContaining({ code: 'TURN_SELECTION_INVALID', path: '$.apps[0]' }));
+        expect(() => projectDesktop({ ...input, apps: [input.apps[0]!, input.apps[0]!] }))
+            .toThrow(expect.objectContaining({ code: 'TURN_SELECTION_INVALID', path: '$.apps[1]' }));
+        expect(() => projectDesktop({ ...input, apps: [{ ...input.apps[0]!,
+            layout: new Map([['another-opening', { kind: 'body' }]]) }] }))
+            .toThrow(expect.objectContaining({ code: 'TURN_SELECTION_INVALID', path: '$.apps[0].layout' }));
+        expect(() => projectDesktop({ ...input, checkTool: () => { input.turn.release(); return undefined; } }))
+            .toThrow(expect.objectContaining({ code: 'TURN_NOT_ACTIVE' }));
+        expect(() => projectDesktop(input)).toThrow(expect.objectContaining({ code: 'TURN_NOT_ACTIVE' }));
     });
-    expect(omitted.status).toBe('ready');
-    expect(omitted.views).toEqual([]);
-    expect(() => projectDesktop({
-        ...input, apps: [{ snapshot, layout: new Map([['mount-a', { kind: 'collapsed', note: 'bad\0' }]]) }],
-    })).toThrow(expect.objectContaining({ code: 'AOTUI_XML_UNSUPPORTED', path: '$.view.content' }));
+});
+
+it('keeps plans bound to the original Turn when both observations have identical public coordinates', async () => {
+    const { snapshot: base, app } = appFixture('notes');
+    const literal = '\\u{001b}';
+    const snapshot: AppObservation = { ...base,
+        views: [{ ...base.views[0]!, body: 'Actual ' + '\u001b' + '\nconst ESC = "' + literal + '";\n[Value](number)' }, base.views[1]!],
+        tools: base.tools.map(tool => ({ ...tool, inputSchema: { ...tool.inputSchema, properties: { value: { type: 'string' } } } })),
+        refs: base.refs.map(ref => ({ ...ref, valueSchema: { type: 'string' } })),
+    };
+    const originalValue = 'before\u001b\0after';
+    const source = bindApp({ snapshot, refValue: originalValue, context: { version: 1 } });
+    const desktop = createTurnCoordinator();
+    try {
+        const prepare = async () => {
+            const turn = desktop.beginTurn();
+            expect(await turn.observe([source.interaction])).toMatchObject({ status: 'observed', apps: [{ status: 'observed' }] });
+            const plan = projectDesktop({ turn, apps: [identityOf(snapshot)], catalog: [{ app }], capabilities: ['inspectRef'] });
+            return { turn, plan };
+        };
+        const first = await prepare();
+        expect(first.plan.views[0]?.content).toContain('Actual ' + literal + '\nconst ESC = "' + literal + '";');
+        expect(first.turn.adopt(first.plan.selection)).toMatchObject({ status: 'adopted' });
+        const latestValue = 'later\u001b\0value';
+        source.publish({ snapshot, refValue: latestValue, context: { version: 2 } });
+        const latest = await prepare();
+        expect(latest.plan.selection.apps).toEqual(first.plan.selection.apps);
+        expect(latest.plan.views).toEqual(first.plan.views);
+        expect(latest.turn.adopt(first.plan.selection)).toMatchObject({ status: 'rejected' });
+        expect(first.turn.isCurrent).toBe(true);
+        const invoke = ({ plan, turn }: typeof first, invocationId: string, value: string) => {
+            const request = routeNativeInvocation(plan.tools, 'notes-File-write', { view_id: 'b_2', value }, invocationId);
+            if (request.status !== 'ready') throw new Error(JSON.stringify(request.issue));
+            return turn.invoke(request.invocation);
+        };
+        const ref = '$ref.notes.a_1.number';
+        expect(await invoke(first, 'first', ref)).toMatchObject({ status: 'completed',
+            result: { data: { effectiveInput: { value: originalValue }, original: { version: 1 } } },
+        });
+        expect(latest.turn.adopt(latest.plan.selection)).toMatchObject({ status: 'adopted' });
+        expect(await invoke(latest, 'latest', ref)).toMatchObject({ status: 'completed',
+            result: { data: { effectiveInput: { value: latestValue }, original: { version: 2 } } },
+        });
+        expect(await invoke(latest, 'literal', literal)).toMatchObject({ status: 'completed',
+            result: { data: { effectiveInput: { value: literal }, original: { version: 2 } } },
+        });
+    } finally {
+        desktop.close();
+        expect(source.core.store.inspect().activeHolds).toBe(0);
+        await source.close();
+    }
 });

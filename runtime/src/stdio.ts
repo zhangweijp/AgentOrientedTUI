@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import type { AppID, AppLaunchConfig, AppSnapshot, CloseReport, Invocation, Issue, ReceiptAccess, RefGrant,
+import type { AppID, AppLaunchConfig, CloseReport, Invocation, Issue, ReceiptAccess,
     RegisterAppOptions, RunningApp, Turn, TurnSelection, UpdateSignal } from './index.js';
 import type { DesktopCapability, ViewPresentation } from './adapters/index.js';
 
@@ -13,15 +13,16 @@ const { readRuntimeProtocolIssue } = await import('./adapters/initialization-err
 const runtime = createRuntime();
 const desktop = await runtime.createDesktop();
 const protocol = 'aotui-stdio';
-const majorVersion = 4;
+const majorVersion = 5;
 const maxRequestBytes = 1024 * 1024;
 const outputEvents = 'output-events';
 const commandApps = 'command-apps';
 const supportedCapabilities = [outputEvents, commandApps];
 
-const samples = new Map<string, AppSnapshot>();
-let active: { id: string; turn: Turn } | undefined;
-let turnSequence = 0;
+type WireTurn = Readonly<{ id: string; turn: Turn<RunningApp> }>;
+let preparing: WireTurn | undefined;
+let active: WireTurn | undefined;
+let turnSequence = 0n;
 const subscribed = new Map<string, AppID>();
 let capabilities: ReadonlySet<string> | undefined;
 let closing = false;
@@ -83,8 +84,7 @@ function identity(handle: string) {
     const owner = desktop.listApps().find(entry => entry.instanceId === handle);
     return owner?.status === 'registered' ? undefined : owner;
 }
-function app(params: RecordValue): RunningApp {
-    const original = identity(text(params, 'app'));
+function runningApp(original: ReturnType<typeof identity>): RunningApp {
     if (!original) error('APP_HANDLE_UNAVAILABLE', 'Open or find the expected App instance first.');
     const result = desktop.getRunningApp(original.appId, original.instanceId);
     if (result.status === 'rejected') error(result.issue.code, result.issue.message, result.issue.path);
@@ -93,8 +93,8 @@ function app(params: RecordValue): RunningApp {
 function opened(app: RunningApp) {
     return { app: app.instanceId, appId: app.appId, instanceId: app.instanceId };
 }
-function currentTurn(params: RecordValue): Turn | undefined {
-    const id = text(params, 'turn');
+function currentTurn(params: RecordValue): Turn<RunningApp> | undefined {
+    const id = text(params, 'turnId');
     return active?.id === id && active.turn.isCurrent ? active.turn : undefined;
 }
 
@@ -217,27 +217,16 @@ function registerApp(params: RecordValue) {
     return null;
 }
 
-function releaseSample(id: string): readonly Issue[] {
-    const snapshot = samples.get(id);
-    samples.delete(id);
-    return snapshot?.release() ?? [];
-}
 function reportCleanup(issues: readonly Issue[]) {
     if (!issues.length) return;
-    console.error('Runtime sample or turn cleanup failed', issues);
+    console.error('Runtime turn cleanup failed', issues);
     process.exitCode = 1;
-}
-function releaseAppSamples(appId: AppID, instanceId: string) {
-    for (const sample of samples.values())
-        if (sample.appId === appId && sample.instanceId === instanceId) reportCleanup(releaseSample(sample.id));
 }
 function forwardOutput(signal: UpdateSignal) {
     if (closing) return;
     if (subscribed.get(signal.instanceId) === signal.appId) void sendFrame({ event: 'output', signal });
-    if ((signal.reason === 'app_closed' || signal.reason === 'app_runtime_changed') && !identity(signal.instanceId)) {
+    if ((signal.reason === 'app_closed' || signal.reason === 'app_runtime_changed') && !identity(signal.instanceId))
         subscribed.delete(signal.instanceId);
-        releaseAppSamples(signal.appId, signal.instanceId);
-    }
 }
 
 function beginClose() {
@@ -245,52 +234,46 @@ function beginClose() {
         closing = true;
         desktop.output.unsubscribe(forwardOutput);
         subscribed.clear();
-        for (const id of samples.keys()) reportCleanup(releaseSample(id));
-        if (active) reportCleanup(active.turn.release());
+        const abandoned = preparing, retired = active;
+        preparing = undefined;
         active = undefined;
+        if (abandoned) reportCleanup(abandoned.turn.release());
+        if (retired) reportCleanup(retired.turn.release());
     }
     return runtime.beginClose();
 }
 
-async function observe(params: RecordValue) {
-    only(params, ['app']);
-    const running = app(params);
-    const result = await running.observe();
-    if (result.status === 'rejected') return result;
-    const { snapshot } = result;
-    if (closing || inputStopped || desktop.getRunningApp(running.appId, running.instanceId).status !== 'ready') {
-        reportCleanup(snapshot.release());
-        return { status: 'rejected', issue: closing || inputStopped ? connectionClosing :
-            { code: 'APP_INTERACTION_UNAVAILABLE', message: 'The original App is closing or unavailable.' } };
-    }
-    samples.set(snapshot.id, snapshot);
-    const { release: _release, ...metadata } = snapshot;
-    return { status: 'observed', snapshot: metadata };
+function observe(params: RecordValue) {
+    only(params, ['turnId', 'apps']);
+    const id = text(params, 'turnId');
+    if (preparing?.id !== id) return { status: 'rejected', issue: inactiveTurn };
+    const handles = strings(params.apps, 'apps');
+    if (new Set(handles).size !== handles.length)
+        return { status: 'rejected', issue: { code: 'TURN_OBSERVE_INVALID', message: 'Choose each original App instance once.' } };
+    const running = new Map(desktop.listApps().flatMap(entry => entry.status === 'registered' ? [] : [[entry.instanceId, entry] as const]));
+    return preparing.turn.observe(handles.map(handle => runningApp(running.get(handle))));
 }
 
 function present(params: RecordValue) {
-    only(params, ['apps', 'catalog', 'capabilities', 'compact']);
+    only(params, ['turnId', 'apps', 'catalog', 'capabilities', 'compact']);
+    const id = text(params, 'turnId');
+    const candidate = preparing;
+    if (candidate?.id !== id) return { status: 'rejected', issue: inactiveTurn };
     if (!Array.isArray(params.apps)) error('INVALID_REQUEST', 'Provide apps as an array.');
     const caps = strings(params.capabilities, 'capabilities').map(key => {
         if (!Object.hasOwn(DESKTOP_TOOL_NAMES, key)) error('INVALID_REQUEST', 'Unknown Desktop capability.');
         return key as DesktopCapability;
     });
-    const seen = new Set<string>();
     const selected = params.apps.map((value: unknown) => {
         const item = record(value, 'an App layout');
-        only(item, ['snapshotId', 'views', 'collapsed', 'note']);
-        const snapshot = samples.get(text(item, 'snapshotId'));
-        if (!snapshot) error('SNAPSHOT_UNAVAILABLE', 'Choose a retained sample from this connection.');
-        if (seen.has(snapshot.appId)) error('INVALID_REQUEST', 'Choose one sample per App.');
-        seen.add(snapshot.appId);
+        only(item, ['appId', 'instanceId', 'views', 'collapsed', 'note']);
+        const appId = text(item, 'appId') as AppID, instanceId = text(item, 'instanceId');
         const layout = new Map<string, ViewPresentation>();
-        const mounts = new Set(snapshot.views.map(view => view.viewInstanceId));
         if (!Array.isArray(item.views)) error('INVALID_REQUEST', 'Provide a views layout array.');
         for (const value of item.views) {
             const view = record(value, 'a View layout');
             const id = text(view, 'viewInstanceId');
-            if (layout.has(id) || !mounts.has(id))
-                error('INVALID_REQUEST', 'Choose each opening once from the original sample.');
+            if (layout.has(id)) error('INVALID_REQUEST', 'Choose each original opening once.');
             switch (view.kind) {
                 case 'body': case 'omitted':
                     only(view, ['viewInstanceId', 'kind']);
@@ -311,52 +294,43 @@ function present(params: RecordValue) {
                 default: error('INVALID_REQUEST', 'Choose body, hint, collapsed or omitted.');
             }
         }
-        return { snapshot, layout, collapsed: optionalBoolean(item, 'collapsed'), note: optionalText(item, 'note') };
+        return { appId, instanceId, layout, collapsed: optionalBoolean(item, 'collapsed'), note: optionalText(item, 'note') };
     });
     const installed = new Map(desktop.listApps().map(app => [app.installationId, app]));
     const catalogIds = strings(params.catalog, 'catalog');
     if (new Set(catalogIds).size !== catalogIds.length) error('INVALID_REQUEST', 'Choose each catalog installation once.');
     const catalog = catalogIds.map(id => {
         const app = installed.get(id) ?? error('INVALID_REQUEST', 'Select an installed application.');
-        const source = selected.find(({ snapshot }) => snapshot.appId === app.appId && snapshot.instanceId === app.instanceId);
+        const source = selected.find(source => source.appId === app.appId && source.instanceId === app.instanceId);
         return { app, ...(source?.note === undefined ? {} : { note: source.note }),
             ...(source?.collapsed === undefined ? {} : { expanded: !source.collapsed }) };
     });
-    const result = projectDesktop({ apps: selected, catalog, capabilities: caps,
+    const result = projectDesktop({ turn: candidate.turn, apps: selected, catalog, capabilities: caps,
         compact: optionalBoolean(params, 'compact') === true });
     if (result.status === 'rejected') return { status: 'rejected', issues: result.issues, systemIssues: result.systemIssues };
     return { status: 'ready', closeRoutes: result.closeRoutes, views: result.views, desktop: result.desktop, instruction: result.instruction,
-        apps: result.selection.apps.map(({ snapshot, ...selection }) => ({ snapshotId: snapshot.id, ...selection })),
+        selection: { turnId: id, apps: result.selection.apps },
         tools: result.tools.map(({ name, description, inputSchema: schema, route }) => ({
             name, description, schema, ...(route ? { appId: route.appId, toolId: route.toolId, multiplicity: route.multiplicity } : {}),
         })), issues: result.issues, systemIssues: result.systemIssues };
 }
 
 function adoptTurn(params: RecordValue) {
-    only(params, ['apps']);
-    const reject = (code: string, message: string, path: string) => ({ status: 'rejected', issue: { code, message, path } });
-    if (!Array.isArray(params.apps)) return reject('TURN_SELECTION_INVALID', 'Provide apps as an array of selections.', '$.apps');
-    const chosen: TurnSelection['apps'][number][] = [];
-    for (const [index, value] of params.apps.entries()) {
-        const path = '$.apps[' + index + ']';
-        if (!value || typeof value !== 'object' || Array.isArray(value))
-            return reject('TURN_SELECTION_INVALID', 'Provide an App selection object.', path);
-        const { snapshotId, viewIds, toolIds, refs, closeViewIds } = value as RecordValue;
-        if (Object.keys(value).length !== 5 || typeof snapshotId !== 'string' || !Array.isArray(viewIds) ||
-            !Array.isArray(toolIds) || !Array.isArray(refs) || !Array.isArray(closeViewIds))
-            return reject('TURN_SELECTION_INVALID', 'Provide a snapshotId, viewIds, toolIds, refs and closeViewIds.', path);
-        const snapshot = samples.get(snapshotId);
-        if (!snapshot) return reject('SNAPSHOT_UNAVAILABLE', 'Choose a retained sample from this connection.', path + '.snapshotId');
-        // Core owns membership and grant validation for these explicitly selected arrays.
-        chosen.push({ snapshot, viewIds: viewIds as string[], toolIds: toolIds as string[], refs: refs as RefGrant[],
-            closeViewIds: closeViewIds as string[] });
-    }
-    const result = desktop.adoptTurn({ apps: chosen });
+    only(params, ['turnId', 'selection']);
+    const id = text(params, 'turnId');
+    const candidate = preparing;
+    if (candidate?.id !== id) return { status: 'rejected', issue: inactiveTurn };
+    const selection = record(params.selection, 'selection');
+    only(selection, ['turnId', 'apps']);
+    if (Object.hasOwn(selection, 'turnId') && selection.turnId !== id)
+        return { status: 'rejected', issue: { code: 'TURN_SELECTION_INVALID',
+            message: 'The presentation belongs to another turn.', path: '$.selection.turnId' } };
+    // Core validates the original observation, identities and complete selection.
+    const result = candidate.turn.adopt({ apps: selection.apps as TurnSelection['apps'] });
     if (result.status === 'rejected') return result;
-    for (const { snapshot } of chosen) samples.delete(snapshot.id);
-    const id = 'turn-' + ++turnSequence;
-    active = { id, turn: result.turn };
-    return { status: 'adopted', turn: id, cleanupIssues: result.cleanupIssues };
+    preparing = undefined;
+    active = candidate;
+    return { status: 'adopted', turnId: id, cleanupIssues: result.cleanupIssues };
 }
 
 function readReceipt(params: RecordValue) {
@@ -392,28 +366,31 @@ async function dispatch(method: string, params: RecordValue): Promise<unknown> {
             const result = desktop.getRunningApp(text(params, 'appId') as AppID, text(params, 'instanceId'));
             return result.status === 'ready' ? { status: 'ready', ...opened(result.app) } : result;
         }
-        case 'preview': only(params, ['app']); return app(params).preview();
-        case 'observe': return observe(params);
-        case 'releaseSample': {
-            only(params, ['snapshotId']);
-            return { cleanupIssues: releaseSample(text(params, 'snapshotId')) };
+        case 'preview': only(params, ['app']); return runningApp(identity(text(params, 'app'))).preview();
+        case 'beginTurn': {
+            only(params, []);
+            const turn = desktop.beginTurn();
+            const id = 'turn-' + ++turnSequence;
+            preparing = { id, turn };
+            return { turnId: id };
         }
+        case 'observe': return observe(params);
         case 'presentTurn': return present(params);
         case 'adoptTurn': return adoptTurn(params);
         case 'invoke': {
-            const { turn: _turn, timeoutMs: _timeout, ...invocation } = params;
+            const { turnId: _turnId, timeoutMs: _timeout, ...invocation } = params;
             const current = currentTurn(params);
             if (!current) return { status: 'rejected', admitted: false, issue: inactiveTurn };
             return current.invoke(invocation as Invocation, waitOptions(params));
         }
         case 'readPublicRefs': {
-            only(params, ['turn', 'addresses']);
+            only(params, ['turnId', 'addresses']);
             const current = currentTurn(params);
             return current ? current.readPublicRefs(params.addresses as readonly string[] | undefined) :
                 { status: 'rejected', issue: inactiveTurn };
         }
         case 'inspectRef': {
-            const { turn: _turn, ...input } = params;
+            const { turnId: _turnId, ...input } = params;
             const checked = captureSystemInput({ inputSchema: inspectRefSchema }, input);
             if (checked.status === 'rejected') error(checked.issue.code, checked.issue.message, checked.issue.path);
             const current = currentTurn(params);
@@ -422,20 +399,25 @@ async function dispatch(method: string, params: RecordValue): Promise<unknown> {
         }
         case 'readReceipt': return readReceipt(params);
         case 'releaseTurn': {
-            only(params, ['turn']);
-            const id = text(params, 'turn');
-            if (active?.id !== id) return { cleanupIssues: [] };
-            const { turn } = active;
-            active = undefined;
-            return { cleanupIssues: turn.release() };
+            only(params, ['turnId']);
+            const id = text(params, 'turnId');
+            if (preparing?.id === id) {
+                const original = preparing;
+                preparing = undefined;
+                return { cleanupIssues: original.turn.release() };
+            }
+            if (active?.id === id) {
+                const original = active;
+                active = undefined;
+                return { cleanupIssues: original.turn.release() };
+            }
+            return { cleanupIssues: [] };
         }
         case 'closeApp': {
             only(params, ['appId', 'instanceId', 'timeoutMs']);
             const appId = text(params, 'appId') as AppID, instanceId = text(params, 'instanceId');
             const wait = waitOptions(params);
-            const closing = desktop.beginCloseApp(appId, instanceId);
-            releaseAppSamples(appId, instanceId);
-            return closing.wait(wait);
+            return desktop.beginCloseApp(appId, instanceId).wait(wait);
         }
         case 'shutdown': {
             only(params, ['timeoutMs']);

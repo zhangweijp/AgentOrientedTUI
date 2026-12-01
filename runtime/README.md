@@ -17,29 +17,30 @@ try {
     const desktop = await runtime.createDesktop();
     desktop.registerApp({ installationId, name: metadata.app_name, modulePath });
     const app = await desktop.openApp(installationId);
-    const observed = await app.observe();
-    if (observed.status === 'rejected') throw new Error(observed.issue.message);
-    const { snapshot } = observed;
+    const turn = desktop.beginTurn();
     try {
+        const observed = await turn.observe([app]);
+        if (observed.status === 'rejected') throw new Error(observed.issue.message);
+        const first = observed.apps[0];
+        if (first.status === 'rejected') throw new Error(first.issue.message);
+        const snapshot = first.observation;
         const view = snapshot.views.find(candidate => candidate.id === 'note');
         const tool = snapshot.tools.find(candidate => candidate.name === 'edit');
         if (!view || !tool) throw new Error('The Notes page and its edit tool must be available.');
-        const adopted = desktop.adoptTurn({ apps: [{
-            snapshot, viewIds: [view.id], toolIds: [tool.id], refs: [], closeViewIds: [],
+        const adopted = turn.adopt({ apps: [{
+            appId: app.appId, instanceId: app.instanceId, viewIds: [view.id], toolIds: [tool.id], refs: [], closeViewIds: [],
         }] });
         if (adopted.status === 'rejected') throw new Error(adopted.issue.message);
-        const { turn } = adopted;
-        try {
-            const outcome = await turn.invoke({
-                kind: 'tool', appId: app.appId, toolId: tool.id, invocationId: 'edit-1',
-                input: { text: 'Reviewed' },
-            });
-            if (outcome.status !== 'completed' || !outcome.result.success) throw new Error(JSON.stringify(outcome));
-            const updated = await app.preview();
-            if (updated.status === 'rejected') throw new Error(updated.issue.message);
-            answer = { before: view.body, after: updated.views.find(candidate => candidate.id === view.id)?.body, receipt: outcome };
-        } finally { turn.release(); }
-    } finally { snapshot.release(); }
+        if (adopted.cleanupIssues.length) throw new Error(adopted.cleanupIssues[0].message);
+        const outcome = await turn.invoke({
+            kind: 'tool', appId: app.appId, toolId: tool.id, invocationId: 'edit-1',
+            input: { text: 'Reviewed' },
+        });
+        if (outcome.status !== 'completed' || !outcome.result.success) throw new Error(JSON.stringify(outcome));
+        const updated = await app.preview();
+        if (updated.status === 'rejected') throw new Error(updated.issue.message);
+        answer = { before: view.body, after: updated.views.find(candidate => candidate.id === view.id)?.body, receipt: outcome };
+    } finally { turn.release(); }
 } finally {
     close = await runtime.beginClose().completion;
 }
@@ -51,7 +52,11 @@ console.log(JSON.stringify({ ...answer, resourcesReleased: close.resourcesReleas
 
 ## 观察与调用
 
-`preview` 读取当次页面，无 Tool 与 Ref 资格。正式模型请求从 `observe` 取得同源 Snapshot，明确提交实际选入本轮的正文视图、Tool、Ref 与独立页关闭资格。成功采用接管原样本持有并替换原轮。采用失败保留原样本和原轮。在 `finally` 调用 `snapshot.release()`，已转交的句柄也可安全释放。并行采样时，收齐实际返回的样本并释放，包括构造模型请求失败后迟到的样本。
+`preview` 读取当次页面，供纯查看使用。正式请求用 `desktop.beginTurn()` 同步取得一个 Preparing Turn，然后只调用一次 `turn.observe(apps)`。观察结算返回每个原实例的成功或错误。成功项提供同源页面、Tool 和 Ref 元数据。将该 Turn 传给 `projectDesktop`，可对同一观察反复试算布局和最终请求。
+
+`turn.adopt(selection)` 按 `appId`、`instanceId` 接收实际选入的 `viewIds`、`toolIds`、`refs` 和 `closeViewIds`。标准呈现返回绑定原 Turn 的选择。成功采用把同一 Turn 转为 Active，并原子替换上一轮。纯选择失败保留旧 Active 和待采用的观察，修正后可重试。`observe([])` 和显式空选择也可完成整个流程。
+
+在 `finally` 调用 `turn.release()`。释放立即归还 Preparing 槽位，Runtime 负责晚到结果与实际资源归还。已经进入的业务继续按真实执行合同结算。
 
 多个同类型页面共用一次注册的 Tool 和关闭行为。调用 multiple 工具时填接收页 `viewId`，单实例工具由框架选原接收者。页面关闭使用 `Invocation.kind: 'closeView'` 和原轮的接收页。Runtime 私有持有同次采样的 Context，派发时传给固定操作，公开 Snapshot、预览及 Host 策略均不含 Context。执行端检查它仍是同一次打开，业务角色、目标与最新外部状态由 App 复核。来源页或 App 关闭后，原有效 Turn 仍按冻结的 scope 和消费者授权解释 Ref。可检查获准 Ref 的 Schema，同轮直接读值限获准的 public Ref。
 
@@ -75,9 +80,9 @@ App、Desktop 和 Runtime 均提供 `beginClose()`。同次关闭共享一个 Ha
 
 自定义后端通过 `createRuntime({ executionBackends })` 注册。每次 `start(launch, emit)` 同步交回该实例唯一的执行 Handle。完成回复关联原请求和原实例，接收端按同一数据合同校验 Node Worker、Command 和自定义后端的 Frame。调用携带同一次原 opening、固定操作和原 Context，由后端核对当前 opening。`terminate()` 请求终止，`channelEnded` 确认完整回执已经交付或通道故障，`exited` 报告实际退出并排空通道。宿主据实际退出归还执行资源。
 
-## Python Host 与 stdio v4
+## Python Host 与 stdio v5
 
-安装包提供 `aotui-stdio`。每个进程托管一个 Desktop。以 UTF-8 JSON Lines 写入 `{id, method, params}`，按相同 `id` 匹配 `{id, result}` 或 `{id, error}`。请求行最多 1 MiB。先以 `{protocol: "aotui-stdio", majorVersion: 4}` 初始化，可通过 `capabilities.required` 和 `capabilities.optional` 协商 `command-apps` 与 `output-events`。
+安装包提供 `aotui-stdio`。每个进程托管一个 Desktop。以 UTF-8 JSON Lines 写入 `{id, method, params}`，按相同 `id` 匹配 `{id, result}` 或 `{id, error}`。请求行最多 1 MiB。先以 `{protocol: "aotui-stdio", majorVersion: 5}` 初始化，可通过 `capabilities.required` 和 `capabilities.optional` 协商 `command-apps` 与 `output-events`。 [Wire 向量](examples/stdio-v5-vectors.json)
 
 **stdio 调用也受单 App 单在途约束。** 不要将同 App 的 `invoke` 请求直接用 `asyncio.gather` 等并发派发；按原实例串行，等待真实执行结束，或在前一调用仍在途时明确停止派发后续同 App 调用。不同 App 的独立调用可以并行；按原调用 ID 收集并反馈批次结果。见上文[观察与调用](#观察与调用)。
 
@@ -86,13 +91,15 @@ App、Desktop 和 Runtime 均提供 `beginClose()`。同次关闭共享一个 Ha
 | `desktop`、`listApps` | 返回 Desktop ID 或实际登记与运行状态。 |
 | `registerApp` | 传明确的 `installationId`、`name`、`modulePath` 或已协商的 `command`，以及可选的作者配置及元数据。模块入口由可信 Host 解析。成功返回 `null`。 |
 | `openApp`、`getRunningApp` | 按 `installationId` 打开，或用 `appId`、`instanceId` 查找当前实例。成功返回原实例的 `app`、`appId`、`instanceId`。 |
-| `preview`、`observe` | 传 `app` 句柄。预览返回页面。采样返回 `snapshot` 及其 `id`、同源页面、Tool 和 Ref 声明。 |
-| `presentTurn` | 输入 `apps: [{snapshotId, views, collapsed?, note?}]`、已过滤的 `catalog` 安装 ID 列表和 `capabilities`。每个布局项以 `viewInstanceId` 标识打开身份，`kind` 为 `body`、`hint`、`collapsed` 或 `omitted`。可选 `compact` 用于预算试算。返回页面、Tool、关闭路由及可交给 `adoptTurn` 的 `apps`。 |
-| `adoptTurn`、`releaseSample` | 采用时显式传 `apps: [{snapshotId,viewIds,toolIds,refs,closeViewIds}]`。成功转交原样本并返回 `turn` 及 `cleanupIssues`。试算或采用失败后可按 `snapshotId` 释放样本。 |
-| `invoke` | 传 `turn`、`kind`、`appId`、`invocationId` 及可选 `timeoutMs`。工具操作加 `toolId`、业务 `input` 和所需的 `viewId`。以 `kind: "closeView"` 及 `viewId` 关闭页面。返回扁平调用结果。 |
-| `inspectRef`、`readPublicRefs` | 按 `turn` 读原冻结数据。前者传 `address` 与 `mode`。后者可传 `addresses` 筛选 public 值。 |
-| `readReceipt`、`releaseTurn` | 读收据用 `invocationId` 加 `app` 或原 `appId`、`instanceId`，可选 `timeoutMs`。释放仅作用于给定的原 `turn`。 |
+| `preview` | 传 `app` 实例句柄，返回当次预览页面。 |
+| `beginTurn` | 返回 `{turnId}`。已有 Preparing 时拒绝新建。 |
+| `observe` | 传 `turnId` 和 `apps` 实例句柄数组。整组结算后返回 `status: "observed"` 和 `apps`，每项为 `{status: "observed", observation}` 或带实例身份和 `issue` 的拒绝。 |
+| `presentTurn` | 输入 `turnId`、`apps: [{appId, instanceId, views, collapsed?, note?}]`、已过滤的 `catalog` 安装 ID 列表和 `capabilities`。每个布局项以 `viewInstanceId` 标识打开身份，`kind` 为 `body`、`hint`、`collapsed` 或 `omitted`。可选 `compact` 用于预算试算。返回页面、Tool、关闭路由及带原 `turnId` 的 `selection`。 |
+| `adoptTurn` | 传 `turnId` 和 `selection: {apps: [{appId,instanceId,viewIds,toolIds,refs,closeViewIds}]}`。可直接传呈现返回的 `selection`，其中的 `turnId` 必须与请求一致。成功返回原 `turnId` 及 `cleanupIssues`。 |
+| `invoke` | 传 `turnId`、`kind`、`appId`、`invocationId` 及可选 `timeoutMs`。工具操作加 `toolId`、业务 `input` 和所需的 `viewId`。以 `kind: "closeView"` 及 `viewId` 关闭页面。返回扁平调用结果。 |
+| `inspectRef`、`readPublicRefs` | 按 `turnId` 读原冻结数据。前者传 `address` 与 `mode`。后者可传 `addresses` 筛选 public 值。 |
+| `readReceipt`、`releaseTurn` | 读收据用 `invocationId` 加 `app` 或原 `appId`、`instanceId`，可选 `timeoutMs`。释放仅作用于指定 `turnId`，返回 `cleanupIssues`。 |
 | `subscribeOutput` | 协商后传 `apps` 实例句柄列表，接收独立的 `{event: "output", signal}` 通知。 |
 | `closeApp`、`shutdown` | 关闭 App 时传原 `appId`、`instanceId`。都可传 `timeoutMs`，返回 `{status, report}`。调用方等待结束后仍可请求真实释放结果。 |
 
-布局和试算只影响下一次采用。归还已转交的样本是幂等操作。关闭来源 App 后，原 Turn 仍可读取当时允许的 public 数据。输入结束时释放桥接进程持有的样本和 Turn，再关闭 Runtime。使用包内示例可从真实双文件 App 验证整个流程。 [Python Host](examples/python-host.py)
+布局和试算只影响下一次采用。释放请求可在观察尚未返回时生效，另一个 `beginTurn` 可立即取得新的 Preparing 身份。关闭来源 App 后，原 Active Turn 仍可读取当时允许的 public 数据。输入结束时释放桥接进程的 Turn 并关闭 Runtime。使用包内示例可从真实双文件 App 验证整个流程。 [Python Host](examples/python-host.py)

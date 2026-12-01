@@ -65,7 +65,7 @@ it('validates policy before backend start and coalesces only the same pending po
     } finally { await runtime.beginClose().completion; }
 });
 
-it('keeps the Core sample origin bound to the original Desktop and consumes it once', async () => {
+it('binds one observation to the original Desktop, Turn and running handle', async () => {
     const runtime = createRuntime({ executionBackends: { trusted: backend } });
     try {
         const desktop = await runtime.createDesktop(), neighbor = await runtime.createDesktop();
@@ -75,19 +75,28 @@ it('keeps the Core sample origin bound to the original Desktop and consumes it o
         const isolated = await neighbor.openApp('a');
         expect(isolated.appId).toBe(app.appId);
         expect(isolated.instanceId).not.toBe(app.instanceId);
-        const result = await app.observe();
-        expect(result.status).toBe('observed');
-        if (result.status !== 'observed') return;
-        const { snapshot } = result;
-        const selection = { apps: [{ snapshot, viewIds: [], toolIds: [], refs: [], closeViewIds: [] }] };
+        expect(app).not.toHaveProperty('observe');
+        expect(desktop).not.toHaveProperty('adoptTurn');
+        expect(await app.preview()).toMatchObject({ status: 'previewed' });
+        const turn = desktop.beginTurn(), other = neighbor.beginTurn();
         try {
-            expect(neighbor.adoptTurn(selection).status).toBe('rejected');
-            const adopted = desktop.adoptTurn(selection);
-            expect(adopted.status).toBe('adopted');
-            if (adopted.status !== 'adopted') return;
-            expect(snapshot.release()).toEqual([]);
-            expect(adopted.turn.isCurrent).toBe(true);
-            expect(desktop.adoptTurn(selection).status).toBe('rejected');
-        } finally { snapshot.release(); }
+            expect(() => desktop.beginTurn()).toThrow(expect.objectContaining({ code: 'TURN_PREPARING_EXISTS' }));
+            for (const invalid of [[isolated], [{ ...app }], [app, app]])
+                expect(await turn.observe(invalid)).toMatchObject({ status: 'rejected', issue: { code: 'TURN_OBSERVE_INVALID' } });
+            expect(await turn.observe([app])).toMatchObject({ status: 'observed', apps: [{ status: 'observed',
+                observation: { appId: app.appId, instanceId: app.instanceId } }] });
+            expect(await turn.observe([app])).toMatchObject({ status: 'rejected', issue: { code: 'TURN_ALREADY_OBSERVED' } });
+            expect(await other.observe([isolated])).toMatchObject({ status: 'observed' });
+            const selection = { turn, apps: [{ appId: app.appId, instanceId: app.instanceId,
+                viewIds: [], toolIds: [], refs: [], closeViewIds: [] }] };
+            expect(other.adopt(selection).status).toBe('rejected');
+            expect(turn.adopt(selection)).toMatchObject({ status: 'adopted' });
+            expect(turn.isCurrent).toBe(true);
+            expect(turn.adopt(selection).status).toBe('rejected');
+            const next = desktop.beginTurn();
+            expect(await app.preview()).toMatchObject({ status: 'previewed' });
+            expect(next.release()).toEqual([]);
+            expect(turn.isCurrent).toBe(true);
+        } finally { turn.release(); other.release(); }
     } finally { await runtime.beginClose().completion; }
 });

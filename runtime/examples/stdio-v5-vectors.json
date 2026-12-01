@@ -1,0 +1,35 @@
+{
+  "initialize": {
+    "params": { "protocol": "aotui-stdio", "majorVersion": 5 },
+    "result": { "protocol": "aotui-stdio", "majorVersion": 5, "capabilities": [] }
+  },
+  "unsupportedMajor": 4,
+  "retiredMethods": ["releaseSample"],
+  "emptyTurn": [
+    {
+      "method": "beginTurn",
+      "params": {},
+      "result": { "turnId": "turn-example" }
+    },
+    {
+      "method": "observe",
+      "params": { "turnId": "turn-example", "apps": [] },
+      "result": { "status": "observed", "apps": [] }
+    },
+    {
+      "method": "adoptTurn",
+      "params": { "turnId": "turn-example", "selection": { "apps": [] } },
+      "result": { "status": "adopted", "turnId": "turn-example", "cleanupIssues": [] }
+    },
+    {
+      "method": "readPublicRefs",
+      "params": { "turnId": "turn-example", "addresses": [] },
+      "result": { "status": "ready", "refs": [] }
+    },
+    {
+      "method": "releaseTurn",
+      "params": { "turnId": "turn-example" },
+      "result": { "cleanupIssues": [] }
+    }
+  ]
+}

@@ -1,7 +1,7 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { adopt, authorSdk, hostedNodeFixture, invoke } from './__tests__/hosted-node-fixture.js';
+import { adopt, authorSdk, hostedNodeFixture, inspectObservation, invoke } from './__tests__/hosted-node-fixture.js';
 
 let fixture: Awaited<ReturnType<typeof hostedNodeFixture>>;
 beforeAll(async () => { fixture = await hostedNodeFixture(); });
@@ -75,7 +75,7 @@ it('preserves a real write and its receipt when synchronous projection fails, th
             success: true, data: { saved: 'before', projection: 'SNAPSHOT_INVALID' },
         } });
         const projection = { status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } };
-        expect(await app.observe()).toMatchObject(projection);
+        expect(await inspectObservation(desktop, app)).toMatchObject(projection);
         expect(await app.preview()).toMatchObject(projection);
         expect(await app.readReceipt('write-once')).toEqual(saved);
         expect(await invoke(turn, snapshot, 'save', 'write-once')).toEqual(saved);

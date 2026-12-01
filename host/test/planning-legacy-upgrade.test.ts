@@ -123,24 +123,25 @@ describe('planning-app upgrade through Host DesktopManager with AOTUI_DATA_DIR',
 
             await waitForPreviewText(d1, 'Old User Plan');
 
-            const obs1 = await running1.observe();
-            if (obs1.status !== 'observed') throw new Error(JSON.stringify(obs1.issue));
-            const { snapshot } = obs1;
+            const turn = d1.beginTurn();
             try {
-                const openTool = snapshot.tools.find(t => t.name === 'open_plan');
+                const observed = await turn.observe([running1]);
+                const sampled = observed.status === 'observed' ? observed.apps[0] : observed;
+                if (sampled?.status !== 'observed') throw new Error(JSON.stringify(sampled));
+                const { observation } = sampled;
+                const openTool = observation.tools.find(t => t.name === 'open_plan');
                 if (!openTool) throw new Error('Expected the open_plan Tool');
-                const turn1 = d1.adoptTurn({ apps: [{ snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: [openTool.id],
-                    refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [] }] });
-                if (turn1.status !== 'adopted') throw new Error(JSON.stringify(turn1.issue));
-                try {
-                    const invokeRes = await turn1.turn.invoke({ kind: 'tool', appId: snapshot.appId,
-                        invocationId: 'open-legacy-plan', toolId: openTool.id,
-                        input: { plan: '$ref.planning_app.plan_list.unfinished_plans[0]' },
-                    });
-                    expect(invokeRes).toMatchObject({ status: 'completed', result: { success: true } });
-                } finally { turn1.turn.release(); }
+                const adopted = turn.adopt({ apps: [{ appId: observation.appId, instanceId: observation.instanceId,
+                    viewIds: observation.views.map(view => view.id), toolIds: [openTool.id],
+                    refs: observation.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [] }] });
+                if (adopted.status !== 'adopted') throw new Error(JSON.stringify(adopted.issue));
+                const invokeRes = await turn.invoke({ kind: 'tool', appId: observation.appId,
+                    invocationId: 'open-legacy-plan', toolId: openTool.id,
+                    input: { plan: '$ref.planning_app.plan_list.unfinished_plans[0]' },
+                });
+                expect(invokeRes).toMatchObject({ status: 'completed', result: { success: true } });
             } finally {
-                snapshot.release();
+                expect(turn.release()).toEqual([]);
             }
 
             await waitForPreviewText(d1, 'Old User Task');

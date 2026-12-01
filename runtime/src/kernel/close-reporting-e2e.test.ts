@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import type { IDesktop, IKernel, RunningApp } from '../spi/runtime/kernel.interface.js';
-import { authorSdk, hostedNodeFixture } from '../e2e-test/__tests__/hosted-node-fixture.js';
+import { authorSdk, hostedNodeFixture, observeOne } from '../e2e-test/__tests__/hosted-node-fixture.js';
 
 const consumer = process.env.AOTUI_PACKAGE_CONSUMER_DIR;
 const sdkEntry = consumer ? pathToFileURL(join(consumer, 'node_modules/@aotui/sdk/dist/index.js')).href : authorSdk;
@@ -74,21 +74,20 @@ async function open(desktop: IDesktop, key: string, appModule: string, path: str
 }
 
 async function setValue(desktop: IDesktop, app: RunningApp, value: string): Promise<number> {
-    const observed = await app.observe();
-    if (observed.status !== 'observed') throw new Error(JSON.stringify(observed));
-    const { snapshot } = observed;
+    const turn = desktop.beginTurn();
     try {
-        const adopted = desktop.adoptTurn({ apps: [{ snapshot, viewIds: ['root'],
+        const observed = await observeOne(turn, app);
+        if (observed.status !== 'observed') throw new Error(JSON.stringify(observed));
+        const snapshot = observed.observation;
+        const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, viewIds: ['root'],
             toolIds: snapshot.tools.map(tool => tool.id), refs: [], closeViewIds: [] }] });
         if (adopted.status !== 'adopted') throw new Error(JSON.stringify(adopted));
-        try {
-            const result = await adopted.turn.invoke({ kind: 'tool', appId: app.appId, invocationId: 'set-' + value,
-                toolId: snapshot.tools[0]!.id, input: { value } });
-            if (result.status !== 'completed' || !result.result.success || typeof result.result.data?.threadId !== 'number')
-                throw new Error(JSON.stringify(result));
-            return result.result.data.threadId;
-        } finally { expect(adopted.turn.release()).toEqual([]); }
-    } finally { expect(snapshot.release()).toEqual([]); }
+        const result = await turn.invoke({ kind: 'tool', appId: app.appId, invocationId: 'set-' + value,
+            toolId: snapshot.tools[0]!.id, input: { value } });
+        if (result.status !== 'completed' || !result.result.success || typeof result.result.data?.threadId !== 'number')
+            throw new Error(JSON.stringify(result));
+        return result.result.data.threadId;
+    } finally { expect(turn.release()).toEqual([]); }
 }
 
 async function dispose(runtime: IKernel, folder: string): Promise<void> {

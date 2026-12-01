@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, it, vi } from 'vitest';
+import { inspectObservation, observeOne } from './__tests__/hosted-node-fixture.js';
 import { createRuntime } from '../facades/facades.js';
 import type { AppExecutionBackend, AppExecutionProjection, ExecutionViewType } from '../spi/runtime/execution-backend.js';
 
@@ -45,16 +46,14 @@ it.each(['command', 'custom'] as const)('%s restores static text from the same s
         desktop.registerApp({ installationId: 'seal', name: 'seal',
             ...(kind === 'command' ? { command: ['python3', '-u', raw, 'long-static'] } : { backend: 'custom' }) });
         const app = await desktop.openApp('seal');
-        const observed = await app.observe();
-        expect(observed).toMatchObject({ status: 'observed', snapshot: { views: [
+        const observed = await inspectObservation(desktop, app);
+        expect(observed).toMatchObject({ status: 'observed', observation: { views: [
             { id: 'guide', type: 'Guide', name: 'guide', viewInstanceId: 'm:1', static: true, canClose: false, toolIds: [] },
             { id: 'work', type: 'Workspace', name: 'Work', viewInstanceId: 'm:2', canClose: false },
         ] } });
         if (observed.status !== 'observed') throw new Error('Expected a complete sample.');
-        try {
-            expect(observed.snapshot.views[0].body === staticText).toBe(true);
-            expect(observed.snapshot.tools.map(tool => tool.name)).toEqual(['touch']);
-        } finally { expect(observed.snapshot.release()).toEqual([]); }
+        expect(observed.observation.views[0].body === staticText).toBe(true);
+        expect(observed.observation.tools.map(tool => tool.name)).toEqual(['touch']);
     } finally { expect((await runtime.beginClose().completion).resourcesReleased).toBe(true); }
 }, 15000);
 
@@ -80,7 +79,7 @@ it('rejects repeated declarations even when the first sealed table and body are 
         const desktop = await runtime.createDesktop();
         desktop.registerApp({ installationId: 'seal', name: 'seal', command: ['python3', '-u', raw, 'duplicate-declarations'] });
         const app = await desktop.openApp('seal');
-        expect(await app.observe()).toMatchObject({ status: 'rejected', issue: { code: 'APP_PROTOCOL_INVALID' } });
+        expect(await inspectObservation(desktop, app)).toMatchObject({ status: 'rejected', issue: { code: 'APP_PROTOCOL_INVALID' } });
     } finally { expect((await runtime.beginClose().completion).resourcesReleased).toBe(true); }
 });
 
@@ -95,22 +94,22 @@ it.each([
         const desktop = await runtime.createDesktop();
         desktop.registerApp({ installationId: 'seal', name: 'seal', command: ['python3', '-u', raw, mode], config: { folder } });
         const app = await desktop.openApp('seal');
-        const first = await app.observe();
+        const turn = desktop.beginTurn();
+        const first = await observeOne(turn, app);
         if (first.status !== 'observed') throw new Error(first.issue.message);
-        const { snapshot } = first;
-        const adopted = desktop.adoptTurn({ apps: [{
-            snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+        const snapshot = first.observation;
+        const adopted = turn.adopt({ apps: [{
+            appId: snapshot.appId, instanceId: snapshot.instanceId,
+            viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
             refs: [{ viewId: 'work', refId: 'text' }], closeViewIds: [],
         }] });
-        expect(snapshot.release()).toEqual([]);
         if (adopted.status !== 'adopted') throw new Error(adopted.issue.message);
-        const { turn } = adopted;
         const touch = (invocationId: string) => turn.invoke({ kind: 'tool', appId: app.appId,
             toolId: snapshot.tools[0]!.id, invocationId, input: {} });
         const receipt = await touch('write-once');
         expect(receipt).toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
         const preview = await app.preview();
-        const observed = await app.observe();
+        const observed = await inspectObservation(desktop, app);
         const issue = { code, path };
         expect(preview).toMatchObject({ status: 'rejected', issue });
         expect(observed).toMatchObject({ status: 'rejected', issue });
@@ -128,13 +127,11 @@ it.each([
             expect.objectContaining({ id: 'work', viewInstanceId: 'm:2' }),
         ]) });
         if (mode === 'tool-pressure') {
-            const recovered = await app.observe();
+            const recovered = await inspectObservation(desktop, app);
             if (recovered.status !== 'observed') throw new Error(recovered.issue.message);
-            try {
-                const view = recovered.snapshot.views.find(value => value.id === 'large');
-                expect(view?.viewInstanceId).toBe('m:3');
-                expect(view?.toolIds).toEqual([]);
-            } finally { expect(recovered.snapshot.release()).toEqual([]); }
+            const view = recovered.observation.views.find(value => value.id === 'large');
+            expect(view?.viewInstanceId).toBe('m:3');
+            expect(view?.toolIds).toEqual([]);
         }
         expect(turn.release()).toEqual([]);
     } finally {
@@ -171,12 +168,10 @@ it('guards a real Command line without treating quoted punctuation or escaped qu
         const desktop = await runtime.createDesktop();
         desktop.registerApp({ installationId: 'seal', name: 'seal', command: ['python3', '-u', raw, 'parser-quoted'] });
         const app = await desktop.openApp('seal');
-        const observed = await app.observe();
+        const observed = await inspectObservation(desktop, app);
         if (observed.status !== 'observed') throw new Error(observed.issue.message);
-        try {
-            const body = '['.repeat(170) + ('\\' + '"[,]{:}雪🙂').repeat(180_000) + '\\';
-            expect(observed.snapshot.views.find(view => view.id === 'work')?.body === body).toBe(true);
-        } finally { expect(observed.snapshot.release()).toEqual([]); }
+        const body = '['.repeat(170) + ('\\' + '"[,]{:}雪🙂').repeat(180_000) + '\\';
+        expect(observed.observation.views.find(view => view.id === 'work')?.body === body).toBe(true);
     } finally { expect((await runtime.beginClose().completion).resourcesReleased).toBe(true); }
 }, 15000);
 

@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import type { AppSnapshot, Invocation } from '@aotui/core';
+import type { AppObservation, Invocation } from '@aotui/core';
+import { inspectObservation, observeOne } from '../e2e-test/__tests__/hosted-node-fixture.js';
 import { createRuntime } from '../facades/facades.js';
 import type { CloseHandle } from '../spi/runtime/close.interface.js';
 import type { IDesktop, RunningApp } from '../spi/runtime/kernel.interface.js';
@@ -78,21 +79,23 @@ function register(desktop: IDesktop, installationId = 'isolated') {
     return installationId;
 }
 
-function choose(snapshot: AppSnapshot) {
-    return { snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+function choose(snapshot: AppObservation) {
+    return { appId: snapshot.appId, instanceId: snapshot.instanceId,
+        viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
         refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [] };
 }
 
 async function observe(desktop: IDesktop, app: RunningApp) {
-    const result = await app.observe();
-    if (result.status !== 'observed') throw new Error(JSON.stringify(result));
-    const { snapshot } = result;
+    const turn = desktop.beginTurn();
     try {
-        const adopted = desktop.adoptTurn({ apps: [choose(snapshot)] });
+        const result = await observeOne(turn, app);
+        if (result.status !== 'observed') throw new Error(JSON.stringify(result));
+        const snapshot = result.observation;
+        const adopted = turn.adopt({ apps: [choose(snapshot)] });
         if (adopted.status !== 'adopted') throw new Error(JSON.stringify(adopted));
-        return { turn: adopted.turn, snapshot };
+        return { turn, snapshot };
     } finally {
-        expect(snapshot.release()).toEqual([]);
+        if (!turn.isCurrent) expect(turn.release()).toEqual([]);
     }
 }
 
@@ -177,7 +180,7 @@ it.each([false, true])('keeps a dispatched operation and capacity occupied until
         expect(receipt).toMatchObject({ admitted: true, status: tail ? 'completed' : 'unknown', invocationId: request.invocationId });
         expect(await desktop.readReceipt({ appId: app.appId, instanceId: app.instanceId, invocationId: request.invocationId })).toEqual(receipt);
         expect(await desktop.readReceipt({ appId: app.appId, instanceId: 'wrong', invocationId: request.invocationId })).toMatchObject({ status: 'unavailable' });
-        expect(await app.observe()).toMatchObject({ status: 'rejected' });
+        expect(await inspectObservation(desktop, app)).toMatchObject({ status: 'rejected' });
         expect(run.messages.filter(message => message.kind === 'invoke')).toHaveLength(1);
         const secondInstallation = register(desktop, 'next');
         await expect(desktop.openApp(secondInstallation)).rejects.toMatchObject({ code: 'INSTALL_FAILED',

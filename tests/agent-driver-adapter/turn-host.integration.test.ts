@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { AgentDriverV2Config, MessageWithTimestamp, ToolResult } from '@aotui/agent-driver-v2';
 import type { AppInteractionPolicy, AppPolicyTarget } from '@aotui/runtime';
 import { completed, fileDesktop, fileRef, filesApp, filesPreview, operations } from '../fixtures/phase-five-files.js';
-import { fixtureProvider, journal, modelCall, watchUntil } from '../fixtures/batch-two-support.mjs';
+import { fixtureProvider, inspectObservation, journal, modelCall, watchUntil } from '../fixtures/batch-two-support.mjs';
 
 const projectFiles: AppInteractionPolicy['project'] = ({ source }) => ({
     refs: Object.values(source.refs).map(({ id, ownerViewId }) => ({ refId: id, viewId: ownerViewId })),
@@ -135,7 +135,7 @@ it('surfaces the once-only write and failed View separately, then clears the act
         const written = await current.invoke(operations.edit, 'original-write', input);
         expect(written).toMatchObject({ ...completed, result: { success: true, data: { saved: true, projection: 'SNAPSHOT_INVALID' } } });
         await watchUntil(() => f.desktop.listApps()[0]?.issue?.code === 'SNAPSHOT_INVALID');
-        expect(await running.observe()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
+        expect(await inspectObservation(f.desktop, running)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
         expect(await running.preview()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
         expect(await current.invoke(operations.edit, 'original-write', input)).toEqual(written);
         expect(await journal(f.folder, 'edits')).toEqual([{ name: 'a.txt', text: 'Once only' }]);

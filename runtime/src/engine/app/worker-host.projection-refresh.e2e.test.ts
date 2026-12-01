@@ -1,11 +1,12 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { AppSnapshot, JsonObject, Turn } from '@aotui/core';
+import type { AppObservation, JsonObject, Turn } from '@aotui/core';
 import { createTurnCoordinator } from '@aotui/core/host';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import type { AppExecutionEvent, AppExecutionRequest } from '../../spi/runtime/execution-backend.js';
 import { createAppId, createDesktopId } from '../../spi/core/id-factory.js';
 import { authorSdk, executionHostFixture } from './__tests__/execution-host-fixture.js';
+import { inspectObservation, observeOne, selection } from '../../e2e-test/__tests__/hosted-node-fixture.js';
 
 let fixture: Awaited<ReturnType<typeof executionHostFixture>>;
 beforeAll(async () => { fixture = await executionHostFixture(); });
@@ -140,22 +141,27 @@ async function openFixture(initialEmpty = false, contextPressure = false, toolPr
     await host.start();
     return {
         log, host, events, requests,
-        async sample() {
-            const result = await desktop.observe(host.interaction);
-            if (result.status === 'rejected') throw Error(JSON.stringify(result.issue));
-            return result.snapshot;
+        async prepare() {
+            const turn = desktop.beginTurn();
+            const observed = await observeOne(turn, host.interaction);
+            if (observed.status === 'rejected') {
+                turn.release();
+                throw Error(JSON.stringify(observed.issue));
+            }
+            return { turn, snapshot: observed.observation };
         },
-        adopt(snapshot: AppSnapshot) {
-            const result = desktop.adoptTurn({ apps: [{ snapshot,
-                viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
-                refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })),
-                closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id),
-            }] });
+        adopt(candidate: { turn: Turn; snapshot: AppObservation }) {
+            const result = candidate.turn.adopt({ apps: [selection(candidate.snapshot)] });
             if (result.status === 'rejected') throw Error(result.issue.message);
-            expect(snapshot.release()).toEqual([]);
-            return result.turn;
+            expect(result.cleanupIssues).toEqual([]);
+            return candidate.turn;
         },
-        observe: () => desktop.observe(host.interaction),
+        async sample() {
+            const observed = await inspectObservation(desktop, host.interaction);
+            if (observed.status === 'rejected') throw Error(JSON.stringify(observed.issue));
+            return observed.observation;
+        },
+        observe: () => inspectObservation(desktop, host.interaction),
         async finish() {
             desktop.close();
             expect(await host.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
@@ -163,7 +169,7 @@ async function openFixture(initialEmpty = false, contextPressure = false, toolPr
     };
 }
 
-function invoke(turn: Turn, snapshot: AppSnapshot, name: string, invocationId = name, input: JsonObject = {}) {
+function invoke(turn: Turn, snapshot: AppObservation, name: string, invocationId = name, input: JsonObject = {}) {
     const tool = snapshot.tools.find(value => value.name === name);
     if (!tool) throw Error('Expected tool ' + name);
     return turn.invoke({ kind: 'tool', appId, toolId: tool.id, invocationId, input });
@@ -172,14 +178,15 @@ function invoke(turn: Turn, snapshot: AppSnapshot, name: string, invocationId = 
 it('keeps the original execution version even when the visible bytes are identical', async () => {
     const run = await openFixture();
     try {
-        const first = await run.sample();
-        const turn = run.adopt(first);
+        const original = await run.prepare(), first = original.snapshot, turn = run.adopt(original);
         expect(await invoke(turn, first, 'vary_context')).toMatchObject({ status: 'completed', result: { success: true } });
-        const second = await run.sample();
+        const updated = await run.prepare(), second = updated.snapshot;
         expect(second.views).toEqual(first.views);
-        expect(second.id).not.toBe(first.id);
+        expect(updated.turn).not.toBe(turn);
+        expect(second).not.toHaveProperty('id');
+        expect(second).not.toHaveProperty('release');
         expect(await invoke(turn, first, 'read')).toMatchObject({ status: 'completed', result: { data: { version: 1 } } });
-        const next = run.adopt(second);
+        const next = run.adopt(updated);
         expect(await invoke(next, second, 'read', 'second-read')).toMatchObject({ status: 'completed', result: { data: { version: 2 } } });
     } finally { await run.finish(); }
 });
@@ -187,7 +194,7 @@ it('keeps the original execution version even when the visible bytes are identic
 it('reports an atomic projection failure after one real write, allowing repair and replay', async () => {
     const run = await openFixture();
     try {
-        const first = await run.sample(), turn = run.adopt(first);
+        const original = await run.prepare(), first = original.snapshot, turn = run.adopt(original);
         const written = await invoke(turn, first, 'write');
         expect(written).toMatchObject({ status: 'completed', result: { success: true, data: { saved: 1, issue: 'SNAPSHOT_INVALID' } } });
         expect(await run.host.preview()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
@@ -198,8 +205,7 @@ it('reports an atomic projection failure after one real write, allowing repair a
         expect(await invoke(turn, first, 'repair')).toMatchObject({ status: 'completed', result: { success: true } });
         expect(await readFile(run.log, 'utf8')).toBe('1');
         const repaired = await run.sample();
-        try { expect(repaired.views.find(view => view.id === 'file')?.viewInstanceId).toBe(first.views.find(view => view.id === 'file')?.viewInstanceId); }
-        finally { repaired.release(); }
+        expect(repaired.views.find(view => view.id === 'file')?.viewInstanceId).toBe(first.views.find(view => view.id === 'file')?.viewInstanceId);
     } finally { await run.finish(); }
 });
 
@@ -209,7 +215,7 @@ it.each([
 ] as const)('keeps a real Worker %s Context fault out of public diagnostics and preserves the write', async (kind, code) => {
     const run = await openFixture(false, kind === 'private-capacity');
     try {
-        const first = await run.sample(), turn = run.adopt(first);
+        const original = await run.prepare(), first = original.snapshot, turn = run.adopt(original);
         const receipt = await invoke(turn, first, 'write', 'context-write', { kind });
         expect(receipt).toMatchObject({ status: 'completed', admitted: true, result: { success: true, data: { saved: 1 } } });
         if (kind === 'private-capacity') expect(receipt).not.toHaveProperty('result.data.issue');
@@ -232,15 +238,14 @@ it.each([
         expect(await readFile(run.log, 'utf8')).toBe('1');
         expect(await invoke(turn, first, 'repair')).toMatchObject({ status: 'completed', result: { success: true } });
         const repaired = await run.sample();
-        try { expect(repaired.views.find(view => view.id === 'file')?.viewInstanceId).toBe(first.views.find(view => view.id === 'file')?.viewInstanceId); }
-        finally { repaired.release(); }
+        expect(repaired.views.find(view => view.id === 'file')?.viewInstanceId).toBe(first.views.find(view => view.id === 'file')?.viewInstanceId);
     } finally { await run.finish(); }
 }, 15000);
 
 it('guards derived Tool relationships on a real Worker without replacing the adopted Turn', async () => {
     const run = await openFixture(false, false, true);
     try {
-        const first = await run.sample(), turn = run.adopt(first);
+        const original = await run.prepare(), first = original.snapshot, turn = run.adopt(original);
         const write = () => invoke(turn, first, 'write', 'tool-pressure-write', { kind: 'tool-product' });
         const receipt = await write();
         expect(receipt).toMatchObject({ admitted: true, status: 'completed',
@@ -253,24 +258,22 @@ it('guards derived Tool relationships on a real Worker without replacing the ado
         expect(await readFile(run.log, 'utf8')).toBe('1');
         expect(await invoke(turn, first, 'repair')).toMatchObject({ status: 'completed', result: { success: true } });
         const repaired = await run.sample();
-        try {
-            const page = repaired.views.find(view => view.type === 'Product');
-            expect(page).toMatchObject({ id: 'Product_3', viewInstanceId: 'm:3' });
-            expect(page?.toolIds).toHaveLength(1500);
-        } finally { expect(repaired.release()).toEqual([]); }
+        const page = repaired.views.find(view => view.type === 'Product');
+        expect(page).toMatchObject({ id: 'Product_3', viewInstanceId: 'm:3' });
+        expect(page?.toolIds).toHaveLength(1500);
     } finally { await run.finish(); }
 }, 15000);
 
 it('delivers changed Ref values with the same body and retains original public values after their page closes', async () => {
     const run = await openFixture();
     try {
-        const first = await run.sample(), turn = run.adopt(first);
+        const original = await run.prepare(), first = original.snapshot, turn = run.adopt(original);
         const address = '$ref.files.file.text';
         expect(await invoke(turn, first, 'vary_ref')).toMatchObject({ status: 'completed', result: { success: true } });
-        const second = await run.sample();
+        const updated = await run.prepare(), second = updated.snapshot;
         expect(second.views).toEqual(first.views);
         expect(turn.inspectRef(address, 'value')).toEqual({ status: 'ready', value: 'first' });
-        const next = run.adopt(second);
+        const next = run.adopt(updated);
         expect(next.inspectRef(address, 'value')).toEqual({ status: 'ready', value: 'updated' });
         expect(await next.invoke({ kind: 'closeView', appId, invocationId: 'close-one', viewId: 'file' }))
             .toMatchObject({ status: 'completed', result: { data: { version: 1 } } });
@@ -283,12 +286,12 @@ it('uses the same Pull for preview and formal observation and discards 100 Runti
     const run = await openFixture();
     try {
         expect(await run.host.preview()).toMatchObject({ status: 'previewed' });
-        for (let index = 0; index < 100; index++) expect((await run.sample()).release()).toEqual([]);
+        for (let index = 0; index < 100; index++) expect(await run.observe()).toMatchObject({ status: 'observed' });
         const observes = run.requests.filter(request => request.kind === 'observe');
         expect(observes).toHaveLength(101);
         expect(observes.every(request => Object.keys(request).sort().join(',') === 'id,kind')).toBe(true);
         expect(run.requests.every(request => ['initialize', 'open', 'observe'].includes(request.kind))).toBe(true);
-        const first = await run.sample(), turn = run.adopt(first);
+        const original = await run.prepare(), first = original.snapshot, turn = run.adopt(original);
         expect(await invoke(turn, first, 'attention')).toMatchObject({ status: 'completed' });
         expect(run.events).toContainEqual(expect.objectContaining({ kind: 'update', reason: 'attention_requested' }));
         expect(run.events.filter(event => event.kind === 'update').every(event => !('frame' in event))).toBe(true);
@@ -298,7 +301,7 @@ it('uses the same Pull for preview and formal observation and discards 100 Runti
 it('rejects reentrant, non-JSON and oversized commits before delivering a replacement frame', async () => {
     const run = await openFixture();
     try {
-        const first = await run.sample(), turn = run.adopt(first);
+        const original = await run.prepare(), first = original.snapshot, turn = run.adopt(original);
         for (const [kind, code] of [
             ['getter', 'SNAPSHOT_SERIALIZATION_ERROR'], ['reentrant', 'SNAPSHOT_INVALID'],
             ['ref-getter', 'SNAPSHOT_SERIALIZATION_ERROR'], ['ref-oversize', 'SNAPSHOT_CAPACITY'],
@@ -319,26 +322,23 @@ it('rejects reentrant, non-JSON and oversized commits before delivering a replac
 it('samples view and tool changes independently, including a complete empty frame', async () => {
     const run = await openFixture();
     try {
-        const first = await run.sample(), turn = run.adopt(first);
+        const original = await run.prepare(), first = original.snapshot, turn = run.adopt(original);
         expect(await invoke(turn, first, 'reshape', 'expand-body', { kind: 'body' })).toMatchObject({ status: 'completed', result: { success: true } });
         const expanded = await run.sample();
-        try {
-            expect(expanded.views.find(view => view.id === 'file')?.body).toBe('Expanded file');
-            expect(expanded.refs).toEqual(first.refs);
-            expect(expanded.tools).toEqual(first.tools);
-        } finally { expanded.release(); }
+        expect(expanded.views.find(view => view.id === 'file')?.body).toBe('Expanded file');
+        expect(expanded.refs).toEqual(first.refs);
+        expect(expanded.tools).toEqual(first.tools);
+
         expect(await invoke(turn, first, 'reshape', 'disable-read', { kind: 'disable' })).toMatchObject({ status: 'completed', result: { success: true } });
         const disabled = await run.sample();
-        try {
-            expect(disabled.views.find(view => view.id === 'file')?.body).toBe('Expanded file');
-            expect(disabled.refs).toEqual(first.refs);
-            expect(disabled.tools.find(tool => tool.name === 'read')).toBeUndefined();
-        } finally { disabled.release(); }
+        expect(disabled.views.find(view => view.id === 'file')?.body).toBe('Expanded file');
+        expect(disabled.refs).toEqual(first.refs);
+        expect(disabled.tools.find(tool => tool.name === 'read')).toBeUndefined();
+
         expect(await invoke(turn, first, 'read')).toMatchObject({ status: 'completed', result: { data: { version: 1 } } });
         expect(await invoke(turn, first, 'reshape', 'publish-empty', { kind: 'empty' })).toMatchObject({ status: 'completed', result: { success: true } });
         const empty = await run.sample();
-        try { expect(empty).toMatchObject({ views: [], refs: [], tools: [] }); }
-        finally { empty.release(); }
+        expect(empty).toMatchObject({ views: [], refs: [], tools: [] });
     } finally { await run.finish(); }
 });
 
@@ -347,15 +347,14 @@ it('opens a healthy App that publishes an empty first frame', async () => {
     try {
         expect(await run.host.preview()).toMatchObject({ status: 'previewed', views: [] });
         const sample = await run.sample();
-        try { expect(sample).toMatchObject({ views: [], refs: [], tools: [] }); }
-        finally { sample.release(); }
+        expect(sample).toMatchObject({ views: [], refs: [], tools: [] });
     } finally { await run.finish(); }
 });
 
 it('passes an actual 6000-item Ref through the Node backend without a field-count quota', async () => {
     const run = await openFixture();
     try {
-        const sample = await run.sample(), turn = run.adopt(sample);
+        const original = await run.prepare(), sample = original.snapshot, turn = run.adopt(original);
         expect(await invoke(turn, sample, 'count', 'count-values', { bulk: '$ref.files.file.bulk' })).toMatchObject({
             status: 'completed', result: { success: true, data: { count: 6000 } },
         });

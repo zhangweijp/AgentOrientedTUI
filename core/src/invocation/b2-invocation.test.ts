@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { createHostedAppInteraction, createSnapshotCore, createTurnCoordinator,
     type ExecutionFact, type InvocationContext, type AppInteractionPolicy } from '../host.js';
 import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator } from '../producer.js';
-import type { AppSnapshot, Invocation } from '../index.js';
+import type { AppObservation, Invocation } from '../index.js';
 
 function deferred<T = void>() {
     let resolve!: (value: T) => void;
@@ -59,17 +59,20 @@ function fixture(instanceId = 'run') {
         },
     });
     async function observe() {
-        const result = await turns.observe(interaction);
+        const turn = turns.beginTurn();
+        const result = await turn.observe([interaction]);
         if (result.status === 'rejected') throw Error(result.issue.message);
-        const snapshot = result.snapshot;
-        const adopted = turns.adoptTurn({ apps: [{ snapshot, viewIds: snapshot.views.map(view => view.id),
+        const app = result.apps[0]!;
+        if (app.status === 'rejected') throw Error(app.issue.message);
+        const snapshot = app.observation;
+        const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, viewIds: snapshot.views.map(view => view.id),
             toolIds: snapshot.tools.map(tool => tool.id), closeViewIds: snapshot.views.map(view => view.id), refs: [] }] });
         if (adopted.status === 'rejected') throw Error(adopted.issue.message);
-        return { turn: adopted.turn, snapshot };
+        return { turn, snapshot };
     }
-    const request = (snapshot: AppSnapshot, invocationId: string): Invocation =>
+    const request = (snapshot: AppObservation, invocationId: string): Invocation =>
         ({ kind: 'tool', appId: snapshot.appId, invocationId, toolId: snapshot.tools[0]!.id, input: {} });
-    const close = (snapshot: AppSnapshot, invocationId: string): Invocation =>
+    const close = (snapshot: AppObservation, invocationId: string): Invocation =>
         ({ kind: 'closeView', appId: snapshot.appId, invocationId, viewId: snapshot.views[0]!.id });
     async function dispose() {
         turns.close();

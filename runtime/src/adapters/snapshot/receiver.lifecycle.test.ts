@@ -33,22 +33,27 @@ it('keeps Runtime receipt time monotonic when the wall clock moves backwards', a
     expect(() => receiver.interaction(policy, sample, true, () => {})).toThrow('already owns an interaction source');
     const coordinator = createTurnCoordinator();
     try {
-        const observed = await coordinator.observe(interaction);
+        const turn = coordinator.beginTurn();
+        const observed = await turn.observe([interaction]);
         if (observed.status === 'rejected') throw Error(observed.issue.message);
-        const { snapshot } = observed;
-        const adopted = coordinator.adoptTurn({ apps: [{ snapshot, viewIds: ['page'],
+        const first = observed.apps[0]!;
+        if (first.status === 'rejected') throw Error(first.issue.message);
+        const snapshot = first.observation;
+        const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, viewIds: ['page'],
             toolIds: [snapshot.tools[0].id], closeViewIds: [], refs: [] }] });
         if (adopted.status === 'rejected') throw Error(adopted.issue.message);
         const request = { kind: 'tool' as const, appId, toolId: snapshot.tools[0].id, input: {} };
-        expect(await adopted.turn.invoke({ ...request, invocationId: 'first' })).toMatchObject({ status: 'completed' });
+        expect(await turn.invoke({ ...request, invocationId: 'first' })).toMatchObject({ status: 'completed' });
         const clock = vi.spyOn(Date, 'now').mockReturnValue(0);
         try {
-            expect(await adopted.turn.invoke({ ...request, invocationId: 'second' })).toMatchObject({ status: 'completed' });
+            expect(await turn.invoke({ ...request, invocationId: 'second' })).toMatchObject({ status: 'completed' });
             expect(await interaction.readReceipt('first')).toMatchObject({ status: 'completed' });
         } finally { clock.mockRestore(); }
         receiver.stop();
-        expect(await coordinator.observe(interaction)).toMatchObject({ status: 'rejected' });
-        expect(await adopted.turn.invoke({ ...request, invocationId: 'after-stop' })).toMatchObject({ status: 'rejected' });
+        const probe = coordinator.beginTurn();
+        expect(await probe.observe([interaction])).toMatchObject({ status: 'observed', apps: [{ status: 'rejected' }] });
+        expect(probe.release()).toEqual([]);
+        expect(await turn.invoke({ ...request, invocationId: 'after-stop' })).toMatchObject({ status: 'rejected' });
     } finally {
         coordinator.close();
         interaction.close();

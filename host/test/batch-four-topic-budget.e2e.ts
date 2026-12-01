@@ -143,7 +143,8 @@ async function exercise(label: string, sessionId: string, run: RunTurn) {
     const write = label + '-write-b';
     const { request: both, saved } = await run(label + ' write', [edit(write, b.id, editedB)]);
     assert.ok(page(both, a.id).includes(originalA));
-    assert.match(page(both, b.id), /B-INITIAL[\s\S]*Available references/);
+    assert.match(page(both, b.id), /B-INITIAL[\s\S]*\[Current text\]\(text\)/);
+    assert.doesNotMatch(page(both, b.id), /Available references/);
     const written = output(saved, write);
     assert.deepEqual(written.result, { success: true });
     const budget = written.window_budget;
@@ -157,10 +158,10 @@ async function exercise(label: string, sessionId: string, run: RunTurn) {
         modelCall(hiddenRef, 'system-inspect_ref', { address: ref(b.id), mode: 'schema' }),
         modelCall(label + '-fold-a', 'system-collapse_view', { app_id: appId, view_id: a.id, note: A_NOTE }),
     ]);
-    assert.ok(page(hinted, a.id).includes('Available references') && page(hinted, a.id).includes(ref(a.id)));
+    assert.match(page(hinted, a.id), /\[Current text\]\(text\)/);
     const hint = page(hinted, b.id);
     assert.match(hint, /body does not fit/);
-    assert.doesNotMatch(hint, /B-LATEST|Available references/);
+    assert.doesNotMatch(hint, /B-LATEST|Available references|\[Current text\]\(text\)/);
     assert.ok(!hint.includes(ref(b.id)));
     const tools = hinted.body.tools.map((tool: { function: { name: string; parameters: { required: string[] } } }) => tool.function);
     const edits = tools.filter((tool: { name: string }) => tool.name === editTool);
@@ -176,8 +177,8 @@ async function exercise(label: string, sessionId: string, run: RunTurn) {
 
     const { request: restored } = await run(label + ' restored');
     assert.match(page(restored, a.id), /Check A &lt;later&gt; &amp;/);
-    assert.match(page(restored, b.id), /B-LATEST[\s\S]*Available references/);
-    assert.ok(page(restored, b.id).includes(ref(b.id)));
+    assert.match(page(restored, b.id), /B-LATEST[\s\S]*\[Current text\]\(text\)/);
+    assert.doesNotMatch(page(restored, b.id), /Available references/);
     const authorized = authorizedEdits.get(sessionId);
     assert.equal(authorized?.length, 1);
     const [editAuthorization] = authorized;

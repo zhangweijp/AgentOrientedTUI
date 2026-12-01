@@ -47,13 +47,32 @@ export default createApp({app_name:'b2receipt',initialize(app) {
 `);
         const desktop=await runtime.createDesktop();
         desktop.registerApp({installationId:'b2receipt',name:'b2receipt',modulePath:appPath});
-        const app=await desktop.openApp('b2receipt');
+        let unblock!: () => void, projectionEntered!: () => void, blockNextProjection = true;
+        const gate = new Promise<void>(resolve => { unblock = resolve; });
+        const enteredProjection = new Promise<void>(resolve => { projectionEntered = resolve; });
+        const app=await desktop.openApp('b2receipt', { policy: {
+            async project({source}) {
+                if (blockNextProjection) { blockNextProjection = false; projectionEntered(); await gate; }
+                return { toolIds: Object.keys(source.tools), refs: [], closeViewIds: source.views.filter(view => view.canClose).map(view => view.id) };
+            }, authorize: () => true, canReadReceipt: () => true,
+        } });
         const pending=new PendingAppReceipts();
         const remembered:{locator:PendingAppReceipt;result:Readonly<ToolResult>;subcallId?:string}[]=[];
         source=new SemanticAOTUIDrivenSource(desktop,{onReceiptPending(locator,result,subcallId){
             remembered.push({locator,result,subcallId});pending.remember(locator,result,subcallId);
         }});
-        const ctx=await source.getContext();await ctx.adopt!();
+        const preparation = new AbortController();
+        const abandoned = source.getContext(undefined, preparation.signal);
+        let ctx;
+        try {
+            await Promise.race([enteredProjection, abandoned.then(() => { throw new Error('Expected a pending observation.'); })]);
+            preparation.abort();
+            // Before the old Policy callback is allowed to return, the original
+            // Preparing slot is gone and a new request can observe and adopt.
+            ctx = await source.getContext();
+            await ctx.adopt!();
+        } finally { unblock(); }
+        expect(await abandoned).toEqual({ messages: [], tools: {} });
         const name=Object.keys(ctx.tools).find(n=>!n.startsWith('system-')&&n!=='run_code');
         if(!name)throw Error('Missing actual Tool');
         const session={desktop,isCurrent:()=>true,isAppEnabled:()=>true};

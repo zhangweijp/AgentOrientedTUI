@@ -344,15 +344,17 @@ describe('exportSchema', () => {
   );
 });
 
-it('checks Ref IDs at declaration and uses the converted value Schema for marker type and publication', () => {
-  const person = standard({ type: 'object', properties: { 'display.name': { type: 'string' } }, required: ['display.name'] });
+it('checks Ref IDs and preserves the declared Schema while formatting simple local markers', () => {
+  const targets: string[] = [];
+  const person = standard({ type: 'object', properties: { 'display.name': { type: 'string' } }, required: ['display.name'] }, targets);
   const payload = { 'display.name': '小梅' };
   const options = { scope: 'protected', schema: person } as const;
   for (const id of ['2fa', 'items[0]', 'items.name', '$note', '名字']) {
     expect(() => ref(id, payload, options)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref ' + id }));
   }
   const published = ref('_person2', payload, options);
-  expect(formatRef('小梅', published)).toBe('[小梅](protected _person2: object)');
+  expect(formatRef('小梅', { ...published, schema: person })).toBe('[小梅](_person2)');
+  expect(targets).toEqual(['draft-2020-12']);
   const captured = readFrameRef('list', published, 0);
   expect(captured).toMatchObject({
     id: '_person2', value: payload, valueSchema: { type: 'object', properties: { 'display.name': { type: 'string' } } },
@@ -360,14 +362,15 @@ it('checks Ref IDs at declaration and uses the converted value Schema for marker
   expect(captured).not.toHaveProperty('refType');
   const list = arrayRef('people', [payload], { scope: 'protected', itemType: 'Person',
     schema: standard({ type: 'array', items: { type: 'object' } }) });
-  expect(formatRef('People', list)).toBe('[People](protected people: array)');
+  expect(formatRef('People', list)).toBe('[People](people)');
   expect(readFrameRef('list', list, 0)).toMatchObject({ itemType: 'Person' });
   const typedRoot = ref('people', [payload], { ...list, refType: 'People' });
-  expect(formatRef('Team', typedRoot)).toBe('[Team](protected people: People)');
+  expect(formatRef('Team', typedRoot)).toBe('[Team](people)');
   expect(formatRef('小梅', typedRoot, 0)).toBe('[小梅](people[0])');
   expect(readFrameRef('list', typedRoot, 0)).toMatchObject({ refType: 'People', itemType: 'Person' });
   expect(() => readFrameRef('list', ref('person', payload, { ...options, itemType: 'Person' }), 0))
     .toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref list.person.itemType' }));
   expect(formatRef('小梅', list, 0)).toBe('[小梅](people[0])');
+  expect(formatRef('First [note]\nNext', list, 0)).toBe('[First \\[note\\]&#10;Next](people[0])');
   expect(() => formatRef('Missing', list, 1)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID' }));
 });

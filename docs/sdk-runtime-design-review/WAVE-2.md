@@ -1,6 +1,6 @@
 # Wave 2 · Host 生命周期与呈现：并行研发任务书与独立验收
 
-> 状态：Wave 1 已验收并独立提交；Wave 2 待 Gemini 并行开发。实际起点 97f8699e5，源设计基线 9f4826660，Wave 1 验收见 [WAVE-1-CR.md](WAVE-1-CR.md)。本文件为执行安排，不是第 11 项设计议题。目标合同以 [INDEX.md](INDEX.md)、[IMPLEMENTATION.md](IMPLEMENTATION.md) 及相应分类决策为准。
+> 状态：Wave 2 已通过负责人独立阶段验收，详见 [WAVE-2-CR.md](WAVE-2-CR.md)；下文保留原任务书和门禁合同。Wave 1 已验收并独立提交。实际起点 97f8699e5，源设计基线 9f4826660，Wave 1 验收见 [WAVE-1-CR.md](WAVE-1-CR.md)。本文件为执行安排，不是第 11 项设计议题。目标合同以 [INDEX.md](INDEX.md)、[IMPLEMENTATION.md](IMPLEMENTATION.md) 及相应分类决策为准。
 
 ## 1. 本波目标与边界
 

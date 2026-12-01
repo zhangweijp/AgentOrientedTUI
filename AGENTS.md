@@ -29,7 +29,7 @@
 - App 负责开页和关页。每次 Commit 包含全部打开的页面。Host 保存折叠状态与备注，并可按预算省略正文或使用提示。折叠和展开影响下一次采用。只有本轮选中的正文页可获得相应的业务调用与 Ref 资格，关闭资格可独立选择。Host 按 App 实例与页面打开身份保存备注。
 - Projection 是应用当前状态的投影。由 AOTUI 产出的 Messages 既表达外部事实，也是 Agent 对这些事实的记忆；Agent 只能通过应用提供的有限操作改变这部分记忆。App 更新业务状态，框架再投影已提交的 View、Ref 和工具能力；不提供对任意对话或其他来源记忆的 CRUD。
 - 同一逻辑 View 在当前投影中只保留最新有效快照。用户对话、操作收据和审计历史有各自用途，不因此删除。
-- View 元数据与正文分开，由唯一呈现边界包装并正确转义。合法 Markdown 原文保持不变；不可表示的 XML 字符在实际呈现字段定位并拒绝原计划，不改 Core 业务 JSON。正文不自行携带框架外壳，不用正则猜测或拆除 `<view>`。
+- View 元数据与正文分开。呈现边界包装并转义 XML，不可表示的自由文本字符显示为 `\u{001b}` 等可见形式。合法 Markdown 字面量保留，原业务 JSON 直接用于 Ref 与执行。非法路由身份仍须拒绝。作者只发布正文，正文中的 `<view>` 字面量按普通文本呈现。
 - 应用只管理自己的投影；不能改写用户指令或其他来源的上下文。
 
 ### ViewType、页面实例与 Tool
@@ -51,6 +51,7 @@
 - Ref 表达当前观察中可选择的只读 JSON 值；ArrayRef 支持整数组及其元素。它们是数据引用，不是独立工具类别，也不是永久业务身份。
 - 对已通过 Ref 呈现的业务对象，模型无需再抄写 `plan_id`、`phase_id`、`task_id` 等内部 ID。ID 可以留在 App 状态或 Ref payload 中，由 handler 使用。
 - 页面正文可使用局部标记，例如 `[设计](completed_phases[0])`。调用时提供完整 Ref 地址，带点号的键写成 `["display.name"]`。Native Tool、Console（`run_code`）和 `system-inspect_ref` 统一使用 `"$ref.<app_id>.<view_id>.<ref_id>[...path]"`。`"$HOME"`、`"$100"`、`"$.user.name"`、普通对象 `{"$ref": "#/defs/User"}` 和正文中间的地址按原文接收。完整业务参数或直接数组元素的字面值如果以一个或多个 `$` 紧跟 `ref.` 开头，就在前面再加一个 `$`。字面量 `$ref.x` 发送为 `$$ref.x`，字面量 `$$ref.x` 发送为 `$$$ref.x`。
+- 正文用 `[标签](id)` 或 `[标签](id[index])` 表达选择，App 与页面身份取自原 View 元数据。框架以实际选取及原授予决定访问范围，保留作者正文。
 - 点号路径使用 ASCII 标识符，中文等其他键用 JSON 方括号表示，例如 `["标题"]`。地址和解码后的键须为良构 Unicode。模型侧以字符串和说明呈现地址，Core 统一解析地址、校验可见范围、名义类型与解析后的业务值。[Ref 地址规范](core/REF-ADDRESS.md)
 - 顶层 `view_id` 选择执行页面，Ref 地址选择来源页及其 JSON 路径。`private` 限发布它的 View 实例使用，`protected` 限同一 App 实例使用，`public` 可以跨 App 使用。Runtime 根据本轮来源、声明范围及 Host 对接收挂载的许可判断能否传值。路径选择数据。
 - 普通参数接受字面值或获准路径上的兼容 JSON 值。显式 `refParam` 要求真实的已发布整项或有标签的 ArrayRef 元素。Ref 发布必须声明 Schema 并校验值。本轮可见的 Ref 可查看完整声明结构，只有可见的 `public` Ref 可由 Agent 直接读值。
@@ -60,8 +61,8 @@
 ### Snapshot、Turn、调用与收据
 
 - App 端同步捕获完整 Frame 并原子提交。Context 是复制并深冻结的 JSON，用于同次 `enabled`、`execute` 和 `onClose`。App 通过实例闭包使用活服务，并在执行时复核权限和业务版本。失败提交明确报告投影故障，由下一次完整提交恢复。
-- `observe()` 取得同源正文、Ref、工具元数据及执行绑定。每份 `AppSnapshot` 有独立的不透明采样 ID，Producer 持有同次执行表。`preview()` 只返回页面预览。并行采样时，调用方须收齐实际结果并释放每个成功返回的样本。
-- Host 按最终请求选择正文页、Tool、Ref 和独立关闭资格。`adoptTurn` 要求显式的 `viewIds`、`toolIds`、`refs` 和 `closeViewIds`。成功时一次性转移样本持有并替换 Desktop 的原 Turn，失败保留原 Turn 和原样本；调用方在 `finally` 释放实际返回的样本。已转交后的 `snapshot.release()` 幂等。Native、Console 和直接调用共享同一份采用选择。
+- `desktop.beginTurn()` 同步创建一个 Preparing Turn。一次 `turn.observe(apps)` 结算各原实例的观察结果，提供同源的只读正文、Ref 与工具元数据。Runtime 持有原数据和执行依据。`preview()` 为纯预览。
+- Host 按最终请求和原实例选择 `viewIds`、`toolIds`、`refs`、`closeViewIds`。标准呈现的选择绑定原 Turn。`turn.adopt` 把同一 Turn 转为 Active，并原子替换上一次 Active。纯选择失败保留原准备和原 Active。`turn.release()` 同步释放逻辑槽位，Runtime 跟随实际结束归还迟到持有。Native、Console 和直接调用共享同一份采用选择。
 - Turn 保留当时的实际授权、冻结数据和执行目标。新派发须通过 Host 执行授权、目标 App 当前可执行状态和接收页打开身份检查。`readPublicRefs()` 读取本轮选定且获准直接读取的 public 值，显式空数组选取零项。整批必须符合原选取和大小边界。
 - 单 App 实例同时只受理一个实际业务操作，另一 App 可独立工作。同一有效 Turn 重提相同 `invocationId` 与请求时，按读取授权等待或读取原记录。收据按 App 实例与 `invocationId` 查询。正文过期后，原有效 Turn 仍保留防重事实。
 - Host 负责一批普通模型 Tool Call 的调度与结果收集：同一原 App 实例按调用顺序串行派发，跨 App 独立操作可并行；统一反馈各调用的真实结果。Runtime 不感知模型批次、不提供隐式队列，保留 `INVOCATION_BUSY`。普通调用共享原 Turn，不因上一调用更新页面自动刷新原 Context、Ref 或资格；等待结束不等于实际执行结束。
@@ -91,7 +92,7 @@
 
 常见需求可由可选 helper、适配器或例子支持。只有跨应用通用、框架能够独立判断且属于框架所有权的责任，才进入必需内核路径。
 
-`@aotui/core` 是单包三入口。根入口提供共享身份、Schema、AppSnapshot、Turn 与 Receipt 合同。`/producer` 负责固定行为注册、完整同步提交和原 opening 的执行校验。`/host` 负责同源采样、历史持有、一次性采用、调用受理与收据读取。低级 Host 在一份 Turn 中明确选取正文、工具、Ref 和关闭资格。源 App 关闭后原轮仍能读取获准的 public 数据。调用方等待结束后，实际执行持有持续到确认终结。[可执行 Core 示例](core/examples/public-core.ts)
+`@aotui/core` 是单包三入口。根入口提供共享身份、Schema、AppObservation、Turn 与 Receipt 合同。`/producer` 负责固定行为注册、完整同步提交和原 opening 的执行校验。`/host` 负责同源采样、历史持有、一次性采用、调用受理与收据读取。低级 Host 在一份 Turn 中明确选取正文、工具、Ref 和关闭资格。源 App 关闭后原轮仍能读取获准的 public 数据。调用方等待结束后，实际执行持有持续到确认终结。[可执行 Core 示例](core/examples/public-core.ts)
 
 ### SDK：作者合同
 
@@ -104,14 +105,14 @@
 
 ### Runtime：身份、执行与资源生命周期
 
-- Runtime 登记来源、打开实例并按真实所有者派生 `registered`、`starting`、`running`、`closing`。`installationId` 选择登记，`appId` 路由运行中的 App，`instanceId` 标识一次实际执行。Host 按不透明值比较和传递 `instanceId`、`viewInstanceId` 及样本 ID。
+- Runtime 登记来源、打开实例并按真实所有者派生 `registered`、`starting`、`running`、`closing`。`installationId` 选择登记，`appId` 路由运行中的 App，`instanceId` 标识一次实际执行。Host 按不透明值比较和传递 `instanceId`、`viewInstanceId` 和 stdio 的 `turnId`。
 - Host 启动 App 时取得与实际实例绑定的 `RunningApp`。可以在桌面创建时设置默认策略，在打开 App 时为该实例指定策略。TypeScript Host 与本地 stdio 入口共用同一套页面、目录、工具呈现和选页规则。模型给出的顶层 `view_id` 由适配器拆出，业务参数交给 Runtime 校验。
 - 删除多余公开标识或作者包装，不等于删除内部执行绑定、发布者所有权、参数校验、授权后复查及跨 Worker 来源校验。
 - 真实序列化和初始化边界保留协议识别；公共名称按当前职责表达，不携带无意义的历史代号，也不新增全局版本协商或兼容回退体系。
 - 按 App 隔离声明、命名和投影错误，保留健康 App 的工作能力；错误不能被静默丢弃或伪装成成功快照。
 - 关闭时停止接纳新工作，给已派发操作和 App 清理有限宽限期。到期后 Runtime 主动请求后端终止，未确认的派发结果记为 `unknown`。调用方的等待超时只结束本次等待。App 报告清理结果，资源所有者根据实际退出确认释放，Desktop 和 Runtime 汇总子级与各自承担的失败。
 - 运行实例、Desktop、Runtime 通过各自的 `beginClose()` 关闭。已结算的关闭若仍持有资源，可从原所有者或仍在关闭的上级重试释放，保留首次错误。冷重启由 Host 关闭后再打开，永久删除业务数据由 App 或 Host 单独处理。
-- 默认 Node Worker 提供可信 App 的线程和生命周期边界，OS 权限隔离由有相应能力的执行后端承担。固定命令 App 使用 `aotui-app` major 4，Host 桥接使用 `aotui-stdio` major 4。App 提交当前 Frame，Runtime 按需拉取并持有原观察与私有 Context。目录和通知关联原实例。通道结束、实际退出与资源释放各有独立确认条件。 [Runtime README](runtime/README.md)
+- 默认 Node Worker 提供可信 App 的线程和生命周期边界，OS 权限隔离由有相应能力的执行后端承担。固定命令 App 使用 `aotui-app` major 4，Host 桥接使用 `aotui-stdio` major 5。App 提交当前 Frame，Runtime 按需拉取并持有原观察与私有 Context。目录和通知关联原实例。通道结束、实际退出与资源释放各有独立确认条件。 [Runtime README](runtime/README.md)
 - `worker.maxWorkers` 限制实际占用的执行槽位，默认 `Number.POSITIVE_INFINITY`。执行槽位和模型请求预算各由自己的资源边界约束。
 - Worker 限额的完整策略留待讨论。保留真实计数、退出与清理，不新增配额平台、自动回收、队列或后台重试机制；暂停或切换话题不自动等于销毁 App。
 

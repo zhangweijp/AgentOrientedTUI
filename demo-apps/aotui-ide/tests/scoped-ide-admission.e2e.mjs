@@ -2,13 +2,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { apps, close, eventuallyProjected, facts, factsFile, fileView, finish, invoke, runCase, scope, start,
+import { adopt, apps, capture, close, eventuallyProjected, facts, factsFile, fileView, finish, invoke, observe, runCase, start,
     modules, viewText, working } from './ide-test-harness.mjs';
 
 const KiB = 1024;
 const MiB = 1024 * KiB;
-const filesIn = snapshot => snapshot.views.filter(view => view.type === 'FileDetail');
-const fileViewBytes = snapshot => filesIn(snapshot).reduce((sum, view) => sum + Buffer.byteLength(view.body), 0);
+const filesIn = observation => observation.views.filter(view => view.type === 'FileDetail');
+const fileViewBytes = observation => filesIn(observation).reduce((sum, view) => sum + Buffer.byteLength(view.body), 0);
 
 // Exercise IDE recovery from a local publication failure in the real Worker.
 // The file contents, persistence, Core commit and transport remain real.
@@ -46,13 +46,6 @@ async function populate(name, count) {
     return { root, files, text };
 }
 
-async function capture(app) {
-    const client = scope(app);
-    const result = await client.observe();
-    assert.equal(result.status, 'observed', JSON.stringify(result.issue));
-    return { client, sampled: result.snapshot };
-}
-
 async function reopenAfterLastFileGrows(name, count, lastFileKiB, options = {}) {
     const { root, files, text } = await populate(name, count);
     const last = files.at(-1);
@@ -73,14 +66,14 @@ try {
         const key = 'restore-seventeen';
         const { reopened, files, text, grownText } = await reopenAfterLastFileGrows(key, 17, 115);
         await eventuallyProjected(reopened, () => files.every(file => fileView(reopened, file)), 'all 17 pages restore');
-        const { sampled } = await capture(reopened);
+        const { turn, observation } = await capture(reopened);
         try {
-            assert.equal(filesIn(sampled).length, files.length);
-            assert.ok(fileViewBytes(sampled) > 4 * MiB);
+            assert.equal(filesIn(observation).length, files.length);
+            assert.ok(fileViewBytes(observation) > 4 * MiB);
             assert.ok(files.slice(0, -1).every(file => fileView(reopened, file)?.body.includes(text)));
             assert.ok(fileView(reopened, files.at(-1))?.body.includes(grownText));
             assert.doesNotMatch(viewText(reopened, 'root'), /RESTORED_FILE_CAPACITY|Initialization failed/);
-        } finally { assert.deepEqual(sampled.release(), []); }
+        } finally { assert.deepEqual(turn.release(), []); }
         await close(reopened);
         assert.deepEqual(await activeFiles(reopened, key), files);
     });
@@ -89,12 +82,12 @@ try {
         const key = 'restore-above-eight';
         const { reopened, files } = await reopenAfterLastFileGrows(key, 34, 20);
         await eventuallyProjected(reopened, () => files.every(file => fileView(reopened, file)), 'all 34 pages restore');
-        const { sampled } = await capture(reopened);
+        const { turn, observation } = await capture(reopened);
         try {
-            assert.equal(filesIn(sampled).length, files.length);
-            assert.ok(fileViewBytes(sampled) > 8 * MiB);
+            assert.equal(filesIn(observation).length, files.length);
+            assert.ok(fileViewBytes(observation) > 8 * MiB);
             assert.doesNotMatch(viewText(reopened, 'root'), /RESTORED_FILE_CAPACITY|Initialization failed/);
-        } finally { assert.deepEqual(sampled.release(), []); }
+        } finally { assert.deepEqual(turn.release(), []); }
         await close(reopened);
         assert.deepEqual(await activeFiles(reopened, key), files);
     });
@@ -110,14 +103,14 @@ try {
             'partial restore publishes its warning and saves the open pages',
         );
 
-        const { sampled } = await capture(reopened);
+        const { turn, observation } = await capture(reopened);
         try {
-            assert.equal(filesIn(sampled).length, accepted.length);
+            assert.equal(filesIn(observation).length, accepted.length);
             assert.ok(accepted.every(file => fileView(reopened, file)?.body.includes(text)));
             assert.equal(fileView(reopened, files.at(-1)), undefined);
-            assert.ok(sampled.tools.some(tool => tool.name === 'multi_open_file'));
+            assert.ok(observation.tools.some(tool => tool.name === 'multi_open_file'));
             assert.doesNotMatch(viewText(reopened, 'root'), /Initialization failed/);
-        } finally { assert.deepEqual(sampled.release(), []); }
+        } finally { assert.deepEqual(turn.release(), []); }
         await close(reopened);
         assert.deepEqual(await activeFiles(reopened, key), accepted);
         for (const file of accepted) assert.equal(await fs.readFile(file, 'utf8'), text);
@@ -130,34 +123,36 @@ try {
         const app = await start(root, 'admission', { historyPath, wrapEntry: rejectLargePublication });
         const accepted = files.slice(0, -1), extra = files.at(-1);
         await invoke(app, 'multi_open_file', { filePaths: accepted });
-        const { client, sampled } = await capture(app);
-        const originalViews = filesIn(sampled);
+        const { turn, observation } = await capture(app);
+        const originalViews = filesIn(observation);
         assert.equal(originalViews.length, accepted.length);
         assert.ok(originalViews.every(view => view.body.includes(text)));
-        assert.ok(fileViewBytes(sampled) > 7 * MiB);
+        assert.ok(fileViewBytes(observation) > 7 * MiB);
         const first = fileView(app, accepted[0]), last = fileView(app, accepted.at(-1));
         assert.ok(first?.canClose && last?.canClose);
-        const turn = client.adopt(sampled);
         try {
-            const attempt = await invoke(app, 'multi_open_file', { filePaths: [extra] }, { status: 'failed', turn, sampled });
+            adopt(turn, observation);
+            const attempt = await invoke(app, 'multi_open_file', { filePaths: [extra] }, { status: 'failed', turn, observation });
             assert.equal(attempt.admitted, true);
             assert.equal(attempt.result.error.code, 'SNAPSHOT_CAPACITY');
             assert.equal(attempt.result.data.projectionIssue.code, 'SNAPSHOT_CAPACITY');
             assert.match(attempt.result.data.projectionIssue.message, /byte limit|byte budget/);
-            for (const result of [await client.preview(), await client.observe()]) {
+            const candidate = await observe(app);
+            assert.deepEqual(candidate.turn.release(), []);
+            for (const result of [await app.app.preview(), candidate.result]) {
                 assert.equal(result.status, 'rejected');
                 assert.equal(result.issue.code, attempt.result.error.code);
             }
             assert.ok(!(await fs.readFile(historyPath, 'utf8')).includes(extra));
-            await invoke(app, 'closeView', {}, { view: last.id, turn, sampled });
+            await invoke(app, 'closeView', {}, { view: last.id, turn, observation });
         } finally { assert.deepEqual(turn.release(), []); }
 
         const recovered = await capture(app);
         try {
-            assert.equal(recovered.sampled.instanceId, sampled.instanceId);
-            assert.deepEqual(filesIn(recovered.sampled).map(view => [view.id, view.viewInstanceId]),
+            assert.equal(recovered.observation.instanceId, observation.instanceId);
+            assert.deepEqual(filesIn(recovered.observation).map(view => [view.id, view.viewInstanceId]),
                 originalViews.slice(0, -1).map(view => [view.id, view.viewInstanceId]));
-        } finally { assert.deepEqual(recovered.sampled.release(), []); }
+        } finally { assert.deepEqual(recovered.turn.release(), []); }
         assert.equal(fileView(app, accepted[0]).viewInstanceId, first.viewInstanceId);
         await invoke(app, 'multi_open_file', { filePaths: [extra] });
         const next = fileView(app, extra);
@@ -184,28 +179,28 @@ try {
         }
         const app = await start(root, 'search-boundary');
         await invoke(app, 'search_files_by_pattern', { pattern: path.basename(files[0]) });
-        const { client, sampled } = await capture(app);
-        const search = sampled.views.find(view => view.type === 'SearchResult');
+        const { turn, observation } = await capture(app);
+        const search = observation.views.find(view => view.type === 'SearchResult');
         assert.equal(search.canClose, true);
-        const turn = client.adopt(sampled);
         try {
-            const failed = await invoke(app, 'search_files_by_pattern', { pattern: '**/match-*.txt' }, { status: 'failed', turn, sampled });
+            adopt(turn, observation);
+            const failed = await invoke(app, 'search_files_by_pattern', { pattern: '**/match-*.txt' }, { status: 'failed', turn, observation });
             assert.equal(failed.result.error.code, 'SEARCH_RESULT_CAPACITY');
-            assert.deepEqual((await client.preview()).views.find(view => view.id === search.id), {
+            assert.deepEqual((await app.app.preview()).views.find(view => view.id === search.id), {
                 id: search.id, type: search.type, name: search.name, viewInstanceId: search.viewInstanceId, body: search.body,
             });
-            await invoke(app, 'search_files_by_pattern', { pattern: path.basename(files[1]) }, { turn, sampled });
-            const replacement = (await client.preview()).views.find(view => view.type === 'SearchResult');
+            await invoke(app, 'search_files_by_pattern', { pattern: path.basename(files[1]) }, { turn, observation });
+            const replacement = (await app.app.preview()).views.find(view => view.type === 'SearchResult');
             assert.equal(replacement.id, search.id);
             assert.notEqual(replacement.viewInstanceId, search.viewInstanceId);
             assert.ok(replacement.body.includes(files[1]));
-            const stale = await invoke(app, 'closeView', {}, { view: search.id, status: 'rejected', turn, sampled });
+            const stale = await invoke(app, 'closeView', {}, { view: search.id, status: 'rejected', turn, observation });
             assert.equal(stale.admitted, true);
             assert.equal(stale.issue.code, 'VIEW_INSTANCE_REVOKED');
             assert.deepEqual(await app.app.readReceipt(stale.invocationId), stale);
         } finally { assert.deepEqual(turn.release(), []); }
         await invoke(app, 'closeView', {}, { view: search.id });
-        assert.ok(!(await client.preview()).views.some(view => view.type === 'SearchResult'));
+        assert.ok(!(await app.app.preview()).views.some(view => view.type === 'SearchResult'));
         await close(app);
     });
 
@@ -213,13 +208,13 @@ try {
         const { root, files } = await populate('disk-boundary', 33);
         const app = await start(root, 'disk-boundary', { wrapEntry: rejectLargePublication });
         await invoke(app, 'multi_open_file', { filePaths: files });
-        const { client, sampled } = await capture(app);
-        const turn = client.adopt(sampled);
+        const { turn, observation } = await capture(app);
         const filePath = path.join(root, 'created.txt'), content = 'created\n' + 'z'.repeat(110 * KiB);
-        const toolId = sampled.tools.find(tool => tool.name === 'create_file').id;
-        const request = { kind: 'tool', appId: sampled.appId, invocationId: 'actually-written', toolId, input: { filePath, content } };
+        const toolId = observation.tools.find(tool => tool.name === 'create_file').id;
+        const request = { kind: 'tool', appId: observation.appId, invocationId: 'actually-written', toolId, input: { filePath, content } };
         try {
-            assert.ok(fileViewBytes(sampled) + Buffer.byteLength(content) > 8 * MiB);
+            adopt(turn, observation);
+            assert.ok(fileViewBytes(observation) + Buffer.byteLength(content) > 8 * MiB);
             const creation = await turn.invoke(request);
             assert.equal(creation.status, 'completed', JSON.stringify(creation));
             assert.equal(creation.admitted, true);
@@ -228,10 +223,13 @@ try {
             assert.equal(creation.result.data.viewOpened, false);
             assert.match(creation.result.data.warnings.join(' '), /view synchronization did not complete/);
             assert.equal(await fs.readFile(filePath, 'utf8'), content);
-            assert.equal((await client.observe()).issue.code, 'SNAPSHOT_CAPACITY');
+            const candidate = await observe(app);
+            assert.deepEqual(candidate.turn.release(), []);
+            assert.equal(candidate.result.status, 'rejected');
+            assert.equal(candidate.result.issue.code, 'SNAPSHOT_CAPACITY');
             assert.deepEqual(await app.app.readReceipt('actually-written'), creation);
             assert.deepEqual(await turn.invoke(request), creation);
-            await invoke(app, 'closeView', {}, { view: fileView(app, files[0]).id, turn, sampled });
+            await invoke(app, 'closeView', {}, { view: fileView(app, files[0]).id, turn, observation });
         } finally { assert.deepEqual(turn.release(), []); }
         await invoke(app, 'multi_open_file', { filePaths: [filePath] });
         assert.ok(fileView(app, filePath)?.body.includes('created'));

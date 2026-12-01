@@ -42,18 +42,26 @@ async function exercise(factory, launchConfig, run) {
     } },
   });
 
-  async function observe() {
+  async function capture(turn) {
     const delivery = local.projection.publishTo(core.committer, first ? local.registry.viewTypes() : undefined);
     if (delivery.status !== 'rejected') first = false;
-    return turns.observe(interaction);
+    const result = await turn.observe([interaction]);
+    return result.status === 'observed' ? result.apps[0] : result;
+  }
+  async function observe() {
+    const turn = turns.beginTurn();
+    try { return await capture(turn); }
+    finally { assert.deepEqual(turn.release(), []); }
   }
   async function adopt() {
-    const observed = await observe();
-    assert.equal(observed.status, 'observed', JSON.stringify(observed));
-    const { snapshot } = observed;
+    const turn = turns.beginTurn();
     try {
-      const adopted = turns.adoptTurn({ apps: [{
-        snapshot,
+      const observed = await capture(turn);
+      assert.equal(observed.status, 'observed', JSON.stringify(observed));
+      const { observation: snapshot } = observed;
+      const adopted = turn.adopt({ apps: [{
+        appId: snapshot.appId,
+        instanceId: snapshot.instanceId,
         viewIds: snapshot.views.map(view => view.id),
         toolIds: snapshot.tools.map(tool => tool.id),
         refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })),
@@ -61,7 +69,6 @@ async function exercise(factory, launchConfig, run) {
       }] });
       assert.equal(adopted.status, 'adopted', JSON.stringify(adopted));
       assert.deepEqual(adopted.cleanupIssues, []);
-      const { turn } = adopted;
       return {
         snapshot, turn,
         tool(name, invocationId, input, viewId) {
@@ -72,7 +79,7 @@ async function exercise(factory, launchConfig, run) {
         close(viewId, invocationId) { return turn.invoke({ kind: 'closeView', appId, invocationId, viewId }); },
         ref(viewId, key) { return '$ref.' + appId + '.' + viewId + '.' + key; },
       };
-    } finally { assert.deepEqual(snapshot.release(), []); }
+    } finally { if (!turn.isCurrent) assert.deepEqual(turn.release(), []); }
   }
 
   try {
@@ -252,8 +259,7 @@ try {
     while (Date.now() < deadline) {
       const sampled = await observe();
       if (sampled.status === 'observed') {
-        try { assert.match(named(sampled.snapshot, 'B.txt').body, /Saved despite render error/); }
-        finally { assert.deepEqual(sampled.snapshot.release(), []); }
+        assert.match(named(sampled.observation, 'B.txt').body, /Saved despite render error/);
         const writes = (await readFile(join(root, 'edits.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
         assert.deepEqual(writes, [{ name: 'B.txt', text: 'Saved despite render error' }]);
         return { saved: true, projectionError: result.data.projection, recovered: true };

@@ -85,6 +85,7 @@ async function createLegacySqliteDb(dbPath: string, desktopId: string): Promise<
 }
 
 async function waitForObservedText(
+    desktop: IDesktop,
     running: RunningApp,
     needle: string,
     timeoutMs = 4000,
@@ -92,33 +93,38 @@ async function waitForObservedText(
     const deadline = Date.now() + timeoutMs;
     let lastObserved: unknown;
     while (Date.now() < deadline) {
-        const observed = await running.observe();
-        lastObserved = observed;
-        if (observed.status === 'observed') {
-            const { snapshot } = observed;
-            expect(snapshot.release()).toEqual([]);
-            if (snapshot.views.some(view => view.body.includes(needle))) return snapshot;
-        }
+        const turn = desktop.beginTurn();
+        try {
+            const batch = await turn.observe([running]);
+            const observed = batch.status === 'observed' ? batch.apps[0] : batch;
+            lastObserved = observed;
+            if (observed?.status === 'observed' && observed.observation.views.some(view => view.body.includes(needle))) {
+                return observed.observation;
+            }
+        } finally { expect(turn.release()).toEqual([]); }
         await new Promise(resolveDelay => setTimeout(resolveDelay, 25));
     }
     throw new Error(`Timed out waiting for view text: ${needle}; lastObserved=${JSON.stringify(lastObserved)}`);
 }
 
 async function planTools(desktop: IDesktop, running: RunningApp) {
-    const observed = await running.observe();
-    if (observed.status !== 'observed') throw new Error(observed.issue.code + ' ' + observed.issue.message);
-    const { snapshot } = observed;
+    const turn = desktop.beginTurn();
     try {
-        const adopted = desktop.adoptTurn({ apps: [{
-            snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
-            refs: snapshot.refs.map(({ viewId, refId, consumers }) => ({ viewId, refId, ...(consumers ? { consumers } : {}) })),
+        const batch = await turn.observe([running]);
+        const observed = batch.status === 'observed' ? batch.apps[0] : batch;
+        if (observed?.status !== 'observed') throw new Error(JSON.stringify(observed));
+        const { appId, instanceId, views, tools, refs } = observed.observation;
+        const adopted = turn.adopt({ apps: [{
+            appId, instanceId, viewIds: views.map(view => view.id), toolIds: tools.map(tool => tool.id),
+            refs: refs.map(({ viewId, refId, consumers }) => ({ viewId, refId, ...(consumers ? { consumers } : {}) })),
             closeViewIds: [],
         }] });
         if (adopted.status !== 'adopted') throw new Error(adopted.issue.code + ' ' + adopted.issue.message);
         expect(adopted.cleanupIssues).toEqual([]);
-        return { turn: adopted.turn, tools: snapshot.tools };
-    } finally {
-        expect(snapshot.release()).toEqual([]);
+        return { turn, tools };
+    } catch (error) {
+        expect(turn.release()).toEqual([]);
+        throw error;
     }
 }
 
@@ -155,13 +161,13 @@ describe('planning-app self-managed sqlite persistence (Worker E2E)', () => {
                 AOTUI_DATA_DIR: join(root, 'host-data-dir'),
                 planningDbPath: dbPath,
             });
-            await waitForObservedText(firstApp, 'Legacy Migration Plan');
+            await waitForObservedText(firstDesktop, firstApp, 'Legacy Migration Plan');
 
             const openReceipt = await callTool(firstDesktop, firstApp, 'open_plan', {
                 plan: `$ref.${firstApp.appId}.plan_list.unfinished_plans[0]`,
             });
             expect(openReceipt).toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
-            await waitForObservedText(firstApp, 'Legacy Task 1');
+            await waitForObservedText(firstDesktop, firstApp, 'Legacy Task 1');
 
             const firstClose = await firstDesktop.beginClose().completion;
             expect(firstClose.state).toBe('settled');
@@ -175,7 +181,7 @@ describe('planning-app self-managed sqlite persistence (Worker E2E)', () => {
                 AOTUI_DATA_DIR: join(root, 'host-data-dir-2'),
                 planningDbPath: dbPath,
             });
-            const restored = await waitForObservedText(secondApp, 'Legacy Task 1');
+            const restored = await waitForObservedText(secondDesktop, secondApp, 'Legacy Task 1');
             expect(restored.views.some((v: { id: string }) => v.id === 'plan_detail')).toBe(true);
             expect(restored.tools.some((t: { name: string }) => t.name === 'close_plan')).toBe(true);
 
@@ -189,7 +195,7 @@ describe('planning-app self-managed sqlite persistence (Worker E2E)', () => {
                 AOTUI_DATA_DIR: join(root, 'host-data-dir-3'),
                 planningDbPath: dbPath,
             });
-            const cleared = await waitForObservedText(thirdApp, 'Legacy Migration Plan');
+            const cleared = await waitForObservedText(thirdDesktop, thirdApp, 'Legacy Migration Plan');
             expect(cleared.views.some((v: { id: string }) => v.id === 'plan_detail')).toBe(false);
             expect(cleared.tools.some((t: { name: string }) => t.name === 'close_plan')).toBe(false);
             await thirdDesktop.beginClose().completion;
@@ -208,8 +214,8 @@ describe('planning-app self-managed sqlite persistence (Worker E2E)', () => {
             const d2 = await runtime.createDesktop({ id: createDesktopId('dual-d2') });
             const app1 = await openPlanning(d1, 'p1', { planningDbPath: dbPath });
             const app2 = await openPlanning(d2, 'p2', { planningDbPath: dbPath });
-            await waitForObservedText(app1, 'Plan List');
-            await waitForObservedText(app2, 'Plan List');
+            await waitForObservedText(d1, app1, 'Plan List');
+            await waitForObservedText(d2, app2, 'Plan List');
 
             const [r1, r2] = await Promise.all([
                 callTool(d1, app1, 'create_plan', { title: 'Concurrent Plan One' }),
@@ -280,11 +286,11 @@ export default appFactory;
         try {
             const desktop1 = await runtime.createDesktop({ id: desktopId });
             const app1 = await openPlanning(desktop1, 'p-crash-1', { planningDbPath: dbPath }, pathToFileURL(wrapperPath).href);
-            await waitForObservedText(app1, 'Initial Plan');
+            await waitForObservedText(desktop1, app1, 'Initial Plan');
 
             const desktop2 = await runtime.createDesktop({ id: createDesktopId('crash-desktop-2') });
             const app2 = await openPlanning(desktop2, 'p-crash-2', { planningDbPath: dbPath });
-            await waitForObservedText(app2, 'Other Desktop Plan');
+            await waitForObservedText(desktop2, app2, 'Other Desktop Plan');
 
             const { turn, tools } = await planTools(desktop1, app1);
             const createTool = tools.find(tool => tool.name === 'create_plan');
@@ -341,7 +347,7 @@ export default appFactory;
             expect((await desktop1.beginClose().completion).resourcesReleased).toBe(true);
             const desktop3 = await runtime.createDesktop({ id: desktopId });
             const app3 = await openPlanning(desktop3, 'p-crash-3', { planningDbPath: dbPath });
-            await waitForObservedText(app3, 'Initial Plan');
+            await waitForObservedText(desktop3, app3, 'Initial Plan');
             const recoveredWrite = await callTool(desktop3, app3, 'create_plan', { title: 'Recovered After Kill' });
             expect(recoveredWrite).toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
             const close3 = await desktop3.beginClose().completion;
@@ -350,7 +356,7 @@ export default appFactory;
 
             const desktop4 = await runtime.createDesktop({ id: desktopId });
             const app4 = await openPlanning(desktop4, 'p-crash-4', { planningDbPath: dbPath });
-            const restored = await waitForObservedText(app4, 'Recovered After Kill');
+            const restored = await waitForObservedText(desktop4, app4, 'Recovered After Kill');
             expect(JSON.stringify(restored.views)).toContain('Initial Plan');
             expect(JSON.stringify(restored.views)).not.toContain('Interrupted Plan');
             await desktop4.beginClose().completion;

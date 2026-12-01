@@ -1,6 +1,6 @@
 import { currentPublishedEpoch, currentPublishedSnapshot, isSnapshotSourceActive } from '../snapshot/store.js';
 import { SNAPSHOT_SCHEMA_VERSION, type AppIdentityReader, type SnapshotHold, type SnapshotStore, type StoredSnapshot } from '../snapshot/types.js';
-import type { AppInteractionPolicy, AppSnapshot, ExecutionResolver, Issue, ObserveResult, PreviewResult, RetainedExecution } from './app-interaction-types.js';
+import type { AppInteractionPolicy, AppObservation, ExecutionResolver, Issue, PreviewResult, RetainedExecution } from './app-interaction-types.js';
 import { projectSnapshot, snapshotFailure, SnapshotRequestError } from './snapshot-selection.js';
 
 export const noCleanupIssues: readonly Issue[] = Object.freeze([]);
@@ -18,8 +18,7 @@ export function collectCleanup(releases: readonly (() => void)[]): readonly Issu
 
 function rejected(error: unknown, cleanup: readonly Issue[] = noCleanupIssues) {
     const issue = error instanceof SnapshotRequestError ? error.issue : sampleFailed;
-    return Object.freeze({ status: 'rejected' as const, issue: cleanup.length === 0 ? issue :
-        Object.freeze({ ...issue, message: issue.message + ' Releasing the failed sample also failed.' }) });
+    return Object.freeze({ status: 'rejected' as const, issue, ...(cleanup.length ? { cleanupIssues: cleanup } : {}) });
 }
 
 function ready(store: SnapshotStore, appId: string, instanceId: string): StoredSnapshot {
@@ -60,16 +59,8 @@ export interface SnapshotOwner {
     detach(): (() => readonly Issue[]) | undefined;
     release(): readonly Issue[];
 }
-const snapshotOwners = new WeakMap<AppSnapshot, SnapshotOwner>();
-
-export function getSnapshotOwner(handle: AppSnapshot): SnapshotOwner | undefined {
-    return snapshotOwners.get(handle);
-}
-
-/** Called only after verification, without invoking caller code. */
-export function transferSnapshotOwner(handle: AppSnapshot): void {
-    snapshotOwners.delete(handle);
-}
+export type SampleResult = Readonly<{ status: 'observed'; observation: AppObservation; owner: SnapshotOwner }>
+    | Readonly<{ status: 'rejected'; issue: Issue; cleanupIssues?: readonly Issue[] }>;
 
 let sampleSequence = 0;
 
@@ -207,7 +198,7 @@ export function createSnapshotOperations(store: SnapshotStore & AppIdentityReade
                 return Object.freeze({ status: 'reserved' as const, reservation, source: projectSource });
             } catch (error) { return rejected(error, collectCleanup(releases)); }
         },
-        complete(reservation: SnapshotReservation, grant: unknown, canExposeTools?: () => boolean): ObserveResult {
+        complete(reservation: SnapshotReservation, grant: unknown, canExposeTools?: () => boolean): SampleResult {
             const owner = reservations.get(reservation);
             if (!owner) return Object.freeze({ status: 'rejected', issue: unavailable });
             reservations.delete(reservation);
@@ -216,17 +207,12 @@ export function createSnapshotOperations(store: SnapshotStore & AppIdentityReade
                 if (!source || !owner.isAvailable()) snapshotFailure('APP_STOPPED', 'The App stopped before returning the sample.');
                 const metadata = projectSnapshot(source, grant, canExposeTools);
                 if (!owner.isAvailable()) snapshotFailure('APP_STOPPED', 'The App stopped before returning the sample.');
-                const snapshot: AppSnapshot = Object.freeze({
-                    appId: source.appId, instanceId, id: owner.id, ...metadata,
-                    release() {
-                        const unadopted = snapshotOwners.get(snapshot);
-                        snapshotOwners.delete(snapshot);
-                        return unadopted?.release() ?? noCleanupIssues;
-                    },
-                });
-                snapshotOwners.set(snapshot, owner);
-                return Object.freeze({ status: 'observed', snapshot });
+                const observation: AppObservation = Object.freeze({ appId: source.appId, instanceId, ...metadata });
+                return Object.freeze({ status: 'observed', observation, owner });
             } catch (error) { return rejected(error, owner.release()); }
+        },
+        cancel(reservation: SnapshotReservation): readonly Issue[] {
+            return reservations.get(reservation)?.detachExecution()?.() ?? noCleanupIssues;
         },
         abandon(reservation: SnapshotReservation): readonly Issue[] {
             const owner = reservations.get(reservation);

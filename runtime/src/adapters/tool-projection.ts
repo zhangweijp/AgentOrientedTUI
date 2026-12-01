@@ -1,9 +1,9 @@
 import { canonicalJson, checkWireJson, copyWireJson, SnapshotDataError } from '@aotui/core';
-import type { AppSnapshot, Issue, JsonObject, JsonValue, RefDescriptor, ToolDescriptor } from '@aotui/core';
+import type { AppObservation, Issue, JsonObject, JsonValue, RefDescriptor, ToolDescriptor } from '@aotui/core';
 import { encodeRefLiteral, REF_ADDRESS_PREFIX } from '@aotui/core/host';
 
 export interface PresentedRef {
-    readonly source: Pick<AppSnapshot, 'appId' | 'instanceId'>;
+    readonly source: Pick<AppObservation, 'appId' | 'instanceId'>;
     readonly ref: RefDescriptor;
 }
 

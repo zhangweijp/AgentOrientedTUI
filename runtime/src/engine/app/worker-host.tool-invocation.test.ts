@@ -1,7 +1,8 @@
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
-import type { AppSnapshot, Invocation, InvokeResult, JsonObject, ToolResult } from '@aotui/core';
+import type { AppObservation, Invocation, InvokeResult, JsonObject, ToolResult } from '@aotui/core';
+import { inspectObservation, observeOne, selection } from '../../e2e-test/__tests__/hosted-node-fixture.js';
 import type { AppInteractionPolicy, InvocationContext } from '@aotui/core/host';
 import { createAppId, createDesktopId } from '../../spi/core/id-factory.js';
 import type { AppExecutionBackend, AppExecutionEvent, AppExecutionRequest } from '../../spi/runtime/execution-backend.js';
@@ -183,23 +184,22 @@ async function start(options: { policy?: AppInteractionPolicy; toolsEnabled?: bo
         expect(await host.preview()).toMatchObject({ status: 'previewed' });
     }
     async function sample() {
-        const observed = await turns.observe(host.interaction);
+        const observed = await inspectObservation(turns, host.interaction);
         if (observed.status !== 'observed') throw new Error(observed.issue.code + ': ' + observed.issue.message);
-        return observed.snapshot;
+        return observed.observation;
     }
     async function adopt() {
-        const snapshot = await sample();
+        const turn = turns.beginTurn();
         try {
-            const result = turns.adoptTurn({ apps: [{
-                snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
-                refs: snapshot.refs.map(ref => ({ viewId: ref.viewId, refId: ref.refId })),
-                closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id),
-            }] });
+            const observed = await observeOne(turn, host.interaction);
+            if (observed.status !== 'observed') throw new Error(observed.issue.code + ': ' + observed.issue.message);
+            const snapshot = observed.observation;
+            const result = turn.adopt({ apps: [selection(snapshot)] });
             if (result.status !== 'adopted') throw new Error(result.issue.code + ': ' + result.issue.message);
-            return { snapshot, turn: result.turn };
-        } finally { snapshot.release(); }
+            return { snapshot, turn };
+        } finally { if (!turn.isCurrent) turn.release(); }
     }
-    function request(snapshot: AppSnapshot, invocationId: string, name = 'find', input: JsonObject = good, page = 'first'): Invocation {
+    function request(snapshot: AppObservation, invocationId: string, name = 'find', input: JsonObject = good, page = 'first'): Invocation {
         const viewId = snapshot.views.find(view => view.name === page)?.id;
         const toolId = snapshot.tools.find(tool => tool.name === name)?.id;
         if (!viewId || !toolId) throw new Error('Expected the sampled route for ' + name + ' on ' + page);
@@ -443,19 +443,17 @@ it('keeps admitted work pending across an invalid terminal until the actual Work
 it('exposes read-only snapshots while the backend gate denies both direct operations', async () => {
     const run = await start({ toolsEnabled: false });
     const snapshot = await run.sample();
-    try {
-        expect(snapshot.views).toHaveLength(2);
-        expect(snapshot.tools).toEqual([]);
-        expect(snapshot.refs).toMatchObject([{ refId: 'word', scope: 'public' }]);
-        const view = snapshot.views[0];
-        const audit = { kind: 'invoke', viewId: view.id, viewInstanceId: view.viewInstanceId, viewType: 'Detail' } as const;
-        run.wire.transport!.send({ ...audit, id: 'tools-off', operation: 'tool', tool: 'find', viewType: 'Detail', input: good });
-        run.wire.transport!.send({ ...audit, id: 'close-off', operation: 'closeView' });
-        for (const id of ['tools-off', 'close-off']) {
-            await vi.waitFor(() => expect(run.direct.find(event => 'id' in event && event.id === id)).toMatchObject({
-                status: 'tool', terminal: { status: 'rejected', issue: { code: 'TOOL_EXECUTION_UNAVAILABLE' } },
-            }));
-        }
-        expect(await run.entries()).toHaveLength(0);
-    } finally { snapshot.release(); }
+    expect(snapshot.views).toHaveLength(2);
+    expect(snapshot.tools).toEqual([]);
+    expect(snapshot.refs).toMatchObject([{ refId: 'word', scope: 'public' }]);
+    const view = snapshot.views[0];
+    const audit = { kind: 'invoke', viewId: view.id, viewInstanceId: view.viewInstanceId, viewType: 'Detail' } as const;
+    run.wire.transport!.send({ ...audit, id: 'tools-off', operation: 'tool', tool: 'find', viewType: 'Detail', input: good });
+    run.wire.transport!.send({ ...audit, id: 'close-off', operation: 'closeView' });
+    for (const id of ['tools-off', 'close-off']) {
+        await vi.waitFor(() => expect(run.direct.find(event => 'id' in event && event.id === id)).toMatchObject({
+            status: 'tool', terminal: { status: 'rejected', issue: { code: 'TOOL_EXECUTION_UNAVAILABLE' } },
+        }));
+    }
+    expect(await run.entries()).toHaveLength(0);
 });

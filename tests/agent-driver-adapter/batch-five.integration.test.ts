@@ -3,13 +3,12 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Window } from 'happy-dom';
 import type { InvocationContext } from '@aotui/runtime';
-import { projectDesktop } from '@aotui/runtime/adapters';
 import { AUTHOR_TABLE, DIAGRAM, FILES, RAW_PARTS } from '../../sdk/tests/fixtures/batch-five-content.js';
 import { completed, fileDesktop, fileRef, filesPreview, operations } from '../fixtures/phase-five-files.js';
-import { journal, modelCall } from '../fixtures/batch-two-support.mjs';
+import { journal, modelCall, observeOne } from '../fixtures/batch-two-support.mjs';
 import { localModel, sourceContext, userText, wireTools } from '../fixtures/provider-mode-local.mjs';
 
-it('preserves authored Markdown on the actual model wire and rejects an unrepresentable field without rewriting the committed file', async () => {
+it('preserves authored Markdown and visibly escapes control characters on the actual model wire', async () => {
     const file = AUTHOR_TABLE + RAW_PARTS.join('') + '\n[stock list](<' + FILES.spacedTarget +
         '>)\n\n```mermaid\n' + DIAGRAM + '\n```\n';
     const edits: InvocationContext[] = [];
@@ -33,25 +32,30 @@ it('preserves authored Markdown on the actual model wire and rejects an unrepres
         const selected = (await filesPreview(running)).find(view => view.name === 'b.txt')!;
         const pageText = (wire: Parameters<typeof userText>[0]) => userText(wire).find((text: string) =>
             text.startsWith('<view ') && text.includes('view_id="' + selected.id + '"'));
-        const invalid = 'saved but not XML' + String.fromCodePoint(1);
+        const literal = String.raw`literal \u{001b}`;
+        const invalid = 'raw control ' + String.fromCodePoint(0x1b) + ' and ' + literal;
         const input = { view_id: selected.id, expected: fileRef(selected), text: invalid };
 
-        const sample = await running.observe();
-        if (sample.status === 'rejected') throw new Error(sample.issue.message);
+        const candidate = f.desktop.beginTurn();
         let independent;
         try {
-            independent = projectDesktop({ apps: [{ snapshot: sample.snapshot }], catalog: f.desktop.listApps().map(app => ({ app })),
+            const sample = await observeOne(candidate, running);
+            if (sample.status === 'rejected') throw new Error(sample.issue.message);
+            independent = f.projectDesktop({ turn: candidate, apps: [{ appId: running.appId, instanceId: running.instanceId }],
+                catalog: f.desktop.listApps().map(app => ({ app })),
                 capabilities: ['closeView', 'inspectRef'] }).views.find(view => view.viewId === selected.id)!;
-        } finally { expect(sample.snapshot.release()).toEqual([]); }
+        } finally { expect(candidate.release()).toEqual([]); }
 
         const shown = await run.step('Read the exact author markup, then save the raw value',
-            [modelCall('save-original', operations.edit, input)], undefined, undefined, 'AOTUI_XML_UNSUPPORTED');
+            [modelCall('save-original', operations.edit, input)]);
         expect(pageText(shown.body)).toBe(independent.content);
         expect(wireTools(shown.body)).toContainEqual(expect.objectContaining({ name: 'run_code' }));
         const decoded = new window.DOMParser().parseFromString(pageText(shown.body)!, 'text/xml');
         expect(decoded.querySelectorAll('view')).toHaveLength(1);
         expect(decoded.documentElement.getAttributeNames()).toEqual(['view_id', 'view_type', 'app_id', 'app_name']);
         expect(decoded.documentElement.textContent).toContain('# b.txt\n\n' + file);
+        expect(decoded.documentElement.textContent).toContain('[Current text](text)');
+        expect(decoded.documentElement.textContent).not.toContain('Available references');
 
         expect(run.results.get('save-original')).toMatchObject({ outcomeStatus: 'succeeded' });
         expect(run.history.flatMap(({ role, content }: { role: string; content: unknown }) => role === 'tool' ? [content] : [])).toContainEqual(
@@ -64,11 +68,13 @@ it('preserves authored Markdown on the actual model wire and rejects an unrepres
         expect(original).toMatchObject(completed);
         expect(await readFile(join(f.folder, 'b.txt'), 'utf8')).toBe(invalid);
         expect((await filesPreview(running)).find(view => view.id === selected.id)?.body).toContain(invalid);
-        const sent = run.requests.length;
-        await expect(source.getContext()).rejects.toMatchObject({
-            code: 'AOTUI_XML_UNSUPPORTED', path: '$.view.content', appId: running.appId, viewId: selected.id,
-        });
-        expect(run.requests).toHaveLength(sent);
+        const escaped = await run.step('Read the visibly escaped text and the exact data reference', [
+            modelCall('inspect-exact', 'system-inspect_ref', { address: fileRef(selected), mode: 'value' }),
+        ]);
+        const escapedMarkup = pageText(escaped.body)!;
+        expect(escapedMarkup).toContain(String.raw`raw control \u{001b} and ` + literal);
+        expect(escapedMarkup).not.toContain(String.fromCodePoint(0x1b));
+        expect(run.results.get('inspect-exact')).toMatchObject({ outcomeStatus: 'succeeded', result: { value: invalid } });
 
         const repaired = 'Markdown recovery\r\n\r\n' + AUTHOR_TABLE;
         await writeFile(join(f.folder, 'b.txt'), repaired);
@@ -76,7 +82,7 @@ it('preserves authored Markdown on the actual model wire and rejects an unrepres
         expect(await recovery.invoke(operations.open, 'refresh-external', { name: 'b.txt' })).toMatchObject(completed);
         const after = await run.step('Read the current repaired Markdown');
         expect(pageText(after.body)).toContain('Markdown recovery&#13;');
-        expect(pageText(after.body)).not.toContain('saved but not XML');
+        expect(pageText(after.body)).not.toContain('raw control');
         expect((await filesPreview(running)).find(view => view.id === selected.id)?.viewInstanceId).toBe(selected.viewInstanceId);
         expect(await running.readReceipt(invocationId)).toEqual(original);
         expect(await journal(f.folder, 'edits')).toEqual([{ name: 'b.txt', text: invalid }]);

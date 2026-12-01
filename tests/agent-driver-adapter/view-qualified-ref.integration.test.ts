@@ -31,8 +31,16 @@ it('selects same-name lists and elements by View through SDK, Worker and Source,
         const messages = current.messages.map(message => String(message.content)).join('\n');
         expect(messages).toContain('[Design A](completed_phases[0])');
         expect(messages).toContain('[Design B](completed_phases[0])');
-        expect(messages).toContain('[Completed phases](protected completed_phases: PhaseList)');
-        expect(messages).toContain('(type PhaseList, element type Phase)');
+        expect(messages).toContain('[Completed phases](completed_phases)');
+        expect(messages).not.toContain('Available references');
+        expect(messages).not.toContain('(type PhaseList, element type Phase)');
+        const address = '$ref.refviews.' + a + '.completed_phases';
+        expect(await current.executeTool!('system-inspect_ref', { address, mode: 'schema' }, 'describe-list')).toMatchObject({
+            outcomeStatus: 'succeeded', result: { schema: { type: 'array', items: { required: ['owner', 'title'] } } },
+        });
+        expect(await current.executeTool!('system-inspect_ref', { address, mode: 'value' }, 'deny-direct-read')).toMatchObject({
+            outcomeStatus: 'rejected', error: { code: 'REF_VALUE_PRIVATE' },
+        });
         for (const [view, owner] of [[a, 'A'], [b, 'B']]) {
             expect(await call(current, 'Phases', 'read_item', { phase: '$ref.refviews.' + view + '.completed_phases[0]' }))
                 .toMatchObject({ outcomeStatus: 'succeeded', result: { owner, readonly: true } });

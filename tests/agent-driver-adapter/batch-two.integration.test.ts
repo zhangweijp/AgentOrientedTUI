@@ -45,25 +45,25 @@ async function world(record?: readonly string[]) {
 }
 
 async function adopt(desktop: IDesktop, apps: readonly RunningApp[]) {
-    const samples = [];
+    const turn = desktop.beginTurn();
     try {
-        for (const app of apps) {
-            const observed = await app.observe();
+        const batch = await turn.observe(apps);
+        if (batch.status === 'rejected') throw new Error(batch.issue.message);
+        const layouts = batch.apps.map(observed => {
             if (observed.status === 'rejected') throw new Error(observed.issue.message);
-            samples.push({ snapshot: observed.snapshot });
-        }
-        const present = projectDesktop({ apps: samples, catalog: desktop.listApps().map(app => ({ app })), capabilities: ['inspectRef'] });
-        const adopted = desktop.adoptTurn(present.selection);
+            const { appId, instanceId } = observed.observation;
+            return { appId, instanceId };
+        });
+        const present = projectDesktop({ turn, apps: layouts, catalog: desktop.listApps().map(app => ({ app })), capabilities: ['inspectRef'] });
+        const adopted = turn.adopt(present.selection);
         if (adopted.status === 'rejected') throw new Error(adopted.issue.message);
         expect(adopted.cleanupIssues).toEqual([]);
-        return { turn: adopted.turn, present, request(name: string, callId: string, input: unknown) {
+        return { turn, present, request(name: string, callId: string, input: unknown) {
             const route = routeNativeInvocation(present.tools, name, input, callId);
             if (route.status === 'rejected') throw new Error(route.issue.message);
             return route.invocation;
         } };
-    } finally {
-        for (const { snapshot } of samples) expect(snapshot.release()).toEqual([]);
-    }
+    } finally { if (!turn.isCurrent) expect(turn.release()).toEqual([]); }
 }
 
 it('sends the exact two-App selection, freezes public Ref values across a Provider wait, and filters a disabled source', async () => {

@@ -98,29 +98,46 @@ try {
 
   desktop.registerApp({ installationId: 'refs_install', name: 'refs',
     modulePath: fileURLToPath(new URL('./full-out/ref-prompt-app.js', import.meta.url)) });
-  const app = await desktop.openApp('refs_install');
+  const app = await desktop.openApp('refs_install', { policy: {
+    project: ({ source }) => ({
+      toolIds: Object.keys(source.tools),
+      refs: Object.values(source.refs).map(({ ownerViewId: viewId, id: refId }) => ({ viewId, refId })),
+      closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
+    }),
+    authorize(context) { current?.authorized.push(context); return true; },
+    canReadReceipt: () => true,
+  } });
   delete process.env.AOTUI_SYSTEM_INSTRUCTION_PATH;
-  const adopt = desktop.adoptTurn.bind(desktop);
-  desktop.adoptTurn = selection => {
-    const result = adopt(selection);
-    current?.adoptions.push(result.status);
-    if (result.status !== 'adopted') return result;
-    const { turn } = result;
-    active = turn;
-    return { ...result, turn: { ...turn, get isCurrent() { return turn.isCurrent; }, async invoke(request, options) {
-      const invoked = await turn.invoke(request, options);
-      current?.receipts.push({ request, result: invoked });
-      return invoked;
-    } } };
+  const beginTurn = desktop.beginTurn.bind(desktop);
+  desktop.beginTurn = () => {
+    const turn = beginTurn();
+    current?.preparations.push(turn);
+    return turn;
   };
   source = new SemanticAOTUIDrivenSource(desktop);
 
   async function run(label, window, calls = []) {
     const turn = { label, window, adoptions: [], receipts: [], toolResults: [] };
-    current = turn;
+    const capture = { preparations: [], authorized: [] };
+    current = capture;
     runs.push(turn);
     const replies = calls.map(([id, name, args]) => [id, toolName(name), { view_id: 'editor_3', ...args }]);
-    try { await runProviderTurn(source, turn, replies, () => assert.deepEqual(turn.adoptions, ['adopted'])); }
+    try {
+      await runProviderTurn(source, turn, replies, () => {
+        const adopted = capture.preparations.filter(candidate => candidate.isCurrent);
+        assert.equal(adopted.length, 1);
+        [active] = adopted;
+        turn.adoptions.push('adopted');
+      });
+      for (const { invocationId, source: origin, rawInput } of capture.authorized) {
+        assert.equal(origin.kind, 'tool');
+        assert.equal(origin.appId, app.appId);
+        assert.equal(origin.instanceId, app.instanceId);
+        const request = { kind: origin.kind, appId: origin.appId, toolId: origin.tool.id, invocationId,
+          viewId: origin.receiver.viewId, input: rawInput };
+        turn.receipts.push({ request, tool: origin.tool.name, result: await app.readReceipt(invocationId) });
+      }
+    }
     finally { current = undefined; }
     return turn;
   }
@@ -149,7 +166,7 @@ try {
   assert.equal(wire.max_tokens, 256);
   const filesView = wire.messages.find(m => m.role === 'user' && m.content.startsWith('<view view_id="files_1"'));
   assert.match(filesView.content, /\[label\]\(items\[0\]\)/);
-  assert.match(filesView.content, /protected \$ref\.refs\.files_1\.items \(type File, element type File\)/);
+  assert.doesNotMatch(filesView.content, /Available references|protected \$ref\.refs\.files_1\.items/);
   assert.ok(filesView.content.includes('\n- password\n'));
   if (checkListWords) {
     for (const line of ['- test.txt — View editor', '- FileDetail: edit, close', '- **Status:** ready',
@@ -163,15 +180,21 @@ try {
     assert.ok(filesView.content.includes('- Inline boundaries\n' +
       rows.map((row, index) => '    ' + (index + 1) + '. ' + row + '\n').join('')));
   }
-  const latest = await app.observe();
-  assert.equal(latest.status, 'observed', JSON.stringify(latest.issue));
-  const { snapshot } = latest;
+  const schemaTurn = desktop.beginTurn();
   let observedSchemas;
   try {
-    observedSchemas = new Map(snapshot.tools.map(tool => [toolName(tool.name),
+    const latest = await schemaTurn.observe([app]);
+    assert.equal(latest.status, 'observed', JSON.stringify(latest));
+    const [sampled] = latest.apps;
+    assert.equal(sampled.status, 'observed', JSON.stringify(sampled));
+    const { observation } = sampled;
+    assert.deepEqual(observation.refs.filter(ref => ref.viewId === 'files_1')
+      .map(({ refId, scope, refType, itemType }) => ({ refId, scope, refType, itemType })),
+    [{ refId: 'items', scope: 'protected', refType: 'File', itemType: 'File' }]);
+    observedSchemas = new Map(observation.tools.map(tool => [toolName(tool.name),
       JSON.parse(JSON.stringify(projectNativeToolSchema(tool))),
     ]));
-  } finally { assert.deepEqual(snapshot.release(), []); }
+  } finally { assert.deepEqual(schemaTurn.release(), []); }
   const schemas = Object.fromEntries(wire.tools.filter(({ function: tool }) => tool.name.startsWith('refs-Editor-select_'))
     .map(({ function: tool }) => {
       assert.deepEqual(tool.parameters, observedSchemas.get(tool.name));
@@ -197,27 +220,28 @@ try {
     assert.match(schema.description, /\$ref\.app_id\.view_id\.ref_id/);
 
 
-  assert.equal(accepted.receipts.length, selections.length);
-  assert.equal(new Set(accepted.receipts.map(({ request }) => request.invocationId)).size, selections.length);
+  const successfulCalls = selections.filter(([, , , code]) => !code).length;
+  assert.equal(accepted.receipts.length, successfulCalls);
+  assert.equal(new Set(accepted.receipts.map(({ request }) => request.invocationId)).size, successfulCalls);
+  let admitted = 0;
   for (const [i, [id, name, args, code]] of selections.entries()) {
-    const { request, result } = accepted.receipts[i];
     const modelResult = accepted.toolResults[i];
     assert.equal(modelResult.toolCallId, id);
-    assert.notEqual(request.invocationId, id);
-    assert.ok(!JSON.stringify(modelResult).includes(request.invocationId));
-    assert.equal(request.viewId, 'editor_3');
-    assert.deepEqual({ ...request.input }, args);
     assert.equal((await app.readReceipt(id)).status, 'unavailable');
     if (!code) {
+      const { request, tool, result } = accepted.receipts[admitted++];
+      assert.equal(tool, name);
+      assert.notEqual(request.invocationId, id);
+      assert.ok(!JSON.stringify(modelResult).includes(request.invocationId));
+      assert.equal(request.viewId, 'editor_3');
+      assert.deepEqual({ ...request.input }, args);
       assert.equal(result.status, 'completed', name + ': ' + JSON.stringify(result));
       assert.equal(result.admitted, true);
       assert.equal(result.result.success, true);
       assert.deepEqual(await app.readReceipt(request.invocationId), result);
     }
     else {
-      assert.equal(result.status, 'rejected');
-      assert.equal(result.admitted, false);
-      assert.equal(result.issue.code, code);
+      assert.equal(modelResult.outcomeStatus, 'rejected');
       assert.equal(modelResult.error.code, code);
       assert.match(modelResult.error.message, /File|target/);
     }
@@ -229,7 +253,7 @@ try {
     const updated = next.messages.find(m => m.content.startsWith('<view view_id="editor_3"'));
     const actions = updated.content.split('\n').find(line => line.startsWith('['));
     assert.deepEqual(JSON.parse(actions), expectedActions);
-    const original = accepted.receipts[selections.findIndex(([id]) => id === 'file')].request;
+    const original = accepted.receipts.find(({ tool }) => tool === 'select_file').request;
     oldSource = await originalTurn.invoke({ ...original, invocationId: 'old-source' });
     assert.equal(oldSource.issue.code, 'TURN_NOT_ACTIVE', JSON.stringify(oldSource));
     assert.equal(oldSource.admitted, false);

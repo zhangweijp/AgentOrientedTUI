@@ -22,18 +22,24 @@ function appClient(desktop, appId) {
     return { app, running: access.app };
 }
 
-export function snapshotSelection(snapshot) {
+export function observationSelection(observation) {
     return {
-        snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
-        refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })),
-        closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id),
+        appId: observation.appId, instanceId: observation.instanceId,
+        viewIds: observation.views.map(view => view.id), toolIds: observation.tools.map(tool => tool.id),
+        refs: observation.refs.map(({ viewId, refId }) => ({ viewId, refId })),
+        closeViewIds: observation.views.filter(view => view.canClose).map(view => view.id),
     };
 }
 
-export async function observe(running) {
-    const result = await running.observe();
-    assert.equal(result.status, 'observed', JSON.stringify(result));
-    return result.snapshot;
+export async function observeOne(turn, running) {
+    const result = await turn.observe([running]);
+    return result.status === 'observed' ? result.apps[0] : result;
+}
+
+export async function inspectObservation(desktop, running) {
+    const turn = desktop.beginTurn();
+    try { return await observeOne(turn, running); }
+    finally { assert.deepEqual(turn.release(), []); }
 }
 
 export async function watchUntil(check, timeoutMs = 5_000) {

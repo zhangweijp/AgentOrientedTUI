@@ -1,7 +1,8 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
-import { createRuntime, type AppSnapshot, type RunningApp } from '../../index.js';
+import { createRuntime, type AppObservation, type RunningApp } from '../../index.js';
+import { observeOne } from '../../e2e-test/__tests__/hosted-node-fixture.js';
 import { createAppId, createDesktopId } from '../../spi/core/id-factory.js';
 import { authorSdk, executionHostFixture } from './__tests__/execution-host-fixture.js';
 
@@ -16,14 +17,9 @@ function runtime(maxWorkers = 1) {
     return createRuntime({ worker: { timeoutMs: 3_000, maxWorkers }, executionBackends: { node: engine.nodeWorkerBackend } });
 }
 
-async function snapshot(app: RunningApp): Promise<AppSnapshot> {
-    const observed = await app.observe();
-    if (observed.status !== 'observed') throw Error(observed.issue.code);
-    return observed.snapshot;
-}
-
-function selection(source: AppSnapshot) {
-    return { snapshot: source, viewIds: source.views.map(view => view.id), toolIds: source.tools.map(tool => tool.id),
+function selection(source: AppObservation) {
+    return { appId: source.appId, instanceId: source.instanceId,
+        viewIds: source.views.map(view => view.id), toolIds: source.tools.map(tool => tool.id),
         refs: [], closeViewIds: [] };
 }
 
@@ -67,19 +63,16 @@ it.each(['sync', 'async'] as const)('keeps the App write after a real SDK %s cle
     const turns = engine.createTurnCoordinator();
     try {
         await owner.start();
-        const observed = await turns.observe(owner.interaction);
+        const turn = turns.beginTurn();
+        const observed = await observeOne(turn, owner.interaction);
         if (observed.status !== 'observed') throw Error(observed.issue.code);
-        const { snapshot } = observed;
-        try {
-            const adopted = turns.adoptTurn({ apps: [{
-                snapshot, viewIds: ['Page'], toolIds: snapshot.tools.map(tool => tool.id), refs: [], closeViewIds: [],
-            }] });
-            if (adopted.status !== 'adopted') throw Error(adopted.issue.code);
-            await expect(adopted.turn.invoke({
-                kind: 'tool', appId, toolId: snapshot.tools[0].id, invocationId: 'save-once',
-                input: { value: 7 },
-            })).resolves.toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
-        } finally { snapshot.release(); }
+        const snapshot = observed.observation;
+        const adopted = turn.adopt({ apps: [selection(snapshot)] });
+        if (adopted.status !== 'adopted') throw Error(adopted.issue.code);
+        await expect(turn.invoke({
+            kind: 'tool', appId, toolId: snapshot.tools[0].id, invocationId: 'save-once',
+            input: { value: 7 },
+        })).resolves.toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
         const close = owner.beginClose();
         expect(owner.beginClose()).toBe(close);
         const report = await close.completion;
@@ -176,14 +169,21 @@ it('shares the Tool across two pages, isolates App instances, and replays failed
         } });
     `);
     const system = runtime(2);
-    const sources: AppSnapshot[] = [];
     try {
         const desktop = await system.createDesktop();
+        const apps: RunningApp[] = [];
         for (const installationId of ['first', 'second']) {
             desktop.registerApp({ installationId, name: appId, modulePath, backend: 'node',
                 config: { journal: join(folder, installationId) } });
-            sources.push(await snapshot(await desktop.openApp(installationId)));
+            apps.push(await desktop.openApp(installationId));
         }
+        const turn = desktop.beginTurn();
+        const observed = await turn.observe(apps);
+        if (observed.status !== 'observed') throw Error(observed.issue.code);
+        const sources = observed.apps.map(result => {
+            if (result.status !== 'observed') throw Error(result.issue.code);
+            return result.observation;
+        });
         const [first, second] = sources;
         expect(first.instanceId).not.toBe(second.instanceId);
         expect(first.appId).not.toBe(second.appId);
@@ -193,9 +193,8 @@ it('shares the Tool across two pages, isolates App instances, and replays failed
             expect(new Set(source.views.map(view => view.viewInstanceId)).size).toBe(2);
             expect(source.views.map(view => view.toolIds)).toEqual([[source.tools[0].id], [source.tools[0].id]]);
         }
-        const adopted = desktop.adoptTurn({ apps: sources.map(selection) });
+        const adopted = turn.adopt({ apps: sources.map(selection) });
         if (adopted.status !== 'adopted') throw Error(adopted.issue.code);
-        const { turn } = adopted;
         const save = { kind: 'tool' as const, appId: first.appId, toolId: first.tools[0].id,
             invocationId: 'save', viewId: first.views[0].id, input: { mode: 'failed' } };
         await expect(turn.invoke({ ...save, appId: second.appId })).resolves.toMatchObject({ status: 'rejected', admitted: false });
@@ -214,7 +213,6 @@ it('shares the Tool across two pages, isolates App instances, and replays failed
         await expect(readFile(join(folder, 'first'), 'utf8')).resolves.toBe('Alpha.txt\nBeta.txt\n');
         await expect(readFile(join(folder, 'second'), 'utf8')).resolves.toBe('Beta.txt\n');
     } finally {
-        for (const source of sources) source.release();
         await system.beginClose().completion;
     }
 });
@@ -253,11 +251,13 @@ it('a held real Tool can honor the App abort signal and report its outcome befor
         const desktop = await system.createDesktop();
         desktop.registerApp({ installationId: 'held', name: appId, modulePath, backend: 'node', config: { directory: folder } });
         const running = await desktop.openApp('held');
-        const source = await snapshot(running);
-        const adopted = desktop.adoptTurn({ apps: [selection(source)] });
-        source.release();
+        const turn = desktop.beginTurn();
+        const observed = await observeOne(turn, running);
+        if (observed.status !== 'observed') throw Error(observed.issue.code);
+        const source = observed.observation;
+        const adopted = turn.adopt({ apps: [selection(source)] });
         if (adopted.status !== 'adopted') throw Error(adopted.issue.code);
-        const inFlight = adopted.turn.invoke({ kind: 'tool', appId, toolId: source.tools[0].id, invocationId: 'held', input: {} });
+        const inFlight = turn.invoke({ kind: 'tool', appId, toolId: source.tools[0].id, invocationId: 'held', input: {} });
         await vi.waitFor(async () => expect(await order()).toBe('entered\n'));
         const closing = running.beginClose();
         await expect(inFlight).resolves.toMatchObject({ status: 'completed', admitted: true, result: { success: false,

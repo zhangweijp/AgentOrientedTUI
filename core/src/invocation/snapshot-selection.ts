@@ -3,10 +3,10 @@ import { LOCAL_JSON_LIMITS } from '../snapshot/snapshot-support.js';
 import { isAppId, isInstanceName, isRefId, type StoredSnapshot } from '../snapshot/types.js';
 import { refConsumerAllowed } from '../tool/ref-path.js';
 import { refSelectionKey } from '../tool/snapshot-value-arguments.js';
-import type { AppInteractionPolicy, AppSnapshot, Issue, RefConsumer, RefGrant } from './app-interaction-types.js';
+import type { AppInteractionPolicy, AppObservation, Issue, RefConsumer, RefGrant } from './app-interaction-types.js';
 
 type ProjectGrant = Awaited<ReturnType<AppInteractionPolicy['project']>>;
-type SnapshotMetadata = Pick<AppSnapshot, 'views' | 'tools' | 'refs'>;
+type SnapshotMetadata = Pick<AppObservation, 'views' | 'tools' | 'refs'>;
 
 export class SnapshotRequestError {
     readonly issue: Issue;
@@ -111,7 +111,7 @@ export function projectSnapshot(source: StoredSnapshot, input: unknown, canExpos
         tools: Object.freeze(tools) as SnapshotMetadata['tools'] });
 }
 
-export function selectSnapshot(snapshot: AppSnapshot, input: unknown) {
+export function selectSnapshot(snapshot: AppObservation, input: unknown) {
     const selection = jsonRecord(input, ['viewIds', 'toolIds', 'refs', 'closeViewIds'], invalidSelection, '$');
     const views = new Map(snapshot.views.map(view => [view.id, view]));
     const viewIds = selectIds(selection.viewIds, new Set(views.keys()), invalidSelection, '$.viewIds');

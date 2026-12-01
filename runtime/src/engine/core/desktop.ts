@@ -1,5 +1,5 @@
 import {
-    AOTUIError, type AppID, type DesktopID, type ReceiptAccess, type ReceiptLocator, type TurnSelection, type WaitOptions,
+    AOTUIError, type AppID, type DesktopID, type ReceiptAccess, type ReceiptLocator, type WaitOptions,
 } from '@aotui/core';
 import { createTurnCoordinator } from '@aotui/core/host';
 import type { UpdateSignal } from '../../spi/core/signals.js';
@@ -42,8 +42,16 @@ export class Desktop implements IDesktop {
     private logsReleased = false;
 
     private readonly appManager: AppManager;
-    private readonly turns = createTurnCoordinator();
     private readonly runningApps = new WeakMap<AppWorkerHost, RunningApp>();
+    private readonly turns = createTurnCoordinator<RunningApp>(app => {
+        if (this.isClosing || !app || typeof app !== 'object') return;
+        const appId: unknown = Object.getOwnPropertyDescriptor(app, 'appId')?.value;
+        const instanceId: unknown = Object.getOwnPropertyDescriptor(app, 'instanceId')?.value;
+        if (typeof appId !== 'string' || typeof instanceId !== 'string') return;
+        const owner = this.appManager.getOwner(appId as AppID);
+        if (owner && this.runningApps.get(owner) === app && this.appManager.isRunning(owner.appId, instanceId))
+            return owner.interaction;
+    });
 
     constructor(readonly id: DesktopID, options?: DesktopOptions) {
         const runtimeConfig = options?.runtimeConfig ?? RUNTIME_DEFAULTS;
@@ -103,7 +111,6 @@ export class Desktop implements IDesktop {
         if (!app) {
             app = Object.freeze({
                 appId, instanceId,
-                observe: () => this.turns.observe(owner.interaction, current),
                 preview: () => current() ? owner.preview() : Promise.resolve(appInteractionUnavailable()),
                 readReceipt: (invocationId: string, options?: WaitOptions) =>
                     this.readReceipt({ appId, instanceId, invocationId }, options),
@@ -121,8 +128,9 @@ export class Desktop implements IDesktop {
         return owner.beginClose();
     }
 
-    adoptTurn(selection: TurnSelection) {
-        return this.turns.adoptTurn(selection);
+    beginTurn() {
+        this.assertActive();
+        return this.turns.beginTurn();
     }
 
     async readReceipt(locator: ReceiptLocator, options?: WaitOptions): Promise<ReceiptAccess> {

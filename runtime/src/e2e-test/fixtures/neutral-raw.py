@@ -116,6 +116,25 @@ for line in sys.stdin:
         reply(id_, "done", frame=frame, viewTypes=declarations)
     elif kind == "observe":
         assert set(req) == {"type", "id"}
+        if mode in ("abandoned-observe-done", "abandoned-observe-failed"):
+            if original is None:
+                original = id_
+                (folder / "sample-held").touch()
+                continue
+            current = deepcopy(frame)
+            current["sourceEpoch"] += 1
+            current["views"][1]["body"] = "current original"
+            if mode == "abandoned-observe-done":
+                late = deepcopy(current)
+                late["sourceEpoch"] += 1
+                late["views"][1]["body"] = "abandoned original"
+                reply(original, "done", frame=late)
+                reply(id_, "done", frame=current)
+            else:
+                reply(id_, "done", frame=current)
+                reply(original, "failed", issue={"code": "APP_PROJECTION_FAILED", "message": "abandoned original failed"})
+            original = None
+            continue
         if mode == "tool-pressure":
             frame["views"][2]["tools"] = enabled_names if projection_fault else []
         elif projection_fault:

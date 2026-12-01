@@ -1,6 +1,6 @@
 export { createSnapshotCore } from './snapshot/store.js';
 export { createAppInteraction, createHostedAppInteraction } from './invocation/app-interaction.js';
-export { createTurnCoordinator } from './invocation/request-sources.js';
+export { createTurnCoordinator, getTurnObservations } from './invocation/request-sources.js';
 export { parseRefAddress } from './tool/ref-parameters.js';
 export { encodeRefLiteral, formatRefPath, REF_ADDRESS_PREFIX, refConsumerAllowed, refPath, scopeAllows } from './tool/ref-path.js';
 export { prepareViewTypeParameters, type RefArgumentSource, type SnapshotValueRefSource } from './tool/snapshot-value-arguments.js';

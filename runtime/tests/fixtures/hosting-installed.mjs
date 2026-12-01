@@ -21,26 +21,34 @@ let lastId = 0;
 async function inspect(app, check = () => true) {
     const deadline = Date.now() + 6_000;
     do {
-        const observed = await app.observe();
-        assert.equal(observed.status, 'observed', JSON.stringify(observed));
-        if (check(observed.snapshot)) return observed.snapshot;
-        assert.deepEqual(observed.snapshot.release(), []);
+        const turn = desktop.beginTurn();
+        let keep = false;
+        try {
+            const observed = await turn.observe([app]);
+            assert.equal(observed.status, 'observed', JSON.stringify(observed));
+            const outcome = observed.apps[0];
+            assert.equal(outcome.status, 'observed', JSON.stringify(outcome));
+            if (check(outcome.observation)) {
+                keep = true;
+                return { turn, snapshot: outcome.observation };
+            }
+        } finally { if (!keep) assert.deepEqual(turn.release(), []); }
         await pause(20);
     } while (Date.now() < deadline);
     assert.fail('App did not publish the expected state: ' + app.appId);
 }
 
 async function adopt(app, check) {
-    const snapshot = await inspect(app, check);
+    const { turn, snapshot } = await inspect(app, check);
     try {
-        const result = desktop.adoptTurn({ apps: [{
-            snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+        const result = turn.adopt({ apps: [{
+            appId: snapshot.appId, instanceId: snapshot.instanceId,
+            viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
             refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })),
             closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id),
         }] });
         assert.equal(result.status, 'adopted', JSON.stringify(result));
         assert.deepEqual(result.cleanupIssues, []);
-        const { turn } = result;
         return {
             turn, snapshot,
             request(name, input, viewId) {
@@ -51,7 +59,7 @@ async function adopt(app, check) {
             },
             close(viewId) { return turn.invoke({ kind: 'closeView', appId: app.appId, viewId, invocationId: 'close-' + ++lastId }); },
         };
-    } finally { assert.deepEqual(snapshot.release(), []); }
+    } finally { if (!turn.isCurrent) assert.deepEqual(turn.release(), []); }
 }
 function success(receipt) {
     assert.equal(receipt.status, 'completed', JSON.stringify(receipt));
@@ -154,7 +162,7 @@ try {
         assert.equal(plan.snapshot.views.find(view => view.id === 'root').static, true);
         success(await plan.turn.invoke(plan.request('create_plan', { title: 'Stage 4 acceptance' })));
         const view = await inspect(app, snapshot => snapshot.views.some(view => view.body.includes('Stage 4 acceptance')));
-        view.release();
+        assert.deepEqual(view.turn.release(), []);
         return 'plan saved';
     });
 
@@ -178,7 +186,7 @@ try {
         success(await plan.turn.invoke(plan.request('new_terminal_and_send_command', { command: "printf 'aotui-stage-4\\n'" })));
         const output = await inspect(app, snapshot => snapshot.views.some(view => view.type === 'Terminal' && view.body.includes('aotui-stage-4')));
         assert.ok(output.views.find(view => view.type === 'Terminal')?.canClose);
-        output.release();
+        assert.deepEqual(output.turn.release(), []);
         return 'real command output';
     });
 
@@ -189,7 +197,7 @@ try {
         assert.equal(result.result.success, false);
         assert.equal(result.result.error.code, 'FETCH_FAILED');
         const contents = await inspect(app, snapshot => snapshot.views.some(view => view.type === 'Page' && /http/.test(view.body)));
-        contents.release();
+        assert.deepEqual(contents.turn.release(), []);
         return 'business error in receipt and Page';
     });
     facts.passed = true;

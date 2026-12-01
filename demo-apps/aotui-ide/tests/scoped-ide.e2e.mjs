@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { repo, factsFile, facts, working, consumer, modules, apps, finish, start, scope, snapshot, toolNames, viewText, fileView, invoke, close, eventuallyProjected, runCase } from './ide-test-harness.mjs';
+import { pathToFileURL } from 'node:url';
+import { repo, factsFile, facts, working, consumer, modules, apps, finish, start, capture, adopt, latestObservation, toolNames, viewText, fileView, invoke, close, eventuallyProjected, runCase } from './ide-test-harness.mjs';
 
 const workspaceTools = ['search_files_by_pattern', 'search_files_by_content', 'multi_open_file', 'multi_close_file', 'create_file',
     'batch_edit', 'multi_open_dirs', 'multi_close_dirs', 'add_folder_to_workspace', 'remove_folder_from_workspace', 'refresh_workspace'];
@@ -25,14 +26,12 @@ function assertJsonRecord(actual, expected, label) {
     }
 }
 async function inspectTools(app, viewId) {
-    const observed = await scope(app).observe();
-    assert.equal(observed.status, 'observed', JSON.stringify(observed));
-    const { snapshot } = observed;
+    const { turn, observation } = await capture(app);
     try {
-        const view = snapshot.views.find(view => view.id === viewId);
+        const view = observation.views.find(view => view.id === viewId);
         assert.ok(view, 'Expected to observe ' + viewId);
-        return { view, tools: snapshot.tools.filter(tool => view.toolIds.includes(tool.id)) };
-    } finally { assert.deepEqual(snapshot.release(), []); }
+        return { view, tools: observation.tools.filter(tool => view.toolIds.includes(tool.id)) };
+    } finally { assert.deepEqual(turn.release(), []); }
 }
 try {
     const root = path.join(working, 'workspace'), other = path.join(working, 'workspace-sibling');
@@ -44,16 +43,61 @@ try {
     let a = await start(root, 'a');
     const b = await start(root, 'b');
     const historyPath = path.join(working, 'history/a.json');
+    await runCase('XML presents control characters visibly while IDE edits literal escape text byte for byte', async () => {
+        const project = path.join(working, 'xml-edit');
+        await fs.mkdir(project);
+        const file = path.join(project, 'literal.txt');
+        const literal = '\\u{001b}';
+        const control = String.fromCharCode(27);
+        const original = 'literal:' + literal + '\ncontrol:' + control + '\n';
+        await fs.writeFile(file, original);
+        const app = await start(project, 'xml-edit');
+        await invoke(app, 'multi_open_file', { filePaths: [file] });
+        const turn = app.desktop.beginTurn();
+        try {
+            const batch = await turn.observe([app.app]);
+            assert.equal(batch.status, 'observed');
+            const observed = batch.apps[0];
+            assert.equal(observed.status, 'observed');
+            const observation = observed.observation;
+            const view = observation.views.find(view => view.type === 'FileDetail' && view.body.includes(file));
+            assert.ok(view);
+            assert.ok(view.body.includes('literal:' + literal));
+            assert.ok(view.body.includes('control:' + control));
+            const runtimePackage = pathToFileURL(path.join(modules, '@aotui/runtime/package.json'));
+            const manifest = JSON.parse(await fs.readFile(runtimePackage, 'utf8'));
+            const { projectDesktop } = await import(new URL(manifest.exports['./adapters'].import, runtimePackage));
+            const { appId, instanceId } = observation;
+            const presentation = projectDesktop({ turn, apps: [{ appId, instanceId }],
+                catalog: app.desktop.listApps().map(app => ({ app })), capabilities: [] });
+            const displayed = presentation.views.find(page => page.viewId === view.id);
+            assert.ok(displayed.content.includes('literal:' + literal));
+            assert.ok(displayed.content.includes('control:' + literal));
+            assert.equal(displayed.content.includes(control), false);
+            assert.ok(view.body.includes('control:' + control), 'The original observation still contains the control character');
+            assert.equal(await fs.readFile(file, 'utf8'), original);
+            const adopted = turn.adopt(presentation.selection);
+            assert.equal(adopted.status, 'adopted', JSON.stringify(adopted));
+            assert.deepEqual(adopted.cleanupIssues, []);
+            const edit = await invoke(app, 'edit_file', { oldString: 'literal:' + literal, newString: 'edited:' + literal },
+                { view: view.id, turn, observation });
+            assert.equal(edit.result.data.diskCommitted, true);
+            assert.deepEqual(await fs.readFile(file), Buffer.from('edited:' + literal + '\ncontrol:' + control + '\n'));
+        } finally {
+            assert.deepEqual(turn.release(), []);
+        }
+        await close(app);
+    });
     await runCase('workspace discovery, ViewType Tool sharing, app-owned open-file check, exact range, two Apps', async () => {
         const initial = await inspectTools(a, 'workspace');
         assert.deepEqual(initial.tools.map(tool => tool.name).sort(), workspaceTools.filter(name => name !== 'batch_edit').sort());
-        assert.equal(snapshot(a).views.filter(view => view.type === 'FileDetail').length, 0);
+        assert.equal(latestObservation(a).views.filter(view => view.type === 'FileDetail').length, 0);
         assert.ok(!toolNames(a).includes('batch_edit'), 'batch_edit is unavailable while no file is loaded');
         for (const name of fileMutations) assert.ok(!toolNames(a).includes(name), name + ' is absent before a file is opened');
         assert.match(viewText(a, 'root'), /### FileDetail[\s\S]*?edit_file/, 'Root lists registered FileDetail tools before any file opens');
         await invoke(a, 'multi_open_file', { filePaths: [file] });
         assert.ok(toolNames(a).includes('batch_edit'), 'batch_edit becomes available after a file is loaded');
-        const onlyA = snapshot(a).views.filter(view => view.type === 'FileDetail');
+        const onlyA = latestObservation(a).views.filter(view => view.type === 'FileDetail');
         assert.equal(onlyA.length, 1);
         const secondBefore = await fs.readFile(second, 'utf8');
         const rejectedB = await invoke(a, 'edit_file', { filePath: second, oldString: '7', newString: '8' }, {
@@ -65,7 +109,7 @@ try {
         await invoke(a, 'multi_close_file', { filePaths: [file] });
         assert.ok(!toolNames(a).includes('batch_edit'), 'batch_edit is withdrawn after the last loaded file closes');
         await invoke(a, 'multi_open_file', { filePaths: [file, second, file], offset: 1, limit: 1 });
-        const details = snapshot(a).views.filter(view => view.type === 'FileDetail');
+        const details = latestObservation(a).views.filter(view => view.type === 'FileDetail');
         assert.equal(details.length, 2); assert.equal(new Set(details.map(view => view.id)).size, 2);
         const toolsByName = new Map();
         for (const detail of details) {
@@ -85,7 +129,7 @@ try {
         assert.deepEqual(workspace.tools.map(tool => tool.name).sort(), [...workspaceTools].sort());
         assert.ok(workspace.tools.some(tool => tool.name === 'batch_edit'), 'Batch editing becomes available after files are loaded');
         assert.match(viewText(a, fileView(a, file).id), /00002\|/); assert.doesNotMatch(viewText(a, fileView(a, file).id), /00001\|/);
-        assert.equal(snapshot(b).views.filter(view => view.type === 'FileDetail').length, 0);
+        assert.equal(latestObservation(b).views.filter(view => view.type === 'FileDetail').length, 0);
         await invoke(a, 'multi_open_dirs', { dirPaths: [path.join(root, 'src')] });
         await invoke(a, 'multi_close_dirs', { dirPaths: [path.join(root, 'src')] });
         await invoke(a, 'refresh_workspace', {}, { changes: false });
@@ -114,7 +158,7 @@ try {
     await runCase('real TypeScript seven queries, current document changes, readonly diagnostic slice', async () => {
         await invoke(b, 'multi_open_file', { filePaths: [second] });
         const otherApp = await invoke(b, 'lsp_hover', { line: 1, character: 14 }, { view: fileView(b, second).id });
-        assert.ok(panel(b, fileView(b, second).id, 'hover').value); assert.equal(snapshot(b).views.filter(view => view.type === 'FileDetail').length, 1);
+        assert.ok(panel(b, fileView(b, second).id, 'hover').value); assert.equal(latestObservation(b).views.filter(view => view.type === 'FileDetail').length, 1);
         const otherFile = path.join(other, 'other.ts'); await fs.writeFile(otherFile, 'export const otherRoot = "other";\n');
         await invoke(a, 'multi_open_file', { filePaths: [otherFile] });
         await invoke(a, 'lsp_hover', { line: 1, character: 16 }, { view: fileView(a, otherFile).id });
@@ -129,13 +173,11 @@ try {
             ['lsp_incoming_calls', { line: 1, character: 18 }],
             ['lsp_outgoing_calls', { line: 2, character: 18 }],
         ];
-        const client = scope(a), observed = await client.observe();
-        assert.equal(observed.status, 'observed', JSON.stringify(observed.issue));
-        const sampled = observed.snapshot;
-        const turn = client.adopt(sampled);
+        const { turn, observation } = await capture(a);
         try {
+            adopt(turn, observation);
             for (const [name, args] of queries) {
-                const outcome = await invoke(a, name, args, { view, turn, sampled });
+                const outcome = await invoke(a, name, args, { view, turn, observation });
                 const kind = ({ lsp_hover: 'hover', lsp_goto_definition: 'definition', lsp_find_references: 'references', lsp_get_diagnostics: 'diagnostics', lsp_document_symbol: 'symbols', lsp_incoming_calls: 'incoming', lsp_outgoing_calls: 'outgoing' })[name];
                 assert.ok(JSON.stringify(panel(a, view, kind).value).length > 2, name + ' has a real nonempty View result');
                 assert.equal(outcome.result.data.value, undefined, 'Business results are only in Views');
@@ -163,7 +205,7 @@ try {
         assert.deepEqual([...new Set(toolNames(a))].sort(), [...workspaceTools, ...fileMutations, ...languageTools,
             'read_loaded_diagnostics', 'create_file_if_absent'].sort());
         await invoke(a, 'closeView', {}, { view: 'search' });
-        assert.equal(snapshot(a).views.some(view => view.id === 'search'), false);
+        assert.equal(latestObservation(a).views.some(view => view.id === 'search'), false);
         await invoke(a, 'search_files_by_content', { pattern: 'caller\\(', include: '**/*.ts' });
         await eventuallyProjected(a, () => viewText(a, 'search').includes(file), 'SearchResult matches');
         const search = await inspectTools(a, 'search');
@@ -173,7 +215,7 @@ try {
         assert.doesNotMatch(before, /close_search_view/);
         await invoke(a, 'search_files_by_content', { pattern: '[' }, { status: 'failed', changes: false });
         assert.equal(viewText(a, 'search'), before);
-        const createView = snapshot(a).views.find(view => view.type === 'WorkspaceCreate' && view.name === 'Workspace: ' + root).id;
+        const createView = latestObservation(a).views.find(view => view.type === 'WorkspaceCreate' && view.name === 'Workspace: ' + root).id;
         const relativePath = 'src/slice.ts', target = path.join(root, relativePath), content = 'export const 雪 = "😀";\n';
         const created = await invoke(a, 'create_file_if_absent', { relativePath, content }, { view: createView, changes: false });
         assertJsonRecord(created.result, { success: true, data: {
@@ -203,17 +245,16 @@ try {
         const rename = await invoke(a, 'rename_file', { newPath: renamed }, { view: beforeView.id });
         assert.equal(fileView(a, renamed).id, beforeView.id); assert.equal(fileView(a, renamed).viewInstanceId, beforeView.viewInstanceId);
         assert.equal(rename.result.data.view_id, beforeView.id);
-        const renamedView = fileView(a, renamed), content = await fs.readFile(renamed), stale = scope(a);
-        const observed = await stale.observe();
-        assert.equal(observed.status, 'observed', JSON.stringify(observed.issue));
-        const sampled = observed.snapshot;
-        const turn = stale.adopt(sampled);
-        const writeTool = sampled.tools.find(tool => tool.name === 'write_file');
-        assert.ok(writeTool);
-        assert.ok(sampled.views.find(view => view.id === renamedView.id)?.toolIds.includes(writeTool.id), 'the observed file owns the write operation');
-        const replacement = renamed + '.replacement'; await fs.writeFile(replacement, content); await fs.rename(replacement, renamed);
-        try { await invoke(a, 'write_file', { content: 'bad' }, { view: renamedView.id, status: 'failed', changes: false, turn, sampled }); }
-        finally { turn.release(); }
+        const renamedView = fileView(a, renamed), content = await fs.readFile(renamed);
+        const { turn, observation } = await capture(a);
+        try {
+            adopt(turn, observation);
+            const writeTool = observation.tools.find(tool => tool.name === 'write_file');
+            assert.ok(writeTool);
+            assert.ok(observation.views.find(view => view.id === renamedView.id)?.toolIds.includes(writeTool.id), 'the observed file owns the write operation');
+            const replacement = renamed + '.replacement'; await fs.writeFile(replacement, content); await fs.rename(replacement, renamed);
+            await invoke(a, 'write_file', { content: 'bad' }, { view: renamedView.id, status: 'failed', changes: false, turn, observation });
+        } finally { assert.deepEqual(turn.release(), []); }
         assert.deepEqual(await fs.readFile(renamed), content);
         await invoke(a, 'multi_open_file', { filePaths: [renamed] }, { changes: false });
         await invoke(a, 'delete_file', {}, { view: fileView(a, renamed).id });
@@ -224,22 +265,22 @@ try {
         await invoke(a, 'multi_close_file', { filePaths: [second, second] });
     });
     await runCase('shutdown, actual resource release, fresh Worker and managed restoration', async () => {
-        const oldView = fileView(a, file), original = scope(a), observed = await original.observe();
-        assert.equal(observed.status, 'observed', JSON.stringify(observed.issue));
-        const sampled = observed.snapshot;
-        assert.ok(sampled.views.find(view => view.id === oldView.id)?.canClose);
-        const oldTurn = original.adopt(sampled);
-        await close(a);
-        await close(b);
-        const restarted = await start(root, a.id, { data: a.data, sessionKey: 'a', historyPath });
-        assert.notEqual(restarted.worker, a.worker);
-        assert.notEqual(snapshot(restarted).instanceId, sampled.instanceId);
+        const oldView = fileView(a, file);
+        const { turn, observation } = await capture(a);
+        let restarted;
         try {
-            const stale = await oldTurn.invoke({ kind: 'closeView', appId: sampled.appId, invocationId: 'stale-before-restart', viewId: oldView.id });
+            assert.ok(observation.views.find(view => view.id === oldView.id)?.canClose);
+            adopt(turn, observation);
+            await close(a);
+            await close(b);
+            restarted = await start(root, a.id, { data: a.data, sessionKey: 'a', historyPath });
+            assert.notEqual(restarted.worker, a.worker);
+            assert.notEqual(latestObservation(restarted).instanceId, observation.instanceId);
+            const stale = await turn.invoke({ kind: 'closeView', appId: observation.appId, invocationId: 'stale-before-restart', viewId: oldView.id });
             assert.equal(stale.status, 'rejected');
             assert.equal(stale.admitted, false);
             assert.equal(stale.issue.code, 'TURN_NOT_ACTIVE');
-        } finally { oldTurn.release(); }
+        } finally { assert.deepEqual(turn.release(), []); }
         assert.ok(fileView(restarted, file)); assert.ok(!fileView(restarted, second));
         await close(restarted);
     });

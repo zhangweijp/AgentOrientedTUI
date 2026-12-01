@@ -1,23 +1,25 @@
 import { expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import type { AppSnapshot, Issue, TurnSelection } from '@aotui/runtime';
+import type { AppID, AppObservation, Issue, ObserveResult, TurnSelection } from '@aotui/runtime';
 
 type Fields = Record<string, unknown>;
 type Reply = { id: number | null; result?: unknown; error?: Issue };
-type App = { app: string; appId: string; instanceId: string };
-type Sample = Omit<AppSnapshot, 'release'>;
-type Selection = Omit<TurnSelection['apps'][number], 'snapshot'> & { snapshotId: string };
-type Plan = { status: string; apps: Selection[]; tools: (Fields & { name: string })[]; views: { content: string; static?: true }[];
+type App = { app: string; appId: AppID; instanceId: string };
+type Selection = TurnSelection['apps'][number];
+type Plan = { status: string; selection: { turnId: string; apps: Selection[] }; tools: (Fields & { name: string })[];
+    views: { appId: AppID; instanceId: string; content: string; static?: true }[];
     closeRoutes: { appId: string; viewId: string }[]; desktop: string; issues: unknown[]; systemIssues: unknown[] };
 const consumer = process.env.AOTUI_PACKAGE_CONSUMER_DIR;
 const cli = resolve(consumer ?? '.', consumer ? 'node_modules/@aotui/runtime/dist/stdio.js' : 'runtime/dist/stdio.js');
 const sdk = pathToFileURL(resolve(consumer ?? '.', consumer ? 'node_modules/@aotui/sdk/dist/index.js' : 'sdk/dist/index.js')).href;
 const late = resolve('runtime/src/e2e-test/fixtures/neutral-raw.py');
+const examples = resolve(consumer ?? '.', consumer ? 'node_modules/@aotui/runtime/examples' : 'runtime/examples');
 
 function bridge() {
     const child = spawn(process.execPath, [cli], { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -64,7 +66,8 @@ function bridge() {
     };
 }
 
-const hello = { protocol: 'aotui-stdio', majorVersion: 4 };
+const vectors = JSON.parse(readFileSync(join(examples, 'stdio-v5-vectors.json'), 'utf8'));
+const hello: { protocol: string; majorVersion: number } = vectors.initialize.params;
 const source = `
 import { createApp, createView, defineViewType, ref } from ${JSON.stringify(sdk)};
 import { existsSync, writeFileSync } from 'node:fs';
@@ -97,32 +100,42 @@ export default createApp({ app_name: 'narrow', initialize(app) {
 } });
 `;
 
-async function observe(client: ReturnType<typeof bridge>, app: App): Promise<Sample> {
-    const observed = await client.call<{ status: string; snapshot: Sample }>('observe', { app: app.app });
-    expect(observed.status).toBe('observed');
-    return observed.snapshot;
+async function begin(client: ReturnType<typeof bridge>) {
+    return (await client.call<{ turnId: string }>('beginTurn')).turnId;
 }
 
-function choose(sample: Sample): Selection {
+async function observe(client: ReturnType<typeof bridge>, turnId: string, ...apps: App[]): Promise<AppObservation[]> {
+    const result = await client.call<ObserveResult>('observe', { turnId, apps: apps.map(app => app.app) });
+    if (result.status !== 'observed') throw new Error(JSON.stringify(result));
+    expect(result.apps).toHaveLength(apps.length);
+    return result.apps.map((entry, index) => {
+        if (entry.status !== 'observed') throw new Error(JSON.stringify(entry));
+        expect(entry.observation).toMatchObject({ appId: apps[index].appId, instanceId: apps[index].instanceId });
+        return entry.observation;
+    });
+}
+
+function choose(sample: AppObservation): Selection {
     return {
-        snapshotId: sample.id, viewIds: sample.views.map(view => view.id),
+        appId: sample.appId, instanceId: sample.instanceId, viewIds: sample.views.map(view => view.id),
         toolIds: sample.tools.filter(tool => tool.name === 'read').map(tool => tool.id),
         refs: sample.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [],
     };
 }
 
-it('switches directly to major 4 and adopts exactly the selected native Tools, Ref and close actions', async () => {
-    const folder = await mkdtemp(join(tmpdir(), 'aotui-stdio-v4-'));
+it('switches directly to major 5 and adopts exactly the selected native Tools, Ref and close actions', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'aotui-stdio-v5-'));
     const client = bridge();
     const modulePath = join(folder, 'app.mjs');
     await writeFile(modulePath, source);
     try {
-        for (const majorVersion of [1, 2, 3]) {
+        for (const majorVersion of [1, 2, 3, vectors.unsupportedMajor]) {
             expect(await client.request('initialize', { ...hello, majorVersion }))
                 .toMatchObject({ error: { code: 'PROTOCOL_UNSUPPORTED', path: '$.majorVersion' } });
         }
-        expect(await client.call('initialize', hello)).toEqual({ ...hello, capabilities: [] });
-        for (const method of ['beginCandidateScope', 'discardScope', 'getAppWindows', 'revokeWindowAccess', 'readDesktopReceipt', 'closeView'])
+        expect(await client.call('initialize', hello)).toEqual(vectors.initialize.result);
+        for (const method of [...vectors.retiredMethods, 'beginCandidateScope', 'discardScope', 'getAppWindows',
+            'revokeWindowAccess', 'readDesktopReceipt', 'closeView'])
             expect(await client.request(method)).toMatchObject({ error: { code: 'METHOD_NOT_FOUND' } });
         expect(await client.request('registerApp', { installationId: 'legacy', localPath: folder }))
             .toMatchObject({ error: { code: 'INVALID_REQUEST' } });
@@ -134,26 +147,35 @@ it('switches directly to major 4 and adopts exactly the selected native Tools, R
             .toEqual({ status: 'ready', ...app });
         expect(await client.call('preview', { app: app.app })).toMatchObject({ status: 'previewed',
             views: [{ id: 'guide', static: true }, { id: 'detail' }] });
-        const first = await observe(client, app), second = await observe(client, app);
-        expect(first.id).not.toBe(second.id);
+        const firstTurnId = await begin(client);
+        expect(await client.request('beginTurn')).toMatchObject({ error: { code: 'TURN_PREPARING_EXISTS' } });
+        expect(await client.call('adoptTurn', { turnId: firstTurnId, selection: { apps: [] } }))
+            .toMatchObject({ status: 'rejected', issue: { code: 'TURN_OBSERVE_INCOMPLETE' } });
+        const [first] = await observe(client, firstTurnId, app);
+        expect(first).not.toHaveProperty('id');
         expect(first).not.toHaveProperty('release');
+        expect(first).not.toHaveProperty('snapshotId');
         expect(first.refs.find(ref => ref.refId === 'limited')).not.toHaveProperty('value');
         expect(first.refs.find(ref => ref.refId === 'numbers')).toMatchObject({ itemType: 'Score' });
         expect(first.refs.find(ref => ref.refId === 'numbers')).not.toHaveProperty('refType');
-        expect(await client.request('observe', { scopeId: 'old', app: app.app })).toMatchObject({ error: { code: 'INVALID_REQUEST' } });
+        expect(await client.request('observe', { turnId: firstTurnId, app: app.app })).toMatchObject({ error: { code: 'INVALID_REQUEST' } });
+        expect(await client.request('releaseTurn', { turn: firstTurnId })).toMatchObject({ error: { code: 'INVALID_REQUEST' } });
+        expect(await client.call('observe', { turnId: firstTurnId, apps: [] }))
+            .toMatchObject({ status: 'rejected', issue: { code: 'TURN_ALREADY_OBSERVED' } });
 
         const selection = choose(first), { refs: _ignored, ...missingGrant } = selection;
-        expect(await client.call('adoptTurn', { apps: [missingGrant] })).toMatchObject({ status: 'rejected' });
-        expect(await client.call('adoptTurn', { apps: [{ ...selection, viewIds: [] }] })).toMatchObject({ status: 'rejected' });
-        expect(await client.call('adoptTurn', { apps: [{ ...selection, refs: null }] })).toMatchObject({ status: 'rejected' });
-        const original = await client.call<{ turn: string }>('adoptTurn', { apps: [selection] });
-        expect(await client.call('releaseSample', { snapshotId: first.id })).toEqual({ cleanupIssues: [] });
-        expect(await client.call('adoptTurn', { apps: [selection] })).toMatchObject({ status: 'rejected' });
+        const adoptFirst = (appSelection: unknown) => client.call('adoptTurn', { turnId: firstTurnId, selection: { apps: [appSelection] } });
+        expect(await adoptFirst(missingGrant)).toMatchObject({ status: 'rejected' });
+        expect(await adoptFirst({ ...selection, viewIds: [] })).toMatchObject({ status: 'rejected' });
+        expect(await adoptFirst({ ...selection, refs: null })).toMatchObject({ status: 'rejected' });
+        expect(await adoptFirst({ ...selection, snapshotId: 'old' })).toMatchObject({ status: 'rejected', issue: { code: 'TURN_SELECTION_INVALID' } });
+        expect(await adoptFirst(selection)).toEqual({ status: 'adopted', turnId: firstTurnId, cleanupIssues: [] });
+        expect(await adoptFirst(selection)).toMatchObject({ status: 'rejected' });
         const read = first.tools.find(tool => tool.name === 'read')!.id;
         const bad = first.tools.find(tool => tool.name === 'bad')!.id;
         const address = '$ref.' + app.appId + '.detail.data';
         const limited = '$ref.' + app.appId + '.detail.limited';
-        const invocation = { turn: original.turn, kind: 'tool', appId: app.appId, toolId: read, invocationId: 'read', input: { value: address } };
+        const invocation = { turnId: firstTurnId, kind: 'tool', appId: app.appId, toolId: read, invocationId: 'read', input: { value: address } };
         const receipt = await client.call('invoke', invocation);
         expect(receipt).toMatchObject({ status: 'completed', admitted: true, appId: app.appId, instanceId: app.instanceId,
             invocationId: 'read', result: { success: true, data: { value: 'alpha', calls: 1 } } });
@@ -164,40 +186,59 @@ it('switches directly to major 4 and adopts exactly the selected native Tools, R
             .toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'TOOL_UNAVAILABLE' } });
         expect(await client.call('readReceipt', { app: app.app, invocationId: 'read' })).toEqual(receipt);
         expect(await client.call('readReceipt', { appId: app.appId, instanceId: app.instanceId, invocationId: 'read' })).toEqual(receipt);
-        expect(await client.call('readPublicRefs', { turn: original.turn, addresses: [] })).toEqual({ status: 'ready', refs: [] });
-        expect(await client.call('readPublicRefs', { turn: original.turn, addresses: [address, address] }))
+        expect(await client.call('readPublicRefs', { turnId: firstTurnId, addresses: [] })).toEqual({ status: 'ready', refs: [] });
+        expect(await client.call('readPublicRefs', { turnId: firstTurnId, addresses: [address, address] }))
             .toMatchObject({ status: 'ready', refs: [{ value: 'alpha' }] });
-        expect(await client.call('readPublicRefs', { turn: original.turn, addresses: [limited] }))
+        expect(await client.call('readPublicRefs', { turnId: firstTurnId, addresses: [limited] }))
             .toMatchObject({ status: 'rejected', issue: { code: 'REF_VALUE_PRIVATE' } });
-        expect(await client.call('inspectRef', { turn: original.turn, address: limited, mode: 'schema' }))
+        expect(await client.call('inspectRef', { turnId: firstTurnId, address: limited, mode: 'schema' }))
             .toMatchObject({ status: 'ready', schema: { type: 'string' } });
-        expect(await client.request('inspectRef', { turn: original.turn, address, mode: 'value', extra: true }))
+        expect(await client.request('inspectRef', { turnId: firstTurnId, address, mode: 'value', extra: true }))
             .toMatchObject({ error: { code: 'INVALID_SYSTEM_INPUT' } });
 
+        const secondTurnId = await begin(client);
+        const [second] = await observe(client, secondTurnId, app);
+        expect(second).toEqual(first);
         const mount = second.views.find(view => view.id === 'detail')!;
-        const plan = { apps: [{ snapshotId: second.id, views: [{ viewInstanceId: mount.viewInstanceId, kind: 'collapsed', note: 'hold <&>' }] }],
-            catalog: ['files'], capabilities: ['closeView', 'inspectRef'] };
+        const opening = { appId: app.appId, instanceId: app.instanceId };
+        const plan = { turnId: secondTurnId, apps: [{ ...opening, views: [{ viewInstanceId: mount.viewInstanceId,
+            kind: 'collapsed', note: 'hold <&>' }] }], catalog: ['files'], capabilities: ['closeView', 'inspectRef'] };
+        expect(await client.request('presentTurn', { ...plan, apps: [{ snapshotId: 'old', views: [] }] }))
+            .toMatchObject({ error: { code: 'INVALID_REQUEST' } });
+        expect(await client.request('presentTurn', { ...plan, apps: [{ ...opening, instanceId: 'different', views: [] }] }))
+            .toMatchObject({ error: { code: 'TURN_SELECTION_INVALID' } });
         const collapsed = await client.call<Plan>('presentTurn', plan);
-        expect(collapsed).toMatchObject({ status: 'ready', apps: [{ snapshotId: second.id, viewIds: ['guide'],
-            toolIds: [], refs: [], closeViewIds: ['detail'] }], closeRoutes: [{ appId: app.appId, viewId: 'detail' }] });
+        expect(collapsed).toMatchObject({ status: 'ready', selection: { turnId: secondTurnId, apps: [{ ...opening, viewIds: ['guide'],
+            toolIds: [], refs: [], closeViewIds: ['detail'] }] }, closeRoutes: [{ appId: app.appId, viewId: 'detail' }] });
         expect(collapsed.views[0]).toMatchObject({ static: true, content: expect.stringContaining('Static instructions') });
         expect(collapsed.views[1].content).toContain('hold &lt;&amp;&gt;');
-        const body = { ...plan, apps: [{ snapshotId: second.id, views: [] }] };
+        const body = { ...plan, apps: [{ ...opening, views: [] }] };
         const normal = await client.call<Plan>('presentTurn', body);
         expect(await client.call<Plan>('presentTurn', body)).toEqual(normal);
         expect(normal).toMatchObject({ status: 'ready', issues: [{ issue: { toolId: bad } }] });
         expect(normal.tools.find(tool => tool.toolId === read)).toMatchObject({ appId: app.appId, multiplicity: 'single' });
         expect(normal.views.map(view => view.content).join('\n')).not.toMatch(/region=|viewInstanceId=/);
-        expect(normal.views[1].content).toContain('Score');
-        // The trials never consume a sample or change the previous Turn's grant.
-        expect(await client.call('inspectRef', { turn: original.turn, address, mode: 'value' }))
+        expect(normal.views[1].content).toContain('Original &lt;&amp;&gt; body');
+        expect(normal.views[1].content).not.toContain('Available references');
+        expect(normal.views[1].content).not.toContain('Score');
+        expect(normal.selection.apps[0].refs).toContainEqual({ viewId: 'detail', refId: 'numbers' });
+        expect(await client.call('inspectRef', { turnId: firstTurnId, address, mode: 'value' }))
             .toEqual({ status: 'ready', value: 'alpha' });
-        const adopted = await client.call<{ turn: string }>('adoptTurn', { apps: collapsed.apps });
-        expect(await client.call('releaseTurn', { turn: original.turn })).toEqual({ cleanupIssues: [] });
+        expect(await client.call('releaseTurn', { turnId: secondTurnId })).toEqual({ cleanupIssues: [] });
+        const thirdTurnId = await begin(client);
+        expect(thirdTurnId).not.toBe(secondTurnId);
+        expect(await observe(client, thirdTurnId, app)).toEqual([second]);
+        expect(await client.call('adoptTurn', { turnId: thirdTurnId, selection: collapsed.selection }))
+            .toMatchObject({ status: 'rejected', issue: { code: 'TURN_SELECTION_INVALID', path: '$.selection.turnId' } });
+        expect(await client.call('releaseTurn', { turnId: secondTurnId })).toEqual({ cleanupIssues: [] });
+        const finalPlan = await client.call<Plan>('presentTurn', { ...plan, turnId: thirdTurnId });
+        expect(await client.call('adoptTurn', { turnId: thirdTurnId, selection: finalPlan.selection }))
+            .toEqual({ status: 'adopted', turnId: thirdTurnId, cleanupIssues: [] });
+        expect(await client.call('releaseTurn', { turnId: firstTurnId })).toEqual({ cleanupIssues: [] });
         expect(await client.call('invoke', invocation)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'TURN_NOT_ACTIVE' } });
-        expect(await client.call('inspectRef', { turn: adopted.turn, address, mode: 'value' }))
+        expect(await client.call('inspectRef', { turnId: thirdTurnId, address, mode: 'value' }))
             .toMatchObject({ status: 'rejected', issue: { code: 'REF_NOT_VISIBLE' } });
-        const close = { turn: adopted.turn, kind: 'closeView', appId: app.appId, viewId: 'detail', invocationId: 'close-page' };
+        const close = { turnId: thirdTurnId, kind: 'closeView', appId: app.appId, viewId: 'detail', invocationId: 'close-page' };
         const closed = await client.call('invoke', close);
         expect(closed).toMatchObject({ status: 'completed', admitted: true, result: { success: true, data: { calls: 2 } } });
         expect(await client.call('invoke', close)).toEqual(closed);
@@ -223,8 +264,10 @@ it('keeps frozen cross-App data across close waits and the original physical exi
         await client.call('registerApp', { installationId: 'receiver', name: 'narrow', modulePath });
         const sourceApp = await client.call<App>('openApp', { installationId: 'source' });
         const receiver = await client.call<App>('openApp', { installationId: 'receiver' });
-        const readSample = await observe(client, sourceApp), writeSample = await observe(client, receiver);
-        const { turn } = await client.call<{ turn: string }>('adoptTurn', { apps: [choose(readSample), choose(writeSample)] });
+        const turnId = await begin(client);
+        const [readSample, writeSample] = await observe(client, turnId, sourceApp, receiver);
+        expect(await client.call('adoptTurn', { turnId, selection: { apps: [choose(readSample), choose(writeSample)] } }))
+            .toEqual({ status: 'adopted', turnId, cleanupIssues: [] });
         const where = { appId: sourceApp.appId, instanceId: sourceApp.instanceId };
         const pending = await client.call('closeApp', { ...where, timeoutMs: 0 });
         expect(pending).toMatchObject({ status: 'deadline', report: { resourcesReleased: false } });
@@ -234,9 +277,9 @@ it('keeps frozen cross-App data across close waits and the original physical exi
         const finished = await client.call('closeApp', where);
         expect(finished).toMatchObject({ status: 'settled', report: { ok: true, resourcesReleased: true } });
         const address = '$ref.' + sourceApp.appId + '.detail.data';
-        expect(await client.call('inspectRef', { turn, address, mode: 'value' })).toEqual({ status: 'ready', value: 'alpha' });
+        expect(await client.call('inspectRef', { turnId, address, mode: 'value' })).toEqual({ status: 'ready', value: 'alpha' });
         const toolId = choose(writeSample).toolIds[0]!;
-        const forwarded = await client.call('invoke', { turn, kind: 'tool', appId: receiver.appId, toolId, invocationId: 'forward', input: { value: address } });
+        const forwarded = await client.call('invoke', { turnId, kind: 'tool', appId: receiver.appId, toolId, invocationId: 'forward', input: { value: address } });
         expect(forwarded).toMatchObject({ status: 'completed', result: { data: { value: 'alpha' } } });
         const again = await client.call<App>('openApp', { installationId: 'source' });
         expect(again.instanceId).not.toBe(sourceApp.instanceId);
@@ -250,14 +293,15 @@ it('keeps frozen cross-App data across close waits and the original physical exi
     }
 }, 15000);
 
-it('releases the late real Command sample after the stdio input has ended', async () => {
+it('releases the Preparing Turn after the stdio input ends during a real Command observation', async () => {
     const folder = await mkdtemp(join(tmpdir(), 'aotui-stdio-eof-'));
     const client = bridge();
     try {
         await client.call('initialize', { ...hello, capabilities: { required: ['command-apps'] } });
         await client.call('registerApp', { installationId: 'late', name: 'late', command: ['python3', '-B', late, 'late-sample'], config: { folder } });
         const app = await client.call<App>('openApp', { installationId: 'late' });
-        const observing = client.call('observe', { app: app.app });
+        const turnId = await begin(client);
+        const observing = client.call('observe', { turnId, apps: [app.app] });
         await expect.poll(async () => (await readFile(join(folder, 'sample-held')).catch(() => null)) !== null).toBe(true);
         client.child.stdin.end();
         await expect(observing).resolves.toMatchObject({ status: 'rejected' });
@@ -281,22 +325,24 @@ it('bounds the complete public Ref result while retaining each selected source',
     await writeFile(modulePath, source);
     try {
         await client.call('initialize', hello);
-        const picked: Selection[] = [], addresses: string[] = [];
+        const apps: App[] = [], addresses: string[] = [];
         for (const installationId of ['left', 'right']) {
             await client.call('registerApp', { installationId, name: 'narrow', modulePath, config: { large: true } });
             const app = await client.call<App>('openApp', { installationId });
-            const sample = await observe(client, app);
-            picked.push({ ...choose(sample), toolIds: [], refs: [{ viewId: 'detail', refId: 'large' }] });
+            apps.push(app);
             addresses.push('$ref.' + app.appId + '.detail.large');
         }
-        const { turn } = await client.call<{ turn: string }>('adoptTurn', { apps: picked });
+        const turnId = await begin(client);
+        const observations = await observe(client, turnId, ...apps);
+        const picked: Selection[] = observations.map(item => ({ ...choose(item), toolIds: [], refs: [{ viewId: 'detail', refId: 'large' }] }));
+        expect(await client.call('adoptTurn', { turnId, selection: { apps: picked } })).toEqual({ status: 'adopted', turnId, cleanupIssues: [] });
         const one = await client.call<{ status: string; refs: { value: string }[] }>('readPublicRefs',
-            { turn, addresses: [addresses[0], addresses[0]] });
+            { turnId, addresses: [addresses[0], addresses[0]] });
         expect(one.status).toBe('ready');
         expect(one.refs).toHaveLength(1);
         expect(one.refs[0]?.value).toHaveLength(2_100_000);
         for (const selection of [{}, { addresses }]) {
-            const rejected = await client.call('readPublicRefs', { turn, ...selection });
+            const rejected = await client.call('readPublicRefs', { turnId, ...selection });
             expect(rejected).toMatchObject({ status: 'rejected', issue: { code: 'REF_READ_CAPACITY' } });
             expect(rejected).not.toHaveProperty('refs');
         }
@@ -308,7 +354,7 @@ it('bounds the complete public Ref result while retaining each selected source',
     }
 }, 15000);
 
-it('preserves bounded startup diagnostics and actual cleanup reports over major 4', async () => {
+it('preserves bounded startup diagnostics and actual cleanup reports over major 5', async () => {
     const folder = await mkdtemp(join(tmpdir(), 'aotui-stdio-startup-'));
     const client = bridge();
     try {

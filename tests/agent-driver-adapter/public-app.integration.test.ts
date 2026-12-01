@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { AppInteractionPolicy } from '@aotui/runtime';
+import { inspectObservation } from '../fixtures/batch-two-support.mjs';
 
 const consumer = process.env.AOTUI_PACKAGE_CONSUMER_DIR;
 const sdk = consumer ? '@aotui/sdk' : pathToFileURL(resolve('sdk/dist/index.js')).href;
@@ -192,7 +193,7 @@ it('keeps an actual starting owner in the catalog and preserves the healthy peer
         expect(initial.tools['startup-Detail-edit']).toBeDefined();
         const run = (mode: string) => initial.executeTool?.(app.appId + '-Index-mode', { mode }, mode);
         expect(await run('fault')).toMatchObject({ outcomeStatus: 'succeeded', result: { issue: 'SNAPSHOT_INVALID' } });
-        expect(await app.observe()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
+        expect(await inspectObservation(desktop, app)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
         const degraded = await source.getContext();
         expect(degraded.tools['startup-Detail-edit']).toBeUndefined();
         expect(degraded.tools['healthy-Detail-edit']).toBeDefined();

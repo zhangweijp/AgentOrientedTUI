@@ -47,19 +47,19 @@ async function lowLevelProjection() {
         assert.equal(prepared.ok, true);
         const published = projection.publishTo(core.committer, registry.viewTypes());
         assert.equal(published.status, 'published');
-        const observed = await desktop.observe(interaction);
-        assert.equal(observed.status, 'observed', JSON.stringify(observed));
-        const { snapshot } = observed;
+        const turn = desktop.beginTurn();
         try {
-            const presented = projectDesktop({ apps: [{ snapshot }],
+            const observed = await turn.observe([interaction]);
+            assert.equal(observed.status, 'observed', JSON.stringify(observed));
+            assert.equal(observed.apps[0].status, 'observed', JSON.stringify(observed));
+            const presented = projectDesktop({ turn, apps: [identity],
                 catalog: [{ app: { ...identity, installationId: 'pipeline', name: 'pipeline', status: 'running' } }], capabilities: [] });
             assert.equal(presented.status, 'ready');
-            const adopted = desktop.adoptTurn(presented.selection);
+            const adopted = turn.adopt(presented.selection);
             assert.equal(adopted.status, 'adopted');
-            assert.equal(adopted.turn.inspectRef('$ref.pipeline.file_a_4.current', 'schema').status, 'ready');
-            assert.deepEqual(adopted.turn.release(), []);
+            assert.equal(turn.inspectRef('$ref.pipeline.file_a_4.current', 'schema').status, 'ready');
             return presented.views;
-        } finally { assert.deepEqual(snapshot.release(), []); }
+        } finally { assert.deepEqual(turn.release(), []); }
     } finally {
         await desktop.close(); interaction.close(); await interaction.whenClosed();
         assert.equal(core.store.inspect().activeHolds, 0);
@@ -118,7 +118,7 @@ export async function runViewPipeline(appURL, outputFile, resolutions = {}) {
         assert.deepEqual(parsed.node.getAttributeNames(), ['view_id', 'view_type', 'app_id', 'app_name']);
         assert.equal(parsed.node.getAttribute('view_type'), 'FileDetail');
         assert.equal(parsed.node.getAttribute('app_name'), 'pipeline');
-        assert.equal(parsed.body, expectedBody + '\n\nAvailable references\n- protected $ref.pipeline.' + initialOpening.id + '.current (type File)');
+        assert.equal(parsed.body, expectedBody);
         assert.ok(!String(initialFile.content).includes('<view id="literal">'));
         assert.equal((await call(current, 'FileDetail', 'inspect', selectFile(initialOpening))).result.matches, true);
 
@@ -143,7 +143,7 @@ export async function runViewPipeline(appURL, outputFile, resolutions = {}) {
         assert.equal(updatedOpening.viewInstanceId, replacement.viewInstanceId);
         current = await observe();
         const updated = decode(String(message(current, replacement.id).content));
-        assert.equal(updated.body, '\n``````text\n' + updatedText + '\n``````\n\n\nAvailable references\n- protected $ref.pipeline.' + replacement.id + '.current (type File)');
+        assert.equal(updated.body, '\n``````text\n' + updatedText + '\n``````\n');
         assert.equal(message(current, 'guide').content, guide.content);
         assert.equal((await call(current, 'FileDetail', 'inspect', selectFile(replacement))).result.matches, true);
 

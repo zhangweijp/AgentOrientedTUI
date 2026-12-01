@@ -161,27 +161,29 @@ export default createApp({app_name:'b2receipt',initialize(a){
                     const entry=desktop.listApps().find(app=>app.appId==='b2receipt')!;
                     assert.equal(entry.status,'running');
                     const access=desktop.getRunningApp(entry.appId!,entry.instanceId!);assert.equal(access.status,'ready');
-                    const sampled=await access.app.observe();assert.equal(sampled.status,'observed');
-                    const {snapshot}=sampled;
+                    const turn=desktop.beginTurn();
                     try{
-                        const aux=snapshot.views.find(v=>v.type==='Aux')!;assert.equal(aux.canClose,true);
-                        const selected=desktop.adoptTurn({apps:[{snapshot,viewIds:[],toolIds:[],refs:[],closeViewIds:[aux.id]}]});
+                        const sampled=await turn.observe([access.app]);assert.equal(sampled.status,'observed');
+                        const observed=sampled.apps[0];assert.equal(observed?.status,'observed');
+                        const {observation}=observed;
+                        const {appId,instanceId}=observation;
+                        const aux=observation.views.find(v=>v.type==='Aux')!;assert.equal(aux.canClose,true);
+                        const selected=turn.adopt({apps:[{appId,instanceId,viewIds:[],toolIds:[],refs:[],closeViewIds:[aux.id]}]});
                         assert.equal(selected.status,'adopted');
-                        try{
-                            const probe=snapshot.tools.find(t=>t.name==='probe')!;
-                            const denied=await selected.turn.invoke({kind:'tool',appId:snapshot.appId,toolId:probe.id,invocationId:sessionId+'-not-granted',input:{}});
-                            assert.equal(denied.status,'rejected');assert.equal(denied.admitted,false);
-                            const request={kind:'closeView' as const,appId:snapshot.appId,viewId:aux.id,invocationId:sessionId+'-short-close'};
-                            const one=await selected.turn.invoke(request);assert.equal(one.status,'completed',JSON.stringify(one));
-                            assert.equal(one.admitted,true);
-                            assert.deepEqual(JSON.parse(JSON.stringify(one.result)),{success:true,data:{calls:1}});
-                            assert.equal(one.instanceId,snapshot.instanceId);
-                            assert.deepEqual(await selected.turn.invoke(request),one);
-                            const preview=await access.app.preview();assert.equal(preview.status,'previewed');
-                            assert.ok(preview.views.some(v=>v.viewInstanceId===aux.viewInstanceId));
-                            assert.deepEqual(await desktop.readReceipt({appId:one.appId,instanceId:one.instanceId,invocationId:one.invocationId}),one);
-                        }finally{assert.deepEqual(selected.turn.release(),[]);}
-                    }finally{assert.deepEqual(snapshot.release(),[]);}
+                        assert.deepEqual(selected.cleanupIssues,[]);
+                        const probe=observation.tools.find(t=>t.name==='probe')!;
+                        const denied=await turn.invoke({kind:'tool',appId,toolId:probe.id,invocationId:sessionId+'-not-granted',input:{}});
+                        assert.equal(denied.status,'rejected');assert.equal(denied.admitted,false);
+                        const request={kind:'closeView' as const,appId,viewId:aux.id,invocationId:sessionId+'-short-close'};
+                        const one=await turn.invoke(request);assert.equal(one.status,'completed',JSON.stringify(one));
+                        assert.equal(one.admitted,true);
+                        assert.deepEqual(JSON.parse(JSON.stringify(one.result)),{success:true,data:{calls:1}});
+                        assert.equal(one.instanceId,instanceId);
+                        assert.deepEqual(await turn.invoke(request),one);
+                        const preview=await access.app.preview();assert.equal(preview.status,'previewed');
+                        assert.ok(preview.views.some(v=>v.viewInstanceId===aux.viewInstanceId));
+                        assert.deepEqual(await desktop.readReceipt({appId:one.appId,instanceId:one.instanceId,invocationId:one.invocationId}),one);
+                    }finally{assert.deepEqual(turn.release(),[]);}
                     console.log('PASS',sessionId,'short close-only after actual save; original locator; callback once; mount remains');
                 }
                 allowSave.resolve();await within(closing,'closeToolTurn did not await real save');

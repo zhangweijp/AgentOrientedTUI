@@ -54,18 +54,21 @@ const { interaction, control } = createHostedAppInteraction(core.store, {
     },
 });
 async function adopt() {
-    const observed = await desktop.observe(interaction);
-    assert.equal(observed.status, 'observed');
-    const { snapshot } = observed;
+    const turn = desktop.beginTurn();
     try {
-        const adopted = desktop.adoptTurn({ apps: [{ snapshot, viewIds: ['Page'], toolIds: [snapshot.tools[0].id], refs: [], closeViewIds: [] }] });
+        const observed = await turn.observe([interaction]);
+        assert.equal(observed.status, 'observed');
+        assert.equal(observed.apps[0].status, 'observed');
+        const snapshot = observed.apps[0].observation;
+        const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId,
+            viewIds: ['Page'], toolIds: [snapshot.tools[0].id], refs: [], closeViewIds: [] }] });
         assert.equal(adopted.status, 'adopted');
         assert.deepEqual(adopted.cleanupIssues, []);
-        return { turn: adopted.turn, invoke(invocationId, mode, text, options) {
-            return adopted.turn.invoke({ invocationId, kind: 'tool', appId: snapshot.appId, toolId: snapshot.tools[0].id,
+        return { turn, invoke(invocationId, mode, text, options) {
+            return turn.invoke({ invocationId, kind: 'tool', appId: snapshot.appId, toolId: snapshot.tools[0].id,
                 input: { mode, ...(text === undefined ? {} : { text }) } }, options);
         } };
-    } finally { assert.deepEqual(snapshot.release(), []); }
+    } finally { if (!turn.isCurrent) assert.deepEqual(turn.release(), []); }
 }
 const initial = mem();
 const cpu = process.cpuUsage();

@@ -3,9 +3,9 @@ import { commitAppFrame, SemanticProjectionCoordinator } from '../projection/coo
 import { createSnapshotCore } from '../snapshot/store.js';
 import type { SnapshotStoreOptions } from '../snapshot/types.js';
 import { createViewOwnedTools } from '../tool/view-owned-tools.js';
-import type { AppInteractionPolicy, AppSnapshot } from './app-interaction-types.js';
+import type { AppInteractionPolicy } from './app-interaction-types.js';
 import { projectCompleteViews } from './snapshot-selection.js';
-import { createSnapshotOperations, getSnapshotOwner, previewCommittedApp } from './snapshot-sampling.js';
+import { createSnapshotOperations, previewCommittedApp } from './snapshot-sampling.js';
 
 const identity = { appId: 'app', instanceId: 'run' };
 const execution = { resolve: () => null };
@@ -50,12 +50,12 @@ function fixture(options: Omit<SnapshotStoreOptions, 'appId' | 'instanceId'> & {
         if (result.status !== 'reserved') throw Error(result.issue.code);
         return result;
     };
-    function observe(grant?: (source: Parameters<AppInteractionPolicy['project']>[0]['source']) => unknown, canExposeTools?: () => boolean): AppSnapshot {
+    function observe(grant?: (source: Parameters<AppInteractionPolicy['project']>[0]['source']) => unknown, canExposeTools?: () => boolean) {
         const prepared = begin();
         const result = operations.complete(prepared.reservation,
             grant ? grant(prepared.source) : projectCompleteViews({ source: prepared.source }), canExposeTools);
         if (result.status !== 'observed') throw Error(result.issue.code);
-        return result.snapshot;
+        return result;
     }
     function dispose() {
         operations.close();
@@ -72,7 +72,7 @@ describe('Snapshot sampling and system project grants', () => {
         const f = fixture();
         const consumers = [{ appId: 'app', instanceId: 'run', viewId: 'File_1', viewInstanceId: 'm:1' }];
         try {
-            const snapshot = f.observe(source => ({
+            const { observation: snapshot, owner } = f.observe(source => ({
                 ...projectCompleteViews({ source }),
                 refs: [{ viewId: 'File_2', refId: 'text', consumers }],
             }));
@@ -89,8 +89,10 @@ describe('Snapshot sampling and system project grants', () => {
             expect(Object.isFrozen(snapshot.views[0]!.toolIds)).toBe(true);
             expect(Object.isFrozen(snapshot.refs[0]!.valueSchema)).toBe(true);
             expect(Object.isFrozen(snapshot.refs[0]!.consumers?.[0])).toBe(true);
-            expect(snapshot.release()).toEqual([]);
-            expect(snapshot.release()).toEqual([]);
+            expect(snapshot).not.toHaveProperty('id');
+            expect(snapshot).not.toHaveProperty('release');
+            expect(owner.release()).toEqual([]);
+            expect(owner.release()).toEqual([]);
         } finally { f.dispose(); }
     });
 
@@ -99,13 +101,13 @@ describe('Snapshot sampling and system project grants', () => {
         try {
             const readOnly = f.observe(undefined, () => false);
             const empty = f.observe(() => ({ refs: [], toolIds: [], closeViewIds: [] }));
-            expect(readOnly.refs).toHaveLength(2);
-            expect(empty.refs).toHaveLength(0);
-            for (const snapshot of [readOnly, empty]) {
+            expect(readOnly.observation.refs).toHaveLength(2);
+            expect(empty.observation.refs).toHaveLength(0);
+            for (const { observation: snapshot, owner } of [readOnly, empty]) {
                 expect(snapshot.views.map(view => view.id)).toEqual(['File_1', 'File_2']);
                 expect(snapshot.views.every(view => !view.canClose && view.toolIds.length === 0)).toBe(true);
                 expect(snapshot.tools).toEqual([]);
-                snapshot.release();
+                owner.release();
             }
         } finally { f.dispose(); }
     });
@@ -172,7 +174,7 @@ describe('Snapshot sampling and system project grants', () => {
             const result = f.operations.complete(prepared.reservation, grant);
             expect(result.status).toBe('observed');
             expect(f.operations.complete(prepared.reservation, grant)).toMatchObject({ status: 'rejected' });
-            if (result.status === 'observed') result.snapshot.release();
+            if (result.status === 'observed') result.owner.release();
             const discarded = f.begin();
             f.operations.abandon(discarded.reservation);
             expect(f.operations.complete(discarded.reservation, grant)).toMatchObject({ status: 'rejected' });
@@ -200,11 +202,11 @@ describe('Sample and underlying data retention', () => {
             if (pending.status !== 'reserved') throw Error(pending.issue.code);
             const observed = f.operations.complete(pending.reservation, projectCompleteViews({ source: pending.source }));
             if (observed.status !== 'observed') throw Error(observed.issue.code);
-            const borrowed = getSnapshotOwner(observed.snapshot)?.retainExecution();
+            const borrowed = observed.owner.retainExecution();
             if (typeof borrowed === 'function') borrowed();
             expect(borrowed).toMatchObject({ issue: { code: 'SNAPSHOT_UNAVAILABLE' } });
             expect(f.core.store.inspect().activeHolds).toBe(1);
-            observed.snapshot.release();
+            observed.owner.release();
         } finally { f.dispose(); }
     });
 
@@ -242,8 +244,8 @@ describe('Sample and underlying data retention', () => {
             expect(f.operations.begin(retain)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
             f.publish('recovered', 0);
             const empty = f.observe();
-            expect(empty).toMatchObject({ views: [], refs: [], tools: [] });
-            empty.release();
+            expect(empty.observation).toMatchObject({ views: [], refs: [], tools: [] });
+            empty.owner.release();
         } finally { f.dispose(); }
     });
 
@@ -258,9 +260,9 @@ describe('Sample and underlying data retention', () => {
             f.core.lifecycle.invalidatePublication({ code: 'SNAPSHOT_INVALID', message: 'render failed' });
             const observed = f.operations.complete(prepared.reservation, projectCompleteViews({ source: prepared.source }));
             if (observed.status !== 'observed') throw Error(observed.issue.code);
-            expect(observed.snapshot.views.map(view => view.body)).toEqual(['before', 'before']);
+            expect(observed.observation.views.map(view => view.body)).toEqual(['before', 'before']);
             expect(f.core.store.getById(originalId).status).toBe('found');
-            observed.snapshot.release();
+            observed.owner.release();
             expect(f.core.store.getById(originalId).status).toBe('rejected');
         } finally { f.dispose(); }
     });
@@ -272,13 +274,13 @@ describe('Sample and underlying data retention', () => {
             const second = f.observe();
             const first = f.operations.complete(prepared.reservation, projectCompleteViews({ source: prepared.source }));
             if (first.status !== 'observed') throw Error(first.issue.code);
-            expect(first.snapshot.id).not.toBe(second.id);
+            expect(first.owner.id).not.toBe(second.owner.id);
             expect(f.core.store.inspect()).toMatchObject({ activeHolds: 2, currentSnapshots: 1, heldSnapshots: 0 });
             f.publish('changed');
             expect(f.core.store.inspect()).toMatchObject({ activeHolds: 2, heldSnapshots: 1 });
-            first.snapshot.release();
+            first.owner.release();
             expect(f.core.store.inspect()).toMatchObject({ activeHolds: 1, heldSnapshots: 1 });
-            second.release();
+            second.owner.release();
             expect(f.core.store.inspect()).toMatchObject({ activeHolds: 0, heldSnapshots: 0 });
         } finally { f.dispose(); }
     });
@@ -289,11 +291,11 @@ describe('Sample and underlying data retention', () => {
             const prepared = f.begin();
             const otherSamples = Array.from({ length: 1024 }, () => f.observe());
             const observed = f.operations.complete(prepared.reservation, projectCompleteViews({ source: prepared.source }));
-            expect(observed).toMatchObject({ status: 'observed', snapshot: { id: prepared.source.id } });
+            expect(observed).toMatchObject({ status: 'observed', owner: { id: prepared.source.id } });
             expect(f.core.store.inspect()).toMatchObject({ activeHolds: 1025, currentSnapshots: 1, heldSnapshots: 0 });
-            for (const sample of otherSamples) sample.release();
+            for (const sample of otherSamples) sample.owner.release();
             expect(f.core.store.inspect().activeHolds).toBe(1);
-            if (observed.status === 'observed') observed.snapshot.release();
+            if (observed.status === 'observed') observed.owner.release();
         } finally { f.dispose(); }
     });
 
@@ -301,11 +303,11 @@ describe('Sample and underlying data retention', () => {
         const f = fixture({ viewCount: 257, start: false });
         try {
             f.publish('plain Markdown'.repeat(300));
-            const observed = f.observe();
-            expect(observed.views).toHaveLength(257);
-            expect(observed.refs).toHaveLength(257);
-            expect(observed.tools).toHaveLength(2);
-            observed.release();
+            const { observation, owner } = f.observe();
+            expect(observation.views).toHaveLength(257);
+            expect(observation.refs).toHaveLength(257);
+            expect(observation.tools).toHaveLength(2);
+            owner.release();
         } finally { f.dispose(); }
     });
 

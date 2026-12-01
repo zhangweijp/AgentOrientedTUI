@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { facts, factsFile, working, apps, finish, start, scope, snapshot, fileView, invoke, close } from './ide-test-harness.mjs';
+import { facts, factsFile, working, apps, finish, start, capture, latestObservation, fileView, invoke, close } from './ide-test-harness.mjs';
 const execute = promisify(execFile), MiB = 1024 * 1024, samplerPIDs = new Set();
 facts.profile = 'scoped-ide-view-type-parameters-v1'; facts.rounds = []; facts.node = process.version; facts.platform = process.platform;
 const budgets = { smallObserve: 250, typicalObserve: 750, smallCall: 750, typicalOpen: 3000, search: 3000, warmLSP: 3000, boundaryObserve: 3000, close: 5000, coldLSP: 15000 };
@@ -40,26 +40,23 @@ async function samples(round, name, action) {
     for (let i = 0; i < 12; i++) { const time = performance.now(); await action(i); if (i >= 2) values.push(performance.now() - time); }
     round.metrics[name] = distribution(values); assert.ok(round.metrics[name].p95 <= budgets[name], `${name} p95 ${round.metrics[name].p95} > ${budgets[name]}`);
 }
-// Time one complete retained sample, including full content and its tools.
+// Time one complete Turn observation, including full content and its tools.
 async function observe(x) {
-    const snapshotViews = snapshot(x).views;
-    const client = scope(x);
-    const result = await client.observe();
-    assert.equal(result.status, 'observed', JSON.stringify(result.issue));
-    const sampled = result.snapshot;
+    const originalViews = latestObservation(x).views;
+    const { turn, observation } = await capture(x);
     try {
-        assert.deepEqual(sampled.views.map(view => view.id), snapshotViews.map(view => view.id));
-        for (const [index, view] of sampled.views.entries()) {
-            assert.equal(view.body, snapshotViews[index].body, 'Complete retained View content');
+        assert.deepEqual(observation.views.map(view => view.id), originalViews.map(view => view.id));
+        for (const [index, view] of observation.views.entries()) {
+            assert.equal(view.body, originalViews[index].body, 'Complete retained View content');
         }
-        const contentBytes = sampled.views.reduce((sum, view) => sum + Buffer.byteLength(view.body), 0);
+        const contentBytes = observation.views.reduce((sum, view) => sum + Buffer.byteLength(view.body), 0);
         return {
-            viewIds: sampled.views.map(view => view.id), contentBytes,
-            snapshotBytes: Buffer.byteLength(JSON.stringify(sampled)), viewCount: sampled.views.length, toolCount: sampled.tools.length,
+            viewIds: observation.views.map(view => view.id), contentBytes,
+            snapshotBytes: Buffer.byteLength(JSON.stringify(observation)), viewCount: observation.views.length, toolCount: observation.tools.length,
         };
-    } finally { assert.deepEqual(sampled.release(), []); }
+    } finally { assert.deepEqual(turn.release(), []); }
 }
-function composition(x) { const s = snapshot(x); return { views: s.views.filter(view => view.type !== 'Root').length, instructionViews: s.views.filter(view => view.type === 'Root').length, tools: Object.keys(s.tools).length, refs: Object.keys(s.refs).length,
+function composition(x) { const s = latestObservation(x); return { views: s.views.filter(view => view.type !== 'Root').length, instructionViews: s.views.filter(view => view.type === 'Root').length, tools: Object.keys(s.tools).length, refs: Object.keys(s.refs).length,
     contentBytes: s.views.reduce((sum, view) => sum + Buffer.byteLength(view.body), 0), refBytes: Buffer.byteLength(JSON.stringify(s.refs)) }; }
 try {
     const root = path.join(working, 'workload'); await fs.mkdir(root);
@@ -92,9 +89,9 @@ try {
             const cold = performance.now(); await query(true); round.metrics.coldLSP = { count: 1, max: performance.now() - cold }; assert.ok(round.metrics.coldLSP.max <= budgets.coldLSP);
             await samples(round, 'warmLSP', () => query());
             stage('boundaryOpen');
-            await invoke(app, 'multi_open_file', { filePaths: files.slice(0, 64) }); round.boundary = composition(app); assert.equal(snapshot(app).views.filter(view => view.type === 'FileDetail').length, 64);
+            await invoke(app, 'multi_open_file', { filePaths: files.slice(0, 64) }); round.boundary = composition(app); assert.equal(latestObservation(app).views.filter(view => view.type === 'FileDetail').length, 64);
             await samples(round, 'boundaryObserve', async () => { round.snapshots.boundary = await observe(app); });
-            await invoke(app, 'multi_open_file', { filePaths: [files[64]] }, { status: 'failed', changes: false }); assert.equal(snapshot(app).views.filter(view => view.type === 'FileDetail').length, 64);
+            await invoke(app, 'multi_open_file', { filePaths: [files[64]] }, { status: 'failed', changes: false }); assert.equal(latestObservation(app).views.filter(view => view.type === 'FileDetail').length, 64);
             stage('boundaryClose');
             await invoke(app, 'multi_close_file', { filePaths: files.slice(0, 64) });
             const loopRSS = [];
@@ -103,7 +100,7 @@ try {
                 await invoke(app, 'multi_open_file', { filePaths: [files[i]] });
                 await invoke(app, 'lsp_hover', { line: 1, character: 15 }, { view: fileView(app, files[i]).id });
                 await invoke(app, 'closeView', {}, { view: fileView(app, files[i]).id });
-                assert.equal(snapshot(app).views.filter(view => view.type === 'FileDetail').length, 0); loopRSS.push((await memory()).rss);
+                assert.equal(latestObservation(app).views.filter(view => view.type === 'FileDetail').length, 0); loopRSS.push((await memory()).rss);
             }
             round.longRun = { iterations: 60, first20Median: distribution(loopRSS.slice(0, 20)).p50, last20Median: distribution(loopRSS.slice(-20)).p50, rss: loopRSS };
             assert.ok(round.longRun.last20Median - round.longRun.first20Median <= 128 * MiB);

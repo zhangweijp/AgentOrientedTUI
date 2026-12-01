@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { adopt, authorSdk, hostedNodeFixture, invoke, observe, selection } from './__tests__/hosted-node-fixture.js';
+import { adopt, authorSdk, hostedNodeFixture, inspectObservation, invoke, observeOne, selection } from './__tests__/hosted-node-fixture.js';
 
 let fixture: Awaited<ReturnType<typeof hostedNodeFixture>>;
 beforeAll(async () => { fixture = await hostedNodeFixture(); });
@@ -60,16 +60,23 @@ it('isolates real Worker samples and keeps original Ref and Context through a sa
         expect(first.appId).toBe(second.appId);
         expect(first.instanceId).not.toBe(second.instanceId);
 
-        const foreign = await observe(second);
+        const leftCandidate = left.beginTurn(), rightTurn = right.beginTurn();
         try {
-            expect(left.adoptTurn({ apps: [selection(foreign)] })).toMatchObject({ status: 'rejected' });
-            const rightTurn = right.adoptTurn({ apps: [selection(foreign)] });
-            if (rightTurn.status !== 'adopted') throw new Error(rightTurn.issue.message);
-            expect(await invoke(rightTurn.turn, foreign, 'read', 'read-isolated')).toMatchObject({
+            expect(await leftCandidate.observe([second])).toMatchObject({ status: 'rejected', issue: { code: 'TURN_OBSERVE_INVALID' } });
+            expect(await leftCandidate.observe([first])).toMatchObject({ status: 'observed' });
+            const result = await observeOne(rightTurn, second);
+            if (result.status !== 'observed') throw new Error(result.issue.message);
+            const foreign = result.observation;
+            const plan = { turn: rightTurn, apps: [selection(foreign)] };
+            expect(leftCandidate.adopt(plan)).toMatchObject({ status: 'rejected' });
+            expect(rightTurn.adopt(plan)).toMatchObject({ status: 'adopted' });
+            expect(await invoke(rightTurn, foreign, 'read', 'read-isolated')).toMatchObject({
                 status: 'completed', admitted: true, result: { success: true, data: { target: 'two-A' } },
             });
-            expect(rightTurn.turn.release()).toEqual([]);
-        } finally { expect(foreign.release()).toEqual([]); }
+        } finally {
+            expect(leftCandidate.release()).toEqual([]);
+            expect(rightTurn.release()).toEqual([]);
+        }
 
         const { turn, snapshot } = await adopt(left, first);
         const original = snapshot.views.find(view => view.id === 'detail')!;
@@ -78,14 +85,16 @@ it('isolates real Worker samples and keeps original Ref and Context through a sa
         expect(await invoke(turn, snapshot, 'update', 'change')).toMatchObject({
             status: 'completed', admitted: true, result: { success: true },
         });
-        const updated = await observe(first);
-        try {
+        const update = await inspectObservation(left, first);
+        if (update.status !== 'observed') throw new Error(update.issue.message);
+        {
+            const updated = update.observation;
             expect(updated.views.find(view => view.id === 'detail')).toMatchObject({
                 body: 'one-B', viewInstanceId: original.viewInstanceId, canClose: false,
             });
             expect(updated.tools.map(tool => tool.name)).not.toContain('read');
             expect(updated.refs).toMatchObject([{ refId: 'value', viewId: 'detail', scope: 'private' }]);
-        } finally { expect(updated.release()).toEqual([]); }
+        }
 
         expect(await invoke(turn, snapshot, 'read', 'before-close')).toMatchObject({
             status: 'completed', admitted: true, result: { success: true, data: { target: 'one-A' } },
@@ -102,13 +111,15 @@ it('isolates real Worker samples and keeps original Ref and Context through a sa
         expect(await invoke(turn, snapshot, 'reopen', 'reopen-A')).toMatchObject({
             status: 'completed', admitted: true, result: { success: true },
         });
-        const reopened = await observe(first);
-        try {
-            const replacement = reopened.views.find(view => view.id === 'detail');
+        const reopened = await inspectObservation(left, first);
+        if (reopened.status !== 'observed') throw new Error(reopened.issue.message);
+        {
+            const replacement = reopened.observation.views.find(view => view.id === 'detail');
             expect(replacement).toMatchObject({ id: 'detail', body: 'one-A', canClose: true });
             expect(replacement?.viewInstanceId).not.toBe(original.viewInstanceId);
-            expect(reopened.id).not.toBe(snapshot.id);
-        } finally { expect(reopened.release()).toEqual([]); }
+            expect(reopened.observation).not.toHaveProperty('id');
+            expect(reopened.observation).not.toHaveProperty('release');
+        }
 
         const rejected = { status: 'rejected', admitted: true, issue: { code: 'VIEW_INSTANCE_REVOKED' } };
         expect(await invoke(turn, snapshot, 'read', 'old-tool')).toMatchObject(rejected);

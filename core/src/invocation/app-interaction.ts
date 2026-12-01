@@ -6,12 +6,13 @@ import type { AppIdentityReader, JsonObject, JsonValue, SnapshotHold, SnapshotSt
 import { isAppId } from '../snapshot/types.js';
 import { getCapturedToolParameters } from '../tool/tool-parameters.js';
 import { prepareViewTypeParameters, type SnapshotValueRefSource } from '../tool/snapshot-value-arguments.js';
-import { createSnapshotOperations, previewCommittedApp, type SnapshotReservation } from './snapshot-sampling.js';
+import { collectCleanup, createSnapshotOperations, noCleanupIssues, previewCommittedApp,
+    type SampleResult, type SnapshotReservation } from './snapshot-sampling.js';
 import { captureOperation, registerRequestSource, type BoundTurn, type SelectedApp } from './request-sources.js';
 import { exactFields, jsonObject, mapExecutionFact, unknownOutcome, type ExecutionMapping } from './invocation-outcome.js';
 import type {
     AppInteractionPolicy, AppInteractionSource, CancellationSignal, ExecutionBinding, ExecutionResolver, InstanceInteraction,
-    Invocation, InvocationContext, InvokeResult, Issue, ObserveResult, Receipt, ReceiptAccess, ReceiptLocator,
+    Invocation, InvocationContext, InvokeResult, Issue, Receipt, ReceiptAccess, ReceiptLocator,
     ReceiptMetadata, WaitOptions,
 } from './app-interaction-types.js';
 
@@ -146,7 +147,7 @@ interface Entry {
 }
 
 type LocalRetention = AppInteractionSource['execution'];
-type SampleProjection = () => Promise<(Readonly<{ status: 'sampled'; hold: SnapshotHold; execution: ExecutionResolver }>) |
+type SampleProjection = (signal: CancellationSignal) => Promise<(Readonly<{ status: 'sampled'; hold: SnapshotHold; execution: ExecutionResolver }>) |
     Readonly<{ status: 'rejected'; issue: Issue }>>;
 type CommonConfig = Readonly<Omit<AppInteractionSource, 'execution'> & {
     /** Receipt retention clock. Wait deadlines use the platform clock and timers. */
@@ -593,23 +594,40 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
         finally { if (release) releaseOwned(release); releaseRequest?.(); }
     }
 
-    async function observe(): Promise<ObserveResult> {
+    async function observe(signal: CancellationSignal): Promise<SampleResult> {
+        if (signal.aborted) return observeRejected(inactiveTurn);
         if (!operations.isLive()) return observeRejected(appUnavailable);
         let releaseWork: () => void;
         try { releaseWork = reserveWork(0); } catch { return observeRejected(capacity); }
         const controller = new AbortController();
         pendingTasks.set(controller, 'project');
         let reservation: SnapshotReservation | undefined;
+        let cancelledCleanup = noCleanupIssues;
+        const cancel = () => {
+            if (reservation) cancelledCleanup = operations.cancel(reservation);
+            controller.abort();
+        };
+        const cancelled = (releases = noCleanupIssues): SampleResult => {
+            const issues = [...cancelledCleanup, ...releases, ...(reservation ? operations.abandon(reservation) : [])];
+            cleanupIssue ??= issues[0];
+            return Object.freeze({ status: 'rejected', issue: inactiveTurn,
+                ...(issues.length ? { cleanupIssues: Object.freeze(issues) } : {}) });
+        };
+        signal.addEventListener('abort', cancel, { once: true });
         try {
-            const sample = sampleProjection ? await sampleProjection() : undefined;
+            const sample = sampleProjection ? await sampleProjection(signal) : undefined;
             if (sample?.status === 'rejected') return sample;
+            if (signal.aborted) return cancelled(sample ? collectCleanup([() => sample.hold.release()]) : noCleanupIssues);
             const begun = operations.begin(sample ?? ((snapshot, sourceEpoch) => retain!({ snapshot, sourceEpoch })));
             if (begun.status === 'rejected') return begun;
             reservation = begun.reservation;
+            if (signal.aborted) return cancelled();
             const grant = await policy.project(Object.freeze({ source: begun.source, signal: controller.signal }));
+            if (signal.aborted) return cancelled();
             return operations.complete(reservation, grant, canExposeTools);
-        } catch (error) { return observeRejected(problem(error)); }
+        } catch (error) { return signal.aborted ? cancelled() : observeRejected(problem(error)); }
         finally {
+            signal.removeEventListener('abort', cancel);
             if (reservation) {
                 const issues = operations.abandon(reservation);
                 cleanupIssue ??= issues[0];
@@ -661,7 +679,7 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
         whenClosed: () => closedCompletion,
     });
 
-    registerRequestSource(interaction, { observe, invoke, isLive: operations.isLive, retireTurn });
+    registerRequestSource(interaction, { appId, instanceId, observe, invoke, isLive: operations.isLive, retireTurn });
     return Object.freeze({ interaction, control: Object.freeze({
         blockDispatch(reason: Issue) { dispatchIssue ??= reason; },
         // The transport can lose the outcome before actual execution ends.

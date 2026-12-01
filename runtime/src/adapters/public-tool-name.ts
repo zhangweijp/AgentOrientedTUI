@@ -1,4 +1,4 @@
-import type { AppSnapshot, Issue, ToolDescriptor } from '@aotui/core';
+import type { AppObservation, Issue, ToolDescriptor } from '@aotui/core';
 
 export const DESKTOP_TOOL_NAMES = Object.freeze({
     open: 'system-open_app',
@@ -38,7 +38,7 @@ type ToolNames = Readonly<{ status: 'ready'; tools: ReadonlyMap<string, ToolDesc
     Readonly<{ status: 'rejected'; issue: ToolNameIssue }>;
 
 /** Name each actual App namespace; a contradictory namespace never gets a winner. */
-export function projectNativeToolNames(snapshots: readonly Pick<AppSnapshot, 'appId' | 'tools'>[]): readonly ToolNames[] {
+export function projectNativeToolNames(snapshots: readonly Pick<AppObservation, 'appId' | 'tools'>[]): readonly ToolNames[] {
     const namespaces = new Map<string, number>();
     for (const { appId } of snapshots) namespaces.set(appId, (namespaces.get(appId) ?? 0) + 1);
     const collision = (message: string, toolId?: string): ToolNames => ({ status: 'rejected',

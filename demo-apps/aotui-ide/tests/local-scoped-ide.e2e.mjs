@@ -50,35 +50,36 @@ function start(extra = [], nodeArgs = []) {
         const deadline = Date.now() + 15000;
         for (;;) {
             const result = await send({ op: 'observe' });
-            if (result.status === 'observed' && result.snapshot.views.some(view => view.id === viewId) && condition(result.snapshot))
-                return result.snapshot;
-            if (result.status === 'observed') await release(result.snapshot);
-            if (Date.now() >= deadline) throw new Error('Snapshot barrier: ' + JSON.stringify(result));
+            if (result.status === 'observed') {
+                if (result.observation.views.some(view => view.id === viewId) && condition(result.observation)) return result;
+                await release(result);
+            }
+            if (Date.now() >= deadline) throw new Error('Observation barrier: ' + JSON.stringify(result));
             await new Promise(resolve => setTimeout(resolve, 20));
         }
     }
-    async function release(snapshot) {
-        const reply = active?.snapshotId === snapshot.id
-            ? await send({ op: 'releaseTurn', turn: active.turn })
-            : await send({ op: 'releaseSample', snapshotId: snapshot.id });
-        if (active?.snapshotId === snapshot.id) active = undefined;
+    async function release({ turn }) {
+        const reply = await send({ op: 'releaseTurn', turn });
+        if (active === turn) active = undefined;
         assert.deepEqual(reply.cleanupIssues, []);
     }
-    async function call(snapshot, name, input) {
-        if (active?.snapshotId !== snapshot.id) {
-            const result = await send({ op: 'adopt', snapshotId: snapshot.id, viewIds: snapshot.views.map(view => view.id),
-                toolIds: snapshot.tools.map(tool => tool.id), refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })),
-                closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id) });
+    async function call({ turn, observation }, name, input) {
+        const { views, tools, refs } = observation;
+        if (active !== turn) {
+            const result = await send({ op: 'adopt', turn, viewIds: views.map(view => view.id),
+                toolIds: tools.map(tool => tool.id), refs: refs.map(({ viewId, refId }) => ({ viewId, refId })),
+                closeViewIds: views.filter(view => view.canClose).map(view => view.id) });
             assert.equal(result.status, 'adopted', JSON.stringify(result));
             assert.deepEqual(result.cleanupIssues, []);
-            active = { snapshotId: snapshot.id, turn: result.turn };
+            assert.equal(result.turn, turn, 'Adoption preserves the observed Turn identity');
+            active = turn;
         }
-        const tool = snapshot.tools.find(tool => tool.name === name);
+        const tool = tools.find(tool => tool.name === name);
         assert.ok(tool, name);
-        const receiver = snapshot.views.find(view => view.toolIds.includes(tool.id));
+        const receiver = views.find(view => view.toolIds.includes(tool.id));
         assert.ok(receiver, 'Expected a View for ' + name);
         const invocationId = 'local-' + sequence;
-        const request = { op: 'invoke', kind: 'tool', invocationId, turn: active.turn, toolId: tool.id,
+        const request = { op: 'invoke', kind: 'tool', invocationId, turn, toolId: tool.id,
             ...(tool.multiplicity === 'multiple' ? { viewId: receiver.id } : {}), input };
         const result = await send(request);
         assert.equal(result.status, 'completed', JSON.stringify(result));
@@ -108,7 +109,9 @@ try {
     await test('piped commands queue before readiness and explicit exit awaits cleanup', async () => {
         const app = start(['--session', 'batch']);
         app.child.stdin.end('{"op":"views"}\n{"op":"exit"}\n');
-        const ready = await app.wait(event => event.event === 'ready', 'batch ready'); assert.ok(ready.snapshot);
+        const ready = await app.wait(event => event.event === 'ready', 'batch ready');
+        assert.ok(ready.observation);
+        assert.ok(ready.turn);
         const result = await app.wait(event => event.event === 'result', 'queued result');
         assert.ok(result.value.some(view => view.viewId === 'workspace'));
         const closed = await app.wait(event => event.event === 'closed', 'batch close');
@@ -121,30 +124,29 @@ try {
         const started = app.record.events.find(event => event.event === 'starting');
         assert.equal(started.runtimeModule, pathToFileURL(await fs.realpath(path.join(consumer, 'node_modules/@aotui/runtime/dist/index.js'))).href);
         assert.equal(started.ideModule, pathToFileURL(await fs.realpath(path.join(consumer, 'node_modules/@agentina/aotui-ide/dist/index.js'))).href);
-        assert.equal(ready.snapshot.tools.some(tool => tool.name === 'write_file'), false);
-        await app.call(ready.snapshot, 'multi_open_file', { filePaths: [file] });
-        await app.release(ready.snapshot);
-        const opened = await app.observe('workspace', snapshot => snapshot.views.some(view => view.body.includes(file)));
-        assert.equal(opened.tools.filter(tool => tool.name === 'write_file').length, 1);
+        assert.equal(ready.observation.tools.some(tool => tool.name === 'write_file'), false);
+        await app.call(ready, 'multi_open_file', { filePaths: [file] });
+        await app.release(ready);
+        const opened = await app.observe('workspace', observation => observation.views.some(view => view.body.includes(file)));
+        assert.equal(opened.observation.tools.filter(tool => tool.name === 'write_file').length, 1);
         const views = await app.send({ op: 'views' });
         for (let i = 0; i < 20; i++) assert.deepEqual(await app.send({ op: 'views' }), views);
         const fileView = views.find(view => view.viewType === 'FileDetail' && view.viewName === 'File: ' + file); assert.ok(fileView);
-        const writable = await app.observe(fileView.viewId);
-        const written = await app.call(writable, 'write_file', { content: 'export const answer = 2;\n' });
+        assert.ok(opened.observation.views.some(view => view.id === fileView.viewId));
+        const written = await app.call(opened, 'write_file', { content: 'export const answer = 2;\n' });
         assert.equal(await fs.readFile(file, 'utf8'), 'export const answer = 2;\n');
         const writtenVersion = (await fs.stat(file, { bigint: true })).mtimeNs;
+        const view = fileView.viewId;
+        const detail = await app.observe(view, observation => observation.views.some(page => page.body.includes('answer = 2')));
         const receipt = await app.send(written.request);
         assert.equal(receipt.status, 'completed'); assert.deepEqual(receipt, written.result);
         assert.equal((await fs.stat(file, { bigint: true })).mtimeNs, writtenVersion, 'receipt replay does not repeat the write');
         await app.release(opened);
-        await app.release(writable);
-        const view = fileView.viewId;
-        const detail = await app.observe(view, snapshot => snapshot.views.some(view => view.body.includes('answer = 2')));
         const hovered = await app.call(detail, 'lsp_hover', { line: 1, character: 15 });
         assert.equal(hovered.result.result.data.view_id, view);
         assert.equal(hovered.result.result.data.value, undefined);
-        const hoverView = await app.observe(view, snapshot => snapshot.views.some(v => v.body.includes('### hover')));
-        const hoverJson = hoverView.views.find(page => page.id === view).body.split('### hover\n')[1].match(/```[^\n]*\n([\s\S]*?)\n```/);
+        const hoverView = await app.observe(view, observation => observation.views.some(v => v.body.includes('### hover')));
+        const hoverJson = hoverView.observation.views.find(page => page.id === view).body.split('### hover\n')[1].match(/```[^\n]*\n([\s\S]*?)\n```/);
         assert.ok(JSON.parse(hoverJson[1]).value);
         await app.release(hoverView);
         const report = await app.close();
@@ -153,12 +155,12 @@ try {
     await test('same explicit data and session restore active files; a different session is isolated', async () => {
         const restored = start();
         const ready = await restored.wait(event => event.event === 'ready', 'restore ready');
-        assert.ok(ready.snapshot.views.some(view => view.body.includes(file)));
+        assert.ok(ready.observation.views.some(view => view.body.includes(file)));
         const views = await restored.send({ op: 'views' }); assert.ok(views.some(view => view.viewType === 'FileDetail'));
         await restored.close('SIGINT');
         const isolated = start(['--session', 'separate']);
         const isolatedReady = await isolated.wait(event => event.event === 'ready', 'isolated ready');
-        assert.equal(isolatedReady.snapshot.views.some(view => view.body.includes(file)), false);
+        assert.equal(isolatedReady.observation.views.some(view => view.body.includes(file)), false);
         await isolated.close('exit');
     });
     await test('pending initialization waits and Workspace text cannot impersonate a Root failure', async () => {
@@ -186,7 +188,8 @@ if (!isMainThread) {
             assert.equal(app.record.events.some(event => ['ready', 'error'].includes(event.event)), false);
             await fs.writeFile(gate, 'release');
             const ready = await app.wait(event => event.event === 'ready', 'pending initialization completes');
-            const root = ready.snapshot.views.find(view => view.id === 'root'), workspace = ready.snapshot.views.find(view => view.id === 'workspace');
+            const root = ready.observation.views.find(view => view.id === 'root');
+            const workspace = ready.observation.views.find(view => view.id === 'workspace');
             assert.ok(root); assert.ok(workspace); assert.match(workspace.body, /^Initialization failed: IDE_FAKE$/m);
             assert.doesNotMatch(root.body, /Initialization failed:/);
             assert.equal(app.record.events.some(event => event.event === 'error'), false);
@@ -272,9 +275,9 @@ if (!isMainThread) {
 }\n`);
         const app = start(['--session', 'denied'], ['--import', pathToFileURL(preload).href]);
         const ready = await app.wait(event => event.event === 'ready', 'fault ready');
-        await app.call(ready.snapshot, 'multi_open_file', { filePaths: [file] });
-        await app.release(ready.snapshot);
-        const workspace = await app.observe('workspace', snapshot => snapshot.views.some(view => view.body.includes(file)));
+        await app.call(ready, 'multi_open_file', { filePaths: [file] });
+        await app.release(ready);
+        const workspace = await app.observe('workspace', observation => observation.views.some(view => view.body.includes(file)));
         await app.release(workspace);
         const fileView = (await app.send({ op: 'views' })).find(view => view.viewType === 'FileDetail' && view.viewName === 'File: ' + file); assert.ok(fileView);
         const detail = await app.observe(fileView.viewId);

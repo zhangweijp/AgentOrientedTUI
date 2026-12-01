@@ -3,7 +3,7 @@ import { createHostedAppInteraction, createSnapshotCore, createTurnCoordinator,
     type AppInteractionPolicy, type ExecutionFact, type InvocationContext,
 } from '../host.js';
 import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator, type AppFrameView } from '../producer.js';
-import { checkWireJson, type AppSnapshot, type Invocation, type JsonObject, type ToolResult } from '../index.js';
+import { checkWireJson, type AppObservation, type Invocation, type JsonObject, type ToolResult } from '../index.js';
 
 function deferred<T = void>() {
     let resolve!: (value: T) => void, reject!: (reason: unknown) => void;
@@ -76,18 +76,21 @@ function fixture(checkDispatch?: Parameters<typeof createHostedAppInteraction>[1
         },
     });
     async function adopt(closeOnly = false) {
-        const result = await turns.observe(interaction);
+        const turn = turns.beginTurn();
+        const result = await turn.observe([interaction]);
         if (result.status === 'rejected') throw Error(result.issue.message);
-        const snapshot = result.snapshot, views = snapshot.views.map(view => view.id);
-        const adopted = turns.adoptTurn({ apps: [{ snapshot, viewIds: closeOnly ? [] : views,
+        const app = result.apps[0]!;
+        if (app.status === 'rejected') throw Error(app.issue.message);
+        const snapshot = app.observation, views = snapshot.views.map(view => view.id);
+        const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, viewIds: closeOnly ? [] : views,
             toolIds: closeOnly ? [] : snapshot.tools.map(tool => tool.id), refs: [],
             closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id) }] });
         if (adopted.status === 'rejected') throw Error(adopted.issue.message);
-        return { snapshot, turn: adopted.turn };
+        return { snapshot, turn };
     }
-    const close = (snapshot: AppSnapshot, invocationId = 'close'): Invocation =>
+    const close = (snapshot: AppObservation, invocationId = 'close'): Invocation =>
         ({ kind: 'closeView', appId: snapshot.appId, invocationId, viewId: snapshot.views[0]!.id });
-    const edit = (snapshot: AppSnapshot, invocationId = 'edit'): Invocation =>
+    const edit = (snapshot: AppObservation, invocationId = 'edit'): Invocation =>
         ({ kind: 'tool', appId: snapshot.appId, invocationId, toolId: snapshot.tools[0]!.id, input: {} });
     async function dispose() {
         turns.close();
@@ -236,7 +239,8 @@ for (const order of ['rep', 'rpe', 'erp', 'epr', 'pre', 'per']) {
             f.controls.project = () => { projecting.resolve(); return project.promise; };
             const readRequest = f.interaction.readReceipt('edit');
             const work = turn.invoke(f.close(snapshot));
-            const sample = f.turns.observe(f.interaction);
+            const preparing = f.turns.beginTurn();
+            const sample = preparing.observe([f.interaction]);
             await Promise.all([executing.promise, projecting.promise]);
             f.interaction.close();
             const settled = vi.fn();
@@ -255,7 +259,8 @@ for (const order of ['rep', 'rpe', 'erp', 'epr', 'pre', 'per']) {
             }
             expect(await readRequest).toMatchObject({ status: 'unavailable' });
             expect(await work).toMatchObject({ status: 'unavailable', admitted: true });
-            expect(await sample).toMatchObject({ status: 'rejected' });
+            expect(await sample).toMatchObject({ status: 'observed', apps: [{ status: 'rejected' }] });
+            preparing.release();
             await completion;
             expect(settled).toHaveBeenCalledOnce();
             expect(f.interaction.inspect()).toMatchObject({ activeInvocations: 0, activeProjects: 0, activeReads: 0, receiptEntries: 0 });

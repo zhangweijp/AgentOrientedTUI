@@ -2,14 +2,14 @@ import { expect, it, vi } from 'vitest';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import type { AppSnapshot, JsonObject } from '@aotui/core';
+import type { JsonObject, Turn } from '@aotui/core';
 import type { MinimalViewType } from '@aotui/core/producer';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import { AgentDriverV2, type AgentDriverV2Config, type MessageWithTimestamp, type ToolResult } from '@aotui/agent-driver-v2';
 import {
     createRuntime, type AppExecutionBackend, type AppExecutionEvent, type AppExecutionProjection, type RunningApp,
 } from '@aotui/runtime';
-import { fixtureProvider, modelCall, watchUntil } from '../fixtures/batch-two-support.mjs';
+import { fixtureProvider, modelCall, observeOne, watchUntil } from '../fixtures/batch-two-support.mjs';
 
 const inputSchema = {
     type: 'object', properties: { value: { type: 'string' } },
@@ -115,14 +115,14 @@ it.each([
         desktop.registerApp({ installationId: 'privacy', name: 'privacy',
             command: ['python3', '-B', resolve('runtime/src/e2e-test/fixtures/neutral-raw.py'), mode], config: { folder } });
         const app = await desktop.openApp('privacy');
-        const first = await app.observe();
+        const turn = desktop.beginTurn();
+        const first = await observeOne(turn, app);
         if (first.status !== 'observed') throw new Error(first.issue.message);
-        const { snapshot } = first;
-        const selection = desktop.adoptTurn({ apps: [{ snapshot, viewIds: ['work'],
+        const snapshot = first.observation;
+        const selection = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, viewIds: ['work'],
             toolIds: [snapshot.tools[0]!.id], refs: [{ viewId: 'work', refId: 'text' }], closeViewIds: [] }] });
-        expect(snapshot.release()).toEqual([]);
         if (selection.status !== 'adopted') throw new Error(selection.issue.message);
-        expect(await selection.turn.invoke({ kind: 'tool', appId: app.appId, toolId: snapshot.tools[0]!.id,
+        expect(await turn.invoke({ kind: 'tool', appId: app.appId, toolId: snapshot.tools[0]!.id,
             invocationId: 'fault', input: {} })).toMatchObject({ status: 'completed', result: { success: true } });
         const source = new SemanticAOTUIDrivenSource(desktop, { includeInstruction: false });
         try {
@@ -134,10 +134,10 @@ it.each([
                 const diagnostics = messages + JSON.stringify(desktop.getSystemLogs());
                 expect(diagnostics).not.toContain('PRIVATE_CONTEXT_COMMAND_KEY');
                 expect(diagnostics).not.toContain('PRIVATE_CONTEXT_COMMAND_VALUE');
-                expect(selection.turn.inspectRef('$ref.privacy.work.text', 'value')).toEqual({ status: 'ready', value: 'pre-fault-ref' });
+                expect(turn.inspectRef('$ref.privacy.work.text', 'value')).toEqual({ status: 'ready', value: 'pre-fault-ref' });
             } finally { await next.release?.(); }
         } finally { source.dispose(); }
-        expect(selection.turn.release()).toEqual([]);
+        expect(turn.release()).toEqual([]);
     } finally {
         expect(await runtime.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
         await rm(folder, { recursive: true, force: true });
@@ -206,7 +206,7 @@ it('sends frozen page A when it changes during B sampling and rejects only revok
     const facts = [];
     for (const change of ['close', 'remount', 'body', 'release'] as const) {
         const a = peer('original A body'), b = peer('original B body');
-        const { runtime } = runtimeWithPeers(new Map([['first', a], ['second', b]]));
+        const { runtime, observed } = runtimeWithPeers(new Map([['first', a], ['second', b]]));
         const provider = await fixtureProvider();
         const desktop = await runtime.createDesktop();
         desktop.registerApp({ installationId: 'first', name: 'first_app', backend: 'integration' });
@@ -222,23 +222,17 @@ it('sends frozen page A when it changes during B sampling and rejects only revok
         try {
             const prior = await source.getContext();
             await prior.adopt!();
-            let sampled: AppSnapshot | undefined;
-            const getRunning = desktop.getRunningApp.bind(desktop);
-            const watchSample = vi.spyOn(desktop, 'getRunningApp').mockImplementation((appId, instanceId) => {
-                const found = getRunning(appId, instanceId);
-                if (found.status !== 'ready' || found.app.appId !== first.appId) return found;
-                return { ...found, app: { ...found.app, async observe() {
-                    const next = await found.app.observe();
-                    if (next.status === 'observed') sampled = next.snapshot;
-                    return next;
-                } } };
-            });
+            const watchTurn = vi.spyOn(desktop, 'beginTurn');
+            observed.length = 0;
             let changes = 0;
             b.beforeObserve = () => {
                 b.beforeObserve = undefined;
                 changes++;
-                expect(sampled).toBeDefined();
-                if (change === 'release') expect(sampled!.release()).toEqual([]);
+                expect(observed).toEqual([first.instanceId]);
+                if (change === 'release') {
+                    const preparing = watchTurn.mock.results[0]!.value as Turn<RunningApp>;
+                    expect(preparing.release()).toEqual([]);
+                }
                 else if (change === 'close') a.change({ close: true });
                 else if (change === 'remount') a.change({ remount: true, body: 'new A body' });
                 else a.change({ body: 'new A body' });
@@ -249,12 +243,12 @@ it('sends frozen page A when it changes during B sampling and rejects only revok
             }
             await driver.trigger();
             await watchUntil(() => driver.getState() === 'idle');
-            watchSample.mockRestore();
+            watchTurn.mockRestore();
             expect(changes).toBe(1);
             expect(provider.failures).toEqual([]);
             if (change === 'release') {
                 expect(provider.requests).toHaveLength(0);
-                expect(errors).toMatchObject([{ code: 'SEMANTIC_ADOPTION_FAILED' }]);
+                expect(errors).toMatchObject([{ code: 'TURN_NOT_ACTIVE' }]);
                 expect(await prior.executeTool!('second_app-Workspace-run', { value: 'prior' }, 'retained-b'))
                     .toMatchObject({ outcomeStatus: 'succeeded' });
                 expect(b.calls).toEqual(['prior']);
@@ -366,7 +360,7 @@ it('uses the configured Host directory limit and adopts more than 128 actual sou
     const provider = await fixtureProvider();
     const desktop = await runtime.createDesktop();
     const issueClient = vi.spyOn(desktop, 'getRunningApp');
-    const bind = vi.spyOn(desktop, 'adoptTurn');
+    const begin = vi.spyOn(desktop, 'beginTurn');
     const facts = [];
     try {
         const running: RunningApp[] = [];
@@ -383,32 +377,36 @@ it('uses the configured Host directory limit and adopts more than 128 actual sou
             const driver = new AgentDriverV2({ sources: [source], llm: {
                 model: 'capacity-fixture', provider: { id: 'capacity-fixture', baseURL: provider.url }, apiKey: 'test-only',
             }, onRunError: error => errors.push(error) });
-            bind.mockClear();
+            begin.mockClear();
             issueClient.mockClear();
             observed.length = 0;
             const sent = provider.requests.length;
+            let adopted = 0;
+            if (directorySize <= maxApps) provider.replyNext({ label: 'capacity-' + directorySize, beforeReply() {
+                const candidate = begin.mock.results[0]!.value as Turn<RunningApp>;
+                expect(candidate.isCurrent).toBe(true);
+                adopted++;
+            } });
             try {
                 await driver.trigger();
                 await watchUntil(() => driver.getState() === 'idle');
                 const requests = provider.requests.slice(sent);
                 const pages = requests.flatMap(request => request.body.messages.filter(({ role, content }: { role: string; content: unknown }) =>
                     role === 'user' && typeof content === 'string' && content.startsWith('<view ')));
-                const adopted = bind.mock.results.filter(result => result.type === 'return' && result.value.status === 'adopted');
                 facts.push({ directorySize, maxApps, issuedClients: issueClient.mock.calls.length, observed: observed.length,
-                    bound: adopted.length, requests: requests.length, pages: pages.length, errors: errors.map(error => error.message) });
+                    bound: adopted, requests: requests.length, pages: pages.length, errors: errors.map(error => error.message) });
                 if (directorySize > maxApps) {
                     expect(errors.map(error => error.message)).toEqual(['SEMANTIC_APP_CAPACITY']);
                     expect(issueClient).not.toHaveBeenCalled();
                     expect(observed).toEqual([]);
-                    expect(bind).not.toHaveBeenCalled();
+                    expect(adopted).toBe(0);
                     expect(requests).toHaveLength(0);
                 } else {
                     expect(errors).toEqual([]);
                     expect(issueClient.mock.calls).toEqual(running.map(app => [app.appId, app.instanceId]));
                     expect(observed).toEqual(running.map(app => app.instanceId));
-                    expect(bind).toHaveBeenCalledTimes(1);
-                    expect(adopted).toHaveLength(1);
-                    expect(bind.mock.calls[0]![0].apps).toHaveLength(directorySize);
+                    expect(begin).toHaveBeenCalledTimes(1);
+                    expect(adopted).toBe(1);
                     expect(pages).toHaveLength(directorySize);
                     expect(requests).toHaveLength(1);
                 }

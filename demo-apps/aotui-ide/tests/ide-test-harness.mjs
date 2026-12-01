@@ -62,21 +62,15 @@ async function eventually(read, label, ms = 15000) {
 }
 function eventuallyProjected(x, read, label) {
     return eventually(async () => {
-        const sampled = await scope(x).observe();
-        if (sampled.status === 'rejected') return false;
-        assert.deepEqual(sampled.snapshot.release(), []);
-        return read();
+        const { turn, result } = await observe(x);
+        assert.deepEqual(turn.release(), []);
+        return result.status === 'observed' && read();
     }, label);
 }
-const snapshot = x => x.latest;
-const toolNames = x => (snapshot(x)?.tools ?? []).map(tool => tool.name);
-const viewText = (x, id) => snapshot(x)?.views.find(view => view.id === id)?.body ?? '';
-function fileView(x, file) { return snapshot(x)?.views.find(view => view.type === 'FileDetail' && view.body.includes(file)); }
-function selection(snapshot) {
-    return { snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
-        refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })),
-        closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id) };
-}
+const latestObservation = x => x.latest;
+const toolNames = x => (latestObservation(x)?.tools ?? []).map(tool => tool.name);
+const viewText = (x, id) => latestObservation(x)?.views.find(view => view.id === id)?.body ?? '';
+function fileView(x, file) { return latestObservation(x)?.views.find(view => view.type === 'FileDetail' && view.body.includes(file)); }
 
 // Fault fixtures customize the actual Worker and inspect its physical exit.
 // Keep the packaged Node transport responsible for wire validation and channel drain.
@@ -123,39 +117,41 @@ async function start(root, id, options = {}) {
     catch (error) { console.error('APP DEBUG', x.logs, await x.app.preview()); throw error; }
     return x;
 }
-function scope(x) {
-    return {
-        preview: () => x.app.preview(),
-        async observe() {
-            const result = await x.app.observe();
-            if (result.status === 'observed') x.latest = result.snapshot;
-            return result;
-        },
-        adopt(sampled) { return adopt(x.desktop, sampled); },
-    };
+async function observe(x) {
+    const turn = x.desktop.beginTurn();
+    const batch = await turn.observe([x.app]);
+    const result = batch.status === 'observed' ? batch.apps[0] : batch;
+    if (result.status === 'observed') x.latest = result.observation;
+    return { turn, result };
 }
-function adopt(desktop, sampled) {
-    try {
-        const result = desktop.adoptTurn({ apps: [selection(sampled)] });
-        assert.equal(result.status, 'adopted', JSON.stringify(result.issue));
-        assert.deepEqual(result.cleanupIssues, []);
-        return result.turn;
-    } finally { assert.deepEqual(sampled.release(), []); }
-}
-async function invoke(x, name, args, { view = 'workspace', status = 'succeeded', changes = true, sampled, turn } = {}) {
-    const ownsTurn = !turn;
-    if (ownsTurn) {
-        const client = scope(x), observed = await client.observe();
-        assert.equal(observed.status, 'observed', JSON.stringify(observed.issue));
-        sampled = observed.snapshot;
-        turn = client.adopt(sampled);
+async function capture(x) {
+    const { turn, result } = await observe(x);
+    if (result.status !== 'observed') {
+        assert.deepEqual(turn.release(), []);
+        assert.fail(JSON.stringify(result));
     }
+    return { turn, observation: result.observation };
+}
+function adopt(turn, observation) {
+    const { appId, instanceId, views, tools, refs } = observation;
+    const result = turn.adopt({ apps: [{ appId, instanceId, viewIds: views.map(view => view.id),
+        toolIds: tools.map(tool => tool.id), refs: refs.map(({ viewId, refId, consumers }) => ({
+            viewId, refId, ...(consumers === undefined ? {} : { consumers }),
+        })),
+        closeViewIds: views.filter(view => view.canClose).map(view => view.id) }] });
+    assert.equal(result.status, 'adopted', JSON.stringify(result.issue));
+    assert.deepEqual(result.cleanupIssues, []);
+}
+async function invoke(x, name, args, { view = 'workspace', status = 'succeeded', changes = true, observation, turn } = {}) {
+    const ownsTurn = !turn;
+    if (ownsTurn) ({ turn, observation } = await capture(x));
     try {
-        const receiver = sampled.views.find(page => page.id === view);
-        const tool = sampled.tools.find(tool => tool.name === name && receiver?.toolIds.includes(tool.id));
+        if (ownsTurn) adopt(turn, observation);
+        const receiver = observation.views.find(page => page.id === view);
+        const tool = observation.tools.find(tool => tool.name === name && receiver?.toolIds.includes(tool.id));
         assert.ok(name === 'closeView' ? receiver?.canClose : tool, name + ' is available on ' + view);
         const before = x.updates, started = performance.now();
-        const identity = { appId: sampled.appId, invocationId: 'ide-' + ++sequence };
+        const identity = { appId: observation.appId, invocationId: 'ide-' + ++sequence };
         const reply = await turn.invoke(name === 'closeView' ? { ...identity, kind: 'closeView', viewId: view } :
             { ...identity, kind: 'tool', toolId: tool.id, ...(tool.multiplicity === 'multiple' ? { viewId: view } : {}), input: args });
         const outcome = reply.status === 'completed' ? reply.result.success ? 'succeeded' : 'failed' : reply.status;
@@ -164,7 +160,7 @@ async function invoke(x, name, args, { view = 'workspace', status = 'succeeded',
         if (changes && status === 'succeeded')
             await eventuallyProjected(x, () => x.updates > before, name + ' published snapshot');
         return reply;
-    } finally { if (ownsTurn) turn.release(); }
+    } finally { if (ownsTurn) assert.deepEqual(turn.release(), []); }
 }
 async function close(x) {
     const report = await x.app.beginClose().completion;
@@ -188,4 +184,5 @@ async function finish(x) {
 }
 async function runCase(name, run) { const started = performance.now(); await run(); facts.cases.push({ name, elapsedMs: performance.now() - started, passed: true }); console.log('PASS', name); }
 await setup();
-export { repo, factsFile, facts, working, consumer, modules, apps, start, scope, adopt, snapshot, toolNames, viewText, fileView, invoke, close, finish, eventuallyProjected, runCase };
+export { repo, factsFile, facts, working, consumer, modules, createRuntime, entry, apps, start, observe, capture, adopt,
+    latestObservation, toolNames, viewText, fileView, invoke, close, finish, eventuallyProjected, runCase };

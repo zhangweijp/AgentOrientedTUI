@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
-import type { AppSnapshot, JsonObject, Turn } from '@aotui/core';
+import type { AppObservation, JsonObject, Turn } from '@aotui/core';
+import { inspectObservation, observeOne, selection } from './__tests__/hosted-node-fixture.js';
 import { localCommandBackend } from '../adapters/local-command-backend.js';
 import { startExecutionBackend, type TransportEvent } from '../adapters/execution-transport.js';
 import { readRuntimeProtocolIssue } from '../adapters/initialization-error.js';
@@ -24,32 +25,25 @@ async function fileFolder() {
     return folder;
 }
 
-function selection(snapshot: AppSnapshot) {
-    return {
-        snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
-        refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })),
-        closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id),
-    };
-}
-
 async function adopt(desktop: IDesktop, ...apps: RunningApp[]) {
-    const snapshots: AppSnapshot[] = [];
+    const turn = desktop.beginTurn();
     try {
-        for (const app of apps) {
-            const observed = await app.observe();
-            if (observed.status !== 'observed') throw new Error(JSON.stringify(observed));
-            snapshots.push(observed.snapshot);
-        }
-        const adopted = desktop.adoptTurn({ apps: snapshots.map(selection) });
+        const observed = await turn.observe(apps);
+        if (observed.status !== 'observed') throw new Error(JSON.stringify(observed));
+        const snapshots = observed.apps.map(result => {
+            if (result.status !== 'observed') throw new Error(JSON.stringify(result));
+            return result.observation;
+        });
+        const adopted = turn.adopt({ apps: snapshots.map(selection) });
         if (adopted.status !== 'adopted') throw new Error(JSON.stringify(adopted));
         expect(adopted.cleanupIssues).toEqual([]);
-        return { turn: adopted.turn, snapshots };
+        return { turn, snapshots };
     } finally {
-        for (const snapshot of snapshots) expect(snapshot.release()).toEqual([]);
+        if (!turn.isCurrent) expect(turn.release()).toEqual([]);
     }
 }
 
-function invoke(turn: Turn, snapshot: AppSnapshot, name: string, invocationId: string, input: JsonObject, viewId?: string) {
+function invoke(turn: Turn<never>, snapshot: AppObservation, name: string, invocationId: string, input: JsonObject, viewId?: string) {
     const tool = snapshot.tools.find(item => item.name === name);
     if (!tool) throw new Error('Missing ' + name);
     return turn.invoke({ kind: 'tool', appId: snapshot.appId, toolId: tool.id, invocationId, input,
@@ -127,18 +121,16 @@ it('separates a healthy Python Commit from transport admission and keeps the ori
         const larger = 'x'.repeat(Math.floor(4.5 * 1024 * 1024));
         await writeFile(file, larger);
         expect(await invoke(turn, small, 'reload_a', 'above-old-frame', {})).toMatchObject(completed);
-        const observed = await app.observe();
+        const observed = await inspectObservation(desktop, app);
         if (observed.status !== 'observed') throw new Error(JSON.stringify(observed));
-        try {
-            const view = observed.snapshot.views.find(candidate => candidate.id === opening.id);
-            expect(view?.viewInstanceId).toBe(opening.viewInstanceId);
-            expect(view?.body.length).toBeGreaterThan(larger.length);
-            expect(observed.snapshot.views).not.toContainEqual(expect.objectContaining({ context: expect.anything() }));
-        } finally { observed.snapshot.release(); }
+        const view = observed.observation.views.find(candidate => candidate.id === opening.id);
+        expect(view?.viewInstanceId).toBe(opening.viewInstanceId);
+        expect(view?.body.length).toBeGreaterThan(larger.length);
+        expect(observed.observation.views).not.toContainEqual(expect.objectContaining({ context: expect.anything() }));
 
         await writeFile(file, 'y'.repeat(9 * 1024 * 1024));
         expect(await invoke(turn, small, 'reload_a', 'untransportable-frame', {})).toMatchObject(completed);
-        expect(await app.observe()).toMatchObject({ status: 'rejected', issue: { code: 'TRANSPORT_MESSAGE_TOO_LARGE' } });
+        expect(await inspectObservation(desktop, app)).toMatchObject({ status: 'rejected', issue: { code: 'TRANSPORT_MESSAGE_TOO_LARGE' } });
         expect(turn.isCurrent).toBe(true);
         expect(turn.inspectRef(address, 'value')).toEqual({ status: 'ready', value: 'Original A' });
         expect(await invoke(turn, small, 'inspect_text', 'read-original', { text: address }, opening.id)).toMatchObject({
@@ -193,9 +185,11 @@ it('discards a real late Command reply and remains available for a subsequent pu
         const desktop = await runtime.createDesktop();
         desktop.registerApp({ installationId: 'late', name: 'late', command: ['python3', '-u', raw, 'late-sample'], config: { folder } });
         const app = await desktop.openApp('late');
-        const observing = app.observe();
+        const candidate = desktop.beginTurn();
+        const observing = observeOne(candidate, app);
         await expect.poll(async () => (await readFile(join(folder, 'sample-held')).catch(() => null)) !== null).toBe(true);
         expect(await observing).toMatchObject({ status: 'rejected', issue: { code: 'APP_REQUEST_TIMEOUT' } });
+        expect(candidate.release()).toEqual([]);
         await writeFile(join(folder, 'release-sample'), '');
         await expect.poll(async () => (await readFile(join(folder, 'sample-returned'), 'utf8').catch(() => null)) !== null).toBe(true);
         expect(await app.preview()).toMatchObject({ status: 'previewed',

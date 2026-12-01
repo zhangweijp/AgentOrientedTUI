@@ -147,7 +147,7 @@ Context 是 App 自有的 JSON 执行依据，不是 Tool Input Schema 或默认
 
 框架支持对象、数组、固定元组、`enum`、`const`、`anyOf` 和常见范围约束。Standard Schema 可放在 Tool 输入根、Ref 值或 `refParam` 值的位置，作为普通子属性时先导出 JSON Schema。格式规则可放在 App 的业务校验中。
 
-用 `ref`、`arrayRef`、`formatRef` 提供可选的只读 JSON。每项都声明完整值的 Schema，使用 `type`、`enum`、`const` 或带明确备选形状的 `anyOf`。Ref 可为 `private`（发布页）、`protected`（同一 App 实例）或 `public`（可跨 App）。采用的原 Snapshot 及其授予接收者的资格决定实际可用范围。
+用 `ref`、`arrayRef`、`formatRef` 提供可选的只读 JSON。每项都声明完整值的 Schema，使用 `type`、`enum`、`const` 或带明确备选形状的 `anyOf`。Ref 可为 `private`（发布页）、`protected`（同一 App 实例）或 `public`（可跨 App）。`formatRef` 在正文写出 `[标签](id)` 或 `[标签](id[index])`。实际可用范围由原观察、采用时的选择及授予接收者的资格决定。
 
 `ref()` 和 `arrayRef()` 在构造时导出并冻结当次的 Schema 副本。修改原声明后，可用它创建采用新 Schema 的 Ref。发布时按该 Ref 的 Schema 复制、校验和冻结实际值。Ref 描述对象只接受规定的自有、可枚举数据字段。
 

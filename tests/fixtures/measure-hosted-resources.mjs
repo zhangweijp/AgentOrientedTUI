@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRuntime, readAppManifest } from '@aotui/runtime';
+import { projectDesktop } from '@aotui/runtime/adapters';
 
 const [profile = 'near-limit', ttlOption] = process.argv.slice(2);
 assert.ok(['baseline', 'near-limit'].includes(profile));
@@ -37,7 +38,6 @@ const files = [join(folder, 'node'), join(folder, 'python')];
 const pythonStats = join(folder, 'python-stats.json');
 const pythonWrapper = join(folder, 'measure-python.py');
 const runtime = createRuntime({ worker: { timeoutMs: 15_000, maxWorkers: 2 } });
-const held = files.map(() => []);
 let turn;
 
 async function writeGeneration(generation) {
@@ -45,32 +45,29 @@ async function writeGeneration(generation) {
     value.write(expectedPrefix(generation));
     await Promise.all(files.map(path => writeFile(join(path, 'A.txt'), value)));
 }
-function release(snapshot) { assert.deepEqual(snapshot.release(), []); }
-async function observe(app) {
-    const result = await app.observe();
-    assert.equal(result.status, 'observed', `${app.appId} ${result.issue?.code}`);
-    return result.snapshot;
-}
-async function observeTogether(apps) {
-    const results = await Promise.allSettled(apps.map(observe));
-    const snapshots = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : []);
-    const failed = results.find(result => result.status === 'rejected');
-    if (failed) {
-        snapshots.forEach(release);
-        throw failed.reason;
-    }
-    return snapshots;
-}
-function adopt(desktop, snapshots) {
+function release(turn) { assert.deepEqual(turn.release(), []); }
+async function prepare(desktop, apps) {
+    const candidate = desktop.beginTurn();
     try {
-        const adopted = desktop.adoptTurn({ apps: snapshots.map(snapshot => ({ snapshot,
+        const result = await candidate.observe(apps);
+        assert.equal(result.status, 'observed', JSON.stringify(result.issue));
+        const snapshots = result.apps.map(outcome => {
+            assert.equal(outcome.status, 'observed', JSON.stringify(outcome.issue));
+            return outcome.observation;
+        });
+        return { turn: candidate, snapshots };
+    } catch (error) { release(candidate); throw error; }
+}
+function adopt({ turn, snapshots }) {
+    try {
+        const adopted = turn.adopt({ apps: snapshots.map(snapshot => ({ appId: snapshot.appId, instanceId: snapshot.instanceId,
             viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
             refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [],
         })) });
         assert.equal(adopted.status, 'adopted');
         assert.deepEqual(adopted.cleanupIssues, []);
-        return adopted.turn;
-    } finally { snapshots.forEach(release); }
+        return turn;
+    } finally { if (!turn.isCurrent) release(turn); }
 }
 function request(snapshot, name, invocationId, input) {
     const tool = snapshot.tools.find(tool => tool.name === name);
@@ -113,12 +110,13 @@ app["run"](connection=MeasuredConnection())
     desktop.registerApp({ installationId: 'files-python', name: 'python_files', config: { folder: files[1] },
         command: ['python3', '-B', pythonWrapper, join(runtimeRoot, 'examples/python-files.py'), pythonStats] });
     const apps = await Promise.all(['files-node', 'files-python'].map(id => desktop.openApp(id)));
-    const initial = await observeTogether(apps);
-    turn = adopt(desktop, initial);
-    await refresh(initial.map(snapshot => request(snapshot, 'open_file', 'open', { name: 'A.txt' })));
+    const initial = await prepare(desktop, apps);
+    turn = adopt(initial);
+    await refresh(initial.snapshots.map(snapshot => request(snapshot, 'open_file', 'open', { name: 'A.txt' })));
 
-    const originals = await observeTogether(apps);
-    turn = adopt(desktop, originals);
+    const prepared = await prepare(desktop, apps);
+    const originals = prepared.snapshots;
+    turn = adopt(prepared);
     const addresses = originals.map(snapshot => {
         const view = checkBody(snapshot, 0);
         const descriptor = snapshot.refs.find(ref => ref.viewId === view.id);
@@ -140,7 +138,7 @@ app["run"](connection=MeasuredConnection())
     const receipts = await refresh(replayRequests);
     const settledAt = performance.now();
     const elapsed = () => round(performance.now() - settledAt);
-    for (let index = 0; index < 3; index++) (await observeTogether(apps)).forEach(release);
+    for (let index = 0; index < 3; index++) release((await prepare(desktop, apps)).turn);
     global.gc?.();
     const idleMemory = memory();
     const eventLoop = monitorEventLoopDelay({ resolution: 10 });
@@ -149,7 +147,7 @@ app["run"](connection=MeasuredConnection())
     const sampleCpu = process.cpuUsage(), sampleTimes = [];
     for (let index = 0; index < 20; index++) {
         const started = performance.now();
-        (await observeTogether(apps)).forEach(release);
+        release((await prepare(desktop, apps)).turn);
         sampleTimes.push(performance.now() - started);
     }
     eventLoop.disable();
@@ -157,42 +155,39 @@ app["run"](connection=MeasuredConnection())
         cpuMs: cpuMs(sampleCpu), latency: latency(sampleTimes), eventLoopDelayP95Ms: round(eventLoop.percentile(95) / 1e6),
         eventLoopDelayMaxMs: round(eventLoop.max / 1e6), memory: memory() });
 
-    const rejection = [], changes = [], changeCpu = process.cpuUsage();
+    const changes = [], changeCpu = process.cpuUsage();
     let generation = 0;
-    while (rejection.filter(Boolean).length < apps.length && generation < 20) {
+    const catalog = desktop.listApps().map(app => ({ app }));
+    let presentationBytes = 0;
+    while (generation < 20) {
         const start = performance.now();
         await writeGeneration(++generation);
         await refresh(reload(`reload-${generation}`));
-        const observations = await Promise.all(apps.map(app => app.observe()));
-        for (const [index, result] of observations.entries()) {
-            if (result.status === 'observed') {
-                checkBody(result.snapshot, generation);
-                held[index].push(result.snapshot);
-                continue;
-            }
-            assert.equal(result.issue.code, 'SNAPSHOT_CAPACITY');
-            assert.match(result.issue.message, /held snapshot budget/i);
-            rejection[index] ??= { generation, issue: result.issue.code, unadoptedHolds: held[index].length };
-        }
+        const candidate = await prepare(desktop, apps);
+        try {
+            assert.throws(() => desktop.beginTurn(), { code: 'TURN_PREPARING_EXISTS' });
+            for (const snapshot of candidate.snapshots) checkBody(snapshot, generation);
+            const planInput = { turn: candidate.turn, apps, catalog, capabilities: [] };
+            const compact = projectDesktop({ ...planInput, compact: true });
+            const full = projectDesktop(planInput);
+            assert.equal(full.status, 'ready');
+            assert.equal(compact.status, 'ready');
+            assert.equal(full.selection.turn, candidate.turn);
+            assert.equal(compact.selection.turn, candidate.turn);
+            assert.equal(full.views.some(view => view.content.includes(expectedPrefix(generation))), true);
+            presentationBytes = Buffer.byteLength(JSON.stringify(full.views));
+            assert.equal(turn.isCurrent, true);
+            addresses.forEach(refBytes);
+        } finally { release(candidate.turn); }
         changes.push(performance.now() - start);
     }
-    assert.equal(rejection.filter(Boolean).length, apps.length);
-    addresses.forEach(refBytes);
-    report('accumulated-holds', { rejection, originalRefsIntact: true, cpuMs: cpuMs(changeCpu), latency: latency(changes), memory: memory() });
-    const first = held[0].shift();
-    assert.ok(first);
-    release(first);
-    const recoveredNode = await observe(apps[0]);
-    checkBody(recoveredNode, generation);
-    assert.equal((await apps[1].observe()).issue?.code, 'SNAPSHOT_CAPACITY');
-    release(recoveredNode);
-    for (const queue of held) queue.splice(0).forEach(release);
-    const recoveredPython = await observe(apps[1]);
-    checkBody(recoveredPython, generation);
-    release(recoveredPython);
+    const recovered = await prepare(desktop, apps);
+    try { for (const snapshot of recovered.snapshots) checkBody(snapshot, generation); }
+    finally { release(recovered.turn); }
     assert.equal(turn.isCurrent, true);
     global.gc?.();
-    report('released-unadopted-samples', { sameCommitsObservable: true, originalTurnActive: true, independentRelease: true, memory: memory() });
+    report('repeated-preparing-release', { generations: generation, presentationBytes, originalRefsIntact: true,
+        sameCommitsObservable: true, originalTurnActive: true, cpuMs: cpuMs(changeCpu), latency: latency(changes), memory: memory() });
 
     const callsCpu = process.cpuUsage(), calls = [];
     for (let index = 0; index < 500; index++) {
@@ -233,7 +228,6 @@ app["run"](connection=MeasuredConnection())
     global.gc?.();
     report('closed', { apps: label, resourcesReleased: true, pythonProcessExited: true, python: child, memory: memory() });
 } finally {
-    for (const queue of held) queue.splice(0).forEach(release);
     turn?.release();
     try { assert.equal((await runtime.beginClose().completion).resourcesReleased, true); }
     finally { await rm(folder, { recursive: true, force: true }); }

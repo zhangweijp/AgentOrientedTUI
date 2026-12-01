@@ -215,6 +215,42 @@ await fs.copyFile(coreExample, path.join(output, 'public-core.ts'));
 await compile('core', { lib: ['ES2022'], types: ['node'], outDir: './core-out' },
   ['public-core.ts', 'work-items-plain.ts']);
 
+await fs.writeFile(path.join(output, 'host-turn-contract.ts'), `
+import type { AppObservation, IDesktop, RunningApp, Turn } from '@aotui/runtime';
+// @ts-expect-error The per-sample owner is retired from Runtime.
+import type { AppSnapshot as RuntimeSnapshot } from '@aotui/runtime';
+// @ts-expect-error The per-sample owner is also retired from Core.
+import type { AppSnapshot as CoreSnapshot } from '@aotui/core';
+
+export async function useTurn(desktop: IDesktop, app: RunningApp) {
+  const turn: Turn<RunningApp> = desktop.beginTurn();
+  try {
+    // @ts-expect-error RunningApp provides previews, and only a Preparing Turn observes.
+    await app.observe();
+    const observed = await turn.observe([app]);
+    if (observed.status !== 'observed') return;
+    const [result] = observed.apps;
+    if (!result || result.status !== 'observed') return;
+    const observation: AppObservation = result.observation;
+    // @ts-expect-error The observation has no public sample ID.
+    observation.id;
+    // @ts-expect-error The observation has no independently releasable owner.
+    observation.release();
+    const selection = { apps: [{ appId: observation.appId, instanceId: observation.instanceId,
+      viewIds: observation.views.map(({ id }) => id), toolIds: [], refs: [], closeViewIds: [] }] };
+    // @ts-expect-error Adoption belongs to the original Preparing Turn.
+    desktop.adoptTurn(selection);
+    const adopted = turn.adopt(selection);
+    if (adopted.status === 'adopted') {
+      // @ts-expect-error Adoption returns cleanup issues and keeps the same Turn.
+      adopted.turn;
+      return turn.isCurrent;
+    }
+  } finally { turn.release(); }
+}
+`);
+await compile('host-turn-contract', { lib: ['ES2022'], types: ['node'], noEmit: true }, ['host-turn-contract.ts']);
+
 if (!plain) {
   // Install a second physical copy of the delivered SDK and Core for the descriptor and diagnostic checks.
   const sdkCopy = path.join(consumer, 'node_modules/@aotui/sdk-copy');

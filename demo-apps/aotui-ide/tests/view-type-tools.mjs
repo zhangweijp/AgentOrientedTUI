@@ -227,25 +227,26 @@ test('an adopted Workspace bulk close targets the current file at a reopened pat
     });
     try {
         assert.equal(projection.publishTo(core.committer, pages.viewTypes()).status, 'published');
-        const observed = await turns.observe(interaction);
+        const turn = turns.beginTurn();
+        const batch = await turn.observe([interaction]);
+        assert.equal(batch.status, 'observed', JSON.stringify(batch));
+        const observed = batch.apps[0];
         assert.equal(observed.status, 'observed', JSON.stringify(observed));
-        const { snapshot } = observed;
-        const adopted = turns.adoptTurn({ apps: [{ snapshot, viewIds: snapshot.views.map(view => view.id),
-            toolIds: snapshot.tools.map(tool => tool.id), refs: [],
-            closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id) }] });
-        assert.deepEqual(snapshot.release(), []);
+        const { appId, instanceId, views, tools } = observed.observation;
+        const adopted = turn.adopt({ apps: [{ appId, instanceId, viewIds: views.map(view => view.id),
+            toolIds: tools.map(tool => tool.id), refs: [],
+            closeViewIds: views.filter(view => view.canClose).map(view => view.id) }] });
         assert.equal(adopted.status, 'adopted', JSON.stringify(adopted));
-        const { turn } = adopted;
         assert.deepEqual(adopted.cleanupIssues, []);
-        const original = snapshot.views.find(view => view.name === 'File: ' + file);
-        const untouched = snapshot.views.find(view => view.name === 'File: ' + other);
+        const original = views.find(view => view.name === 'File: ' + file);
+        const untouched = views.find(view => view.name === 'File: ' + other);
         assert.ok(original && untouched);
 
         function closeDetail(invocationId) {
             return turn.invoke({ kind: 'closeView', appId: identity.appId, invocationId, viewId: original.id });
         }
         function workspaceTool(name) {
-            const tool = snapshot.tools.find(candidate => candidate.name === name);
+            const tool = tools.find(candidate => candidate.name === name);
             assert.ok(tool, 'Expected Workspace tool ' + name);
             return completed(turn.invoke({ kind: 'tool', appId: identity.appId, invocationId: name,
                 toolId: tool.id, input: { filePaths: [file] } }));

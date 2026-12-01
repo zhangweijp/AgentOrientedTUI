@@ -25,29 +25,29 @@ export interface RefDescriptor extends RefGrant {
     readonly valueSchema: JsonObject;
 }
 
-/** One actual sample. The Host sees only metadata within the original project grant. */
-export interface AppSnapshot extends AppIdentity {
-    readonly id: string;
+/** Read-only metadata within the original project grant. Its Turn owns the sample. */
+export interface AppObservation extends AppIdentity {
     readonly views: readonly ViewSnapshot[];
     readonly tools: readonly ToolDescriptor[];
     readonly refs: readonly RefDescriptor[];
-    release(): readonly Issue[];
 }
-export type ObserveResult = Readonly<{ status: 'observed'; snapshot: AppSnapshot }>
-    | Readonly<{ status: 'rejected'; issue: Issue }>;
+export type AppObserveResult = Readonly<{ status: 'observed'; observation: AppObservation }>
+    | Readonly<AppIdentity & { status: 'rejected'; issue: Issue; cleanupIssues?: readonly Issue[] }>;
+export type ObserveResult = Readonly<{ status: 'observed'; apps: readonly AppObserveResult[] }>
+    | Readonly<{ status: 'rejected'; issue: Issue; cleanupIssues?: readonly Issue[] }>;
 export type PreviewResult = Readonly<AppIdentity & { status: 'previewed';
     views: readonly Pick<ViewSnapshot, 'id' | 'type' | 'name' | 'viewInstanceId' | 'static' | 'body'>[] }>
     | Readonly<{ status: 'rejected'; issue: Issue }>;
 export interface TurnSelection {
-    readonly apps: readonly Readonly<{
-        snapshot: AppSnapshot;
+    readonly turn?: Turn<never>;
+    readonly apps: readonly Readonly<AppIdentity & {
         viewIds: readonly string[];
         toolIds: readonly string[];
         refs: readonly RefGrant[];
         closeViewIds: readonly string[];
     }>[];
 }
-export type AdoptTurnResult = Readonly<{ status: 'adopted'; turn: Turn; cleanupIssues: readonly Issue[] }>
+export type AdoptTurnResult = Readonly<{ status: 'adopted'; cleanupIssues: readonly Issue[] }>
     | Readonly<{ status: 'rejected'; issue: Issue }>;
 export type Invocation = Readonly<{ invocationId: string; appId: AppID }> & (
     | Readonly<{ kind: 'tool'; toolId: string; viewId?: string; input: JsonObject }>
@@ -59,8 +59,10 @@ export type InspectRefResult = Readonly<{ status: 'ready'; schema: JsonValue }>
 export type PublicRefValue = Readonly<{ appId: AppID; viewId: string; refId: string; path: RefPath; value: JsonValue }>;
 export type ReadPublicRefsResult = Readonly<{ status: 'ready'; refs: readonly PublicRefValue[] }>
     | Readonly<{ status: 'rejected'; issue: Issue }>;
-export interface Turn {
+export interface Turn<App = InstanceInteraction> {
     readonly isCurrent: boolean;
+    observe(apps: readonly App[]): Promise<ObserveResult>;
+    adopt(selection: TurnSelection): AdoptTurnResult;
     invoke(request: Invocation, options?: WaitOptions): Promise<InvokeResult>;
     inspectRef(address: string, mode: InspectRefMode): InspectRefResult;
     readPublicRefs(addresses?: readonly string[]): ReadPublicRefsResult;

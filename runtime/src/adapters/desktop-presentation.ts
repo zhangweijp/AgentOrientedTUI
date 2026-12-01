@@ -1,11 +1,11 @@
-import { copyJson, SnapshotDataError } from '@aotui/core';
-import { INVOCATION_INPUT_LIMITS, parseRefAddress } from '@aotui/core/host';
-import type { AppID, AppSnapshot, Invocation, Issue, JsonObject, JsonValue, RefDescriptor, TurnSelection } from '@aotui/core';
+import { copyJson, isInstanceName, SnapshotDataError } from '@aotui/core';
+import { getTurnObservations, INVOCATION_INPUT_LIMITS, parseRefAddress } from '@aotui/core/host';
+import type { AppID, Invocation, Issue, JsonObject, JsonValue, Turn, TurnSelection } from '@aotui/core';
 import type { AppDiscoveryInfo } from '../spi/runtime/kernel.interface.js';
 import { DESKTOP_TOOL_NAMES, projectNativeToolNames } from './public-tool-name.js';
 import { DEFAULT_AOTUI_SYSTEM_INSTRUCTION } from './system-instruction.js';
 import { ModelToolSchemaError, projectNativeToolSchema, type PresentedRef } from './tool-projection.js';
-import { buildViewMessageMarkup, collapsedWindowText, escapeXmlText, assertXmlText, diagnosticXmlText } from './view-message.js';
+import { buildViewMessageMarkup, collapsedWindowText, diagnosticXmlText, escapeXmlText } from './view-message.js';
 
 export type ViewPresentation = { kind: 'body' } | { kind: 'omitted' } | { kind: 'hint'; text?: string } |
     { kind: 'collapsed'; note?: string };
@@ -46,7 +46,8 @@ export const inspectRefSchema = {
 const instanceKey = (appId: AppID, instanceId: string) => JSON.stringify([appId, instanceId]);
 
 export function projectDesktop(input: {
-    apps: readonly { snapshot: AppSnapshot; layout?: ReadonlyMap<string, ViewPresentation> }[];
+    turn: Turn<never>;
+    apps: readonly { appId: AppID; instanceId: string; layout?: ReadonlyMap<string, ViewPresentation> }[];
     catalog: readonly CatalogEntry[];
     capabilities: readonly DesktopCapability[];
     includeInstruction?: boolean;
@@ -56,37 +57,55 @@ export function projectDesktop(input: {
     desktopSuffix?: string;
     emptyCatalogText?: string;
 }) {
+    const turn = input.turn;
+    const outcomes = getTurnObservations(turn);
+    if (!outcomes) throw new SnapshotDataError('TURN_NOT_ACTIVE', '$.turn', 'Use a Preparing turn with a settled observation.');
+    const original = new Map(outcomes.map(outcome => {
+        const source = outcome.status === 'observed' ? outcome.observation : outcome;
+        return [instanceKey(source.appId, source.instanceId), outcome] as const;
+    }));
     const running = new Map(input.catalog.flatMap(entry => entry.app.status === 'running'
         ? [[instanceKey(entry.app.appId, entry.app.instanceId), entry] as const] : []));
-    const samples = input.apps.flatMap(source => {
-        const { appId, instanceId } = source.snapshot;
-        const entry = running.get(instanceKey(appId, instanceId));
-        return entry ? [{ ...source, entry }] : [];
+    const samples = input.apps.flatMap(({ appId, instanceId, layout }, index) => {
+        const key = instanceKey(appId, instanceId);
+        const outcome = original.get(key);
+        if (!outcome) throw new SnapshotDataError('TURN_SELECTION_INVALID', `$.apps[${index}]`,
+            'Choose each original observed App identity at most once.');
+        original.delete(key);
+        if (layout?.size && outcome.status === 'observed') {
+            const openings = new Set(outcome.observation.views.map(view => view.viewInstanceId));
+            for (const id of layout.keys()) {
+                if (!openings.has(id)) throw new SnapshotDataError('TURN_SELECTION_INVALID', `$.apps[${index}].layout`,
+                    'Choose an opening from the original App observation.');
+            }
+        }
+        const entry = running.get(key);
+        return entry && outcome.status === 'observed' ? [{ observation: outcome.observation, layout, entry }] : [];
     });
-    const names = projectNativeToolNames(samples.map(({ snapshot }) => snapshot));
-    const issues: { snapshotId: string; appId: AppID; issue: Issue & { readonly toolId?: string } }[] = [];
+    const names = projectNativeToolNames(samples.map(({ observation }) => observation));
+    const issues: { appId: AppID; instanceId: string; issue: Issue & { readonly toolId?: string } }[] = [];
     const business: NativeTool[] = [];
     let hasCollision = false;
-    const plans = samples.flatMap(({ snapshot, layout, entry }, index) => {
-        const { appId, instanceId, id: snapshotId } = snapshot;
+    const plans = samples.flatMap(({ observation, layout, entry }, index) => {
+        const { appId, instanceId } = observation;
         const named = names[index]!;
         if (named.status === 'rejected') {
-            issues.push({ snapshotId, appId, issue: named.issue });
+            issues.push({ appId, instanceId, issue: named.issue });
             hasCollision = true;
             return [];
         }
         if (entry.expanded === false) return [];
-        const pages = snapshot.views.map(view => ({
+        const pages = observation.views.map(view => ({
             view, presentation: layout?.get(view.viewInstanceId) ?? { kind: 'body' } as const,
         }));
         const bodies = input.compact ? [] : pages.filter(({ presentation }) => presentation.kind === 'body').map(({ view }) => view);
         const bodyIds = new Set(bodies.map(view => view.id));
         const enabledTools = new Set(bodies.flatMap(view => view.toolIds));
-        const refs = snapshot.refs.filter(ref => bodyIds.has(ref.viewId));
+        const refs = observation.refs.filter(ref => bodyIds.has(ref.viewId));
         const toolIds: string[] = [];
         const source = { appId, instanceId };
         for (const issue of named.excluded) {
-            if (enabledTools.has(issue.toolId)) issues.push({ snapshotId, appId, issue });
+            if (enabledTools.has(issue.toolId)) issues.push({ appId, instanceId, issue });
         }
         for (const [name, tool] of named.tools) {
             if (!enabledTools.has(tool.id)) continue;
@@ -104,14 +123,14 @@ export function projectDesktop(input: {
                 if (!(error instanceof ModelToolSchemaError)) throw error;
                 issue = { code: error.code, message: name + ': ' + error.message, path: error.path };
             }
-            if (issue) issues.push({ snapshotId, appId, issue: { ...issue, toolId: tool.id } });
+            if (issue) issues.push({ appId, instanceId, issue: { ...issue, toolId: tool.id } });
         }
-        return [{ snapshot, source, appName: entry.app.name, pages, bodyIds, refs, toolIds }];
+        return [{ source, appName: entry.app.name, pages, bodyIds, refs, toolIds }];
     });
 
     const refs: PresentedRef[] = plans.flatMap(plan => plan.refs.map(ref => ({ source: plan.source, ref })));
-    const closeCandidates = plans.flatMap(({ snapshot, pages }) => pages.filter(({ view }) => view.canClose)
-        .map(({ view }): CloseViewRoute => ({ appId: snapshot.appId, viewId: view.id })));
+    const closeCandidates = plans.flatMap(({ source, pages }) => pages.filter(({ view }) => view.canClose)
+        .map(({ view }): CloseViewRoute => ({ appId: source.appId, viewId: view.id })));
     const pageActions = plans.flatMap(({ pages }) => pages.filter(({ view }) => !view.static));
     const controls = {
         hasRefs: refs.length > 0,
@@ -133,39 +152,30 @@ export function projectDesktop(input: {
     const offered = new Set(tools.map(({ name }) => name));
     const action = (key: DesktopCapability) => offered.has(DESKTOP_TOOL_NAMES[key]);
     const closeRoutes = action('closeView') ? closeCandidates : [];
-    const selection: TurnSelection = { apps: plans.flatMap(({ snapshot, bodyIds, refs, toolIds, pages }) => {
+    const selection = Object.freeze({ turn, apps: plans.flatMap(({ source, bodyIds, refs, toolIds, pages }) => {
         const closeViewIds = action('closeView') ? pages.filter(({ view }) => view.canClose).map(({ view }) => view.id) : [];
         if (!bodyIds.size && !closeViewIds.length) return [];
         return [{
-            snapshot, viewIds: [...bodyIds], toolIds, closeViewIds,
+            ...source, viewIds: [...bodyIds], toolIds, closeViewIds,
             refs: refs.map(({ viewId, refId, consumers }) => ({
                 viewId, refId, ...(consumers === undefined ? {} : { consumers }),
             })),
         }];
-    }) };
+    }) }) satisfies TurnSelection;
 
-    const views = input.compact ? [] : plans.flatMap(({ source, appName, pages, refs }) => {
-        const refsByPage = new Map<string, RefDescriptor[]>();
-        for (const ref of refs) {
-            const list = refsByPage.get(ref.viewId);
-            if (list) list.push(ref);
-            else refsByPage.set(ref.viewId, [ref]);
-        }
-        return pages.flatMap(({ view, presentation }) => {
+    const views = input.compact ? [] : plans.flatMap(({ source, appName, pages }) =>
+        pages.flatMap(({ view, presentation }) => {
             if (presentation.kind === 'omitted') return [];
             const { id: viewId, viewInstanceId } = view;
             const markup = presentation.kind === 'body' ? view.body
                 : presentation.kind === 'collapsed' ? collapsedWindowText(presentation.note ?? '')
                 : presentation.text ?? 'This View is open. Its body is omitted this turn for the model context budget.';
-            const refHints = refsByPage.get(viewId);
-            const content = buildViewMessageMarkup({ appId: source.appId, appName, viewId, viewType: view.type, markup,
-                ...(refHints === undefined ? {} : { refs: refHints }) });
+            const content = buildViewMessageMarkup({ appId: source.appId, appName, viewId, viewType: view.type, markup });
             return [{
-                appId: source.appId, viewId, viewInstanceId, content, kind: presentation.kind,
+                ...source, viewId, viewInstanceId, content, kind: presentation.kind,
                 ...(view.static && presentation.kind === 'body' ? { static: true as const } : {}),
             }];
-        });
-    });
+        }));
 
     const plansByInstance = new Map(plans.map(plan => [instanceKey(plan.source.appId, plan.source.instanceId), plan]));
     const directory = input.catalog.map(({ app, expanded, note, issue }, index) => {
@@ -173,36 +183,44 @@ export function projectDesktop(input: {
         const appCollapsed = app.status === 'running' && expanded === false;
         const diagnostic = issue ?? app.issue;
         const diagnostics = [...(diagnostic ? [diagnostic] : []),
-            ...issues.filter(item => item.appId === app.appId).map(item => item.issue)];
-        const esc = (value: string, field: string) => {
-            const path = '$.catalog[' + index + '].' + field;
-            assertXmlText(value, path, app.appId);
-            return escapeXmlText(value, path);
-        };
+            ...issues.filter(item => app.status === 'running' && item.appId === app.appId && item.instanceId === app.instanceId)
+                .map(item => item.issue)];
+        const path = '$.catalog[' + index + ']';
+        if (diagnosticXmlText(app.installationId) !== app.installationId)
+            throw new SnapshotDataError('SNAPSHOT_INVALID', path + '.installationId', 'Installation ID cannot be represented in the Desktop.');
+        if (app.appId !== undefined && !isInstanceName(app.appId))
+            throw new SnapshotDataError('SNAPSHOT_INVALID', path + '.appId', 'Invalid App ID.');
         const appActions: readonly DesktopCapability[] = app.status === 'registered' ? ['open'] :
             app.status === 'running' ? [appCollapsed ? 'expand' : 'collapse', 'close'] : ['close'];
         const actions = appActions.filter(action).join(', ');
         return [
-            `${index + 1}. ${esc(app.name, 'name')}`, `    - installation_id: ${esc(app.installationId, 'installationId')}`,
-            ...(app.appId ? [`    - app_id: ${esc(app.appId, 'appId')}`] : []),
+            `${index + 1}. ${escapeXmlText(app.name)}`, `    - installation_id: ${escapeXmlText(app.installationId)}`,
+            ...(app.appId ? [`    - app_id: ${app.appId}`] : []),
             `    - Status: ${app.status}${appCollapsed ? ' (minimized)' : ''}`,
             ...(actions ? [`    - Actions: ${actions}`] : []),
-            ...(appCollapsed && !input.compact ? ['    - ' + esc(collapsedWindowText(note ?? ''), 'note')] : []),
-            ...(!input.compact ? [`    - What it is: ${esc(app.whatItIs || app.description || 'Not provided', app.whatItIs ? 'whatItIs' : 'description')}`,
-                `    - When to use: ${esc(app.whenToUse || 'Not provided', 'whenToUse')}`] : []),
-            ...diagnostics.map((item, i) => `    - Semantic status: ${esc(diagnosticXmlText(item.code), 'issues[' + i + '].code')}: ${esc(diagnosticXmlText(item.message), 'issues[' + i + '].message')}${item.path ? ` (at ${esc(diagnosticXmlText(item.path), 'issues[' + i + '].path')})` : ''}${'toolId' in item && typeof item.toolId === 'string' ? ' [Tool ' + esc(diagnosticXmlText(item.toolId), 'issues[' + i + '].toolId') + ']' : ''}`),
+            ...(appCollapsed && !input.compact ? ['    - ' + escapeXmlText(collapsedWindowText(note ?? ''))] : []),
+            ...(!input.compact ? [`    - What it is: ${escapeXmlText(app.whatItIs || app.description || 'Not provided')}`,
+                `    - When to use: ${escapeXmlText(app.whenToUse || 'Not provided')}`] : []),
+            ...diagnostics.map(item => {
+                const path = item.path ? ` (at ${escapeXmlText(item.path)})` : '';
+                const tool = 'toolId' in item && typeof item.toolId === 'string' ? ` [Tool ${escapeXmlText(item.toolId)}]` : '';
+                return `    - Semantic status: ${escapeXmlText(item.code)}: ${escapeXmlText(item.message)}${path}${tool}`;
+            }),
             ...(plan?.pages ?? []).map(({ view, presentation }, viewIndex) => {
                 const folded = presentation.kind === 'collapsed';
                 const viewActions = [];
                 if (!view.static && action(folded ? 'expandView' : 'collapseView')) viewActions.push(folded ? 'expand' : 'collapse');
                 if (view.canClose && action('closeView')) viewActions.push('close');
-                return `    - view_id: ${esc(view.id, 'views[' + viewIndex + '].id')} [${folded ? 'collapsed' : 'open'}${viewActions.length ? '; ' + viewActions.join(', ') : ''}]`;
+                if (!isInstanceName(view.id))
+                    throw new SnapshotDataError('SNAPSHOT_INVALID', `${path}.views[${viewIndex}].id`, 'Invalid View ID.');
+                return `    - view_id: ${view.id} [${folded ? 'collapsed' : 'open'}${viewActions.length ? '; ' + viewActions.join(', ') : ''}]`;
             }),
         ].join('\n');
     });
     const desktop = '<desktop>\n\n## Installed TUI Applications\n' +
-        (directory.length ? directory.join('\n') : escapeXmlText(input.emptyCatalogText ?? '- No applications installed.', '$.emptyCatalogText')) +
-        (input.desktopSuffix === undefined ? '' : escapeXmlText(input.desktopSuffix, '$.desktopSuffix')) + '\n\n</desktop>';
+        (directory.length ? directory.join('\n') : escapeXmlText(input.emptyCatalogText ?? '- No applications installed.')) +
+        (input.desktopSuffix === undefined ? '' : escapeXmlText(input.desktopSuffix)) + '\n\n</desktop>';
+    if (!getTurnObservations(turn)) throw new SnapshotDataError('TURN_NOT_ACTIVE', '$.turn', 'The Preparing turn is no longer available.');
     return { views, desktop, instruction: input.compact || input.includeInstruction === false ? undefined : DEFAULT_AOTUI_SYSTEM_INSTRUCTION,
         selection, closeRoutes, tools, issues, systemIssues, refs,
         status: hasCollision || systemIssues.some(issue => issue.required) ? 'rejected' as const : 'ready' as const };

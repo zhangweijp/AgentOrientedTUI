@@ -317,6 +317,103 @@ describe('Source tool execution owner', () => {
         expect(retainFeedback).not.toHaveBeenCalled();
     });
 
+    it('delivers one ordered batch while the feedback capture measures and releases its own preparation', async () => {
+        const steps: string[] = [];
+        let writes = 0, captured = 0, currentCapture = 0;
+        const fetch = vi.fn(async (_url: string, init: RequestInit) => {
+            expect(currentCapture).toBe(1);
+            expect(JSON.parse(String(init.body)).tools.map((tool: { function: { name: string } }) => tool.function.name)).toEqual(['counter']);
+            const tool_calls = ['owner-call', 'next-call'].map((id, index) => ({ index, id, type: 'function',
+                function: { name: 'counter', arguments: JSON.stringify(input) } }));
+            const chunk = { id: 'batch', model: config.model, created: 1, choices: [
+                { index: 0, delta: { role: 'assistant', tool_calls }, finish_reason: 'tool_calls' },
+            ] };
+            return new Response('data: ' + JSON.stringify(chunk) + '\n\ndata: [DONE]\n\n',
+                { headers: { 'content-type': 'text/event-stream' } });
+        });
+        vi.stubGlobal('fetch', fetch);
+        const execute = vi.fn(async (_input: unknown, { toolCallId }: { toolCallId: string }) => {
+            expect(currentCapture).toBe(1);
+            steps.push(toolCallId);
+            return { writes: ++writes };
+        });
+        const current = turn(descriptor(execute), execute, { ...config,
+            provider: { id: 'compatible-owner', baseURL: 'https://fixture.invalid/v1' },
+            inputBudget: () => ({ contextWindow: 10_000, maxOutputTokens: 100 }),
+        });
+        const capture = current.source.getContext;
+        current.source.getContext = async () => {
+            const original = await capture();
+            const id = ++captured;
+            return { ...original, adopt() {
+                currentCapture = id;
+                steps.push('adopt:' + id);
+            }, release() {
+                steps.push('release:' + id);
+                if (currentCapture === id) currentCapture = 0;
+            }, async fitModelBudget(measure, feedback) {
+                if (!feedback) return { measurement: await measure(original) };
+                expect(writes).toBe(2);
+                expect(currentCapture).toBe(1);
+                steps.push('feedback:' + id);
+                const report = { report_id: 'measured' };
+                return { measurement: await measure(original, report), feedback: report };
+            } };
+        };
+        current.onToolResult.mockImplementation(() => {
+            expect(currentCapture).toBe(1);
+            steps.push('deliver');
+        });
+
+        await current.driver['run']();
+
+        expect(fetch).toHaveBeenCalledOnce();
+        expect(steps).toEqual(['adopt:1', 'owner-call', 'next-call', 'feedback:2', 'release:2', 'deliver', 'release:1']);
+        expect(current.onToolResult).toHaveBeenCalledExactlyOnceWith({ role: 'tool', content: [
+            { type: 'tool-result', toolCallId: 'owner-call', toolName: 'counter', output: { type: 'json', value: {
+                result: { writes: 1 }, window_budget: { report_id: 'measured' },
+            } } },
+            { type: 'tool-result', toolCallId: 'next-call', toolName: 'counter', output: { type: 'json', value: {
+                result: { writes: 2 }, window_budget: { report_id: 'measured' },
+            } } },
+        ] }, expect.any(Array));
+        expect(current.onRunError).not.toHaveBeenCalled();
+    });
+
+    it('cancels an unreturned feedback capture without discarding the completed result', async () => {
+        controlledModel();
+        const entered = barrier(), proceed = barrier(), scratchReleased = vi.fn();
+        const measurement = { method: 'utf8-bytes' as const, inputBytes: 1, safety: 1, estimated: 2, inputLimit: 100, outputReserved: 10 };
+        vi.spyOn(LLMClient.prototype, 'createInputMeasurement').mockResolvedValue(async () => measurement);
+        const execute = vi.fn(async () => ({ saved: true }));
+        const current = turn(descriptor(execute), execute, { ...config, inputBudget: () => ({ contextWindow: 110, maxOutputTokens: 10 }) });
+        const capture = current.source.getContext;
+        let id = 0;
+        current.source.getContext = async (_schema?: unknown, signal?: AbortSignal) => {
+            const original = await capture();
+            if (++id === 1) return { ...original, async fitModelBudget() { return { measurement }; } };
+            const release = () => {
+                if (scratchReleased.mock.calls.length === 0) scratchReleased();
+            };
+            signal?.addEventListener('abort', release, { once: true });
+            entered.resolve();
+            await proceed.promise;
+            return { ...original, release };
+        };
+        const work = current.driver['run']();
+        await entered.promise;
+        try {
+            await current.driver.closeToolTurn();
+            expect(scratchReleased).toHaveBeenCalledOnce();
+            await work;
+            expect(current.executeTool).toHaveBeenCalledOnce();
+            expect(current.onToolResult).toHaveBeenCalledExactlyOnceWith({ role: 'tool', content: [
+                { type: 'tool-result', toolCallId: 'owner-call', toolName: 'counter', output: { type: 'json', value: { saved: true } } },
+            ] }, expect.any(Array));
+        } finally { proceed.resolve(); }
+        await work;
+    });
+
     it('keeps a single effect and the existing unknown error mapping when execution throws', async () => {
         const model = controlledModel();
         let effects = 0;

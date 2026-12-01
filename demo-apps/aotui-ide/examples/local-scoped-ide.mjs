@@ -10,7 +10,7 @@ const { values } = parseArgs({ options: {
 } });
 if (values.help) {
     console.log('Local scoped IDE: --project <directory> --data <directory> [--session <key>]\n'
-        + 'Send JSON lines with op: views, observe, adopt, invoke, releaseSample, releaseTurn, or exit.\n'
+        + 'Send JSON lines with op: views, observe, adopt, invoke, releaseTurn, or exit.\n'
         + 'Commands run with the local operator\'s permissions. Structured replies start with AOTUI_IDE.');
 } else {
     if (!values.project || !values.data) throw new Error('--project and --data are required');
@@ -24,26 +24,26 @@ if (values.help) {
     const input = createInterface({ input: process.stdin, crlfDelay: Infinity, terminal: false });
     const lines = input[Symbol.asyncIterator]();
     let closing, startup, initializing = true, queued = 0;
-    const samples = new Map();
-    let active, turnSequence = 0;
+    let preparing, active, turnSequence = 0;
     const fail = error => { process.exitCode = 1; emit('error', { message: String(error) }); };
-    function releaseSample(id) {
-        const sample = samples.get(id);
-        samples.delete(id);
-        return sample?.release() ?? [];
-    }
     function releaseTurn(id) {
-        if (!active || id !== active.id) return [];
-        const turn = active.turn;
-        active = undefined;
-        return turn.release();
+        if (preparing && preparing.id === id) {
+            const { turn } = preparing;
+            preparing = undefined;
+            return turn.release();
+        }
+        if (active && active.id === id) {
+            const { turn } = active;
+            active = undefined;
+            return turn.release();
+        }
+        return [];
     }
     function shutdown(reason) {
         if (!closing) {
             const acceptedStartup = startup;
             closing = (async () => {
-                const issues = [...releaseTurn(active?.id)];
-                for (const id of samples.keys()) issues.push(...releaseSample(id));
+                const issues = [...releaseTurn(preparing?.id), ...releaseTurn(active?.id)];
                 if (issues.length) fail(JSON.stringify(issues));
                 await acceptedStartup?.catch(() => {});
                 const report = await runtime.beginClose().completion;
@@ -78,17 +78,23 @@ if (values.help) {
             startup = undefined;
             if (!closing) {
                 async function observe() {
-                    const result = await client.observe();
-                    if (result.status === 'rejected') return result;
-                    const sample = result.snapshot;
-                    if (closing) {
-                        const issues = sample.release();
-                        if (issues.length) fail(JSON.stringify(issues));
-                        return { status: 'rejected', issue: { code: 'CONNECTION_CLOSING', message: 'The session is closing' } };
+                    const turn = desktop.beginTurn();
+                    const id = 'turn-' + ++turnSequence;
+                    preparing = { id, turn };
+                    let retained = false;
+                    try {
+                        const batch = await turn.observe([client]);
+                        if (closing) return { status: 'rejected', issue: { code: 'CONNECTION_CLOSING', message: 'The session is closing' } };
+                        const result = batch.status === 'observed' ? batch.apps[0] : batch;
+                        if (result.status === 'rejected') return result;
+                        retained = true;
+                        return { ...result, turn: id };
+                    } finally {
+                        if (!retained) {
+                            const issues = releaseTurn(id);
+                            if (issues.length) fail(JSON.stringify(issues));
+                        }
                     }
-                    samples.set(sample.id, sample);
-                    const { release: _release, ...snapshot } = sample;
-                    return { status: 'observed', snapshot };
                 }
                 const deadline = Date.now() + 15000;
                 let ready;
@@ -97,20 +103,20 @@ if (values.help) {
                     if (ready.status === 'observed') {
                         // This marker belongs to this packaged IDE's Root View.
                         // Workspace contents can contain arbitrary file names/text.
-                        const root = ready.snapshot.views.find(view => view.id === 'root');
+                        const root = ready.observation.views.find(view => view.id === 'root');
                         const failed = /^Initialization failed: ([A-Z][A-Z0-9_]{0,127})\r?$/m.exec(root?.body ?? '');
                         if (failed) {
                             throw new Error('Initialization failed: ' + failed[1]);
                         }
-                        if (ready.snapshot.tools.some(tool => tool.name === 'multi_open_file')) break;
-                        const issues = releaseSample(ready.snapshot.id);
+                        if (ready.observation.tools.some(tool => tool.name === 'multi_open_file')) break;
+                        const issues = releaseTurn(ready.turn);
                         if (issues.length) throw Error(JSON.stringify(issues));
                     }
                     if (Date.now() >= deadline) throw new Error('Workspace not ready: ' + JSON.stringify(ready));
                     await new Promise(resolve => setTimeout(resolve, 20));
                 }
                 initializing = false;
-                if (!closing) emit('ready', { snapshot: ready.snapshot });
+                if (!closing) emit('ready', { turn: ready.turn, observation: ready.observation });
                 let sequence = 0;
                 for await (const line of lines) {
                     if (closing) break;
@@ -131,14 +137,17 @@ if (values.help) {
                             }
                             case 'observe': value = await observe(); break;
                             case 'adopt': {
-                                const { snapshotId, viewIds, toolIds, refs, closeViewIds } = command;
-                                const snapshot = samples.get(snapshotId);
-                                if (!snapshot) { value = { status: 'rejected', issue: { code: 'SNAPSHOT_UNAVAILABLE', message: 'Choose an unadopted local sample' } }; break; }
-                                const result = desktop.adoptTurn({ apps: [{ snapshot, viewIds, toolIds, refs, closeViewIds }] });
+                                const { turn, viewIds, toolIds, refs, closeViewIds } = command;
+                                if (!preparing || preparing.id !== turn) {
+                                    value = { status: 'rejected', issue: { code: 'TURN_NOT_ACTIVE', message: 'Choose the Preparing Turn' } };
+                                    break;
+                                }
+                                const { appId, instanceId } = client;
+                                const result = preparing.turn.adopt({ apps: [{ appId, instanceId, viewIds, toolIds, refs, closeViewIds }] });
                                 if (result.status === 'adopted') {
-                                    samples.delete(snapshotId);
-                                    active = { id: 'turn-' + ++turnSequence, turn: result.turn };
-                                    value = { status: 'adopted', turn: active.id, cleanupIssues: result.cleanupIssues };
+                                    active = preparing;
+                                    preparing = undefined;
+                                    value = { ...result, turn };
                                 } else value = result;
                                 break;
                             }
@@ -149,12 +158,13 @@ if (values.help) {
                                     invocationId: operation.invocationId ?? randomUUID() });
                                 break;
                             }
-                            case 'releaseSample': value = { cleanupIssues: releaseSample(command.snapshotId) }; break;
                             case 'releaseTurn': value = { cleanupIssues: releaseTurn(command.turn) }; break;
                             default: throw new Error('Unknown op: ' + command.op);
                         }
-                        emit('result', { request, op: command.op, value });
-                    } catch (error) { emit('command-error', { request, message: String(error) }); }
+                        if (!closing) emit('result', { request, op: command.op, value });
+                    } catch (error) {
+                        if (!closing) emit('command-error', { request, message: String(error) });
+                    }
                 }
             }
         }

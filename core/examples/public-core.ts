@@ -1,5 +1,5 @@
 // Run from an installed @aotui/core package in an ES2022 ESM project.
-import type { AppSnapshot, Invocation, RefGrant, ToolResult, Turn } from '@aotui/core';
+import type { AppObservation, Invocation, RefGrant, ToolResult, Turn } from '@aotui/core';
 import { createAppInteraction, createSnapshotCore, createTurnCoordinator, type ExecutionResolver } from '@aotui/core/host';
 import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator,
     type AppProjectionFrame, type AppViewTypeDefinition } from '@aotui/core/producer';
@@ -84,9 +84,10 @@ function showEditor(owner: object, file: string, enabled: boolean) {
         type: 'Detail', owner, body: file, context: { file, enabled }, refs: [],
     }] }));
 }
-function select(snapshot: AppSnapshot) {
+function select(snapshot: AppObservation) {
     const refs: RefGrant[] = snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId }));
-    return { snapshot, viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+    return { appId: snapshot.appId, instanceId: snapshot.instanceId,
+        viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
         refs, closeViewIds: [] };
 }
 
@@ -96,27 +97,29 @@ function showLibrary(title: string) {
     }] }] }));
 }
 
-async function observePair(): Promise<{ turn: Turn; draft: AppSnapshot }> {
-    const results = await Promise.allSettled([desktop.observe(source.interaction), desktop.observe(editor.interaction)]);
-    const obtained = results.flatMap(sample => sample.status === 'fulfilled' && sample.value.status === 'observed'
-        ? [sample.value.snapshot] : []);
+async function observePair(): Promise<{ turn: Turn; draft: AppObservation }> {
+    const turn = desktop.beginTurn();
     try {
-        check(obtained.length === 2, 'Both sources must be available');
-        const adopted = desktop.adoptTurn({ apps: obtained.map(select) });
+        const results = await turn.observe([source.interaction, editor.interaction]);
+        check(results.status === 'observed', 'The observation must settle');
+        const obtained = results.apps.map(result => {
+            check(result.status === 'observed', 'Both sources must be available');
+            return result.observation;
+        });
+        const adopted = turn.adopt({ apps: obtained.map(select) });
         check(adopted.status === 'adopted', 'Expected the original sources and grants to be available');
         if (adopted.cleanupIssues.length) {
-            adopted.turn.release();
+            turn.release();
             throw new Error(adopted.cleanupIssues[0].message);
         }
-        return { turn: adopted.turn, draft: obtained[1] };
+        return { turn, draft: obtained[1] };
     } finally {
-        const issues = obtained.flatMap(snapshot => snapshot.release());
-        check(issues.length === 0, 'Sample cleanup failed');
+        if (!turn.isCurrent) check(turn.release().length === 0, 'Preparing Turn cleanup failed');
     }
 }
 
 const address = '$ref.library.List.doc';
-function insert(draft: AppSnapshot, invocationId: string): Invocation {
+function insert(draft: AppObservation, invocationId: string): Invocation {
     return { kind: 'tool', appId: draft.appId, toolId: draft.tools[0].id, invocationId, input: { document: address } };
 }
 try {
@@ -128,7 +131,7 @@ try {
     const firstReceipt = await first.turn.invoke(insert(first.draft, 'first-insert'));
     check(firstReceipt.status === 'completed' && firstReceipt.result.success, 'Expected a completed first edit');
     const current = await observePair();
-    check(!first.turn.isCurrent && first.draft.id !== current.draft.id, 'New adoption must retire the original turn');
+    check(!first.turn.isCurrent && first.turn !== current.turn, 'New adoption must retire the original turn');
     check(first.turn.release().length === 0, 'Retired handle cleanup failed');
     await source.close();
     const read = current.turn.inspectRef(address, 'value');

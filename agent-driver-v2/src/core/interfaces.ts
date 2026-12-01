@@ -118,7 +118,7 @@ export interface DrivenSourceContext {
  */
 export interface ContextDrivenSource {
     readonly name: string;
-    getContext(toolSchema?: import('./provider-tool-schema.js').ProviderToolSchemaPolicy): Promise<DrivenSourceContext>;
+    getContext(toolSchema?: import('./provider-tool-schema.js').ProviderToolSchemaPolicy, signal?: AbortSignal): Promise<DrivenSourceContext>;
     onUpdate(callback: () => void): () => void;
 }
 

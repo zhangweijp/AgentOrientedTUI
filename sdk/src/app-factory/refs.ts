@@ -70,15 +70,13 @@ function readPublication(publication: PublishedRef, path: string) {
 
 /** Format a published Ref or an element selected from an array value. */
 export function formatRef(label: string, publication: PublishedRef, index?: number): string {
-    const { id, value, refType, scope, schema } = readPublication(publication, '$.ref');
+    const { id, value } = readPublication(publication, '$.ref');
     if (index !== undefined && (!Array.isArray(value) || !Number.isSafeInteger(index) || index < 0 ||
         index >= value.length || !Object.hasOwn(value, index))) {
         throw new SnapshotDataError('SNAPSHOT_INVALID', 'Ref ' + id, 'Ref item index must select an element of the array.');
     }
     const text = label.replace(/[\\[\]\\*_<>~`&!]/g, '\\$&').replace(/\r\n?|\n/g, '&#10;');
-    if (index !== undefined) return `[${text}](${id}[${index}])`;
-    const structuralType = publicationSchema(id, schema).type;
-    return `[${text}](${scope} ${id}: ${refType ?? (typeof structuralType === 'string' ? structuralType : 'unknown')})`;
+    return index === undefined ? `[${text}](${id})` : `[${text}](${id}[${index}])`;
 }
 
 // Cache only the SDK's own deeply frozen exports. Author declarations may change.

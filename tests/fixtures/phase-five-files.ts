@@ -45,6 +45,7 @@ export async function fileDesktop(b = 'Bravo', options?: CreateDesktopOptions) {
                 config: { folder, traceProjection: true } });
             return { desktop, folder, SemanticAOTUIDrivenSource: packages.source.SemanticAOTUIDrivenSource,
                 AgentDriverV2: packages.driver.AgentDriverV2,
+                projectDesktop: packages.adapters.projectDesktop,
                 turn: (running: RunningApp, layout?: ReadonlyMap<string, ViewPresentation>) =>
                     filesTurn(packages.adapters, desktop, running, layout),
                 createDesktop: () => runtime.createDesktop(),
@@ -70,25 +71,23 @@ export async function filesPreview(running: RunningApp) {
 
 async function filesTurn({ projectDesktop, routeNativeInvocation }: Packages['adapters'], desktop: IDesktop, running: RunningApp,
     layout?: ReadonlyMap<string, ViewPresentation>) {
-    const observed = await running.observe();
-    if (observed.status === 'rejected') throw new Error(observed.issue.code + ' ' + observed.issue.message);
-    const { snapshot } = observed;
+    const turn = desktop.beginTurn();
     try {
-        const presentation = projectDesktop({ apps: [{ snapshot, ...(layout ? { layout } : {}) }],
+        const observed = await turn.observe([running]);
+        const first = observed.status === 'observed' ? observed.apps[0]! : observed;
+        if (first.status === 'rejected') throw new Error(first.issue.code + ' ' + first.issue.message);
+        const snapshot = first.observation;
+        const presentation = projectDesktop({ turn, apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, ...(layout ? { layout } : {}) }],
             catalog: desktop.listApps().map(app => ({ app })), capabilities: ['closeView', 'inspectRef', 'collapseView', 'expandView'] });
-        const adopted = desktop.adoptTurn(presentation.selection);
+        const adopted = turn.adopt(presentation.selection);
         if (adopted.status === 'rejected') throw new Error(adopted.issue.code + ' ' + adopted.issue.message);
         if (adopted.cleanupIssues.length) throw new Error(JSON.stringify(adopted.cleanupIssues));
-        const { turn } = adopted;
         return { turn, snapshot, presentation, invoke(name: string, id: string, input: unknown) {
             const routed = routeNativeInvocation(presentation.tools, name, input, id);
             if (routed.status === 'rejected') throw new Error(routed.issue.code + ' ' + routed.issue.message);
             return turn.invoke(routed.invocation);
         } };
-    } finally {
-        const issues = snapshot.release();
-        if (issues.length) throw new Error(JSON.stringify(issues));
-    }
+    } finally { if (!turn.isCurrent) turn.release(); }
 }
 
 export const fileRef = (view: { id: string }) => '$ref.' + filesApp + '.' + view.id + '.text';

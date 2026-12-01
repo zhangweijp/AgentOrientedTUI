@@ -3,6 +3,7 @@
 import argparse
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -40,7 +41,7 @@ def timed_value(check, seconds=5):
 
 
 def selected(snapshot, *, views=(), tools=(), refs=(), close=()):
-    return {"snapshotId": snapshot["id"], "viewIds": list(views), "toolIds": list(tools),
+    return {"appId": snapshot["appId"], "instanceId": snapshot["instanceId"], "viewIds": list(views), "toolIds": list(tools),
             "refs": list(refs), "closeViewIds": list(close)}
 
 
@@ -49,25 +50,43 @@ def released(outcome):
     return outcome["report"]
 
 
-def verify_stream(example, executable):
-    required = {"id": 2, "method": "initialize", "params": {"protocol": "aotui-stdio", "majorVersion": 4}}
+def verify_stream(example, executable, examples):
+    vectors = json.loads((examples / "stdio-v5-vectors.json").read_text(encoding="utf-8"))
+    required = {"id": 2, "method": "initialize", "params": vectors["initialize"]["params"]}
     wire = b'{"id":1,"method":"listApps"}\n' + json.dumps(required).encode() + b"\r\n"
     wire += b'\xff\n' + b'x' * (1024 * 1024 + 1) + b'\n{"id":3,"method":"desktop"}'
     run = subprocess.run([executable], input=wire, capture_output=True, timeout=10, check=True)
     replies = [json.loads(line) for line in run.stdout.splitlines()]
     by_id = {reply["id"]: reply for reply in replies if reply["id"] is not None}
     assert by_id[1]["error"]["code"] == "PROTOCOL_UNSUPPORTED"
-    assert by_id[2]["result"] == {"protocol": "aotui-stdio", "majorVersion": 4, "capabilities": []}
+    assert by_id[2]["result"] == vectors["initialize"]["result"]
     assert isinstance(by_id[3]["result"]["id"], str)
     assert [reply["error"]["code"] for reply in replies if reply["id"] is None] == ["INVALID_JSON", "INVALID_REQUEST"]
-    for options in ({"major_version": 3}, {"required": ["missing-host-feature"]}):
+    for options in ({"major_version": vectors["unsupportedMajor"]}, {"required": ["missing-host-feature"]}):
         try:
             example.RuntimeClient(executable, **options)
         except example.ProtocolError as failure:
             assert failure.code == "PROTOCOL_UNSUPPORTED"
         else:
             raise AssertionError("The Python client accepted an unsupported handshake")
-    return len(replies) + 2
+    with example.RuntimeClient(executable) as client:
+        for method in vectors["retiredMethods"]:
+            rejected(example, client, "METHOD_NOT_FOUND", method, snapshotId="old")
+        turn = None
+        for step in vectors["emptyTurn"]:
+            params = dict(step["params"])
+            if "turnId" in params:
+                params["turnId"] = turn
+            result = client.call(step["method"], **params)
+            if step["method"] == "beginTurn":
+                turn = result["turnId"]
+                assert isinstance(turn, str) and turn
+            expected = dict(step["result"])
+            if "turnId" in expected:
+                expected["turnId"] = turn
+            assert result == expected, result
+        assert client.current_turn is None
+    return len(replies) + 2 + len(vectors["retiredMethods"]) + len(vectors["emptyTurn"])
 
 
 def fixture_app(consumer, source):
@@ -84,9 +103,24 @@ def fixture_app(consumer, source):
     return temporary, package
 
 
+def comparable_presentation(presentation, instance_id, turn_id=None):
+    def app_fields(entry):
+        fields = dict(entry)
+        assert fields.pop("instanceId") == instance_id
+        return fields
+
+    selection = dict(presentation["selection"])
+    if turn_id is not None:
+        assert selection.pop("turnId") == turn_id
+    assert set(selection) == {"apps"}
+    return {**presentation, "views": [app_fields(view) for view in presentation["views"]],
+            "issues": [app_fields(issue) for issue in presentation["issues"]],
+            "selection": {"apps": [app_fields(app) for app in selection["apps"]]}}
+
+
 def verify_files(example, executable, consumer, fixtures):
-    vectors = json.loads((fixtures / "stdio-v4" / "vectors.json").read_text(encoding="utf-8"))
-    installed, module = fixture_app(consumer, fixtures / "stdio-v4")
+    vectors = json.loads((fixtures / "stdio-v5" / "vectors.json").read_text(encoding="utf-8"))
+    installed, module = fixture_app(consumer, fixtures / "stdio-v5")
     with installed, TemporaryDirectory(prefix="aotui-stdio-data-") as scratch, \
             example.RuntimeClient(executable, required=["output-events"], optional=["future-output"]) as client:
         folder = Path(scratch)
@@ -115,24 +149,25 @@ def verify_files(example, executable, consumer, fixtures):
                 for file in ("A.txt", "B.txt")]
         a_address = f"$ref.{app['appId']}.{a['id']}.content"
         item = f'$ref.{app["appId"]}.{a["id"]}.people[0]["display.name"]'
-        assert client.call("inspectRef", turn=turn, address=item, mode="value") == {"status": "ready", "value": vectors["dataPath"]}
-        assert (client.call("readPublicRefs", turn=turn, addresses=[item, item])["refs"][0]["value"] == vectors["dataPath"])
-        assert client.call("readPublicRefs", turn=turn, addresses=[]) == {"status": "ready", "refs": []}
+        assert client.call("inspectRef", turnId=turn, address=item, mode="value") == {"status": "ready", "value": vectors["dataPath"]}
+        assert (client.call("readPublicRefs", turnId=turn, addresses=[item, item])["refs"][0]["value"] == vectors["dataPath"])
+        assert client.call("readPublicRefs", turnId=turn, addresses=[]) == {"status": "ready", "refs": []}
         xml = [row["content"] for row in messages if row["content"].startswith("<view ")]
         assert xml[0] == vectors["staticXml"]
         a_view = ElementTree.fromstring(xml[1])
         assert set(a_view.attrib) == {"view_id", "view_type", "app_id", "app_name"}
-        assert a_view.text.startswith("\n" + vectors["source"] + "\n")
-        assert "shape array, element type Person" in a_view.text
+        assert a_view.text == "\n" + vectors["source"] + "\n[小梅](people[0])\n"
         assert all("value" not in ref for ref in snapshot["refs"])
+        people, = [ref for ref in snapshot["refs"] if ref["viewId"] == a["id"] and ref["refId"] == "people"]
+        assert people["itemType"] == "Person" and "refType" not in people
         bad = example.route_native_tool(tools, tool_name, {"text": "wrong"}, "no-view")
         assert bad["status"] == "rejected" and not bad["admitted"] and bad["issue"]["path"] == "$.view_id"
 
         # This layout action only changes the next presentation; the actual old Turn remains executable.
         assert example.apply_window_tool(client, app, original, "system-collapse_view", app_id=app["appId"], view_id=a["id"],
                                          note=vectors["foldedNote"]) == {"status": "succeeded"}
-        assert client.call("inspectRef", turn=turn, address=a_address, mode="value")["value"] == vectors["source"]
-        deferred = client.send("invoke", turn=turn, kind="tool", appId=app["appId"], toolId=edit["toolId"],
+        assert client.call("inspectRef", turnId=turn, address=a_address, mode="value")["value"] == vectors["source"]
+        deferred = client.send("invoke", turnId=turn, kind="tool", appId=app["appId"], toolId=edit["toolId"],
                                viewId=a["id"], invocationId="held", input={"text": "$" + vectors["literal"], "wait": True},
                                timeoutMs=300)
         timed_value(lambda: (folder / "edit-entered").exists())
@@ -153,35 +188,43 @@ def verify_files(example, executable, consumer, fixtures):
 
         projector = module / "project.mjs"
         copyfile(fixtures / "project-stdio-turn.mjs", projector)
-        with example.app_sample(client, app) as sample:
-            layout = {"snapshotId": sample["id"], "views": [{"viewInstanceId": a["viewInstanceId"], "kind": "collapsed", "note": vectors["foldedNote"]},
-                                                              {"viewInstanceId": b["viewInstanceId"], "kind": "hint"}]}
-            plan = {"apps": [layout], "catalog": ["files"], "capabilities": ["collapseView", "expandView", "inspectRef", "closeView"]}
+        with example.turn_scope(client, keep_active=True) as folded_turn:
+            sample = example.observe_app(client, folded_turn, app)
+            identity = {"appId": sample["appId"], "instanceId": sample["instanceId"]}
+            layout = {**identity, "views": [{"viewInstanceId": a["viewInstanceId"], "kind": "collapsed", "note": vectors["foldedNote"]},
+                                           {"viewInstanceId": b["viewInstanceId"], "kind": "hint"}]}
+            plan = {"turnId": folded_turn, "apps": [layout], "catalog": ["files"],
+                    "capabilities": ["collapseView", "expandView", "inspectRef", "closeView"]}
             presented = client.call("presentTurn", **plan)
             compact = client.call("presentTurn", **plan, compact=True)
             assert presented["status"] == compact["status"] == "ready"
-            assert not compact["apps"][0]["viewIds"] and not compact["views"]
-            py = {**plan, "apps": [{"snapshotId": sample["id"], "views": [{"viewInstanceId": "foreign", "kind": "body"}]}]}
-            rejected(example, client, "INVALID_REQUEST", "presentTurn", **py)
-            projection = json.loads(subprocess.check_output(["node", projector], input=json.dumps({
-                "snapshots": [sample], "plan": plan, "directory": client.call("listApps"),
-            }).encode(), timeout=10))
-            assert projection == presented
-            assert presented["apps"] == [selected(sample, views=["Index"], close=[a["id"], b["id"]])]
+            assert not compact["selection"]["apps"][0]["viewIds"] and not compact["views"]
+            foreign = {**plan, "apps": [{**identity, "views": [{"viewInstanceId": "foreign", "kind": "body"}]}]}
+            rejected(example, client, "TURN_SELECTION_INVALID", "presentTurn", **foreign)
+            with TemporaryDirectory(prefix="aotui-stdio-direct-") as direct:
+                copyfile(a_file, Path(direct) / a_file.name)
+                copyfile(b_file, Path(direct) / b_file.name)
+                projection = json.loads(subprocess.check_output(["node", projector], input=json.dumps({
+                    "folder": direct, "plan": plan,
+                }).encode(), timeout=10))
+            assert projection["instanceId"] != app["instanceId"]
+            assert comparable_presentation(projection["presentation"], projection["instanceId"]) == comparable_presentation(
+                presented, app["instanceId"], folded_turn)
+            assert presented["selection"] == {"turnId": folded_turn,
+                                                "apps": [selected(sample, views=["Index"], close=[a["id"], b["id"]])]}
             a_presented = next(view["content"] for view in presented["views"] if view["viewId"] == a["id"])
             assert vectors["foldedNote"] in ElementTree.fromstring(a_presented).text and not "Available references" in a_presented
             assert all("toolId" not in tool for tool in presented["tools"])
             assert original[0] == client.current_turn
-            adopted = client.call("adoptTurn", apps=presented["apps"])
-            assert adopted["status"] == "adopted"
-        folded_turn = adopted["turn"]
-        assert client.call("releaseTurn", turn=turn) == {"cleanupIssues": []}
+            adopted = client.call("adoptTurn", turnId=folded_turn, selection=presented["selection"])
+            assert adopted == {"status": "adopted", "turnId": folded_turn, "cleanupIssues": []}
+        assert client.call("releaseTurn", turnId=turn) == {"cleanupIssues": []}
         assert client.current_turn == folded_turn
-        assert client.call("inspectRef", turn=folded_turn, address=a_address, mode="value")["issue"]["code"] == "REF_NOT_VISIBLE"
+        assert client.call("inspectRef", turnId=folded_turn, address=a_address, mode="value")["issue"]["code"] == "REF_NOT_VISIBLE"
         folded_snapshot = {**sample, "closeRoutes": presented["closeRoutes"]}
         prepared_folded = folded_turn, folded_snapshot, [], presented["tools"]
         example.apply_window_tool(client, app, prepared_folded, "system-expand_view", app_id=app["appId"], view_id=a["id"])
-        assert client.call("inspectRef", turn=folded_turn, address=a_address, mode="value")["issue"]["code"] == "REF_NOT_VISIBLE"
+        assert client.call("inspectRef", turnId=folded_turn, address=a_address, mode="value")["issue"]["code"] == "REF_NOT_VISIBLE"
 
         full = example.prepare_turn(client, app)
         closed = example.completed(example.apply_window_tool(client, app, full, "system-close_view", app_id=app["appId"],
@@ -189,7 +232,7 @@ def verify_files(example, executable, consumer, fixtures):
         assert closed["result"]["data"]["closed"] == "A.txt"
         assert example.apply_window_tool(client, app, full, "system-close_view", app_id=app["appId"], view_id=a["id"],
                                          invocation_id="close-a") == closed
-        assert client.call("inspectRef", turn=full[0], address=a_address, mode="value")["value"] == vectors["literal"]
+        assert client.call("inspectRef", turnId=full[0], address=a_address, mode="value")["value"] == vectors["literal"]
         revoked = example.invoke(client, full, tool_name, "stale", view_id=a["id"], text="forbidden")
         assert revoked["status"] == "rejected" and revoked["admitted"] and revoked["issue"]["code"] == "VIEW_INSTANCE_REVOKED"
 
@@ -197,7 +240,12 @@ def verify_files(example, executable, consumer, fixtures):
         (folder / "projection-fault").touch()
         written = example.completed(example.invoke(client, full, tool_name, "projection-fails", view_id=b["id"], text="written once"))
         assert b_file.read_text() == "written once" and written["result"]["data"]["projectionIssue"]
-        assert client.call("observe", app=app["app"])["status"] == "rejected"
+        with example.turn_scope(client) as rejected_turn:
+            failed_observation = client.call("observe", turnId=rejected_turn, apps=[app["app"]])
+            assert failed_observation["status"] == "observed"
+            failure, = failed_observation["apps"]
+            assert failure["status"] == "rejected" and failure["appId"] == app["appId"] and failure["instanceId"] == app["instanceId"]
+            assert failure["issue"]["code"] == written["result"]["data"]["projectionIssue"]
         assert example.invoke(client, full, tool_name, "projection-fails", view_id=b["id"], text="written once") == written
         (folder / "projection-fault").unlink()
         example.completed(example.invoke(client, full, f"{app['appId']}-File-refresh", "refresh", view_id=b["id"]))
@@ -278,13 +326,100 @@ def verify_command(example, executable, examples):
         address = f"$ref.{app['appId']}.{a['id']}.content"
         example.completed(example.apply_window_tool(client, app, plan, "system-close_view", app_id=app["appId"],
                                                     view_id=a["id"], invocation_id="close-a"))
-        assert client.call("inspectRef", turn=plan[0], address=address, mode="value")["value"] == "Alpha"
+        assert client.call("inspectRef", turnId=plan[0], address=address, mode="value")["value"] == "Alpha"
         receipt = example.completed(example.invoke(client, plan, f"{app['appId']}-file-edit", "copy", view_id=b["id"], text=address))
         assert (folder / "A.txt").read_text() == (folder / "B.txt").read_text() == "Alpha"
         assert client.call("readReceipt", appId=app["appId"], instanceId=app["instanceId"], invocationId="copy") == receipt
         close = released(client.call("closeApp", appId=app["appId"], instanceId=app["instanceId"]))
-        assert client.call("inspectRef", turn=plan[0], address=address, mode="value")["value"] == "Alpha"
+        assert client.call("inspectRef", turnId=plan[0], address=address, mode="value")["value"] == "Alpha"
         return {"receipt": receipt, "closeReport": close, "shutdown": released(client.call("shutdown"))}
+
+
+def verify_turn_race(example, executable, fixtures):
+    gate = fixtures.parents[1] / "runtime" / "src" / "e2e-test" / "fixtures" / "neutral-raw.py"
+    command = [sys.executable, "-B", "-u", str(gate)]
+    with TemporaryDirectory(prefix="aotui-stdio-race-") as scratch:
+        folder = Path(scratch)
+        with example.RuntimeClient(executable, required=["command-apps"]) as client:
+            client.call("registerApp", installationId="slow", name="slow", command=[*command, "late-sample"], config={"folder": scratch})
+            client.call("registerApp", installationId="fast", name="fast", command=[*command, "private-malformed"])
+            slow = client.call("openApp", installationId="slow")
+            fast = client.call("openApp", installationId="fast")
+            old_turn = client.call("beginTurn")["turnId"]
+            waiting = client.send("observe", turnId=old_turn, apps=[slow["app"]])
+            try:
+                timed_value(lambda: (folder / "sample-held").exists())
+                assert not waiting.done()
+                immature = client.call("adoptTurn", turnId=old_turn, selection={"apps": []})
+                assert immature["status"] == "rejected" and immature["issue"]["code"] == "TURN_OBSERVE_INCOMPLETE"
+                assert client.call("releaseTurn", turnId=old_turn) == {"cleanupIssues": []}
+                with example.turn_scope(client) as new_turn:
+                    assert new_turn != old_turn
+                    assert not (folder / "sample-returned").exists()
+                    snapshot = example.observe_app(client, new_turn, fast)
+                    assert snapshot["instanceId"] == fast["instanceId"]
+                    assert client.call("releaseTurn", turnId=old_turn) == {"cleanupIssues": []}
+                    choice = selected(snapshot, views=[view["id"] for view in snapshot["views"]], refs=[
+                        {"viewId": ref["viewId"], "refId": ref["refId"]} for ref in snapshot["refs"]
+                    ])
+                    assert client.call("adoptTurn", turnId=new_turn, selection={"apps": [choice]}) == {
+                        "status": "adopted", "turnId": new_turn, "cleanupIssues": [],
+                    }
+                    address = f"$ref.{fast['appId']}.work.text"
+                    frozen = {"status": "ready", "value": "pre-fault-ref"}
+                    assert client.call("inspectRef", turnId=new_turn, address=address, mode="value") == frozen
+                    assert not (folder / "sample-returned").exists()
+                    (folder / "release-sample").touch()
+                    reply = waiting.result(timeout=5)
+                    assert reply["status"] == "rejected" and reply["issue"]["code"] == "TURN_NOT_ACTIVE", reply
+                    timed_value(lambda: (folder / "sample-returned").exists())
+                    assert client.current_turn == new_turn
+                    assert client.call("inspectRef", turnId=new_turn, address=address, mode="value") == frozen
+                    retired = client.call("inspectRef", turnId=old_turn, address=address, mode="value")
+                    assert retired["status"] == "rejected" and retired["issue"]["code"] == "TURN_NOT_ACTIVE"
+                assert client.current_turn is None
+            finally:
+                (folder / "release-sample").touch()
+            pid = int((folder / "command-pid").read_text(encoding="utf-8"))
+            report = released(client.call("shutdown"))
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return {"lateIssue": reply["issue"]["code"], "newTurnPreparedBeforeReply": True,
+                    "frozenRef": frozen["value"], "commandExited": True, "shutdown": report}
+        raise AssertionError(f"Command App still exists after shutdown (PID {pid})")
+
+
+def verify_abandoned_reply_isolation(example, executable, fixtures):
+    peer = fixtures.parents[1] / "runtime" / "src" / "e2e-test" / "fixtures" / "neutral-raw.py"
+    outcomes = {}
+    for mode, late_code in (("abandoned-observe-done", "TURN_NOT_ACTIVE"),
+                            ("abandoned-observe-failed", "APP_PROJECTION_FAILED")):
+        with TemporaryDirectory(prefix="aotui-stdio-same-app-") as scratch, \
+                example.RuntimeClient(executable, required=["command-apps"]) as client:
+            client.call("registerApp", installationId="files", name="files", config={"folder": scratch},
+                        command=[sys.executable, "-B", "-u", str(peer), mode])
+            app = client.call("openApp", installationId="files")
+            old = client.call("beginTurn")["turnId"]
+            pending = client.send("observe", turnId=old, apps=[app["app"]])
+            timed_value(lambda: (Path(scratch) / "sample-held").exists())
+            assert not pending.done()
+            assert client.call("releaseTurn", turnId=old) == {"cleanupIssues": []}
+            with example.turn_scope(client) as turn:
+                current = client.call("observe", turnId=turn, apps=[app["app"]])
+                late = pending.result(timeout=5)
+                assert late["status"] == "rejected" and late["issue"]["code"] == late_code, late
+                [outcome] = current["apps"]
+                assert outcome["status"] == "observed", outcome
+                observation = outcome["observation"]
+                assert [view["body"] for view in observation["views"] if view["id"] == "work"] == ["current original"]
+                assert "issue" not in client.call("listApps")[0], client.call("listApps")
+                assert client.call("adoptTurn", turnId=turn, selection={"apps": [selected(observation, views=["work"])]}) == {
+                    "status": "adopted", "turnId": turn, "cleanupIssues": [],
+                }
+            outcomes[mode] = {"lateIssue": late["issue"]["code"], "body": "current original",
+                              "shutdown": released(client.call("shutdown"))}
+    return outcomes
 
 
 def compare(python, product):
@@ -328,8 +463,10 @@ def main():
     executable = consumer / "node_modules" / ".bin" / "aotui-stdio"
     example, examples = load_example(consumer)
     fixtures = Path(__file__).resolve().parent
-    report = {"stream": verify_stream(example, executable), "files": verify_files(example, executable, consumer, fixtures),
-              "numeric": verify_numeric(example, executable, consumer, fixtures), "command": verify_command(example, executable, examples)}
+    report = {"stream": verify_stream(example, executable, examples), "files": verify_files(example, executable, consumer, fixtures),
+              "numeric": verify_numeric(example, executable, consumer, fixtures), "command": verify_command(example, executable, examples),
+              "turnRace": verify_turn_race(example, executable, fixtures),
+              "abandonedReplyIsolation": verify_abandoned_reply_isolation(example, executable, fixtures)}
     if args.python_turn is not None:
         report["comparison"] = compare(json.loads(args.python_turn.read_text()), json.loads(args.product_turn.read_text()))
     print(json.dumps(report))

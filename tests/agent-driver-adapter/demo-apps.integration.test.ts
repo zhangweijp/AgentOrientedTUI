@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { createRuntime, readAppManifest, type AppLaunchConfig, type InvocationContext, type RunningApp } from '@aotui/runtime';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
-import { modelCall, watchUntil } from '../fixtures/batch-two-support.mjs';
+import { inspectObservation, modelCall, observeOne, watchUntil } from '../fixtures/batch-two-support.mjs';
 import { localModel, sourceContext, userText, wireTools } from '../fixtures/provider-mode-local.mjs';
 
 const execute = promisify(execFile);
@@ -79,18 +79,18 @@ async function preview(app: RunningApp) {
 }
 
 it('loads real IDE pages, targets one FileDetail and writes only the selected file', async () => {
+    const oldLiteral = String.raw`const marker = "\u{001b}";`;
+    const newLiteral = String.raw`const marker = "\u{0000}";`;
     const app = await demo('aotui-ide', async folder => {
         const projectPath = join(folder, 'project');
         await mkdir(projectPath);
-        await Promise.all([writeFile(join(projectPath, 'a.txt'), 'IDE Alpha'), writeFile(join(projectPath, 'b.txt'), 'IDE Bravo')]);
+        await Promise.all([writeFile(join(projectPath, 'a.txt'), 'IDE Alpha'), writeFile(join(projectPath, 'b.txt'), 'IDE Bravo\n' + oldLiteral)]);
         return { projectPath };
     });
     try {
         await watchUntil(async () => {
-            const observed = await app.running.observe();
-            if (observed.status !== 'observed') return false;
-            try { return observed.snapshot.tools.some(tool => tool.name === 'multi_open_file'); }
-            finally { expect(observed.snapshot.release()).toEqual([]); }
+            const observed = await inspectObservation(app.desktop, app.running);
+            return observed.status === 'observed' && observed.observation.tools.some(tool => tool.name === 'multi_open_file');
         });
         const a = join(app.folder, 'project', 'a.txt'), b = join(app.folder, 'project', 'b.txt');
         const opened = await app.invoke('Workspace-multi_open_file', 'open IDE files', { filePaths: [a, b] });
@@ -98,6 +98,11 @@ it('loads real IDE pages, targets one FileDetail and writes only the selected fi
         const files = (await preview(app.running)).filter(view => view.type === 'FileDetail');
         expect(files).toHaveLength(2);
         const chosen = files.find(view => view.body.includes('IDE Bravo'))!;
+        const exactEdit = await app.invoke('FileDetail-edit_file', 'edit literal escape exactly', {
+            view_id: chosen.id, oldString: oldLiteral, newString: newLiteral,
+        });
+        expect(views(exactEdit.request).join('\n')).toContain(oldLiteral);
+        expect(await readFile(b, 'utf8')).toBe('IDE Bravo\n' + newLiteral);
         const write = await app.invoke('FileDetail-write_file', 'write B only', { view_id: chosen.id, content: 'IDE B updated' });
         expect(write.tool.schema.required).toEqual(['view_id', 'content']);
         expect(views(write.request).join('\n')).toContain('IDE Alpha');
@@ -115,7 +120,14 @@ it('creates a real persisted Planning record and presents its detail on the next
     try {
         await app.invoke('PlanList-create_plan', 'create planning record', { title: 'Stage five plan' });
         const after = await app.run.step('Read Planner projection after the receipt');
-        expect(views(after.body)).toContainEqual(expect.stringMatching(/view_type="PlanDetail"[\s\S]*Stage five plan/));
+        const pages = views(after.body);
+        expect(pages).toContainEqual(expect.stringMatching(/view_type="PlanDetail"[\s\S]*Stage five plan/));
+        const list = pages.find((page: string) => page.includes('view_type="PlanList"'))!;
+        const marker = /\[Stage five plan\]\((unfinished_plans\[0\])\)/.exec(list);
+        expect(marker).toBeTruthy();
+        expect(list).not.toContain('Available references');
+        const viewId = /view_id="([^"]+)"/.exec(list)![1];
+        await app.invoke('PlanList-open_plan', 'open Planning from the local marker', { plan: `$ref.${app.appId}.${viewId}.${marker![1]}` });
         expect((await readFile(join(app.folder, 'planning.sqlite'))).subarray(0, 15).toString()).toBe('SQLite format 3');
     } finally { await app.close(); }
 }, 20_000);
@@ -140,18 +152,18 @@ it('presents real Terminal output and routes tail updates to the selected openin
         await app.invoke('Terminal-load_more_output', 'expand second terminal output', { view_id: second.id, tail_lines: 3 });
         expect(await outputTails()).toEqual({ [terminal.id]: 50, [second.id]: 53 });
 
-        const observed = await app.running.observe();
-        if (observed.status === 'rejected') throw new Error(observed.issue.message);
-        const { snapshot } = observed;
+        const turn = app.desktop.beginTurn();
         try {
+            const observed = await observeOne(turn, app.running);
+            if (observed.status === 'rejected') throw new Error(observed.issue.message);
+            const snapshot = observed.observation;
             const expand = snapshot.tools.find(tool => tool.name === 'load_more_output');
             const open = snapshot.tools.find(tool => tool.name === 'new_terminal_and_send_command');
             if (!expand || !open) throw new Error('Expected Terminal tools in the original sample.');
-            const adopted = app.desktop.adoptTurn({ apps: [{ snapshot, viewIds: snapshot.views.map(view => view.id),
+            const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, viewIds: snapshot.views.map(view => view.id),
                 toolIds: [expand.id, open.id], refs: [], closeViewIds: [second.id] }] });
             if (adopted.status === 'rejected') throw new Error(adopted.issue.message);
-            const { turn } = adopted;
-            try {
+            {
                 await expect(turn.invoke({ kind: 'closeView', appId: app.appId, viewId: second.id, invocationId: 'close second terminal' }))
                     .resolves.toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
                 await expect(turn.invoke({ kind: 'tool', appId: app.appId, toolId: open.id, invocationId: 'reopen terminal',
@@ -164,8 +176,8 @@ it('presents real Terminal output and routes tail updates to the selected openin
                     view.type === 'Terminal' && view.body.includes('REOPENED-TERMINAL')));
                 expect(reopened.id).not.toBe(second.id);
                 expect(await outputTails()).toEqual({ [terminal.id]: 50, [reopened.id]: 50 });
-            } finally { expect(turn.release()).toEqual([]); }
-        } finally { expect(snapshot.release()).toEqual([]); }
+            }
+        } finally { expect(turn.release()).toEqual([]); }
     } finally { await app.close(); }
 }, 20_000);
 
@@ -200,7 +212,9 @@ it('selects a nominal SQLite array item and updates the real SQLite database', a
         const opened = await app.invoke('WorkList-open_item', 'open work item from nominal element', {
             item: '$ref.sqlite_work_items.items.items[0]',
         });
-        expect(views(opened.request)).toContainEqual(expect.stringMatching(/shape array, element type WorkItem/));
+        const list = views(opened.request).find((page: string) => page.includes('view_type="WorkList"'))!;
+        expect(list).toMatch(/\]\(items\[0\]\)/);
+        expect(list).not.toContain('Available references');
         await app.invoke('WorkDetail-set_status', 'mark current work item done', { item: '$ref.sqlite_work_items.detail.current', status: 'done' });
         const { stdout } = await execute('sqlite3', [join(app.folder, 'work.sqlite'), 'select id,status,revision from work_items order by id']);
         expect(stdout.trim()).toBe('101|done|1\n102|open|0');

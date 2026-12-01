@@ -115,7 +115,7 @@ For a tentative open or close, calculate the proposed navigation locally, publis
 
 Use `PublishResult` for local projection failures. Runtime applies separate resource checks when it samples the Frame. A successful local Commit can be sampled later if Runtime capacity is currently occupied. The Host budgets its assembled model input and output separately.
 
-Trusted Hosts sample with `observe()` and give `desktop.adoptTurn` the actual page, Tool, Ref and close selections. Calls use the adopted Turn, the target App ID, a Tool ID and a per-App `invocationId`, plus a receiving `viewId` for a multiple Tool. The Host releases every unadopted sample. Use `preview()` when only the pages are needed. [Runtime integration](../../../runtime/README.md)
+Trusted Hosts use `desktop.beginTurn()`, observe the chosen App instances once with `turn.observe(apps)`, and adopt the actual page, Tool, Ref and close selections on that same Turn. Calls use the Active Turn, the target App ID, a Tool ID and a per-App `invocationId`, plus a receiving `viewId` for a multiple Tool. Release the Turn in `finally`. Use `preview()` for page previews. [Runtime integration](../../../runtime/README.md)
 
 Verify first/last matching View activation, disabled/re-enabled Tools, correct and invalid Ref selections, optional absence, ordering and duplicates, business membership checks, updated View state and final resource release. Test through the matching actual SDK/Runtime packages; visibility or matching version strings alone do not prove compatibility.
 
