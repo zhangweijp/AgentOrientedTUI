@@ -33,14 +33,6 @@ export const DEFAULT_APP_CATALOG: CatalogData = {
             description: 'Create plans, phases, and todos for long-running tasks.',
             latestVersion: '0.1.0',
             keywords: ['planning', 'todo', 'project', 'task']
-        },
-        {
-            id: 'system-lite-browser',
-            name: 'Lite Browser',
-            packageName: '@aotui/system-lite-browser',
-            description: 'Lightweight browser with page extraction for agents.',
-            latestVersion: '0.1.0',
-            keywords: ['browser', 'web', 'search', 'crawl']
         }
     ]
 };

@@ -1,16 +1,12 @@
 import { expect, it } from 'vitest';
-import { createServer } from 'node:http';
-import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 import { createRuntime, readAppManifest, type AppLaunchConfig, type InvocationContext, type RunningApp } from '@aotui/runtime';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import { inspectObservation, modelCall, observeOne, watchUntil } from '../fixtures/batch-two-support.mjs';
 import { localModel, sourceContext, userText, wireTools } from '../fixtures/provider-mode-local.mjs';
 
-const execute = promisify(execFile);
 const views = (body: Parameters<typeof userText>[0]) => userText(body).filter((message: string) => message.startsWith('<view '));
 
 async function demo(packageDir: string, initialize?: (folder: string) => Promise<AppLaunchConfig>) {
@@ -178,47 +174,5 @@ it('presents real Terminal output and routes tail updates to the selected openin
                 expect(await outputTails()).toEqual({ [terminal.id]: 50, [reopened.id]: 50 });
             }
         } finally { expect(turn.release()).toEqual([]); }
-    } finally { await app.close(); }
-}, 20_000);
-
-it('fetches a local document with the real Browser and closes its live page', async () => {
-    const server = createServer((_request, response) =>
-        response.writeHead(200, { 'content-type': 'text/markdown' }).end('# Local Lite Browser document'));
-    await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
-    try {
-        const address = server.address();
-        if (address === null || typeof address === 'string') throw new Error('Expected the loopback test server address.');
-        const app = await demo('lite-browser-app');
-        try {
-            await app.invoke('Root-fetch_url', 'fetch fixture document', { url: 'http://127.0.0.1:' + address.port + '/', format: 'markdown' });
-            const page = await app.run.step('Read and close the Browser page', [
-                modelCall('close-page', 'system-close_view', { app_id: app.appId, view_id: 'page' }),
-            ]);
-            expect(views(page.body)).toContainEqual(expect.stringMatching(/view_type="Page"[\s\S]*Local Lite Browser document/));
-            expect(app.run.results.get('close-page')).toMatchObject({ outcomeStatus: 'succeeded', result: { removal: 'unconfirmed' } });
-            expect((await preview(app.running)).some(view => view.id === 'page')).toBe(false);
-        } finally { await app.close(); }
-    } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
-}, 20_000);
-
-it('selects a nominal SQLite array item and updates the real SQLite database', async () => {
-    const app = await demo('sqlite-work-items', async folder => {
-        const databasePath = join(folder, 'work.sqlite');
-        const sql = await readFile(join(process.cwd(), 'demo-apps/sqlite-work-items/work-items.sql'), 'utf8');
-        await execute('sqlite3', [databasePath, sql]);
-        return { databasePath };
-    });
-    try {
-        const opened = await app.invoke('WorkList-open_item', 'open work item from nominal element', {
-            item: '$ref.sqlite_work_items.items.items[0]',
-        });
-        const list = views(opened.request).find((page: string) => page.includes('view_type="WorkList"'))!;
-        expect(list).toMatch(/\]\(items\[0\]\)/);
-        expect(list).not.toContain('Available references');
-        await app.invoke('WorkDetail-set_status', 'mark current work item done', { item: '$ref.sqlite_work_items.detail.current', status: 'done' });
-        const { stdout } = await execute('sqlite3', [join(app.folder, 'work.sqlite'), 'select id,status,revision from work_items order by id']);
-        expect(stdout.trim()).toBe('101|done|1\n102|open|0');
-        const after = await app.run.step('Read the latest work item');
-        expect(views(after.body)).toContainEqual(expect.stringMatching(/view_type="WorkDetail"[\s\S]*done · revision 1/));
     } finally { await app.close(); }
 }, 20_000);

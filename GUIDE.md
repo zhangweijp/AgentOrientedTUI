@@ -53,7 +53,7 @@ agent-driver-adapter + runtime -> host
 | `runtime/` | Installed App instances, Workers, Desktop lifecycle, and View exposure. |
 | `sdk/` | Author API for TypeScript, including View types, Refs, and Tools. |
 | `host/` | Electron desktop shell, web UI, local services, App catalog, npm installs, and the `agentina` CLI. |
-| `demo-apps/` | Reference apps that run on the stack. The setup scripts auto-install `aotui-ide`, `planning-app`, `terminal-app`, and `lite-browser-app` by default. |
+| `demo-apps/` | Reference apps that run on the stack. The setup scripts auto-install `aotui-ide`, `planning-app`, and `terminal-app` by default. |
 | `scripts/` | Repo-level helper scripts for builds, verification, and local release. |
 | `resource/` | Static assets used by the project. |
 
