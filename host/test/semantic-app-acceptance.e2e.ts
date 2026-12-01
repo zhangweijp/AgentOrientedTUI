@@ -18,7 +18,7 @@ const project = join(fixture, 'project');
 const planning = join(fixture, 'planning');
 const planningPackage = resolve(repo, process.env.AOTUI_ACCEPTANCE_PLANNING_PACKAGE ?? 'demo-apps/planning-app');
 const idePackage = resolve(repo, process.env.AOTUI_ACCEPTANCE_IDE_PACKAGE ?? 'demo-apps/aotui-ide');
-const browserPackage = join(repo, 'demo-apps/lite-browser-app');
+const terminalPackage = join(repo, 'demo-apps/terminal-app');
 const file = join(project, 'a.ts');
 const greet = 'export function greet(name: string): string {\n  return `A-v2 你好 <A> & ${name}`;\n}\n';
 type Schema = { type?: string; required?: string[]; items?: Schema; properties?: Record<string, Schema>; anyOf?: Schema[];
@@ -75,7 +75,7 @@ manager.on('message', ({ type, message }) => {
 });
 const open = 'system-open_app', close = 'system-close_app';
 const ideName = 'system_ide', planningName = 'planning_app';
-const ideInstallation = 'ide_installation', planInstallation = 'planning_installation', browserInstallation = 'browser_installation';
+const ideInstallation = 'ide_installation', planInstallation = 'planning_installation', terminalInstallation = 'terminal_installation';
 const workspace = ideName + '-Workspace-multi_open_file';
 const addWorkspace = ideName + '-Workspace-add_folder_to_workspace';
 const hover = ideName + '-FileDetail-lsp_hover';
@@ -121,12 +121,12 @@ try {
     await installation.initialize({ appEntries: [
         { name: ideInstallation, source: `local:${idePackage}`, enabled: true, autoStart: false },
         { name: planInstallation, source: `local:${planning}`, enabled: true, autoStart: true },
-        { name: browserInstallation, source: `local:${browserPackage}`, enabled: true, autoStart: false },
+        { name: terminalInstallation, source: `local:${terminalPackage}`, enabled: true, autoStart: false },
     ] });
     const linkedProject = projectService.createProject(project, 'Synthetic acceptance project');
     db.createTopic({ id: topicId, title: 'Synthetic acceptance', status: 'hot', projectId: linkedProject.id,
         createdAt: Date.now(), updatedAt: Date.now(), contextCompaction: { enabled: false }, sourceControls: {
-            apps: { enabled: true, disabledItems: [browserInstallation] },
+            apps: { enabled: true, disabledItems: [terminalInstallation] },
             mcp: { enabled: false, disabledItems: [] }, skill: { enabled: false, disabledItems: [] },
         } });
     const session = await manager.ensureSession(topicId);
@@ -230,7 +230,7 @@ try {
     const ide = await context(async current => {
         assert.equal((await invoke(current, open, { installation_id: ideInstallation }, false)).error?.code, 'SEMANTIC_CONTEXT_NOT_ADOPTED');
         await current.adopt?.();
-        assert.equal((await invoke(current, open, { installation_id: browserInstallation }, false)).error?.code, 'INVALID_APP_TARGET');
+        assert.equal((await invoke(current, open, { installation_id: terminalInstallation }, false)).error?.code, 'INVALID_APP_TARGET');
         assert.equal((await invoke(current, close, { app_id: ideInstallation }, false)).error?.code, 'INVALID_APP_TARGET');
         assert.equal(installed(ideInstallation).status, 'registered');
         return openIde(current, false);
@@ -266,7 +266,7 @@ try {
         return Object.keys(current.tools);
     });
     assert.deepEqual(await preview(ideInstallation), { status: 'registered', views: [] });
-    assert.deepEqual(await preview(browserInstallation), { status: 'registered', views: [] });
+    assert.deepEqual(await preview(terminalInstallation), { status: 'registered', views: [] });
     const disabledRequest = await wire('disabled', { present: [create, open, close], absent: [workspace] });
     checkWireControls(disabledRequest);
     assert.ok(!disabledRequest.messages.some(message => message.content?.includes(`installation_id: ${ideInstallation}`)));
@@ -342,8 +342,8 @@ try {
     });
     planningFacts.createdView = await context(current => {
         const detail = planDetail(current);
-        assert.ok(detail.includes('[Plan tasks](private plan_detail_current: Plan)'));
-        assert.ok(detail.includes('[Design tasks](private current_phase: Phase)'));
+        assert.ok(detail.includes('[Plan tasks](plan_detail_current)'));
+        assert.ok(detail.includes('[Design tasks](current_phase)'));
         assert.ok(detail.includes('[Accepted tasks](pending_tasks[0])'));
         return detail;
     }, current => planDetail(current).includes('Plan tasks'));
@@ -377,7 +377,7 @@ try {
         assert.match(planDetail(current), /\[Added task\]\(pending_tasks\[0\]\)/);
         const reply = await invoke(current, planAppId + '-PlanDetail-complete_task', { task: planAddress(current, 'pending_tasks[0]') });
         assert.equal(reply.outcomeStatus, 'succeeded');
-    }, current => planDetail(current).includes('[Added phase](private current_phase: Phase)'));
+    }, current => planDetail(current).includes('[Added phase](current_phase)'));
     planningFacts.refCalls = ['Plan', 'Phase', 'Task'];
     planningFacts.final = await context(planDetail, current => planDetail(current).includes('[Added task](completed_tasks[0])'));
 

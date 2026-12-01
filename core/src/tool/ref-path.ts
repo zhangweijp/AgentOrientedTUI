@@ -5,7 +5,7 @@ export const REF_ADDRESS_PREFIX = '$ref.';
 const refLiteralPrefix = /^\$+ref\./;
 const dotProperty = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 
-export function isRefDotProperty(key: string): boolean {
+function isRefDotProperty(key: string): boolean {
     return dotProperty.test(key);
 }
 
@@ -39,10 +39,6 @@ export interface LocalRefUse {
 export function formatRefPath(path: RefPath): string {
     return path.map(segment => typeof segment === 'string' && isRefDotProperty(segment)
         ? '.' + segment : '[' + JSON.stringify(segment) + ']').join('');
-}
-
-export function pathStartsWith(path: RefPath, prefix: RefPath): boolean {
-    return prefix.length <= path.length && prefix.every((segment, index) => segment === path[index]);
 }
 
 /** The caller owns a captured snapshot value. Only its own JSON keys and indices are traversed. */
@@ -80,12 +76,4 @@ export function scopeAllows(scope: RefScope, publisher: string, receiver: string
 export function refConsumerAllowed(consumers: readonly RefConsumer[] | undefined, target: RefConsumer): boolean {
     return consumers === undefined || consumers.some(entry => entry.appId === target.appId &&
         entry.instanceId === target.instanceId && entry.viewId === target.viewId && entry.viewInstanceId === target.viewInstanceId);
-}
-
-export function checkRefViews(sources: readonly LocalRefUse[],
-    isGranted: (viewId: string, viewInstanceId: string) => boolean) {
-    for (const { param, index, viewId, viewInstanceId } of sources) {
-        if (!isGranted(viewId, viewInstanceId)) return { code: 'REF_VIEW_UNAVAILABLE',
-            message: 'The original Ref is no longer granted by the active selection.', path: refPath(param, index) };
-    }
 }

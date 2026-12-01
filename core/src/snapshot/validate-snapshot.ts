@@ -159,25 +159,6 @@ export function captureViewTypes(input: unknown, limits: JsonCopyLimits): readon
     return captured as unknown as readonly MinimalViewType[];
 }
 
-/** Capture the same bounded, validated data for both producer and receiver.
- * Producer installation does not need the receiver's serialized identity material. */
-export function capturePreparedSnapshot(
-    input: unknown,
-    limits: JsonCopyLimits = SNAPSHOT_RECEIVE_LIMITS,
-    previousTools?: (appId: string, instanceId: string) => Readonly<Record<string, ToolDescriptor>> | undefined,
-    types?: readonly MinimalViewType[],
-): CapturedDraft {
-    const envelope = captureSnapshotDraftEnvelope(input);
-    let copied: JsonValue;
-    try {
-        copied = copyJson(input, limits);
-    } catch (error) {
-        return rejected(error, envelope, input);
-    }
-
-    return validateCapturedSnapshot(copied, types, previousTools);
-}
-
 /** Semantics over JSON already owned by this local capture or the Receiver. */
 export function validateCapturedSnapshot(
     copied: JsonValue, types?: readonly MinimalViewType[],
@@ -223,7 +204,7 @@ export function validateCapturedSnapshot(
                     fail(path + '.id', 'Multiple View ID must use its mount sequence and an unreserved prefix');
             }
             if (mounted.has(id) || ids.has(instanceId)) fail(path + '.id', 'Duplicate View instance or viewId');
-            const name = str(view.name, path + '.name');
+            str(view.name, path + '.name');
             const isStatic = declaration !== undefined && 'staticText' in declaration;
             if (typeof view.body !== 'string') fail(path + '.body', 'Expected string body');
             if (typeof view.canClose !== 'boolean') fail(path + '.canClose', 'Expected boolean close capability');
@@ -353,7 +334,7 @@ export function validateCapturedSnapshot(
     }
 }
 
-/** Receiver identity/digest material, derived only from the validated captured draft. */
+/** Independently capture received data and derive identity from the validated draft. */
 export function validatePreparedSnapshot(
     input: unknown,
     limits: JsonCopyLimits = SNAPSHOT_RECEIVE_LIMITS,
@@ -361,7 +342,14 @@ export function validatePreparedSnapshot(
     types?: readonly MinimalViewType[],
     retainedBudget = Number.MAX_SAFE_INTEGER,
 ): SnapshotValidation {
-    const captured = capturePreparedSnapshot(input, limits, previousTools, types);
+    const envelope = captureSnapshotDraftEnvelope(input);
+    let copied: JsonValue;
+    try {
+        copied = copyJson(input, limits);
+    } catch (error) {
+        return rejected(error, envelope, input);
+    }
+    const captured = validateCapturedSnapshot(copied, types, previousTools);
     if (!captured.ok) return captured;
     const { draft } = captured;
     try {

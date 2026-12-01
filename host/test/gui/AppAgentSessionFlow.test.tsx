@@ -203,9 +203,9 @@ describe('App agent flow around New Session', () => {
     });
 
     it('creates a Topic from registered App keys and preserves the Agent’s MCP server selection', async () => {
-        const registry = Object.fromEntries(['system_ide', 'terminal', 'lite_browser'].map(name => [name, { source: name, enabled: true }]));
+        const registry = Object.fromEntries(['system_ide', 'terminal', 'planning_app'].map(name => [name, { source: name, enabled: true }]));
         const stored = await mockRef.bridge.getAgents();
-        stored.list[0].enabledApps = ['system_ide', 'lite_browser'];
+        stored.list[0].enabledApps = ['system_ide', 'planning_app'];
         stored.list[0].enabledMCPs = ['west'];
         mockRef.bridge.getAgents.mockResolvedValue(stored);
         mockRef.bridge.getTrpcClient().sourceControl.getDraft.query.mockResolvedValue({
@@ -219,7 +219,7 @@ describe('App agent flow around New Session', () => {
         fireEvent.click(screen.getByTestId('select-project'));
         await waitFor(() => expect(screen.getByTestId('agent-pill')).toHaveTextContent('Agent One'));
         await waitFor(() => expect(JSON.parse(screen.getByTestId('app-capabilities').textContent!).items).toEqual([
-            { name: 'system_ide', enabled: true }, { name: 'terminal', enabled: false }, { name: 'lite_browser', enabled: true },
+            { name: 'system_ide', enabled: true }, { name: 'terminal', enabled: false }, { name: 'planning_app', enabled: true },
         ]));
         fireEvent.click(screen.getByTestId('send-message'));
         await waitFor(() => expect(mockRef.bridge.createTopic).toHaveBeenCalled());

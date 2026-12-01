@@ -24,7 +24,7 @@ const appSource = `
     import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
     import { join } from 'node:path';
     import { setTimeout } from 'node:timers/promises';
-    import { createApp, createView, defineViewType, ref } from ${JSON.stringify(authorSdk)};
+    import { createApp, createView, defineViewType } from ${JSON.stringify(authorSdk)};
 
     export default createApp({ app_name: 'invocation', initialize(app) {
         const path = name => join(app.launchConfig.directory, name);
@@ -97,8 +97,9 @@ const appSource = `
         let state = 'ready';
         function publish() {
             return app.publish(() => [
-                ...(removed ? [] : [first.frame({ name: 'first', body: state, context: { enabled, target: 'first' },
-                    refs: [ref('word', 'data', { scope: 'public', schema: { type: 'string' } })],
+                ...(removed ? [] : [first.frame(({ ref }) => {
+                    ref('word', 'data', { scope: 'public', schema: { type: 'string' } });
+                    return { name: 'first', body: state, context: { enabled, target: 'first' } };
                 })]),
                 second.frame({ name: 'second', body: 'Second view', context: { enabled: true, target: 'second' } }),
             ]);

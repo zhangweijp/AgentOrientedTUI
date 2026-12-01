@@ -326,14 +326,14 @@ export default createApp({
         const list = createView(PlanListType);
         function frames(id: string | null, selected?: ViewHandle<typeof PlanDetailType>) {
             const plan = plans.find(plan => plan.id === id) ?? null;
-            return [root.frame(), list.frame({
-                ...planListContent(plans, plan),
+            return [root.frame(), list.frame(({ ref }) => ({
+                body: planListContent(ref, plans, plan),
                 name: plan ? 'Plan List (Active Plan Open)' : 'Plan List',
                 context: { activePlanId: id },
-            }), ...(selected && plan ? [selected.frame({
-                ...planDetailContent(plan), name: 'Plan: ' + plan.title,
+            })), ...(selected && plan ? [selected.frame(({ ref }) => ({
+                body: planDetailContent(ref, plan), name: 'Plan: ' + plan.title,
                 context: { planId: plan.id },
-            })] : [])];
+            }))] : [])];
         }
 
         const first = commit(() => frames(null));

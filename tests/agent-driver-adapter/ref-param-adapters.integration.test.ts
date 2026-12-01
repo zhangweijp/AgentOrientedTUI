@@ -44,7 +44,7 @@ describe('Batch 1 refParam business contract and adapter projections', () => {
             await writeFile(entryPath, `import Type from 'typebox';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { createApp, createView, defineViewType, ref, refParam } from '@aotui/sdk';
+import { createApp, createView, defineViewType, refParam } from '@aotui/sdk';
 
 export const WorkItemSchema = Type.Object({
     id: Type.String(),
@@ -130,16 +130,17 @@ export default createApp({
     initialize(app) {
         app.defineViewTypes([BoardType]);
         const { publish: publishAuthorFrame, readViewId } = app;
-        const board = (() => { const handle = createView(BoardType, { idPrefix: 'board' }); const displayName = 'Work board'; return { handle, frame: () => handle.frame({ name: displayName, body: 'Work item ready for selection.', refs: [
+        const board = (() => { const handle = createView(BoardType, { idPrefix: 'board' }); const displayName = 'Work board'; return { handle, frame: () => handle.frame(({ ref }) => {
                     ref('work_item', ${JSON.stringify(workItem)}, {
                         scope: 'public',
                         refType: 'WorkItem',
                         schema: WorkItemSchema,
-                    }),
-                    ref('fast', 'fast', { scope: 'public', schema: Type.String() }),
-                    ref('turbo', 'turbo', { scope: 'public', schema: Type.String() }),
-                    ref('wrong_value', 'text', { scope: 'protected', refType: 'WorkItem', schema: Type.String() }),
-                ], context: { path: ${JSON.stringify(folder)} } }) }; })();
+                    });
+                    ref('fast', 'fast', { scope: 'public', schema: Type.String() });
+                    ref('turbo', 'turbo', { scope: 'public', schema: Type.String() });
+                    ref('wrong_value', 'text', { scope: 'protected', refType: 'WorkItem', schema: Type.String() });
+                    return { name: displayName, body: 'Work item ready for selection.', context: { path: ${JSON.stringify(folder)} } };
+                }) }; })();
         publishAuthorFrame(() => ([board]).map(page => page.frame()));
         if (readViewId(board.handle) !== 'board_1') throw new Error('Plain author did not receive the committed View ID');
     },
@@ -260,7 +261,7 @@ for (const body of ${JSON.stringify(values)}) {
 console.log(JSON.stringify({ literalError, inlineError, ok, roundTrips }));
 `,
             }, 'console-ok');
-            expect(consoleResult).toMatchObject({ outcomeStatus: 'succeeded' });
+            expect(consoleResult, JSON.stringify(consoleResult)).toMatchObject({ outcomeStatus: 'succeeded' });
             const parsedOutput = JSON.parse(String((consoleResult!.result as { output: string[] }).output[0]));
             expect(parsedOutput.literalError).toBe('REF_TYPE_MISMATCH');
             expect(parsedOutput.inlineError).toBe('REF_TYPE_MISMATCH');
@@ -375,7 +376,7 @@ it('keeps Editor.save declaration stable through real mounts and Ref changes and
         for (const name of ['core', 'sdk']) await symlink(resolve(root, 'node_modules/@aotui', name), join(folder, 'node_modules/@aotui', name));
         const modulePath = join(folder, 'app.mjs');
         await writeFile(modulePath, `
-import { createApp, createView, defineViewType, ref } from '@aotui/sdk';
+import { createApp, createView, defineViewType } from '@aotui/sdk';
 const inputSchema = { type: 'object', properties: { choice: { type: 'string', enum: ['fast', 'accurate'] } }, required: ['choice'], additionalProperties: false };
 const Search = defineViewType({ name: 'Search', multiplicity: 'single', tools: {
     save: { description: 'Save the Search.', inputSchema, execute() { return { success: true }; } },
@@ -393,9 +394,11 @@ export default createApp({ app_name: 'workspace', initialize(app) {
     const search = createView(Search);
     const commit = app.publish;
     function publish() {
-        const refs = step === 0 ? [] : [ref('choice', step < 4 ? (step === 1 ? 'fast' : 'accurate') : 7,
-            { scope: step < 4 ? 'public' : step === 4 ? 'protected' : 'private', schema: { type: step < 4 ? 'string' : 'integer' } })];
-        const views = [first.frame({ body: 'Editor step ' + step, refs })];
+        const views = [first.frame(({ ref }) => {
+            if (step > 0) ref('choice', step < 4 ? (step === 1 ? 'fast' : 'accurate') : 7,
+                { scope: step < 4 ? 'public' : step === 4 ? 'protected' : 'private', schema: { type: step < 4 ? 'string' : 'integer' } });
+            return { body: 'Editor step ' + step };
+        })];
         if (step >= 2 && step < 5) views.push(second.frame({ body: 'Second Editor' }));
         if (step >= 3 && step < 5) views.push(search.frame({ body: 'Search' }));
         commit(() => views);
@@ -495,7 +498,7 @@ it.each(['ordinary', 'all-filtered', 'receiver-closed'])('adopts one actual Work
         const sdk = pathToFileURL(resolve('sdk/dist/index.js')).href;
         const entry = join(folder, 'app.mjs');
         await writeFile(entry, `
-import {createApp,createView,defineViewType,ref} from ${JSON.stringify(sdk)};
+import {createApp,createView,defineViewType} from ${JSON.stringify(sdk)};
 const mode = ${JSON.stringify(mode)};
 const unsupported = {type:'object',properties:{choice:{type:'array',items:{type:'string'},anyOf:[{const:['fast']}]}},required:['choice']};
 const readInput = {type:'object',properties:{number:{type:'integer'}},required:['number']};
@@ -513,10 +516,12 @@ export default createApp({app_name:'narrow',initialize(app){
     app.defineViewTypes([detail]);
     const page=createView(detail);
     function show() {
-        const result=app.publish(()=>mode==='receiver-closed'&&version===2?[]:[page.frame({
-            body:'version-'+version,context:{version},refs:[ref('value',version,{
+        const result=app.publish(()=>mode==='receiver-closed'&&version===2?[]:[page.frame(({ ref }) => {
+            ref('value',version,{
                 scope:version===1?'public':'private',refType:'Number',schema:{type:'integer'}
-            })]})]);
+            });
+            return {body:'version-'+version,context:{version}};
+        })]);
         if(!result.ok)throw Error(JSON.stringify(result));
     }
     show();

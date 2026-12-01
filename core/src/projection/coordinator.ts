@@ -4,10 +4,10 @@ import { captureSnapshotPrepareIssue, LOCAL_JSON_LIMITS, isSnapshotPrepareIssueC
 import {
     SNAPSHOT_SCHEMA_VERSION,
     type JsonObject, type JsonValue, type MinimalViewType, type PreparedAppSnapshotDraft,
-    type StoredRef, type RefScope, type SnapshotCommitter, type SnapshotDraftEnvelope,
+    type StoredRef, type RefScope, type SnapshotCommitter,
     type ToolDescriptor, type ViewSnapshot,
 } from '../snapshot/types.js';
-import { capturePreparedSnapshot, validateCapturedSnapshot } from '../snapshot/validate-snapshot.js';
+import { validateCapturedSnapshot } from '../snapshot/validate-snapshot.js';
 import { ignoreNativePromiseRejection, prepareMountedFrame, ViewToolContractError, type createViewOwnedTools } from '../tool/view-owned-tools.js';
 
 export interface AppFrameRef {
@@ -34,7 +34,7 @@ function success(ids: WeakMap<object, string>): Extract<PublishResult, {ok: true
     return Object.freeze({ ok: true, viewId: (handle: object) => ids.get(handle) });
 }
 
-export function stoppedPublication(): Extract<PublishResult, {ok: false}> {
+function stoppedPublication(): Extract<PublishResult, {ok: false}> {
     return Object.freeze({ ok: false, issue: Object.freeze({ code: 'APP_STOPPED', message: 'App projection is stopped' }) });
 }
 export interface ProjectionSource {
@@ -43,19 +43,17 @@ export interface ProjectionSource {
 }
 
 /** Complete candidate with prospective identities from the View registry. */
-export interface CompleteProjectionFrame {
+interface MountedFrame {
     readonly views: readonly ViewSnapshot[];
     readonly refs: readonly (AppFrameRef & { readonly viewId: string; readonly viewInstanceId: string })[];
     readonly tools: readonly ToolDescriptor[];
-    readonly viewTypes?: readonly MinimalViewType[];
-    readonly accept?: () => void;
+    readonly viewTypes: readonly MinimalViewType[];
+    readonly accept: () => void;
     readonly viewContexts?: Readonly<Record<string, JsonObject>>;
-    readonly ids?: WeakMap<object, string>;
+    readonly ids: WeakMap<object, string>;
 }
 
-/** Core-only entry for installing a prepared frame. */
-export let commitPreparedFrame: (projection: SemanticProjectionCoordinator, build: () => CompleteProjectionFrame) => PublishResult;
-let commitLocalFrame: typeof commitPreparedFrame;
+let commitLocalFrame: (projection: SemanticProjectionCoordinator, build: () => MountedFrame) => PublishResult;
 
 type ProjectionToken = Readonly<{ epoch: number; ready: boolean }>;
 type Publication = { draft: PreparedAppSnapshotDraft } |
@@ -194,8 +192,7 @@ export function commitAppFrame(projection: SemanticProjectionCoordinator, regist
 /** Validate and accept one complete frame. Core owns the published snapshot. */
 export class SemanticProjectionCoordinator {
     static {
-        commitPreparedFrame = (projection, build) => projection.#commit(build, false);
-        commitLocalFrame = (projection, build) => projection.#commit(build, true);
+        commitLocalFrame = (projection, build) => projection.#commit(build);
     }
 
     private epoch = 0;
@@ -225,7 +222,7 @@ export class SemanticProjectionCoordinator {
 
     private get stopped(): boolean { return this.closed || this.poisoned || this.source.isStopped?.() === true; }
 
-    #commit(build: () => CompleteProjectionFrame, locallyCaptured: boolean): PublishResult {
+    #commit(build: () => MountedFrame): PublishResult {
         if (this.stopped) return stoppedPublication();
         if (this.committing) {
             this.commitIssue ??= { code: 'SNAPSHOT_INVALID', path: '$.build', message: 'Projection bindings cannot change during preparation' };
@@ -233,15 +230,9 @@ export class SemanticProjectionCoordinator {
         }
         this.committing = true;
         try {
-            if (typeof build !== 'function' || Object.getPrototypeOf(build) === asyncFunction)
-                throw new SnapshotDataError('SNAPSHOT_INVALID', '$.build', 'Projection builder must be synchronous');
             const frame = build();
-            const prototype = frame && Object.getPrototypeOf(frame);
-            if (prototype !== Object.prototype && prototype !== null && ignoreNativePromiseRejection(frame)) {
-                throw new SnapshotDataError('SNAPSHOT_INVALID', '$.build', 'Projection builder must be synchronous');
-            }
             if (this.commitIssue) return this.failureResult(this.commitIssue);
-            return this.#prepare(frame, locallyCaptured);
+            return this.#prepare(frame);
         } catch (error) {
             return this.failureResult(this.commitIssue ?? failureIssue(error), { error });
         } finally {
@@ -251,7 +242,7 @@ export class SemanticProjectionCoordinator {
         }
     }
 
-    #prepare({ views, refs, tools, viewTypes, accept, ids, viewContexts }: CompleteProjectionFrame, locallyCaptured: boolean): PublishResult {
+    #prepare({ views, refs, tools, viewTypes, accept, ids, viewContexts }: MountedFrame): PublishResult {
         const values: Record<string, StoredRef> = Object.create(null);
         for (const { id, value, viewId, viewInstanceId, refType, scope, itemType, valueSchema } of refs) {
             const key = refKey(viewId, viewInstanceId, id);
@@ -273,19 +264,17 @@ export class SemanticProjectionCoordinator {
             refs: Object.freeze(values), tools: Object.freeze(definitions),
             ...(viewContexts === undefined ? {} : { viewContexts }),
         });
-        const checked = locallyCaptured
-            ? validateCapturedSnapshot(candidate as unknown as JsonValue, viewTypes)
-            : capturePreparedSnapshot(candidate, undefined, () => this.#prepared?.tools, viewTypes);
+        const checked = validateCapturedSnapshot(candidate as unknown as JsonValue, viewTypes);
         if (this.commitIssue) return this.failureResult(this.commitIssue);
         if (!checked.ok) return this.failureResult(checked.issue);
 
         const { draft } = checked;
         if (this.stopped) return stoppedPublication();
         if (this.commitIssue) return this.failureResult(this.commitIssue);
-        const result = success(ids ?? new WeakMap());
+        const result = success(ids);
         // From here only the Core-owned plan installs state; if that fails,
         // the inventory cannot be certified and this execution must fail closed.
-        try { accept?.(); }
+        try { accept(); }
         catch (error) {
             const issue = failureIssue(error);
             const failure = this.failureResult(issue, {error});
@@ -305,10 +294,6 @@ export class SemanticProjectionCoordinator {
         this.fault = diagnostic;
         if (cause) Object.defineProperty(failure, 'cause', { value: cause.error });
         return Object.freeze(failure);
-    }
-
-    refDescriptor(viewId: string, viewInstanceId: string, refId: string): StoredRef | undefined {
-        return this.healthy ? this.#prepared?.refs[refKey(viewId, viewInstanceId, refId)] : undefined;
     }
 
     nextPublication(): Publication {

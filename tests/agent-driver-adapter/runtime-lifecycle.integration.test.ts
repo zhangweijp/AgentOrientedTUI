@@ -38,7 +38,7 @@ beforeAll(async () => {
     await writeFile(modulePath, `
 import { appendFileSync } from 'node:fs';
 import { isMainThread } from 'node:worker_threads';
-import { createApp, createView, defineViewType, ref, refParam } from ${JSON.stringify(sdk)};
+import { createApp, createView, defineViewType, refParam } from ${JSON.stringify(sdk)};
 if (isMainThread) throw Error('App code was loaded by registration');
 export default createApp({ app_name: 'interaction_example', initialize(app) {
     const text = { type: 'string' };
@@ -61,9 +61,10 @@ export default createApp({ app_name: 'interaction_example', initialize(app) {
     const guide = createView(Guide), detail = createView(Detail);
     let value = 'original';
     function render() {
-        return app.publish(() => [guide.frame(), detail.frame({ body: value, context: { name: value }, refs: [
-            ref('file', { name: value }, { refType: 'File', schema: payload, scope: 'public' }),
-        ] })]);
+        return app.publish(() => [guide.frame(), detail.frame(({ ref }) => {
+            ref('file', { name: value }, { refType: 'File', schema: payload, scope: 'public' });
+            return { body: value, context: { name: value } };
+        })]);
     }
     const first = render();
     if (!first.ok) throw Error(first.issue.message);

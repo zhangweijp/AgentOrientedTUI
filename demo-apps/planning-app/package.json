@@ -19,7 +19,7 @@
     "test:run": "vitest run"
   },
   "dependencies": {
-    "@aotui/sdk": "0.9.0",
+    "@aotui/sdk": "0.10.0",
     "sql.js": "^1.13.0",
     "typebox": "1.4.3"
   },

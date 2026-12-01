@@ -21,8 +21,8 @@ describe('source-controls', () => {
     });
 
     it('applies an Agent allowlist to every registered app, including non-GUI sessions', () => {
-        const apps = ['system_ide', 'terminal', 'lite_browser'];
-        expect(createSourceControlsFromAgent({ enabledApps: ['system_ide', 'lite_browser'] }, apps).apps)
+        const apps = ['system_ide', 'terminal', 'planning_app'];
+        expect(createSourceControlsFromAgent({ enabledApps: ['system_ide', 'planning_app'] }, apps).apps)
             .toEqual({ enabled: true, disabledItems: ['terminal'] });
         expect(createSourceControlsFromAgent({ enabledApps: [] }, apps).apps)
             .toEqual({ enabled: false, disabledItems: apps });

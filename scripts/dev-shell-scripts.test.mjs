@@ -5,7 +5,7 @@ import { copyFile, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 
-const apps = ['demo-apps/aotui-ide', 'demo-apps/planning-app', 'demo-apps/terminal-app', 'demo-apps/lite-browser-app'];
+const apps = ['demo-apps/aotui-ide', 'demo-apps/planning-app', 'demo-apps/terminal-app'];
 const packages = ['core', 'sdk', 'runtime', 'agent-driver-v2', 'agent-driver-adapter', ...apps, 'host'];
 
 test('first launch installs, builds and registers once, then subsequent launches only rebuild', async () => {

@@ -32,7 +32,7 @@ beforeAll(async () => {
         import { existsSync, writeFileSync } from 'node:fs';
         import { join } from 'node:path';
         import { setTimeout } from 'node:timers/promises';
-        import { createApp, createView, defineViewType, ref } from ${JSON.stringify(sdk)};
+        import { createApp, createView, defineViewType } from ${JSON.stringify(sdk)};
 
         export default createApp({ app_name: 'node_files', initialize(app) {
             const path = name => join(app.launchConfig.directory, name);
@@ -77,11 +77,11 @@ beforeAll(async () => {
             const guidePage = createView(guide);
             let page = createView(detail);
             function publish() {
-                return app.publish(() => [guidePage.frame(), page.frame({ body: 'detail ' + version,
-                    context: { version, enabled },
-                    refs: [ref('entries', [version], { scope: 'protected', refType: 'List', itemType: 'Number',
+                return app.publish(() => [guidePage.frame(), page.frame(({ ref }) => {
+                    ref('entries', [version], { scope: 'protected', refType: 'List', itemType: 'Number',
                         schema: { type: 'array', items: { type: 'integer' } },
-                    })],
+                    });
+                    return { body: 'detail ' + version, context: { version, enabled } };
                 })]);
             }
             app.signal.addEventListener('abort', () => writeFileSync(path('stopped'), ''), { once: true });

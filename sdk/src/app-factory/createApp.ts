@@ -4,11 +4,11 @@ import {
 } from '@aotui/core';
 import {
     APP_LIFECYCLE_PROTOCOL, VIEW_TYPE_TOOL_PROTOCOL,
-    type AppLifecycleCallbacks, type AppProjectionFrame, type RuntimeContext, type TUIAppFactory as CoreAppFactory,
+    type AppFrameRef, type AppLifecycleCallbacks, type AppProjectionFrame, type RuntimeContext, type TUIAppFactory as CoreAppFactory,
 } from '@aotui/core/producer';
 import { captureViewTypes, readViewType, type ViewContextProps, type ViewType } from '../tools/view-type-tool.js';
 import { dataFields, invalid } from './data-fields.js';
-import { readFrameRef, type PublishedRef } from './refs.js';
+import { collectFrameRefs, type FrameCallback } from './refs.js';
 
 declare const viewHandle: unique symbol;
 declare const frameBrand: unique symbol;
@@ -16,17 +16,20 @@ export interface ViewFrame { readonly [frameBrand]: true }
 type FrameData = {
     readonly body: string;
     readonly name?: string;
-    readonly refs?: readonly PublishedRef[];
 };
 type FrameOptions<D extends ViewType> = FrameData & ViewContextProps<D>;
+type UnionKeys<Value> = Value extends unknown ? keyof Value : never;
+type FrameOutputKeys<Input> = Input extends FrameCallback<infer Output> ? UnionKeys<Output> : keyof Input;
+type BuildFrame<Options> = <const Input extends Options | FrameCallback<Options>>(
+    input: Input & Record<Exclude<FrameOutputKeys<Input>, keyof Options>, never>,
+) => ViewFrame;
 type CreateViewOptions<D extends ViewType> = {
     readonly idPrefix?: [D['multiplicity']] extends ['multiple'] ? string : never;
     readonly id?: never;
 };
-type FrameArguments<D extends ViewType> = D extends { readonly staticText: string } ? [] : [options: FrameOptions<D>];
 export interface ViewHandle<D extends ViewType = ViewType> {
     readonly [viewHandle]: D['staticText'];
-    readonly frame: (...args: FrameArguments<D>) => ViewFrame;
+    readonly frame: D extends { readonly staticText: string } ? () => ViewFrame : BuildFrame<FrameOptions<D>>;
 }
 type Handles<D extends ViewType> = D extends unknown ? ViewHandle<D> : never;
 
@@ -60,16 +63,26 @@ const frames = new WeakMap<object, {
     handle: object;
     type: CapturedViewType;
     idPrefix?: string;
-    output?: FrameData & { readonly context?: JsonObject };
+    output?: FrameData & { readonly context?: JsonObject; readonly refs: readonly AppFrameRef[] };
 }>();
 const asyncFunction = Object.getPrototypeOf(async function () {});
+const noRefs: readonly AppFrameRef[] = Object.freeze([]);
+
+function ignoreNativePromiseRejection(input: unknown): boolean {
+    if (!input || typeof input !== 'object') return false;
+    const ignore = () => {};
+    try {
+        // The Promise brand check does not read a thenable's .then.
+        void Promise.prototype.then.call(input, ignore, ignore);
+        return true;
+    } catch {
+        return false;
+    }
+}
 
 function dense(input: unknown, path: string): readonly unknown[] {
     if (!Array.isArray(input) || Object.getPrototypeOf(input) !== Array.prototype) {
-        if (input && typeof input === 'object') {
-            try { void Promise.prototype.then.call(input, undefined, () => {}); }
-            catch { /* Ignore non-Promises without invoking a thenable. */ }
-        }
+        ignoreNativePromiseRejection(input);
         invalid(path, 'Expected a dense synchronous array');
     }
     const descriptors = Object.getOwnPropertyDescriptors(input);
@@ -100,13 +113,23 @@ export function createView(input: ViewType, options?: unknown): unknown {
             frames.set(frame, { handle, type });
             return frame;
         }
-        const data = dataFields(input, ['body', 'name', 'refs', 'context'], '$.frame');
+        let refs = noRefs;
+        if (typeof input === 'function') {
+            const prototype = Object.getPrototypeOf(input);
+            if (prototype === asyncFunction ||
+                (prototype && Object.getOwnPropertyDescriptor(prototype, Symbol.toStringTag)?.value === 'AsyncFunction'))
+                invalid('$.frame', 'Frame callback must be synchronous');
+            const captured = collectFrameRefs(input as FrameCallback<unknown>);
+            if (ignoreNativePromiseRejection(captured.output))
+                invalid('$.frame', 'Frame callback must be synchronous');
+            input = captured.output;
+            refs = captured.refs;
+        }
+        const data = dataFields(input, ['body', 'name', 'context'], '$.frame');
         if (Object.hasOwn(data, 'context') !== contextual)
             throw new SnapshotDataError('TOOL_BINDING_INVALID', 'View ' + label + '.context',
                 contextual ? 'Supply the instance context object for this ViewType' : 'This ViewType does not accept context');
-        const output = Object.freeze({ ...data, ...(data.refs === undefined ? {} : {
-            refs: Object.freeze(dense(data.refs, '$.frame.refs')),
-        }) }) as FrameData & { context?: JsonObject };
+        const output = Object.freeze({ ...data, refs }) as FrameData & { context?: JsonObject; refs: readonly AppFrameRef[] };
         frames.set(frame, { handle, type, ...prefix, output });
         return frame;
     } });
@@ -161,9 +184,7 @@ export function createApp(config: CreateAppConfig): TUIAppFactory {
                     views.push({ owner: handle, type: name });
                     continue;
                 }
-                const label = idPrefix ?? type.descriptor.id ?? name;
-                const refs = (output.refs ?? []).map((item, index) => readFrameRef(label, item, index));
-                views.push({ owner: handle, type: name, body: output.body, refs,
+                views.push({ owner: handle, type: name, body: output.body, refs: output.refs,
                     ...(idPrefix === undefined ? {} : { idPrefix }),
                     ...(output.name === undefined ? {} : { name: output.name }),
                     // Core validates and freezes this source before calling any predicate or handler.

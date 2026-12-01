@@ -1,4 +1,4 @@
-import { createApp, createView, defineViewType, formatRef, ref, type ToolResult, type ViewHandle } from '@aotui/sdk';
+import { createApp, createView, defineViewType, type ToolResult, type ViewHandle } from '@aotui/sdk';
 import { fileIO, type FileText } from './file-io.mjs';
 import { fileChanged, fileEncoding, fileReadOnly, fileShared, fileUnavailable, textInput, textSchema } from './files.js';
 
@@ -54,10 +54,12 @@ export default createApp({
                     '\nOpen files: ' + ([...state.files.keys()].join(', ') || 'none'),
             }), ...Array.from(state.files, ([name, file]) => {
                 const writable = name !== 'A.txt' || state.aWritable;
-                const content = ref('content', file.text, { scope: writable ? 'public' : 'private', schema: textSchema });
-                return file.view.frame({
-                    name, body: name + '\n' + file.text + '\n' + formatRef('Content', content), refs: [content],
-                    context: { name, version: file.version, writable },
+                return file.view.frame(({ ref }) => {
+                    const content = ref('content', file.text, { scope: writable ? 'public' : 'private', schema: textSchema });
+                    return {
+                        name, body: name + '\n' + file.text + '\n' + content.link('Content'),
+                        context: { name, version: file.version, writable },
+                    };
                 });
             })];
         }

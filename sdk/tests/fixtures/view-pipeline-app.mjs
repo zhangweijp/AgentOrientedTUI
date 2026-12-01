@@ -1,5 +1,5 @@
 import Type from 'typebox';
-import { createApp, createView, defineViewType, refParam, ref } from '@aotui/sdk';
+import { createApp, createView, defineViewType, refParam } from '@aotui/sdk';
 
 const File = Type.Object({ id: Type.String(), text: Type.String() }, { additionalProperties: false });
 
@@ -39,12 +39,14 @@ export default createApp({
             const result = app.publish(() => {
                 const guides = [guide.frame(), note.frame(), status.frame({ body: file ? 'Open' : 'Closed' })];
                 if (!file) return guides;
-                const current = ref('current', { id: 'internal-file', text }, { schema: File, scope: 'protected', refType: 'File' });
-                let length = 3;
-                for (const run of text.matchAll(/`+/g)) length = Math.max(length, run[0].length + 1);
-                const fence = '`'.repeat(length);
-                const body = '\n' + fence + 'text\n' + text + (text.endsWith('\n') ? '' : '\n') + fence + '\n';
-                return [...guides, file.frame({ name: displayName, body, refs: [current], context: { text } })];
+                return [...guides, file.frame(({ ref }) => {
+                    ref('current', { id: 'internal-file', text }, { schema: File, scope: 'protected', refType: 'File' });
+                    let length = 3;
+                    for (const run of text.matchAll(/`+/g)) length = Math.max(length, run[0].length + 1);
+                    const fence = '`'.repeat(length);
+                    const body = '\n' + fence + 'text\n' + text + (text.endsWith('\n') ? '' : '\n') + fence + '\n';
+                    return { name: displayName, body, context: { text } };
+                })];
             });
             if (!result.ok) throw new Error(result.issue.message);
             return { success: true };

@@ -1,5 +1,5 @@
 import Type from 'typebox';
-import { arrayRef, createApp, createView, defineViewType, formatRef, ref, refParam } from '@aotui/sdk';
+import { createApp, createView, defineViewType, refParam } from '@aotui/sdk';
 
 const File = Type.Object({ path: Type.String() });
 const Task = Type.Object({ name: Type.String() });
@@ -58,22 +58,22 @@ export function refPromptApp(refId = 'items') {
       const Editor = defineEditor(value => { actions = [...actions, value]; publish(); },
         () => { entries = [...entries].reverse(); publish(); });
       defineViewTypes([List, Editor]);
-      const list = (() => { const handle = createView(List, { idPrefix: 'files' }); return { handle, frame: () => {
-          const items = arrayRef(refId, entries, refOptions);
-          const first = formatRef('label', items, 0), second = formatRef('other file', items, 1);
+      const list = (() => { const handle = createView(List, { idPrefix: 'files' }); return { handle, frame: () => handle.frame(({ ref }) => {
+          const items = ref(refId, entries, refOptions);
+          const first = items.link('label', 0), second = items.link('other file', 1);
           const rows = ['Open file', 'Open file', '**Status:** ready', 'password', 'Nested file', 'State *ready* now',
-            '*password*', '[Open](#editor) editor', 'Move ``  say ` hi  `` to ' + formatRef('inline ref', items, 0)];
-          return handle.frame({ refs: [items], body: [
+            '*password*', '[Open](#editor) editor', 'Move ``  say ` hi  `` to ' + items.link('inline ref', 0)];
+          return { body: [
             '- test.txt — View editor', '- FileDetail: edit, close', '- **Status:** ready', '- password',
             '- Open ' + first + ' & ``  say ` hi  ``', '    1. password', '    2. *Choose* ' + second,
-            '- ' + formatRef('all files', items), ...rows.map(row => '- ' + row),
+            '- ' + items.link('all files'), ...rows.map(row => '- ' + row),
             '- Inline boundaries', ...rows.map((row, i) => '    ' + (i + 1) + '. ' + row),
-          ].join('\n') + '\n' });
-        } }; })();
-      const tasks = (() => { const handle = createView(List, { idPrefix: 'tasks' }); return { handle, frame: () => {
+          ].join('\n') + '\n' };
+        }) }; })();
+      const tasks = (() => { const handle = createView(List, { idPrefix: 'tasks' }); return { handle, frame: () => handle.frame(({ ref }) => {
           const item = ref('items', { name: 'review task' }, { scope: 'protected', refType: 'Task', schema: Task });
-          return handle.frame({ body: formatRef('review task', item), refs: [item] });
-        } }; })();
+          return { body: item.link('review task') };
+        }) }; })();
       const editor = (() => { const handle = createView(Editor, { idPrefix: 'editor' }); return { handle, frame: () => handle.frame({ body: JSON.stringify(actions), context: { enabled: true } }) }; })();
       const readOnly = (() => { const handle = createView(Editor, { idPrefix: 'read_only' }); return { handle, frame: () => handle.frame({ body: 'Read only', context: { enabled: false } }) }; })();
       function publish() {

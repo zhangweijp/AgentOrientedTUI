@@ -15,14 +15,14 @@ const appId = createAppId('files');
 
 const appCode = `
 import { writeFileSync } from 'node:fs';
-import { createApp, createView, defineViewType, ref } from ${JSON.stringify(authorSdk)};
+import { createApp, createView, defineViewType } from ${JSON.stringify(authorSdk)};
 export default createApp({ app_name: 'files', initialize(app) {
     const context = { version: 1 };
     let refValue = 'first', writes = 0, open = true, fault = '', reads = 0;
     let body = 'File', enabled = true, showRoot = app.launchConfig.initialEmpty !== true;
     if (!showRoot) open = false;
     const bulkSchema = { type: 'object', properties: { values: { type: 'array', items: { type: 'number' } } }, required: ['values'] };
-    const bulk = ref('bulk', { values: Array.from({ length: 6_000 }, (_, index) => index) }, { scope: 'public', schema: bulkSchema });
+    const bulk = { values: Array.from({ length: 6_000 }, (_, index) => index) };
     const Root = defineViewType({ name: 'Root', id: 'root', multiplicity: 'single', tools: {
         vary_context: { description: 'Publish the same data with a new local version.', execute() {
             context.version++;
@@ -97,21 +97,25 @@ export default createApp({ app_name: 'files', initialize(app) {
     });
     function publish() {
         return app.publish(() => {
-            const value = ref('text', refValue, { scope: 'public', schema: { type: 'string' } });
             const data = fault === 'getter' ? getter() : fault === 'private-malformed'
                 ? { PRIVATE_CONTEXT_WORKER_KEY: { PRIVATE_CONTEXT_WORKER_VALUE: undefined } }
                 : fault === 'private-capacity'
                     ? { PRIVATE_CONTEXT_WORKER_KEY: 'PRIVATE_CONTEXT_WORKER_VALUE' + 'x'.repeat(13 * 1024 * 1024) }
                     : context;
-            const refs = fault === 'duplicate' ? [value, value] : [value, bulk];
-            if (fault === 'ref-getter' || fault === 'ref-oversize') {
-                const payload = fault === 'ref-getter' ? getter() : { value: 'x'.repeat(96 * 1024 * 1024 + 1) };
-                refs.push(ref('invalid_payload', payload, { scope: 'public', schema: { type: 'object' } }));
-            }
             const pages = fault === 'tool-product' ? product : fault === 'small-product' ? product.slice(0, 1) : [];
             return [
                 ...(showRoot ? [root.frame({ body: 'stable' })] : []),
-                ...(open ? [file.frame({ body, refs, context: data })] : []),
+                ...(open ? [file.frame(({ ref }) => {
+                    const textOptions = { scope: 'public', schema: { type: 'string' } };
+                    ref('text', refValue, textOptions);
+                    if (fault === 'duplicate') ref('text', refValue, textOptions);
+                    ref('bulk', bulk, { scope: 'public', schema: bulkSchema });
+                    if (fault === 'ref-getter' || fault === 'ref-oversize') {
+                        const payload = fault === 'ref-getter' ? getter() : { value: 'x'.repeat(96 * 1024 * 1024 + 1) };
+                        ref('invalid_payload', payload, { scope: 'public', schema: { type: 'object' } });
+                    }
+                    return { body, context: data };
+                })] : []),
                 ...(guide ? [guide.frame()] : []),
                 ...pages.map(handle => handle.frame({ body: 'small' })),
             ];

@@ -46,15 +46,15 @@
 - 不恢复 `Mutating`、`isMutating`、`effects`、`failureEffects` 或同义框架分类。App 自有业务结果和实际失败事实仍须准确表达。
 - 工具可发现性、当前可用性、Host 执行授权和 App 业务前置条件分别校验；隐藏工具不能代替执行检查。
 
-### Ref 与 ArrayRef
+### Ref
 
-- Ref 表达当前观察中可选择的只读 JSON 值；ArrayRef 支持整数组及其元素。它们是数据引用，不是独立工具类别，也不是永久业务身份。
+- Ref 表达当前观察中可选择的只读 JSON 值。数组值可以按整组或元素选择。永久业务身份由 App 管理。
 - 对已通过 Ref 呈现的业务对象，模型无需再抄写 `plan_id`、`phase_id`、`task_id` 等内部 ID。ID 可以留在 App 状态或 Ref payload 中，由 handler 使用。
 - 页面正文可使用局部标记，例如 `[设计](completed_phases[0])`。调用时提供完整 Ref 地址，带点号的键写成 `["display.name"]`。Native Tool、Console（`run_code`）和 `system-inspect_ref` 统一使用 `"$ref.<app_id>.<view_id>.<ref_id>[...path]"`。`"$HOME"`、`"$100"`、`"$.user.name"`、普通对象 `{"$ref": "#/defs/User"}` 和正文中间的地址按原文接收。完整业务参数或直接数组元素的字面值如果以一个或多个 `$` 紧跟 `ref.` 开头，就在前面再加一个 `$`。字面量 `$ref.x` 发送为 `$$ref.x`，字面量 `$$ref.x` 发送为 `$$$ref.x`。
 - 正文用 `[标签](id)` 或 `[标签](id[index])` 表达选择，App 与页面身份取自原 View 元数据。框架以实际选取及原授予决定访问范围，保留作者正文。
 - 点号路径使用 ASCII 标识符，中文等其他键用 JSON 方括号表示，例如 `["标题"]`。地址和解码后的键须为良构 Unicode。模型侧以字符串和说明呈现地址，Core 统一解析地址、校验可见范围、名义类型与解析后的业务值。[Ref 地址规范](core/REF-ADDRESS.md)
 - 顶层 `view_id` 选择执行页面，Ref 地址选择来源页及其 JSON 路径。`private` 限发布它的 View 实例使用，`protected` 限同一 App 实例使用，`public` 可以跨 App 使用。Runtime 根据本轮来源、声明范围及 Host 对接收挂载的许可判断能否传值。路径选择数据。
-- 普通参数接受字面值或获准路径上的兼容 JSON 值。显式 `refParam` 要求真实的已发布整项或有标签的 ArrayRef 元素。Ref 发布必须声明 Schema 并校验值。本轮可见的 Ref 可查看完整声明结构，只有可见的 `public` Ref 可由 Agent 直接读值。
+- 普通参数接受字面值或获准路径上的兼容 JSON 值。显式 `refParam` 要求真实的已发布整项或通过 `itemType` 声明名义类型的数组元素。Ref 发布必须声明 Schema 并校验值。本轮可见的 Ref 可查看完整声明结构，只有可见的 `public` Ref 可由 Agent 直接读值。
 - Core 从 Turn 的原 Snapshot 按冻结 scope 和消费者授权解析 Ref 并校验业务值。源页或源 App 关闭后，原轮仍可检查获准的 Schema、直接读取获准的 public 值，或按原范围传参。执行端检查接收页的原打开身份与原可调用项，App 检查对象、归属、业务状态和当前权限。
 - Ref 供 Agent 选择只读值。业务更新与重新发布由 App 负责。Agent 自建变量的能力和协议另行设计。
 
@@ -97,7 +97,8 @@
 ### SDK：作者合同
 
 - 从纯 TypeScript 的 `@aotui/sdk` 根入口导入 `createApp`、`createView` 和 `defineViewType`。App 声明稳定的 View 句柄，提交由当前业务状态生成的完整 Markdown、Ref 和工具绑定。给工厂传入 `app_name`，与 `package.json` 的 `aotui.app_name` 一致。`generate-aoapp` 从 `aotui` 读取 App 名及可选的 `whatItIs`、`whenToUse`，从包顶层读取标准的 `version`、`description`、`main` 和 `types`。
-- 在 `initialize(app)` 中一次调用 `app.defineViewTypes(...)`。用纯 Handle 的 `frame` 提供完整当前页面数据，并同步 `app.publish(builder)`。检查 `PublishResult`，以健康首帧作为初始化成功条件。需要改变导航时，App 根据提交结果安装自己的新导航状态。
+- 在 `initialize(app)` 中一次调用 `app.defineViewTypes(...)`。无 Ref 的普通页用 `handle.frame({ body, name? })`，静态页用 `handle.frame()`。有 Ref 的普通页用 `handle.frame(({ ref }) => ...)` 同步构建正文，用 `ref(id, value, options)` 登记当帧的 Ref。`link(label)` 表达整项选择，数组的 `link(label, index)` 在同一回调内表达元素选择。普通页按 ViewType 声明提供 `context`。辅助函数可用 `FrameRef` 类型接收作用域内的 `ref`。
+- 用 `app.publish(builder)` 同步提交完整页面集合。检查 `PublishResult`，以健康首帧作为初始化成功条件。需要改变导航时，App 根据提交结果安装自己的新导航状态。
 - 参数值域使用 JSON。SDK 默认推荐直接声明普通 JSON Schema，其次使用可导出 draft-2020-12 的 Standard JSON Schema v1；现有 TypeBox 作者便利继续支持。新作者示例与 Agent Builder Skill 不新增 TypeBox 专用依赖。Core 按 JSON Schema 2020-12 的受支持子集校验。Tool 参数根是对象，具名业务字段中的 `{}` 或 `Type.Unknown()` 接受有界 JSON。Ref 值 Schema 和 `refParam` 值结构需要有明确的根形状，并校验实际值。Standard JSON Schema 可在完整 Tool 输入根、Ref 值和 `refParam` 值 Schema 处导出。作为普通子属性时先显式导出 JSON Schema。Provider 能否表达这一声明由 Host 选定的模式与适配器决定。Core 执行实际导出的约束，第三方回调中未导出的业务检查由 App 执行。
 - 当前公共 Schema 不支持 `pattern` 关键字；声明期给出明确诊断。App 普通业务参数可以名为 `pattern`，业务格式验证仍归 App，不因同名而禁用。
 - 需要中途交互或取消的长耗时任务由 App 启动后台工作、提交真实运行状态并尽快返回启动收据，后续更新 View，必要时调用 `requestAttention()`，用普通 Tool 提供取消。不要让整个长任务占据 `execute()` 导致同 App 取消工具 Busy；启动、完成及取消请求、实际终止分别据实表达，后台任务及关闭清理由 App 负责。不设固定 handler 时长，也不新增框架任务系统。
@@ -132,6 +133,18 @@
 - 按实际资源所有权判断能力和释放状态。页面从预览中消失不证明底层进程或在途调用已经释放。
 
 ## 开发、清理与验证
+
+### 架构变更的长期价值评审
+
+每次核心设计、公共 API、协议或 Breaking Change 的评审，至少以未来十年为尺度，先回答五个问题：
+
+1. **职责**：这是 AOTUI 自身的责任，还是 App、Host、适配器或执行环境的责任？
+2. **共性**：是否存在多个应用或集成者的真实共同需求，而非单个场景或假设中的未来需求？
+3. **长期价值**：不改会造成什么长期架构、生态、可靠性或维护损害？改动的长期收益是否大于迁移与维护成本？
+4. **最小模型**：能否保持现状、删除概念、收敛合同或复用现有原语来解决？若必须新增机制，说明为什么已有机制不能表达。
+5. **证据**：有哪些可复现的场景、反例和可比验证能够证明收益，并证明必要的身份、来源、授权、一致性、执行事实与资源所有权保证未被削弱？
+
+评审需区分已确认的问题、待验证风险和候选方案，对比保持现状与最小改动方案；不能只凭代码行数、局部便利或假设的扩展性立项。降低一侧的复杂度不能以把必要责任转嫁给另一侧为代价。未证明长期收益的改动不进入必需内核路径；保留现状也是有效结论。评审结论经确认后再更新对应的现行合同。
 
 ### 做减法，保持实际合同
 

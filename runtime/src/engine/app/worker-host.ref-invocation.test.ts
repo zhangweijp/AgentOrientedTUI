@@ -14,7 +14,7 @@ const publicValue = { label: 'public value', type: 'File', literal };
 
 const appSource = `
 import { appendFileSync } from 'node:fs';
-import { createApp, createView, defineViewType, ref, refParam, arrayRef } from ${JSON.stringify(authorSdk)};
+import { createApp, createView, defineViewType, refParam } from ${JSON.stringify(authorSdk)};
 export default createApp({ app_name: 'reference_fixture', initialize(app) {
     const objectSchema = { type: 'object', properties: {}, additionalProperties: true };
     const fileSchema = { type: 'object', properties: {
@@ -52,19 +52,19 @@ export default createApp({ app_name: 'reference_fixture', initialize(app) {
     app.defineViewTypes([detail]);
     const owner = createView(detail, { idPrefix: 'owner' });
     const sibling = createView(detail, { idPrefix: 'sibling' });
-    const refs = [
-        ref('public', publicValue, { scope: 'public', refType: 'File', schema: fileSchema }),
-        ref('private', { label: 'private value', type: 'File', literal }, { scope: 'private', refType: 'File', schema: fileSchema }),
-        ref('protected', { label: 'protected value', type: 'File', literal }, { scope: 'protected', refType: 'File', schema: fileSchema }),
-        ref('wrongNominal', publicValue, { scope: 'public', refType: 'Data', schema: fileSchema }),
-        ref('excluded', publicValue, { scope: 'public', refType: 'File', schema: fileSchema }),
-        ref('unselected', publicValue, { scope: 'public', refType: 'File', schema: fileSchema }),
-        arrayRef('files', [publicValue], { scope: 'public', refType: 'Folder', itemType: 'File',
-            schema: { type: 'array', items: fileSchema } }),
-        ref('largeText', 'r'.repeat(500 * 1024), { scope: 'public', schema: { type: 'string' } }),
-    ];
     const first = app.publish(() => [
-        owner.frame({ name: 'owner', body: 'Owner', context: { target: 'owner' }, refs }),
+        owner.frame(({ ref }) => {
+            ref('public', publicValue, { scope: 'public', refType: 'File', schema: fileSchema });
+            ref('private', { label: 'private value', type: 'File', literal }, { scope: 'private', refType: 'File', schema: fileSchema });
+            ref('protected', { label: 'protected value', type: 'File', literal }, { scope: 'protected', refType: 'File', schema: fileSchema });
+            ref('wrongNominal', publicValue, { scope: 'public', refType: 'Data', schema: fileSchema });
+            ref('excluded', publicValue, { scope: 'public', refType: 'File', schema: fileSchema });
+            ref('unselected', publicValue, { scope: 'public', refType: 'File', schema: fileSchema });
+            ref('files', [publicValue], { scope: 'public', refType: 'Folder', itemType: 'File',
+                schema: { type: 'array', items: fileSchema } });
+            ref('largeText', 'r'.repeat(500 * 1024), { scope: 'public', schema: { type: 'string' } });
+            return { name: 'owner', body: 'Owner', context: { target: 'owner' } };
+        }),
         sibling.frame({ name: 'sibling', body: 'Sibling', context: { target: 'sibling' } }),
     ]);
     if (!first.ok) throw new Error(first.issue.message);

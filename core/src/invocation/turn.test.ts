@@ -5,7 +5,7 @@ import { isAppId, type JsonObject, type StoredSnapshot } from '../snapshot/types
 import { createViewOwnedTools } from '../tool/view-owned-tools.js';
 import { createAppInteraction } from './app-interaction.js';
 import type { AppInteractionPolicy, AppObservation, InstanceInteraction, InvocationContext, RetainedExecution, Turn, TurnSelection } from './app-interaction-types.js';
-import { projectCompleteViews } from './snapshot-selection.js';
+import { allSnapshotGrants } from '../../tests/fixtures/all-snapshot-grants.js';
 import { createTurnCoordinator, getTurnObservations } from './request-sources.js';
 
 const definition = { name: 'read', description: 'Read the selected value',
@@ -48,7 +48,7 @@ function fixture(appId: string, options: { multiple?: boolean; instanceId?: stri
         execute?: (context: InvocationContext) => Promise<void>;
         release?: () => void;
         exposeTools: boolean;
-    } = { project: projectCompleteViews, authorize: () => true, exposeTools: true };
+    } = { project: allSnapshotGrants, authorize: () => true, exposeTools: true };
     const store = {
         ...core.store,
         readAppIdentity(id: string) { control.readIdentity?.(); return core.store.readAppIdentity(id); },
@@ -155,7 +155,7 @@ describe('Original Turn ownership', () => {
             projectSignal = context.signal;
             entered.open();
             await resume.ready;
-            return projectCompleteViews(context);
+            return allSnapshotGrants(context);
         };
         try {
             const old = turns.beginTurn();
@@ -275,7 +275,7 @@ describe('Original Turn ownership', () => {
         const project = vi.fn(async (context: Parameters<AppInteractionPolicy['project']>[0]) => {
             entered.open();
             await resume.ready;
-            return projectCompleteViews(context);
+            return allSnapshotGrants(context);
         });
         try {
             const active = turns.beginTurn();
@@ -322,7 +322,7 @@ describe('Original Turn ownership', () => {
         const pending: ReturnType<Turn['observe']>[] = [];
         const waits = vi.fn(async (context: Parameters<AppInteractionPolicy['project']>[0]) => {
             await resume.ready;
-            return projectCompleteViews(context);
+            return allSnapshotGrants(context);
         });
         try {
             a.control.project = waits;
@@ -344,7 +344,7 @@ describe('Original Turn ownership', () => {
             expect((await Promise.all(pending)).every(result => result.status === 'rejected' && result.issue.code === 'TURN_NOT_ACTIVE')).toBe(true);
             expect(a.instance.inspect().activeProjects).toBe(0);
             expect(a.holds()).toBe(0);
-            a.control.project = projectCompleteViews;
+            a.control.project = allSnapshotGrants;
             const recovered = turns.beginTurn();
             const [observation] = await observe(recovered, a.instance);
             adopt(recovered, full(observation));
@@ -492,8 +492,8 @@ describe('Original Turn ownership', () => {
         const turns = createTurnCoordinator(), a = fixture('a'), b = fixture('b');
         const gateA = gate(), gateB = gate();
         try {
-            a.control.project = async context => { await gateA.ready; return projectCompleteViews(context); };
-            b.control.project = async context => { await gateB.ready; return projectCompleteViews(context); };
+            a.control.project = async context => { await gateA.ready; return allSnapshotGrants(context); };
+            b.control.project = async context => { await gateB.ready; return allSnapshotGrants(context); };
             a.control.release = () => { throw Error('late release'); };
             const obsolete = turns.beginTurn();
             const pending = obsolete.observe([a.instance, b.instance]);
@@ -520,7 +520,7 @@ describe('Original Turn ownership', () => {
                 expect(context.signal.aborted).toBe(true);
                 expect(context.source.views[0]?.body).toBe('a');
                 if (outcome === 'throw') throw Error('Grant failed late');
-                return projectCompleteViews(context);
+                return allSnapshotGrants(context);
             };
             const turn = turns.beginTurn();
             const observed = turn.observe([a.instance]);
@@ -571,7 +571,7 @@ describe('Frozen routes and retained data', () => {
         const turns = createTurnCoordinator(), a = fixture('a');
         try {
             a.control.exposeTools = false;
-            a.control.project = context => ({ ...projectCompleteViews(context), refs: [{ viewId: 'File', refId: 'public' }] });
+            a.control.project = context => ({ ...allSnapshotGrants(context), refs: [{ viewId: 'File', refId: 'public' }] });
             const turn = turns.beginTurn();
             const [snapshot] = await observe(turn, a.instance);
             const toolId = JSON.stringify(['a', 'File', 'read']);
@@ -589,7 +589,7 @@ describe('Frozen routes and retained data', () => {
         const turns = createTurnCoordinator(), a = fixture('a'), b = fixture('b');
         try {
             const upper = { ...b.identity, viewId: 'File', viewInstanceId: b.registry.getView('File')!.viewInstanceId };
-            a.control.project = context => ({ ...projectCompleteViews(context),
+            a.control.project = context => ({ ...allSnapshotGrants(context),
                 refs: [{ viewId: 'File', refId: 'public', consumers: [upper] }] });
             const turn = turns.beginTurn();
             const [first, bs] = await observe(turn, a.instance, b.instance);
@@ -672,7 +672,7 @@ describe('Frozen routes and retained data', () => {
             if (dataBefore.status !== 'ready') throw Error('Expected original data');
             const projected: Parameters<AppInteractionPolicy['project']>[0]['source'][] = [];
             const authorized: string[] = [];
-            a.control.project = context => { projected.push(context.source); return projectCompleteViews(context); };
+            a.control.project = context => { projected.push(context.source); return allSnapshotGrants(context); };
             a.control.authorize = context => { authorized.push(context.source.snapshotId); return true; };
             const first = turns.beginTurn();
             const [old] = await observe(first, a.instance);

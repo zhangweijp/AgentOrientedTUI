@@ -2,7 +2,7 @@ import { appendFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { threadId } from 'node:worker_threads';
 import Type from 'typebox';
-import { arrayRef, createApp, createView, defineViewType, ref, type ToolResult } from '@aotui/sdk';
+import { createApp, createView, defineViewType, type ToolResult } from '@aotui/sdk';
 
 const Contact = Type.Object({ email: Type.String(), 'display.name': Type.String() }, { additionalProperties: false });
 const People = Type.Array(Contact);
@@ -42,15 +42,18 @@ export default createApp({
             const result = app.publish(() => {
                 const teamPage = team.frame({ body: '# Team notes' });
                 if (!opened) return [teamPage];
-                return [list.frame({ body: '# Contacts\nDirectory version ' + directory.revision, refs: directory.withdrawn ? [] : [
-                    arrayRef('people', directory.people, { scope: 'public', itemType: 'Contact', schema: People }),
-                    ref('secret', 'only-on-list', { scope: 'private', schema: Text }),
-                    ref('team', 'inside-contacts', { scope: 'protected', schema: Text }),
-                    arrayRef('empty', [], { scope: 'protected', itemType: 'Contact', schema: People }),
-                    ref('score', directory.score ?? 7, { scope: directory.privateScore ? 'private' : 'public', schema: Type.Integer() }),
-                    ...(directory.emails ? [arrayRef('emails', directory.emails, { scope: 'public', schema: Type.Array(Text) })] : []),
-                    ...(directory.numbers ? [arrayRef('numbers', directory.numbers, { scope: 'public', schema: Type.Array(Type.Integer()) })] : []),
-                ] }), teamPage];
+                return [list.frame(({ ref }) => {
+                    if (!directory.withdrawn) {
+                        ref('people', directory.people, { scope: 'public', itemType: 'Contact', schema: People });
+                        ref('secret', 'only-on-list', { scope: 'private', schema: Text });
+                        ref('team', 'inside-contacts', { scope: 'protected', schema: Text });
+                        ref('empty', [], { scope: 'protected', itemType: 'Contact', schema: People });
+                        ref('score', directory.score ?? 7, { scope: directory.privateScore ? 'private' : 'public', schema: Type.Integer() });
+                        if (directory.emails) ref('emails', directory.emails, { scope: 'public', schema: Type.Array(Text) });
+                        if (directory.numbers) ref('numbers', directory.numbers, { scope: 'public', schema: Type.Array(Type.Integer()) });
+                    }
+                    return { body: '# Contacts\nDirectory version ' + directory.revision };
+                }), teamPage];
             });
             if (!result.ok) throw new Error(result.issue.message);
         }

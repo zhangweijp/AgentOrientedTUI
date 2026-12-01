@@ -9,14 +9,14 @@ function fixture() {
     const apps = [
         { installationId: 'workspace', appId: 'app_0', instanceId: 'app_0-run', name: 'system_ide', status: 'running' },
         { installationId: 'shell', appId: 'app_1', instanceId: 'app_1-run', name: 'terminal', status: 'running' },
-        { installationId: 'browser', name: 'lite_browser', status: 'registered' },
+        { installationId: 'planning', name: 'planning_app', status: 'registered' },
     ];
     const view = (id: string, name: string, body: string) => ({ id, viewInstanceId: id + '-instance', type: name, name,
         ...(id === 'root' ? { static: true } : {}), body });
     const views = new Map([
         ['app_0', [view('root', 'Root', 'IDE instructions'), view('workspace', 'Workspace', 'Workspace folders')]],
         ['app_1', [view('root', 'Root', 'Terminal instructions'), view('term_console', 'TerminalConsole', 'Terminal sessions')]],
-        ['app_2', [view('root', 'Root', 'Browser instructions')]],
+        ['app_2', [view('root', 'Root', 'Planning instructions')]],
     ]);
     const clients: any[] = [];
     const forbidden = vi.fn(() => { throw new Error('PREVIEW_MUST_NOT_ADOPT_OR_INVOKE'); });
@@ -47,8 +47,8 @@ describe('Semantic Desktop preview → GUI', () => {
     it('groups read-only previews into the GUI application contract without observations', async () => {
         const f = fixture(), { applications, diagnostics } = await f.preview();
         expect(diagnostics).toEqual([]);
-        expect(applications.map(app => app.installationId)).toEqual(['workspace', 'shell', 'browser']);
-        expect(applications.map(app => app.name)).toEqual(['system_ide', 'terminal', 'lite_browser']);
+        expect(applications.map(app => app.installationId)).toEqual(['workspace', 'shell', 'planning']);
+        expect(applications.map(app => app.name)).toEqual(['system_ide', 'terminal', 'planning_app']);
         expect(applications.map(app => app.views.map(view => view.id))).toEqual([['root', 'workspace'], ['root', 'term_console'], []]);
         expect(applications[0].views[0].content).toBe('IDE instructions');
         expect(applications[1].views[0].content).toBe('Terminal instructions');
@@ -87,15 +87,15 @@ describe('Semantic Desktop preview → GUI', () => {
     });
     it('distinguishes all four owner states and reads views only while running', async () => {
         const f = fixture(), ui = render(<TuiDesktopViewer preview={await f.preview()} />);
-        fireEvent.click(screen.getByRole('button', { name: 'lite_browser' }));
+        fireEvent.click(screen.getByRole('button', { name: 'planning_app' }));
         expect(screen.getByText('REGISTERED')).toBeInTheDocument(); expect(screen.queryByText('RUNNING')).toBeNull();
         Object.assign(f.apps[2], { appId: 'app_2', instanceId: 'app_2-run', status: 'starting' });
         ui.rerender(<TuiDesktopViewer preview={await f.preview()} />);
-        expect(screen.getByText('STARTING')).toBeInTheDocument(); expect(screen.queryByText('Browser instructions')).toBeNull();
+        expect(screen.getByText('STARTING')).toBeInTheDocument(); expect(screen.queryByText('Planning instructions')).toBeNull();
         f.apps[2].status = 'running'; ui.rerender(<TuiDesktopViewer preview={await f.preview()} />);
-        expect(screen.getByText('Browser instructions')).toBeInTheDocument(); expect(screen.getByText('RUNNING')).toBeInTheDocument();
+        expect(screen.getByText('Planning instructions')).toBeInTheDocument(); expect(screen.getByText('RUNNING')).toBeInTheDocument();
         f.apps[2].status = 'closing'; ui.rerender(<TuiDesktopViewer preview={await f.preview()} />);
-        expect(screen.getByText('CLOSING')).toBeInTheDocument(); expect(screen.queryByText('Browser instructions')).toBeNull();
+        expect(screen.getByText('CLOSING')).toBeInTheDocument(); expect(screen.queryByText('Planning instructions')).toBeNull();
         expect(f.desktop.getRunningApp.mock.calls.filter(([id]) => id === 'app_2')).toEqual([['app_2', 'app_2-run']]);
     });
     it('keeps an installed app discoverable when it has no Views', async () => {

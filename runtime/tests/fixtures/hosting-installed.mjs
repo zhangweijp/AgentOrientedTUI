@@ -1,16 +1,13 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { devNull, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
-import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { createRuntime, readAppManifest } from '@aotui/runtime';
 
 const [repository, evidence] = process.argv.slice(2);
 assert.ok(repository && evidence);
-const exec = promisify(execFile);
 const runtimeDirectory = resolve(dirname(fileURLToPath(import.meta.resolve('@aotui/runtime'))), '..');
 const root = await realpath(await mkdtemp(join(tmpdir(), 'aotui-hosted-apps-')));
 const runtime = createRuntime({ worker: { timeoutMs: 8_000, maxWorkers: 2 } });
@@ -166,40 +163,15 @@ try {
         return 'plan saved';
     });
 
-    await exec('sqlite3', ['-batch', '-bail', '-init', devNull, join(root, 'work.sqlite'),
-        await readFile(join(repository, 'demo-apps/sqlite-work-items/work-items.sql'), 'utf8')]);
-    await demo('sqlite-work-items', { databasePath: join(root, 'work.sqlite') }, async app => {
-        let plan = await adopt(app);
-        const items = plan.snapshot.refs.find(ref => ref.refId === 'items');
-        assert.equal(items.itemType, 'WorkItem');
-        success(await plan.turn.invoke(plan.request('open_item', { item: '$ref.' + app.appId + '.items.items[0]' })));
-        plan = await adopt(app);
-        success(await plan.turn.invoke(plan.request('set_status', { item: '$ref.' + app.appId + '.detail.current', status: 'done' })));
-        const { stdout } = await exec('sqlite3', ['-batch', '-bail', '-init', devNull, join(root, 'work.sqlite'),
-            'SELECT status || \'@\' || revision FROM work_items WHERE id=101;']);
-        assert.equal(stdout.trim(), 'done@1');
-        return stdout.trim();
-    });
-
     await demo('terminal-app', { projectPath: ideRoot }, async app => {
         const plan = await adopt(app);
         success(await plan.turn.invoke(plan.request('new_terminal_and_send_command', { command: "printf 'aotui-stage-4\\n'" })));
         const output = await inspect(app, snapshot => snapshot.views.some(view => view.type === 'Terminal' && view.body.includes('aotui-stage-4')));
-        assert.ok(output.views.find(view => view.type === 'Terminal')?.canClose);
+        assert.ok(output.snapshot.views.find(view => view.type === 'Terminal')?.canClose);
         assert.deepEqual(output.turn.release(), []);
         return 'real command output';
     });
 
-    await demo('lite-browser-app', {}, async app => {
-        const plan = await adopt(app);
-        const result = await plan.turn.invoke(plan.request('fetch_url', { url: 'about:blank' }));
-        assert.equal(result.status, 'completed', JSON.stringify(result));
-        assert.equal(result.result.success, false);
-        assert.equal(result.result.error.code, 'FETCH_FAILED');
-        const contents = await inspect(app, snapshot => snapshot.views.some(view => view.type === 'Page' && /http/.test(view.body)));
-        assert.deepEqual(contents.turn.release(), []);
-        return 'business error in receipt and Page';
-    });
     facts.passed = true;
 } finally {
     const close = await runtime.beginClose().completion;

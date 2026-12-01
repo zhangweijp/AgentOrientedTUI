@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
 const [consumerPath, evidencePath, filter] = process.argv.slice(2);
-assert.ok(consumerPath && evidencePath, 'Usage: verify-v3-provider-modes.mjs <installed consumer> <new evidence directory> [case filter]');
+assert.ok(consumerPath && evidencePath, 'Usage: verify-provider-modes.mjs <installed consumer> <new evidence directory> [case filter]');
 const consumer = resolve(consumerPath), evidence = resolve(evidencePath);
 await mkdir(evidence);
 const stage = await mkdtemp(join(consumer, '.provider-modes-'));

@@ -128,11 +128,16 @@ if (!host) {
       });
       definedViewType = Board.tools.pick.inputSchema.properties.item['x-aotui-ref-kind'] === 'WorkItem' &&
         !Object.hasOwn(Board.tools.pick.inputSchema.properties.item, 'type');
+      const page = actual.createView(Board);
+      const rejectedFrame = { code: 'SNAPSHOT_INVALID', path: '$.frame' };
+      assert.throws(() => page.frame({ body: 'Record', refs: [] }), rejectedFrame);
+      assert.throws(() => page.frame(() => ({ body: 'Record', refs: [] })), rejectedFrame);
       const factory = actual.createApp({ app_name: 'consumer_check', initialize(app) { app.defineViewTypes([Board]); } });
       builtApp = typeof factory?.app_name === 'string' && typeof factory.initialize === 'function';
     }
+    const retiredRefExports = ['ref', 'arrayRef', 'formatRef'].filter(name => Object.hasOwn(actual, name));
     console.log(JSON.stringify({ loaded, loadedFiles, definedViewType, builtApp, core: actual.coreFixtureFacts, factory: typeof actual.createApp,
-      componentFactory: typeof actual.createTUIApp }));`;
+      componentFactory: typeof actual.createTUIApp, retiredRefExports }));`;
   const specifier = profile === 'core' ? pathToFileURL(path.join(output, 'core-out/public-core.js')).href
     : '@aotui/sdk';
   facts.load = lastJson(await checked(`${profile}-load`, ['--input-type=module', '--eval', guardedLoad, specifier]));
@@ -151,6 +156,7 @@ if (!host) {
     assert.equal(facts.load.builtApp, true);
     assert.equal(facts.load.factory, 'function');
     assert.equal(facts.load.componentFactory, 'undefined');
+    assert.deepEqual(facts.load.retiredRefExports, []);
     await fs.copyFile(new URL('../../type-tests/canonical-declarations.ts', import.meta.url), path.join(output, 'canonical-declarations.ts'));
     await compile(`${profile}-canonical-declarations`, {
       lib: ['ES2022', 'DOM'], types: [], declaration: true, emitDeclarationOnly: true, outDir: './canonical-out',

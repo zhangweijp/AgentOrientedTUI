@@ -15,9 +15,8 @@ describe('searchCatalog', () => {
     });
 
     it('matches by keyword and description', () => {
-        const results = searchCatalog('crawl');
-        expect(results.map(entry => entry.id)).toEqual(['system-lite-browser']);
-        expect(searchCatalog('token')).toEqual([]);
+        expect(searchCatalog('todo').map(entry => entry.id)).toEqual(['system-planning']);
+        expect(searchCatalog('long-running tasks').map(entry => entry.id)).toEqual(['system-planning']);
     });
 
     it('returns empty array when no match', () => {

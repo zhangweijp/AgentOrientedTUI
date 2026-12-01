@@ -30,7 +30,7 @@
     "test:native-lsp": "node tests/native-lsp.e2e.mjs"
   },
   "dependencies": {
-    "@aotui/sdk": "0.9.0",
+    "@aotui/sdk": "0.10.0",
     "glob": "^10.3.10",
     "typebox": "1.4.3",
     "vscode-jsonrpc": "^8.2.1",
