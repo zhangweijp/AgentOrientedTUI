@@ -198,11 +198,11 @@ cat file.txt
 
 ### 3. Tool
 
-Agent 根据本轮 `Tools` 里 `wechat-open_chat` 的参数说明，选择联系人并打开对话。联系人列表是单实例 ViewType，传入业务参数即可。
+Agent 根据本轮 `Tools` 里 `wechat-ContactList-open_chat` 的参数说明，选择联系人并打开对话。联系人列表是单实例 ViewType，传入业务参数即可。
 
 ```json
 {
-  "tool": "wechat-open_chat",
+  "tool": "wechat-ContactList-open_chat",
   "arguments": {
     "contact": "$ref.wechat.contacts.contacts[2]"
   }
