@@ -42,12 +42,12 @@ export function previewCommittedApp(store: SnapshotStore, appId: string, instanc
 
 export interface SnapshotReservation { readonly reservation: true }
 
-type Sampled = Readonly<{ status: 'sampled'; hold: SnapshotHold }> & RetainedExecution;
+type Sampled = Readonly<{ status: 'sampled'; hold: SnapshotHold; execution: ExecutionResolver }>;
 type CaptureExecution = (snapshot: StoredSnapshot, sourceEpoch: number) => RetainedExecution;
 interface RetainedSample {
     readonly hold: SnapshotHold;
     readonly execution: ExecutionResolver;
-    readonly retention: RetainedExecution;
+    readonly retention?: RetainedExecution;
 }
 
 export interface SnapshotOwner {
@@ -88,7 +88,7 @@ export function createSnapshotOperations(store: SnapshotStore & AppIdentityReade
         let held: RetainedSample | Pick<RetainedSample, 'hold'> | undefined = sample;
         function available(): RetainedSample | undefined {
             const record = held;
-            if (record && 'retention' in record && !closed && isActive() &&
+            if (record && 'execution' in record && !closed && isActive() &&
                 isSnapshotSourceActive(record.hold.snapshot) === true && held === record) return record;
         }
         const owner: SnapshotOwner = {
@@ -107,9 +107,11 @@ export function createSnapshotOperations(store: SnapshotStore & AppIdentityReade
                     releases.push(() => hold.release());
                     if (hold.snapshot !== original.hold.snapshot || available() !== original)
                         snapshotFailure(unavailable.code, unavailable.message);
-                    const releaseExecution = original.retention.retainExecution();
-                    if (typeof releaseExecution !== 'function') snapshotFailure(unavailable.code, unavailable.message);
-                    releases.push(releaseExecution);
+                    if (original.retention) {
+                        const releaseExecution = original.retention.retainExecution();
+                        if (typeof releaseExecution !== 'function') snapshotFailure(unavailable.code, unavailable.message);
+                        releases.push(releaseExecution);
+                    }
                     if (available() !== original) snapshotFailure(unavailable.code, unavailable.message);
                     let released = false;
                     return () => {
@@ -125,10 +127,10 @@ export function createSnapshotOperations(store: SnapshotStore & AppIdentityReade
                 }
             },
             detachExecution() {
-                if (!held || !('retention' in held)) return;
+                if (!held || !('execution' in held)) return;
                 const { hold, retention } = held;
                 held = { hold };
-                return () => collectCleanup([() => retention.release()]);
+                return retention && (() => collectCleanup([() => retention.release()]));
             },
             detach() {
                 const record = held;
@@ -136,7 +138,7 @@ export function createSnapshotOperations(store: SnapshotStore & AppIdentityReade
                 owners.delete(owner);
                 if (!record) return;
                 const releases = [() => record.hold.release()];
-                if ('retention' in record) releases.push(() => record.retention.release());
+                if ('execution' in record && record.retention) releases.push(() => record.retention!.release());
                 return () => collectCleanup(releases);
             },
             release: () => owner.detach()?.() ?? noCleanupIssues,
@@ -151,12 +153,9 @@ export function createSnapshotOperations(store: SnapshotStore & AppIdentityReade
             const sample = typeof input === 'function' ? undefined : input;
             const suppliedHold = sample?.hold;
             let hold = suppliedHold;
-            let retention: RetainedExecution | undefined = sample;
+            let retention: RetainedExecution | undefined;
             const releases: (() => void)[] = [];
             if (suppliedHold) releases.push(() => suppliedHold.release());
-            if (sample) {
-                releases.push(() => sample.release());
-            }
             try {
                 if (!isLive()) snapshotFailure('APP_STOPPED', 'The App cannot provide a new sample.');
                 let epoch: number | undefined;
@@ -188,9 +187,9 @@ export function createSnapshotOperations(store: SnapshotStore & AppIdentityReade
                     retention = captured;
                     if (captured) releases.push(() => captured.release());
                 }
-                const execution = retention?.execution;
+                const execution = sample?.execution ?? retention?.execution;
                 if (!execution || typeof execution.resolve !== 'function' ||
-                    typeof retention?.retainExecution !== 'function' || typeof retention.release !== 'function')
+                    (retention && (typeof retention.retainExecution !== 'function' || typeof retention.release !== 'function')))
                     snapshotFailure('SNAPSHOT_UNAVAILABLE', 'The execution binding for this sample is unavailable.');
                 if (closed || !isActive() || isSnapshotSourceActive(source) !== true)
                     snapshotFailure('APP_STOPPED', 'The App stopped while obtaining the sample.');
@@ -204,7 +203,7 @@ export function createSnapshotOperations(store: SnapshotStore & AppIdentityReade
                 const projectSource: Parameters<AppInteractionPolicy['project']>[0]['source'] = Object.freeze({
                     id, appId: source.appId, instanceId, views: source.views, refs: source.refs, tools: source.tools,
                 });
-                reservations.set(reservation, own(id, { hold, execution, retention }));
+                reservations.set(reservation, own(id, { hold, execution, ...(retention === undefined ? {} : { retention }) }));
                 return Object.freeze({ status: 'reserved' as const, reservation, source: projectSource });
             } catch (error) { return rejected(error, collectCleanup(releases)); }
         },

@@ -77,7 +77,7 @@ const config: CreateAppConfig = {
 export const factory: TUIAppFactory = createApp(config);
 const managed: CoreFactory = factory;
 const lifecycleProtocol: 'app-lifecycle-v4' = factory.appLifecycleSupport;
-const authoringProtocol: 'view-type-tools-v10' = factory.toolAuthoringProtocol;
+const authoringProtocol: 'view-type-tools-v11' = factory.toolAuthoringProtocol;
 void [managed, lifecycleProtocol, authoringProtocol];
 
 const RecordSchema = Type.Object({ id: Type.String(), labels: Type.Array(Type.String()) });

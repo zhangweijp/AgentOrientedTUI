@@ -3,7 +3,7 @@ import { SNAPSHOT_SCHEMA_VERSION } from '../snapshot/types.js';
 import { canonicalJson, compileToolParameters, utf8Size, type AppSnapshot, type JsonObject } from '../index.js';
 import { createAppInteraction, createSnapshotCore, createTurnCoordinator, prepareViewTypeParameters } from '../host.js';
 import { createViewOwnedTools } from '../producer.js';
-import { refKey, RESOLVED_TOOL_ARGUMENT_LIMITS as ARGS } from '../snapshot/snapshot-support.js';
+import { refKey } from '../snapshot/snapshot-support.js';
 import { refSelectionKey } from './snapshot-value-arguments.js';
 import { prepareMountedFrame } from './view-owned-tools.js';
 
@@ -29,11 +29,13 @@ function fixture(fields: Record<string, any> = { a: ref(), b: ref() }, required 
     const core = createSnapshotCore({ appId: 'app', instanceId: 'run' }), registry = createViewOwnedTools('app', 'run');
     cleanup.push(() => { registry.dispose(); core.lifecycle.dispose(); });
     const entries: any[] = [], dispatches: any[] = [];
-    registry.defineViewTypes([{ name: "NoteView", multiplicity: 'multiple', tools: [{ name:'inspect', description:'Inspect refs', inputSchema:schema }] }]);
-    const plan=prepareMountedFrame(registry, [{idPrefix: 'aa',type:'NoteView',owner:{},bindings:[{name:'inspect',enabled:()=>true,execute:args=>{
-        frozen(args); entries.push(args);
-        return {success:true,data:{message:'Recorded.'}};
-    }}]}]);
+    registry.defineViewTypes([{ name: 'NoteView', multiplicity: 'multiple', contextual: false, tools: [{
+        name: 'inspect', description: 'Inspect refs', inputSchema: schema, execute(args) {
+            frozen(args); entries.push(args);
+            return { success: true, data: { message: 'Recorded.' } };
+        },
+    }] }]);
+    const plan = prepareMountedFrame(registry, [{ idPrefix: 'aa', type: 'NoteView', owner: {} }]);
     plan.accept();
     const [view] = plan.instances, [tool] = plan.tools;
     const receiver = {viewId:view.viewId,viewInstanceId:view.viewInstanceId};
@@ -58,11 +60,10 @@ function fixture(fields: Record<string, any> = { a: ref(), b: ref() }, required 
             toolIds: Object.keys(source.tools), closeViewIds: [] }),
         authorize: () => true, canReadReceipt: () => true,
     }, execution: { retain() {
-        const held = registry.retainExecution();
-        return { retainExecution: held.retainExecution, release: held.release, execution: {
+        return { retainExecution: () => () => {}, release() {}, execution: {
             resolve: source => source.kind === 'tool' ? { execute: context => {
                 dispatches.push(context);
-                return held.invokeTypeTool(source.tool, source.receiver, context.effectiveInput);
+                return registry.invokeTypeTool(source.tool, source.receiver, context.effectiveInput);
             } } : null,
         } };
     } } });
@@ -70,7 +71,7 @@ function fixture(fields: Record<string, any> = { a: ref(), b: ref() }, required 
         turns.close();
         client.close(); await client.whenClosed(); registry.dispose(); core.lifecycle.dispose();
         expect(client.inspect()).toMatchObject({ closed: true });
-        expect(registry.inspect()).toMatchObject({ state: 'disposed', views: 0, bindings: 0 });
+        expect(registry.inspect()).toMatchObject({ state: 'disposed', views: 0 });
         expect(core.store.inspect().activeHolds).toBe(0);
     });
     const sources = new Map([['app', { snapshot: original, snapshotId: 'argument-fixture-sample',
@@ -228,54 +229,27 @@ function measure(value: any) {
     }; walk(value, 0); return { nodes, depth, canonical: utf8Size(canonicalJson(value)) };
 }
 function nested(n: number): any { let x = {}; while (n--) x = { next: x }; return x; }
-function escapeBytes(n: number) { return '\0'.repeat(Math.floor(n / 6)) + 'x'.repeat(n % 6); }
 function budgetResult(f: ReturnType<typeof fixture>, args: any, over: boolean) {
     const p = f.prepare(args);
     if (over) expect(p).toMatchObject({ status: 'rejected', issue: { code: 'REF_ARGUMENT_BUDGET_EXCEEDED' } });
     else expect(p.status, JSON.stringify(p)).toBe('prepared');
     expect(f.core.store.inspect().activeHolds).toBe(0);
 }
-describe('multi/optional: complete arguments and envelope retain cumulative limits', () => {
-    const max = ARGS.maxCanonicalBytes;
-    for (const largeFirst of [true, false]) it.each([max - 1, max, max + 1])(`final budget is order independent (largeFirst=${largeFirst}, bytes=%i)`, bytes => {
-        const longName = 'x'.repeat(128), smaller = { text: 'x'.repeat(256 * 1024) };
-        const large = { text: 'x'.repeat(bytes - measure({ a: { text: '' }, b: smaller, c: smaller }).canonical) };
-        const expected = largeFirst ? { a: large, b: smaller, c: smaller } : { a: smaller, b: large, c: smaller };
-        expect(measure(expected).canonical).toBe(bytes);
-        const f = fixture({ a: ref(), b: ref(), c: ref() }, undefined, { a: expected.a, [longName]: expected.b });
-        const raw = { a: '$ref.app.aa_1.a', b: '$ref.app.aa_1.' + longName, c: '$ref.app.aa_1.' + (largeFirst ? longName : 'a') };
-        const p = f.prepare(raw);
-        if (bytes > max) expect(p).toMatchObject({ status: 'rejected', issue: { code: 'REF_ARGUMENT_BUDGET_EXCEEDED' } });
-        else {
-            expect(p.status, JSON.stringify(p)).toBe('prepared');
-            if (p.status !== 'prepared') throw Error(p.issue.code);
-            expect(p.effectiveArgs).toEqual(expected);
-            expect(p.refSources.map(source => source.refId)).toEqual(['a', longName, largeFirst ? longName : 'a']);
-            frozen(p.effectiveArgs);
-        }
-        expect(f.core.store.inspect().activeHolds).toBe(0);
+describe('multi/optional: actual execution admission after Ref resolution', () => {
+    it.each([true, false])('counts a repeated Ref independently of field order (large first %s)', largeFirst => {
+        const large = { text: 'x'.repeat(512 * 1024) };
+        const address = '$ref.app.aa_1.a';
+        const f = fixture({ a: {}, b: {} }, [], { a: large });
+        budgetResult(f, largeFirst ? { a: Array(200).fill(address), b: 'literal' } :
+            { b: 'literal', a: Array(200).fill(address) }, true);
+        const permitted = f.prepare({ b: 'literal', a: Array(12).fill(address) });
+        if (permitted.status !== 'prepared') throw Error(permitted.issue.message);
+        expect(permitted.refSources).toHaveLength(12);
+        expect(permitted.effectiveArgs.a).toEqual(Array(12).fill(large));
     });
-
-    it.each([ARGS.maxNodes - 1, ARGS.maxNodes, ARGS.maxNodes + 1])('counts %i expanded nodes including repeated selections', nodes => {
-        const repeated = { data: Array(20_000).fill(null) };
-        const values = { a: repeated, b: { data: Array(nodes - 40_007).fill(null) } };
-        expect(measure({ ...values, c: repeated }).nodes).toBe(nodes);
-        budgetResult(fixture({ a: ref(), b: ref(), c: ref() }, undefined, values),
-            { a: '$ref.app.aa_1.a', b: '$ref.app.aa_1.b', c: '$ref.app.aa_1.a' }, nodes > ARGS.maxNodes);
-    });
-    it.each([23, 25, 45])('accepts a valid Ref at depth %i from the complete args root', depth => {
-        const values = { a: notes[0], b: nested(depth - 1) }; expect(measure(values).depth).toBe(depth);
+    it.each([23, 25, 45, 64])('accepts a valid Ref at depth %i from the complete args root', depth => {
+        const values = { a: notes[0], b: nested(depth - 1) };
+        expect(measure(values).depth).toBe(depth);
         budgetResult(fixture(undefined, undefined, values), { a: '$ref.app.aa_1.a', b: '$ref.app.aa_1.b' }, false);
-    });
-    it.each([max - 1, max, max + 1])('combines escaped bytes %i', bytes => {
-        const base = { a: { text: 'x'.repeat(1024 * 1024) }, b: { text: '' } };
-        const remaining = bytes - measure({ ...base, c: base.a }).canonical; base.b.text = escapeBytes(remaining);
-        expect(measure({ ...base, c: base.a }).canonical).toBe(bytes);
-        budgetResult(fixture({ a: ref(), b: ref(), c: ref() }, undefined, base),
-            { a: '$ref.app.aa_1.a', b: '$ref.app.aa_1.b', c: '$ref.app.aa_1.a' }, bytes > max);
-    });
-    it('counts the same Ref payload twice when two parameters select it', () => {
-        const f = fixture(undefined, undefined, { a: { text: 'x'.repeat(max / 2) } });
-        budgetResult(f, { a: '$ref.app.aa_1.a', b: '$ref.app.aa_1.a' }, true);
     });
 });

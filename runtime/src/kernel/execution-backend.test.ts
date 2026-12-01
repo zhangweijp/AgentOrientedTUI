@@ -9,7 +9,7 @@ import type {
 } from '../spi/runtime/execution-backend.js';
 
 const viewTypes: readonly ExecutionViewType[] = [{
-    name: 'File', multiplicity: 'single', id: 'file',
+    name: 'File', multiplicity: 'single', contextual: false, hasClose: false, id: 'file',
     tools: [{ name: 'edit', description: 'Edit a file.',
         inputSchema: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'], additionalProperties: false } }],
 }];
@@ -124,13 +124,13 @@ it('captures configured sources, merges identical in-flight open and isolates th
         expect(old.messages.map(message => message.kind)).toEqual(['initialize', 'open']);
         const preview = await first.preview();
         expect(preview.status).toBe('previewed');
-        expect(old.messages.at(-1)).toMatchObject({ kind: 'observe', retain: false });
+        expect(old.messages.at(-1)).toMatchObject({ kind: 'observe' });
         const { turn } = await observe(desktop, first);
         expect(turn.isCurrent).toBe(true);
-        const retained = old.messages.find(message => message.kind === 'observe' && message.retain);
+        const retained = old.messages.findLast(message => message.kind === 'observe');
         expect(retained).toBeDefined();
         turn.release();
-        expect(old.messages.at(-1)).toEqual({ kind: 'releaseSample', id: retained!.id });
+        expect(old.messages.at(-1)).toEqual({ kind: 'observe', id: retained!.id });
 
         const closed = await first.beginClose().completion;
         expect(closed).toMatchObject({ ok: true, resourcesReleased: true, failures: [] });
@@ -163,8 +163,7 @@ it.each([false, true])('keeps a dispatched operation and capacity occupied until
         const run = runs[0]!;
         const sent = await run.invoked.promise;
         expect(sent).toEqual({ kind: 'invoke', id: expect.any(String),
-            sampleId: run.messages.find(message => message.kind === 'observe' && message.retain)?.id,
-            operation: 'tool', tool: { viewType: 'File', name: 'edit' }, viewId: 'file', input: { value: 'original' } });
+            operation: 'tool', tool: 'edit', viewType: 'File', viewInstanceId: 'm:1', viewId: 'file', input: { value: 'original' } });
         expect(await turn.invoke({ ...request, invocationId: 'busy' })).toMatchObject({
             admitted: false, status: 'rejected', issue: { code: 'INVOCATION_BUSY' },
         });

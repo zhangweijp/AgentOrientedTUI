@@ -3,7 +3,7 @@ import { createHostedAppInteraction, createSnapshotCore, createTurnCoordinator,
     type AppInteractionPolicy, type ExecutionFact, type InvocationContext,
 } from '../host.js';
 import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator, type AppFrameView } from '../producer.js';
-import type { AppSnapshot, Invocation, JsonObject, ToolResult } from '../index.js';
+import { checkWireJson, type AppSnapshot, type Invocation, type JsonObject, type ToolResult } from '../index.js';
 
 function deferred<T = void>() {
     let resolve!: (value: T) => void, reject!: (reason: unknown) => void;
@@ -11,14 +11,11 @@ function deferred<T = void>() {
     return { promise, resolve, reject };
 }
 
-function fixture() {
+function fixture(checkDispatch?: Parameters<typeof createHostedAppInteraction>[1]['checkDispatch']) {
     const identity = { appId: 'app', instanceId: 'run' };
     const core = createSnapshotCore(identity);
     const registry = createViewOwnedTools(identity.appId, identity.instanceId);
     const projection = new SemanticProjectionCoordinator({ identity: () => identity });
-    registry.defineViewTypes([{ name: 'Detail', id: 'detail', multiplicity: 'single', tools: [{
-        name: 'edit', description: 'Edit an item', inputSchema: { type: 'object', properties: {} },
-    }] }]);
     const handle = {}, events: string[] = [];
     const entered = vi.fn<(context: InvocationContext) => void>();
     const controls = {
@@ -29,6 +26,14 @@ function fixture() {
         delayDispatch: undefined as ((context: InvocationContext) => Promise<void>) | undefined,
         finishClose: (): ToolResult | Promise<ToolResult> => ({ success: true }),
     };
+    registry.defineViewTypes([{ name: 'Detail', id: 'detail', multiplicity: 'single', contextual: true,
+        tools: [{ name: 'edit', description: 'Edit an item', inputSchema: { type: 'object', properties: {} },
+            execute(_args, context) { events.push('edit ' + context?.target); return { success: true }; } }],
+        onClose: {
+            enabled: context => context?.canClose === true,
+            execute(context) { events.push('close ' + context?.target); return controls.finishClose(); },
+        },
+    }]);
     function remove() {
         const result = commitAppFrame(projection, registry, () => ({ views: [] }));
         if (!result.ok) throw Error(result.issue.message);
@@ -36,21 +41,8 @@ function fixture() {
         if (received.status === 'rejected') throw Error(received.issue.message);
     }
     let first = true;
-    function publish(target: string, owner = handle, canClose = true) {
-        const close = {
-            enabled: () => canClose,
-            execute: (context?: JsonObject) => {
-                events.push('close ' + context?.target);
-                return controls.finishClose();
-            },
-        };
-        const view: AppFrameView = {
-            owner, type: 'Detail', body: target, context: { target }, refs: [], onClose: close,
-            bindings: [{ name: 'edit', execute: (_args, context) => {
-                events.push('edit ' + context?.target);
-                return { success: true };
-            } }],
-        };
+    function publish(target: string, owner = handle, canClose = true, body = target) {
+        const view: AppFrameView = { owner, type: 'Detail', body, context: { target, canClose }, refs: [] };
         const result = commitAppFrame(projection, registry, () => ({ views: [view] }));
         if (!result.ok) throw Error(result.issue.message);
         const received = projection.publishTo(core.committer, first ? registry.viewTypes() : undefined);
@@ -61,6 +53,7 @@ function fixture() {
     const turns = createTurnCoordinator();
     const { interaction, control } = createHostedAppInteraction(core.store, {
         ...identity,
+        ...(checkDispatch === undefined ? {} : { checkDispatch }),
         policy: {
             project: context => controls.project(context),
             authorize: context => controls.authorize(context),
@@ -69,15 +62,14 @@ function fixture() {
         execution: {
             retain({ sourceEpoch }) {
                 if (sourceEpoch !== projection.token().epoch) throw Error('Wrong source publication');
-                const held = registry.retainExecution();
-                return { ...held, execution: {
-                    resolve: () => ({ async execute(context): Promise<ExecutionFact> {
+                return { retainExecution: () => () => {}, release() {}, execution: {
+                    resolve: () => ({ async execute(context, original): Promise<ExecutionFact> {
                         entered(context);
                         if (controls.delayDispatch) await controls.delayDispatch(context);
                         const { source } = context;
                         return source.kind === 'tool'
-                            ? held.invokeTypeTool(source.tool, source.receiver, context.effectiveInput)
-                            : held.closeView(source.receiver.viewId, source.receiver.viewInstanceId);
+                            ? registry.invokeTypeTool(source.tool, source.receiver, context.effectiveInput, original)
+                            : registry.closeView(source.viewType, source.receiver, original);
                     } }),
                 } };
             },
@@ -121,6 +113,34 @@ it('retains the exact close action through an ordinary context or enabled update
         const newTurn = await f.adopt(true);
         expect(await newTurn.turn.invoke(f.close(newTurn.snapshot, 'fresh'))).toMatchObject({ status: 'rejected', admitted: false });
         expect(f.events).toEqual(['close old']);
+    } finally { await f.dispose(); }
+});
+
+it('counts the original private Context and receiver fields against close dispatch capacity', async () => {
+    const limit = 1024, target = 'private-' + 'c'.repeat(2 * limit);
+    const check = vi.fn<NonNullable<Parameters<typeof createHostedAppInteraction>[1]['checkDispatch']>>((source, input, context) => {
+        expect(source.kind).toBe('closeView');
+        expect(input).toBeUndefined();
+        checkWireJson({ ...source.receiver, operation: source.kind, context }, {
+            maxDepth: 12, maxNodes: 100, maxCanonicalBytes: limit,
+        });
+    });
+    const f = fixture(check);
+    const authorize = vi.fn(() => true);
+    f.controls.authorize = authorize;
+    try {
+        f.publish(target, undefined, true, 'public body');
+        const { turn, snapshot } = await f.adopt(true);
+        f.publish('short latest Context', undefined, false, 'public body');
+        expect(await turn.invoke(f.close(snapshot))).toMatchObject({
+            status: 'rejected', admitted: false, issue: { code: 'REF_ARGUMENT_BUDGET_EXCEEDED' },
+        });
+        expect(check).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+            kind: 'closeView', receiver: { viewId: 'detail', viewInstanceId: 'm:1' },
+        }), undefined, { target, canClose: true });
+        expect(authorize).not.toHaveBeenCalled();
+        expect(f.entered).not.toHaveBeenCalled();
+        expect(f.interaction.inspect().receiptEntries).toBe(0);
     } finally { await f.dispose(); }
 });
 
@@ -179,12 +199,13 @@ it('allows an already entered close to settle its actual business result after r
 });
 
 it.each(['resolve', 'reject'] as const)('closes admission before an asynchronously authorized request can enter (%s)', async mode => {
-    const f = fixture(), gate = deferred<boolean>();
+    const f = fixture(), gate = deferred<boolean>(), authorizing = deferred();
     let signal: InvocationContext['signal'] | undefined;
-    f.controls.authorize = context => { signal = context.signal; return gate.promise; };
+    f.controls.authorize = context => { signal = context.signal; authorizing.resolve(); return gate.promise; };
     try {
         const { turn, snapshot } = await f.adopt();
         const work = turn.invoke(f.edit(snapshot));
+        await authorizing.promise;
         expect(f.interaction.inspect().activeAuthorizations).toBe(1);
         f.interaction.close();
         expect(signal?.aborted).toBe(true);

@@ -9,9 +9,8 @@ from time import monotonic, sleep
 
 
 mode = sys.argv[1]
-vectors = json.loads((Path(__file__).resolve().parents[3] / "examples" / "app-protocol-v3-vectors.json").read_text())
+vectors = json.loads((Path(__file__).resolve().parents[3] / "examples" / "app-protocol-v4-vectors.json").read_text())
 identity = {}
-sampled = set()
 original = None
 
 
@@ -38,6 +37,20 @@ send(type="hello", protocol="aotui-app", major=vectors["incompatibleMajor"] if m
      requires=[vectors["unknownRequired"]] if mode == "required-capability" else [])
 
 frame, declarations = deepcopy(vectors["frame"]), vectors["viewTypes"]
+projection_fault = False
+touch_count = 0
+if mode in ("private-malformed", "private-capacity", "tool-pressure"):
+    frame["refs"] = [{"viewId": "work", "id": "text", "scope": "public", "valueSchema": {"type": "string"}, "value": "pre-fault-ref"}]
+if mode == "private-capacity":
+    declarations[0]["staticText"] = "x" * (10 * 1024 * 1024)
+if mode == "tool-pressure":
+    large_type = "A" * (400 * 1024)
+    enabled_names = [f"tool_{index}" for index in range(62)]
+    declarations.append(dict(name=large_type, id="large", multiplicity="single", contextual=False, hasClose=False, tools=[
+        dict(name=name, description="Bound derived Tool IDs", inputSchema=vectors["viewTypes"][1]["tools"][0]["inputSchema"])
+        for name in enabled_names
+    ]))
+    frame["views"].append(dict(id="large", type=large_type, name="Large routes", viewInstanceId="m:3", body="small", tools=[], canClose=False))
 for line in sys.stdin:
     req = json.loads(line)
     kind, id_ = req["type"], req.get("id")
@@ -47,6 +60,8 @@ for line in sys.stdin:
         folder = Path(config["folder"]) if "folder" in config else None
         if folder is not None:
             (folder / "initialize.json").write_text(json.dumps(req))
+            if mode == "late-sample":
+                (folder / "command-pid").write_text(str(os.getpid()))
         if mode == "init-held":
             original = id_
         elif mode in ("init-failed", "long-message", "long-path", "forged"):
@@ -73,18 +88,26 @@ for line in sys.stdin:
             frame["views"][0]["id"] = "wrong"
         elif mode == "wrong-type":
             frame["views"][1]["type"] = "Undeclared"
-        elif mode == "oversized":
-            frame["views"][1]["body"] = "x" * (8 * 1024 * 1024)
         elif mode == "long-static":
             declarations[0]["staticText"] = "x" * (1024 * 1024)
-        elif mode == "expanded-static-over-budget":
-            declarations[0]["staticText"] = "x" * (5 * 1024 * 1024)
-        elif mode == "oversized-static":
-            declarations[0]["staticText"] = "x" * (8 * 1024 * 1024)
+        elif mode == "missing-context":
+            del frame["views"][1]["context"]
+        elif mode == "bad-context":
+            frame["views"][1]["context"] = []
+        elif mode == "static-context":
+            frame["views"][0]["context"] = {}
+        elif mode in ("parser-depth", "parser-density"):
+            packet = dict(type="reply", id=id_, status="done", **identity, frame=frame, viewTypes=declarations)
+            value = "[" * 165 + "0" + "]" * 165 if mode == "parser-depth" else "[" + "0," * 1_048_576 + "0]"
+            print('{"_allocation_probe":' + value + "," + json.dumps(packet)[1:], flush=True)
+            break
+        elif mode == "parser-quoted":
+            frame["views"][1]["body"] = "[" * 170 + (chr(92) + '\"[,]{:}雪🙂') * 180_000 + chr(92)
         elif mode in ("line-at-boundary", "line-over-boundary"):
             packet = dict(type="reply", id=id_, status="done", **identity, frame=frame, viewTypes=declarations)
             wire = json.dumps(packet, ensure_ascii=False).encode("utf-8")
-            size = 16 * 1024 * 1024 + int(mode == "line-over-boundary")
+            limit = int(sys.argv[2]) if len(sys.argv) > 2 else 16 * 1024 * 1024
+            size = limit + int(mode == "line-over-boundary")
             sys.stdout.buffer.write(wire + b" " * (size - len(wire)) + b"\n")
             sys.stdout.buffer.flush()
             if mode == "line-over-boundary":
@@ -92,23 +115,39 @@ for line in sys.stdin:
             continue
         reply(id_, "done", frame=frame, viewTypes=declarations)
     elif kind == "observe":
-        if req["retain"]:
-            assert id_ not in sampled
-            sampled.add(id_)
-            if mode == "late-sample":
-                (folder / "sample-held").touch()
-                wait_for(folder / "release-sample")
+        assert set(req) == {"type", "id"}
+        if mode == "tool-pressure":
+            frame["views"][2]["tools"] = enabled_names if projection_fault else []
+        elif projection_fault:
+            frame["views"][1]["context"] = {
+                "PRIVATE_CONTEXT_COMMAND_KEY": {"PRIVATE_CONTEXT_COMMAND_VALUE": 1e308} if mode == "private-malformed"
+                else "PRIVATE_CONTEXT_COMMAND_VALUE" + "x" * (13 * 1024 * 1024),
+            }
+            if mode == "private-malformed":
+                # Legal JSON syntax with a number the receiver cannot represent as finite JSON.
+                packet = dict(type="reply", id=id_, status="done", **identity, frame=frame)
+                print(json.dumps(packet).replace("1e+308", "1e400"), flush=True)
+                continue
+        if mode == "late-sample":
+            (folder / "sample-held").touch()
+            wait_for(folder / "release-sample")
         args = {"viewTypes": declarations} if mode == "duplicate-declarations" else {}
         reply(id_, "done", frame=frame, **args)
-    elif kind == "releaseSample":
-        sampled.discard(id_)
-        if folder is not None:
-            (folder / "samples.json").write_text(json.dumps(sorted(sampled)))
+        if mode == "late-sample":
+            (folder / "sample-returned").touch()
     elif kind == "invoke":
-        assert req["sampleId"] in sampled and all(req[key] == value for key, value in identity.items())
-        assert req["viewId"] == "work" and req["operation"] == "tool" and req["tool"]["name"] == "touch"
+        assert all(req[key] == value for key, value in identity.items())
+        assert (req["viewId"], req["viewInstanceId"], req["viewType"], req["operation"], req["tool"], req["context"]) == (
+            "work", "m:2", "Workspace", "tool", "touch", {}
+        )
         assert folder is not None
         (folder / "entered").touch()
+        if mode in ("private-malformed", "private-capacity", "tool-pressure"):
+            touch_count += 1
+            (folder / "writes").write_text(str(touch_count))
+            projection_fault = not projection_fault
+            frame["sourceEpoch"] += 1
+            frame["views"][1]["context"] = {}
         terminal = {"status": "completed", "result": {"success": True}}
         if mode == "command-grace":
             (folder / "pid").write_text(str(os.getpid()))

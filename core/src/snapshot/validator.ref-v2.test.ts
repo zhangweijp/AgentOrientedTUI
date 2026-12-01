@@ -11,7 +11,7 @@ describe('R01 qualified Ref Snapshot admission', () => {
         const schema: any = JSON.parse(JSON.stringify(c.contract.schema));if (kind === 'unknown-marker') schema['x-aotui-parameter-contract'] = 'UNKNOWN';if (kind === 'malformed-profile') delete schema.additionalProperties;
         const result = core.committer.accept({ schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId: 'app', instanceId: 'run', sourceEpoch: 1, capturedAt: 1,
             views: [{ toolIds: [id], canClose: false, id: 'aa', viewInstanceId: 'm:1', type: 'File', name: 'File', body: 'File' }], refs: {},
-            tools: { [id]: { multiplicity: 'single', id, name: 'read', viewType: 'File',  description: 'Read', inputSchema: schema } } }, [{ name: 'File', multiplicity: 'single', id: 'aa', tools: [{ name: 'read', description: 'Read', inputSchema: c.contract.schema }] }]);
+            tools: { [id]: { multiplicity: 'single', id, name: 'read', viewType: 'File',  description: 'Read', inputSchema: schema } } }, [{ name: 'File', multiplicity: 'single', contextual: false, hasClose: true, id: 'aa', tools: [{ name: 'read', description: 'Read', inputSchema: c.contract.schema }] }]);
         expect(result.status).toBe(kind === 'valid' || kind === 'mutating' ? 'published' : 'rejected');
     });
 
@@ -25,7 +25,7 @@ describe('R01 qualified Ref Snapshot admission', () => {
                     body: 'File' }],
                 refs: { [key]: { id, ownerViewId: 'aa', ownerViewInstanceId: 'm:1', refType: 'string', scope: 'public',
                     target: { kind: 'snapshot-value', payload: 'value' }, valueSchema: { type: 'string' } } },
-            }, [{ name: 'File', multiplicity: 'single', id: 'aa', tools: [] }]);
+            }, [{ name: 'File', multiplicity: 'single', contextual: false, hasClose: true, id: 'aa', tools: [] }]);
             expect(result).toMatchObject({ status: 'rejected',
                 issue: { code: 'SNAPSHOT_INVALID', path: '$.refs[' + JSON.stringify(key) + '].id' } });
         } finally { core.lifecycle.dispose(); }
@@ -35,7 +35,7 @@ describe('R01 qualified Ref Snapshot admission', () => {
 describe('complete Ref root addresses at publication', () => {
     const identity = { appId: 'files' + 'a'.repeat(900), instanceId: 'run' };
     const viewId = 'file' + 'v'.repeat(900);
-    const viewType = { name: 'File', id: viewId, multiplicity: 'single', tools: [] } as const;
+    const viewType = { name: 'File', id: viewId, multiplicity: 'single', contextual: false, hasClose: true, tools: [] } as const;
     const prefix = '$ref.' + identity.appId + '.' + viewId + '.';
     const refIdAt = (bytes: number) => 'r'.repeat(bytes - prefix.length);
     const value = { name: 'test.txt' };
@@ -47,10 +47,13 @@ describe('complete Ref root addresses at publication', () => {
         const producer = new SemanticProjectionCoordinator({ identity: () => identity });
         const noRefsId = 'n'.repeat(4096);
         const original = {}, replacement = {};
-        const file = (owner: object, bytes: number) => ({ owner, type: 'File', body: 'File', bindings: [],
+        const file = (owner: object, bytes: number) => ({ owner, type: 'File', body: 'File',
             refs: [pageRef('summary'), pageRef(refIdAt(bytes))] });
         try {
-            registry.defineViewTypes([viewType, { name: 'Overview', id: noRefsId, multiplicity: 'single', tools: [] }]);
+            registry.defineViewTypes([
+                { name: 'File', id: viewId, multiplicity: 'single', contextual: false, tools: [] },
+                { name: 'Overview', id: noRefsId, multiplicity: 'single', contextual: false, tools: [] },
+            ]);
             for (const bytes of [4095, 4096]) {
                 const refId = refIdAt(bytes);
                 const root = prefix + refId;
@@ -71,7 +74,7 @@ describe('complete Ref root addresses at publication', () => {
             expect(registry.getView(viewId)?.viewInstanceId).toBe('m:1');
             expect(producer.publishTo(core.committer)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
 
-            const overview = { owner: {}, type: 'Overview', body: 'No refs', bindings: [], refs: [] };
+            const overview = { owner: {}, type: 'Overview', body: 'No refs', refs: [] };
             expect(commitAppFrame(producer, registry, () => ({ views: [file(replacement, 4096), overview] })))
                 .toMatchObject({ ok: true });
             const recovered = producer.publishTo(core.committer);

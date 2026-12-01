@@ -228,9 +228,9 @@ export default createApp({
             const routed = current.tools[toolName]!.inputSchema as { jsonSchema: Record<string, any> };
             expect(routed.jsonSchema.properties.body).toEqual({});
             const parameters = (value: unknown) => ({ body: value, values: [value, null], nested: { payload: value } });
-            const oversized = await current.executeTool!(toolName, { view_id: 'board_1', ...parameters(null), body: 'x'.repeat(130 * 1024) }, 'native-too-large');
+            const oversized = await current.executeTool!(toolName, { view_id: 'board_1', ...parameters(null), body: 'x'.repeat(17 * 1024 * 1024) }, 'native-too-large');
             expect(oversized).toMatchObject({ outcomeStatus: 'rejected',
-                error: { code: 'INVOCATION_INVALID', message: expect.stringContaining('$["body"]') } });
+                error: { code: 'INVOCATION_INVALID', message: expect.stringContaining('byte budget') } });
             const expected = values.map((value, index) => ({ received: parameters(value), calls: index + 1,
                 type: value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value }));
             for (const [index, value] of values.entries()) {
@@ -270,6 +270,9 @@ console.log(JSON.stringify({ literalError, inlineError, ok, roundTrips }));
                 calls: 2,
             });
             expect(parsedOutput.roundTrips).toEqual(expected.map(result => ({ ...result, calls: result.calls + values.length })));
+            const largeLiteral = { ...parameters(null), body: 'x'.repeat(130 * 1024) };
+            expect(await current.executeTool!(toolName, { view_id: 'board_1', ...largeLiteral }, 'native-above-old-limit'))
+                .toMatchObject({ outcomeStatus: 'succeeded', result: { received: largeLiteral, calls: 2 * values.length + 1 } });
 
             // D5-A: generation accepts both addresses; only the original business enum authorizes the resolved array.
             const choiceName = appId + '-Board-choices';

@@ -1,14 +1,14 @@
 // Run after building Core: node --expose-gc core/tests/fixtures/verify-snapshot-reachability.mjs
 import assert from 'node:assert/strict';
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import { createAppInteraction, createSnapshotCore, createTurnCoordinator } from '../../dist/host.js';
+import { createHostedAppInteraction, createSnapshotCore, createTurnCoordinator } from '../../dist/host.js';
+import { originalViewContext } from '../../dist/snapshot/store.js';
 import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator } from '../../dist/producer.js';
 
 assert.equal(typeof global.gc, 'function', 'Run the probe with --expose-gc');
 const definition = { name: 'read', description: 'Read the current file', inputSchema: { type: 'object', properties: {} } };
-const viewTypes = [{ name: 'File', multiplicity: 'single', tools: [definition] }];
-const absent = { payload: false, tool: false, close: false };
-const present = { payload: true, tool: true, close: true };
+const absent = { payload: false, context: false };
+const present = { payload: true, context: true };
 
 async function verify(label, read, expected) {
     const limit = 40;
@@ -44,28 +44,34 @@ async function verifyProducerGenerations() {
     const registry = createViewOwnedTools(identity.appId, identity.instanceId);
     assert.equal('prepareFrame' in registry, false);
     assert.deepEqual(Object.getOwnPropertySymbols(registry), []);
-    registry.defineViewTypes(viewTypes);
+    const callbacks = (() => {
+        const { tool, close, weak } = newCallbacks('fixed');
+        registry.defineViewTypes([{ name: 'File', multiplicity: 'single', contextual: true,
+            tools: [{ ...definition, execute: tool }], onClose: { execute: close },
+        }]);
+        return weak;
+    })();
     const owner = {};
     const generations = Array.from({ length: 12 }, (_, generation) => {
-        const { tool, close, weak } = newCallbacks(generation);
-        const committed = commitAppFrame(projection, registry, () => ({ views: [{ owner, type: 'File', body: String(generation),
-            refs: [], context: { generation }, bindings: [{ name: 'read', execute: tool }], onClose: { execute: close },
+        const value = { generation };
+        const committed = commitAppFrame(projection, registry, () => ({ views: [{
+            owner, type: 'File', body: String(generation), refs: [], context: value,
         }] }));
         assert.equal(committed.ok, true, committed.issue?.message);
-        return weak;
+        const stored = projection.nextPublication().draft.viewContexts.File;
+        assert.notEqual(stored, value);
+        assert.equal(Object.isFrozen(stored), true);
+        return new WeakRef(stored);
     });
     function counts() {
-        const actual = generations.map(reachability);
-        const current = actual.at(-1);
-        return { tools: actual.filter(entry => entry.tool).length, closes: actual.filter(entry => entry.close).length,
-            currentTool: current.tool, currentClose: current.close };
+        const contexts = generations.filter(ref => ref.deref() !== undefined).length;
+        return { contexts, ...reachability(callbacks) };
     }
     try {
         assert.equal(registry.inspect().views, 1);
-        assert.equal(registry.inspect().bindings, 2);
-        await verify('producer/current generation only', counts, { tools: 1, closes: 1, currentTool: true, currentClose: true });
+        await verify('producer/current Context + fixed behavior', counts, { contexts: 1, tool: true, close: true });
     } finally { projection.close(); registry.dispose(); }
-    await verify('producer/disposed', counts, { tools: 0, closes: 0, currentTool: false, currentClose: false });
+    await verify('producer/disposed', counts, { contexts: 0, tool: false, close: false });
 }
 
 function fixture(instanceId) {
@@ -76,8 +82,11 @@ function fixture(instanceId) {
     const turns = createTurnCoordinator();
     const owner = {};
     const payloads = new Map();
-    registry.defineViewTypes(viewTypes);
-    const interaction = createAppInteraction(core.store, { ...identity, policy: {
+    registry.defineViewTypes([{ name: 'File', multiplicity: 'single', contextual: true,
+        tools: [{ ...definition, execute: (_args, context) => ({ success: true, data: context.label }) }],
+        onClose: { execute: context => ({ success: true, data: context.label }) },
+    }]);
+    const { interaction } = createHostedAppInteraction(core.store, { ...identity, policy: {
         project({ source }) {
             const [ref] = Object.values(source.refs);
             assert.equal(ref.scope, 'private');
@@ -87,27 +96,29 @@ function fixture(instanceId) {
         },
         authorize: () => true,
         canReadReceipt: () => true,
-    }, execution: { retain({ sourceEpoch }) {
-        assert.equal(projection.token().epoch, sourceEpoch);
-        const table = registry.retainExecution();
-        return { retainExecution: table.retainExecution, release: table.release, execution: {
-            resolve: operation => ({ execute: context => operation.kind === 'tool'
-                ? table.invokeTypeTool(operation.tool, operation.receiver, context.effectiveInput)
-                : table.closeView(operation.receiver.viewId, operation.receiver.viewInstanceId) }),
+    }, async sampleProjection() {
+        const latest = core.store.readLatest(identity.appId);
+        assert.equal(latest.status, 'ready');
+        const acquired = core.store.acquire(latest.snapshot.id);
+        assert.equal(acquired.status, 'acquired');
+        return { status: 'sampled', hold: acquired.hold, execution: {
+            resolve: operation => ({ execute: (invocation, context) => operation.kind === 'tool'
+                ? registry.invokeTypeTool(operation.tool, operation.receiver, invocation.effectiveInput, context)
+                : registry.closeView(operation.viewType, operation.receiver, context) }),
         } };
-    } } });
+    } });
     let stopped = false;
     return {
         turns,
         async sample(label) {
-            const { tool, close, weak } = newCallbacks(label);
             const committed = commitAppFrame(projection, registry, () => ({ views: [{ owner, type: 'File', body: label,
                 refs: [{ id: 'secret', scope: 'private', value: { label, nested: { data: label } }, valueSchema: { type: 'object' } }],
-                bindings: [{ name: 'read', execute: tool }], onClose: { execute: close },
+                context: { label },
             }] }));
             assert.equal(committed.ok, true, committed.issue?.message);
             const accepted = projection.publishTo(core.committer, core.store.inspect().currentSnapshots ? undefined : registry.viewTypes());
             assert.equal(accepted.status, 'published', accepted.issue?.message);
+            const context = new WeakRef(originalViewContext(accepted.snapshot, 'File'));
             const observed = await turns.observe(interaction);
             assert.equal(observed.status, 'observed', observed.issue?.message);
             const { snapshot } = observed;
@@ -115,7 +126,7 @@ function fixture(instanceId) {
             assert.ok(payload);
             payloads.delete(snapshot.id);
             assert.equal(Object.hasOwn(snapshot.refs[0], 'target'), false);
-            return { snapshot, weak: { payload, ...weak } };
+            return { snapshot, weak: { payload, context } };
         },
         async stop() {
             if (stopped) return;
@@ -128,7 +139,7 @@ function fixture(instanceId) {
             registry.dispose();
             core.lifecycle.dispose();
             assert.equal(core.store.inspect().state, 'disposed');
-            assert.equal(registry.inspect().retainedBytes, 0);
+            assert.equal(registry.inspect().views, 0);
         },
     };
 }

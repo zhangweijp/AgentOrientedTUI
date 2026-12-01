@@ -24,7 +24,7 @@ export function copyApp(mode: 'local' | 'direct' | 'explicit' | 'same-name' | 'o
     initialize({ appId, launchConfig, defineViewTypes, publish: commit }) {
       let selected = 'none';
       const select = (next: string) => { selected = next; publish(); };
-      const Registered = declareFile(mode === 'local' ? defineViewType : defineInCopy, select);
+      const Registered = declareFile(mode === 'direct' ? defineInCopy : defineViewType, select);
       const Page = mode === 'same-name' || mode === 'other-name'
         ? declareFile(defineInCopy, select, mode === 'other-name' ? 'other' : 'file') : Registered;
       defineViewTypes([Registered]);

@@ -1,5 +1,4 @@
 import { checkWireJson, type JsonObject, type JsonValue } from '@aotui/core';
-import { TOOL_REQUEST_LIMITS } from '@aotui/core/producer';
 import {
     captureExecutionUpdate, exact, EXECUTION_MESSAGE_LIMITS, invocationObject, readExecutionReply, text,
 } from './worker-message-capture.js';
@@ -8,16 +7,17 @@ import { runtimeProtocolError } from './initialization-error.js';
 import type { AppExecutionLaunch, AppExecutionRequest } from '../spi/runtime/execution-backend.js';
 
 const protocol = 'aotui-app';
-const major = 3;
+const major = 4;
 const supported = ['attention'] as const;
 const names = (value: JsonValue | undefined): value is readonly string[] =>
     Array.isArray(value) && value.every(text) && new Set(value).size === value.length;
 
 /** Translate JSONL envelopes. The execution owner correlates each request and reply. */
 export function externalAppProtocol(launch: AppExecutionLaunch, write: (packet: object) => void,
-    emit: TransportEvents) {
+    emit: TransportEvents, maxLineBytes: number) {
     const { appId, instanceId, desktopId, name, config, toolsEnabled } = launch;
     const identity = { appId, instanceId };
+    const lineLimits = { ...EXECUTION_MESSAGE_LIMITS, maxCanonicalBytes: maxLineBytes };
     let greeting: string | undefined;
     let capabilities: readonly string[] = [];
     let initializeAttempted = false;
@@ -40,7 +40,7 @@ export function externalAppProtocol(launch: AppExecutionLaunch, write: (packet: 
         }
         const packet = { type: kind, id, ...(kind === 'invoke' ? identity : {}), ...details };
         try {
-            checkWireJson(packet, kind === 'invoke' ? TOOL_REQUEST_LIMITS : EXECUTION_MESSAGE_LIMITS);
+            checkWireJson(packet, lineLimits);
         } catch (error) {
             if (kind !== 'invoke') throw error;
             emit({ kind: 'reply', id, ...identity, status: 'tool', terminal: {
@@ -87,7 +87,7 @@ export function externalAppProtocol(launch: AppExecutionLaunch, write: (packet: 
         const packetForInitialize = { type: 'initialize', id, ...identity, desktopId, name, toolsEnabled, capabilities,
             ...(config === undefined ? {} : { config }) };
         try {
-            checkWireJson(packetForInitialize, EXECUTION_MESSAGE_LIMITS);
+            checkWireJson(packetForInitialize, lineLimits);
             // Even a thrown write can precede delivery of the initialize packet.
             initializeAttempted = true;
             write(packetForInitialize);

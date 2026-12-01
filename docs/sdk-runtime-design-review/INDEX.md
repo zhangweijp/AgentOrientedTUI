@@ -26,19 +26,19 @@
 
 | 编号 | 分类 | 优先级 | 状态 | 议题 / 位置 |
 | --- | --- | --- | --- | --- |
-| 01 | Protocol / Core | P0 | 已确认（未实施、未验证） | [历史观察、Context 与 ViewType 行为所有权](protocol.md#topic-01) |
-| 02 | Protocol | P0 | 已确认（未实施、未验证） | [跨语言容量核算与内部数据结构泄漏：方案 E](protocol.md#topic-02) |
+| 01 | Protocol / Core | P0 | 已确认（Wave 1 已实施、已验收） | [历史观察、Context 与 ViewType 行为所有权](protocol.md#topic-01) |
+| 02 | Protocol | P0 | 已确认（Wave 1 已实施、已验收） | [跨语言容量核算与内部数据结构泄漏：方案 E](protocol.md#topic-02) |
 | 03 | Core | P1 | 已确认（保持现状；待验证） | [单 App 串行与并发模型：方案 B](core-semantics.md#topic-03) |
 | 04 | Runtime | P1 | 已确认（未实施、未验证） | [Host API 与样本资源所有权：方案 E](runtime.md#topic-04) |
 | 06 | SDK / Ref | P1 | 已确认（06A/06B 未实施；06C 保持现状；待验证） | [Ref 声明、发布、呈现及参数寻址：06A C / 06B 删除自动目录 / 06C A](sdk.md#topic-06) |
-| 07 | SDK / Core | P1 | 已确认（随架构迁移；未实施、未验证） | [重复校验与防御性复杂度：方案 C](sdk.md#topic-07) |
+| 07 | SDK / Core | P1 | 已确认（Wave 1 本地捕获与接收已验收；其余随对应波次实施） | [重复校验与防御性复杂度：方案 C](sdk.md#topic-07) |
 | 08 | Core / SDK | P1 | 已确认（保留实现；待验证） | [JSON Schema 规范及第三方依赖边界：方案 D](sdk.md#topic-08) |
 | 09 | Presentation | P1 | 已确认（未实施、未验证） | [XML 与真实业务数据的表达能力：方案 E](presentation.md#topic-09) |
 | 05 | SDK | P2 | 已确认（保持现状；待验证） | [ViewType Context 声明与类型推导：方案 A](sdk.md#topic-05) |
-| 10 | Protocol | P2 | 已确认（保留技术路线；升版未实施、待验证） | [非 TypeScript Host 接入与 Node 依赖边界：方案 D](protocol.md#topic-10) |
+| 10 | Protocol | P2 | 已确认（App v4 已验收；Host v5 属 Wave 2） | [非 TypeScript Host 接入与 Node 依赖边界：方案 D](protocol.md#topic-10) |
 
 ## 依赖与实施入口
 
 - #01 确认方案 C + Pull，含四项补充边界；#02 确认方案 E（废弃统一公共逻辑容量核算），含七项限制去留及三项强制边界。
 - #03 确认方案 B：保持单 App 单在途及 Host 批次调度，附长任务与第三方 Host 文档约束，无 Core Breaking Change。#04 确认方案 E：Turn 统一所有权、One-shot 观察、同步释放 Preparing 槽位、失败修正后采用与空 Turn。#07 确认方案 C，随 #01/#02/#04/#06 实施收敛校验；Core Producer 唯一本地深捕获，跨 SDK 副本重捕获默认删除。#05 确认方案 A：保持 Context 作者 API，底层 contextual 随 #01 统一，README 补充示例。#06 已确认三项分项决策：Frame 作用域 Ref 声明、简化局部标记并删除自动 Available references/Refs 目录（最新修订）、保留现有通用参数寻址。#08 确认标准公共合同、有限子集与可替换实现；附 Plain 优先、Wire 元数据边界及 TypeBox 退出条件。#09 确认方案 E：XML 非法自由字符可见转义，优先保留合法字面量，不强制严格可逆自转义；退役自由文本 XML 拒绝路径。#10 确认方案 D：Node 参考 Runtime、平台无关 Core、App/Host 独立协议；App major 4 / Host major 5 各一次干净升版，两份 Python 参考实现与 Wire 向量同步迁移；十项设计基线纳入 Git。
-- 评审全部完成。下一阶段按 [IMPLEMENTATION.md](IMPLEMENTATION.md) 的三波次依赖与统一验收计划推进：语义/协议地基 → Host 生命周期/呈现 → SDK 作者合同/全栈验收。未开始源码实施；App v4 / Host v5 为目标版本，不提前宣称现行合同/API 已迁移。
+- 评审全部完成。实施遵循 [IMPLEMENTATION.md](IMPLEMENTATION.md) 的三波次依赖与统一验收计划。Wave 1 已通过负责人独立验收并形成独立 Git 基线，四项 CR 已关闭。App v4 与现行 Host v4 验证通过，Host v5 属于 Wave 2。详见 [Wave 1 开发交付报告](WAVE-1-RESULT.md) 与 [负责人最终复验](WAVE-1-CR.md)。

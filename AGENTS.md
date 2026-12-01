@@ -64,6 +64,7 @@
 - Host 按最终请求选择正文页、Tool、Ref 和独立关闭资格。`adoptTurn` 要求显式的 `viewIds`、`toolIds`、`refs` 和 `closeViewIds`。成功时一次性转移样本持有并替换 Desktop 的原 Turn，失败保留原 Turn 和原样本；调用方在 `finally` 释放实际返回的样本。已转交后的 `snapshot.release()` 幂等。Native、Console 和直接调用共享同一份采用选择。
 - Turn 保留当时的实际授权、冻结数据和执行目标。新派发须通过 Host 执行授权、目标 App 当前可执行状态和接收页打开身份检查。`readPublicRefs()` 读取本轮选定且获准直接读取的 public 值，显式空数组选取零项。整批必须符合原选取和大小边界。
 - 单 App 实例同时只受理一个实际业务操作，另一 App 可独立工作。同一有效 Turn 重提相同 `invocationId` 与请求时，按读取授权等待或读取原记录。收据按 App 实例与 `invocationId` 查询。正文过期后，原有效 Turn 仍保留防重事实。
+- Host 负责一批普通模型 Tool Call 的调度与结果收集：同一原 App 实例按调用顺序串行派发，跨 App 独立操作可并行；统一反馈各调用的真实结果。Runtime 不感知模型批次、不提供隐式队列，保留 `INVOCATION_BUSY`。普通调用共享原 Turn，不因上一调用更新页面自动刷新原 Context、Ref 或资格；等待结束不等于实际执行结束。
 - `Receipt` 表示已受理终态，`completed` 记录实际业务返回，`rejected` 确认未进入 handler，`unknown` 表示结果不明。`pending` 表示已受理而等待结束，未受理的拒绝带 `admitted: false`，`unavailable` 表示无法读取结果。已派发调用继续持有原依据与资源，直至实际执行终结或退出。
 - Tool 返回操作结果及恢复所需信息，View 呈现业务数据。业务写入成功而投影失败时，保留实际写入结果并报告投影故障。结果不明时，App 或 Host 按业务事实处理恢复。
 
@@ -90,14 +91,15 @@
 
 常见需求可由可选 helper、适配器或例子支持。只有跨应用通用、框架能够独立判断且属于框架所有权的责任，才进入必需内核路径。
 
-`@aotui/core` 是单包三入口。根入口提供共享身份、Schema、AppSnapshot、Turn 与 Receipt 合同。`/producer` 负责完整同步提交、原执行表和接收页入口校验。`/host` 负责同源采样、一次性采用、调用受理与收据读取。低级 Host 在一份 Turn 中明确选取正文、工具、Ref 和关闭资格。源 App 关闭后原轮仍能读取获准的 public 数据。调用方等待结束后，实际执行持有持续到确认终结。[可执行 Core 示例](core/examples/public-core.ts)
+`@aotui/core` 是单包三入口。根入口提供共享身份、Schema、AppSnapshot、Turn 与 Receipt 合同。`/producer` 负责固定行为注册、完整同步提交和原 opening 的执行校验。`/host` 负责同源采样、历史持有、一次性采用、调用受理与收据读取。低级 Host 在一份 Turn 中明确选取正文、工具、Ref 和关闭资格。源 App 关闭后原轮仍能读取获准的 public 数据。调用方等待结束后，实际执行持有持续到确认终结。[可执行 Core 示例](core/examples/public-core.ts)
 
 ### SDK：作者合同
 
 - 从纯 TypeScript 的 `@aotui/sdk` 根入口导入 `createApp`、`createView` 和 `defineViewType`。App 声明稳定的 View 句柄，提交由当前业务状态生成的完整 Markdown、Ref 和工具绑定。给工厂传入 `app_name`，与 `package.json` 的 `aotui.app_name` 一致。`generate-aoapp` 从 `aotui` 读取 App 名及可选的 `whatItIs`、`whenToUse`，从包顶层读取标准的 `version`、`description`、`main` 和 `types`。
 - 在 `initialize(app)` 中一次调用 `app.defineViewTypes(...)`。用纯 Handle 的 `frame` 提供完整当前页面数据，并同步 `app.publish(builder)`。检查 `PublishResult`，以健康首帧作为初始化成功条件。需要改变导航时，App 根据提交结果安装自己的新导航状态。
-- 参数值域使用 JSON。SDK 支持直接声明 JSON Schema、可导出 draft-2020-12 的 Standard JSON Schema v1，以及可选的 TypeBox。Core 按 JSON Schema 2020-12 的受支持子集校验。Tool 参数根是对象，具名业务字段中的 `{}` 或 `Type.Unknown()` 接受有界 JSON。Ref 值 Schema 和 `refParam` 值结构需要有明确的根形状，并校验实际值。Standard JSON Schema 可在完整 Tool 输入根、Ref 值和 `refParam` 值 Schema 处导出。作为普通子属性时先显式导出 JSON Schema。Provider 能否表达这一声明由 Host 选定的模式与适配器决定。Core 执行实际导出的约束，第三方回调中未导出的业务检查由 App 执行。
+- 参数值域使用 JSON。SDK 默认推荐直接声明普通 JSON Schema，其次使用可导出 draft-2020-12 的 Standard JSON Schema v1；现有 TypeBox 作者便利继续支持。新作者示例与 Agent Builder Skill 不新增 TypeBox 专用依赖。Core 按 JSON Schema 2020-12 的受支持子集校验。Tool 参数根是对象，具名业务字段中的 `{}` 或 `Type.Unknown()` 接受有界 JSON。Ref 值 Schema 和 `refParam` 值结构需要有明确的根形状，并校验实际值。Standard JSON Schema 可在完整 Tool 输入根、Ref 值和 `refParam` 值 Schema 处导出。作为普通子属性时先显式导出 JSON Schema。Provider 能否表达这一声明由 Host 选定的模式与适配器决定。Core 执行实际导出的约束，第三方回调中未导出的业务检查由 App 执行。
 - 当前公共 Schema 不支持 `pattern` 关键字；声明期给出明确诊断。App 普通业务参数可以名为 `pattern`，业务格式验证仍归 App，不因同名而禁用。
+- 需要中途交互或取消的长耗时任务由 App 启动后台工作、提交真实运行状态并尽快返回启动收据，后续更新 View，必要时调用 `requestAttention()`，用普通 Tool 提供取消。不要让整个长任务占据 `execute()` 导致同 App 取消工具 Busy；启动、完成及取消请求、实际终止分别据实表达，后台任务及关闭清理由 App 负责。不设固定 handler 时长，也不新增框架任务系统。
 - 公共文档、类型、示例和错误提示构成同一作者合同。评价 SDK 要看 Agent 能否只靠公开入口生成正确 App、修复成本与私有 API 依赖，而非仅看代码行数。
 
 ### Runtime：身份、执行与资源生命周期
@@ -109,7 +111,7 @@
 - 按 App 隔离声明、命名和投影错误，保留健康 App 的工作能力；错误不能被静默丢弃或伪装成成功快照。
 - 关闭时停止接纳新工作，给已派发操作和 App 清理有限宽限期。到期后 Runtime 主动请求后端终止，未确认的派发结果记为 `unknown`。调用方的等待超时只结束本次等待。App 报告清理结果，资源所有者根据实际退出确认释放，Desktop 和 Runtime 汇总子级与各自承担的失败。
 - 运行实例、Desktop、Runtime 通过各自的 `beginClose()` 关闭。已结算的关闭若仍持有资源，可从原所有者或仍在关闭的上级重试释放，保留首次错误。冷重启由 Host 关闭后再打开，永久删除业务数据由 App 或 Host 单独处理。
-- 默认 Node Worker 提供可信 App 的线程和生命周期边界，OS 权限隔离由有相应能力的执行后端承担。固定命令 App 使用 `aotui-app` major 3，Host 桥接使用 `aotui-stdio` major 4。目录和通知关联原实例。通道结束、实际退出与资源释放各有独立确认条件。 [Runtime README](runtime/README.md)
+- 默认 Node Worker 提供可信 App 的线程和生命周期边界，OS 权限隔离由有相应能力的执行后端承担。固定命令 App 使用 `aotui-app` major 4，Host 桥接使用 `aotui-stdio` major 4。App 提交当前 Frame，Runtime 按需拉取并持有原观察与私有 Context。目录和通知关联原实例。通道结束、实际退出与资源释放各有独立确认条件。 [Runtime README](runtime/README.md)
 - `worker.maxWorkers` 限制实际占用的执行槽位，默认 `Number.POSITIVE_INFINITY`。执行槽位和模型请求预算各由自己的资源边界约束。
 - Worker 限额的完整策略留待讨论。保留真实计数、退出与清理，不新增配额平台、自动回收、队列或后台重试机制；暂停或切换话题不自动等于销毁 App。
 
@@ -121,9 +123,9 @@
 
 ### Host：投影集成与上下文预算
 
-- Host 将选中的页面、历史、指令、其他来源、Tools 和预留输出计入实际模型请求预算。预算检查先于采用最终选取。单 App 的 UTF-8 JSON 字节边界保护提交、传输及持有资源，模型 token 按实际请求另计。
+- Host 将选中的页面、历史、指令、其他来源、Tools 和预留输出计入实际模型请求预算。预算检查先于采用最终选取。模型 token 按实际请求计量。JSON 捕获、传输和快照持有各自检查实际资源接纳。
 - 页面更新通知供已打开的预览按需刷新。App 在后台任务结束等值得关注的时刻，用零参数 `requestAttention()` 提醒 Host。Host 核对发出提醒的实例和会话启用范围，再决定是否发起模型请求。刷新预览与正式观察独立安排，模型从下一轮正式采用的完整页面读取业务结果。
-- Node Worker 与外部 App 共用完整逻辑投影的字节语义，Core 校验实际 JSON 大小、深度与节点。App 根据 `PublishResult` 处理容量失败。真实传输、Ref 参数展开及保留资源分别受其实际边界保护。
+- Node Worker 与外部 App 共用完整投影的数据合同。Core 校验 JSON 及其业务语义，实际 JSON 捕获、传输、Ref 参数展开及 Runtime 持有资源在各自的分配入口保护。App 根据 `PublishResult` 处理本地失败，Host 按真实观察结果处理后续接纳失败。
 - 不用自动隐藏已打开页面来绕过容量约束。分页、正文范围和导航由 App 设计；复杂全局配额、自动摘要和回收策略不因现有限额而获准。
 - 系统提示、Ref 地址说明、App 流程说明和真实 Tools 必须一致。应用过滤也应作用于诊断，不能借日志暴露被禁用的应用信息。
 - 按实际资源所有权判断能力和释放状态。页面从预览中消失不证明底层进程或在途调用已经释放。

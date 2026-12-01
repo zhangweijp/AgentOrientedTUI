@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { checkJsonLimits, copyJson, SnapshotDataError } from './json.js';
 import { createSnapshotCore } from './store.js';
-import { DEFAULT_SNAPSHOT_LIMITS, refKey } from './snapshot-support.js';
+import { SNAPSHOT_RECEIVE_LIMITS, refKey } from './snapshot-support.js';
 import { validatePreparedSnapshot } from './validate-snapshot.js';
 import { compileToolParameters } from '../tool/tool-parameters.js';
 import { SNAPSHOT_SCHEMA_VERSION, type PreparedAppSnapshotDraft, type SnapshotCore, type SnapshotStoreOptions } from './types.js';
@@ -14,7 +14,7 @@ const taskSchema = (() => {
     if (!compiled.ok) throw new Error('Fixture Tool Schema must compile');
     return compiled.contract.schema;
 })();
-const declarations = [{ name: 'Workspace', multiplicity: 'single', id: 'workspace', tools: [{ name: 'complete_task', description: 'Complete selected task', inputSchema: taskSchema }] }, { name: 'FileDetail', multiplicity: 'single', id: 'detail', tools: [] }] as const;
+const declarations = [{ name: 'Workspace', multiplicity: 'single', contextual: false, hasClose: true, id: 'workspace', tools: [{ name: 'complete_task', description: 'Complete selected task', inputSchema: taskSchema }] }, { name: 'FileDetail', multiplicity: 'single', contextual: false, hasClose: true, id: 'detail', tools: [] }] as const;
 
 function draft(
     sourceEpoch = 1,
@@ -65,81 +65,50 @@ function published(core: SnapshotCore, next: PreparedAppSnapshotDraft) {
     return result.snapshot;
 }
 
-describe('Snapshot Store limits', () => {
-    it('uses its original limits after the caller mutates, replaces or deletes them', () => {
-        const limits = { maxSnapshotBytes: 4096 };
-        const options: typeof identity & { limits?: typeof limits } = { ...identity, limits };
+describe('Snapshot Store resource configuration', () => {
+    it('captures the current allocation budget and protects the original when admission fails', () => {
+        const options: SnapshotStoreOptions & { maxCurrentBytes?: number } = { ...identity, maxCurrentBytes: 8192 };
         const core = createSnapshotCore(options);
         try {
             const first = published(core, draft());
-            const oversized = [...draft().views.map(v => ({ ...v, body: 'x'.repeat(4096) }))];
-            const rejectOversized = (seq: number) => {
-                expect(core.committer.accept(draft(seq, 'task-a', { views: oversized }))).toMatchObject({
-                    status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' },
-                });
-                expect(core.store.readLatest('task_app')).toMatchObject({ status: 'degraded' });
-                expect(core.store.getById(first.id)).toMatchObject({ status: 'found', snapshot: first });
-            };
-            limits.maxSnapshotBytes = 8192;
-            rejectOversized(2);
-            options.limits = { maxSnapshotBytes: 8192 };
-            rejectOversized(3);
-            delete options.limits;
-            rejectOversized(4);
-            expect(published(core, draft(5, 'task-b')).revision).toBe(2);
+            const oversized = [...draft().views.map(view => ({ ...view, body: 'x'.repeat(8192) }))];
+            options.maxCurrentBytes = 65536;
+            expect(core.committer.accept(draft(2, 'task-a', { views: oversized })))
+                .toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
+            expect(core.store.readLatest('task_app')).toMatchObject({ status: 'degraded' });
+            expect(core.store.getById(first.id)).toMatchObject({ status: 'found', snapshot: first });
+            expect(published(core, draft(3, 'task-b')).revision).toBe(2);
         } finally { core.lifecycle.dispose(); }
     });
 
-    it('uses defaults for omitted and undefined values and accepts null-prototype limits and zero', () => {
-        for (const options of [{}, { limits: undefined }, { limits: { maxSnapshotBytes: undefined } },
-            Object.assign(Object.create(null), { limits: Object.assign(Object.create(null), DEFAULT_SNAPSHOT_LIMITS) })]) {
+    it('uses defaults for omitted and undefined values and accepts zero as a real budget', () => {
+        for (const options of [{}, { maxCurrentBytes: undefined }, Object.create(null)]) {
             const core = createSnapshotCore(Object.assign(options, identity));
             try { expect(published(core, draft()).revision).toBe(1); }
             finally { core.lifecycle.dispose(); }
         }
-        const core = createSnapshotCore({ ...identity, limits: { maxSnapshotBytes: 0 } });
+        const core = createSnapshotCore({ ...identity, maxCurrentBytes: 0 });
         try {
             expect(core.committer.accept(draft(), declarations)).toMatchObject({ status: 'rejected' });
             expect(core.committer.accept(draft(2, 'task-a', { views: [], refs: {}, tools: {} }), [])).toMatchObject({ status: 'rejected' });
         } finally { core.lifecycle.dispose(); }
     });
 
-    it('rejects inherited, hidden and accessor options without reading limits', () => {
-        let reads = 0;
-        const accessor = { get limits() { reads++; return { maxSnapshotBytes: 1 }; } };
-        for (const options of [accessor, Object.create(accessor), Object.create({ limits: undefined }),
-            Object.defineProperty({}, 'limits', { value: undefined })]) {
-            expect(() => createSnapshotCore(Object.assign(options, identity))).toThrow(expect.objectContaining({ name: 'TypeError', message: expect.stringContaining('limits') }));
+    it('rejects inherited, hidden and accessor resource configuration without reading it', () => {
+        let read = 0;
+        const accessor = { get maxCurrentBytes() { read++; return 1; } };
+        for (const options of [accessor, Object.create(accessor), Object.create({ maxCurrentBytes: undefined }),
+            Object.defineProperty({}, 'maxCurrentBytes', { value: undefined })]) {
+            expect(() => createSnapshotCore(Object.assign(options, identity)))
+                .toThrow(expect.objectContaining({ name: 'TypeError', message: expect.stringContaining('maxCurrentBytes') }));
         }
-        expect(reads).toBe(0);
+        expect(read).toBe(0);
     });
 
-    it('rejects invalid shapes and invalid field descriptors without reading values', () => {
-        let reads = 0;
-        const accessor = { get maxSnapshotBytes() { reads++; return 1; } };
-        class CustomLimits { maxSnapshotBytes = 1; }
-        const invalid: [unknown, string][] = [
-            [null, 'limits'], [[], 'limits'], [new CustomLimits(), 'limits'], ['wrong', 'limits'],
-            [Object.create({ maxSnapshotBytes: 1 }), 'limits'], [{ unexpected: 1 }, 'limits.unexpected'],
-            [{ [Symbol('extra')]: 1 }, 'limits.Symbol(extra)'],
-            [accessor, 'limits.maxSnapshotBytes'], [Object.defineProperty({}, 'maxSnapshotBytes', { value: undefined }), 'limits.maxSnapshotBytes'],
-        ];
-        for (const [limits, field] of invalid) {
-            expect(() => createSnapshotCore({ ...identity, limits } as SnapshotStoreOptions))
-                .toThrow(expect.objectContaining({ name: 'TypeError', message: expect.stringContaining(field) }));
-        }
-        expect(reads).toBe(0);
-    });
-
-    it('enforces each default ceiling and accepts zero for every field', () => {
-        for (const [field, max] of Object.entries(DEFAULT_SNAPSHOT_LIMITS)) {
-            createSnapshotCore({ ...identity, limits: { [field]: 0 } }).lifecycle.dispose();
-            expect(() => createSnapshotCore({ ...identity, limits: { [field]: max + 1 } }))
-                .toThrow(expect.objectContaining({ name: 'RangeError', message: expect.stringContaining(`limits.${field}`) }));
-        }
-        for (const maxSnapshotBytes of [NaN, Infinity, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, '1', null, false]) {
-            expect(() => createSnapshotCore({ ...identity, limits: { maxSnapshotBytes } } as SnapshotStoreOptions))
-                .toThrow(expect.objectContaining({ name: 'RangeError', message: expect.stringContaining('limits.maxSnapshotBytes') }));
+    it('rejects nonnumeric, nonfinite or negative resource budgets', () => {
+        for (const maxCurrentBytes of [NaN, Infinity, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, '1', null, false]) {
+            expect(() => Reflect.apply(createSnapshotCore, undefined, [{ ...identity, maxCurrentBytes }]))
+                .toThrow(expect.objectContaining({ name: 'RangeError', message: expect.stringContaining('maxCurrentBytes') }));
         }
     });
 });
@@ -255,12 +224,12 @@ describe('M1 pure Core — schema & safe value contract', () => {
         const deep = { a: { b: { c: { d: 1 } } } };
         expect(validatePreparedSnapshot({
             ...draft(), refs: { [KEY]: { ...draft().refs[KEY], target: { kind: 'snapshot-value', payload: deep } } },
-        }, { ...DEFAULT_SNAPSHOT_LIMITS, maxDepth: 6 }).ok).toBe(false);
+        }, { ...SNAPSHOT_RECEIVE_LIMITS, maxDepth: 6 }).ok).toBe(false);
         const big = 'x'.repeat(1_000);
         const value = { ...draft(), refs: {
             [KEY]: { ...draft().refs[KEY], target: { kind: 'snapshot-value', payload: { big } } },
         } };
-        expect(validatePreparedSnapshot(value, { ...DEFAULT_SNAPSHOT_LIMITS, maxSnapshotBytes: 100 }).ok).toBe(false);
+        expect(validatePreparedSnapshot(value, { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: 100 }).ok).toBe(false);
     });
 
     it.each([[Array(10_000).fill(0)], [[...Array(8_000).fill(0), 'x'.repeat(328 * 1024)]]])
@@ -268,8 +237,8 @@ describe('M1 pure Core — schema & safe value contract', () => {
         const input = draft();
         const value = { ...input, refs: { [KEY]: { ...input.refs[KEY], valueSchema: { type: 'array', items: {} }, target: { kind: 'snapshot-value', payload } } } };
         expect(validatePreparedSnapshot(value).ok).toBe(true);
-        expect(validatePreparedSnapshot(value, { ...DEFAULT_SNAPSHOT_LIMITS, maxNodes: 1000 }).ok).toBe(false);
-        expect(validatePreparedSnapshot(value, { ...DEFAULT_SNAPSHOT_LIMITS, maxSnapshotBytes: 1024 }).ok).toBe(false);
+        expect(validatePreparedSnapshot(value, { ...SNAPSHOT_RECEIVE_LIMITS, maxNodes: 1000 }).ok).toBe(false);
+        expect(validatePreparedSnapshot(value, { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: 1024 }).ok).toBe(false);
     });
 });
 
@@ -435,7 +404,7 @@ describe('M1 Core — Ref identity, source scope and View generation', () => {
 
 describe('M1 Core — retention, leases, restart and capacity', () => {
     it('protects leased historical snapshots and rejects a commit when all retention is pinned', () => {
-        const core = createSnapshotCore({ ...identity, maxHeldSnapshotBytes: 0 });
+        const core = createSnapshotCore({ ...identity, maxHeldSnapshotBytes: 512 });
         const first = published(core, draft());
         const held = core.store.acquire(first.id);
         expect(held.status).toBe('acquired');
@@ -508,7 +477,7 @@ describe('M1 Core — retention, leases, restart and capacity', () => {
     });
 
     it('releases unleased versions immediately while retaining the current snapshot', () => {
-        const core = createSnapshotCore({ ...identity, maxHeldSnapshotBytes: 0 });
+        const core = createSnapshotCore({ ...identity, maxHeldSnapshotBytes: 512 });
         const a = published(core, draft(1, 'a'));
         const b = published(core, draft(2, 'b'));
         const c = published(core, draft(3, 'c'));
@@ -553,8 +522,11 @@ describe('M1 Core — in-memory behavior under repeated independent commits', ()
 describe('M1 Core — adversarial resource and publication invariants', () => {
     it('shares one retained sample across 1025 holders and releases it at the last owner', () => {
         const core = createSnapshotCore(identity);
-        const first = published(core, draft());
-        const bytes = core.store.inspect().currentBytes;
+        const firstFrame = draft();
+        const first = published(core, firstFrame);
+        const captured = validatePreparedSnapshot(firstFrame);
+        if (!captured.ok) throw new Error('Expected a valid first Frame');
+        const bytes = captured.value.bytes;
         const holds = Array.from({ length: 1025 }, () => {
             const acquired = core.store.acquire(first.id);
             if (acquired.status !== 'acquired') throw new Error(acquired.issue.message);
@@ -618,7 +590,9 @@ describe('M1 Core — adversarial resource and publication invariants', () => {
 
     it('can recover from a full pinned history without altering a retained historical Ref', () => {
         const firstDraft = draft(1, 'a');
-        const maxHeldSnapshotBytes = Buffer.byteLength(JSON.stringify({ ...firstDraft, viewTypes: declarations }));
+        const captured = validatePreparedSnapshot(firstDraft);
+        if (!captured.ok) throw new Error('Expected a valid first Frame');
+        const maxHeldSnapshotBytes = captured.value.bytes + 512;
         const core = createSnapshotCore({ ...identity, maxHeldSnapshotBytes });
         const first = published(core, firstDraft);
         const lease = core.store.acquire(first.id);
@@ -721,7 +695,7 @@ describe('M1 Core — nonpublishable Producer input and explicit prepare failure
                 },
             },
         });
-        const validation = validatePreparedSnapshot(input, { ...DEFAULT_SNAPSHOT_LIMITS, maxSnapshotBytes: 1_024 });
+        const validation = validatePreparedSnapshot(input, { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: 1_024 });
         expect(validation.ok).toBe(false);
         if (!validation.ok) expect(validation.issue.code).toBe('SNAPSHOT_CAPACITY');
     });
@@ -759,9 +733,9 @@ describe('M1 Core — edge-case schema and retention gates', () => {
     });
 
     it('enforces aggregate JSON nodes and bytes instead of allowing unbounded cloning', () => {
-        const tooManyNodes = validatePreparedSnapshot(draft(), { ...DEFAULT_SNAPSHOT_LIMITS, maxNodes: 10 });
+        const tooManyNodes = validatePreparedSnapshot(draft(), { ...SNAPSHOT_RECEIVE_LIMITS, maxNodes: 10 });
         expect(tooManyNodes).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_SERIALIZATION_ERROR' } });
-        const tooManyBytes = validatePreparedSnapshot(draft(), { ...DEFAULT_SNAPSHOT_LIMITS, maxSnapshotBytes: 0 });
+        const tooManyBytes = validatePreparedSnapshot(draft(), { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: 0 });
         expect(tooManyBytes).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_CAPACITY' } });
     });
 
@@ -801,7 +775,7 @@ describe('M1 Core — defensive JSON boundary edge cases', () => {
         cycle.push(cycle);
         const limits = { maxDepth: 2, maxNodes: 16, maxApproxBytes: 256 };
         for (const value of [getter, hidden, cycle, [, 0], { [Symbol('key')]: 0 }, Object.create({ a: 0 }),
-            { value: Infinity }, [[[[null]]]], Array(16).fill(null), '大'.repeat(100)]) {
+            { value: Infinity }, [[[[null]]]], Array(16).fill(null), '大'.repeat(130)]) {
             let issue: unknown;
             try { copyJson(value, limits); } catch (error) { issue = error; }
             expect(issue).toBeInstanceOf(SnapshotDataError);
@@ -810,7 +784,7 @@ describe('M1 Core — defensive JSON boundary edge cases', () => {
         }
         expect(reads).toBe(0);
         const shared = { value: -0 };
-        expect(checkJsonLimits([shared, shared], limits)).toBeUndefined();
+        expect(checkJsonLimits([shared, shared], limits)).toBe(false);
         expect(Object.is(shared.value, -0)).toBe(true);
         expect(Object.isFrozen(shared)).toBe(false);
     });
@@ -853,7 +827,9 @@ describe('M1 Core — defensive JSON boundary edge cases', () => {
     });
     it('keeps held prior snapshots bounded and releases all holds on dispose', () => {
         const firstDraft = draft();
-        const maxHeldSnapshotBytes = Buffer.byteLength(JSON.stringify({ ...firstDraft, viewTypes: declarations }));
+        const captured = validatePreparedSnapshot(firstDraft);
+        if (!captured.ok) throw new Error('Expected a valid first Frame');
+        const maxHeldSnapshotBytes = captured.value.bytes + 512;
         const core = createSnapshotCore({ ...identity, now: () => 0, maxHeldSnapshotBytes });
         const first = published(core, firstDraft);
         const firstOwner = core.store.acquire(first.id);

@@ -6,16 +6,16 @@ import * as host from './host.js';
 it('exposes shared validation, producer operations and trusted Host operations on their declared entries', () => {
     expect(Object.keys(core).sort()).toEqual([
         'AOTUIError', 'SnapshotDataError', 'ViewMultiplicity', 'canonicalJson', 'captureAppMetadata',
-        'checkWireJson', 'compileToolParameters', 'compileValueSchema', 'copyJson', 'copyWireJson',
+        'checkJsonLimits', 'checkWireJson', 'compileToolParameters', 'compileValueSchema', 'copyJson', 'copyWireJson',
         'isInstanceName', 'isRefId', 'isToolResultData', 'isViewTypeName', 'utf8Size',
     ].sort());
     expect(Object.keys(producer).sort()).toEqual([
-        'APP_LIFECYCLE_PROTOCOL', 'SemanticProjectionCoordinator', 'TOOL_REQUEST_LIMITS', 'VIEW_TYPE_TOOL_PROTOCOL',
+        'APP_LIFECYCLE_PROTOCOL', 'SemanticProjectionCoordinator', 'VIEW_TYPE_TOOL_PROTOCOL',
         'ViewToolContractError', 'captureSnapshotDraftEnvelope', 'captureSnapshotPrepareIssue', 'captureViewTypes', 'commitAppFrame',
         'createRefCapture', 'createViewOwnedTools', 'hasViewTypeToolAuthoringProtocol', 'isTUIAppFactory', 'readAppFactory', 'validatePreparedSnapshot',
     ].sort());
     expect(Object.keys(host).sort()).toEqual([
-        'RAW_TOOL_ARGUMENT_LIMITS', 'REF_ADDRESS_PREFIX', 'captureSnapshotDraftEnvelope', 'captureSnapshotPrepareIssue', 'createAppInteraction',
+        'INVOCATION_INPUT_LIMITS', 'REF_ADDRESS_PREFIX', 'captureSnapshotDraftEnvelope', 'captureSnapshotPrepareIssue', 'createAppInteraction',
         'createHostedAppInteraction', 'createSnapshotCore', 'createTurnCoordinator', 'encodeRefLiteral', 'formatRefPath', 'parseRefAddress',
         'prepareViewTypeParameters', 'refConsumerAllowed', 'refPath', 'scopeAllows',
     ].sort());
@@ -38,14 +38,14 @@ it('dispatches the original committed binding only through its adopted turn, the
     const registry = producer.createViewOwnedTools(identity.appId, identity.instanceId);
     const projection = new producer.SemanticProjectionCoordinator({ identity: () => identity });
     const snapshots = host.createSnapshotCore(identity);
-    registry.defineViewTypes([{ name: 'Detail', multiplicity: 'multiple', tools: [
-        { name: 'read', description: 'Read', inputSchema: { type: 'object', properties: {} } },
-    ] }]);
     let calls = 0;
+    registry.defineViewTypes([{ name: 'Detail', multiplicity: 'multiple', contextual: true, tools: [
+        { name: 'read', description: 'Read', inputSchema: { type: 'object', properties: {} },
+            execute(_args, context) { calls++; return { success: true, data: context }; } },
+    ] }]);
     const commit = producer.commitAppFrame(projection, registry, () => ({ views: [{
         type: 'Detail', idPrefix: 'doc', owner: {}, body: 'Read document', context: { version: 19 },
         refs: [{ id: 'secret', valueSchema: { type: 'string' }, scope: 'private', value: 'private content' }],
-        bindings: [{ name: 'read', execute(_args, context) { calls++; return { success: true, data: context }; } }],
     }] }));
     expect(commit.ok).toBe(true);
     expect(projection.publishTo(snapshots.committer, registry.viewTypes()).status).toBe('published');
@@ -55,11 +55,10 @@ it('dispatches the original committed binding only through its adopted turn, the
             authorize: () => true, canReadReceipt: () => true,
         }, execution: { retain({ sourceEpoch }) {
             expect(projection.token().epoch).toBe(sourceEpoch);
-            const table = registry.retainExecution();
-            return { ...table, execution: { resolve(source) { return {
-                async execute({ effectiveInput }) {
+            return { retainExecution: () => () => {}, release() {}, execution: { resolve(source) { return {
+                async execute({ effectiveInput }, original) {
                     if (source.kind !== 'tool') throw Error('Expected Tool');
-                    return table.invokeTypeTool(source.tool, source.receiver, effectiveInput);
+                    return registry.invokeTypeTool(source.tool, source.receiver, effectiveInput, original);
                 },
             }; } } };
         } },

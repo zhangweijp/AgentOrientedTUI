@@ -22,7 +22,11 @@ function fixture(options: Omit<SnapshotStoreOptions, 'appId' | 'instanceId'> & {
     const core = createSnapshotCore({ ...source, now: () => 0, ...limits });
     const producer = new SemanticProjectionCoordinator({ identity: () => source });
     const registry = createViewOwnedTools(source.appId, source.instanceId);
-    registry.defineViewTypes([{ name: 'File', multiplicity: 'multiple', tools: definitions }]);
+    registry.defineViewTypes([{ name: 'File', multiplicity: 'multiple', contextual: true,
+        tools: definitions.map(definition => ({ ...definition, enabled: context => context?.index !== 1 || definition.name === 'read',
+            execute: () => ({ success: true }) })),
+        onClose: { enabled: context => context?.index === 0, execute: () => ({ success: true }) },
+    }]);
     const owners = Array.from({ length: viewCount }, () => ({}));
     function publish(text = 'before', count = owners.length) {
         const result = commitAppFrame(producer, registry, () => ({
@@ -31,10 +35,7 @@ function fixture(options: Omit<SnapshotStoreOptions, 'appId' | 'instanceId'> & {
                     id: 'text', scope: 'protected', value: { text: 'private-payload-' + text }, valueSchema,
                     refType: 'FileText',
                 }],
-                bindings: definitions.map(({ name }) => ({
-                    name, enabled: () => index !== 1 || name === 'read', execute: () => ({ success: true }),
-                })),
-                onClose: { enabled: () => index === 0, execute: () => ({ success: true }) },
+                context: { index },
             })),
         }));
         if (!result.ok) throw Error(result.issue.message);
@@ -308,7 +309,7 @@ describe('Sample and underlying data retention', () => {
         } finally { f.dispose(); }
     });
 
-    it('drops a stopped or genuinely foreign hosted sample and releases both owners', () => {
+    it('drops a stopped or genuinely foreign hosted sample and releases its Runtime hold', () => {
         const f = fixture(), other = fixture({ instanceId: 'different' });
         try {
             for (const [ops, source] of [[f.operations, other], [other.operations, other]] as const) {
@@ -318,7 +319,7 @@ describe('Sample and underlying data retention', () => {
                 if (acquired.status !== 'acquired') throw Error(acquired.issue.code);
                 if (ops === other.operations) other.core.lifecycle.stop();
                 const released = vi.fn();
-                expect(ops.begin({ status: 'sampled', hold: acquired.hold, execution, retainExecution: () => () => {}, release: released }))
+                expect(ops.begin({ status: 'sampled', hold: { ...acquired.hold, release() { released(); acquired.hold.release(); } }, execution }))
                     .toMatchObject({ status: 'rejected' });
                 expect(released).toHaveBeenCalledOnce();
                 expect(source.core.store.inspect().activeHolds).toBe(0);
@@ -335,8 +336,8 @@ describe('Sample and underlying data retention', () => {
             const held = other.core.store.acquire(source.id);
             if (held.status !== 'acquired') throw Error(held.issue.code);
             const released = vi.fn();
-            const result = f.operations.begin({ status: 'sampled', hold: held.hold, execution,
-                retainExecution: () => () => {}, release: released });
+            const result = f.operations.begin({ status: 'sampled',
+                hold: { ...held.hold, release() { released(); held.hold.release(); } }, execution });
             expect(result).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_UNAVAILABLE' } });
             expect(released).toHaveBeenCalledOnce();
             expect(other.core.store.inspect().activeHolds).toBe(0);

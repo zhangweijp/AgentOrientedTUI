@@ -230,7 +230,7 @@ it('carries the original validated business input from authorization into the ac
     const result = business(await turn.invoke(run.request(snapshot, 'find')));
     expect(result).toEqual({ success: true, data: { view: 'first', args: good } });
     expect(run.authorized[0]).toMatchObject({ rawInput: good, effectiveInput: good });
-    expect(run.posts()[0]).toMatchObject({ tool: { name: 'find', viewType: 'Detail' }, input: good });
+    expect(run.posts()[0]).toMatchObject({ tool: 'find', viewType: 'Detail', input: good });
     expect(await run.entries()).toEqual([{
         name: 'find', context: { enabled: true, target: 'first' }, input: good, frozen: true, nestedFrozen: true,
     }]);
@@ -252,7 +252,7 @@ it.each(['enum', 'type', 'size', 'range', 'null', 'missing', 'extra', 'getter', 
             case 'missing': delete input.q; break;
             case 'extra': input.EXTRA_PRIVATE = 'PRIVATE_INPUT'; break;
             case 'getter': Object.defineProperty(input, 'e', { enumerable: true, get: getter }); break;
-            case 'bytes': input.payload = { text: 'x'.repeat(128 * 1024) }; break;
+            case 'bytes': input.payload = { text: 'x'.repeat(32 * 1024 * 1024 + 1) }; break;
         }
         expect(await turn.invoke(run.request(snapshot, 'invalid', 'find', input))).toMatchObject({
             status: 'rejected', admitted: false,
@@ -263,14 +263,14 @@ it.each(['enum', 'type', 'size', 'range', 'null', 'missing', 'extra', 'getter', 
         expect(getter).not.toHaveBeenCalled();
     });
 
-it('keeps the shared raw input node boundary before dispatch', async () => {
+it('keeps the real request node guard while accepting inputs above the old raw budget', async () => {
     const run = await start();
     const { snapshot, turn } = await run.adopt();
-    const input = { flags: Array<boolean>(9_998).fill(true) };
+    const input = { flags: Array<boolean>(12_000).fill(true) };
     expect(business(await turn.invoke(run.request(snapshot, 'under', 'flags', input))).data)
-        .toEqual({ count: 9_998, allTrue: true });
-    expect(await turn.invoke(run.request(snapshot, 'over', 'flags', { flags: Array<boolean>(9_999).fill(true) })))
-        .toMatchObject(receiptIssue('INVOCATION_INVALID', false));
+        .toEqual({ count: 12_000, allTrue: true });
+    expect(await turn.invoke(run.request(snapshot, 'over', 'flags', { flags: Array<boolean>(2_000_001) })))
+        .toMatchObject(receiptIssue('INVOCATION_CAPACITY', false));
     expect(run.authorized).toHaveLength(1);
     expect(run.posts()).toHaveLength(1);
     expect(await run.entries()).toHaveLength(1);
@@ -447,11 +447,9 @@ it('exposes read-only snapshots while the backend gate denies both direct operat
         expect(snapshot.views).toHaveLength(2);
         expect(snapshot.tools).toEqual([]);
         expect(snapshot.refs).toMatchObject([{ refId: 'word', scope: 'public' }]);
-        const operation = run.sent.findLast(item => item.kind === 'observe' && item.retain);
-        const viewId = snapshot.views[0].id;
-        expect(operation?.id).toBeDefined();
-        const audit = { kind: 'invoke', sampleId: operation!.id, viewId } as const;
-        run.wire.transport!.send({ ...audit, id: 'tools-off', operation: 'tool', tool: { name: 'find', viewType: 'Detail' }, input: good });
+        const view = snapshot.views[0];
+        const audit = { kind: 'invoke', viewId: view.id, viewInstanceId: view.viewInstanceId, viewType: 'Detail' } as const;
+        run.wire.transport!.send({ ...audit, id: 'tools-off', operation: 'tool', tool: 'find', viewType: 'Detail', input: good });
         run.wire.transport!.send({ ...audit, id: 'close-off', operation: 'closeView' });
         for (const id of ['tools-off', 'close-off']) {
             await vi.waitFor(() => expect(run.direct.find(event => 'id' in event && event.id === id)).toMatchObject({

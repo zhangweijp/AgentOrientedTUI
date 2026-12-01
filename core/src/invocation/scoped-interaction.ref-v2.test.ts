@@ -44,13 +44,13 @@ function app(turns: ReturnType<typeof desktop>, appId: string, instanceId: strin
         calls.entered.push(args);
         return { success: true as const, data: { file: args.file } };
     };
-    registry.defineViewTypes([{ name: 'File', id: viewId, multiplicity: 'single', tools: [
-        { name: 'read', description: 'Read the selected file', inputSchema: toolSchema },
+    registry.defineViewTypes([{ name: 'File', id: viewId, multiplicity: 'single', contextual: false, tools: [
+        { name: 'read', description: 'Read the selected file', inputSchema: toolSchema, execute },
     ] }]);
     const owner = {};
     function publish(refs: readonly AppFrameRef[], opening = owner) {
         const committed = commitAppFrame(producer, registry, () => ({ views: [{
-            owner: opening, type: 'File', refs, body: 'Current file', bindings: [{ name: 'read', execute }],
+            owner: opening, type: 'File', refs, body: 'Current file',
         }] }));
         if (!committed.ok) throw Error(committed.issue.message);
         const result = producer.publishTo(core.committer, core.store.inspect().currentSnapshots ? undefined : registry.viewTypes());
@@ -69,14 +69,13 @@ function app(turns: ReturnType<typeof desktop>, appId: string, instanceId: strin
         authorize(context) { calls.authorized.push(context); return control.authorize(); },
         canReadReceipt: () => true,
     }, execution: { retain() {
-        const held = registry.retainExecution();
         return {
             execution: { resolve: source => source.kind === 'tool' ? { execute: context => {
                 calls.dispatched.push(context);
-                return held.invokeTypeTool(source.tool, source.receiver, context.effectiveInput);
+                return registry.invokeTypeTool(source.tool, source.receiver, context.effectiveInput);
             } } : null },
-            retainExecution: held.retainExecution,
-            release() { held.release(); calls.released++; },
+            retainExecution: () => () => {},
+            release() { calls.released++; },
         };
     } } });
     async function close() {
@@ -139,7 +138,7 @@ it('uses the adopted source across same-name replacement and disposal, including
         await authorization.started;
         await source.close();
         expect(source.core.store.inspect()).toMatchObject({ state: 'disposed', activeHolds: 0 });
-        expect(source.registry.inspect()).toMatchObject({ state: 'disposed', retainedBytes: 0 });
+        expect(source.registry.inspect()).toMatchObject({ state: 'disposed', views: 0 });
         expect(source.calls.released).toBe(1);
     } finally {
         authorization.authorize(true);

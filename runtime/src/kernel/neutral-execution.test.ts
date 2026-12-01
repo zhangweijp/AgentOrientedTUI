@@ -98,7 +98,7 @@ it('samples an empty projection explicitly and recovers from a failed observatio
         const app = await desktop.openApp('neutral');
         expect(f.peer.sent.map(request => request.kind)).toEqual(['initialize', 'open']);
         expect(await app.preview()).toMatchObject({ status: 'previewed', views: [] });
-        expect(f.peer.sent.at(-1)).toEqual({ kind: 'observe', id: expect.any(String), retain: false });
+        expect(f.peer.sent.at(-1)).toEqual({ kind: 'observe', id: expect.any(String) });
         mode = 'fault';
         expect(await app.observe()).toEqual({ status: 'rejected', issue: fault });
         expect(desktop.listApps()[0]).toMatchObject({ status: 'running', issue: fault });
@@ -115,7 +115,7 @@ it('samples an empty projection explicitly and recovers from a failed observatio
     } finally { await f.runtime.beginClose().completion; }
 });
 
-it('releases a superseded sample and preserves the latest projection diagnostics', async () => {
+it('rejects a superseded sample and preserves the latest projection diagnostics', async () => {
     const f = controlled((_peer, request) => request.kind === 'observe');
     try {
         const desktop = await f.register(), app = await desktop.openApp('neutral');
@@ -126,8 +126,8 @@ it('releases a superseded sample and preserves the latest projection diagnostics
         const oldRequest = f.peer.sent.at(-1)!;
         const newer = app.observe();
         const newRequest = f.peer.sent.at(-1)!;
-        expect(oldRequest).toMatchObject({ kind: 'observe', retain: true });
-        expect(newRequest).toMatchObject({ kind: 'observe', retain: true });
+        expect(oldRequest).toMatchObject({ kind: 'observe' });
+        expect(newRequest).toMatchObject({ kind: 'observe' });
         expect(newRequest.id).not.toBe(oldRequest.id);
 
         f.peer.reply(newRequest, { status: 'done', frame: empty(3) });
@@ -136,9 +136,8 @@ it('releases a superseded sample and preserves the latest projection diagnostics
         try {
             f.peer.reply(oldRequest, { status: 'done', frame: empty(2) });
             expect(await older).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SEQUENCE_STALE' } });
-            expect(f.peer.sent.filter(request => request.kind === 'releaseSample')).toEqual([
-                { kind: 'releaseSample', id: oldRequest.id },
-            ]);
+            expect(f.peer.sent.filter(request => request.kind === 'observe').map(request => request.id))
+                .toEqual([oldRequest.id, newRequest.id]);
             expect(desktop.listApps()[0]).not.toHaveProperty('issue');
             expect(listener).not.toHaveBeenCalled();
 
@@ -149,8 +148,8 @@ it('releases a superseded sample and preserves the latest projection diagnostics
             if (sampled.status !== 'observed') throw Error(sampled.issue.message);
             expect(sampled.snapshot.release()).toEqual([]);
             expect(latest.snapshot.release()).toEqual([]);
-            expect(f.peer.sent.filter(request => request.kind === 'releaseSample').map(request => request.id))
-                .toEqual([oldRequest.id, active.id, newRequest.id]);
+            expect(f.peer.sent.filter(request => request.kind === 'observe').map(request => request.id))
+                .toEqual([oldRequest.id, newRequest.id, active.id]);
         } finally { latest.snapshot.release(); }
     } finally { await f.runtime.beginClose().completion; }
 });
@@ -175,13 +174,13 @@ it('reports an independent backend failure even when it uses the stale sample co
     } finally { await f.runtime.beginClose().completion; }
 });
 
-it('releases a late invalid frame without replacing the newer healthy projection or its diagnostics', async () => {
+it('rejects a late invalid frame without replacing the newer healthy projection or its diagnostics', async () => {
     const page = { id: 'page', type: 'Page', name: 'Page', viewInstanceId: 'm:1', body: 'current', tools: [], canClose: false };
     const f = controlled((peer, request) => {
         if (request.kind === 'open') {
             peer.reply(request, {
                 status: 'done', frame: { ...empty(), views: [{ ...page, body: 'initial' }] },
-                viewTypes: [{ name: 'Page', id: 'page', multiplicity: 'single', tools: [] }],
+                viewTypes: [{ name: 'Page', id: 'page', multiplicity: 'single', contextual: false, hasClose: false, tools: [] }],
             });
             return true;
         }
@@ -204,12 +203,12 @@ it('releases a late invalid frame without replacing the newer healthy projection
                 result: await older,
                 directoryIssue: desktop.listApps()[0]?.issue,
                 signals: listener.mock.calls,
-                releases: f.peer.sent.filter(request => request.kind === 'releaseSample'),
+                requests: f.peer.sent.filter(request => request.kind === 'observe'),
             }).toEqual({
                 result: { status: 'rejected', issue: expect.objectContaining({ code: 'SNAPSHOT_SEQUENCE_STALE' }) },
                 directoryIssue: undefined,
                 signals: [],
-                releases: [{ kind: 'releaseSample', id: oldRequest.id }],
+                requests: [oldRequest, newRequest],
             });
 
             const preview = app.preview(), previewRequest = f.peer.sent.at(-1)!;
@@ -225,8 +224,8 @@ it('releases a late invalid frame without replacing the newer healthy projection
             expect(listener).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ appId: app.appId, reason: 'projection_failed' }));
             expect(latest.snapshot.views).toEqual([expect.objectContaining({ body: 'current' })]);
             expect(latest.snapshot.release()).toEqual([]);
-            expect(f.peer.sent.filter(request => request.kind === 'releaseSample').map(request => request.id))
-                .toEqual([oldRequest.id, pendingRequest.id, newRequest.id]);
+            expect(f.peer.sent.filter(request => request.kind === 'observe').map(request => request.id))
+                .toEqual([oldRequest.id, newRequest.id, previewRequest.id, pendingRequest.id]);
         } finally { latest.snapshot.release(); }
     } finally { await f.runtime.beginClose().completion; }
 });
@@ -286,7 +285,7 @@ it('keeps the receiver diagnostic through producer failure and recovery notifica
     } finally { await f.runtime.beginClose().completion; }
 });
 
-it('releases a late retained sample without satisfying a later request', async () => {
+it('discards a late reply without satisfying a later request', async () => {
     vi.useFakeTimers();
     const f = controlled((_peer, request) => request.kind === 'observe');
     try {
@@ -296,7 +295,7 @@ it('releases a late retained sample without satisfying a later request', async (
         expect(first.kind).toBe('observe');
         await vi.advanceTimersByTimeAsync(1000);
         expect(await old).toMatchObject({ status: 'rejected', issue: { code: 'APP_REQUEST_TIMEOUT' } });
-        expect(f.peer.sent.at(-1)).toEqual({ kind: 'releaseSample', id: first.id });
+        expect(f.peer.sent.at(-1)).toEqual({ kind: 'observe', id: first.id });
 
         const pending = app.observe();
         const current = f.peer.sent.at(-1)!;
@@ -306,12 +305,12 @@ it('releases a late retained sample without satisfying a later request', async (
         f.peer.reply(first, { status: 'done', frame: empty() });
         await vi.advanceTimersByTimeAsync(0);
         expect(finished).toBe(false);
-        expect(f.peer.sent.at(-1)).toEqual({ kind: 'releaseSample', id: first.id });
+        expect(f.peer.sent.at(-1)).toEqual({ kind: 'observe', id: current.id });
         f.peer.reply(current, { status: 'done', frame: empty() });
         const result = await pending;
         expect(result.status).toBe('observed');
         if (result.status === 'observed') expect(result.snapshot.release()).toEqual([]);
-        expect(f.peer.sent.at(-1)).toEqual({ kind: 'releaseSample', id: current.id });
+        expect(f.peer.sent.at(-1)).toEqual({ kind: 'observe', id: current.id });
     } finally { await f.runtime.beginClose().completion; }
 });
 

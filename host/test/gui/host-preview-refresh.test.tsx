@@ -10,7 +10,7 @@ import { ChatBridge } from '../../src/gui/ChatBridge.js';
 import { TuiDesktopViewer } from '../../src/gui/components/TuiDesktopViewer.js';
 import { appRouter } from '../../src/trpc/router.js';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
-import { createAppInteraction, createSnapshotCore, createTurnCoordinator } from '@aotui/core/host';
+import { createHostedAppInteraction, createSnapshotCore, createTurnCoordinator } from '@aotui/core/host';
 import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator } from '@aotui/core/producer';
 import { createDesktopId, type AppID, type IDesktop, type UpdateSignal } from '@aotui/runtime';
 
@@ -44,18 +44,25 @@ function assembly(topicId: string, instanceId: string) {
     const owner = {};
     const inputSchema = { type: 'object', properties: {}, additionalProperties: false };
     let entries = 0;
-    registry.defineViewTypes([{ name: "Workspace", multiplicity: 'multiple', tools: [{ name: 'inspect', description: 'Inspect current work.', inputSchema }] }]);
-    const authority = createAppInteraction(core.store, { ...identity, now: Date.now,
+    registry.defineViewTypes([{ name: 'Workspace', multiplicity: 'multiple', contextual: false, tools: [{
+        name: 'inspect', description: 'Inspect current work.', inputSchema, execute: () => {
+            entries++;
+            return { success: true, data: { completed: true } };
+        },
+    }] }]);
+    const { interaction: authority } = createHostedAppInteraction(core.store, { ...identity, now: Date.now,
         policy: { project: ({ source }) => ({ refs: [], toolIds: Object.keys(source.tools), closeViewIds: [] }), authorize: () => true, canReadReceipt: () => true },
-        execution: { retain({ sourceEpoch }) {
-            expect(projection.token().epoch).toBe(sourceEpoch);
-            const held = registry.retainExecution();
-            return { release: held.release, retainExecution: held.retainExecution, execution: {
+        async sampleProjection() {
+            const latest = core.store.readLatest(identity.appId);
+            if (latest.status !== 'ready') throw new Error('Expected a current Snapshot');
+            const acquired = core.store.acquire(latest.snapshot.id);
+            if (acquired.status !== 'acquired') throw new Error(acquired.issue.message);
+            return { status: 'sampled', hold: acquired.hold, execution: {
                 resolve: source => source.kind === 'tool' ? {
-                    execute: ({ effectiveInput }) => held.invokeTypeTool(source.tool, source.receiver, effectiveInput),
+                    execute: ({ effectiveInput }, context) => registry.invokeTypeTool(source.tool, source.receiver, effectiveInput, context),
                 } : null,
             } };
-        } } });
+        } });
     const listeners = new Set<(signal: UpdateSignal) => void>();
     let hold: { started: ReturnType<typeof deferred>; resume: ReturnType<typeof deferred> } | undefined;
     const gates: Array<ReturnType<typeof deferred>> = [];
@@ -84,10 +91,7 @@ function assembly(topicId: string, instanceId: string) {
     function publish(body: string, notify = true) {
         businessValue = body;
         const committed = commitAppFrame(projection, registry, () => ({ views: [{ owner, type: 'Workspace', idPrefix: 'work',
-            name: 'Current work', body, refs: [], bindings: [{ name: 'inspect', execute: () => {
-                entries++;
-                return { success: true, data: { completed: true } };
-            } }],
+            name: 'Current work', body, refs: [],
         }] }));
         expect(committed.ok).toBe(true);
         const accepted = projection.publishTo(core.committer, first ? registry.viewTypes() : undefined);

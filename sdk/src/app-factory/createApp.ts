@@ -3,12 +3,12 @@ import {
     type AppID, type AppLaunchConfig, type DesktopID, type JsonObject, type PublishResult as CorePublishResult,
 } from '@aotui/core';
 import {
-    APP_LIFECYCLE_PROTOCOL, VIEW_TYPE_TOOL_PROTOCOL, createRefCapture,
+    APP_LIFECYCLE_PROTOCOL, VIEW_TYPE_TOOL_PROTOCOL,
     type AppLifecycleCallbacks, type AppProjectionFrame, type RuntimeContext, type TUIAppFactory as CoreAppFactory,
 } from '@aotui/core/producer';
 import { captureViewTypes, readViewType, type ViewContextProps, type ViewType } from '../tools/view-type-tool.js';
 import { dataFields, invalid } from './data-fields.js';
-import { capturePublication, type PublishedRef } from './refs.js';
+import { readFrameRef, type PublishedRef } from './refs.js';
 
 declare const viewHandle: unique symbol;
 declare const frameBrand: unique symbol;
@@ -149,7 +149,6 @@ export function createApp(config: CreateAppConfig): TUIAppFactory {
                 throw new SnapshotDataError('VIEW_TYPE_INVALID', 'viewTypes', 'Call app.defineViewTypes before publishing');
             if (typeof builder !== 'function' || Object.getPrototypeOf(builder) === asyncFunction)
                 invalid('$.build', 'Projection builder must be synchronous');
-            const capture = createRefCapture();
             const views: AppProjectionFrame['views'][number][] = [];
             for (const frame of dense(builder(), '$.views')) {
                 const entry = frames.get(frame as object);
@@ -163,13 +162,12 @@ export function createApp(config: CreateAppConfig): TUIAppFactory {
                     continue;
                 }
                 const label = idPrefix ?? type.descriptor.id ?? name;
-                const refs = (output.refs ?? []).map((item, index) => capturePublication(label, capture, item, index));
-                views.push({ owner: handle, type: name, body: output.body, refs, bindings: type.bindings,
+                const refs = (output.refs ?? []).map((item, index) => readFrameRef(label, item, index));
+                views.push({ owner: handle, type: name, body: output.body, refs,
                     ...(idPrefix === undefined ? {} : { idPrefix }),
                     ...(output.name === undefined ? {} : { name: output.name }),
                     // Core validates and freezes this source before calling any predicate or handler.
                     ...(Object.hasOwn(output, 'context') ? { context: output.context! } : {}),
-                    ...(type.onClose === undefined ? {} : { onClose: type.onClose }),
                 });
             }
             return { views };

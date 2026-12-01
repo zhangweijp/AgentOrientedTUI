@@ -37,7 +37,7 @@ try {
 import { ideEntryForRoute } from '@agentina/aotui-ide';`;
     const ideTypeAssertions = `const ideFactory: TUIAppFactory = ideDefault;
 const ideLifecycleSupport: 'app-lifecycle-v4' = ideFactory.appLifecycleSupport;
-const ideToolAuthoringProtocol: 'view-type-tools-v10' = ideFactory.toolAuthoringProtocol;
+const ideToolAuthoringProtocol: 'view-type-tools-v11' = ideFactory.toolAuthoringProtocol;
 void [ideLifecycleSupport, ideToolAuthoringProtocol, ideFactory];`;
     await fs.writeFile(path.join(folder, 'sdk-types.ts'), `import { Type } from 'typebox';
 import { createApp, createView, defineViewType, formatRef, ref, refParam, type ArgsOf, type AppLifecycleCallbacks } from '@aotui/sdk';
@@ -85,7 +85,7 @@ const factory = createApp({
  },
 });
 const lifecycleSupport: 'app-lifecycle-v4' = factory.appLifecycleSupport;
-const toolAuthoringProtocol: 'view-type-tools-v10' = factory.toolAuthoringProtocol;
+const toolAuthoringProtocol: 'view-type-tools-v11' = factory.toolAuthoringProtocol;
 // @ts-expect-error The lifecycle exposes one optional close callback.
 const oldOwner: AppLifecycleCallbacks = { stop() {} };
 void [oldOwner, lifecycleSupport, toolAuthoringProtocol];

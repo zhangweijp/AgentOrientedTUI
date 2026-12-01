@@ -1,13 +1,36 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { apps, close, eventuallyProjected, facts, factsFile, fileView, finish, invoke, runCase, scope, start,
-    viewText, working } from './ide-test-harness.mjs';
+    modules, viewText, working } from './ide-test-harness.mjs';
 
 const KiB = 1024;
 const MiB = 1024 * KiB;
 const filesIn = snapshot => snapshot.views.filter(view => view.type === 'FileDetail');
 const fileViewBytes = snapshot => filesIn(snapshot).reduce((sum, view) => sum + Buffer.byteLength(view.body), 0);
+
+// Exercise IDE recovery from a local publication failure in the real Worker.
+// The file contents, persistence, Core commit and transport remain real.
+async function rejectLargePublication(entry) {
+    const file = path.join(working, 'local-publication-failure.mjs');
+    const errors = pathToFileURL(path.join(modules, '@aotui/core/dist/index.js')).href;
+    await fs.writeFile(file, `
+        import app from ${JSON.stringify(entry)};
+        import { SnapshotDataError } from ${JSON.stringify(errors)};
+        export default { ...app, initialize(context) {
+            return app.initialize({ ...context, publishFrame: build => context.publishFrame(() => {
+                const frame = build();
+                const bytes = frame.views.filter(view => view.type === 'FileDetail')
+                    .reduce((sum, view) => sum + Buffer.byteLength(view.body), 0);
+                if (bytes > ${8 * MiB})
+                    throw new SnapshotDataError('SNAPSHOT_CAPACITY', '$.views', 'Fixture exceeded the local byte budget');
+                return frame;
+            }) });
+        } };
+    `);
+    return pathToFileURL(file).href;
+}
 
 async function activeFiles(app, key) {
     const saved = await fs.readFile(path.join(app.data, 'ide-sessions', key, 'session.json'), 'utf8');
@@ -30,18 +53,18 @@ async function capture(app) {
     return { client, sampled: result.snapshot };
 }
 
-async function reopenAfterLastFileGrows(name, count, lastFileKiB) {
+async function reopenAfterLastFileGrows(name, count, lastFileKiB, options = {}) {
     const { root, files, text } = await populate(name, count);
     const last = files.at(-1);
     await fs.writeFile(last, 'p'.repeat(lastFileKiB * KiB));
-    const app = await start(root, name);
+    const app = await start(root, name, options);
     await invoke(app, 'multi_open_file', { filePaths: files });
     await close(app);
     assert.deepEqual(await activeFiles(app, name), files);
 
     const grownText = 'y'.repeat(text.length);
     await fs.writeFile(last, grownText);
-    const reopened = await start(root, name + '-reopened', { data: app.data, sessionKey: name });
+    const reopened = await start(root, name + '-reopened', { ...options, data: app.data, sessionKey: name });
     return { reopened, files, text, grownText };
 }
 
@@ -62,9 +85,23 @@ try {
         assert.deepEqual(await activeFiles(reopened, key), files);
     });
 
-    await runCase('startup restores saved pages that fit after an external edit makes the complete frame too large', async () => {
+    await runCase('all 34 saved pages restore above the former eight MiB logical limit', async () => {
+        const key = 'restore-above-eight';
+        const { reopened, files } = await reopenAfterLastFileGrows(key, 34, 20);
+        await eventuallyProjected(reopened, () => files.every(file => fileView(reopened, file)), 'all 34 pages restore');
+        const { sampled } = await capture(reopened);
+        try {
+            assert.equal(filesIn(sampled).length, files.length);
+            assert.ok(fileViewBytes(sampled) > 8 * MiB);
+            assert.doesNotMatch(viewText(reopened, 'root'), /RESTORED_FILE_CAPACITY|Initialization failed/);
+        } finally { assert.deepEqual(sampled.release(), []); }
+        await close(reopened);
+        assert.deepEqual(await activeFiles(reopened, key), files);
+    });
+
+    await runCase('startup restores prior pages after a controlled local publication failure', async () => {
         const key = 'restore-near-limit';
-        const { reopened, files, text, grownText } = await reopenAfterLastFileGrows(key, 34, 20);
+        const { reopened, files, text, grownText } = await reopenAfterLastFileGrows(key, 34, 20, { wrapEntry: rejectLargePublication });
         const accepted = files.slice(0, -1);
         await eventuallyProjected(
             reopened,
@@ -90,7 +127,7 @@ try {
     await runCase('a complete multi-megabyte snapshot, its retained original pages, and rejected over-budget open', async () => {
         const { root, files, text } = await populate('admission', 34);
         const historyPath = path.join(working, 'admission-history.json');
-        const app = await start(root, 'admission', { historyPath });
+        const app = await start(root, 'admission', { historyPath, wrapEntry: rejectLargePublication });
         const accepted = files.slice(0, -1), extra = files.at(-1);
         await invoke(app, 'multi_open_file', { filePaths: accepted });
         const { client, sampled } = await capture(app);
@@ -174,7 +211,7 @@ try {
 
     await runCase('a real disk write succeeds once when the resulting complete projection exceeds the data limit', async () => {
         const { root, files } = await populate('disk-boundary', 33);
-        const app = await start(root, 'disk-boundary');
+        const app = await start(root, 'disk-boundary', { wrapEntry: rejectLargePublication });
         await invoke(app, 'multi_open_file', { filePaths: files });
         const { client, sampled } = await capture(app);
         const turn = client.adopt(sampled);

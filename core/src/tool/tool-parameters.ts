@@ -1,7 +1,7 @@
 import { Compile, type XSchema } from 'typebox/schema';
-import { canonicalJson, checkJsonLimits, checkWireJson, copyJson, copyWireJson, JsonCopyLimitError, SnapshotDataError, utf8Size } from '../snapshot/json.js';
+import { canonicalJson, checkJsonLimits, checkWireJson, copyJson, copyWireJson, JsonCopyLimitError, SnapshotDataError, measureJson } from '../snapshot/json.js';
 import type { JsonValue } from '../snapshot/types.js';
-import { RESOLVED_TOOL_ARGUMENT_LIMITS, TOOL_SCHEMA_COMPILATION_BYTES } from '../snapshot/snapshot-support.js';
+import { EXECUTION_ALLOCATION_LIMITS, TOOL_SCHEMA_COMPILATION_BYTES } from '../snapshot/snapshot-support.js';
 
 type JsonObject = Readonly<Record<string, JsonValue>>;
 type DeclarationCode = 'PARAMETER_DECLARATION_INVALID' | 'PARAMETER_DECLARATION_UNSUPPORTED' | 'PARAMETER_DECLARATION_CAPACITY';
@@ -17,7 +17,15 @@ export type ToolParameterCompileResult =
   | Readonly<{ ok: true; contract: ToolParameterContract }>
   | Readonly<{ ok: false; issue: Readonly<{ code: DeclarationCode; message: string; path: string }> }>;
 
-const DECLARATION = { maxDepth: 24, maxNodes: 5_000, maxApproxBytes: TOOL_SCHEMA_COMPILATION_BYTES };
+const DECLARATION = {
+  maxDepth: 24, maxNodes: 5_000, maxCanonicalBytes: TOOL_SCHEMA_COMPILATION_BYTES,
+  maxApproxBytes: 160 * 1024, nodeBytes: 32,
+};
+
+function captureDeclaration(input: unknown): JsonValue {
+  measureJson(input, DECLARATION);
+  return copyWireJson(input, DECLARATION);
+}
 const REF_VALUE = 'x-aotui-ref-value';
 const REF_KIND = 'x-aotui-ref-kind';
 const object = (value: JsonValue | undefined): value is JsonObject =>
@@ -46,13 +54,6 @@ function keys(value: JsonObject, allowed: readonly string[], path = '$'): void {
 function kind(value: JsonValue | undefined, allowed: readonly string[], path = '$'): string {
   if (typeof value !== 'string') invalid(path);
   if (!allowed.includes(value)) unsupported(path);
-  return value;
-}
-function bounded(input: unknown, limits: typeof DECLARATION): JsonValue {
-  const value = copyJson(input, limits);
-  if (utf8Size(canonicalJson(value)) > limits.maxApproxBytes) {
-    throw new DeclarationError('PARAMETER_DECLARATION_CAPACITY', 'Canonical JSON byte budget exceeded.', '$');
-  }
   return value;
 }
 type ValueIssue = Readonly<{ path: string; message: string }>;
@@ -264,7 +265,7 @@ export function compileValueSchema(input: unknown): Readonly<
   { ok: true; validate(value: JsonValue): ValueIssue | undefined } | { ok: false; issue: ReturnType<typeof declarationIssue> }
 > {
   try {
-    const validate = valueCheck(compileValue(bounded(input, DECLARATION), '$', 'ref-value'));
+    const validate = valueCheck(compileValue(captureDeclaration(input), '$', 'ref-value'));
     return Object.freeze({ ok: true, validate: (value: JsonValue) => validate(value, '$') });
   } catch (error) { return Object.freeze({ ok: false, issue: declarationIssue(error) }); }
 }
@@ -276,7 +277,7 @@ function finish(root: JsonValue): ToolParameterCompileResult {
   }
   // Compile fields once. The root assembles their diagnostics, retaining the
   // existing limit and the parameter name as well as the nested JSON path.
-  const schema = bounded(compileValue(root, '$', 'root'), DECLARATION) as JsonObject;
+  const schema = captureDeclaration(compileValue(root, '$', 'root')) as JsonObject;
   const fields = Object.entries(schema.properties as JsonObject).map(([name, declaration]) => {
     const field = declaration as JsonObject, business = resolvedField(field);
     const resolved = valueCheck(business);
@@ -292,10 +293,9 @@ function finish(root: JsonValue): ToolParameterCompileResult {
       }));
     };
     let value: JsonValue | undefined;
-    let frozen = false;
     try {
-      frozen = checkWireJson(input, RESOLVED_TOOL_ARGUMENT_LIMITS);
-      value = frozen ? input as JsonValue : copyWireJson(input, RESOLVED_TOOL_ARGUMENT_LIMITS);
+      value = checkJsonLimits(input, EXECUTION_ALLOCATION_LIMITS)
+        ? input as JsonValue : copyJson(input, EXECUTION_ALLOCATION_LIMITS);
     }
     catch (error) {
       add(issue('$', 'Expected bounded plain JSON parameters.'));
@@ -328,7 +328,11 @@ function finish(root: JsonValue): ToolParameterCompileResult {
 
 /** Compile the ViewType Tool schema for resolved business input. */
 export function compileToolParameters(schema: unknown): ToolParameterCompileResult {
-  try { return finish(copyJson(schema, DECLARATION)); }
+  try {
+    const result = finish(captureDeclaration(schema));
+    if (result.ok) capturedContracts.set(result.contract.schema, { canonical: canonicalJson(result.contract.schema), contract: result.contract });
+    return result;
+  }
   catch (error) { return Object.freeze({ ok: false, issue: declarationIssue(error) }); }
 }
 
@@ -343,6 +347,7 @@ export function compileCapturedToolParameters(schema: JsonObject, canonical: str
   }
   try {
     checkJsonLimits(schema, DECLARATION);
+    checkWireJson(schema, DECLARATION);
     const compiled = finish(schema);
     if (!compiled.ok || canonicalJson(compiled.contract.schema) !== canonical) return null;
     capturedContracts.set(schema, { canonical, contract: compiled.contract });

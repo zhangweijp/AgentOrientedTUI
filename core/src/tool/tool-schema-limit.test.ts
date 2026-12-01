@@ -3,7 +3,7 @@ import { canonicalJson, utf8Size } from '../snapshot/json.js';
 import { TOOL_SCHEMA_COMPILATION_BYTES } from '../snapshot/snapshot-support.js';
 import { createSnapshotCore } from '../snapshot/store.js';
 import { SNAPSHOT_SCHEMA_VERSION, type JsonValue } from '../snapshot/types.js';
-import { compileToolParameters } from './tool-parameters.js';
+import { compileToolParameters, getCapturedToolParameters } from './tool-parameters.js';
 import { createViewOwnedTools } from './view-owned-tools.js';
 
 const limit = TOOL_SCHEMA_COMPILATION_BYTES;
@@ -14,7 +14,7 @@ function boundarySchema(bytes: number) {
   const fill = bytes - utf8Size(canonicalJson(base));
   return { ...base, description: unit.repeat(Math.floor(fill / unitBytes)) + 'x'.repeat(fill % unitBytes) };
 }
-const declarations = (inputSchema: JsonValue) => [{ name: 'Note', multiplicity: 'multiple', tools: [{ name: 'read', description: 'Read', inputSchema }] }] as const;
+const declarations = (inputSchema: JsonValue) => [{ name: 'Note', multiplicity: 'multiple', contextual: false, hasClose: true, tools: [{ name: 'read', description: 'Read', inputSchema }] }] as const;
 const identity = { appId: 'app', instanceId: 'run' };
 const toolId = JSON.stringify(['app', 'Note', 'read']);
 const draft = (inputSchema: JsonValue, seq: number) => ({
@@ -36,7 +36,13 @@ describe('Tool parameter Schema', () => {
     const reordered = Object.fromEntries(Object.entries(schema).reverse());
     const committed = core.committer.accept(draft(reordered, 1), declarations(schema));
     expect(committed).toMatchObject({ status: 'published', snapshot: { tools: { [toolId]: { inputSchema: schema } } } });
-    if (committed.status === 'published') expect(Object.isFrozen(committed.snapshot.tools[toolId]!.inputSchema)).toBe(true);
+    if (committed.status !== 'published') throw new Error('Expected a healthy first Frame');
+    const original = committed.snapshot.tools[toolId]!.inputSchema;
+    expect(Object.isFrozen(original)).toBe(true);
+    const next = core.committer.accept(draft(structuredClone(reordered), 2));
+    if (next.status !== 'published') throw new Error('Expected the next Frame');
+    expect(getCapturedToolParameters(original)).toBeDefined();
+    expect(getCapturedToolParameters(next.snapshot.tools[toolId]!.inputSchema)).toBe(getCapturedToolParameters(original));
     core.lifecycle.dispose();
   });
 
@@ -71,14 +77,17 @@ describe('Tool parameter Schema', () => {
     expect(compileToolParameters(oversized)).toMatchObject({ ok: false, issue: { code: 'PARAMETER_DECLARATION_CAPACITY' } });
 
     const core = createSnapshotCore(identity);
-    const { sourceEpoch, capturedAt, ...frameData } = draft(atLimit, 1);
-    const bytes = utf8Size(canonicalJson({ ...frameData, viewTypes: declarations(atLimit) }));
-    const restricted = createSnapshotCore({ ...identity, limits: { maxSnapshotBytes: bytes - 1 } });
-    const exact = createSnapshotCore({ ...identity, limits: { maxSnapshotBytes: bytes } });
+    const probe = createSnapshotCore(identity);
+    expect(probe.committer.accept(draft(atLimit, 1), declarations(atLimit)).status).toBe('published');
+    const bytes = probe.store.inspect().currentBytes;
+    probe.lifecycle.dispose();
+    const restricted = createSnapshotCore({ ...identity, maxCurrentBytes: bytes - 1 });
+    const exact = createSnapshotCore({ ...identity, maxCurrentBytes: bytes });
     try {
       const first = core.committer.accept(draft(atLimit, 1), declarations(atLimit));
       if (first.status !== 'published') throw new Error('Expected publication');
-      const rejection = { status: 'rejected', issue: { path: expect.stringContaining('.inputSchema') } };
+      const rejection = { status: 'rejected', issue: { code: 'SNAPSHOT_INVALID',
+        path: expect.stringContaining('$.tools'), message: 'Tool differs from sealed business declaration' } };
       expect(core.committer.accept(draft(oversized, 2))).toMatchObject(rejection);
       expect(core.store.readLatest('app')).toMatchObject({ status: 'degraded', issue: { code: expect.any(String) } });
       expect(core.committer.accept(draft(atLimit, 3))).toMatchObject({ status: 'published', snapshot: { revision: 2 } });

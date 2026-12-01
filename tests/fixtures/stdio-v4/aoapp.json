@@ -1,7 +1,7 @@
 {
   "app_name": "stdio_files",
   "version": "0.1.0",
-  "toolAuthoringProtocol": "view-type-tools-v10",
+  "toolAuthoringProtocol": "view-type-tools-v11",
   "appLifecycleSupport": "app-lifecycle-v4",
   "entry": { "main": "./app.mjs" }
 }

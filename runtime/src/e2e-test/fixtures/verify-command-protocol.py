@@ -1,6 +1,5 @@
-"""Run the installed-style reference App as a real v3 JSONL peer."""
+"""Run the installed-style reference App as a real v4 JSONL peer."""
 
-from dataclasses import asdict
 from io import BytesIO
 import json
 import os
@@ -20,42 +19,63 @@ def request(kind, id_, **detail):
     return {"type": kind, "id": id_, **detail}
 
 
-def invoke(id_, sample, view, tool_name, **arguments):
+def invoke(id_, observation, view, tool_name, **arguments):
+    def from_reply(replies):
+        opening = next(page for page in replies[observation]["frame"]["views"] if page["id"] == view)
+        return invoke_opening(id_, opening, tool_name, **arguments)
+    return from_reply
+
+
+def invoke_opening(id_, opening, tool_name, **arguments):
     operation = "closeView" if tool_name is None else "tool"
-    detail = {} if tool_name is None else {
-        "tool": {"viewType": "directory" if view == "directory" else "file", "name": tool_name},
-        "input": arguments,
-    }
-    return request("invoke", id_, **IDENTITY, sampleId=sample, viewId=view, operation=operation, **detail)
+    detail = {} if tool_name is None else {"tool": tool_name, "input": arguments}
+    if "context" in opening:
+        detail["context"] = opening["context"]
+    return request("invoke", id_, **IDENTITY, viewId=opening["id"], viewInstanceId=opening["viewInstanceId"],
+                   viewType=opening["type"], operation=operation, **detail)
 
 
-def observe(id_, retain=True):
-    return request("observe", id_, retain=retain)
+def observe(id_):
+    return request("observe", id_)
 
 
 class CommandProtocol(unittest.TestCase):
     def setUp(self):
-        directory = self.enterContext(TemporaryDirectory(prefix="aotui-command-v3-"))
+        directory = self.enterContext(TemporaryDirectory(prefix="aotui-command-v4-"))
         self.folder = Path(directory)
         (self.folder / "A.txt").write_text("Alpha", encoding="utf-8")
         (self.folder / "B.txt").write_text("Beta", encoding="utf-8")
 
-    def talk(self, *requests, tools_enabled=True, major=3):
+    def talk(self, *requests, tools_enabled=True, major=4):
         hello = {"type": "hello", "protocol": "aotui-app", "major": major, "capabilities": ["attention"], "requires": []}
         start = request("initialize", "init", **IDENTITY, desktopId="desktop", name="Files",
                         config={"folder": str(self.folder)}, toolsEnabled=tools_enabled, capabilities=["attention"])
-        complete = [hello, start, request("open", "open"), *requests, request("stop", "stop"), request("close", "close")]
-        sent = "".join(json.dumps(message) + "\n" for message in complete)
-        returned = subprocess.run([sys.executable, "-u", PROGRAM], input=sent, text=True, encoding="utf-8",
-                                  capture_output=True, check=True, timeout=10)
-        packets = [json.loads(line) for line in returned.stdout.splitlines()]
-        self.assertEqual(packets[0], {**hello, "major": 3})
-        self.assertTrue(all(packet["type"] in ("hello", "reply", "update", "attention") for packet in packets))
-        for packet in packets:
-            if packet["type"] != "hello":
-                self.assertTrue(all(packet.get(key) == value for key, value in IDENTITY.items()))
-        replies = {packet["id"]: packet for packet in packets if packet["type"] == "reply"}
-        if major == 3:
+        replies, packets = {}, []
+        with subprocess.Popen([sys.executable, "-u", PROGRAM], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              text=True, encoding="utf-8") as process:
+            def send(value):
+                process.stdin.write(json.dumps(value) + "\n")
+                process.stdin.flush()
+            send(hello)
+            self.assertEqual(json.loads(process.stdout.readline()), {**hello, "major": 4})
+            if major == 4:
+                for item in (start, request("open", "open"), *requests, request("stop", "stop"), request("close", "close")):
+                    call = item(replies) if callable(item) else item
+                    send(call)
+                    while True:
+                        line = process.stdout.readline()
+                        self.assertTrue(line, f"Missing reply for {call['id']}")
+                        packet = json.loads(line)
+                        packets.append(packet)
+                        self.assertIn(packet["type"], ("reply", "update", "attention"))
+                        self.assertTrue(all(packet.get(key) == value for key, value in IDENTITY.items()))
+                        if packet["type"] == "reply":
+                            self.assertEqual(packet["id"], call["id"])
+                            replies[packet["id"]] = packet
+                            break
+            process.stdin.close()
+            self.assertEqual(process.wait(timeout=10), 0)
+        if major == 4:
             self.assertEqual(replies["init"]["status"], "ready")
             self.assertEqual(replies["stop"]["status"], "done")
             self.assertEqual(replies["close"]["cleanup"]["status"], "not-required")
@@ -71,30 +91,33 @@ class CommandProtocol(unittest.TestCase):
             self.assertEqual(error["code"], code)
         return terminal
 
-    def test_major_three_only_and_single_declaration(self):
-        rejected, _ = self.talk(major=2)
-        self.assertEqual(rejected, {})
-        replies, packets = self.talk(observe("preview", False), observe("sample"),
-                                     request("releaseSample", "sample"), request("releaseSample", "sample"))
+    def test_major_four_only_and_single_declaration(self):
+        for major in (1, 2, 3):
+            rejected, _ = self.talk(major=major)
+            self.assertEqual(rejected, {})
+        replies, _ = self.talk(observe("preview"), observe("sample"),
+                               request("observe", "old-retain", retain=True), request("releaseSample", "old-release"))
         self.assertEqual(replies["open"]["frame"], replies["preview"]["frame"])
         self.assertEqual(replies["open"]["frame"], replies["sample"]["frame"])
         self.assertEqual(replies["open"]["viewTypes"][0]["id"], "directory")
         self.assertEqual(replies["open"]["viewTypes"][1]["multiplicity"], "multiple")
         self.assertNotIn("viewTypes", replies["sample"])
         self.assertNotIn("viewTypes", replies["preview"])
-        self.assertEqual(sum(packet.get("id") == "sample" for packet in packets), 1)
+        self.assertEqual(replies["old-retain"]["issue"]["code"], "APP_PROTOCOL_INVALID")
+        self.assertEqual(replies["old-release"]["issue"]["code"], "APP_PROTOCOL_INVALID")
 
-    def test_open_preview_release_and_owner_are_never_executable(self):
-        wrong = {**invoke("foreign", "sample", "directory", "open_file", name="A.txt"), "instanceId": "other"}
-        replies, _ = self.talk(observe("preview", False), observe("sample"),
-                               invoke("first-frame", "open", "directory", "open_file", name="A.txt"),
-                               invoke("preview-call", "preview", "directory", "open_file", name="A.txt"),
-                               wrong, request("releaseSample", "sample"), request("releaseSample", "sample"),
-                               invoke("released", "sample", "directory", "open_file", name="A.txt"), observe("latest"))
-        self.assert_terminal(replies, "first-frame", "rejected", "SNAPSHOT_UNAVAILABLE")
-        self.assert_terminal(replies, "preview-call", "rejected", "SNAPSHOT_UNAVAILABLE")
+    def test_rejects_legacy_invocation_wrong_instance_and_wrong_opening(self):
+        valid = invoke("unused", "open", "directory", "open_file", name="A.txt")
+        replies, _ = self.talk(
+            lambda replies: {**valid(replies), "id": "foreign", "instanceId": "other"},
+            lambda replies: {**valid(replies), "id": "old-sample", "sampleId": "retired"},
+            lambda replies: {**valid(replies), "id": "context", "context": {}},
+            lambda replies: {**valid(replies), "id": "closed", "viewInstanceId": "m:999"},
+            observe("latest"))
         self.assert_terminal(replies, "foreign", "rejected", "APP_INSTANCE_MISMATCH")
-        self.assert_terminal(replies, "released", "rejected", "SNAPSHOT_UNAVAILABLE")
+        self.assert_terminal(replies, "old-sample", "rejected", "E_INVALID_ARGS")
+        self.assert_terminal(replies, "context", "rejected", "E_INVALID_ARGS")
+        self.assert_terminal(replies, "closed", "rejected", "VIEW_INSTANCE_REVOKED")
         self.assertEqual(replies["latest"]["frame"], replies["open"]["frame"])
 
     def test_disabled_tools_and_close_are_refused_at_producer(self):
@@ -130,27 +153,29 @@ class CommandProtocol(unittest.TestCase):
         self.assertEqual(replies["both"]["frame"]["refs"][0]["scope"], "public")
         self.assertEqual(replies["reopened"]["frame"]["refs"][0]["scope"], "private")
 
-    def test_failed_commit_keeps_old_opening_and_does_not_consume_identity(self):
-        (self.folder / "large.txt").write_text("x" * (4 * 1024 * 1024 + 1), encoding="utf-8")
-        replies, packets = self.talk(
-            observe("directory"),
-            invoke("open-a", "directory", "directory", "open_file", name="A.txt"),
+    def test_wire_rejection_preserves_commit_and_original_opening(self):
+        replies, _ = self.talk(
+            invoke("open-a", "open", "directory", "open_file", name="A.txt"),
             observe("initial"),
-            invoke("open-too-large", "initial", "directory", "open_file", name="large.txt"),
-            observe("failed"),
+            lambda replies: self.reload_after_write(replies, "large-reload", "x" * (9 * 1024 * 1024)),
+            observe("oversized"),
             invoke("original-target", "initial", "doc_2", "inspect_text", text="before"),
-            invoke("repair", "initial", "directory", "reload_a"),
+            lambda replies: self.reload_after_write(replies, "repair", "Recovered"),
             invoke("open-b", "initial", "directory", "open_file", name="B.txt"),
             observe("recovered"),
         )
-        self.assert_terminal(replies, "open-too-large", "completed", "SNAPSHOT_CAPACITY")
-        self.assertEqual(replies["failed"]["issue"]["code"], "SNAPSHOT_CAPACITY")
+        self.assertTrue(self.assert_terminal(replies, "large-reload", "completed")["result"]["success"])
+        self.assertEqual(replies["oversized"]["issue"]["code"], "TRANSPORT_MESSAGE_TOO_LARGE")
         self.assertEqual(self.assert_terminal(replies, "original-target", "completed")["result"]["data"]["text"], "before")
         self.assertEqual(self.assert_terminal(replies, "open-b", "completed")["result"]["data"]["view_id"], "doc_3")
-        self.assertEqual(replies["recovered"]["frame"]["sourceEpoch"], replies["initial"]["frame"]["sourceEpoch"] + 2)
-        self.assertTrue(any(packet.get("reason") == "projection_recovered" for packet in packets))
+        self.assertEqual(replies["recovered"]["frame"]["sourceEpoch"], replies["initial"]["frame"]["sourceEpoch"] + 3)
+        self.assertEqual(replies["recovered"]["frame"]["views"][1]["viewInstanceId"], "m:2")
 
-    def test_retained_python_bindings_keep_original_targets_without_file_text(self):
+    def reload_after_write(self, replies, id_, text):
+        (self.folder / "A.txt").write_text(text, encoding="utf-8")
+        return invoke(id_, "initial", "directory", "reload_a")(replies)
+
+    def test_only_current_projection_kept_and_original_small_context_executes(self):
         reference = run_path(str(PROGRAM))
         connection = reference["Connection"](stdout=BytesIO())
         app = reference["FilesApp"](connection, {**IDENTITY, "config": {"folder": str(self.folder)},
@@ -160,13 +185,17 @@ class CommandProtocol(unittest.TestCase):
         file.write_text(original, encoding="utf-8")
         self.assertIsNone(app.publish({}))
         self.assertEqual(app.open_file("A.txt"), {"success": True, "data": {"view_id": "doc_2"}})
-        self.assertEqual(app.sample(observe("original"))["status"], "done")
+        frame = app.sample(observe("original"))["frame"]
+        directory, opening = frame["views"]
+        self.assertEqual(set(opening["context"]), {"name", "version"})
+        self.assertNotIn(original, str(opening["context"]))
+        self.assertNotIn("context", directory)
         file.write_text("New version", encoding="utf-8")
-        self.assertEqual(app.invoke(invoke("reload", "original", "directory", "reload_a")),
+        self.assertEqual(app.invoke(invoke_opening("reload", directory, "reload_a")),
                          {"status": "completed", "result": {"success": True}})
-        stale_write = app.invoke(invoke("stale-edit", "original", "doc_2", "edit", text="Invalid edit"))
+        stale_write = app.invoke(invoke_opening("stale-edit", opening, "edit", text="Invalid edit"))
         self.assertEqual(stale_write["result"]["error"]["code"], "FILE_CHANGED")
-        self.assertNotIn(original, str(asdict(app.samples["original"]["doc_2"])))
+        self.assertNotIn(original, str(app.__dict__))
         self.assertEqual(file.read_text(encoding="utf-8"), "New version")
 
     def test_bad_final_input_encoding_and_shared_inode_preserve_disk(self):

@@ -30,7 +30,7 @@ async function fixture(closeFails = false) {
                     const common = { kind: 'reply' as const, appId, instanceId, id: request.id };
                     if (request.kind === 'initialize') emit({ ...common, status: 'ready' });
                     if (request.kind === 'open') emit({ ...common, status: 'done', frame: frame(1, 'initial'),
-                        viewTypes: [{ name: 'Page', id: 'page', multiplicity: 'single', tools: [] }] });
+                        viewTypes: [{ name: 'Page', id: 'page', multiplicity: 'single', contextual: false, hasClose: false, tools: [] }] });
                     if (request.kind === 'stop') emit({ ...common, status: 'done' });
                     if (request.kind === 'close') {
                         if (closeFails) {
@@ -64,9 +64,9 @@ it('holds each accepted actual sample before another transport event can replace
         done(a, 2, 'replayed transport reply');
         const samples = await Promise.all([first, second]);
         expect(samples.map(sample => sample.status === 'observed' && sample.snapshot.views[0].body)).toEqual(['first', 'second']);
-        expect(requests.filter(request => request.kind === 'releaseSample')).toEqual([]);
+        expect(requests.filter(request => request.kind === 'observe')).toEqual([{ kind: 'observe', id: a }, { kind: 'observe', id: b }]);
         for (const sample of samples) if (sample.status === 'observed') expect(sample.snapshot.release()).toEqual([]);
-        expect(requests.filter(request => request.kind === 'releaseSample').map(request => request.id)).toEqual([a, b]);
+        expect(requests.map(request => request.kind)).toEqual(['initialize', 'open', 'observe', 'observe']);
         const preview = host.preview();
         done(requests.at(-1)!.id, 3, 'second');
         expect(await preview).toMatchObject({ status: 'previewed', views: [{ body: 'second' }] });
@@ -85,7 +85,7 @@ it('keeps a close failure and successful App cleanup as separate facts even with
     } finally { turns.close(); }
 });
 
-it('releases a complete sample that finishes after the observer times out', async () => {
+it('drops a complete reply after its caller times out', async () => {
     vi.useFakeTimers();
     const { host, turns, done, requests } = await fixture();
     try {
@@ -93,12 +93,37 @@ it('releases a complete sample that finishes after the observer times out', asyn
         const sample = requests.at(-1)!.id;
         await vi.advanceTimersByTimeAsync(WORKER_DEFAULTS.timeoutMs);
         expect(await observing).toMatchObject({ status: 'rejected', issue: { code: 'APP_REQUEST_TIMEOUT' } });
-        expect(requests.at(-1)).toEqual({ kind: 'releaseSample', id: sample });
+        expect(requests.at(-1)).toEqual({ kind: 'observe', id: sample });
         done(sample, 2, 'late');
-        expect(requests.filter(request => request.kind === 'releaseSample').map(request => request.id)).toEqual([sample, sample]);
+        expect(requests.map(request => request.kind)).toEqual(['initialize', 'open', 'observe']);
         const preview = host.preview();
         done(requests.at(-1)!.id, 3, 'current');
         expect(await preview).toMatchObject({ status: 'previewed', views: [{ body: 'current' }] });
+    } finally {
+        turns.close();
+        await host.beginClose().completion;
+        vi.useRealTimers();
+    }
+});
+
+it('tracks timed-out pulls as real work until their replies and rejects further sends at the receive boundary', async () => {
+    vi.useFakeTimers();
+    const { host, turns, done, requests } = await fixture();
+    try {
+        const original = await Promise.all([1, 2, 3, 4].map(async index => {
+            const observation = turns.observe(host.interaction);
+            const request = requests.at(-1)!;
+            return { index, request, observation };
+        }));
+        await vi.advanceTimersByTimeAsync(WORKER_DEFAULTS.timeoutMs);
+        for (const { observation } of original)
+            expect(await observation).toMatchObject({ status: 'rejected', issue: { code: 'APP_REQUEST_TIMEOUT' } });
+        expect(await turns.observe(host.interaction)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
+        expect(requests.filter(request => request.kind === 'observe')).toHaveLength(4);
+        done(original[0].request.id, 2, 'discarded');
+        const preview = host.preview();
+        done(requests.at(-1)!.id, 3, 'fresh');
+        expect(await preview).toMatchObject({ status: 'previewed', views: [{ body: 'fresh' }] });
     } finally {
         turns.close();
         await host.beginClose().completion;

@@ -31,14 +31,16 @@ export default createApp({ app_name: 'files', initialize(app) {
             refValue = 'updated';
             return { success: publish().ok };
         } },
-        write: { description: 'Write once and force a projection failure.', execute() {
+        write: { description: 'Write once and change the projection.', inputSchema: {
+            type: 'object', properties: { kind: { enum: ['private-malformed', 'private-capacity', 'tool-product'] } },
+        }, execute({ input }) {
             writeFileSync(app.launchConfig.log, String(++writes));
-            fault = 'duplicate';
+            fault = input.kind ?? 'duplicate';
             const result = publish();
-            return { success: true, data: { saved: writes, issue: result.ok ? 'unexpected' : result.issue.code } };
+            return { success: true, data: { saved: writes, ...(result.ok ? {} : { issue: result.issue.code }) } };
         } },
         repair: { description: 'Repair the projection.', execute() {
-            fault = '';
+            fault = fault === 'tool-product' ? 'small-product' : '';
             return { success: publish().ok };
         } },
         invalid: { description: 'Try a malformed synchronous Frame.', inputSchema: {
@@ -78,23 +80,39 @@ export default createApp({ app_name: 'files', initialize(app) {
         open = false;
         return { success: publish().ok, data: context };
     } } });
-    app.defineViewTypes([Root, File]);
+    const Guide = app.launchConfig.contextPressure === true
+        ? defineViewType({ name: 'Guide', staticText: 'x'.repeat(10 * 1024 * 1024) }) : undefined;
+    const Product = app.launchConfig.toolPressure === true
+        ? defineViewType({ name: 'Product', multiplicity: 'multiple', tools: Object.fromEntries(
+            Array.from({ length: 1500 }, (_, index) => ['tool_' + index, {
+                description: 'Product test tool.', execute: () => ({ success: true }),
+            }])) }) : undefined;
+    app.defineViewTypes([Root, File, ...(Guide ? [Guide] : []), ...(Product ? [Product] : [])]);
     const root = createView(Root), file = createView(File);
+    const guide = Guide && createView(Guide);
+    const product = Product ? Array.from({ length: 1500 }, () => createView(Product)) : [];
     const getter = () => Object.defineProperty({}, 'value', {
         get() { reads++; return 'must not be read'; }, enumerable: true,
     });
     function publish() {
         return app.publish(() => {
             const value = ref('text', refValue, { scope: 'public', schema: { type: 'string' } });
-            const data = fault === 'getter' ? getter() : context;
+            const data = fault === 'getter' ? getter() : fault === 'private-malformed'
+                ? { PRIVATE_CONTEXT_WORKER_KEY: { PRIVATE_CONTEXT_WORKER_VALUE: undefined } }
+                : fault === 'private-capacity'
+                    ? { PRIVATE_CONTEXT_WORKER_KEY: 'PRIVATE_CONTEXT_WORKER_VALUE' + 'x'.repeat(13 * 1024 * 1024) }
+                    : context;
             const refs = fault === 'duplicate' ? [value, value] : [value, bulk];
             if (fault === 'ref-getter' || fault === 'ref-oversize') {
-                const payload = fault === 'ref-getter' ? getter() : { value: 'x'.repeat(8 * 1024 * 1024) };
+                const payload = fault === 'ref-getter' ? getter() : { value: 'x'.repeat(96 * 1024 * 1024 + 1) };
                 refs.push(ref('invalid_payload', payload, { scope: 'public', schema: { type: 'object' } }));
             }
+            const pages = fault === 'tool-product' ? product : fault === 'small-product' ? product.slice(0, 1) : [];
             return [
                 ...(showRoot ? [root.frame({ body: 'stable' })] : []),
                 ...(open ? [file.frame({ body, refs, context: data })] : []),
+                ...(guide ? [guide.frame()] : []),
+                ...pages.map(handle => handle.frame({ body: 'small' })),
             ];
         });
     }
@@ -103,14 +121,14 @@ export default createApp({ app_name: 'files', initialize(app) {
 } });
 `;
 
-async function openFixture(initialEmpty = false) {
+async function openFixture(initialEmpty = false, contextPressure = false, toolPressure = false) {
     const { folder, modulePath } = await fixture.app(appCode);
     const log = join(folder, 'writes');
     const events: AppExecutionEvent[] = [];
     const requests: AppExecutionRequest[] = [];
     const host = new fixture.AppWorkerHost({
         appId, desktopId: createDesktopId('desktop'), instanceId: 'first', installationId: 'files', name: 'files',
-        appModulePath: modulePath, config: { log, initialEmpty }, backend: { start(launch, emit) {
+        appModulePath: modulePath, config: { log, initialEmpty, contextPressure, toolPressure }, backend: { start(launch, emit) {
             const worker = fixture.nodeWorkerBackend.start(launch, event => { events.push(event); emit(event); });
             return {
                 send(request) { requests.push(request); worker.send(request); },
@@ -185,6 +203,64 @@ it('reports an atomic projection failure after one real write, allowing repair a
     } finally { await run.finish(); }
 });
 
+it.each([
+    ['private-malformed', 'SNAPSHOT_SERIALIZATION_ERROR'],
+    ['private-capacity', 'SNAPSHOT_CAPACITY'],
+] as const)('keeps a real Worker %s Context fault out of public diagnostics and preserves the write', async (kind, code) => {
+    const run = await openFixture(false, kind === 'private-capacity');
+    try {
+        const first = await run.sample(), turn = run.adopt(first);
+        const receipt = await invoke(turn, first, 'write', 'context-write', { kind });
+        expect(receipt).toMatchObject({ status: 'completed', admitted: true, result: { success: true, data: { saved: 1 } } });
+        if (kind === 'private-capacity') expect(receipt).not.toHaveProperty('result.data.issue');
+        else expect(receipt).toHaveProperty('result.data.issue', code);
+        const preview = await run.host.preview();
+        const observed = await run.observe();
+        const issue = { code, path: '$.views[1].context' };
+        expect(preview).toMatchObject({ status: 'rejected', issue });
+        expect(observed).toMatchObject({ status: 'rejected', issue });
+        expect(run.host.issue).toMatchObject(issue);
+        const notifications = run.events.filter(event => event.kind === 'update' && event.reason === 'projection_failed');
+        if (kind === 'private-malformed') expect(notifications).toContainEqual(expect.objectContaining({ issue: expect.objectContaining(issue) }));
+        for (const part of [receipt, preview, observed, run.host.issue, notifications]) {
+            expect(JSON.stringify(part)).not.toContain('PRIVATE_CONTEXT_WORKER_KEY');
+            expect(JSON.stringify(part)).not.toContain('PRIVATE_CONTEXT_WORKER_VALUE');
+        }
+        expect(turn.inspectRef('$ref.files.file.text', 'value')).toEqual({ status: 'ready', value: 'first' });
+        expect(await invoke(turn, first, 'read')).toMatchObject({ status: 'completed', result: { data: { version: 1 } } });
+        expect(await invoke(turn, first, 'write', 'context-write', { kind })).toEqual(receipt);
+        expect(await readFile(run.log, 'utf8')).toBe('1');
+        expect(await invoke(turn, first, 'repair')).toMatchObject({ status: 'completed', result: { success: true } });
+        const repaired = await run.sample();
+        try { expect(repaired.views.find(view => view.id === 'file')?.viewInstanceId).toBe(first.views.find(view => view.id === 'file')?.viewInstanceId); }
+        finally { repaired.release(); }
+    } finally { await run.finish(); }
+}, 15000);
+
+it('guards derived Tool relationships on a real Worker without replacing the adopted Turn', async () => {
+    const run = await openFixture(false, false, true);
+    try {
+        const first = await run.sample(), turn = run.adopt(first);
+        const write = () => invoke(turn, first, 'write', 'tool-pressure-write', { kind: 'tool-product' });
+        const receipt = await write();
+        expect(receipt).toMatchObject({ admitted: true, status: 'completed',
+            result: { success: true, data: { saved: 1, issue: 'SNAPSHOT_CAPACITY' } } });
+        expect(await run.observe()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
+        expect(await run.host.preview()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
+        expect(turn.inspectRef('$ref.files.file.text', 'value')).toEqual({ status: 'ready', value: 'first' });
+        expect(await invoke(turn, first, 'read')).toMatchObject({ status: 'completed', result: { data: { version: 1 } } });
+        expect(await write()).toEqual(receipt);
+        expect(await readFile(run.log, 'utf8')).toBe('1');
+        expect(await invoke(turn, first, 'repair')).toMatchObject({ status: 'completed', result: { success: true } });
+        const repaired = await run.sample();
+        try {
+            const page = repaired.views.find(view => view.type === 'Product');
+            expect(page).toMatchObject({ id: 'Product_3', viewInstanceId: 'm:3' });
+            expect(page?.toolIds).toHaveLength(1500);
+        } finally { expect(repaired.release()).toEqual([]); }
+    } finally { await run.finish(); }
+}, 15000);
+
 it('delivers changed Ref values with the same body and retains original public values after their page closes', async () => {
     const run = await openFixture();
     try {
@@ -203,16 +279,15 @@ it('delivers changed Ref values with the same body and retains original public v
     } finally { await run.finish(); }
 });
 
-it('requests a complete unretained preview and releases every discarded actual sample', async () => {
+it('uses the same Pull for preview and formal observation and discards 100 Runtime samples', async () => {
     const run = await openFixture();
     try {
         expect(await run.host.preview()).toMatchObject({ status: 'previewed' });
         for (let index = 0; index < 100; index++) expect((await run.sample()).release()).toEqual([]);
         const observes = run.requests.filter(request => request.kind === 'observe');
-        const released = run.requests.filter(request => request.kind === 'releaseSample');
-        expect(observes[0]).toMatchObject({ retain: false });
-        expect(observes.slice(1).every(request => 'retain' in request && request.retain)).toBe(true);
-        expect(released.map(request => request.id)).toEqual(observes.slice(1).map(request => request.id));
+        expect(observes).toHaveLength(101);
+        expect(observes.every(request => Object.keys(request).sort().join(',') === 'id,kind')).toBe(true);
+        expect(run.requests.every(request => ['initialize', 'open', 'observe'].includes(request.kind))).toBe(true);
         const first = await run.sample(), turn = run.adopt(first);
         expect(await invoke(turn, first, 'attention')).toMatchObject({ status: 'completed' });
         expect(run.events).toContainEqual(expect.objectContaining({ kind: 'update', reason: 'attention_requested' }));

@@ -19,9 +19,11 @@ import { commitPreparedFrame } from '@aotui/core/producer';
 // @ts-expect-error A mount plan is available only within an atomic Core commit.
 import { prepareMountedFrame } from '@aotui/core/producer';
 const identity = { appId: 'notes', instanceId: 'limits-check' };
-export const defaultLimits: SnapshotStoreOptions = { ...identity, limits: undefined };
-export const partialLimits: SnapshotStoreOptions = { ...identity, limits: { maxNodes: 200, maxDepth: undefined } };
-// @ts-expect-error Core only accepts actual data limits.
+export const defaultLimits: SnapshotStoreOptions = { ...identity };
+export const partialLimits: SnapshotStoreOptions = { ...identity, maxCurrentBytes: 64 * 1024, maxHeldSnapshotBytes: 256 * 1024 };
+// @ts-expect-error The logical Frame limit was retired.
+export const legacyLogicalBytes: SnapshotStoreOptions = { ...identity, limits: { maxSnapshotBytes: 1 } };
+// @ts-expect-error Core only accepts actual resource limits.
 export const legacyLimits: SnapshotStoreOptions = { ...identity, limits: { maxViews: 1 } };
 // @ts-expect-error Held Snapshot count is not a resource limit.
 export const legacySnapshotCount: SnapshotStoreOptions = { ...identity, maxHeldSnapshots: 1 };
@@ -29,7 +31,7 @@ export const legacySnapshotCount: SnapshotStoreOptions = { ...identity, maxHeldS
 export const legacyHoldCount: SnapshotStoreOptions = { ...identity, maxActiveHolds: 1 };
 export function snapshotLifecycle() {
   // @ts-expect-error A Core must bind its App and instance at construction.
-  createSnapshotCore({ limits: {} });
+  createSnapshotCore({ maxCurrentBytes: 1024 });
   const core = createSnapshotCore(defaultLimits);
   // @ts-expect-error Delivery-order confirmation is not part of the Core surface.
   core.currentPublication();

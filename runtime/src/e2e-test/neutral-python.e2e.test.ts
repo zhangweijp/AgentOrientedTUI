@@ -14,11 +14,11 @@ import type { AppExecutionRequest, ExecutionReply } from '../spi/runtime/executi
 
 const program = fileURLToPath(new URL('../../examples/python-files.py', import.meta.url));
 const raw = fileURLToPath(new URL('./fixtures/neutral-raw.py', import.meta.url));
-const vectors = JSON.parse(await readFile(new URL('../../examples/app-protocol-v3-vectors.json', import.meta.url), 'utf8'));
+const vectors = JSON.parse(await readFile(new URL('../../examples/app-protocol-v4-vectors.json', import.meta.url), 'utf8'));
 const completed = { status: 'completed', admitted: true, result: { success: true } };
 
 async function fileFolder() {
-    const folder = await mkdtemp(join(tmpdir(), 'aotui-command-v3-'));
+    const folder = await mkdtemp(join(tmpdir(), 'aotui-command-v4-'));
     await writeFile(join(folder, 'A.txt'), 'Original A');
     await writeFile(join(folder, 'B.txt'), 'Original B');
     return folder;
@@ -109,13 +109,11 @@ it('uses real Python file openings, original Ref grants, permission checks and f
     }
 });
 
-it.each([-1, 0, 1])('uses the same logical Frame byte boundary in Python and Runtime at byte offset %i', async offset => {
+it('separates a healthy Python Commit from transport admission and keeps the original Turn usable', async () => {
     const folder = await fileFolder();
     const runtime = createRuntime({ worker: { timeoutMs: 5000 } });
     try {
-        const seedText = 'é"\n';
         const file = join(folder, 'A.txt');
-        await writeFile(file, seedText);
         const desktop = await runtime.createDesktop();
         desktop.registerApp({ installationId: 'files', name: 'files', command: ['python3', '-u', program], config: { folder } });
         const app = await desktop.openApp('files');
@@ -123,46 +121,32 @@ it.each([-1, 0, 1])('uses the same logical Frame byte boundary in Python and Run
         expect(await invoke(directory, initial, 'open_file', 'measure-open', { name: 'A.txt' })).toMatchObject(completed);
         const { turn, snapshots: [small] } = await adopt(desktop, app);
         const opening = small.views.find(view => view.name === 'A.txt')!;
-        const refDescriptor = small.refs.find(ref => ref.viewId === opening.id && ref.refId === 'content')!;
-        const refAddress = '$ref.' + small.appId + '.' + opening.id + '.' + refDescriptor.refId;
-        const refKey = JSON.stringify([opening.id, opening.viewInstanceId, refDescriptor.refId]);
-        const logical = {
-            schemaVersion: 10, appId: small.appId, instanceId: small.instanceId, views: small.views,
-            refs: { [refKey]: { id: refDescriptor.refId, ownerViewId: opening.id, ownerViewInstanceId: opening.viewInstanceId,
-                scope: refDescriptor.scope, valueSchema: refDescriptor.valueSchema, target: { kind: 'snapshot-value', payload: seedText } } },
-            tools: Object.fromEntries(small.tools.map(tool => [tool.id, tool])),
-        };
-        const extraBytes = 8 * 1024 * 1024 + offset - Buffer.byteLength(JSON.stringify(logical));
-        // Each ASCII byte is published in the body and the Ref. A directory entry supplies the odd byte.
-        const addedText = 'x'.repeat(Math.floor(extraBytes / 2));
-        const smallFile = extraBytes % 2 === 0 ? 'B.txt' : 'B.txt1';
-        if (smallFile !== 'B.txt') await rename(join(folder, 'B.txt'), join(folder, smallFile));
-        await writeFile(file, seedText + addedText);
-        expect(await turn.invoke({ kind: 'closeView', appId: app.appId, invocationId: 'measure-close', viewId: opening.id }))
-            .toMatchObject(completed);
+        const address = '$ref.' + small.appId + '.' + opening.id + '.content';
+        expect(turn.inspectRef(address, 'value')).toEqual({ status: 'ready', value: 'Original A' });
 
-        const reopened = await invoke(turn, small, 'open_file', 'boundary-open', { name: 'A.txt' });
+        const larger = 'x'.repeat(Math.floor(4.5 * 1024 * 1024));
+        await writeFile(file, larger);
+        expect(await invoke(turn, small, 'reload_a', 'above-old-frame', {})).toMatchObject(completed);
         const observed = await app.observe();
-        if (offset > 0) {
-            expect(reopened).toMatchObject({ status: 'completed', admitted: true,
-                result: { success: false, error: { code: 'SNAPSHOT_CAPACITY' } } });
-            expect(observed).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
-            expect(await invoke(turn, small, 'open_file', 'recovery-open', { name: smallFile })).toMatchObject({
-                ...completed, result: { success: true, data: { view_id: 'doc_3' } },
-            });
-            expect(await app.preview()).toMatchObject({ status: 'previewed', views: [{ id: 'directory' }, { id: 'doc_3', name: smallFile }] });
-        } else {
-            expect(reopened).toMatchObject({ ...completed, result: { success: true, data: { view_id: 'doc_3' } } });
-            if (observed.status !== 'observed') throw new Error(JSON.stringify(observed));
-            try {
-                const reopenedView = observed.snapshot.views.find(view => view.id === 'doc_3');
-                expect(reopenedView?.viewInstanceId).toBe('m:3');
-                expect(reopenedView?.body.length).toBe(opening.body.length + addedText.length);
-            } finally {
-                expect(observed.snapshot.release()).toEqual([]);
-            }
-        }
-        expect(turn.inspectRef(refAddress, 'value')).toEqual({ status: 'ready', value: seedText });
+        if (observed.status !== 'observed') throw new Error(JSON.stringify(observed));
+        try {
+            const view = observed.snapshot.views.find(candidate => candidate.id === opening.id);
+            expect(view?.viewInstanceId).toBe(opening.viewInstanceId);
+            expect(view?.body.length).toBeGreaterThan(larger.length);
+            expect(observed.snapshot.views).not.toContainEqual(expect.objectContaining({ context: expect.anything() }));
+        } finally { observed.snapshot.release(); }
+
+        await writeFile(file, 'y'.repeat(9 * 1024 * 1024));
+        expect(await invoke(turn, small, 'reload_a', 'untransportable-frame', {})).toMatchObject(completed);
+        expect(await app.observe()).toMatchObject({ status: 'rejected', issue: { code: 'TRANSPORT_MESSAGE_TOO_LARGE' } });
+        expect(turn.isCurrent).toBe(true);
+        expect(turn.inspectRef(address, 'value')).toEqual({ status: 'ready', value: 'Original A' });
+        expect(await invoke(turn, small, 'inspect_text', 'read-original', { text: address }, opening.id)).toMatchObject({
+            ...completed, result: { success: true, data: { text: 'Original A' } },
+        });
+        expect(await turn.invoke({ kind: 'closeView', appId: app.appId, invocationId: 'close-original', viewId: opening.id }))
+            .toMatchObject(completed);
+        expect(await app.preview()).toMatchObject({ status: 'previewed', views: [{ id: 'directory' }] });
         expect(turn.release()).toEqual([]);
     } finally {
         expect((await runtime.beginClose().completion).resourcesReleased).toBe(true);
@@ -202,7 +186,7 @@ it('settles an unrepresentable result from a valid large Ref and accepts the nex
     }
 });
 
-it('releases a real retained reply produced after the caller stopped waiting', async () => {
+it('discards a real late Command reply and remains available for a subsequent pull', async () => {
     const folder = await fileFolder();
     const runtime = createRuntime({ worker: { timeoutMs: 1000 } });
     try {
@@ -213,7 +197,7 @@ it('releases a real retained reply produced after the caller stopped waiting', a
         await expect.poll(async () => (await readFile(join(folder, 'sample-held')).catch(() => null)) !== null).toBe(true);
         expect(await observing).toMatchObject({ status: 'rejected', issue: { code: 'APP_REQUEST_TIMEOUT' } });
         await writeFile(join(folder, 'release-sample'), '');
-        await expect.poll(() => readFile(join(folder, 'samples.json'), 'utf8').catch(() => '')).toBe('[]');
+        await expect.poll(async () => (await readFile(join(folder, 'sample-returned'), 'utf8').catch(() => null)) !== null).toBe(true);
         expect(await app.preview()).toMatchObject({ status: 'previewed',
             views: [{ id: 'guide', body: '', static: true }, { id: 'work', body: 'Ready' }] });
     } finally {
@@ -297,7 +281,7 @@ it('a dry result pipe and a termination request do not manufacture subprocess ex
     const folder = await fileFolder();
     const events: TransportEvent[] = [];
     const identity = { appId: createAppId('command'), desktopId: createDesktopId('command'), instanceId: 'run-1' };
-    const connection = startExecutionBackend(localCommandBackend, {
+    const connection = startExecutionBackend(localCommandBackend(), {
         ...identity, installationId: 'probe', name: 'probe', command: ['python3', '-u', raw, 'stdout-ended-live'],
         config: { folder }, toolsEnabled: true, timeoutMs: 1000,
     }, event => events.push(event));
@@ -311,9 +295,9 @@ it('a dry result pipe and a termination request do not manufacture subprocess ex
     try {
         expect(await request({ kind: 'initialize', id: 'init' })).toMatchObject({ status: 'ready' });
         expect(await request({ kind: 'open', id: 'open' })).toMatchObject({ status: 'done', viewTypes: vectors.viewTypes });
-        expect(await request({ kind: 'observe', id: 'sample', retain: true })).toMatchObject({ status: 'done' });
-        connection.transport.send({ kind: 'invoke', id: 'edit', sampleId: 'sample', viewId: 'work', operation: 'tool',
-            tool: { viewType: 'Workspace', name: 'touch' }, input: {} });
+        expect(await request({ kind: 'observe', id: 'sample' })).toMatchObject({ status: 'done' });
+        connection.transport.send({ kind: 'invoke', id: 'edit', viewId: 'work', viewInstanceId: 'm:2', viewType: 'Workspace', operation: 'tool',
+            tool: 'touch', input: {}, context: {} });
         await expect.poll(() => was('channelEnded')).toBe(true);
         expect(was('exited')).toBe(false);
         expect(events.some(event => event.kind === 'reply' && event.id === 'edit')).toBe(false);

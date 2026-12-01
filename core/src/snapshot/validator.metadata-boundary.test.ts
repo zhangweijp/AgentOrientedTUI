@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { createSnapshotCore } from './store.js';
 import { validatePreparedSnapshot } from './validate-snapshot.js';
-import { canonicalJson } from './json.js';
-import { DEFAULT_SNAPSHOT_LIMITS } from './snapshot-support.js';
+import { canonicalJson, measureJson } from './json.js';
+import { SNAPSHOT_RECEIVE_LIMITS } from './snapshot-support.js';
 import { compileToolParameters } from '../tool/tool-parameters.js';
 import { SNAPSHOT_SCHEMA_VERSION } from './types.js';
 
@@ -22,10 +22,8 @@ const expected = {
             inputSchema: emptySchema } },
     } as any),
     contentDigest: 'fnv1a64:e68c315f1778c9d8',
-    bytes: 755,
     emptyCanonicalContent: '{"refs":{},"schemaVersion":10,"tools":{},"views":[]}',
     emptyContentDigest: 'fnv1a64:05d5af8388735502',
-    emptyBytes: 121,
 };
 
 function fixture() {
@@ -44,10 +42,6 @@ function boundaryFixture() {
     const input = fixture();
     input.refs[refId]!.target.payload.text = 'x'.repeat(20_000);
     return input;
-}
-function logicalBytes(value: object): number {
-    const { sourceEpoch, capturedAt, ...data } = value as Record<string, unknown>;
-    return canonicalBytes(data);
 }
 function canonicalBytes(value: unknown): number {
     return new TextEncoder().encode(canonicalJson(value as any)).byteLength;
@@ -74,9 +68,10 @@ describe('Snapshot metadata boundary', () => {
         if (!checked.ok) throw new Error('Expected a valid fixture');
         expect(checked.value).toEqual({
             draft: original, canonicalContent: expected.canonicalContent,
-            contentBytes: new TextEncoder().encode(expected.canonicalContent), bytes: expected.bytes,
+            canonicalBytes: canonicalBytes(JSON.parse(expected.canonicalContent)) * 2,
+            contentBytes: new TextEncoder().encode(expected.canonicalContent), bytes: expect.any(Number),
         });
-        expect(Reflect.ownKeys(checked.value)).toEqual(['draft', 'canonicalContent', 'contentBytes', 'bytes']);
+        expect(Reflect.ownKeys(checked.value)).toEqual(['draft', 'canonicalContent', 'canonicalBytes', 'contentBytes', 'bytes']);
         expect(Object.isFrozen(checked)).toBe(true);
         expect(Object.isFrozen(checked.value)).toBe(true);
         frozenData(checked.value.draft);
@@ -101,6 +96,15 @@ describe('Snapshot metadata boundary', () => {
         expect(Object.isFrozen(input.views[0])).toBe(false);
     });
 
+    it('uses a safe Context-map root when malformed data names no public page', () => {
+        const privateKey = 'PRIVATE_UNMATCHED_CONTEXT_KEY';
+        const checked = validatePreparedSnapshot({ ...fixture(), viewContexts: { [privateKey]: { invalid: undefined } } });
+        expect(checked).toMatchObject({ ok: false, issue: {
+            code: 'SNAPSHOT_SERIALIZATION_ERROR', path: '$.viewContexts', message: 'Expected finite JSON data',
+        } });
+        expect(JSON.stringify(checked)).not.toContain(privateKey);
+    });
+
     it('keeps strict field rejection ahead of invalid identity', () => {
         const checked = validatePreparedSnapshot({ ...fixture(), appId: '', extra: true });
         expect(checked).toEqual({ ok: false, issue: {
@@ -118,22 +122,22 @@ describe('Snapshot metadata boundary', () => {
         expect(validatePreparedSnapshot(draft('1_file')).ok).toBe(true);
         const long = draft('x'.repeat(20_000));
         expect(validatePreparedSnapshot(long).ok).toBe(true);
-        expect(validatePreparedSnapshot(long,{...DEFAULT_SNAPSHOT_LIMITS,maxSnapshotBytes:logicalBytes(long)-1})).toMatchObject({
+        expect(validatePreparedSnapshot(long,{...SNAPSHOT_RECEIVE_LIMITS,maxApproxBytes:measureJson(long, SNAPSHOT_RECEIVE_LIMITS) - 1})).toMatchObject({
             ok:false,issue:{code:'SNAPSHOT_CAPACITY'},
         });
     });
 
-    it.each([-1, 0, 1])('keeps the final byte boundary at the fixed size %+i', delta => {
+    it.each([-1, 0, 1])('checks receiver copy allocation at the configured boundary %+i', delta => {
         const input = boundaryFixture(), bytes = canonicalBytes(input);
-        const checked = validatePreparedSnapshot(input, { ...DEFAULT_SNAPSHOT_LIMITS, maxSnapshotBytes: logicalBytes(input) + delta });
+        const checked = validatePreparedSnapshot(input, { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: measureJson(input, SNAPSHOT_RECEIVE_LIMITS) + delta });
         expect(checked.ok).toBe(delta >= 0);
         if (!checked.ok) expect(checked).toEqual({ ok: false, issue: {
             code: 'SNAPSHOT_CAPACITY', path: expect.any(String), message: expect.stringContaining('byte'),
         }, envelope: { appId: 'app', instanceId: 'instance', sourceEpoch: 1 } });
-        else expect(checked.value.bytes).toBe(bytes);
+        else expect(checked.value.bytes).toBeGreaterThan(bytes);
     });
 
-    it('counts actual retained bytes and enforces the logical UTF-8 frame boundary', () => {
+    it('protects receiver allocation independently of canonical UTF-8 identity', () => {
         const input = boundaryFixture();
         input.appId = '1_app';
         input.instanceId = text + '\udc00';
@@ -143,16 +147,16 @@ describe('Snapshot metadata boundary', () => {
         input.views[0]!.toolIds = [];
         const frame = { ...input, tools: {} };
         const bytes = canonicalBytes(frame);
-        expect(validatePreparedSnapshot(frame, { ...DEFAULT_SNAPSHOT_LIMITS, maxSnapshotBytes: logicalBytes(frame) }))
-            .toMatchObject({ ok: true, value: { bytes } });
-        expect(validatePreparedSnapshot(frame, { ...DEFAULT_SNAPSHOT_LIMITS, maxSnapshotBytes: logicalBytes(frame) - 1 }))
+        expect(validatePreparedSnapshot(frame, { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: measureJson(frame, SNAPSHOT_RECEIVE_LIMITS) }))
+            .toMatchObject({ ok: true, value: { bytes: expect.any(Number) } });
+        expect(validatePreparedSnapshot(frame, { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: measureJson(frame, SNAPSHOT_RECEIVE_LIMITS) - 1 }))
             .toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_CAPACITY', path: expect.any(String), message: expect.stringContaining('byte') } });
     });
 
     it('preserves unchanged identity, explicit degraded state, and recovery revision', () => {
         const core = createSnapshotCore({ appId: 'app', instanceId: 'instance', now: () => 7 });
         try {
-            const first = core.committer.accept(fixture(), [{ name: 'Type', multiplicity: 'single', id:'view',tools:[{name:'read',description:'Read value',inputSchema:emptySchema}] }]);
+            const first = core.committer.accept(fixture(), [{ name: 'Type', multiplicity: 'single', contextual: false, hasClose: true, id:'view',tools:[{name:'read',description:'Read value',inputSchema:emptySchema}] }]);
             if (first.status !== 'published') throw new Error('Expected publication');
             expect(Object.getOwnPropertyDescriptor(first.snapshot, 'contentDigest')).toEqual({
                 value: expected.contentDigest, writable: false, enumerable: true, configurable: false,
@@ -184,7 +188,8 @@ it('retains complete metadata for a legal empty Snapshot application', () => {
     const checked = validatePreparedSnapshot(input);
     if (!checked.ok) throw new Error('Expected legal empty Snapshot');
     expect(checked.value).toEqual({ draft: input, canonicalContent: expected.emptyCanonicalContent,
-        contentBytes: new TextEncoder().encode(expected.emptyCanonicalContent), bytes: expected.emptyBytes });
+        canonicalBytes: expected.emptyCanonicalContent.length * 2,
+        contentBytes: new TextEncoder().encode(expected.emptyCanonicalContent), bytes: expect.any(Number) });
     frozenData(checked.value.draft);
     const core = createSnapshotCore({ appId: input.appId, instanceId: input.instanceId });
     try {
@@ -192,9 +197,9 @@ it('retains complete metadata for a legal empty Snapshot application', () => {
     } finally { core.lifecycle.dispose(); }
 });
 
-it('enforces the complete Snapshot byte limit directly', () => {
+it('enforces a configured limit against the complete receiver copy', () => {
     const input = boundaryFixture();
-    const checked = validatePreparedSnapshot(input, { ...DEFAULT_SNAPSHOT_LIMITS, maxSnapshotBytes: logicalBytes(input) - 1 });
+    const checked = validatePreparedSnapshot(input, { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: measureJson(input, SNAPSHOT_RECEIVE_LIMITS) - 1 });
     expect(checked).toMatchObject({ ok: false, issue: {
         code: 'SNAPSHOT_CAPACITY', path: expect.any(String), message: expect.stringContaining('byte'),
     } });

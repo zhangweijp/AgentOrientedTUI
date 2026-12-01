@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import * as producer from '@aotui/core/producer';
+import * as producer from '../../../core/dist/producer.js';
 import { bindAuthor } from '../../../sdk/tests/fixtures/static-tool-cases.mjs';
 import app from '../src/tui/LiteBrowserApp.js';
 import { resultListBody } from '../src/tui/ResultListView.js';
@@ -19,28 +19,23 @@ const result = (url: string): SearchResultItem => ({
 async function browser() {
     const run = bindAuthor(producer, { appId: app.app_name });
     await app.initialize(run.context);
-    const retained: Array<() => void> = [];
     function capture() {
         const publication = run.projection.nextPublication();
         if (!('draft' in publication)) throw new Error(publication.failure.issue.message);
-        const table = run.registry.retainExecution();
-        retained.push(table.release);
+        const { views, tools, viewContexts } = publication.draft;
         return {
             call(viewId: string, name: string, input: Readonly<Record<string, unknown>>) {
-                const view = publication.draft.views.find(view => view.id === viewId)!;
-                const tool = Object.values(publication.draft.tools).find(tool => tool.name === name)!;
-                return table.invokeTypeTool(tool, { viewId, viewInstanceId: view.viewInstanceId }, input);
+                const view = views.find(view => view.id === viewId)!;
+                const tool = Object.values(tools).find(tool => tool.name === name)!;
+                return run.registry.invokeTypeTool(tool, { viewId, viewInstanceId: view.viewInstanceId }, input, viewContexts?.[viewId]);
             },
             close(viewId: string) {
-                const view = publication.draft.views.find(view => view.id === viewId)!;
-                return table.closeView(viewId, view.viewInstanceId);
+                const view = views.find(view => view.id === viewId)!;
+                return run.registry.closeView(view.type, { viewId, viewInstanceId: view.viewInstanceId }, viewContexts?.[viewId]);
             },
         };
     }
-    return { capture, pages: run.registry, async dispose() {
-        for (const release of retained) release();
-        await run.close();
-    } };
+    return { capture, pages: run.registry, dispose: run.close };
 }
 
 describe('open_result app handler', () => {

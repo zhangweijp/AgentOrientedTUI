@@ -33,13 +33,12 @@ async function exercise(factory, launchConfig, run) {
     execution: { retain({ sourceEpoch }) {
       assert.equal(local.projection.healthy, true);
       assert.equal(local.projection.token().epoch, sourceEpoch);
-      const held = local.registry.retainExecution();
-      const execution = { resolve: source => ({ execute({ effectiveInput }) {
+      const execution = { resolve: source => ({ execute({ effectiveInput }, original) {
         const { viewId, viewInstanceId } = source.receiver;
-        return source.kind === 'closeView' ? held.closeView(viewId, viewInstanceId)
-          : held.invokeTypeTool(source.tool, source.receiver, effectiveInput);
+        return source.kind === 'closeView' ? local.registry.closeView(source.viewType, source.receiver, original)
+          : local.registry.invokeTypeTool(source.tool, source.receiver, effectiveInput, original);
       } }) };
-      return { execution, retainExecution: held.retainExecution, release: held.release };
+      return { execution, retainExecution: () => () => {}, release() {} };
     } },
   });
 
@@ -85,7 +84,7 @@ async function exercise(factory, launchConfig, run) {
     interaction.close();
     await interaction.whenClosed();
     await local.close();
-    assert.equal(local.registry.inspect().bindings, 0);
+    assert.equal(local.registry.inspect().views, 0);
     assert.equal(core.store.inspect().activeHolds, 0);
     core.lifecycle.dispose();
   }

@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createApp, createView } from '@aotui/sdk';
 import { SnapshotDataError } from '../../../core/dist/index.js';
-import { createAppInteraction, createSnapshotCore, createTurnCoordinator } from '../../../core/dist/host.js';
+import { createHostedAppInteraction, createSnapshotCore, createTurnCoordinator } from '../../../core/dist/host.js';
 import * as producer from '../../../core/dist/producer.js';
 import { bindAuthor } from '../../../sdk/tests/fixtures/static-tool-cases.mjs';
 import ide from '../dist/index.js';
@@ -24,7 +24,6 @@ async function fixture(t, factory = ide, launchConfig = {}) {
         launchConfig: { AOTUI_DATA_DIR: path.join(working, 'data'), projectPath, enableWorkspaceCreate: true, ...launchConfig },
     });
     const { controller, context, projection, registry: pages } = run;
-    const samples = [];
     const registrations = [];
     const result = {
         identity, projectPath, controller, projection, pages, registrations, rejectPublication: false,
@@ -51,27 +50,24 @@ async function fixture(t, factory = ide, launchConfig = {}) {
         sample() {
             const publication = projection.nextPublication();
             assert.ok(publication.draft, JSON.stringify(publication.failure));
-            const { views, tools } = publication.draft;
-            const table = pages.retainExecution();
-            samples.push(table);
+            const { views, tools, viewContexts } = publication.draft;
             return {
                 views, tools: Object.values(tools),
                 invoke(name, input, viewId = 'workspace') {
                     const view = views.find(page => page.id === viewId);
                     const tool = Object.values(tools).find(tool => tool.name === name && view?.toolIds.includes(tool.id));
                     assert.ok(view && tool, `${name} is available on ${viewId}`);
-                    return table.invokeTypeTool(tool, { viewId, viewInstanceId: view.viewInstanceId }, input);
+                    return pages.invokeTypeTool(tool, { viewId, viewInstanceId: view.viewInstanceId }, input, viewContexts?.[viewId]);
                 },
                 close(viewId) {
                     const view = views.find(page => page.id === viewId);
                     assert.equal(view?.canClose, true);
-                    return table.closeView(viewId, view.viewInstanceId);
+                    return pages.closeView(view.type, { viewId, viewInstanceId: view.viewInstanceId }, viewContexts?.[viewId]);
                 },
             };
         },
     };
     t.after(async () => {
-        for (const sample of samples) sample.release();
         try { await run.close(); }
         finally { await fs.rm(working, { recursive: true, force: true }); }
     });
@@ -208,7 +204,7 @@ test('an adopted Workspace bulk close targets the current file at a reopened pat
     const { identity, pages, projection } = app;
     const core = createSnapshotCore(identity);
     const turns = createTurnCoordinator();
-    const interaction = createAppInteraction(core.store, {
+    const { interaction } = createHostedAppInteraction(core.store, {
         ...identity,
         policy: {
             project: ({ source }) => ({ toolIds: Object.keys(source.tools), refs: [],
@@ -216,16 +212,18 @@ test('an adopted Workspace bulk close targets the current file at a reopened pat
             authorize: () => true,
             canReadReceipt: () => true,
         },
-        execution: { retain({ sourceEpoch }) {
-            assert.equal(projection.token().epoch, sourceEpoch);
-            const table = pages.retainExecution();
-            const execution = { resolve: source => ({ execute({ effectiveInput }) {
-                const { receiver } = source;
-                return source.kind === 'closeView' ? table.closeView(receiver.viewId, receiver.viewInstanceId)
-                    : table.invokeTypeTool(source.tool, receiver, effectiveInput);
-            } }) };
-            return { execution, retainExecution: table.retainExecution, release: table.release };
-        } },
+        async sampleProjection() {
+            const latest = core.store.readLatest(identity.appId);
+            assert.equal(latest.status, 'ready');
+            const acquired = core.store.acquire(latest.snapshot.id);
+            assert.equal(acquired.status, 'acquired');
+            return { status: 'sampled', hold: acquired.hold, execution: {
+                resolve: source => ({ execute({ effectiveInput }, context) {
+                    return source.kind === 'closeView' ? pages.closeView(source.viewType, source.receiver, context)
+                        : pages.invokeTypeTool(source.tool, source.receiver, effectiveInput, context);
+                } }),
+            } };
+        },
     });
     try {
         assert.equal(projection.publishTo(core.committer, pages.viewTypes()).status, 'published');

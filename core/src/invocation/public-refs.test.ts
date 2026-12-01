@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createSnapshotCore } from '../snapshot/store.js';
-import { refKey, RAW_TOOL_ARGUMENT_LIMITS } from '../snapshot/snapshot-support.js';
+import { refKey, REF_READ_ADDRESS_LIMITS } from '../snapshot/snapshot-support.js';
 import { SNAPSHOT_SCHEMA_VERSION, type JsonObject, type JsonValue, type RefScope } from '../snapshot/types.js';
 import { refSelectionKey, type RefArgumentSource } from '../tool/snapshot-value-arguments.js';
 import { inspectTurnRef, readTurnPublicRefs } from './public-refs.js';
@@ -16,7 +16,7 @@ function sample(appId: string, entries: readonly { id: string; scope: RefScope; 
                 id: entry.id, ownerViewId: viewId, ownerViewInstanceId: viewInstanceId, scope: entry.scope,
                 valueSchema: entry.schema, target: { kind: 'snapshot-value', payload: entry.value },
             }])),
-        }, [{ name: 'File', multiplicity: 'single', id: viewId, tools: [] }]);
+        }, [{ name: 'File', multiplicity: 'single', contextual: false, hasClose: true, id: viewId, tools: [] }]);
         if (result.status !== 'published') throw new Error('Expected a Ref fixture publication');
         return { snapshot: result.snapshot, snapshotId: appId + '-sample', refs: new Map(entries.map(({ id }) => [
             refSelectionKey(viewId, id), { viewId, viewInstanceId, refId: id, consumers: [] },
@@ -85,13 +85,13 @@ describe('Ref inspection and batch reads from adopted data', () => {
             { appId: 'files', viewId: 'file', refId: id, path: [], value: 0 }] });
         expect(readTurnPublicRefs(sources, entries.map(entry => '$ref.files.file.' + entry.id))).toEqual(expected);
         const addresses = Array<string>(160).fill('$ref.files.file.' + id);
-        expect(Buffer.byteLength(JSON.stringify(addresses), 'utf8')).toBeGreaterThan(RAW_TOOL_ARGUMENT_LIMITS.maxCanonicalBytes);
+        expect(Buffer.byteLength(JSON.stringify(addresses), 'utf8')).toBeGreaterThan(REF_READ_ADDRESS_LIMITS.maxCanonicalBytes);
         expect(readTurnPublicRefs(sources, addresses)).toEqual(limited);
     });
 
     it.each<{ reason: string; value: JsonValue; schema: JsonObject }>([
         { reason: 'encoded bytes', value: '中'.repeat(700_000), schema: { type: 'string' } },
-        { reason: 'nodes', value: Array<null>(50_000).fill(null), schema: { type: 'array', items: { type: 'null' } } },
+        { reason: 'nodes', value: Array<null>(100_000).fill(null), schema: { type: 'array', items: { type: 'null' } } },
     ])('rejects the complete batch on $reason across independent sources', ({ value, schema }) => {
         const entries = [{ id: 'data', scope: 'public' as const, value, schema }];
         const sources = new Map([['a', sample('a', entries)], ['b', sample('b', entries)]]);

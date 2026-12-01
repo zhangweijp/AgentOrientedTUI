@@ -1,6 +1,6 @@
 import { SnapshotDataError, type AppID, type AppLaunchConfig, type DesktopID, type Issue } from '@aotui/core';
 import {
-    commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator, ViewToolContractError,
+    commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator,
     type RuntimeContext, type TUIAppFactory, type ViewToolInvocationTerminal,
 } from '@aotui/core/producer';
 import type { AppExecutionCleanup, AppExecutionRequest } from '../../spi/runtime/execution-backend.js';
@@ -8,7 +8,6 @@ import { captureLaunchConfig } from '../../engine/app/launch-config.js';
 import { createAppLifecycle } from '../app-lifecycle.js';
 
 type Operation = Extract<AppExecutionRequest, { kind: 'invoke' }>;
-type ExecutionTable = ReturnType<ReturnType<typeof createViewOwnedTools>['retainExecution']>;
 
 const stoppedIssue = { code: 'APP_STOPPED', message: 'The App is stopping' };
 const unknownOutcome = { status: 'unknown', issue: {
@@ -45,8 +44,6 @@ export class AppKernel {
     stopApplication(): void { this.owner.abort(); }
 
     getViewTypes() { return this.viewOwnedTools.viewTypes(); }
-
-    retainExecution() { return this.viewOwnedTools.retainExecution(); }
 
     onOpen(): Promise<void> {
         return this.openPromise ??= Promise.resolve().then(async () => {
@@ -91,49 +88,35 @@ export class AppKernel {
         return this.closePromise;
     }
 
-    async invoke(request: Operation, binding: ExecutionTable | undefined,
-        report: (terminal: ViewToolInvocationTerminal) => void): Promise<void> {
+    async invoke(request: Operation, report: (terminal: ViewToolInvocationTerminal) => void): Promise<void> {
         const refuse = (issue: Issue) => report({ status: 'rejected', issue });
         if (this.owner.signal.aborted || !this.config.toolsEnabled) {
             return refuse({ code: 'TOOL_EXECUTION_UNAVAILABLE', message: 'Tool execution is unavailable for this App' });
-        }
-        const view = binding?.getView(request.viewId);
-        if (!binding || !view) {
-            return refuse({ code: 'SNAPSHOT_UNAVAILABLE', message: 'The operation has no sampled View binding' });
         }
         if (this.activeBusiness) {
             return refuse({ code: 'INVOCATION_BUSY', message: 'Another business callback is still completing' });
         }
 
-        let release: () => void;
-        try { release = binding.retainExecution(); }
-        catch (error) {
-            if (!(error instanceof ViewToolContractError)) throw error;
-            return refuse({ code: error.code, message: error.message });
-        }
         let complete!: () => void;
         this.activeBusiness = new Promise<void>(resolve => { complete = resolve; });
         try {
-            const { viewId, viewInstanceId } = view;
+            const { viewId, viewInstanceId, viewType, context } = request;
             let terminal: ViewToolInvocationTerminal;
             try {
                 if (request.operation === 'tool') {
-                    const { viewType, name } = request.tool;
-                    terminal = await binding.invokeTypeTool({
+                    const name = request.tool;
+                    terminal = await this.viewOwnedTools.invokeTypeTool({
                         id: JSON.stringify([this.config.appId, viewType, name]), viewType, name,
-                    }, { viewId, viewInstanceId }, request.input);
+                    }, { viewId, viewInstanceId }, request.input, context);
                 } else {
-                    terminal = await binding.closeView(viewId, viewInstanceId);
+                    terminal = await this.viewOwnedTools.closeView(viewType, { viewId, viewInstanceId }, context);
                 }
             } catch { terminal = unknownOutcome; }
             // The terminal must reach the channel before cleanup can drain it.
             report(terminal);
         } finally {
-            try { release(); }
-            finally {
-                this.activeBusiness = undefined;
-                complete();
-            }
+            this.activeBusiness = undefined;
+            complete();
         }
     }
 

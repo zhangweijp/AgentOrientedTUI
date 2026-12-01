@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { createSnapshotCore } from '../snapshot/store.js';
-import { refKey, RAW_TOOL_ARGUMENT_LIMITS, RESOLVED_TOOL_ARGUMENT_LIMITS } from '../snapshot/snapshot-support.js';
-import { copyWireJson, checkWireJson, utf8Size } from '../snapshot/json.js';
+import { refKey, INVOCATION_INPUT_LIMITS, EXECUTION_ALLOCATION_LIMITS } from '../snapshot/snapshot-support.js';
+import { copyJson, copyWireJson, checkWireJson, utf8Size } from '../snapshot/json.js';
 import type { JsonObject, JsonValue, StoredRef } from '../snapshot/types.js';
 import { SNAPSHOT_SCHEMA_VERSION } from '../snapshot/types.js';
 import { compileToolParameters } from './tool-parameters.js';
@@ -41,7 +41,7 @@ function fixture() {
             views: [{ id: 'list', type: 'list', viewInstanceId: 'm:1', name: 'List', body: 'Contacts', canClose: false, toolIds: [tool.id] }],
             refs: Object.fromEntries(values.map(ref => [refKey('list', 'm:1', ref.id), ref])),
             tools: { [tool.id]: tool },
-        }, sequence === 1 ? [{ name: 'list', multiplicity: 'single', id: 'list', tools: [{ name: tool.name, description: tool.description, inputSchema: tool.inputSchema }] }] : undefined);
+        }, sequence === 1 ? [{ name: 'list', multiplicity: 'single', contextual: false, hasClose: false, id: 'list', tools: [{ name: tool.name, description: tool.description, inputSchema: tool.inputSchema }] }] : undefined);
         if (result.status === 'rejected') throw Error(result.issue.message);
         return result.snapshot;
     }
@@ -55,7 +55,7 @@ function fixture() {
     return {
         publish, original, core, findRef, grants, close() { held.hold.release(); core.lifecycle.dispose(); },
         prepare(input: unknown, visibleRefs: readonly SelectedRefGrant[] = grants, viewInstanceId = 'm:1') {
-            const owned = copyWireJson(input, RAW_TOOL_ARGUMENT_LIMITS) as Readonly<Record<string, JsonValue>>;
+            const owned = copyJson(input, INVOCATION_INPUT_LIMITS) as Readonly<Record<string, JsonValue>>;
             const source = { snapshot: original, snapshotId: 'sample', refs: visibleRefs === grants ? refs : select(visibleRefs) };
             return prepareViewTypeParameters(new Map([['app', source]]), {
                 appId: original.appId, instanceId: 'run', viewId: 'list', viewInstanceId,
@@ -108,7 +108,7 @@ it.each([
     [{ text: addr('people[0][0]') }, 'REF_TARGET_UNSUPPORTED'],
     [{ text: '$ref.not-an-address' }, 'TOOL_INVALID_ARGS'],
     [{ text: addr('unlisted') }, 'REF_NOT_VISIBLE'],
-    [{ ordinary: addr('wideA'), items: Array(13).fill(addr('wideB')) }, 'REF_ARGUMENT_BUDGET_EXCEEDED'],
+    [{ ordinary: addr('wideA'), items: Array(240).fill(addr('wideB')) }, 'REF_ARGUMENT_BUDGET_EXCEEDED'],
 ] as const)('rejects unavailable or invalid parameters before dispatch %#', (input, code) => {
     const f = fixture();
     try { expect(f.prepare(input)).toMatchObject({ status: 'rejected', issue: { code } }); }
@@ -135,13 +135,13 @@ it('checks exact receiver identities for a private Ref and a Host allowlist', ()
 
     } finally { f.close(); }
 });
-it('measures the original and expanded boundaries with actual UTF-8 JSON lengths', () => {
+it('measures Command JSON wire bytes before allocating encoded data', () => {
     const raw = { '中文': '\\\"汉字\n'.repeat(500) + '\uD800' };
     const bytes = utf8Size(JSON.stringify(raw));
-    const captured = copyWireJson(raw, { ...RAW_TOOL_ARGUMENT_LIMITS, maxCanonicalBytes: bytes });
+    const captured = copyWireJson(raw, { ...INVOCATION_INPUT_LIMITS, maxCanonicalBytes: bytes });
     expect(captured).toEqual(raw);
     expect(captured).not.toBe(raw);
-    expect(() => copyWireJson(raw, { ...RAW_TOOL_ARGUMENT_LIMITS, maxCanonicalBytes: bytes - 1 })).toThrow(/Encoded JSON/);
-    expect(() => checkWireJson(captured, { ...RESOLVED_TOOL_ARGUMENT_LIMITS, maxCanonicalBytes: bytes })).not.toThrow();
-    expect(() => checkWireJson(captured, { ...RESOLVED_TOOL_ARGUMENT_LIMITS, maxCanonicalBytes: bytes - 1 })).toThrow(/Encoded JSON/);
+    expect(() => copyWireJson(raw, { ...INVOCATION_INPUT_LIMITS, maxCanonicalBytes: bytes - 1 })).toThrow(/Encoded JSON/);
+    expect(() => checkWireJson(captured, { ...EXECUTION_ALLOCATION_LIMITS, maxCanonicalBytes: bytes })).not.toThrow();
+    expect(() => checkWireJson(captured, { ...EXECUTION_ALLOCATION_LIMITS, maxCanonicalBytes: bytes - 1 })).toThrow(/Encoded JSON/);
 });

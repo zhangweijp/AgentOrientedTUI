@@ -1,10 +1,10 @@
 import { MessagePort, workerData } from 'node:worker_threads';
-import { captureAppMetadata, checkWireJson, isInstanceName, SnapshotDataError, type Issue } from '@aotui/core';
+import { captureAppMetadata, checkJsonLimits, isInstanceName, SnapshotDataError, type Issue } from '@aotui/core';
 import {
     APP_LIFECYCLE_PROTOCOL, VIEW_TYPE_TOOL_PROTOCOL, captureSnapshotPrepareIssue, readAppFactory,
-    ViewToolContractError, type PreparedAppSnapshotDraft, type ViewToolInvocationTerminal,
+    type PreparedAppSnapshotDraft, type ViewToolInvocationTerminal,
 } from '@aotui/core/producer';
-import { EXECUTION_MESSAGE_LIMITS, invocationObject, text } from '../adapters/worker-message-capture.js';
+import { WORKER_MESSAGE_LIMITS, invocationObject, text } from '../adapters/worker-message-capture.js';
 import { createAppId } from '../spi/core/id-factory.js';
 import { captureWorkerRequest, WORKER_PROTOCOL, type MainToWorkerMessage, type WorkerToMainMessage } from '../spi/worker-protocol/index.js';
 import type { AppExecutionCleanup, AppExecutionProjection, ExecutionUpdate } from '../spi/runtime/execution-backend.js';
@@ -22,7 +22,6 @@ let initializing: Promise<void> | undefined;
 let app: AppKernel | undefined;
 let projectionUnsubscribe: (() => void) | undefined;
 let updateTimer: ReturnType<typeof setTimeout> | undefined;
-const retainedSamples = new Map<string, ReturnType<AppKernel['retainExecution']>>();
 
 type ReplyFields<Message = WorkerToMainMessage> = Message extends { kind: 'reply' }
     ? Omit<Message, 'kind' | 'id' | 'appId' | 'instanceId'> : never;
@@ -36,7 +35,7 @@ const unknownOutcome = { status: 'unknown', issue: {
 } } as const;
 
 function post(message: WorkerToMainMessage) {
-    checkWireJson(message, EXECUTION_MESSAGE_LIMITS);
+    checkJsonLimits(message, WORKER_MESSAGE_LIMITS);
     port.postMessage(message);
 }
 
@@ -54,9 +53,11 @@ function startupIssue(code: 'E_INIT_FAILED' | 'E_OPEN_FAILED', fallback: string,
     if (text(error)) return { code, message: error.slice(0, 2048) };
     if (error && typeof error === 'object') {
         try {
+            const diagnostic: unknown = Object.getOwnPropertyDescriptor(error, 'code')?.value;
+            const establishedCode = code === 'E_OPEN_FAILED' && diagnostic === 'VIEW_TYPE_INVALID' ? diagnostic : code;
             const message: unknown = Object.getOwnPropertyDescriptor(error, 'message')?.value;
             const path: unknown = Object.getOwnPropertyDescriptor(error, 'path')?.value;
-            return { code, message: text(message) ? message.slice(0, 2048) : fallback,
+            return { code: establishedCode, message: text(message) ? message.slice(0, 2048) : fallback,
                 ...(text(path) && path.length <= 512 ? { path } : {}) };
         } catch { /* An unrecoverable diagnostic cannot replace the startup failure. */ }
     }
@@ -65,13 +66,6 @@ function startupIssue(code: 'E_INIT_FAILED' | 'E_OPEN_FAILED', fallback: string,
 
 function notify(reason: ExecutionUpdate['reason'], issue?: Issue) {
     if (state === 'running') post({ kind: 'update', ...identity, reason, ...(issue ? { issue } : {}) });
-}
-
-function releaseSample(id: string): void {
-    const sample = retainedSamples.get(id);
-    if (!sample) return;
-    retainedSamples.delete(id);
-    sample.release();
 }
 
 function stopApplication() {
@@ -111,7 +105,9 @@ function frameOf(draft: PreparedAppSnapshotDraft): AppExecutionProjection {
         views: draft.views.map(view => {
             const { id, type, viewInstanceId, name, body, toolIds, canClose } = view;
             const opening = { id, type, viewInstanceId };
-            return view.static ? opening : { ...opening, name, body, tools: toolIds.map(key => draft.tools[key].name), canClose };
+            const context = draft.viewContexts?.[id];
+            return view.static ? opening : { ...opening, name, body, tools: toolIds.map(key => draft.tools[key].name), canClose,
+                ...(context === undefined ? {} : { context }) };
         }),
         refs: Object.values(draft.refs).map(({ ownerViewId, id, scope, refType, itemType, valueSchema, target }) => ({
             viewId: ownerViewId, id, scope, ...(refType === undefined ? {} : { refType }),
@@ -156,12 +152,8 @@ async function initialize(message: Extract<MainToWorkerMessage, { kind: 'initial
     }
 }
 
-/** Return one complete local commit, acquiring any execution hold before crossing IPC. */
-function sample(id: string, kernel: AppKernel, mode: 'open' | 'preview' | 'retain'): boolean {
-    if (retainedSamples.has(id)) {
-        fail(id, { code: 'SNAPSHOT_INVALID', message: 'The sample request is already retained' });
-        return false;
-    }
+/** Reply with current data only. The Runtime owns any historical hold. */
+function sample(id: string, kernel: AppKernel, mode: 'open' | 'observe'): boolean {
     const publication = kernel.projection.nextPublication();
     if ('failure' in publication) {
         fail(id, captureSnapshotPrepareIssue(publication.failure.issue));
@@ -170,15 +162,11 @@ function sample(id: string, kernel: AppKernel, mode: 'open' | 'preview' | 'retai
     try {
         const frame = frameOf(publication.draft);
         const fields = mode === 'open' ? { frame, viewTypes: kernel.getViewTypes() } : { frame };
-        if (mode === 'retain') retainedSamples.set(id, kernel.retainExecution());
         reply(id, { status: 'done', ...fields });
         return true;
     } catch (error) {
-        releaseSample(id);
-        if (!(error instanceof ViewToolContractError) && !(error instanceof SnapshotDataError)) throw error;
-        fail(id, captureSnapshotPrepareIssue({
-            code: 'SNAPSHOT_CAPACITY', message: error.message, path: error.path,
-        }));
+        if (!(error instanceof SnapshotDataError)) throw error;
+        fail(id, { code: 'TRANSPORT_MESSAGE_TOO_LARGE', message: 'The current Frame exceeds the Worker message allocation budget.' });
         return false;
     }
 }
@@ -204,7 +192,6 @@ async function close(id: string) {
     let cleanup: AppExecutionCleanup;
     try { cleanup = await app?.onClose() ?? { status: 'not-required' }; }
     catch { cleanup = { status: 'unknown', issue: { code: 'APP_CLEANUP_UNKNOWN', message: 'The App cleanup outcome is unknown' } }; }
-    for (const sampleId of retainedSamples.keys()) releaseSample(sampleId);
     try {
         if ('issue' in cleanup) reply(id, { status: 'failed', issue: cleanup.issue, cleanup });
         else reply(id, { status: 'done', cleanup });
@@ -220,14 +207,14 @@ async function receive(input: unknown) {
     const message = captureWorkerRequest(input);
     if (input.appId !== identity.appId || input.instanceId !== identity.instanceId) {
         if (kind === 'invoke') refuse(id, mismatch);
-        else if (kind !== 'releaseSample') fail(id, mismatch);
+        else fail(id, mismatch);
         return;
     }
     if (!message) {
         const issue = { code: kind === 'invoke' ? 'E_INVALID_ARGS' : 'WORKER_REQUEST_INVALID',
             message: 'The Worker requires a complete bounded request' };
         if (kind === 'invoke') refuse(id, issue);
-        else if (kind !== 'releaseSample') fail(id, issue);
+        else fail(id, issue);
         return;
     }
     switch (message.kind) {
@@ -246,14 +233,11 @@ async function receive(input: unknown) {
             return;
         case 'observe':
             if (!app || state !== 'running') return fail(id, state === 'stopping' ? stopped : unavailable);
-            sample(id, app, message.retain ? 'retain' : 'preview');
-            return;
-        case 'releaseSample':
-            releaseSample(id);
+            sample(id, app, 'observe');
             return;
         case 'invoke':
             if (!app || state !== 'running') return refuse(id, toolsUnavailable);
-            try { await app.invoke(message, retainedSamples.get(message.sampleId), fact => terminal(id, fact)); }
+            try { await app.invoke(message, fact => terminal(id, fact)); }
             catch { terminal(id, unknownOutcome); }
             return;
         case 'stop':

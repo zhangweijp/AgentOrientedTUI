@@ -24,7 +24,7 @@ function selection(snapshot) {
 
 
 assert.deepEqual(coreFixtureFacts.changes, ['first.md: Guide v1', 'second.md: Guide v2']);
-for (const field of ['activeInvocations', 'leases', 'bindings']) {
+for (const field of ['activeInvocations', 'leases']) {
   assert.equal(coreFixtureFacts[field], 0, field);
 }
 
@@ -127,7 +127,7 @@ if (profile === 'full') {
     return openModule(desktop, mode, 'copy_views', entry, { word: mode });
    }
    const pages = [];
-   for (const mode of ['local', 'direct', 'explicit']) {
+   for (const mode of ['local', 'explicit']) {
     const app = await install(mode);
     const { appId } = app;
     const current = await sample(app);
@@ -141,7 +141,7 @@ if (profile === 'full') {
     assert.deepEqual(tool.inputSchema.required, ['value']);
     pages.push({ mode, app, appId, current, tool });
    }
-   assert.deepEqual(pages.map(page => page.appId), ['copy_views', 'copy_views_1', 'copy_views_2']);
+   assert.deepEqual(pages.map(page => page.appId), ['copy_views', 'copy_views_1']);
    const adopted = desktop.adoptTurn({ apps: pages.map(({ current }) => selection(current)) });
    assert.equal(adopted.status, 'adopted');
    for (const { mode, app, appId, current, tool } of pages) {
@@ -159,12 +159,12 @@ if (profile === 'full') {
    }
    assert.deepEqual(adopted.turn.release(), []);
    facts.rejectedCopyDeclarations = [];
-   for (const mode of ['same-name', 'other-name']) {
+   for (const mode of ['direct', 'same-name', 'other-name']) {
     await assert.rejects(install(mode), error => {
      assert.equal(error.code, 'INSTALL_FAILED');
      const open = error.cause;
      assert.equal(open?.code, 'VIEW_TYPE_INVALID');
-     assert.match(open.message, /ViewType descriptor registered by this App instance/);
+     assert.match(open.message, /same SDK instance/);
      assert.equal(error.closeReport.resourcesReleased, true);
      facts.rejectedCopyDeclarations.push({ mode, code: open.code });
      return true;
@@ -305,7 +305,7 @@ if (profile === 'full') {
    await fs.mkdir(localPath, { recursive: true });
    await fs.writeFile(new URL('aoapp.json', localPath), JSON.stringify({
     app_name: 'interaction_example', version: '0.1.0', entry: { main: '../managed-host-app.mjs' },
-    toolAuthoringProtocol: 'view-type-tools-v10', appLifecycleSupport: 'app-lifecycle-v4',
+    toolAuthoringProtocol: 'view-type-tools-v11', appLifecycleSupport: 'app-lifecycle-v4',
    }));
    const result = await runManagedHost(fileURLToPath(localPath), data);
    assert.equal(result.outcomes.length,2);assert.ok(result.outcomes.every(receipt=>receipt.status==='completed' && receipt.result.success));

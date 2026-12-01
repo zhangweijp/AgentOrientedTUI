@@ -7,26 +7,24 @@ async function execute(execute: () => ToolResult) {
     const kernel = new AppKernel({
         appId: createAppId('app'), desktopId: createDesktopId('desktop'), instanceId: 'run',
         toolsEnabled: true, requestAttention() {}, factory: { initialize(context) {
-            context.defineViewTypes([{ name: 'File', multiplicity: 'single', id: 'file', tools: [{
-                name: 'write', description: 'Write', inputSchema: { type: 'object', properties: {} },
+            context.defineViewTypes([{ name: 'File', multiplicity: 'single', id: 'file', contextual: false, tools: [{
+                name: 'write', description: 'Write', inputSchema: { type: 'object', properties: {} }, execute,
             }] }]);
             expect(context.publishFrame(() => ({ views: [{
-                owner: {}, type: 'File', body: 'File', refs: [], bindings: [{ name: 'write', execute }],
+                owner: {}, type: 'File', body: 'File', refs: [],
             }] })).ok).toBe(true);
         } },
     });
     await kernel.onOpen();
-    const sampled = kernel.retainExecution();
     const report = vi.fn();
     try {
         await kernel.invoke({
-            kind: 'invoke', operation: 'tool', id: 'write', sampleId: 'sample', viewId: 'file', input: {},
-            tool: { viewType: 'File', name: 'write' },
-        }, sampled, report);
+            kind: 'invoke', operation: 'tool', id: 'write', viewId: 'file', viewInstanceId: 'm:1', viewType: 'File', input: {},
+            tool: 'write',
+        }, report);
         expect(report).toHaveBeenCalledOnce();
         return report.mock.calls[0][0];
     } finally {
-        sampled.release();
         await kernel.onClose();
     }
 }

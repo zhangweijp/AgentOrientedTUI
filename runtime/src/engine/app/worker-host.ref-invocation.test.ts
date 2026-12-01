@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import type { AppSnapshot, JsonObject, Turn } from '@aotui/core';
 import type { AppInteractionPolicy, InvocationContext } from '@aotui/core/host';
 import { createAppId, createDesktopId } from '../../spi/core/id-factory.js';
@@ -42,6 +42,12 @@ export default createApp({ app_name: 'reference_fixture', initialize(app) {
         select: { description: 'Return one File from the original Ref grant.', inputSchema: {
             type: 'object', properties: { file: taggedFile }, required: ['file'],
         }, execute },
+        count: { description: 'Count the bytes selected from a different App.', inputSchema: {
+            type: 'object', properties: { chunks: { type: 'array', items: { type: 'string' } } }, required: ['chunks'],
+        }, execute({ input, context }) {
+            appendFileSync(app.launchConfig.log, JSON.stringify(context.target) + '\\n');
+            return { success: true, data: { bytes: input.chunks.reduce((total, chunk) => total + chunk.length, 0) } };
+        } },
     } });
     app.defineViewTypes([detail]);
     const owner = createView(detail, { idPrefix: 'owner' });
@@ -55,6 +61,7 @@ export default createApp({ app_name: 'reference_fixture', initialize(app) {
         ref('unselected', publicValue, { scope: 'public', refType: 'File', schema: fileSchema }),
         arrayRef('files', [publicValue], { scope: 'public', refType: 'Folder', itemType: 'File',
             schema: { type: 'array', items: fileSchema } }),
+        ref('largeText', 'r'.repeat(500 * 1024), { scope: 'public', schema: { type: 'string' } }),
     ];
     const first = app.publish(() => [
         owner.frame({ name: 'owner', body: 'Owner', context: { target: 'owner' }, refs }),
@@ -106,7 +113,7 @@ async function start(route: string, interceptReply?: (reply: ToolReply, emit: (e
     return { host, authorized, dispatched, log, exited: () => exited };
 }
 
-function invoke(turn: Turn, snapshot: AppSnapshot, invocationId: string, tool: 'named' | 'select', input: JsonObject, view = 'owner') {
+function invoke(turn: Turn, snapshot: AppSnapshot, invocationId: string, tool: 'named' | 'select' | 'count', input: JsonObject, view = 'owner') {
     const viewId = snapshot.views.find(candidate => candidate.name === view)!.id;
     const toolId = snapshot.tools.find(candidate => candidate.name === tool)!.id;
     return turn.invoke({ kind: 'tool', appId: snapshot.appId, invocationId, toolId, viewId, input });
@@ -136,6 +143,26 @@ const completed = (target: string, label: string) => ({
     status: 'completed', admitted: true, result: { success: true, data: {
         target, args: { file: { label } }, frozen: true, nestedFrozen: true,
     } },
+});
+
+it('refuses a real 500 KiB × 200 cross-App expansion before encoding or entering a Worker', async () => {
+    const source = await start('source'), target = await start('target');
+    const { turn, snapshots: [original, receiver] } = await adopt(source, target);
+    const view = original!.views.find(candidate => candidate.name === 'owner')!;
+    const address = '$ref.source.' + view.id + '.largeText';
+    const encoder = vi.spyOn(TextEncoder.prototype, 'encode');
+    try {
+        expect(await invoke(turn, receiver!, 'too-large', 'count', { chunks: Array(200).fill(address) }))
+            .toMatchObject(refused('REF_ARGUMENT_BUDGET_EXCEEDED'));
+        expect(encoder.mock.calls.every(([text]) => (text?.length ?? 0) < 16 * 1024)).toBe(true);
+        expect(target.authorized).toHaveLength(0);
+        expect(target.dispatched).toHaveLength(0);
+        await expect(readFile(target.log, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally { encoder.mockRestore(); }
+    expect(await invoke(turn, receiver!, 'larger-than-old-limit', 'count', { chunks: Array(10).fill(address) }))
+        .toMatchObject({ status: 'completed', admitted: true, result: { success: true, data: { bytes: 5_120_000 } } });
+    expect(target.dispatched).toHaveLength(1);
+    expect(await readFile(target.log, 'utf8')).toBe('"owner"\n');
 });
 
 it('preserves own Ref parameter names, ordinary syntax, and exact data through the Node execution boundary', async () => {

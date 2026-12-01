@@ -47,7 +47,7 @@ function start(options: Omit<Parameters<typeof createSnapshotCore>[0], 'appId' |
     return createSnapshotCore({ appId, instanceId, ...options });
 }
 function publish(core: SnapshotCore, input = draft()) {
-    const result = core.committer.accept(input, core.store.inspect().currentSnapshots ? undefined : [{ name: 'FileDetail', multiplicity: 'multiple', tools: [{name:'inspect', description:'Inspect', inputSchema: refParameters.contract.schema}] }]);
+    const result = core.committer.accept(input, core.store.inspect().currentSnapshots ? undefined : [{ name: 'FileDetail', multiplicity: 'multiple', contextual: false, hasClose: true, tools: [{name:'inspect', description:'Inspect', inputSchema: refParameters.contract.schema}] }]);
     expect(result.status).toBe('published');
     if (result.status !== 'published' || result.snapshot.schemaVersion !== SNAPSHOT_SCHEMA_VERSION) throw new Error('Expected a committed snapshot');
     return result.snapshot;
@@ -164,7 +164,7 @@ describe('Wave 2B: current JSON budgets at prospective expansion boundaries (no 
     });
 
     it('repeated aliases cost bytes and produce separate copies, even when their source payload is shared', () => {
-        const value = { text: 'x'.repeat(70 * 1024) };
+        const value = { text: 'x'.repeat(36 * 1024) };
         expect(() => copyJson({ first: value }, argsLimits)).not.toThrow();
         expect(() => copyJson({ first: value, second: value }, argsLimits)).toThrow('byte budget');
         const small = { text: 'small' };

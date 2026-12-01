@@ -6,9 +6,8 @@ export const SNAPSHOT_SCHEMA_VERSION = 10 as const;
 type DeclaredTool = Readonly<{ name: string; description: string; inputSchema: JsonValue }>;
 export type MinimalViewType =
     | Readonly<{ name: string; id: string; staticText: string }>
-    | Readonly<{ name: string; multiplicity: 'single'; id: string; tools: readonly DeclaredTool[] }>
-    | Readonly<{ name: string; multiplicity: 'multiple'; tools: readonly DeclaredTool[] }>;
-export type ViewTypeSeal = Readonly<{ types: readonly MinimalViewType[]; first: boolean }>;
+    | Readonly<{ name: string; multiplicity: 'single'; id: string; contextual: boolean; hasClose: boolean; tools: readonly DeclaredTool[] }>
+    | Readonly<{ name: string; multiplicity: 'multiple'; contextual: boolean; hasClose: boolean; tools: readonly DeclaredTool[] }>;
 export const ViewMultiplicity = Object.freeze({ Single: 'single', Multiple: 'multiple' } as const);
 export type ViewMultiplicity = typeof ViewMultiplicity[keyof typeof ViewMultiplicity];
 export type RefScope = 'private' | 'protected' | 'public';
@@ -87,6 +86,8 @@ export interface PreparedAppSnapshotDraft {
     readonly views: readonly ViewSnapshot[];
     readonly refs: Readonly<Record<string, StoredRef>>;
     readonly tools: Readonly<Record<string, ToolDescriptor>>;
+    /** Private per-view JSON execution context, keyed by viewId. Absent for non-contextual views. */
+    readonly viewContexts?: Readonly<Record<string, JsonObject>>;
 }
 export interface StoredSnapshot {
     readonly schemaVersion: typeof SNAPSHOT_SCHEMA_VERSION;
@@ -140,20 +141,10 @@ export type HoldResult =
     | Readonly<{ status: 'acquired'; hold: SnapshotHold }>
     | Readonly<{ status: 'rejected'; issue: Issue }>;
 
-export interface SnapshotLimits {
-    readonly maxDepth: number;
-    readonly maxNodes: number;
-    readonly maxSnapshotBytes: number;
-}
-
 export interface SnapshotStoreOptions {
     readonly appId: string;
     readonly instanceId: string;
     readonly now?: () => number;
-    /** Captured at Core creation. Omitted or undefined fields use their defaults.
-     * Overrides are safe integers from zero to their default, inclusive.
-     * Invalid property shapes throw TypeError; invalid values throw RangeError. */
-    readonly limits?: Partial<{ [Field in keyof SnapshotLimits]: SnapshotLimits[Field] | undefined }> | undefined;
     readonly maxHeldSnapshotBytes?: number;
     readonly maxIdentityBytes?: number;
     readonly maxCurrentBytes?: number;

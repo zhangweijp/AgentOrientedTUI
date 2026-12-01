@@ -77,9 +77,7 @@ test('binds updates and close to the opened work item and checks SQLite revision
     const run = bindAuthor(producer, { appId: app.app_name, launchConfig: {
         databasePath, ...(sqliteExecutable ? { sqliteExecutable } : {}),
     } });
-    const retained = [];
     t.after(async () => {
-        for (const table of retained) table.release();
         await run.close();
         await rm(dir, { recursive: true, force: true });
     });
@@ -94,18 +92,16 @@ test('binds updates and close to the opened work item and checks SQLite revision
     function capture() {
         const publication = run.projection.nextPublication();
         assert.ok('draft' in publication, JSON.stringify(publication));
-        const { views, tools, refs } = publication.draft;
-        const table = run.registry.retainExecution();
-        retained.push(table);
+        const { views, tools, refs, viewContexts } = publication.draft;
         const view = id => views.find(view => view.id === id);
         const ref = id => Object.values(refs).find(ref => ref.id === id);
         return {
             view, ref,
             call(viewId, name, input) {
                 const tool = Object.values(tools).find(tool => tool.name === name);
-                return table.invokeTypeTool(tool, { viewId, viewInstanceId: view(viewId).viewInstanceId }, input);
+                return run.registry.invokeTypeTool(tool, { viewId, viewInstanceId: view(viewId).viewInstanceId }, input, viewContexts?.[viewId]);
             },
-            close: viewId => table.closeView(viewId, view(viewId).viewInstanceId),
+            close: viewId => run.registry.closeView(view(viewId).type, { viewId, viewInstanceId: view(viewId).viewInstanceId }, viewContexts?.[viewId]),
         };
     }
 

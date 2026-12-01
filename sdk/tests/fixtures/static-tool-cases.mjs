@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 
 export function bindAuthor(producer, {
-  appId = 'app', desktopId = 'desktop', instanceId = 'run', launchConfig, maxRetainedBytes, requestAttention,
+  appId = 'app', desktopId = 'desktop', instanceId = 'run', launchConfig, requestAttention,
 } = {}) {
   const controller = new AbortController();
   const projection = new producer.SemanticProjectionCoordinator({
     identity: () => ({ appId, instanceId }), isStopped: () => controller.signal.aborted,
   });
-  const registry = producer.createViewOwnedTools(appId, instanceId, { maxRetainedBytes });
+  const registry = producer.createViewOwnedTools(appId, instanceId);
   let cleanup, closing;
   const context = {
     appId, desktopId, signal: controller.signal,

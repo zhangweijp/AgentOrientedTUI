@@ -1,5 +1,5 @@
-import { compileValueSchema, isRefId, SnapshotDataError, type RefScope } from '@aotui/core';
-import type { AppFrameRef, createRefCapture, RefValueCheck } from '@aotui/core/producer';
+import { compileValueSchema, isRefId, SnapshotDataError, type JsonValue, type RefScope } from '@aotui/core';
+import type { AppFrameRef } from '@aotui/core/producer';
 import { exportSchema, schemaDeclarationError, SchemaExportError } from '../tools/schema-export.js';
 import type { AuthorSchema, JsonSchemaObject, SchemaInput } from '../tools/schema-types.js';
 import type { DeepReadonly } from '../tools/view-type-tool.js';
@@ -29,7 +29,7 @@ export function ref<const Schema extends AuthorSchema>(
 ): PublishedRef {
     const { schema, scope, refType, itemType } = options ?? {};
     const marker = refMarker(id, scope, refType, itemType);
-    return { ...marker, value, schema: publicationSchema(id, schema).valueSchema };
+    return { ...marker, value, schema: publicationSchema(id, schema) };
 }
 
 export function arrayRef<const Schema extends AuthorSchema>(
@@ -77,24 +77,22 @@ export function formatRef(label: string, publication: PublishedRef, index?: numb
     }
     const text = label.replace(/[\\[\]\\*_<>~`&!]/g, '\\$&').replace(/\r\n?|\n/g, '&#10;');
     if (index !== undefined) return `[${text}](${id}[${index}])`;
-    const structuralType = publicationSchema(id, schema).valueSchema.type;
+    const structuralType = publicationSchema(id, schema).type;
     return `[${text}](${scope} ${id}: ${refType ?? (typeof structuralType === 'string' ? structuralType : 'unknown')})`;
 }
 
 // Cache only the SDK's own deeply frozen exports. Author declarations may change.
-const schemaContracts = new WeakMap<object, { valueSchema: JsonSchemaObject; validate: RefValueCheck }>();
+const exportedSchemas = new WeakSet<object>();
 
-function publicationSchema(id: string, schema: unknown) {
+function publicationSchema(id: string, schema: unknown): JsonSchemaObject {
     if (schema === undefined) invalid('Ref ' + id + '.schema', 'Declare a schema for every published Ref.');
-    const existing = schema !== null && typeof schema === 'object' ? schemaContracts.get(schema) : undefined;
-    if (existing) return existing;
+    if (schema !== null && typeof schema === 'object' && exportedSchemas.has(schema)) return schema as JsonSchemaObject;
     try {
         const valueSchema = exportSchema(schema);
         const compiled = compileValueSchema(valueSchema);
         if (!compiled.ok) throw schemaDeclarationError(compiled.issue);
-        const contract = { valueSchema, validate: compiled.validate };
-        schemaContracts.set(valueSchema, contract);
-        return contract;
+        exportedSchemas.add(valueSchema);
+        return valueSchema;
     } catch (error) {
         if (error instanceof SchemaExportError)
             throw new SnapshotDataError(error.code, 'Ref ' + id + '.schema' + error.path.slice(1), error.reason);
@@ -102,17 +100,12 @@ function publicationSchema(id: string, schema: unknown) {
     }
 }
 
-export function capturePublication(
-    viewId: string, capture: ReturnType<typeof createRefCapture>, publication: PublishedRef, index: number,
-): AppFrameRef {
+/** Read the author declaration; Core Producer owns the actual value capture and validation. */
+export function readFrameRef(viewId: string, publication: PublishedRef, index: number): AppFrameRef {
     const { value, schema, ...marker } = readPublication(publication, 'View ' + viewId + '.refs[' + index + ']');
-    const contract = publicationSchema(marker.id, schema);
+    const valueSchema = publicationSchema(marker.id, schema);
     if (marker.itemType !== undefined && !Array.isArray(value))
         invalid('Ref ' + viewId + '.' + marker.id + '.itemType', 'An itemType requires an array value.');
-    const captured = capture(value, contract.validate);
-    if ('issue' in captured) {
-        const { code, path, message } = captured.issue;
-        throw new SnapshotDataError(code, 'Ref ' + viewId + '.' + marker.id + (path ? ' ' + path : ''), message);
-    }
-    return { ...marker, valueSchema: contract.valueSchema, value: captured.value };
+    // A raw author value crosses into the validated commit path, not into a trusted snapshot.
+    return { ...marker, valueSchema, value: value as JsonValue };
 }

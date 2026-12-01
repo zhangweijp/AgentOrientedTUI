@@ -44,7 +44,7 @@ describe('planning app factory', () => {
 
             rejectNext = true;
             const receipt = await run.registry.invokeTypeTool(create,
-                { viewId: list.id, viewInstanceId: list.viewInstanceId }, { title: 'Saved despite rejection' });
+                { viewId: list.id, viewInstanceId: list.viewInstanceId }, { title: 'Saved despite rejection' }, first.draft.viewContexts?.[list.id]);
             const current = run.projection.nextPublication();
             if (!('failure' in current)) throw new Error('The failed publication was replaced');
             expect(receipt).toMatchObject({ status: 'completed', result: { success: true, data: {

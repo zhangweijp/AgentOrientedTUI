@@ -1,11 +1,10 @@
 import { compileToolParameters, compileValueSchema } from '@aotui/core';
-import { createRefCapture } from '@aotui/core/producer';
 import { describe, expect, it } from 'vitest';
 import Type from 'typebox';
 import schemaContractVectors from '../../../core/src/tool/schema-contract-vectors.json' with { type: 'json' };
 import { exportSchema } from './schema-export.js';
 import { defineViewType, refParam } from './view-type-tool.js';
-import { arrayRef, capturePublication, formatRef, ref } from '../app-factory/refs.js';
+import { arrayRef, readFrameRef, formatRef, ref } from '../app-factory/refs.js';
 import type { JsonSchemaObject, StandardJSONSchemaV1 } from './schema-types.js';
 
 function standard(declaration: JsonSchemaObject, targets: string[] = []): StandardJSONSchemaV1 {
@@ -354,7 +353,7 @@ it('checks Ref IDs at declaration and uses the converted value Schema for marker
   }
   const published = ref('_person2', payload, options);
   expect(formatRef('小梅', published)).toBe('[小梅](protected _person2: object)');
-  const captured = capturePublication('list', createRefCapture(), published, 0);
+  const captured = readFrameRef('list', published, 0);
   expect(captured).toMatchObject({
     id: '_person2', value: payload, valueSchema: { type: 'object', properties: { 'display.name': { type: 'string' } } },
   });
@@ -362,12 +361,12 @@ it('checks Ref IDs at declaration and uses the converted value Schema for marker
   const list = arrayRef('people', [payload], { scope: 'protected', itemType: 'Person',
     schema: standard({ type: 'array', items: { type: 'object' } }) });
   expect(formatRef('People', list)).toBe('[People](protected people: array)');
-  expect(capturePublication('list', createRefCapture(), list, 0)).toMatchObject({ itemType: 'Person' });
+  expect(readFrameRef('list', list, 0)).toMatchObject({ itemType: 'Person' });
   const typedRoot = ref('people', [payload], { ...list, refType: 'People' });
   expect(formatRef('Team', typedRoot)).toBe('[Team](protected people: People)');
   expect(formatRef('小梅', typedRoot, 0)).toBe('[小梅](people[0])');
-  expect(capturePublication('list', createRefCapture(), typedRoot, 0)).toMatchObject({ refType: 'People', itemType: 'Person' });
-  expect(() => capturePublication('list', createRefCapture(), ref('person', payload, { ...options, itemType: 'Person' }), 0))
+  expect(readFrameRef('list', typedRoot, 0)).toMatchObject({ refType: 'People', itemType: 'Person' });
+  expect(() => readFrameRef('list', ref('person', payload, { ...options, itemType: 'Person' }), 0))
     .toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref list.person.itemType' }));
   expect(formatRef('小梅', list, 0)).toBe('[小梅](people[0])');
   expect(() => formatRef('Missing', list, 1)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID' }));

@@ -29,7 +29,6 @@ function fixture(turns: Coordinator, appId: string, options: { multiple?: boolea
     const core = createSnapshotCore(identity);
     const projection = new SemanticProjectionCoordinator({ identity: () => identity });
     const registry = createViewOwnedTools(appId, instanceId);
-    registry.defineViewTypes([{ name: 'File', multiplicity: options.multiple ? 'multiple' : 'single', tools: [definition] }]);
     let requested: object[] = Array.from({ length: options.multiple ? 2 : 1 }, () => ({}));
     let acquisitions = 0;
     let physicalSampleReleases = 0;
@@ -37,6 +36,11 @@ function fixture(turns: Coordinator, appId: string, options: { multiple?: boolea
         success: true as const, data: { target: context.target, text: input.text ?? null },
     }));
     const onClose = vi.fn((context: JsonObject) => ({ success: true as const, data: { target: context.target } }));
+    registry.defineViewTypes([{ name: 'File', multiplicity: options.multiple ? 'multiple' : 'single', contextual: true,
+        tools: [{ ...definition, execute: (input, context) => tool(input, context!),
+            enabled: context => context?.enabled === true }],
+        onClose: { execute: context => onClose(context!) },
+    }]);
     const control: {
         project: AppInteractionPolicy['project'];
         authorize: AppInteractionPolicy['authorize'];
@@ -62,21 +66,19 @@ function fixture(turns: Coordinator, appId: string, options: { multiple?: boolea
     }, execution: {
         retain({ snapshot, sourceEpoch }: { snapshot: StoredSnapshot; sourceEpoch: number }): RetainedExecution {
             if (projection.token().epoch !== sourceEpoch) throw Error('Unexpected Producer epoch');
-            const held = registry.retainExecution();
             return {
-                retainExecution: held.retainExecution,
+                retainExecution: () => () => {},
                 release() {
                     physicalSampleReleases++;
-                    held.release();
                     control.release?.();
                 },
                 execution: { resolve(source) {
                     if (source.appId !== snapshot.appId || source.instanceId !== snapshot.instanceId) return null;
-                    return { async execute(context) {
+                    return { async execute(context, original) {
                         await control.execute?.(context);
                         return source.kind === 'tool'
-                            ? held.invokeTypeTool(source.tool, source.receiver, context.effectiveInput)
-                            : held.closeView(source.receiver.viewId, source.receiver.viewInstanceId);
+                            ? registry.invokeTypeTool(source.tool, source.receiver, context.effectiveInput, original)
+                            : registry.closeView(source.viewType, source.receiver, original);
                     } };
                 } },
             };
@@ -84,12 +86,10 @@ function fixture(turns: Coordinator, appId: string, options: { multiple?: boolea
     }, canExposeTools: () => control.exposeTools });
     function publish(body: string, target = body, count = requested.length, enabled = true) {
         const result = commitAppFrame(projection, registry, () => ({ views: requested.slice(0, count).map((owner, index) => ({
-            owner, type: 'File', body, context: { target: target + (options.multiple ? ':' + index : '') },
-            bindings: [{ name: 'read', enabled: () => enabled && index === 0, execute: tool }],
+            owner, type: 'File', body, context: { target: target + (options.multiple ? ':' + index : ''), enabled: enabled && index === 0 },
             refs: (['public', 'protected', 'private'] as const).map(scope => ({
                 id: scope, scope, value: body, valueSchema: { type: 'string' },
             })),
-            onClose: { execute: onClose },
         })) }));
         if (!result.ok) throw Error(result.issue.message);
         const accepted = projection.publishTo(core.committer, core.store.inspect().currentSnapshots ? undefined : registry.viewTypes());
@@ -474,15 +474,20 @@ describe('Frozen routes and retained data', () => {
             const old = await a.sample();
             const dataAfter = a.publish('a', 'other Context');
             const next = await a.sample();
-            expect(dataBefore).toMatchObject({ status: 'ready', snapshot: dataAfter });
+            expect(dataBefore.snapshot.id).not.toBe(dataAfter.id);
+            expect(dataBefore.snapshot.views).toEqual(dataAfter.views);
+            expect(dataBefore.snapshot.refs).toEqual(dataAfter.refs);
+            expect(dataBefore.snapshot.tools).toEqual(dataAfter.tools);
             expect(old.views).toEqual(next.views);
             expect(old.id).not.toBe(next.id);
             expect(projected.map(source => source.id)).toEqual([old.id, next.id]);
-            for (const source of projected) {
+            for (const [index, source] of projected.entries()) {
                 expect(Object.keys(source).sort()).toEqual(['appId', 'id', 'instanceId', 'refs', 'tools', 'views']);
-                expect(source.refs).toBe(dataBefore.snapshot.refs);
-                expect(source.views).toBe(dataBefore.snapshot.views);
-                expect(source.tools).toBe(dataBefore.snapshot.tools);
+                const original = index === 0 ? dataBefore.snapshot : dataAfter;
+                expect(source.refs).toBe(original.refs);
+                expect(source.views).toBe(original.views);
+                expect(source.tools).toBe(original.tools);
+                expect(JSON.stringify(source)).not.toContain('other Context');
                 expect(Object.isFrozen(source)).toBe(true);
             }
             const first = adopt(turns, full(old)).turn;

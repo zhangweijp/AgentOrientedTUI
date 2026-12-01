@@ -53,13 +53,15 @@ console.log(JSON.stringify({ ...answer, resourcesReleased: close.resourcesReleas
 
 `preview` 读取当次页面，无 Tool 与 Ref 资格。正式模型请求从 `observe` 取得同源 Snapshot，明确提交实际选入本轮的正文视图、Tool、Ref 与独立页关闭资格。成功采用接管原样本持有并替换原轮。采用失败保留原样本和原轮。在 `finally` 调用 `snapshot.release()`，已转交的句柄也可安全释放。并行采样时，收齐实际返回的样本并释放，包括构造模型请求失败后迟到的样本。
 
-多个同类型页面共用 Tool Schema。调用 multiple 工具时填接收页 `viewId`，单实例工具由框架选原接收者。页面关闭使用 `Invocation.kind: 'closeView'` 和原轮的接收页。执行端检查它仍是同一次打开，业务角色、目标与最新外部状态由 App 复核。来源页或 App 关闭后，原有效 Turn 仍按冻结的 scope 和消费者授权解释 Ref。可检查获准 Ref 的 Schema，同轮直接读值限获准的 public Ref。
+多个同类型页面共用一次注册的 Tool 和关闭行为。调用 multiple 工具时填接收页 `viewId`，单实例工具由框架选原接收者。页面关闭使用 `Invocation.kind: 'closeView'` 和原轮的接收页。Runtime 私有持有同次采样的 Context，派发时传给固定操作，公开 Snapshot、预览及 Host 策略均不含 Context。执行端检查它仍是同一次打开，业务角色、目标与最新外部状态由 App 复核。来源页或 App 关闭后，原有效 Turn 仍按冻结的 scope 和消费者授权解释 Ref。可检查获准 Ref 的 Schema，同轮直接读值限获准的 public Ref。
 
 Host 为每个实际 App 实例分配唯一 `invocationId`，同一原调用重提时保留该 ID。标准 Adapter 将模型回复内的工具调用编号映射到当前 Turn 的执行编号。收据查询使用实际执行返回的编号。
 
 `createDesktop({ policyForApp })` 与 `openApp(installationId, { policy })` 可提供可信 Host 投影、派发和收据读取策略。`toolsEnabled: false` 同时收紧模型可见资格和执行端。Core 保留真实受理与按原轮防重事实，单 App 同时只执行一个业务操作。
 
 `Receipt` 有三种已受理终态。`completed` 携带业务结果，`rejected` 确认未进入处理函数，`unknown` 表示终态结果无法确认。未受理的 `rejected` 带 `admitted: false`，已受理但等待先结束时返回 `pending`，业务仍可在途。可按原 App 实例及调用 ID 查询收据，或用相同 ID 等待原请求。读取许可未确认或收据正文已淘汰时返回 `unavailable`，仅已获读取许可时才可暴露已受理记录及定位符。一次成功编辑可伴随下一次观察失败，实际执行结果和投影故障分别判断。
+
+**批次调用由 Host 调度，不由 Runtime 排队。** 同一模型回复可含多个 Tool Call；同一 App 实例（在原 Desktop/Turn 内按绑定的 appId、instanceId 识别）的普通调用应按原顺序串行派发，跨 App 的独立操作可按需并行。不要直接将同 App 调用交给 `Promise.all` 等并发执行器，否则未受理调用会返回 `INVOCATION_BUSY`。等待超时、`pending` 或结果不明不证明前一实际执行已结束；不要假设槽位已释放或自动重试。Host 保留本批原 Turn，逐调用收集真实结果、对齐模型 Tool Call ID 后统一反馈；普通 Frame 更新不授予新资格，涉及 App 开关、Turn 替换或业务依赖的操作不要无条件重排。最简单的集成是按模型返回顺序逐个 await。
 
 ## 关闭与资源
 
@@ -69,13 +71,15 @@ App、Desktop 和 Runtime 均提供 `beginClose()`。同次关闭共享一个 Ha
 
 ## Command 与自定义后端
 
-用 `registerApp({ installationId, name, command, config })` 启动本地 JSON Lines App。`command` 是固定可执行文件及参数。协议 v3 显式区分首帧、持有的正式采样、非持有预览、终态和关闭。Python Files 可以用标准库直接运行。 [aotui-app v3 协议](examples/app-protocol-v3.md) · [Python App](examples/python-files.py)
+用 `registerApp({ installationId, name, command, config })` 启动本地 JSON Lines App。`command` 是固定可执行文件及参数。App 协议 v4 在 `open` 交付声明与首帧，后续按需读取当前 Frame。Runtime 负责正式观察的历史持有。Command 单行实传字节由 `worker.commandMaxLineBytes` 约束，默认 16 MiB；Node Worker 检查实际 structured clone 的数据结构和分配估算。Python Files 可以用标准库直接运行。 [aotui-app v4 协议](examples/app-protocol-v4.md) · [Python App](examples/python-files.py)
 
-自定义后端通过 `createRuntime({ executionBackends })` 注册。每次 `start(launch, emit)` 同步交回该实例唯一的执行 Handle。完成回复关联原请求和原实例，Snapshot 与 Node Worker、Command 共用同一逻辑数据校验。执行端从原 sample 和接收页路由验证调用。`terminate()` 只请求终止；`channelEnded` 表示完整回执已从通道交付或通道故障，`exited` 报告实际执行退出并排空通道。宿主据后者归还真正的执行资源。
+自定义后端通过 `createRuntime({ executionBackends })` 注册。每次 `start(launch, emit)` 同步交回该实例唯一的执行 Handle。完成回复关联原请求和原实例，接收端按同一数据合同校验 Node Worker、Command 和自定义后端的 Frame。调用携带同一次原 opening、固定操作和原 Context，由后端核对当前 opening。`terminate()` 请求终止，`channelEnded` 确认完整回执已经交付或通道故障，`exited` 报告实际退出并排空通道。宿主据实际退出归还执行资源。
 
 ## Python Host 与 stdio v4
 
 安装包提供 `aotui-stdio`。每个进程托管一个 Desktop。以 UTF-8 JSON Lines 写入 `{id, method, params}`，按相同 `id` 匹配 `{id, result}` 或 `{id, error}`。请求行最多 1 MiB。先以 `{protocol: "aotui-stdio", majorVersion: 4}` 初始化，可通过 `capabilities.required` 和 `capabilities.optional` 协商 `command-apps` 与 `output-events`。
+
+**stdio 调用也受单 App 单在途约束。** 不要将同 App 的 `invoke` 请求直接用 `asyncio.gather` 等并发派发；按原实例串行，等待真实执行结束，或在前一调用仍在途时明确停止派发后续同 App 调用。不同 App 的独立调用可以并行；按原调用 ID 收集并反馈批次结果。见上文[观察与调用](#观察与调用)。
 
 | 方法 | 参数及结果 |
 | --- | --- |

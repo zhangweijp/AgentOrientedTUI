@@ -1,4 +1,5 @@
-import { refKey } from '../snapshot/snapshot-support.js';
+import { checkJsonLimits, JsonCopyLimitError, measureJson } from '../snapshot/json.js';
+import { EXECUTION_ALLOCATION_LIMITS, REF_SOURCE_ESTIMATE_BYTES, refKey } from '../snapshot/snapshot-support.js';
 import type { JsonValue, RefScope, StoredSnapshot } from '../snapshot/types.js';
 import type { ToolParameterContract } from './tool-parameters.js';
 import type { RefConsumer, RefGrant } from '../invocation/app-interaction-types.js';
@@ -43,8 +44,10 @@ function schemaObject(value: JsonValue | undefined): JsonObject | undefined {
 /** Resolve complete argument slots against the original adopted Snapshot data. */
 export function prepareViewTypeParameters(
     sources: ReadonlyMap<string, RefArgumentSource>, receiver: RefConsumer, contract: ToolParameterContract, input: JsonObject,
+    admit: (effective: JsonObject) => void = effective => checkJsonLimits(effective, EXECUTION_ALLOCATION_LIMITS),
 ) {
     const refSources: SnapshotValueRefSource[] = [];
+    let remainingExpansion = EXECUTION_ALLOCATION_LIMITS.maxApproxBytes;
 
     function resolve(value: JsonValue, slot: Slot, schema?: JsonObject): JsonValue {
         const expectedType = schema?.['x-aotui-ref-kind'];
@@ -72,6 +75,8 @@ export function prepareViewTypeParameters(
             fail('REF_TYPE_MISMATCH', 'Choose a published Ref of type ' + expectedType + '.', slot);
         const selected = readRefPath(ref.target.payload, path);
         if (!selected.found) fail('REF_TARGET_UNSUPPORTED', 'Ref path segment ' + (selected.segment + 1) + ' ' + selected.reason + '.', slot);
+        remainingExpansion -= REF_SOURCE_ESTIMATE_BYTES;
+        remainingExpansion -= measureJson(selected.value, { ...EXECUTION_ALLOCATION_LIMITS, maxApproxBytes: remainingExpansion });
         refSources.push(Object.freeze({ ...address, ...slot, appId: origin.snapshot.appId, address: value, scope, ...(refType === undefined ? {} : { refType }),
             instanceId, snapshotId: origin.snapshotId,
             viewInstanceId: owner.viewInstanceId, value: selected.value }));
@@ -98,6 +103,7 @@ export function prepareViewTypeParameters(
             });
             return [param, changed ? Object.freeze(values) : value];
         }))) as JsonObject;
+        admit(effective);
         const result = contract.validateResolvedInput(effective);
         if (result.ok) return Object.freeze({ status: 'prepared' as const, effectiveArgs: result.value, refSources: Object.freeze(refSources) });
         if (result.code === 'PARAMETER_INPUT_CAPACITY')
@@ -111,6 +117,8 @@ export function prepareViewTypeParameters(
         return rejected(selectedRef ? 'REF_VALUE_UNSUPPORTED' : 'TOOL_INVALID_ARGS',
             diagnostic?.message ?? 'Effective parameters do not match the contract.', path);
     } catch (error) {
+        if (error instanceof JsonCopyLimitError)
+            return rejected('REF_ARGUMENT_BUDGET_EXCEEDED', 'Combined business parameters exceed available execution resources.', '$');
         if (!(error instanceof BindingIssue)) throw error;
         return rejected(error.code, error.message, error.path);
     }

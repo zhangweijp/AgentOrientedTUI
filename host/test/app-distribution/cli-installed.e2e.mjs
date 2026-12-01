@@ -37,7 +37,7 @@ export default createApp({ app_name: '${name}', initialize(app) {
 }});
 `);
     await writeFile(join(folder, 'aoapp.json'), JSON.stringify({
-        app_name: name, version: '0.1.0', toolAuthoringProtocol: 'view-type-tools-v10',
+        app_name: name, version: '0.1.0', toolAuthoringProtocol: 'view-type-tools-v11',
         appLifecycleSupport: 'app-lifecycle-v4', entry: { main: './entry.mjs' },
     }));
     await runCli('install', '.');

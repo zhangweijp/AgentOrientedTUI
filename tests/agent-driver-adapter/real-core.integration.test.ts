@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest';
-import { mkdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import type { AppSnapshot, JsonObject } from '@aotui/core';
 import type { MinimalViewType } from '@aotui/core/producer';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
@@ -15,9 +16,11 @@ const inputSchema = {
     required: ['value'], additionalProperties: false,
 } satisfies JsonObject;
 const workspace = { name: 'Workspace', id: 'workspace', multiplicity: 'single',
+    contextual: false, hasClose: false,
     tools: [{ name: 'run', description: 'Process the requested value.', inputSchema }],
 } satisfies MinimalViewType;
 const invalidAlias = { name: 'InvalidAlias', id: 'invalid_alias', multiplicity: 'single',
+    contextual: false, hasClose: false,
     tools: [{ name: 'run-file', description: 'Test the native alias boundary.', inputSchema }],
 } satisfies MinimalViewType;
 const quietWorkspace = { ...workspace, tools: [] };
@@ -27,7 +30,6 @@ function peer(body: string, types: readonly [typeof workspace | typeof invalidAl
     let sourceEpoch = 1;
     let opening = 1;
     let visible = true;
-    const samples = new Map<string, string | undefined>();
     const calls: string[] = [];
     const frame = (): AppExecutionProjection => ({
         sourceEpoch, refs: [],
@@ -35,7 +37,7 @@ function peer(body: string, types: readonly [typeof workspace | typeof invalidAl
             body, tools: type.tools.map(tool => tool.name), canClose: false }] : [],
     });
     return {
-        types, samples, calls, frame, beforeObserve: undefined as (() => void) | undefined,
+        types, calls, frame, beforeObserve: undefined as (() => void) | undefined,
         change(next: { body?: string; type?: typeof workspace | typeof invalidAlias; close?: true; remount?: true }) {
             sourceEpoch++;
             if (next.body !== undefined) body = next.body;
@@ -66,20 +68,17 @@ function runtimeWithPeers(peers: Map<string, Peer>) {
                         case 'observe': {
                             owner.beforeObserve?.();
                             const frame = owner.frame();
-                            if (request.retain) {
-                                observed.push(instanceId);
-                                owner.samples.set(request.id, frame.views[0]?.viewInstanceId);
-                            }
+                            expect(Object.keys(request).sort()).toEqual(['id', 'kind']);
+                            observed.push(instanceId);
                             return reply({ status: 'done', frame });
                         }
-                        case 'releaseSample':
-                            owner.samples.delete(request.id);
-                            return;
                         case 'stop': return reply({ status: 'done' });
                         case 'close': return reply({ status: 'done', cleanup: { status: 'completed' } });
                         case 'invoke': {
-                            const current = owner.frame().views.find(view => view.id === request.viewId)?.viewInstanceId;
-                            if (!current || owner.samples.get(request.sampleId) !== current) {
+                            const current = owner.frame().views.find(view => view.id === request.viewId);
+                            expect(request).not.toHaveProperty('sampleId');
+                            expect(request).not.toHaveProperty('context');
+                            if (!current || current.viewInstanceId !== request.viewInstanceId || current.type !== request.viewType) {
                                 return reply({ status: 'tool', terminal: { status: 'rejected',
                                     issue: { code: 'VIEW_INSTANCE_REVOKED', message: 'The original receiving opening ended.' } } });
                             }
@@ -105,13 +104,53 @@ async function writeEvidence(name: string, facts: unknown) {
     await writeFile(join(folder, name + '.json'), JSON.stringify(facts, null, 2));
 }
 
+it.each([
+    ['private-malformed', 'SNAPSHOT_SERIALIZATION_ERROR', '$.frame.views[1].context'],
+    ['private-capacity', 'SNAPSHOT_CAPACITY', '$.views[1].context'],
+] as const)('keeps real %s Context diagnostics safe in Adapter messages and Desktop logs', async (mode, code, path) => {
+    const folder = await mkdtemp(join(tmpdir(), 'aotui-adapter-context-'));
+    const runtime = createRuntime({ worker: { timeoutMs: 5000 } });
+    try {
+        const desktop = await runtime.createDesktop();
+        desktop.registerApp({ installationId: 'privacy', name: 'privacy',
+            command: ['python3', '-B', resolve('runtime/src/e2e-test/fixtures/neutral-raw.py'), mode], config: { folder } });
+        const app = await desktop.openApp('privacy');
+        const first = await app.observe();
+        if (first.status !== 'observed') throw new Error(first.issue.message);
+        const { snapshot } = first;
+        const selection = desktop.adoptTurn({ apps: [{ snapshot, viewIds: ['work'],
+            toolIds: [snapshot.tools[0]!.id], refs: [{ viewId: 'work', refId: 'text' }], closeViewIds: [] }] });
+        expect(snapshot.release()).toEqual([]);
+        if (selection.status !== 'adopted') throw new Error(selection.issue.message);
+        expect(await selection.turn.invoke({ kind: 'tool', appId: app.appId, toolId: snapshot.tools[0]!.id,
+            invocationId: 'fault', input: {} })).toMatchObject({ status: 'completed', result: { success: true } });
+        const source = new SemanticAOTUIDrivenSource(desktop, { includeInstruction: false });
+        try {
+            const next = await source.getContext();
+            try {
+                const messages = next.messages.map(message => String(message.content)).join('\n');
+                expect(messages).toContain(code);
+                expect(messages).toContain(path);
+                const diagnostics = messages + JSON.stringify(desktop.getSystemLogs());
+                expect(diagnostics).not.toContain('PRIVATE_CONTEXT_COMMAND_KEY');
+                expect(diagnostics).not.toContain('PRIVATE_CONTEXT_COMMAND_VALUE');
+                expect(selection.turn.inspectRef('$ref.privacy.work.text', 'value')).toEqual({ status: 'ready', value: 'pre-fault-ref' });
+            } finally { await next.release?.(); }
+        } finally { source.dispose(); }
+        expect(selection.turn.release()).toEqual([]);
+    } finally {
+        expect(await runtime.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
+        await rm(folder, { recursive: true, force: true });
+    }
+}, 15000);
+
 it('isolates a provider alias diagnostic while preserving independent real App samples and recovery', async () => {
     const bad = peer('BAD_APP_BODY', [invalidAlias, workspace]);
     const one = peer('FIRST_BODY');
     const two = peer('SECOND_BODY');
     const healthy = peer('<view id="literal">HEALTHY_APP_BODY</view>');
     const peers = new Map([['bad', bad], ['one', one], ['two', two], ['healthy', healthy]]);
-    const { runtime } = runtimeWithPeers(peers);
+    const { runtime, observed } = runtimeWithPeers(peers);
     try {
         const desktop = await runtime.createDesktop();
         for (const [installationId, name] of [['bad', 'bad_app'], ['one', 'shared_app'], ['two', 'shared_app'], ['healthy', 'healthy_app']] as const) {
@@ -138,9 +177,11 @@ it('isolates a provider alias diagnostic while preserving independent real App s
             expect(await first.executeTool!('healthy_app-Workspace-run', { value: 'usable' }, 'healthy'))
                 .toMatchObject({ outcomeStatus: 'succeeded', result: { appId: 'healthy_app', value: 'usable' } });
             expect([one.calls, two.calls, healthy.calls, bad.calls]).toEqual([['one'], ['two'], ['usable'], []]);
-            for (const current of peers.values()) expect(current.samples.size).toBe(1);
+            expect(observed).toHaveLength(4);
             await first.release!();
-            for (const current of peers.values()) expect(current.samples.size).toBe(0);
+            expect(await first.executeTool!('healthy_app-Workspace-run', { value: 'lost' }, 'after-release'))
+                .toMatchObject({ outcomeStatus: 'rejected', error: { code: 'SEMANTIC_CONTEXT_RELEASED' } });
+            expect(healthy.calls).toEqual(['usable']);
 
             // Both ViewTypes were sealed at open. Publish the valid type in its own new opening.
             bad.change({ body: 'REPAIRED_APP_BODY', type: workspace });
@@ -154,7 +195,7 @@ it('isolates a provider alias diagnostic while preserving independent real App s
                 .toMatchObject({ outcomeStatus: 'succeeded', result: { appId: 'bad_app', value: 'recovered' } });
             expect(bad.calls).toEqual(['recovered']);
             await recovered.release!();
-            for (const current of peers.values()) expect(current.samples.size).toBe(0);
+            expect(observed).toHaveLength(8);
         } finally { source.dispose(); }
     } finally {
         expect(await runtime.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
@@ -217,7 +258,6 @@ it('sends frozen page A when it changes during B sampling and rejects only revok
                 expect(await prior.executeTool!('second_app-Workspace-run', { value: 'prior' }, 'retained-b'))
                     .toMatchObject({ outcomeStatus: 'succeeded' });
                 expect(b.calls).toEqual(['prior']);
-                expect([a.samples.size, b.samples.size]).toEqual([1, 1]);
             } else {
                 expect(errors).toEqual([]);
                 expect(provider.requests).toHaveLength(1);
@@ -237,7 +277,8 @@ it('sends frozen page A when it changes during B sampling and rejects only revok
                 }
             }
             await prior.release!();
-            expect([a.samples.size, b.samples.size]).toEqual([0, 0]);
+            expect(await prior.executeTool!('second_app-Workspace-run', { value: 'after release' }, 'released-b'))
+                .toMatchObject({ outcomeStatus: 'rejected', error: { code: 'SEMANTIC_CONTEXT_RELEASED' } });
             facts.push({ change, requests: provider.requests, results, errors: errors.map(error => [error.code, error.cause?.code]),
                 firstCalls: a.calls, secondCalls: b.calls });
         } finally {
@@ -309,7 +350,6 @@ it('executes and replays two legitimate Provider calls that reuse a request-loca
         expect(history[3]).toMatchObject({ tool_call_id: rawId, content: expect.stringContaining('second') });
         expect(errors).toEqual([]);
         expect(provider.failures).toEqual([]);
-        expect(worker.samples.size).toBe(0);
         await writeEvidence('request-local-tool-ids', { admitted, results, requests: provider.requests });
     } finally {
         driver.dispose();
@@ -373,7 +413,6 @@ it('uses the configured Host directory limit and adopts more than 128 actual sou
                     expect(requests).toHaveLength(1);
                 }
                 expect(provider.failures).toEqual([]);
-                for (const owner of peers.values()) expect(owner.samples.size).toBe(0);
             } finally {
                 driver.dispose();
                 source.dispose();

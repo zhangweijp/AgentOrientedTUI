@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createSnapshotCore, currentPublishedEpoch } from './store.js';
-import { refKey } from './snapshot-support.js';
+import { refKey, SNAPSHOT_RECEIVE_LIMITS } from './snapshot-support.js';
 import { validatePreparedSnapshot } from './validate-snapshot.js';
-import { canonicalJson, utf8Size } from './json.js';
+import { canonicalJson, measureJson, utf8Size } from './json.js';
 import { SNAPSHOT_SCHEMA_VERSION, type JsonValue } from './types.js';
 import { commitAppFrame, SemanticProjectionCoordinator } from '../projection/coordinator.js';
 import { createViewOwnedTools } from '../tool/view-owned-tools.js';
@@ -13,9 +13,13 @@ function draft(appId = 'a', instanceId = 'i', sourceEpoch = 1, value = 'old') {
         refs: { [refKey('v', 'm:1', 'r')]: { valueSchema: { type: 'object' }, scope: 'protected', id: 'r', ownerViewId: 'v', ownerViewInstanceId: 'm:1', refType: 'Value',
             target: { kind: 'snapshot-value' as const, payload: { value } } } }, tools: {} };
 }
-const declarations = [{ name: 'Detail', multiplicity: 'single', id: 'v', tools: [] }] as const;
-const size = (d: ReturnType<typeof draft>, first = false) =>
-    utf8Size(canonicalJson((first ? { ...d, viewTypes: declarations } : d) as unknown as JsonValue));
+const declarations = [{ name: 'Detail', multiplicity: 'single', contextual: false, hasClose: true, id: 'v', tools: [] }] as const;
+const declarationBytes = measureJson(declarations, SNAPSHOT_RECEIVE_LIMITS);
+function size(input: ReturnType<typeof draft>, includeDeclarations = false) {
+    const capture = validatePreparedSnapshot(input, undefined, undefined, declarations);
+    if (!capture.ok) throw Error(capture.issue.message);
+    return capture.value.bytes + (includeDeclarations ? declarationBytes + capture.value.canonicalBytes : 0);
+}
 function published(c: ReturnType<typeof createSnapshotCore>, d = draft()) {
     const r = c.committer.accept(d, c.store.inspect().currentSnapshots ? undefined : declarations); expect(r.status).toBe('published');
     if (r.status === 'rejected') throw Error(r.issue.message);
@@ -43,7 +47,7 @@ describe('W09-A Snapshot finite retention', () => {
         expect(c.store.getById(next.id).status).toBe('found'); c.lifecycle.dispose();
     });
     it('A01 captures the current snapshot byte limit at construction', () => {
-        const hard = 32 * 1024 * 1024;
+        const hard = 96 * 1024 * 1024;
         for (const value of [0, 1, hard]) createSnapshotCore({ ...identity, maxCurrentBytes: value }).lifecycle.dispose();
         for (const value of [NaN, Infinity, -1, 0.5, hard + 1]) {
             expect(() => createSnapshotCore({ ...identity, maxCurrentBytes: value })).toThrow(RangeError);
@@ -87,7 +91,7 @@ describe('W09-A Snapshot finite retention', () => {
         expect(old.refs[refKey('v', 'm:1', 'r')].target.payload).toEqual({ value: 'first-value' });
         const next = draft('a', 'i', 1001, 'new');
         expect(published(core, next).revision).toBe(2);
-        expect(core.store.inspect().currentBytes).toBe(size(next));
+        expect(core.store.inspect().currentBytes).toBe(size(next, true));
         core.lifecycle.dispose();
         expect(other.store.readLatest('b')).toEqual({ status: 'ready', snapshot: peer });
         expect(other.store.readAppIdentity('a')).toEqual({ status: 'absent' });
@@ -100,7 +104,7 @@ describe('W09-A Snapshot finite retention', () => {
         const bytes = size(draft(), true);
         let clockFailed = false;
         const c = createSnapshotCore({ ...identity, now: () => { if (clockFailed) throw Error('clock'); return 0; },
-            maxCurrentBytes: bytes, maxHeldSnapshotBytes: 0 });
+            maxCurrentBytes: bytes, maxHeldSnapshotBytes: 512 });
         const old = published(c), lease = c.store.acquire(old.id);
         if (lease.status !== 'acquired') throw Error('Expected lease');
         clockFailed = broken;
@@ -108,7 +112,7 @@ describe('W09-A Snapshot finite retention', () => {
         c.lifecycle.stop();
         clockFailed = false;
         expect(c.committer.accept(draft('a', 'i', 2))).toMatchObject({ status: 'rejected', issue: { code: 'APP_STOPPED' } });
-        expect(c.store.inspect()).toMatchObject({ currentBytes: 0, heldSnapshotBytes: bytes, activeHolds: 1 });
+        expect(c.store.inspect()).toMatchObject({ currentBytes: 0, heldSnapshotBytes: size(draft()), activeHolds: 1 });
         expect(c.store.getById(old.id).status).toBe('found');
         lease.hold.release();
         expect(c.store.inspect()).toMatchObject({ currentBytes: 0, heldSnapshotBytes: 0, activeHolds: 0 });
@@ -171,13 +175,13 @@ describe('W09-A Snapshot finite retention', () => {
 
 describe('Receiver acceptance failure is explicit and preserves held data', () => {
     it('resamples the same local commit after releasing predecessor bytes', () => {
-        const core = createSnapshotCore({ ...identity, maxHeldSnapshotBytes: 0, now: () => 0 });
+        const core = createSnapshotCore({ ...identity, maxHeldSnapshotBytes: 512, now: () => 0 });
         const producer = new SemanticProjectionCoordinator({ identity: () => identity });
         const registry = createViewOwnedTools(identity.appId, identity.instanceId);
-        registry.defineViewTypes(declarations);
+        registry.defineViewTypes([{ name: 'Detail', multiplicity: 'single', id: 'v', contextual: false, tools: [] }]);
         const owner = {};
         const commit = (value: string) => commitAppFrame(producer, registry, () => ({
-            views: [{ owner, type: 'Detail', body: value, bindings: [],
+            views: [{ owner, type: 'Detail', body: value,
                 refs: [{ id: 'r', scope: 'protected', valueSchema: { type: 'object' }, value: { value } }] }],
         }));
         try {
@@ -224,7 +228,7 @@ describe('Receiver acceptance failure is explicit and preserves held data', () =
         }
     });
     it('keeps the observed epoch watermark after a retention rejection', () => {
-        const core = createSnapshotCore({ ...identity, maxHeldSnapshotBytes: 0 });
+        const core = createSnapshotCore({ ...identity, maxHeldSnapshotBytes: 512 });
         const first = published(core);
         const hold = core.store.acquire(first.id);
         if (hold.status !== 'acquired') throw Error('Expected held snapshot');
@@ -254,7 +258,7 @@ describe('Receiver acceptance failure is explicit and preserves held data', () =
         } finally { core.lifecycle.dispose(); }
     });
     it('requires a new healthy commit when the Producer reports an actual fault during retention pressure', () => {
-        const core = createSnapshotCore({ ...identity, maxHeldSnapshotBytes: 0 });
+        const core = createSnapshotCore({ ...identity, maxHeldSnapshotBytes: 512 });
         const first = published(core);
         const hold = core.store.acquire(first.id);
         if (hold.status !== 'acquired') throw Error('Expected held snapshot');

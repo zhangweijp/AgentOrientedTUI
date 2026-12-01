@@ -94,6 +94,10 @@ function validateRuntimeConfig(config: RuntimeConfig): void {
         (!Number.isSafeInteger(worker.maxWorkers) || worker.maxWorkers < 1)) {
         errors.push('[worker.maxWorkers] worker.maxWorkers must be positive Infinity or a positive safe integer');
     }
+    if (!Number.isSafeInteger(worker.commandMaxLineBytes) || worker.commandMaxLineBytes < 1 ||
+        worker.commandMaxLineBytes > 64 * 1024 * 1024) {
+        errors.push('[worker.commandMaxLineBytes] must be a positive integer of at most 64 MiB');
+    }
     if (!(typeof logger.maxSystemLogs === 'number' && logger.maxSystemLogs >= 10 && logger.maxSystemLogs <= 10_000)) {
         errors.push('[logger.maxSystemLogs] logger.maxSystemLogs must be a number between 10 and 10000');
     }

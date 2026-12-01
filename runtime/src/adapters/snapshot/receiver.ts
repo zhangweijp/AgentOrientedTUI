@@ -1,9 +1,9 @@
-import { checkWireJson, SnapshotDataError, type AppID, type Issue, type JsonObject, type JsonValue, type ToolDescriptor, type ViewSnapshot } from '@aotui/core';
+import { checkJsonLimits, checkWireJson, SnapshotDataError, type AppID, type Issue, type JsonObject, type JsonValue, type ToolDescriptor, type ViewSnapshot } from '@aotui/core';
 import { performance } from 'node:perf_hooks';
 import { captureSnapshotDraftEnvelope, createHostedAppInteraction, createSnapshotCore,
     type AppInteractionPolicy, type CommitResult, type SnapshotDraftEnvelope } from '@aotui/core/host';
 import { captureViewTypes, type PreparedAppSnapshotDraft } from '@aotui/core/producer';
-import { exact, invocationObject, text, EXECUTION_MESSAGE_LIMITS } from '../worker-message-capture.js';
+import { exact, invocationObject, text, EXECUTION_MESSAGE_LIMITS, WORKER_MESSAGE_LIMITS } from '../worker-message-capture.js';
 import type { ExecutionViewType } from '../../spi/runtime/execution-backend.js';
 
 type HostOptions = Parameters<typeof createHostedAppInteraction>[1];
@@ -28,16 +28,28 @@ function requiredText(value: JsonValue | undefined, path: string): string {
 }
 
 function frameData(raw: unknown, types: ReadonlyMap<string, ExecutionViewType>, appId: AppID) {
-    checkWireJson(raw, EXECUTION_MESSAGE_LIMITS);
+    checkJsonLimits(raw, WORKER_MESSAGE_LIMITS);
     const frame = record(raw, ['sourceEpoch', 'views', 'refs'], '$.frame');
     const { sourceEpoch } = frame;
     if (typeof sourceEpoch !== 'number' || !Number.isSafeInteger(sourceEpoch) || sourceEpoch < 1)
         invalid('$.frame.sourceEpoch', 'Expected a positive commit epoch');
     const tools: Record<string, ToolDescriptor> = Object.create(null);
+    type DeclaredTool = Extract<ExecutionViewType, { tools: unknown }>['tools'][number];
+    const toolsByType = new Map<string, Map<string, DeclaredTool | ToolDescriptor>>();
+    const { maxApproxBytes, nodeBytes } = WORKER_MESSAGE_LIMITS;
+    let remaining = maxApproxBytes;
+    function toolCapacity(path: string): never {
+        throw new SnapshotDataError('SNAPSHOT_CAPACITY', path, 'Tool projection exceeds the receiver allocation budget');
+    }
+    function reserve(bytes: number, path: string): void {
+        remaining -= bytes;
+        if (remaining < 0) toolCapacity(path);
+    }
+    const viewContexts: Record<string, JsonObject> = Object.create(null);
     const views = array(frame.views, '$.frame.views').map((value, index): ViewSnapshot => {
         const path = '$.frame.views[' + index + ']';
         const base = ['id', 'type', 'viewInstanceId'];
-        const fields = record(value, base, path, ['name', 'body', 'tools', 'canClose']);
+        const fields = record(value, base, path, ['name', 'body', 'tools', 'canClose', 'context']);
         const id = requiredText(fields.id, path + '.id');
         const type = requiredText(fields.type, path + '.type');
         const viewInstanceId = requiredText(fields.viewInstanceId, path + '.viewInstanceId');
@@ -48,16 +60,48 @@ function frameData(raw: unknown, types: ReadonlyMap<string, ExecutionViewType>, 
             if (!exact(fields, base)) invalid(path, 'A static View carries only its opening identity');
             return { ...opening, name: id, body: declaration.staticText, static: true, toolIds: [], canClose: false };
         }
-        const { name, body, canClose } = record(value, [...base, 'name', 'body', 'tools', 'canClose'], path);
+        const { name, body, canClose, context } = record(value, [
+            ...base, 'name', 'body', 'tools', 'canClose', ...(declaration.contextual ? ['context'] : []),
+        ], path);
+        if (declaration.contextual) {
+            if (!invocationObject(context)) invalid(path + '.context', 'Expected original View Context object');
+            viewContexts[id] = context;
+        }
         if (typeof name !== 'string' || typeof body !== 'string' || typeof canClose !== 'boolean')
             invalid(path, 'Expected name, Markdown body and close capability');
-        const toolIds = array(fields.tools, path + '.tools').map(name => {
-            const shared = declaration.tools.find(tool => tool.name === name);
-            if (!shared) invalid(path + '.tools', 'An enabled Tool must belong to the sealed ViewType');
-            const toolId = JSON.stringify([appId, type, shared.name]);
-            if (!Object.hasOwn(tools, toolId)) tools[toolId] = { id: toolId, viewType: type, name: shared.name,
-                description: shared.description, multiplicity: declaration.multiplicity, inputSchema: shared.inputSchema as JsonObject };
-            return toolId;
+        const toolPath = path + '.tools';
+        const enabled = array(fields.tools, toolPath);
+        reserve((enabled.length + 1) * nodeBytes, toolPath);
+        if (enabled.length === 0) return { ...opening, name, body, toolIds: [], canClose };
+        let byName = toolsByType.get(type);
+        if (!byName) {
+            reserve((declaration.tools.length + 1) * nodeBytes, toolPath);
+            byName = new Map<string, DeclaredTool | ToolDescriptor>();
+            for (const tool of declaration.tools) byName.set(tool.name, tool);
+            toolsByType.set(type, byName);
+        }
+        const indexedTools = byName;
+        const toolIds = enabled.map(name => {
+            const shared = typeof name === 'string' ? indexedTools.get(name) : undefined;
+            if (!shared) invalid(toolPath, 'An enabled Tool must belong to the sealed ViewType');
+            if ('id' in shared && typeof shared.id === 'string') return shared.id;
+            reserve(2 * nodeBytes, toolPath);
+            const route = [appId, type, shared.name];
+            try {
+                checkWireJson(route, { ...EXECUTION_MESSAGE_LIMITS, maxCanonicalBytes: Math.floor(remaining / 2) });
+            } catch (error) {
+                if (error instanceof SnapshotDataError) toolCapacity(toolPath);
+                throw error;
+            }
+            const id = JSON.stringify(route);
+            reserve(id.length * 2, toolPath);
+            const { inputSchema } = shared;
+            if (!invocationObject(inputSchema)) invalid(toolPath, 'A sealed Tool requires an object input schema');
+            const descriptor: ToolDescriptor = { id, viewType: type, name: shared.name, description: shared.description,
+                multiplicity: declaration.multiplicity, inputSchema };
+            tools[id] = descriptor;
+            indexedTools.set(shared.name, descriptor);
+            return id;
         });
         return { ...opening, name, body, toolIds, canClose };
     });
@@ -75,7 +119,7 @@ function frameData(raw: unknown, types: ReadonlyMap<string, ExecutionViewType>, 
             ...(refType === undefined ? {} : { refType }), ...(itemType === undefined ? {} : { itemType }),
             target: { kind: 'snapshot-value', payload: value } };
     }
-    return { sourceEpoch, views, refs, tools };
+    return { sourceEpoch, views, refs, tools, ...(Object.keys(viewContexts).length ? { viewContexts } : {}) };
 }
 
 /** Accepts only correlated replies supplied by the execution owner. */
@@ -88,10 +132,11 @@ export class SemanticSnapshotReceiver {
         this.core = createSnapshotCore({ appId, instanceId, now });
     }
 
-    interaction(policy: AppInteractionPolicy, sampleProjection: SampleProjection, canExposeTools: boolean) {
+    interaction(policy: AppInteractionPolicy, sampleProjection: SampleProjection, canExposeTools: boolean,
+        checkDispatch: NonNullable<HostOptions['checkDispatch']>) {
         if (this.attached) throw new Error('The App already owns an interaction source.');
         const hosted = createHostedAppInteraction(this.core.store, {
-            appId: this.appId, instanceId: this.instanceId, now: this.now, policy, sampleProjection, canExposeTools: () => canExposeTools,
+            appId: this.appId, instanceId: this.instanceId, now: this.now, policy, sampleProjection, checkDispatch, canExposeTools: () => canExposeTools,
         });
         this.attached = true;
         return hosted;
@@ -117,8 +162,11 @@ export class SemanticSnapshotReceiver {
             if (result.status !== 'rejected') this.types = types;
             return result;
         } catch (error) {
+            const contextIndex = error instanceof SnapshotDataError
+                ? /^\$\["views"\]\[(\d+)\]\["context"\](?:\[|$)/.exec(error.path)?.[1] : undefined;
             const issue: Issue = error instanceof SnapshotDataError
-                ? { code: error.code, path: error.path, message: error.message }
+                ? { code: error.code, path: contextIndex === undefined ? error.path : '$.frame.views[' + contextIndex + '].context',
+                    message: error.message }
                 : { code: 'SNAPSHOT_INVALID', message: 'Invalid App execution frame' };
             return this.core.committer.rejectPrepared(envelope, issue);
         }

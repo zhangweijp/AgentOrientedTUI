@@ -1,13 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { checkWireJson, type AppID, type AppLaunchConfig, type DesktopID, type Issue, type PreviewResult } from '@aotui/core';
-import type { AppInteractionPolicy, ExecutionFact, InstanceInteraction, InvocationContext, RetainedExecution, SnapshotHold } from '@aotui/core/host';
-import { TOOL_REQUEST_LIMITS } from '@aotui/core/producer';
+import { checkJsonLimits, checkWireJson, type AppID, type AppLaunchConfig, type DesktopID, type Issue, type JsonObject, type PreviewResult } from '@aotui/core';
+import type { AppInteractionPolicy, ExecutionFact, InstanceInteraction, InvocationContext, ExecutionResolver, SnapshotHold } from '@aotui/core/host';
 import { startExecutionBackend, type ExecutionConnection, type TransportEvent } from '../../adapters/execution-transport.js';
 import { executionStartupError } from '../../adapters/initialization-error.js';
 import { localCommandBackend } from '../../adapters/local-command-backend.js';
 import { nodeWorkerBackend } from '../../adapters/node-worker-transport.js';
 import { SemanticSnapshotReceiver } from '../../adapters/snapshot/receiver.js';
-import { captureExecutionIssue, captureExecutionUpdate, readExecutionReply } from '../../adapters/worker-message-capture.js';
+import { captureExecutionIssue, captureExecutionUpdate, EXECUTION_MESSAGE_LIMITS, readExecutionReply, WORKER_MESSAGE_LIMITS } from '../../adapters/worker-message-capture.js';
 import { WORKER_DEFAULTS, type WorkerConfig } from '../../spi/config/index.js';
 import type { UpdateSignal } from '../../spi/core/signals.js';
 import type { AppCleanup, CloseFailure, CloseHandle, CloseReport, UnresolvedInvocation } from '../../spi/runtime/close.interface.js';
@@ -34,14 +33,16 @@ export interface AppWorkerHostConfig {
 }
 
 type Hosted = ReturnType<SemanticSnapshotReceiver['interaction']>;
-type Sample = Readonly<{ status: 'sampled'; hold: SnapshotHold }> & RetainedExecution;
+type Sample = Readonly<{ status: 'sampled'; hold: SnapshotHold; execution: ExecutionResolver }>;
 type ControlResult = { ok: true; sample?: Sample } | { ok: false; issue: Issue; error?: Error };
+const maxOutstandingObserves = 4;
 type ControlKind = 'initialize' | 'open' | 'observe' | 'stop' | 'close';
 type PendingControl = {
     readonly kind: ControlKind;
     readonly retain: boolean;
     readonly resolve: (result: ControlResult) => void;
     timer?: ReturnType<typeof setTimeout>;
+    timedOut?: true;
 };
 type Business = Readonly<{
     id: string; invocationId: string; resolve: (fact: ExecutionFact) => void;
@@ -97,9 +98,6 @@ export class AppWorkerHost {
     private readonly releaseWaiters = new Set<() => void>();
 
     private readonly pending = new Map<string, PendingControl>();
-    private readonly sampleIds = new Set<string>();
-    private readonly samplePrefix = randomUUID() + ':';
-    private lastSample = 0;
     private business?: Business;
     private inClose?: UnresolvedInvocation;
     private cleanup: AppExecutionCleanup | { status: 'pending' } = { status: 'not-required' };
@@ -114,7 +112,17 @@ export class AppWorkerHost {
         this.appInstanceId = instanceId;
         this.timeout = (options.runtimeConfig?.worker ?? WORKER_DEFAULTS).timeoutMs;
         this.receiver = new SemanticSnapshotReceiver(appId, instanceId);
-        const hosted = this.receiver.interaction(policy ?? defaultPolicy, () => this.sample(), toolsEnabled);
+        const hosted = this.receiver.interaction(policy ?? defaultPolicy, () => this.sample(), toolsEnabled, (source, input, context) => {
+            const request = this.operation('00000000-0000-0000-0000-000000000000', source, input, context);
+            const { appId, instanceId } = this.identity;
+            if (this.options.command && !this.options.backend) {
+                const { kind, ...fields } = request;
+                checkWireJson({ type: kind, ...fields, appId, instanceId }, {
+                    ...EXECUTION_MESSAGE_LIMITS,
+                    maxCanonicalBytes: (this.options.runtimeConfig?.worker ?? WORKER_DEFAULTS).commandMaxLineBytes,
+                });
+            } else checkJsonLimits({ ...request, appId, instanceId }, WORKER_MESSAGE_LIMITS);
+        });
         this.interaction = hosted.interaction;
         this.control = hosted.control;
     }
@@ -137,7 +145,7 @@ export class AppWorkerHost {
             const { backend, command, appModulePath, name, installationId, config, toolsEnabled = true } = this.options;
             this.capacityRelease = this.options.workerCapacity?.reserve();
             const duringStart: TransportEvent[] = [];
-            this.connection = startExecutionBackend(backend ?? (command ? localCommandBackend : nodeWorkerBackend), {
+            this.connection = startExecutionBackend(backend ?? (command ? localCommandBackend((this.options.runtimeConfig?.worker ?? WORKER_DEFAULTS).commandMaxLineBytes) : nodeWorkerBackend), {
                 ...this.identity, installationId, name, toolsEnabled, timeoutMs: this.timeout,
                 ...(command ? { command } : {}), ...(appModulePath ? { modulePath: appModulePath } : {}),
                 ...(config === undefined ? {} : { config }),
@@ -176,35 +184,29 @@ export class AppWorkerHost {
         return result.sample ?? { status: 'rejected', issue: protocolInvalid };
     }
 
-    private newSampleId(): string {
-        if (this.lastSample >= Number.MAX_SAFE_INTEGER) throw new RangeError('Sample request identity exhausted');
-        return this.samplePrefix + ++this.lastSample;
-    }
-    private issuedSample(id: string): boolean {
-        if (!id.startsWith(this.samplePrefix)) return false;
-        const text = id.slice(this.samplePrefix.length);
-        const ordinal = Number(text);
-        return Number.isSafeInteger(ordinal) && ordinal > 0 && ordinal <= this.lastSample && String(ordinal) === text;
-    }
-
     private request(kind: ControlKind, retain = false): Promise<ControlResult> {
         if (!this.connection || this.closedChannel) return Promise.resolve({ ok: false, issue: unavailable });
-        const id = retain ? this.newSampleId() : randomUUID();
+        if (kind === 'observe' && [...this.pending.values()].filter(request => request.kind === 'observe').length >= maxOutstandingObserves)
+            return Promise.resolve({ ok: false, issue: {
+                code: 'SNAPSHOT_CAPACITY', message: 'The App has no receive capacity for an additional outstanding observation.',
+            } });
+        const id = randomUUID();
         return new Promise(resolve => {
             const pending: PendingControl = { kind, retain, resolve };
             this.pending.set(id, pending);
             if (kind !== 'stop' && kind !== 'close') pending.timer = setTimeout(() => {
                 const issue = { code: 'APP_REQUEST_TIMEOUT', message: 'No reply was received for ' + kind + '.' };
-                this.complete(id, { ok: false, issue });
-                if (retain) this.releaseSample(id);
+                if (kind === 'observe') {
+                    pending.timedOut = true;
+                    pending.resolve({ ok: false, issue });
+                } else this.complete(id, { ok: false, issue });
             }, this.timeout);
             try {
                 if (kind === 'initialize') this.issuedInitialize = true;
-                this.connection!.transport.send(kind === 'observe' ? { kind, id, retain } : { kind, id });
+                this.connection!.transport.send({ kind, id });
             } catch (error) {
                 const issue = failure(error, { code: 'APP_REQUEST_SEND_FAILED', message: 'Could not send ' + kind + '.' });
                 this.complete(id, { ok: false, issue });
-                if (retain) this.releaseSample(id);
             }
         });
     }
@@ -217,54 +219,26 @@ export class AppWorkerHost {
         request.resolve(result);
     }
 
-    private releaseSample(id: string) {
-        if (!this.connection || this.closedChannel) return;
-        try { this.connection.transport.send({ kind: 'releaseSample', id }); }
-        catch (error) {
-            this.record(failure(error, { code: 'EXECUTION_RELEASE_FAILED', message: 'The sample release could not be sent.' }));
-            this.beginClose();
-        }
+    private readonly execution: ExecutionResolver = {
+        resolve: () => ({ execute: (context, viewContext) => this.invoke(context, viewContext) }),
+    };
+
+    private operation(id: string, source: InvocationContext['source'], input?: JsonObject, context?: JsonObject): AppExecutionRequest {
+        const receiver = { kind: 'invoke' as const, id, ...source.receiver,
+            viewType: source.kind === 'tool' ? source.tool.viewType : source.viewType,
+            ...(context === undefined ? {} : { context }) };
+        return source.kind === 'tool' ? { ...receiver, operation: 'tool', tool: source.tool.name, input: input! }
+            : { ...receiver, operation: 'closeView' };
     }
 
-    private ownSample(id: string, hold: SnapshotHold): Sample {
-        this.sampleIds.add(id);
-        let references = 1;
-        let ownerReleased = false;
-        const release = () => {
-            if (--references !== 0) return;
-            this.sampleIds.delete(id);
-            this.releaseSample(id);
-        };
-        return {
-            status: 'sampled', hold,
-            execution: { resolve: source => references > 0 ? { execute: context => this.invoke(id, context) } : null },
-            retainExecution() {
-                if (references === 0) throw new Error('The sampled execution is no longer retained.');
-                references++;
-                let released = false;
-                return () => { if (!released) { released = true; release(); } };
-            },
-            release() { if (!ownerReleased) { ownerReleased = true; release(); } },
-        };
-    }
-
-    private invoke(sampleId: string, { source, effectiveInput, invocationId }: InvocationContext): Promise<ExecutionFact> {
+    private invoke({ source, effectiveInput, invocationId }: InvocationContext, context?: JsonObject): Promise<ExecutionFact> {
         if (!this.running || this.closedChannel || !this.connection)
             return Promise.resolve({ status: 'rejected', issue: unavailable });
         if (this.options.toolsEnabled === false)
             return Promise.resolve({ status: 'rejected', issue: { code: 'TOOL_UNAVAILABLE', message: 'App operations are disabled.' } });
         if (this.business) throw new Error('The Core dispatched more than one operation for this App.');
         const id = randomUUID();
-        const receiver = { kind: 'invoke' as const, id, sampleId, viewId: source.receiver.viewId };
-        const request: AppExecutionRequest = source.kind === 'tool'
-            ? { ...receiver, operation: 'tool', tool: { viewType: source.tool.viewType, name: source.tool.name }, input: effectiveInput }
-            : { ...receiver, operation: 'closeView' };
-        try { checkWireJson(request, TOOL_REQUEST_LIMITS); }
-        catch {
-            return Promise.resolve({ status: 'rejected', issue: {
-                code: 'REF_ARGUMENT_BUDGET_EXCEEDED', message: 'The complete execution request exceeds the transport budget.',
-            } });
-        }
+        const request = this.operation(id, source, effectiveInput, context);
         return new Promise(resolve => {
             this.business = { id, invocationId, resolve };
             try { this.connection!.transport.send(request); }
@@ -320,9 +294,7 @@ export class AppWorkerHost {
     }
 
     private rejectSampleReply(id: string) {
-        if (!this.issuedSample(id) || this.sampleIds.has(id)) return;
         this.complete(id, { ok: false, issue: protocolInvalid });
-        this.releaseSample(id);
     }
 
     private reply(reply: ExecutionReply) {
@@ -332,10 +304,9 @@ export class AppWorkerHost {
             return;
         }
         const pending = this.pending.get(id);
-        if (!pending) {
-            // Timed-out observations no longer occupy a request slot. A late
-            // reply may have acquired its producer hold after the first release.
-            if (status === 'done' && this.issuedSample(id) && !this.sampleIds.has(id)) this.releaseSample(id);
+        if (!pending) return;
+        if (pending.timedOut) {
+            this.pending.delete(id);
             return;
         }
         const { kind, retain } = pending;
@@ -365,13 +336,12 @@ export class AppWorkerHost {
                     supersededSample = accepted.issue.code === 'SNAPSHOT_SEQUENCE_STALE';
                 } else if (retain) {
                     const held = this.receiver.hold(accepted.snapshot.id);
-                    result = held.status === 'acquired' ? { ok: true, sample: this.ownSample(id, held.hold) }
+                    result = held.status === 'acquired' ? { ok: true, sample: { status: 'sampled', hold: held.hold, execution: this.execution } }
                         : { ok: false, issue: held.issue };
                 } else result = { ok: true };
             }
         }
         this.complete(id, result);
-        if (retain && !result.ok) this.releaseSample(id);
         if (kind === 'observe' && !supersededSample && !this.closing) {
             const previous = this.issue;
             if (result.ok) this.currentIssue = undefined;
@@ -512,7 +482,6 @@ export class AppWorkerHost {
             const issue = this.control.readStats().issue;
             if (issue) this.record(issue);
             this.receiver.dispose();
-            this.sampleIds.clear();
             this.released = true;
             // The Manager may now let a new App instance take the same installation.
             this.options.onRelease?.();

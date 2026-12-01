@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { TOOL_REQUEST_LIMITS } from '@aotui/core/producer';
+import { WORKER_MESSAGE_LIMITS } from '../adapters/worker-message-capture.js';
 import { build } from 'esbuild';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { createAppId, createDesktopId } from '../spi/core/id-factory.js';
@@ -131,14 +131,20 @@ async function launch(options: { toolsEnabled?: boolean; leak?: boolean; failClo
         });
         return request({ kind: 'open', id: 'open' });
     }
-    function invoke(id: string, sampleId: string, name: string, input = {}) {
-        return request({ kind: 'invoke', id, sampleId, viewId: 'detail', operation: 'tool',
-            tool: { viewType: 'Detail', name }, input });
+    function opening(observationId: string) {
+        const reply = events.find(event => event.kind === 'reply' && event.id === observationId);
+        if (reply?.kind !== 'reply' || reply.status !== 'done') throw Error('Missing observation');
+        const page = reply.frame?.views.find(view => view.id === 'detail');
+        if (!page || !('context' in page) || !page.context) throw Error('Missing original contextual page');
+        return { viewId: page.id, viewInstanceId: page.viewInstanceId, viewType: page.type, context: page.context };
     }
-    function closeView(id: string, sampleId: string) {
-        return request({ kind: 'invoke', id, sampleId, viewId: 'detail', operation: 'closeView' });
+    function invoke(id: string, observationId: string, name: string, input = {}) {
+        return request({ kind: 'invoke', id, ...opening(observationId), operation: 'tool', tool: name, input });
     }
-    return { handle, directory, events, received, send, request, start, invoke, closeView };
+    function closeView(id: string, observationId: string) {
+        return request({ kind: 'invoke', id, ...opening(observationId), operation: 'closeView' });
+    }
+    return { handle, directory, events, received, send, request, start, invoke, closeView, opening };
 }
 
 it('samples the real Worker only on request and binds old tools to their actual opening', async () => {
@@ -155,11 +161,13 @@ it('samples the real Worker only on request and binds old tools to their actual 
         if (open.status !== 'done' || !open.frame) throw new Error('Expected the healthy opening frame');
         const firstDetail = open.frame.views.find(view => view.id === 'detail');
         expect(firstDetail).toBeDefined();
-        const missingSample = { terminal: { status: 'rejected', issue: { code: 'SNAPSHOT_UNAVAILABLE' } } };
-        expect(await run.invoke('not-opening-sample', 'open', 'read', { n: 1 })).toMatchObject(missingSample);
-        expect(await run.request({ kind: 'observe', retain: false, id: 'preview' })).not.toHaveProperty('viewTypes');
-        expect(await run.invoke('not-preview-sample', 'preview', 'read', { n: 1 })).toMatchObject(missingSample);
-        expect(await run.request({ kind: 'observe', retain: true, id: 'retained' })).toMatchObject({
+        expect(await run.request({ kind: 'observe', id: 'preview' })).not.toHaveProperty('viewTypes');
+        expect(await run.request({ kind: 'observe', id: 'bad-observe', retain: true } as unknown as AppExecutionRequest))
+            .toMatchObject({ status: 'failed', issue: { code: 'WORKER_REQUEST_INVALID' } });
+        expect(await run.request({ kind: 'invoke', id: 'bad-legacy', ...run.opening('open'),
+            operation: 'tool', tool: 'read', input: { n: 1 }, sampleId: 'legacy' } as unknown as AppExecutionRequest))
+            .toMatchObject({ terminal: { status: 'rejected', issue: { code: 'E_INVALID_ARGS' } } });
+        expect(await run.request({ kind: 'observe', id: 'retained' })).toMatchObject({
             status: 'done', frame: open.frame,
         });
         expect(await run.invoke('bad-type', 'retained', 'read', { n: 'invalid' })).toMatchObject({
@@ -168,13 +176,13 @@ it('samples the real Worker only on request and binds old tools to their actual 
         expect(await run.invoke('change', 'retained', 'change')).toMatchObject({
             terminal: { status: 'completed', result: { success: true } },
         });
-        expect(await run.request({ kind: 'observe', retain: false, id: 'changed' })).toMatchObject({ frame: { sourceEpoch: 2,
-            views: expect.arrayContaining([{ ...firstDetail, body: 'detail 2', tools: expect.not.arrayContaining(['read']) }]),
+        expect(await run.request({ kind: 'observe', id: 'changed' })).toMatchObject({ frame: { sourceEpoch: 2,
+            views: expect.arrayContaining([{ ...firstDetail, body: 'detail 2', context: { version: 2, enabled: false }, tools: expect.not.arrayContaining(['read']) }]),
         } });
         expect(await run.invoke('fault', 'retained', 'fault')).toMatchObject({
             terminal: { status: 'completed', result: { success: true } },
         });
-        expect(await run.request({ kind: 'observe', retain: true, id: 'failed' })).toMatchObject({
+        expect(await run.request({ kind: 'observe', id: 'failed' })).toMatchObject({
             status: 'failed', issue: { code: 'SNAPSHOT_INVALID' },
         });
         await vi.waitFor(() => expect(run.events).toEqual(expect.arrayContaining([expect.objectContaining({
@@ -192,7 +200,7 @@ it('samples the real Worker only on request and binds old tools to their actual 
         expect(await run.closeView('old-close', 'retained')).toMatchObject({
             terminal: { status: 'rejected', issue: { code: 'VIEW_INSTANCE_REVOKED' } },
         });
-        const reopened = await run.request({ kind: 'observe', retain: true, id: 'reopened' });
+        const reopened = await run.request({ kind: 'observe', id: 'reopened' });
         if (reopened.status !== 'done' || !reopened.frame) throw new Error('Expected the new opening');
         expect(reopened.frame.sourceEpoch).toBe(3);
         const newDetail = reopened.frame.views.find(view => view.id === 'detail');
@@ -202,7 +210,7 @@ it('samples the real Worker only on request and binds old tools to their actual 
             kind: 'update', reason: 'projection_recovered',
         })])));
         expect(await run.closeView('new-close', 'reopened')).toMatchObject({ terminal: { status: 'completed' } });
-        expect(await run.request({ kind: 'observe', retain: false, id: 'only-guide' })).toMatchObject({
+        expect(await run.request({ kind: 'observe', id: 'only-guide' })).toMatchObject({
             frame: { views: [{ id: 'guide', type: 'Guide', viewInstanceId: expect.any(String) }] },
         });
         await run.request({ kind: 'close', id: 'close' });
@@ -214,7 +222,7 @@ it('applies the fixed toolsEnabled gate to both actual Worker operations', async
     const run = await launch({ toolsEnabled: false });
     try {
         expect(await run.start()).toMatchObject({ status: 'done' });
-        expect(await run.request({ kind: 'observe', retain: true, id: 'sample' })).toMatchObject({
+        expect(await run.request({ kind: 'observe', id: 'sample' })).toMatchObject({
             status: 'done', frame: { refs: expect.arrayContaining([expect.objectContaining({ id: 'entries' })]) },
         });
         const denied = { terminal: { status: 'rejected', issue: { code: 'TOOL_EXECUTION_UNAVAILABLE' } } };
@@ -225,62 +233,49 @@ it('applies the fixed toolsEnabled gate to both actual Worker operations', async
     } finally { await run.handle.terminate(); }
 });
 
-it('keeps the logical business input limit independent of the Worker envelope', async () => {
+it('admits data above the retired input quota and rejects a real Worker allocation overflow before dispatch', async () => {
     const run = await launch();
     try {
         expect(await run.start()).toHaveProperty('status', 'done');
-        expect(await run.request({ kind: 'observe', retain: true, id: 'sample' })).toHaveProperty('status', 'done');
-        const maxInputBytes = 4 * 1024 * 1024;
-        const length = maxInputBytes - Buffer.byteLength('{"text":""}');
-        expect(await run.invoke('full-input', 'sample', 'size', { text: 'x'.repeat(length) })).toMatchObject({
+        const length = 5 * 1024 * 1024;
+        expect(await run.invoke('large-input', 'open', 'size', { text: 'x'.repeat(length) })).toMatchObject({
             terminal: { status: 'completed', result: { success: true, data: { length } } },
         });
-        expect(await run.invoke('one-byte-over', 'sample', 'size', { text: 'x'.repeat(length + 1) })).toMatchObject({
-            terminal: { status: 'rejected', issue: { code: 'E_INVALID_ARGS' } },
-        });
-        expect(await run.invoke('over-envelope', 'sample', 'size', {
-            text: 'x'.repeat(TOOL_REQUEST_LIMITS.maxCanonicalBytes),
+        expect(await run.invoke('over-envelope', 'open', 'size', {
+            text: 'x'.repeat(WORKER_MESSAGE_LIMITS.maxApproxBytes + 1),
         })).toMatchObject({ terminal: { status: 'rejected', issue: { code: 'REF_ARGUMENT_BUDGET_EXCEEDED' } } });
         await run.request({ kind: 'close', id: 'close' });
         await run.received('exited');
     } finally { await run.handle.terminate(); }
 });
 
-it('freezes the detached Worker request and validates the actual encoded input', () => {
+it('captures detached Worker data and rejects malformed or unsafe request shape', () => {
     const sender = {
-        ...identity, kind: 'invoke', id: 'work', sampleId: 'retained', viewId: 'detail', operation: 'tool',
-        tool: { viewType: 'Detail', name: 'size' }, input: { lines: [{ text: '汉字\n' }] },
+        ...identity, kind: 'invoke', id: 'work', viewId: 'detail', viewInstanceId: 'm:2', viewType: 'Detail',
+        operation: 'tool', tool: 'size', context: {}, input: { lines: [{ text: '汉字\n' }] },
     };
     const received = structuredClone(sender);
-    expect(captureWorkerRequest(received)).toBe(received);
-    expect(Object.isFrozen(received.input.lines[0])).toBe(true);
+    const captured = captureWorkerRequest(received);
+    expect(captured).toEqual(sender);
+    expect(captured).not.toBe(received);
+    if (!captured || captured.kind !== 'invoke' || captured.operation !== 'tool') throw Error('Expected captured Tool');
+    expect(Object.isFrozen(captured.input.lines)).toBe(true);
     expect(Object.isFrozen(sender.input.lines[0])).toBe(false);
     expect(captureWorkerRequest({ ...sender, effectiveArgs: sender.input })).toBeUndefined();
+    expect(captureWorkerRequest({ ...sender, context: [] })).toBeUndefined();
     expect(captureWorkerRequest({ ...sender, kind: 'VIEW_TOOL_INVOKE' })).toBeUndefined();
-
-    // Each newline occupies two UTF-8 bytes in the JSON envelope.
-    const available = TOOL_REQUEST_LIMITS.maxCanonicalBytes - Buffer.byteLength(JSON.stringify({
-        ...sender, input: { text: '' },
-    }));
-    const text = '\n'.repeat(Math.floor(available / 2)) + 'x'.repeat(available % 2);
-    expect(captureWorkerRequest({ ...sender, input: { text } })).toBeDefined();
-    expect(captureWorkerRequest({ ...sender, input: { text: text + 'x' } })).toBeUndefined();
+    expect(captureWorkerRequest({ ...sender, input: { text: 'x'.repeat(WORKER_MESSAGE_LIMITS.maxApproxBytes + 1) } })).toBeUndefined();
 });
 
-it('keeps entered work after releaseSample and joins its terminal before cleanup and exit', async () => {
+it('keeps entered work across stop and joins its terminal before cleanup and exit', async () => {
     const run = await launch();
     try {
         await run.start();
-        await run.request({ kind: 'observe', retain: true, id: 'held-sample' });
+        await run.request({ kind: 'observe', id: 'held-sample' });
         const business = run.invoke('business', 'held-sample', 'held');
         await vi.waitFor(() => readFile(join(run.directory, 'entered')), { timeout: 3_000, interval: 5 });
         expect(await run.invoke('overlap', 'held-sample', 'held')).toMatchObject({
             terminal: { status: 'rejected', issue: { code: 'INVOCATION_BUSY' } },
-        });
-        run.send({ kind: 'releaseSample', id: 'held-sample' });
-        run.send({ kind: 'releaseSample', id: 'held-sample' });
-        expect(await run.invoke('released', 'held-sample', 'held')).toMatchObject({
-            terminal: { status: 'rejected', issue: { code: 'SNAPSHOT_UNAVAILABLE' } },
         });
         expect(await run.request({ kind: 'stop', id: 'stop' })).toMatchObject({ status: 'done' });
         await expect(readFile(join(run.directory, 'stopped'))).resolves.toBeDefined();
@@ -314,8 +309,8 @@ it('reports a cleanup failure and a drained channel while a Worker still keeps a
 it.each([
     { factory: { initialize: null }, code: 'APP_INVALID_EXPORT' },
     { factory: { toolAuthoringProtocol: 'view-type-tools-v9', appLifecycleSupport: 'app-lifecycle-v4' }, code: 'APP_AUTHORING_PROTOCOL_UNSUPPORTED' },
-    { factory: { toolAuthoringProtocol: 'view-type-tools-v10', appLifecycleSupport: 'app-lifecycle-v3' }, code: 'APP_LIFECYCLE_UNSUPPORTED' },
-    { factory: { toolAuthoringProtocol: 'view-type-tools-v10', appLifecycleSupport: 'app-lifecycle-v4', app_name: 'different' }, code: 'APP_IDENTITY_MISMATCH' },
+    { factory: { toolAuthoringProtocol: 'view-type-tools-v11', appLifecycleSupport: 'app-lifecycle-v3' }, code: 'APP_LIFECYCLE_UNSUPPORTED' },
+    { factory: { toolAuthoringProtocol: 'view-type-tools-v11', appLifecycleSupport: 'app-lifecycle-v4', app_name: 'different' }, code: 'APP_IDENTITY_MISMATCH' },
 ])('rejects an incompatible factory with $code and releases an uninitialized Worker', async ({ factory, code }) => {
     const run = await launch({ source: `
         export default { app_name: 'node_files', initialize() { throw new Error('must not run'); }, ...${JSON.stringify(factory)} };
@@ -332,7 +327,7 @@ it('preserves the first startup failure and cleans up its partially initialized 
         import { writeFileSync } from 'node:fs';
         import { join } from 'node:path';
         export default {
-            app_name: 'node_files', appLifecycleSupport: 'app-lifecycle-v4', toolAuthoringProtocol: 'view-type-tools-v10',
+            app_name: 'node_files', appLifecycleSupport: 'app-lifecycle-v4', toolAuthoringProtocol: 'view-type-tools-v11',
             initialize(context) {
                 context.appLifecycle.register({ close() {
                     writeFileSync(join(context.launchConfig.directory, 'partial-cleanup'), '');

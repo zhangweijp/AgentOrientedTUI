@@ -16,12 +16,11 @@ function draft(inputSchema = schema(), sequence = 1): any {
 }
 const setup = () => createViewOwnedTools('app', 'run');
 function register(registry: ReturnType<typeof setup>, inputSchema: Readonly<Record<string, unknown>> = input()) {
-    registry.defineViewTypes([{ name: "FileDetail", multiplicity: 'multiple', tools: [{ name: 'inspect', description: 'Inspect', inputSchema }] }]);
+    registry.defineViewTypes([{ name: "FileDetail", multiplicity: 'multiple', contextual: false, tools: [{ name: 'inspect', description: 'Inspect', inputSchema, execute: () => ({ success: true }) }] }]);
 }
 function publish(registry: ReturnType<typeof setup>) {
     const frame = prepareMountedFrame(registry, [1, 2].map(() => ({
         idPrefix: 'fd', type: 'FileDetail', owner: {},
-        bindings: [{ name: 'inspect', enabled: () => true, execute: () => ({ success: true }) }],
     })));
     frame.accept();
     return frame;
@@ -94,7 +93,7 @@ describe('shared versioned Ref declaration boundary', () => {
     it('rejects registration getters without publishing a ghost', () => {
         const r = setup(); const getter = vi.fn(() => field()); const s = input();
         Object.defineProperty(s.properties, 'file', { enumerable: true, get: getter });
-        expect(() => register(r, s)).toThrow(); expect(getter).not.toHaveBeenCalled(); expect(r.inspect()).toMatchObject({ bindings: 0, views: 0 }); r.dispose();
+        expect(() => register(r, s)).toThrow(); expect(getter).not.toHaveBeenCalled(); expect(r.inspect()).toMatchObject({ views: 0 }); r.dispose();
     });
     it('rejects oversize Ref metadata without truncation', () => {
         const bad = input('x'.repeat(70 * 1024)); expect(compileToolParameters(bad).ok).toBe(false);

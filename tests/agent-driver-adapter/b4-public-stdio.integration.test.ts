@@ -262,8 +262,11 @@ it('releases the late real Command sample after the stdio input has ended', asyn
         client.child.stdin.end();
         await expect(observing).resolves.toMatchObject({ status: 'rejected' });
         await writeFile(join(folder, 'release-sample'), '');
-        await expect.poll(() => readFile(join(folder, 'samples.json'), 'utf8').catch(() => '')).toBe('[]');
+        await expect.poll(async () => (await readFile(join(folder, 'sample-returned')).catch(() => null)) !== null).toBe(true);
+        const pid = Number(await readFile(join(folder, 'command-pid'), 'utf8'));
+        expect(pid).toBeGreaterThan(0);
         expect(await client.exited).toBe(0);
+        expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
     } finally {
         await writeFile(join(folder, 'release-sample'), '').catch(() => {});
         await client.dispose();

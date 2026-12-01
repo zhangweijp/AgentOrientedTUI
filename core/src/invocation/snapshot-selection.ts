@@ -1,5 +1,5 @@
 import { copyWireJson } from '../snapshot/json.js';
-import { DEFAULT_SNAPSHOT_LIMITS } from '../snapshot/snapshot-support.js';
+import { LOCAL_JSON_LIMITS } from '../snapshot/snapshot-support.js';
 import { isAppId, isInstanceName, isRefId, type StoredSnapshot } from '../snapshot/types.js';
 import { refConsumerAllowed } from '../tool/ref-path.js';
 import { refSelectionKey } from '../tool/snapshot-value-arguments.js';
@@ -19,7 +19,7 @@ export function snapshotFailure(code: string, message: string, path?: string): n
     throw new SnapshotRequestError(code, message, path);
 }
 
-const jsonLimits = { ...DEFAULT_SNAPSHOT_LIMITS, maxCanonicalBytes: DEFAULT_SNAPSHOT_LIMITS.maxSnapshotBytes };
+const jsonLimits = { ...LOCAL_JSON_LIMITS, maxCanonicalBytes: LOCAL_JSON_LIMITS.maxApproxBytes };
 const invalidProject = (path: string): never =>
     snapshotFailure('SNAPSHOT_PROJECT_INVALID', 'Select only the original Ref, Tool and close grants, once each.', path);
 const invalidSelection = (path: string): never =>

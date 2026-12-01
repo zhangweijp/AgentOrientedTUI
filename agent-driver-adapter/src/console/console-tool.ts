@@ -5,7 +5,7 @@ import type { PendingAppReceipt } from '../semantic-aotui-driven-source.js';
 import { consoleDeclarations, RUN_CODE, type ConsoleToolDeclaration } from './declarations.js';
 import type { ConsoleExecutor } from './node-process.js';
 import { copyWireJson } from '@aotui/core';
-import { RAW_TOOL_ARGUMENT_LIMITS, parseRefAddress } from '@aotui/core/host';
+import { parseRefAddress } from '@aotui/core/host';
 import { record } from './program-wire.js';
 import { consoleInputCapacity, prepareConsoleInputs } from './inputs.js';
 
@@ -16,6 +16,7 @@ type Dispatch = (name: string, args: Record<string, unknown>, id: string, signal
 const reject = (id: string, code: string, message: string): ToolResult =>
     ({ toolName: RUN_CODE, toolCallId: id, outcomeStatus: 'rejected', error: { code, message } });
 const maxImports = 256;
+const consoleInputLimits = { maxDepth: 24, maxNodes: 10_000, maxCanonicalBytes: 128 * 1024 };
 function argsSchema(scoped: boolean) {
     return {
         type: 'object' as const, additionalProperties: false, required: ['code'],
@@ -100,7 +101,7 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
             remember: (locator: PendingAppReceipt, result: ToolResult) => void): Promise<ToolResult> {
             let input: Record<string, unknown>;
             try {
-                const captured = copyWireJson(args, RAW_TOOL_ARGUMENT_LIMITS);
+                const captured = copyWireJson(args, consoleInputLimits);
                 if (!record(captured)) throw new Error();
                 input = captured;
             } catch { return Promise.resolve(reject(id, 'CONSOLE_INVALID_INPUT', 'Supply a bounded closed JSON object.')); }

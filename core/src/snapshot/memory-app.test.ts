@@ -70,7 +70,7 @@ describe('M1 isolated in-memory App → Snapshot → Ref → Tool descriptor →
     it('preserves old observations across reorder while allowing a safe business-side write', () => {
         const app = new MemoryTaskApp();
         const core = createSnapshotCore({ appId: app.appId, instanceId: app.instanceId });
-        const original = core.committer.accept(app.draft(), [{ name: 'TaskList', multiplicity: 'single', id: 'task_list', tools: [{ name: 'complete_task', description: 'Complete a task only after business CAS verification', inputSchema: taskToolSchema.contract.schema }] }]);
+        const original = core.committer.accept(app.draft(), [{ name: 'TaskList', multiplicity: 'single', contextual: false, hasClose: true, id: 'task_list', tools: [{ name: 'complete_task', description: 'Complete a task only after business CAS verification', inputSchema: taskToolSchema.contract.schema }] }]);
         expect(original.status).toBe('published');
         if (original.status !== 'published') return;
         const originalId = original.snapshot.id;

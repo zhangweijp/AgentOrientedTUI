@@ -7,7 +7,7 @@ description: Use when designing or implementing an AOTUI application with @aotui
 
 Build applications for Agent use. Views present current state. Tools return concise receipts. Build the note App in the [SDK README](../../../sdk/README.md) and run it with the Host example in the [Runtime README](../../../runtime/README.md).
 
-Import `createApp`, `createView`, and `defineViewType` from the TypeScript SDK root `@aotui/sdk`. Declare rules as plain JSON Schema, use Standard JSON Schema v1 that exports draft-2020-12, or add TypeBox as an author dependency. All three use the supported AOTUI Schema subset.
+Import `createApp`, `createView`, and `defineViewType` from the TypeScript SDK root `@aotui/sdk`. Default to plain JSON Schema (use `as const` for TypeScript literal inference). Standard JSON Schema v1 exporting draft-2020-12 is another supported author entry. Existing TypeBox declarations remain supported, but do not add TypeBox for new Apps or examples. All use the supported AOTUI Schema subset.
 
 ## Declare the type and provide page context
 
@@ -23,24 +23,31 @@ Pass `app_name` to `createApp` and set the same value in `package.json` at `aotu
 
 Return a short `ToolResult`. Success uses `success: true` and optional JSON object data. Failure uses `success: false` with a plain JSON error record containing `code` and `message`, optionally JSON context and recovery data. Keep the current business data on the View. If an outcome is unknown, check the original operation and current business state before retrying.
 
+An App instance admits one actual business operation at a time. For long-running work that needs further interaction or cancellation, confirm the start, publish the running state and return a start receipt rather than awaiting the entire job in `execute()`. Own the background work, update Views, request attention only when warranted, and expose cancellation as an ordinary Tool. A start receipt is not completion, and a cancellation request is not confirmed termination. Handle actual completion, errors, business conflicts and lifecycle cleanup in the App. Operations that need no interim interaction may await their real outcome.
+
 For the standard native Tool adapter choose ASCII letters, digits and underscores for Tool and ViewType names. Include a letter in each ViewType name. The model alias is always `appId-viewType-toolName`. Keep the alias within 64 characters and use the callable names from the current Tools array.
 
 ## Select published objects through Ref
 
 For a business object published as a Ref, show a meaningful label and its local Ref marker. The model passes `$ref.app_id.view_id.local_ref`, using the App and View IDs from the publishing page XML. Core resolves against the adopted Turn's original Snapshot. The handler receives deeply readonly business parameters. IDs can remain inside App state and Ref payloads.
 
-Publish every Ref with its scope and value schema. Use `private` for the owning page, `protected` for pages in the same App instance, or `public` for authorized cross-App use in the Turn. Use `ref('current', value, { scope: 'protected', refType: 'Note', schema: Note })` or `arrayRef('notes', values, { scope: 'protected', refType: 'NotebookNotes', itemType: 'Note', schema: Type.Array(Note) })`. `refType` labels the root value. `itemType` independently labels array elements. Declare an array once and use its element markers to label individual selections.
+Publish every Ref with its scope and value schema. Use `private` for the owning page, `protected` for pages in the same App instance, or `public` for authorized cross-App use in the Turn. Use `ref('current', value, { scope: 'protected', refType: 'Note', schema: NoteSchema })` or `arrayRef('notes', values, { scope: 'protected', refType: 'NotebookNotes', itemType: 'Note', schema: { type: 'array', items: NoteSchema } as const })`. `refType` labels the root value. `itemType` independently labels array elements. Declare an array once and use its element markers to label individual selections.
 
 Use `formatRef('Notes', notes)` for the collection marker and `formatRef('Draft', notes, 0)` for the element marker `[Draft](notes[0])`. In App `journal`, View `notes_view`, the full address is `$ref.journal.notes_view.notes[0]`. For an object key containing a dot, use a JSON-quoted member after the Ref ID, such as `$ref.journal.notes_view.current["file.name"]`. Ordinary named business fields accept a literal or a full Ref address. Add one leading `$` when a literal argument or direct array element starts with one or more dollar signs followed by `ref.`. Send literal `$ref.x` as `$$ref.x` and literal `$$ref.x` as `$$$ref.x`. Other leading dollar signs, nested JSON, and text containing `$ref.` in the middle are ordinary data. Use `refParam` where the App requires a published source.
 
 For an ordinary string parameter, the Agent can select a granted field such as `$ref.journal.notes_view.notes[0].title`. Object keys use dot notation or JSON-quoted brackets, and array indices use numbers. A `refParam` parameter requires a whole published Ref or a declared ArrayRef element with its nominal label. Host policy can restrict each visible Ref to particular receiving mounts. The Agent can inspect the declared schema of any visible Ref and directly read a visible public value through `system-inspect_ref`.
 
 ```ts
-import Type from 'typebox';
 import { defineViewType, refParam } from '@aotui/sdk';
 
-const Note = Type.Object({ id: Type.String(), title: Type.String() });
-type Note = Type.Static<typeof Note>;
+const NoteSchema = {
+  type: 'object',
+  properties: { id: { type: 'string' }, title: { type: 'string' } },
+  required: ['id', 'title'],
+  additionalProperties: false,
+} as const;
+const NoteListSchema = { type: 'array', items: NoteSchema } as const;
+type Note = { readonly id: string; readonly title: string };
 type NotesContext = { notebookId: string };
 
 export function defineNotes(
@@ -49,11 +56,16 @@ export function defineNotes(
   return defineViewType<NotesContext>()({ name: 'Notes', id: 'notes_view', multiplicity: 'single', tools: {
     inspect: {
       description: 'Inspect selected notes and read the Notes View.',
-      inputSchema: Type.Object({
-        selected: Type.Array(refParam('Note', Note), { maxItems: 50 }),
-        whole: Type.Optional(refParam('NotebookNotes', Type.Array(Note))),
-        message: Type.Optional(Type.String()),
-      }, { additionalProperties: false }),
+      inputSchema: {
+        type: 'object',
+        properties: {
+          selected: { type: 'array', items: refParam('Note', NoteSchema), maxItems: 50 },
+          whole: refParam('NotebookNotes', NoteListSchema),
+          message: { type: 'string' },
+        },
+        required: ['selected'],
+        additionalProperties: false,
+      } as const,
       execute({ input, context }) {
         inspect(context.notebookId, input.selected, input.whole, input.message);
         return { success: true };
@@ -68,13 +80,13 @@ export function defineNotes(
 ```
 
 - `refParam(type, ObjectSchema)` selects one object, including a natural ArrayRef element.
-- `refParam(type, Type.Array(ObjectSchema))` selects a complete list whose root `refType` matches. Its model input is one string.
-- `Type.Array(refParam(...))` takes an array of complete Ref or element addresses. Order and duplicates remain. `[]` is a supplied empty selection.
-- `Type.Optional(...)` leaves omitted fields absent. An explicit Ref input must be a valid address string even when the selected JSON value is null.
+- `refParam(type, { type: "array", items: ObjectSchema } as const)` selects a complete list whose root `refType` matches. Its model input is one string.
+- `{ type: "array", items: refParam(...) }` takes an array of complete Ref or element addresses. Order and duplicates remain. `[]` is a supplied empty selection.
+- Omit optional property names from `required`; omitted fields remain absent. An explicit Ref input must be a valid address string even when the selected JSON value is null.
 
 Multiple, optional and selection fields compose at the Tool parameter root. A Ref may select any supported JSON value, including a scalar, null, a nested object, or an array. The target schema validates the selected value after dereferencing. The complete invocation shares one parameter budget. [Schema compiler](../../../core/src/tool/tool-parameters.ts)
 
-Use an object for the Tool's `inputSchema`. A member declared as `Type.Unknown()` or `{}` accepts bounded JSON, including when placed in array items or nested fields. A declared Ref value and the value schema passed to `refParam` need a root shape such as `{ type: 'object' }`. Provider tool policies separately check whether the selected encoder and mode can transmit the schema.
+Use an object for the Tool's `inputSchema`. A member declared as `{}` accepts bounded JSON, including when placed in array items or nested fields. A declared Ref value and the value schema passed to `refParam` need a root shape such as `{ type: 'object' }`. Provider tool policies separately check whether the selected encoder and mode can transmit the schema.
 
 The App still checks that resolved objects exist, belong to the intended current business context, and are permitted. Ref does not replace those checks or freeze the App's live data. Meaningful paths, titles, edit contents and amounts can remain ordinary fields. Readonly argument values do not constrain App business effects; authorization and current-state checks remain independent.
 
@@ -101,7 +113,7 @@ Use `app.publish(builder)` for every open View's Frame after an App state change
 
 For a tentative open or close, calculate the proposed navigation locally, publish its complete Frame, and update the App's navigation when Commit succeeds. On `SNAPSHOT_CAPACITY`, use the App's existing navigation and a valid complete Frame to recover, or explain which page size or content needs to change.
 
-Use `PublishResult` for projection size failures. The default logical byte bound is 8 MiB of UTF-8 JSON for the complete frame and local Context. The Host budgets its assembled model input and output separately.
+Use `PublishResult` for local projection failures. Runtime applies separate resource checks when it samples the Frame. A successful local Commit can be sampled later if Runtime capacity is currently occupied. The Host budgets its assembled model input and output separately.
 
 Trusted Hosts sample with `observe()` and give `desktop.adoptTurn` the actual page, Tool, Ref and close selections. Calls use the adopted Turn, the target App ID, a Tool ID and a per-App `invocationId`, plus a receiving `viewId` for a multiple Tool. The Host releases every unadopted sample. Use `preview()` when only the pages are needed. [Runtime integration](../../../runtime/README.md)
 

@@ -1,9 +1,9 @@
 import { expect, it, vi } from 'vitest';
 import {
-    createAppInteraction, createSnapshotCore, createTurnCoordinator, RAW_TOOL_ARGUMENT_LIMITS,
+    createAppInteraction, createSnapshotCore, createTurnCoordinator, INVOCATION_INPUT_LIMITS,
     type AppInteractionPolicy, type ExecutionBinding, type InvocationContext, type ReceiptMetadata,
 } from '../host.js';
-import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator, TOOL_REQUEST_LIMITS, type AppFrameView } from '../producer.js';
+import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator, type AppFrameView } from '../producer.js';
 import { utf8Size } from '../index.js';
 import type { AppSnapshot, Invocation, JsonObject, JsonValue } from '../index.js';
 
@@ -13,30 +13,29 @@ function deferred<T = void>() {
     return { promise, resolve, reject };
 }
 
-function fixture({ maxRetainedBytes, multiplicity = 'single', toolName = 'edit' }: {
-    maxRetainedBytes?: number; multiplicity?: 'single' | 'multiple'; toolName?: string;
+function fixture({ maxHeldSnapshotBytes, multiplicity = 'single', toolName = 'edit', returnInput = true }: {
+    maxHeldSnapshotBytes?: number; multiplicity?: 'single' | 'multiple'; toolName?: string; returnInput?: boolean;
 } = {}) {
     const identity = { appId: 'app', instanceId: 'run' };
-    const core = createSnapshotCore(identity);
+    const core = createSnapshotCore({ ...identity, maxHeldSnapshotBytes });
     const projection = new SemanticProjectionCoordinator({ identity: () => identity });
-    const registry = createViewOwnedTools(identity.appId, identity.instanceId, { maxRetainedBytes });
-    const tools = [{ name: toolName, description: 'Process the original Record',
-        inputSchema: { type: 'object', properties: { value: {} } },
-    }];
-    registry.defineViewTypes(multiplicity === 'single' ? [{ name: 'Record', multiplicity, id: 'page', tools }]
-        : [{ name: 'Record', multiplicity, tools }]);
+    const registry = createViewOwnedTools(identity.appId, identity.instanceId);
     const owner = {};
     let time = 10, clockFails = false, hostLive = true, toolsVisible = true, first = true;
     const entries: Array<{ value: JsonValue; target: JsonValue }> = [];
     const execute = (input: JsonObject, context?: JsonObject) => {
         const item = { value: input.value ?? null, target: context?.target ?? null };
         entries.push(item);
-        return { success: true as const, data: item };
+        return { success: true as const, data: returnInput ? item : { target: item.target } };
     };
+    const tools = [{ name: toolName, execute, enabled: (context?: JsonObject) => context?.enabled === true, description: 'Process the original Record',
+        inputSchema: { type: 'object', properties: { value: {} } },
+    }];
+    registry.defineViewTypes(multiplicity === 'single' ? [{ name: 'Record', multiplicity, contextual: true, id: 'page', tools }]
+        : [{ name: 'Record', multiplicity, contextual: true, tools }]);
     function publish(target: string, enabled = true, handle = owner, body = target) {
         const view: AppFrameView = {
-            owner: handle, type: 'Record', body, refs: [], context: { target },
-            bindings: [{ name: toolName, execute, enabled: () => enabled }],
+            owner: handle, type: 'Record', body, refs: [], context: { target, enabled },
         };
         const result = commitAppFrame(projection, registry, () => ({ views: [view] }));
         if (!result.ok) throw Error(result.issue.message);
@@ -67,13 +66,12 @@ function fixture({ maxRetainedBytes, multiplicity = 'single', toolName = 'edit' 
         execution: {
             retain({ sourceEpoch }: { sourceEpoch: number }) {
                 if (sourceEpoch !== projection.token().epoch) throw Error('Wrong execution publication');
-                const held = registry.retainExecution();
-                return { ...held, execution: {
+                return { retainExecution: () => () => {}, release() {}, execution: {
                     resolve: () => controls.resolve({
-                        execute(context) {
+                        execute(context, original) {
                             const { source, effectiveInput } = context;
                             if (source.kind !== 'tool') return { status: 'rejected', issue: { code: 'VIEW_CLOSE_NOT_GRANTED', message: 'The fixture has no close action.' } };
-                            return held.invokeTypeTool(source.tool, source.receiver, effectiveInput);
+                            return registry.invokeTypeTool(source.tool, source.receiver, effectiveInput, original);
                         },
                     }),
                 } };
@@ -159,7 +157,7 @@ it('continues using the original adopted data through a producer fault and sampl
     } finally { await f.dispose(); }
 });
 
-it('samples a new execution table when only the private Context changes', async () => {
+it('keeps independent execution evidence when only the private Context changes', async () => {
     const f = fixture();
     try {
         const original = await f.adopt();
@@ -168,7 +166,9 @@ it('samples a new execution table when only the private Context changes', async 
         f.publish('new target', true, f.owner, 'a');
         const current = f.core.store.readLatest(original.snapshot.appId);
         if (current.status !== 'ready') throw Error('Missing current data');
-        expect(current.snapshot.id).toBe(previous.snapshot.id);
+        expect(current.snapshot.id).not.toBe(previous.snapshot.id);
+        expect(current.snapshot.views).toEqual(previous.snapshot.views);
+        expect(current.snapshot.tools).toEqual(previous.snapshot.tools);
         expect(await original.turn.invoke(f.request(original.snapshot, 'old'))).toMatchObject({ status: 'completed',
             result: { data: { target: 'a' } },
         });
@@ -232,37 +232,32 @@ it('requires the actual store identity capability at construction', async () => 
     } finally { await f.dispose(); }
 });
 
-it('releases the invocation data hold when execution retention runs out of bytes and permits a later attempt', async () => {
-    const sizing = fixture();
-    const measuredOwners = [sizing.registry.retainExecution(), sizing.registry.retainExecution()];
-    const maxRetainedBytes = sizing.registry.inspect().retainedBytes;
-    for (const owner of measuredOwners) owner.release();
-    await sizing.dispose();
-
-    const f = fixture({ maxRetainedBytes });
+it('refuses invocation when Runtime hold bookkeeping is full and permits retry after release', async () => {
+    const f = fixture({ maxHeldSnapshotBytes: 384 });
     try {
         const { turn, snapshot } = await f.adopt();
-        const extraOwner = f.registry.retainExecution();
+        const current = f.core.store.readLatest(snapshot.appId);
+        if (current.status !== 'ready') throw Error('Missing current source');
+        const extra = f.core.store.acquire(current.snapshot.id);
+        if (extra.status !== 'acquired') throw Error(extra.issue.message);
         const request = f.request(snapshot);
         try {
-            expect(f.registry.inspect().retainedBytes).toBe(maxRetainedBytes);
             expect(await turn.invoke(request)).toMatchObject({ status: 'rejected', admitted: false,
-                issue: { code: 'SNAPSHOT_UNAVAILABLE' },
-            });
+                issue: { code: 'SNAPSHOT_CAPACITY' } });
             expect(f.interaction.inspect()).toMatchObject({ activeInvocations: 0, receiptEntries: 0 });
             expect(f.entries).toEqual([]);
-            expect(f.core.store.inspect().activeHolds).toBe(1);
-        } finally { extraOwner.release(); }
+            expect(f.core.store.inspect().activeHolds).toBe(2);
+        } finally { extra.hold.release(); }
         expect(await turn.invoke(request)).toMatchObject({ status: 'completed', admitted: true });
         expect(f.core.store.inspect().activeHolds).toBe(1);
     } finally { await f.dispose(); }
 });
 
 it.each([
-    ['nodes', Array(10_001).fill(null)],
-    ['wire bytes', '\u0000'.repeat(24_000)],
-    ['depth', Array.from({ length: 26 }).reduce<JsonValue>(value => ({ value }), null)],
-    ['routing input', undefined],
+    ['allocated bytes', () => 'x'.repeat(INVOCATION_INPUT_LIMITS.maxApproxBytes)],
+    ['unsafe depth', () => Array.from({ length: 164 }).reduce<JsonValue>(value => ({ value }), null)],
+    ['sparse array', () => Array(1_000_000_000)],
+    ['routing input', () => undefined],
 ])('refuses invalid or oversized %s input before authorization and keeps the ID unclaimed', async (kind, raw) => {
     const f = fixture();
     try {
@@ -270,7 +265,7 @@ it.each([
         const valid = f.request(snapshot, 'a', 'valid');
         const request = kind === 'routing input'
             ? { ...valid, input: { view_id: 'page' } }
-            : f.request(snapshot, 'a', raw);
+            : f.request(snapshot, 'a', raw());
         expect(await turn.invoke(request)).toMatchObject({ status: 'rejected', admitted: false });
         expect(f.authorized).toEqual([]);
         expect(f.entries).toEqual([]);
@@ -279,45 +274,33 @@ it.each([
     } finally { await f.dispose(); }
 });
 
-it('accepts the exact raw JSON node budget together with a required multiple View ID', async () => {
-    const f = fixture({ multiplicity: 'multiple' });
+it('accepts valid inputs beyond the retired raw limits with a required multiple View ID', async () => {
+    const f = fixture({ multiplicity: 'multiple', returnInput: false });
     try {
         const { snapshot, turn } = await f.adopt();
-        const input = Array(9_998).fill(null);
-        expect(await turn.invoke(f.request(snapshot, 'maximum', input))).toMatchObject({ status: 'completed', admitted: true });
+        const input = Array(12_000).fill(null);
+        expect(await turn.invoke(f.request(snapshot, 'large-array', input))).toMatchObject({ status: 'completed', admitted: true });
         expect(f.entries[0]?.value).toHaveLength(input.length);
-        expect(await turn.invoke(f.request(snapshot, 'over', [...input, null]))).toMatchObject({ status: 'rejected', admitted: false });
-        expect(f.entries).toHaveLength(1);
+        let nested: JsonValue = 'x'.repeat(144 * 1024);
+        for (let i = 0; i < 52; i++) nested = { nested };
+        expect(await turn.invoke(f.request(snapshot, 'deep', nested))).toMatchObject({ status: 'completed', admitted: true });
+        expect(f.entries[1]?.value).toEqual(nested);
     } finally { await f.dispose(); }
 });
 
-it('executes a published large tool ID within the full request budget and keeps the independent input limit', async () => {
+it('executes a large Tool ID and keeps its original fingerprint without retaining the raw request', async () => {
     const f = fixture({ toolName: 'x'.repeat(140 * 1024) });
     try {
         const { snapshot, turn } = await f.adopt();
-        const publication = f.projection.nextPublication();
-        if (!('draft' in publication)) throw Error(publication.failure.issue.message);
-        const frameBytes = utf8Size(JSON.stringify({ ...publication.draft, viewTypes: f.registry.viewTypes() }));
         const request = f.request(snapshot, 'large-tool');
-        const requestBytes = utf8Size(JSON.stringify(request));
-        expect(frameBytes).toBeLessThan(4 * 1024 * 1024);
-        expect(requestBytes).toBeGreaterThan(136 * 1024);
-        expect(requestBytes).toBeLessThan(TOOL_REQUEST_LIMITS.maxCanonicalBytes);
+        expect(utf8Size(JSON.stringify(request))).toBeGreaterThan(136 * 1024);
         const receipt = await turn.invoke(request);
-        expect(receipt, `Published frame ${frameBytes} bytes, request ${requestBytes} bytes`).toMatchObject({ status: 'completed', admitted: true });
+        expect(receipt).toMatchObject({ status: 'completed', admitted: true });
         expect(await turn.invoke(request)).toEqual(receipt);
         expect(await turn.invoke(f.request(snapshot, 'large-tool', 'different input')))
             .toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ID_CONFLICT' } });
-
-        const inputBytes = RAW_TOOL_ARGUMENT_LIMITS.maxCanonicalBytes;
-        const value = 'y'.repeat(inputBytes - utf8Size(JSON.stringify({ value: '' })));
-        expect(utf8Size(JSON.stringify({ value }))).toBe(inputBytes);
-        expect(await turn.invoke(f.request(snapshot, 'at-input-limit', value))).toMatchObject({ status: 'completed', admitted: true });
-        const oversized = f.request(snapshot, 'above-input-limit', value + 'y');
-        expect(utf8Size(JSON.stringify(oversized))).toBeLessThan(TOOL_REQUEST_LIMITS.maxCanonicalBytes);
-        expect(await turn.invoke(oversized)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_INVALID' } });
-        expect(f.entries).toHaveLength(2);
-        expect(f.authorized.map(({ invocationId }) => invocationId)).toEqual(['large-tool', 'at-input-limit']);
+        expect(f.entries).toHaveLength(1);
+        expect(f.authorized.map(({ invocationId }) => invocationId)).toEqual(['large-tool']);
     } finally { await f.dispose(); }
 });
 
@@ -410,15 +393,16 @@ it('rechecks receipt expiry after an asynchronous read policy allows it', async 
 });
 
 it('reports an inaccessible result when the completion clock fails and preserves deduplication', async () => {
-    const f = fixture(), gate = deferred();
+    const f = fixture(), gate = deferred(), entered = deferred();
     try {
         const { snapshot, turn } = await f.adopt();
-        f.controls.resolve = original => ({ async execute(context) {
+        f.controls.resolve = original => ({ async execute(context, originalContext) {
+            entered.resolve();
             await gate.promise;
-            return original.execute(context);
+            return original.execute(context, originalContext);
         } });
         const running = turn.invoke(f.request(snapshot));
-        await new Promise<void>(done => setImmediate(done));
+        await entered.promise;
         expect(f.interaction.inspect().activeInvocations).toBe(1);
         f.failClock(true);
         gate.resolve();

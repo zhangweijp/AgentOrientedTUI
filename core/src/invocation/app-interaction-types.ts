@@ -96,7 +96,7 @@ export type ReceiptMetadata = ReceiptLocator & Readonly<{ snapshotId: string; op
 export type ExecutionFact = ViewToolInvocationTerminal;
 export interface ExecutionBinding {
     /** Settle only when the backend confirms the work has actually ended. Report earlier transport loss separately. */
-    execute(context: InvocationContext): ExecutionFact | Promise<ExecutionFact>;
+    execute(context: InvocationContext, originalViewContext?: JsonObject): ExecutionFact | Promise<ExecutionFact>;
 }
 export interface ExecutionResolver {
     /** Resolve the original callable in this publication. The producer tests the original opening at handler entry. */

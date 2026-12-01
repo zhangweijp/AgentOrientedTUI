@@ -3,7 +3,7 @@ import { APP_LIFECYCLE_PROTOCOL } from './app-lifecycle.interface.js';
 
 import type { RuntimeContext } from './app-instance.interface.js';
 
-export const VIEW_TYPE_TOOL_PROTOCOL = 'view-type-tools-v10' as const;
+export const VIEW_TYPE_TOOL_PROTOCOL = 'view-type-tools-v11' as const;
 
 /** Static App definition loaded from the manifest entry. */
 export interface TUIAppFactory {

@@ -31,18 +31,17 @@ it.each(['normal', 'sync-throw', 'async-reject', 'async-held'] as const)(
                 const owner = {};
                 app.appLifecycle.register({ close: cleanup });
                 app.defineViewTypes([{
-                    name: 'Detail', multiplicity: 'single', id: 'detail', tools: [{
+                    name: 'Detail', multiplicity: 'single', id: 'detail', contextual: false, tools: [{
                         name: 'held', description: 'Held', inputSchema: { type: 'object', properties: {} },
-                    }],
-                }]);
-                expect(app.publishFrame(() => ({ views: [{
-                    owner, type: 'Detail', body: 'Detail', bindings: [{
-                        name: 'held', async execute() {
+                        async execute() {
                             handlerStarted.resolve();
                             await handlerGate.promise;
                             return { success: true, data: { value: 19 } };
                         },
-                    }], refs: [{
+                    }],
+                }]);
+                expect(app.publishFrame(() => ({ views: [{
+                    owner, type: 'Detail', body: 'Detail', refs: [{
                         id: 'value', scope: 'protected', valueSchema: { type: 'object' }, value: { value: 19 },
                     }],
                 }] })).ok).toBe(true);
@@ -50,34 +49,30 @@ it.each(['normal', 'sync-throw', 'async-reject', 'async-held'] as const)(
         });
         await kernel.onOpen();
         const owned = kernel['viewOwnedTools'];
-        const sampled = kernel.retainExecution();
-        const request = { kind: 'invoke', operation: 'tool', id: 'invoke', sampleId: 'sample',
-            viewId: 'detail', tool: { viewType: 'Detail', name: 'held' }, input: {} } as const;
-        expect(sampled.getView('detail')).toBeDefined();
-        const work = kernel.invoke(request, sampled, report);
+        const request = { kind: 'invoke', operation: 'tool', id: 'invoke', viewId: 'detail', viewInstanceId: 'm:1', viewType: 'Detail', tool: 'held', input: {} } as const;
+        expect(owned.getView('detail')).toBeDefined();
+        const work = kernel.invoke(request, report);
         await handlerStarted.promise;
-        sampled.release();
         const close = kernel.onClose();
         expect(kernel.onClose()).toBe(close);
-        expect(sampled.getView('detail')).toBeDefined();
+        expect(owned.getView('detail')).toBeDefined();
         expect(cleanup).not.toHaveBeenCalled();
 
         const afterStop = vi.fn();
-        await kernel.invoke(request, sampled, afterStop);
+        await kernel.invoke(request, afterStop);
         expect(afterStop).toHaveBeenCalledWith({ status: 'rejected', issue: expect.objectContaining({ code: 'TOOL_EXECUTION_UNAVAILABLE' }) });
 
         handlerGate.resolve();
         await work;
         expect(report).toHaveBeenCalledWith({ status: 'completed', result: { success: true, data: { value: 19 } } });
         await cleanupStarted.promise;
-        if (mode === 'async-held') expect(owned.inspect()).toMatchObject({ views: 1, bindings: 1 });
+        if (mode === 'async-held') expect(owned.inspect()).toMatchObject({ views: 1 });
         cleanupGate.resolve();
         if (mode === 'sync-throw' || mode === 'async-reject') {
             await expect(close).resolves.toMatchObject({ status: 'failed', issue: { code: 'APP_CLEANUP_FAILED' } });
         } else await expect(close).resolves.toEqual({ status: 'completed' });
-        expect(owned.inspect()).toEqual({ state: 'disposed', views: 0, bindings: 0, retainedBytes: 0 });
-        expect(sampled.getView('detail')).toBeUndefined();
-        expect(() => kernel.retainExecution()).toThrow(expect.objectContaining({ code: 'VIEW_REGISTRY_CLOSED' }));
+        expect(owned.inspect()).toEqual({ state: 'disposed', views: 0 });
+        expect(owned.getView('detail')).toBeUndefined();
         expect(context.publishFrame(() => ({ views: [] }))).toMatchObject({ ok: false, issue: { code: 'APP_STOPPED' } });
         expect(cleanup).toHaveBeenCalledTimes(1);
     });

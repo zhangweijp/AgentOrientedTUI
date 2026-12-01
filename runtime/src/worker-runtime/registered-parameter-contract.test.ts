@@ -4,7 +4,7 @@ import { createAppId, createDesktopId } from '../spi/core/id-factory.js';
 import type { AppExecutionRequest } from '../spi/runtime/execution-backend.js';
 import { AppKernel } from './app-kernel/AppKernel.js';
 
-it.each([false, true])('validates the shared schema and uses the original binding across updates (Ref=%s)', async typed => {
+it.each([false, true])('validates the shared schema and uses the original Context across updates (Ref=%s)', async typed => {
     let context!: RuntimeContext;
     let owner = {};
     const execute = vi.fn(() => ({ success: true as const }));
@@ -14,57 +14,59 @@ it.each([false, true])('validates the shared schema and uses the original bindin
         : { type: 'string' };
     const inputSchema = { type: 'object', properties: { file: property }, required: ['file'] };
     const publish = (enabled = true) => context.publishFrame(() => ({ views: [{
-        owner, type: 'Detail', body: 'Detail', refs: [], bindings: [{ name: 'read', enabled: () => enabled, execute }],
+        owner, type: 'Detail', body: 'Detail', refs: [], context: { enabled },
     }] }));
     const kernel = new AppKernel({
         appId: createAppId('example'), desktopId: createDesktopId('desktop'), instanceId: 'registered-parameters',
         toolsEnabled: true, requestAttention() {}, factory: { initialize(runtime) {
             context = runtime;
-            context.defineViewTypes([{ name: 'Detail', multiplicity: 'single', id: 'detail',
-                tools: [{ name: 'read', description: 'Read', inputSchema }] }]);
+            context.defineViewTypes([{ name: 'Detail', multiplicity: 'single', id: 'detail', contextual: true,
+                tools: [{ name: 'read', description: 'Read', inputSchema, enabled: value => value?.enabled === true, execute }] }]);
             expect(publish().ok).toBe(true);
         } },
     });
     try {
         await kernel.onOpen();
-        const original = kernel.retainExecution();
+        function opening() {
+            const publication = kernel.projection.nextPublication();
+            if (!('draft' in publication)) throw Error(publication.failure.issue.message);
+            return { viewInstanceId: publication.draft.views[0]!.viewInstanceId, context: publication.draft.viewContexts!.detail };
+        }
+        const original = opening();
         const input = { file: typed ? { path: 'a.txt' } : 'a.txt' };
         const request: Extract<AppExecutionRequest, { kind: 'invoke'; operation: 'tool' }> = {
-            kind: 'invoke', operation: 'tool', id: 'invoke', sampleId: 'sample', viewId: 'detail',
-            tool: { viewType: 'Detail', name: 'read' }, input,
+            kind: 'invoke', operation: 'tool', id: 'invoke', viewId: 'detail', viewType: 'Detail',
+            tool: 'read', input, ...original,
         };
         const results: ViewToolInvocationTerminal[] = [];
         const invoke = (sample = original, args = input) =>
-            kernel.invoke({ ...request, input: args }, sample, terminal => results.push(terminal));
+            kernel.invoke({ ...request, ...sample, input: args }, terminal => results.push(terminal));
         function issue(code: string) {
             expect(results.at(-1)).toMatchObject({ status: 'rejected', issue: { code } });
         }
 
-        await kernel.invoke({ ...request, input: { file: 1 } }, original, result => results.push(result));
+        await kernel.invoke({ ...request, input: { file: 1 } }, result => results.push(result));
         issue('E_INVALID_ARGS');
         expect(execute).not.toHaveBeenCalled();
         await invoke();
         expect(results.at(-1)).toEqual({ status: 'completed', result: { success: true } });
 
         expect(publish(false).ok).toBe(true);
-        const disabled = kernel.retainExecution();
-        expect(disabled.getView('detail')?.viewInstanceId).toBe(original.getView('detail')?.viewInstanceId);
-        await invoke(disabled);
-        issue('TOOL_UNAVAILABLE');
+        const disabled = opening();
+        expect(disabled.viewInstanceId).toBe(original.viewInstanceId);
+        const current = kernel.projection.nextPublication();
+        expect(current).toMatchObject({ draft: { views: [{ toolIds: [] }] } });
         await invoke();
         expect(results.at(-1)).toEqual({ status: 'completed', result: { success: true } });
 
         owner = {};
         expect(publish().ok).toBe(true);
-        const replacement = kernel.retainExecution();
-        expect(replacement.getView('detail')?.viewInstanceId).not.toBe(original.getView('detail')?.viewInstanceId);
+        const replacement = opening();
+        expect(replacement.viewInstanceId).not.toBe(original.viewInstanceId);
         await invoke();
         issue('VIEW_INSTANCE_REVOKED');
         await invoke(replacement);
         expect(results.at(-1)).toEqual({ status: 'completed', result: { success: true } });
         expect(execute).toHaveBeenCalledTimes(3);
-        original.release();
-        disabled.release();
-        replacement.release();
     } finally { await kernel.onClose(); }
 });

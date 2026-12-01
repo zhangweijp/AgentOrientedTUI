@@ -1,15 +1,14 @@
 import type { Issue } from '../errors.js';
-import { isSnapshotDataError, JsonCopyLimitError, SnapshotDataError, createWireJsonCopier } from '../snapshot/json.js';
-import { captureSnapshotPrepareIssue, DEFAULT_SNAPSHOT_LIMITS as limits, isSnapshotPrepareIssueCode, refKey } from '../snapshot/snapshot-support.js';
+import { isSnapshotDataError, JsonCopyLimitError, SnapshotDataError, createJsonCopier } from '../snapshot/json.js';
+import { captureSnapshotPrepareIssue, LOCAL_JSON_LIMITS, isSnapshotPrepareIssueCode, refKey } from '../snapshot/snapshot-support.js';
 import {
     SNAPSHOT_SCHEMA_VERSION,
     type JsonObject, type JsonValue, type MinimalViewType, type PreparedAppSnapshotDraft,
     type StoredRef, type RefScope, type SnapshotCommitter, type SnapshotDraftEnvelope,
     type ToolDescriptor, type ViewSnapshot,
 } from '../snapshot/types.js';
-import { capturePreparedSnapshot } from '../snapshot/validate-snapshot.js';
-import { ignoreNativePromiseRejection, prepareMountedFrame, ViewToolContractError, type AppFrameBinding, type createViewOwnedTools } from '../tool/view-owned-tools.js';
-import type { ToolResult } from '../tool/tool-result.js';
+import { capturePreparedSnapshot, validateCapturedSnapshot } from '../snapshot/validate-snapshot.js';
+import { ignoreNativePromiseRejection, prepareMountedFrame, ViewToolContractError, type createViewOwnedTools } from '../tool/view-owned-tools.js';
 
 export interface AppFrameRef {
     readonly id: string;
@@ -22,12 +21,8 @@ export interface AppFrameRef {
 
 /** Static instances carry only owner/type; ordinary instances supply a complete body. */
 export type AppFrameView = Readonly<{ owner: object; type: string }> & (
-    | Readonly<{ body?: never; name?: never; idPrefix?: never; bindings?: never; refs?: never; context?: never; onClose?: never }>
-    | Readonly<{ body: string; name?: string; idPrefix?: string; bindings: readonly AppFrameBinding[];
-        refs: readonly AppFrameRef[]; context?: JsonObject; onClose?: {
-            enabled?: AppFrameBinding['enabled'];
-            execute: (context?: JsonObject) => ToolResult | Promise<ToolResult>;
-        } }>
+    | Readonly<{ body?: never; name?: never; idPrefix?: never; refs?: never; context?: never }>
+    | Readonly<{ body: string; name?: string; idPrefix?: string; refs: readonly AppFrameRef[]; context?: JsonObject }>
 );
 export interface AppProjectionFrame {
     readonly views: readonly AppFrameView[];
@@ -54,12 +49,13 @@ export interface CompleteProjectionFrame {
     readonly tools: readonly ToolDescriptor[];
     readonly viewTypes?: readonly MinimalViewType[];
     readonly accept?: () => void;
-    readonly checkLocalData?: (draft: PreparedAppSnapshotDraft, declarations?: readonly MinimalViewType[]) => void;
+    readonly viewContexts?: Readonly<Record<string, JsonObject>>;
     readonly ids?: WeakMap<object, string>;
 }
 
 /** Core-only entry for installing a prepared frame. */
 export let commitPreparedFrame: (projection: SemanticProjectionCoordinator, build: () => CompleteProjectionFrame) => PublishResult;
+let commitLocalFrame: typeof commitPreparedFrame;
 
 type ProjectionToken = Readonly<{ epoch: number; ready: boolean }>;
 type Publication = { draft: PreparedAppSnapshotDraft } |
@@ -97,7 +93,7 @@ const closedError = () => Object.assign(new Error('Projection owner closed'), { 
 /** Stage live bindings with their View and Ref identities. Only a valid complete frame can install them. */
 export function commitAppFrame(projection: SemanticProjectionCoordinator, registry: ReturnType<typeof createViewOwnedTools>,
     build: () => AppProjectionFrame): PublishResult {
-    return commitPreparedFrame(projection, () => {
+    return commitLocalFrame(projection, () => {
         if (typeof build !== 'function' || Object.getPrototypeOf(build) === asyncFunction)
             throw new SnapshotDataError('SNAPSHOT_INVALID', '$.build', 'Projection builder must be synchronous');
         const frame = build();
@@ -109,25 +105,45 @@ export function commitAppFrame(projection: SemanticProjectionCoordinator, regist
             throw new SnapshotDataError('SNAPSHOT_INVALID', '$', 'Expected a complete View frame');
         }
         const views: readonly AppFrameView[] = field.value;
-        if (views.length > limits.maxNodes || Reflect.ownKeys(views).length !== views.length + 1)
+        if (Object.getPrototypeOf(views) !== Array.prototype ||
+            views.length > LOCAL_JSON_LIMITS.maxNodes || Reflect.ownKeys(views).length !== views.length + 1)
             throw new SnapshotDataError('SNAPSHOT_INVALID', '$.views', 'Expected a dense View array');
-        // Capture author data before any enabled callback; application-owned objects
-        // are never installed by reference. The registry separately captures Context.
-        const copy = createWireJsonCopier({ ...limits, maxCanonicalBytes: limits.maxSnapshotBytes });
+        // Capture all author values before the first enabled callback, under one allocation guard.
+        const copy = createJsonCopier(LOCAL_JSON_LIMITS);
         const data = Array.from({ length: views.length }, (_, index) => {
             const entry = Object.getOwnPropertyDescriptor(views, String(index));
             if (!entry?.enumerable || !('value' in entry) || !entry.value || typeof entry.value !== 'object' ||
                 ![Object.prototype, null].includes(Object.getPrototypeOf(entry.value)))
                 throw new SnapshotDataError('SNAPSHOT_INVALID', '$.views[' + index + ']', 'Expected a plain View record');
             const view: AppFrameView = Object.create(null);
+            const path = '$.views[' + index + ']';
+            const fields = new Map<string, unknown>();
             for (const key of Reflect.ownKeys(entry.value)) {
                 const field = Object.getOwnPropertyDescriptor(entry.value, key);
-                if (!field?.enumerable || !('value' in field))
-                    throw new SnapshotDataError('SNAPSHOT_INVALID', '$.views[' + index + ']', 'Expected own enumerable frame fields');
-                Object.defineProperty(view, key, field);
+                if (!field?.enumerable || !('value' in field) || typeof key !== 'string' ||
+                    !['owner', 'type', 'name', 'body', 'refs', 'context', 'idPrefix'].includes(key))
+                    throw new SnapshotDataError('SNAPSHOT_INVALID', path, 'Unexpected or non-data frame field');
+                fields.set(key, field.value);
+            }
+            for (const [key, field] of fields) {
+                let value = field;
+                if (key !== 'owner') {
+                    try { value = copy(value); }
+                    catch (error) {
+                        if (error instanceof SnapshotDataError)
+                            throw new SnapshotDataError(error instanceof JsonCopyLimitError && error.limit === 'bytes' ? 'SNAPSHOT_CAPACITY' : error.code,
+                                path + '.' + key + (key === 'context' ? '' : error.path.slice(1)), error.message);
+                        throw error;
+                    }
+                }
+                if (key === 'context' ? !value || typeof value !== 'object' || Array.isArray(value) :
+                    key !== 'owner' && key !== 'refs' && typeof value !== 'string')
+                    throw new SnapshotDataError('SNAPSHOT_INVALID', path + '.' + key,
+                        key === 'context' ? 'Expected a JSON object' : 'Expected a string');
+                Object.defineProperty(view, key, { enumerable: true, value });
             }
             const { owner, type, name, body, refs } = view;
-            const captured = Object.hasOwn(view, 'refs') ? copy(refs) : [];
+            const captured = Object.hasOwn(view, 'refs') ? refs : [];
             if (!Array.isArray(captured))
                 throw new SnapshotDataError('SNAPSHOT_INVALID', '$.views[' + index + '].refs', 'Expected Ref array');
             for (const [offset, ref] of captured.entries()) {
@@ -139,10 +155,16 @@ export function commitAppFrame(projection: SemanticProjectionCoordinator, regist
             }
             return { view, owner, type, name, body, refs: captured as readonly AppFrameRef[] };
         });
-        const plan = prepareMountedFrame(registry, data.map(entry => entry.view));
+        const plan = prepareMountedFrame(registry, data.map(entry => entry.view), copy.reserveNodes);
         const ids = new WeakMap<object, string>();
-        for (const [i, view] of data.entries()) ids.set(view.owner, plan.instances[i]!.viewId);
+        const contexts: Record<string, JsonObject> = Object.create(null);
+        for (const [i, view] of data.entries()) {
+            const { viewId, context } = plan.instances[i]!;
+            ids.set(view.owner, viewId);
+            if (context !== undefined) contexts[viewId] = context;
+        }
         return {
+            ...(Object.keys(contexts).length === 0 ? {} : { viewContexts: Object.freeze(contexts) }),
             ids,
             views: data.map(({ type, name, body }, index) => {
                 const { viewId: id, viewInstanceId, toolIds, canClose, staticText } = plan.instances[index]!;
@@ -165,7 +187,6 @@ export function commitAppFrame(projection: SemanticProjectionCoordinator, regist
                     throw error;
                 }
             },
-            checkLocalData: plan.checkLocalData,
         };
     });
 }
@@ -173,7 +194,8 @@ export function commitAppFrame(projection: SemanticProjectionCoordinator, regist
 /** Validate and accept one complete frame. Core owns the published snapshot. */
 export class SemanticProjectionCoordinator {
     static {
-        commitPreparedFrame = (projection, build) => projection.#commit(build);
+        commitPreparedFrame = (projection, build) => projection.#commit(build, false);
+        commitLocalFrame = (projection, build) => projection.#commit(build, true);
     }
 
     private epoch = 0;
@@ -203,7 +225,7 @@ export class SemanticProjectionCoordinator {
 
     private get stopped(): boolean { return this.closed || this.poisoned || this.source.isStopped?.() === true; }
 
-    #commit(build: () => CompleteProjectionFrame): PublishResult {
+    #commit(build: () => CompleteProjectionFrame, locallyCaptured: boolean): PublishResult {
         if (this.stopped) return stoppedPublication();
         if (this.committing) {
             this.commitIssue ??= { code: 'SNAPSHOT_INVALID', path: '$.build', message: 'Projection bindings cannot change during preparation' };
@@ -219,7 +241,7 @@ export class SemanticProjectionCoordinator {
                 throw new SnapshotDataError('SNAPSHOT_INVALID', '$.build', 'Projection builder must be synchronous');
             }
             if (this.commitIssue) return this.failureResult(this.commitIssue);
-            return this.#prepare(frame);
+            return this.#prepare(frame, locallyCaptured);
         } catch (error) {
             return this.failureResult(this.commitIssue ?? failureIssue(error), { error });
         } finally {
@@ -229,33 +251,37 @@ export class SemanticProjectionCoordinator {
         }
     }
 
-    #prepare({ views, refs, tools, viewTypes, accept, ids, checkLocalData }: CompleteProjectionFrame): PublishResult {
+    #prepare({ views, refs, tools, viewTypes, accept, ids, viewContexts }: CompleteProjectionFrame, locallyCaptured: boolean): PublishResult {
         const values: Record<string, StoredRef> = Object.create(null);
         for (const { id, value, viewId, viewInstanceId, refType, scope, itemType, valueSchema } of refs) {
             const key = refKey(viewId, viewInstanceId, id);
             if (Object.hasOwn(values, key)) throw new SnapshotDataError('SNAPSHOT_INVALID', '$.refs', 'Duplicate Ref in App frame');
             if (valueSchema === undefined) throw new SnapshotDataError('SNAPSHOT_INVALID', 'Ref ' + viewId + '.' + id + '.valueSchema', 'Declare a schema for every published Ref.');
-            values[key] = { id, ownerViewId: viewId, ownerViewInstanceId: viewInstanceId,
+            values[key] = Object.freeze({ id, ownerViewId: viewId, ownerViewInstanceId: viewInstanceId,
                 scope, ...(refType === undefined ? {} : { refType }), ...(itemType === undefined ? {} : { itemType }),
-                valueSchema, target: { kind: 'snapshot-value', payload: value } };
+                valueSchema, target: Object.freeze({ kind: 'snapshot-value', payload: value }) });
         }
         const definitions: Record<string, ToolDescriptor> = Object.create(null);
         for (const tool of tools) {
             if (Object.hasOwn(definitions, tool.id)) throw new Error('Duplicate Tool definition');
             definitions[tool.id] = tool;
         }
-        const checked = capturePreparedSnapshot({
+        const candidate = Object.freeze({
             schemaVersion: SNAPSHOT_SCHEMA_VERSION, ...this.source.identity(),
             sourceEpoch: this.epoch + 1, capturedAt: Date.now(),
-            views, refs: values, tools: definitions,
-        }, limits, () => this.#prepared?.tools, viewTypes ? { types: viewTypes, first: !this.#prepared } : undefined);
+            views: Object.freeze(views.map(view => Object.freeze(view))),
+            refs: Object.freeze(values), tools: Object.freeze(definitions),
+            ...(viewContexts === undefined ? {} : { viewContexts }),
+        });
+        const checked = locallyCaptured
+            ? validateCapturedSnapshot(candidate as unknown as JsonValue, viewTypes)
+            : capturePreparedSnapshot(candidate, undefined, () => this.#prepared?.tools, viewTypes);
         if (this.commitIssue) return this.failureResult(this.commitIssue);
         if (!checked.ok) return this.failureResult(checked.issue);
 
         const { draft } = checked;
         if (this.stopped) return stoppedPublication();
         if (this.commitIssue) return this.failureResult(this.commitIssue);
-        checkLocalData?.(draft, !this.#prepared ? viewTypes : undefined);
         const result = success(ids ?? new WeakMap());
         // From here only the Core-owned plan installs state; if that fails,
         // the inventory cannot be certified and this execution must fail closed.

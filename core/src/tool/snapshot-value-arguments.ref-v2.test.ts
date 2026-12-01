@@ -17,7 +17,7 @@ function fixture(declareName = true, requiredName = 'File') {
         views: [{ toolIds: [id], canClose: false, id: 'aa', viewInstanceId: 'm:1', type: 'File', name: 'File', body: 'File' }],
         refs: { [refKey('aa', 'm:1', 'id')]: { valueSchema: { type: 'object' }, scope: 'protected', id: 'id', ownerViewId: 'aa', ownerViewInstanceId: 'm:1',
             ...(declareName ? { refType: 'File' } : {}), target: { kind: 'snapshot-value' as const, payload: { label } } } },
-        tools: { [id]: { multiplicity: 'single', id, name: 'read', viewType: 'File',  description: 'Read', inputSchema: contract.schema } } }, core.store.inspect().currentSnapshots ? undefined : [{ name: 'File', multiplicity: 'single', id: 'aa', tools: [{ name: 'read', description: 'Read', inputSchema: contract.schema }] }]);
+        tools: { [id]: { multiplicity: 'single', id, name: 'read', viewType: 'File',  description: 'Read', inputSchema: contract.schema } } }, core.store.inspect().currentSnapshots ? undefined : [{ name: 'File', multiplicity: 'single', contextual: false, hasClose: false, id: 'aa', tools: [{ name: 'read', description: 'Read', inputSchema: contract.schema }] }]);
     const source = publish('A');
     if (source.status !== 'published') throw Error('fixture');
     const grant = { viewId: 'aa', viewInstanceId: 'm:1', refId: 'id' };

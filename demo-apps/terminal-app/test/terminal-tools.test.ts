@@ -10,33 +10,27 @@ import app from '../src/tui/TerminalApp.js';
 async function terminalApp() {
     const run = bindAuthor(producer, { appId: app.app_name, launchConfig: { projectPath: '/tmp' } });
     await app.initialize(run.context);
-    const retained: Array<() => void> = [];
     function capture() {
         const publication = run.projection.nextPublication();
         if (!('draft' in publication)) throw new Error(publication.failure.issue.message);
-        const { views, tools } = publication.draft;
-        const table = run.registry.retainExecution();
-        retained.push(table.release);
+        const { views, tools, viewContexts } = publication.draft;
         return {
             views,
             call(viewId: string, name: string, input: Readonly<Record<string, unknown>>) {
                 const view = views.find(view => view.id === viewId)!;
                 const tool = Object.values(tools).find(tool => tool.name === name)!;
-                return table.invokeTypeTool(tool, { viewId, viewInstanceId: view.viewInstanceId }, input);
+                return run.registry.invokeTypeTool(tool, { viewId, viewInstanceId: view.viewInstanceId }, input, viewContexts?.[viewId]);
             },
             close(viewId: string) {
                 const view = views.find(view => view.id === viewId)!;
-                return table.closeView(viewId, view.viewInstanceId);
+                return run.registry.closeView(view.type, { viewId, viewInstanceId: view.viewInstanceId }, viewContexts?.[viewId]);
             },
         };
     }
     function open(command: string) {
         return capture().call('term_console', 'new_terminal_and_send_command', { command });
     }
-    return { capture, open, async dispose() {
-        for (const release of retained) release();
-        await run.close();
-    } };
+    return { capture, open, dispose: run.close };
 }
 
 describe('Terminal View type tools', () => {
@@ -68,7 +62,7 @@ describe('Terminal View type tools', () => {
         } finally { await app.dispose(); }
     });
 
-    it('omits the command tool for a running session and still checks live status through a retained binding', async () => {
+    it('omits the command tool for a running session and still checks live status through its original Context', async () => {
         const app = await terminalApp();
         const dir = await mkdtemp(join(tmpdir(), 'aotui-terminal-close-'));
         const marker = join(dir, 'pid');

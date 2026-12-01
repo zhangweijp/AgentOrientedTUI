@@ -1,7 +1,6 @@
 import type { MessagePort } from 'node:worker_threads';
-import { checkWireJson, isInstanceName } from '@aotui/core';
-import { TOOL_REQUEST_LIMITS } from '@aotui/core/producer';
-import { exact, EXECUTION_MESSAGE_LIMITS, invocationObject, text } from '../../adapters/worker-message-capture.js';
+import { copyJson, isInstanceName, isViewTypeName } from '@aotui/core';
+import { exact, WORKER_MESSAGE_LIMITS, invocationObject, text } from '../../adapters/worker-message-capture.js';
 import type { AppExecutionLaunch, AppExecutionRequest, ExecutionReply, ExecutionUpdate } from '../runtime/execution-backend.js';
 import { WORKER_PROTOCOL } from './types.js';
 
@@ -22,10 +21,8 @@ const header = ['kind', 'id', 'appId', 'instanceId'];
 export function captureWorkerRequest(input: unknown): MainToWorkerMessage | undefined {
     try {
         if (!invocationObject(input)) return;
-        const kind = Object.getOwnPropertyDescriptor(input, 'kind')?.value;
-        // The MessagePort already detached the received data from its sender.
-        checkWireJson(input, kind === 'invoke' ? TOOL_REQUEST_LIMITS : EXECUTION_MESSAGE_LIMITS, true);
-        const message = input;
+        const message = copyJson(input, WORKER_MESSAGE_LIMITS);
+        if (!invocationObject(message)) return;
         if (!text(message.id) || !isInstanceName(message.appId) || !text(message.instanceId)) return;
         switch (message.kind) {
             case 'initialize':
@@ -35,22 +32,20 @@ export function captureWorkerRequest(input: unknown): MainToWorkerMessage | unde
                     (Object.hasOwn(message, 'config') && !invocationObject(message.config))) return;
                 break;
             case 'open':
+            case 'observe':
             case 'stop':
             case 'close':
-            case 'releaseSample':
                 if (!exact(message, header)) return;
                 break;
-            case 'observe':
-                if (!exact(message, [...header, 'retain']) || typeof message.retain !== 'boolean') return;
-                break;
             case 'invoke': {
-                if (!text(message.sampleId) || !isInstanceName(message.viewId)) return;
-                const invocation = [...header, 'sampleId', 'viewId', 'operation'];
+                if (!isInstanceName(message.viewId) || !text(message.viewInstanceId) || !isViewTypeName(message.viewType)) return;
+                const invocation = [...header, 'viewId', 'viewInstanceId', 'viewType', 'operation'];
+                const optional = ['context'];
+                if (Object.hasOwn(message, 'context') && !invocationObject(message.context)) return;
                 if (message.operation === 'tool') {
-                    if (!exact(message, [...invocation, 'tool', 'input']) || !invocationObject(message.input) ||
-                        !invocationObject(message.tool) || !exact(message.tool, ['viewType', 'name']) ||
-                        !text(message.tool.viewType) || !text(message.tool.name)) return;
-                } else if (message.operation !== 'closeView' || !exact(message, invocation)) return;
+                    if (!exact(message, [...invocation, 'tool', 'input'], optional) ||
+                        !text(message.tool) || !invocationObject(message.input)) return;
+                } else if (message.operation !== 'closeView' || !exact(message, invocation, optional)) return;
                 break;
             }
             default: return;

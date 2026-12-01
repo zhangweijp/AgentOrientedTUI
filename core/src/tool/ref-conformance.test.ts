@@ -127,7 +127,7 @@ const committed = core.committer.accept({
     })),
     refs: refsRecord,
     tools: {},
-}, fx.views.map(v => ({ name: v.type, id: v.id, multiplicity: 'single', tools: [] })));
+}, fx.views.map(v => ({ name: v.type, id: v.id, multiplicity: 'single', contextual: false, hasClose: false, tools: [] })));
 if (committed.status !== 'published') throw new Error('Snapshot fixture failed: ' + JSON.stringify(committed));
 const sources = new Map([[fx.appId, { snapshot: committed.snapshot, snapshotId: 'ref-vector-sample',
     refs: new Map(fx.visibleRefs.map(ref => [refSelectionKey(ref.viewId, ref.refId), ref])),

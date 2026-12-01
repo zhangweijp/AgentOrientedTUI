@@ -47,7 +47,7 @@ async function pageTools(kind: 'list' | 'detail', { activePlan, plans, detailPla
     const [view] = published.draft.views;
     return Object.fromEntries(Object.values(published.draft.tools).map(tool => [tool.name, {
         async execute(input: Readonly<Record<string, unknown>>) {
-            const receipt = await run.registry.invokeTypeTool(tool, { viewId: view.id, viewInstanceId: view.viewInstanceId }, input);
+            const receipt = await run.registry.invokeTypeTool(tool, { viewId: view.id, viewInstanceId: view.viewInstanceId }, input, published.draft.viewContexts?.[view.id]);
             if (receipt.status !== 'completed') throw new Error(JSON.stringify(receipt));
             return receipt.result;
         },

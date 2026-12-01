@@ -1,8 +1,7 @@
 import { MessageChannel, Worker } from 'node:worker_threads';
-import { checkWireJson } from '@aotui/core';
-import { TOOL_REQUEST_LIMITS } from '@aotui/core/producer';
+import { checkJsonLimits } from '@aotui/core';
 import {
-    captureExecutionReply, captureExecutionUpdate, EXECUTION_MESSAGE_LIMITS, invocationObject, readExecutionReply,
+    captureExecutionReply, captureExecutionUpdate, WORKER_MESSAGE_LIMITS, invocationObject, readExecutionReply,
 } from './worker-message-capture.js';
 import { WORKER_PROTOCOL, type MainToWorkerMessage, type WorkerBoot } from '../spi/worker-protocol/index.js';
 import type { AppExecutionBackend, AppExecutionIssue } from '../spi/runtime/execution-backend.js';
@@ -84,7 +83,7 @@ export const nodeWorkerBackend: AppExecutionBackend = {
                         protocol: WORKER_PROTOCOL, ...(config === undefined ? {} : { config }) }
                     : { ...request, ...identity } as MainToWorkerMessage;
                 try {
-                    checkWireJson(message, message.kind === 'invoke' ? TOOL_REQUEST_LIMITS : EXECUTION_MESSAGE_LIMITS);
+                    checkJsonLimits(message, WORKER_MESSAGE_LIMITS);
                 } catch (error) {
                     if (message.kind !== 'invoke') throw error;
                     emit({ kind: 'reply', id: request.id, ...identity, status: 'tool', terminal: {

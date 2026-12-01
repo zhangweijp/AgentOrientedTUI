@@ -1,5 +1,5 @@
 import { checkWireJson } from '../snapshot/json.js';
-import { RAW_TOOL_ARGUMENT_LIMITS, RESOLVED_TOOL_ARGUMENT_LIMITS } from '../snapshot/snapshot-support.js';
+import { REF_READ_ADDRESS_LIMITS, REF_READ_RESULT_LIMITS } from '../snapshot/snapshot-support.js';
 import type { StoredRef } from '../snapshot/types.js';
 import { parseRefAddress } from '../tool/ref-parameters.js';
 import { readRefPath, type RefAddress, type RefPath } from '../tool/ref-path.js';
@@ -56,14 +56,14 @@ function captureAddresses(input: readonly string[]) {
         if (!Array.isArray(input)) return invalidAddresses();
         const length: unknown = Object.getOwnPropertyDescriptor(input, 'length')?.value;
         if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 0) return invalidAddresses();
-        if (length >= RAW_TOOL_ARGUMENT_LIMITS.maxNodes) return rejected(capacity);
+        if (length >= REF_READ_ADDRESS_LIMITS.maxNodes) return rejected(capacity);
         for (index = 0; index < length; index++) {
             const descriptor = Object.getOwnPropertyDescriptor(input, String(index));
             if (!descriptor?.enumerable || !('value' in descriptor) || typeof descriptor.value !== 'string') return invalidAddresses(index);
             strings.push(descriptor.value);
         }
     } catch { return invalidAddresses(index); }
-    try { checkWireJson(strings, RAW_TOOL_ARGUMENT_LIMITS); }
+    try { checkWireJson(strings, REF_READ_ADDRESS_LIMITS); }
     catch { return rejected(capacity); }
     const requested: RefAddress[] = [];
     for (const [index, address] of strings.entries()) {
@@ -83,7 +83,7 @@ export function readTurnPublicRefs(sources: Sources, addresses?: readonly string
                 if (!original) return rejected(hidden);
                 if (original.scope !== 'public') continue;
                 // Every result row consumes at least one JSON node.
-                if (refs.length >= RESOLVED_TOOL_ARGUMENT_LIMITS.maxNodes) return rejected(capacity);
+                if (refs.length >= REF_READ_RESULT_LIMITS.maxNodes) return rejected(capacity);
                 refs.push(Object.freeze({ appId: source.snapshot.appId, viewId: grant.viewId, refId: grant.refId, path: root, value: original.target.payload }));
             }
         }
@@ -105,7 +105,7 @@ export function readTurnPublicRefs(sources: Sources, addresses?: readonly string
         }
     }
     const result = Object.freeze({ status: 'ready' as const, refs: Object.freeze(refs) });
-    try { checkWireJson(result, RESOLVED_TOOL_ARGUMENT_LIMITS); }
+    try { checkWireJson(result, REF_READ_RESULT_LIMITS); }
     catch { return rejected(capacity); }
     return result;
 }

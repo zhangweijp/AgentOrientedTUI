@@ -13,7 +13,7 @@ const policy: AppInteractionPolicy = {
 
 it('keeps Runtime receipt time monotonic when the wall clock moves backwards', async () => {
     const receiver = new SemanticSnapshotReceiver(appId, instanceId);
-    const declarations = [{ name: 'Page', id: 'page', multiplicity: 'single', tools: [
+    const declarations = [{ name: 'Page', id: 'page', multiplicity: 'single', contextual: false, hasClose: false, tools: [
         { name: 'read', description: 'Read', inputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false } },
     ] }];
     const published = receiver.accept({ sourceEpoch: 1,
@@ -26,11 +26,11 @@ it('keeps Runtime receipt time monotonic when the wall clock moves backwards', a
     const sample = async () => {
         const held = receiver.hold(published.snapshot.id);
         return held.status === 'acquired'
-            ? { status: 'sampled' as const, hold: held.hold, execution, release, retainExecution: () => () => {} }
+            ? { status: 'sampled' as const, hold: { ...held.hold, release() { held.hold.release(); release(); } }, execution }
             : held;
     };
-    const { interaction } = receiver.interaction(policy, sample, true);
-    expect(() => receiver.interaction(policy, sample, true)).toThrow('already owns an interaction source');
+    const { interaction } = receiver.interaction(policy, sample, true, () => {});
+    expect(() => receiver.interaction(policy, sample, true, () => {})).toThrow('already owns an interaction source');
     const coordinator = createTurnCoordinator();
     try {
         const observed = await coordinator.observe(interaction);

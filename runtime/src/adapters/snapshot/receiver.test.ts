@@ -1,15 +1,34 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createAppId } from '../../spi/core/id-factory.js';
 import { SemanticSnapshotReceiver } from './receiver.js';
 
 const appId = createAppId('app');
 const instanceId = 'instance';
-const declarations = [{ name: 'Page', id: 'page', multiplicity: 'single', tools: [] }];
+const declarations = [{ name: 'Page', id: 'page', multiplicity: 'single', contextual: false, hasClose: false, tools: [] }];
 function frame(sourceEpoch: number, body = '', viewInstanceId = 'm:1') {
     return { sourceEpoch, views: [{ id: 'page', type: 'Page', name: 'page', viewInstanceId, body, tools: [], canClose: false }], refs: [] };
 }
 
 describe('one Runtime receiver for complete frames', () => {
+    it('rejects a compact declaration before materializing its oversized escaped Tool ID', () => {
+        const receiver = new SemanticSnapshotReceiver(appId, instanceId);
+        const longName = 'tool' + '\0'.repeat(4_500_000);
+        const stringify = vi.spyOn(JSON, 'stringify');
+        try {
+            const tool = { name: longName, description: 'A compact name with escaped code units',
+                inputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false } };
+            const initial = frame(1);
+            const withTool = { ...initial, views: [{ ...initial.views[0], tools: [longName] }] };
+            const refused = receiver.accept(withTool, [{ ...declarations[0], tools: [tool] }]);
+            const materialized = stringify.mock.calls.some(([input]) => Array.isArray(input) && input[2] === longName);
+            expect(materialized).toBe(false);
+            expect(refused).toMatchObject({ status: 'rejected', issue: {
+                code: 'SNAPSHOT_CAPACITY', path: '$.frame.views[0].tools',
+            } });
+            expect(receiver.accept(frame(2), declarations)).toMatchObject({ status: 'published', snapshot: { revision: 1 } });
+        } finally { stringify.mockRestore(); receiver.dispose(); }
+    });
+
     it('seals valid open declarations and recognizes subsequent app commits', () => {
         const receiver = new SemanticSnapshotReceiver(appId, instanceId);
         expect(receiver.accept(frame(1))).toMatchObject({ status: 'rejected', issue: { path: '$.viewTypes' } });
@@ -77,22 +96,20 @@ describe('one Runtime receiver for complete frames', () => {
         receiver.dispose();
     });
 
-    it('enforces the same 8 MiB logical boundary when resampling and after source epoch digit changes', () => {
+    it('accepts large healthy data and keeps equal resampling stable across epoch digits', () => {
         const receiver = new SemanticSnapshotReceiver(appId, instanceId);
+        const body = 'x'.repeat(9 * 1024 * 1024);
         expect(receiver.accept(frame(1), declarations).status).toBe('published');
-        const { tools, ...view } = frame(1).views[0];
-        const overhead = Buffer.byteLength(JSON.stringify({
-            schemaVersion: 10, appId, instanceId, views: [{ ...view, toolIds: tools }], refs: {}, tools: {},
-        }));
-        const body = 'x'.repeat(8 * 1024 * 1024 - overhead);
-        expect(receiver.accept(frame(2, body.slice(1))).status).toBe('published');
-        expect(receiver.accept(frame(3, body)).status).toBe('published');
-        for (let count = 0; count < 10; count++)
-            expect(receiver.accept(frame(3, body)).status).toBe('unchanged');
-        expect(receiver.accept(frame(10, body)).status).toBe('unchanged');
-        expect(receiver.accept(frame(11, body + 'x'))).toMatchObject({
-            status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' },
-        });
-        receiver.dispose();
+        const first = receiver.accept(frame(2, body));
+        if (first.status !== 'published') throw Error(JSON.stringify(first));
+        try {
+            for (let count = 0; count < 3; count++) {
+                const repeated = receiver.accept(frame(2, body));
+                expect(repeated.status).toBe('unchanged');
+                if (repeated.status !== 'rejected') expect(repeated.snapshot).toBe(first.snapshot);
+            }
+            expect(receiver.accept(frame(10, body)).status).toBe('unchanged');
+            expect(receiver.accept(frame(11, body + 'x')).status).toBe('published');
+        } finally { receiver.dispose(); }
     });
 });

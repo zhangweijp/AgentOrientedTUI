@@ -4,7 +4,7 @@ import type { MinimalViewType, ViewToolInvocationTerminal } from '@aotui/core/pr
 export type ExecutionViewType = MinimalViewType;
 type Opening = Readonly<{ id: string; type: string; viewInstanceId: string }>;
 type ExecutionView = Opening | (Opening & Readonly<{
-    name: string; body: string; tools: readonly string[]; canClose: boolean;
+    name: string; body: string; tools: readonly string[]; canClose: boolean; context?: JsonObject;
 }>);
 type ExecutionRef = Readonly<{
     viewId: string; id: string; scope: RefScope;
@@ -32,13 +32,12 @@ export interface AppExecutionLaunch {
 }
 
 type InvokeOperation =
-    | Readonly<{ operation: 'tool'; tool: Readonly<{ viewType: string; name: string }>; input: JsonObject }>
+    | Readonly<{ operation: 'tool'; tool: string; input: JsonObject }>
     | Readonly<{ operation: 'closeView' }>;
 
 export type AppExecutionRequest = Readonly<{ id: string }> & (
-    | Readonly<{ kind: 'initialize' | 'open' | 'stop' | 'close' | 'releaseSample' }>
-    | Readonly<{ kind: 'observe'; retain: boolean }>
-    | (Readonly<{ kind: 'invoke'; sampleId: string; viewId: string }> & InvokeOperation)
+    | Readonly<{ kind: 'initialize' | 'open' | 'observe' | 'stop' | 'close' }>
+    | (Readonly<{ kind: 'invoke'; viewId: string; viewInstanceId: string; viewType: string; context?: JsonObject }> & InvokeOperation)
 );
 
 export type AppExecutionIssue = Issue;

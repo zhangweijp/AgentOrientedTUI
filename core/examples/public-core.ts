@@ -28,16 +28,15 @@ function localApp(appId: string, instanceId: string, types: readonly AppViewType
         },
         execution: { retain({ sourceEpoch }) {
             check(projection.healthy && projection.token().epoch === sourceEpoch,
-                'The sampled data and its execution table must belong to the same publication');
-            const table = pages.retainExecution();
+                'The sample must belong to the current committed source');
             const execution: ExecutionResolver = {
-                resolve: source => ({ execute({ effectiveInput }) {
+                resolve: source => ({ execute({ effectiveInput }, original) {
                     return source.kind === 'closeView'
-                        ? table.closeView(source.receiver.viewId, source.receiver.viewInstanceId)
-                        : table.invokeTypeTool(source.tool, source.receiver, effectiveInput);
+                        ? pages.closeView(source.viewType, source.receiver, original)
+                        : pages.invokeTypeTool(source.tool, source.receiver, effectiveInput, original);
                 } }),
             };
-            return { execution, retainExecution: table.retainExecution, release: table.release };
+            return { execution, retainExecution: () => () => {}, release() {} };
         } },
     });
     return {
@@ -62,29 +61,27 @@ function localApp(appId: string, instanceId: string, types: readonly AppViewType
 }
 
 const documentSchema = { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] };
-const source = localApp('library', 'library-run', [{ name: 'List', multiplicity: 'single', tools: [] }]);
-const editor = localApp('editor', 'editor-run', [{ name: 'Detail', multiplicity: 'single', tools: [{
+const changes: string[] = [];
+const source = localApp('library', 'library-run', [{ name: 'List', multiplicity: 'single', contextual: false, tools: [] }]);
+const editor = localApp('editor', 'editor-run', [{ name: 'Detail', multiplicity: 'single', contextual: true, tools: [{
     name: 'insert', description: 'Insert the selected document title into this draft.',
     inputSchema: { type: 'object', properties: { document: {
         'x-aotui-ref-kind': 'Document', 'x-aotui-ref-value': documentSchema,
     } }, required: ['document'] },
+    enabled: context => context?.enabled === true,
+    execute({ document }, context): ToolResult {
+        check(document && typeof document === 'object' && 'title' in document && typeof document.title === 'string',
+            'A document argument must satisfy the business schema');
+        check(typeof context?.file === 'string', 'Expected the original target file');
+        changes.push(context.file + ': ' + document.title);
+        return { success: true };
+    },
 }] }]);
 const desktop = createTurnCoordinator();
 const sourceOwner = {}, draftOwner = {};
-const changes: string[] = [];
 function showEditor(owner: object, file: string, enabled: boolean) {
     editor.publish(() => ({ views: [{
-        type: 'Detail', owner, body: file, context: { file }, refs: [],
-        bindings: [{
-            name: 'insert', enabled: () => enabled,
-            execute({ document }, context): ToolResult {
-                check(document && typeof document === 'object' && 'title' in document && typeof document.title === 'string',
-                    'A document argument must satisfy the business schema');
-                check(typeof context?.file === 'string', 'Expected the original target file');
-                changes.push(context.file + ': ' + document.title);
-                return { success: true };
-            },
-        }],
+        type: 'Detail', owner, body: file, context: { file, enabled }, refs: [],
     }] }));
 }
 function select(snapshot: AppSnapshot) {
@@ -94,7 +91,7 @@ function select(snapshot: AppSnapshot) {
 }
 
 function showLibrary(title: string) {
-    source.publish(() => ({ views: [{ type: 'List', owner: sourceOwner, body: '[' + title + '](doc)', bindings: [], refs: [{
+    source.publish(() => ({ views: [{ type: 'List', owner: sourceOwner, body: '[' + title + '](doc)', refs: [{
         id: 'doc', refType: 'Document', scope: 'public', valueSchema: documentSchema, value: { title },
     }] }] }));
 }
@@ -160,8 +157,7 @@ try {
 }
 export const coreFixtureFacts = {
     changes, leases: editor.core.store.inspect().activeHolds + source.core.store.inspect().activeHolds,
-    bindings: editor.pages.inspect().bindings + source.pages.inspect().bindings,
     activeInvocations: editor.interaction.inspect().activeInvocations,
 };
-check(coreFixtureFacts.leases === 0 && coreFixtureFacts.bindings === 0 && coreFixtureFacts.activeInvocations === 0,
+check(coreFixtureFacts.leases === 0 && coreFixtureFacts.activeInvocations === 0,
     'Execution and data holds must be released');

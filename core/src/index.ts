@@ -4,7 +4,7 @@ export type { AppLaunchConfig } from './app/app-config.interface.js';
 export type { AppID, DesktopID } from './app/identity.js';
 export { ViewMultiplicity, isInstanceName, isRefId, isViewTypeName } from './snapshot/types.js';
 export type { JsonObject, JsonValue, RefScope, ToolDescriptor, ViewSnapshot } from './snapshot/types.js';
-export { canonicalJson, checkWireJson, copyJson, copyWireJson, SnapshotDataError, utf8Size, type JsonCopyLimits } from './snapshot/json.js';
+export { canonicalJson, checkJsonLimits, checkWireJson, copyJson, copyWireJson, SnapshotDataError, utf8Size, type JsonCopyLimits } from './snapshot/json.js';
 export { compileToolParameters, compileValueSchema } from './tool/tool-parameters.js';
 export type { ParameterDiagnostic, ToolParameterCompileResult, ToolParameterContract, ToolParameterValidation } from './tool/tool-parameters.js';
 export { isToolResultData, type ToolError, type ToolResult } from './tool/tool-result.js';

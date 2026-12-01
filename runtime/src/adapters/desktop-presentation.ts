@@ -1,5 +1,5 @@
-import { copyWireJson, SnapshotDataError } from '@aotui/core';
-import { RAW_TOOL_ARGUMENT_LIMITS, parseRefAddress } from '@aotui/core/host';
+import { copyJson, SnapshotDataError } from '@aotui/core';
+import { INVOCATION_INPUT_LIMITS, parseRefAddress } from '@aotui/core/host';
 import type { AppID, AppSnapshot, Invocation, Issue, JsonObject, JsonValue, RefDescriptor, TurnSelection } from '@aotui/core';
 import type { AppDiscoveryInfo } from '../spi/runtime/kernel.interface.js';
 import { DESKTOP_TOOL_NAMES, projectNativeToolNames } from './public-tool-name.js';
@@ -258,7 +258,7 @@ export function routeNativeInvocation(tools: readonly NativeTool[], name: string
                 ? 'Choose the receiving page with its string view_id ($.view_id).' : 'This single-instance tool takes no view_id ($.view_id).', '$.view_id');
         delete fields.view_id;
         const { appId, toolId } = route;
-        const captured = copyWireJson(Object.defineProperties(Object.create(null), fields), RAW_TOOL_ARGUMENT_LIMITS) as JsonObject;
+        const captured = copyJson(Object.defineProperties(Object.create(null), fields), INVOCATION_INPUT_LIMITS) as JsonObject;
         return { status: 'ready', invocation: { kind: 'tool', appId, toolId, invocationId,
             ...(typeof viewId === 'string' ? { viewId } : {}), input: captured } };
     } catch (error) {
@@ -273,7 +273,7 @@ export function captureSystemInput(tool: Pick<NativeTool, 'inputSchema'>, input:
     const invalid = (path: string): { status: 'rejected'; issue: Issue } =>
         ({ status: 'rejected', issue: { code: 'INVALID_SYSTEM_INPUT', path, message: 'Input does not match the original system Tool schema.' } });
     let value: JsonValue;
-    try { value = copyWireJson(input, RAW_TOOL_ARGUMENT_LIMITS); } catch { return invalid('$'); }
+    try { value = copyJson(input, INVOCATION_INPUT_LIMITS); } catch { return invalid('$'); }
     if (value === null || typeof value !== 'object' || Array.isArray(value)) return invalid('$');
     const fields = value as JsonObject;
     const properties = tool.inputSchema.properties as Readonly<Record<string, Record<string, JsonValue>>>;

@@ -5,7 +5,7 @@ import type { JsonValue, ViewSnapshot } from '../snapshot/types.js';
 import { createViewOwnedTools } from '../tool/view-owned-tools.js';
 import { viewToolReceiver } from '../tool/source-binding.js';
 import { SnapshotDataError } from '../snapshot/json.js';
-import { DEFAULT_SNAPSHOT_LIMITS } from '../snapshot/snapshot-support.js';
+import { SNAPSHOT_RECEIVE_LIMITS } from '../snapshot/snapshot-support.js';
 
 const aa = { viewId: 'aa', viewInstanceId: 'm:1' };
 const bb = { viewId: 'bb', viewInstanceId: 'm:2' };
@@ -20,7 +20,7 @@ function fixture() {
     const identity = () => ({ appId: 'app', instanceId: 'run' });
     const c = new SemanticProjectionCoordinator({ identity });
     const core = createSnapshotCore(identity());
-    const declarations = [{ name: 'File', multiplicity: 'single', id: 'aa', tools: [] }, { name: 'Other', multiplicity: 'single', id: 'bb', tools: [] }] as const;
+    const declarations = [{ name: 'File', multiplicity: 'single', contextual: false, hasClose: true, id: 'aa', tools: [] }, { name: 'Other', multiplicity: 'single', contextual: false, hasClose: true, id: 'bb', tools: [] }] as const;
     const frame = (views = [view(), view(bb)], refs: CompleteProjectionFrame['refs'] = [], accept?: () => void) =>
         ({ views, tools: [], refs, viewTypes: declarations, ...(accept ? { accept } : {}) });
     return { c, frame, core, declarations, publish: () => c.publishTo(core.committer, core.store.inspect().currentSnapshots ? undefined : declarations) };
@@ -36,9 +36,9 @@ describe('shared complete projection frame', () => {
     it('omits absent issue paths when the App reuses a projection issue in a JSON result', () => {
         const { c } = fixture();
         const registry = createViewOwnedTools('app', 'run');
-        registry.defineViewTypes([{ name: 'File', multiplicity: 'single', tools: [] }]);
+        registry.defineViewTypes([{ name: 'File', multiplicity: 'single', contextual: false, tools: [] }]);
         const result = commitAppFrame(c, registry, () => ({
-            views: [{}, {}].map(owner => ({ owner, type: 'File', body: '', refs: [], bindings: [] })),
+            views: [{}, {}].map(owner => ({ owner, type: 'File', body: '', refs: [] })),
         }));
         if (result.ok) throw new Error('Expected the duplicate single View to be refused');
         expect(result.issue.code).toBe('SNAPSHOT_INVALID');
@@ -48,10 +48,10 @@ describe('shared complete projection frame', () => {
     it('reads the routing ID of the actual mounted owner even when names match', () => {
         const { c } = fixture();
         const registry = createViewOwnedTools('app', 'run');
-        registry.defineViewTypes([{ name: 'File', multiplicity: 'multiple', tools: [] }]);
+        registry.defineViewTypes([{ name: 'File', multiplicity: 'multiple', contextual: false, tools: [] }]);
         const a = {}, b = {}, unused = {};
         const commit = (owners: readonly object[]) => commitAppFrame(c, registry, () => ({
-            views: owners.map(owner => ({ owner, type: 'File', name: 'index.ts', body: '', refs: [], bindings: [] })),
+            views: owners.map(owner => ({ owner, type: 'File', name: 'index.ts', body: '', refs: [] })),
         }));
         expect(c.readViewId(a, registry)).toBeUndefined();
         expect(commit([a, b])).toMatchObject({ok:true});
@@ -110,15 +110,18 @@ describe('shared complete projection frame', () => {
         expect(currentPublishedEpoch(initial.snapshot)).toBeUndefined();
     });
 
-    it('installs live handlers only after their complete App frame passes validation', async () => {
+    it('installs openings only after the complete App frame passes validation', async () => {
         const { c, core } = fixture();
         const registry = createViewOwnedTools('app', 'run');
-        registry.defineViewTypes([{ name: "File", multiplicity: 'multiple', tools: [{ name: 'read', description: 'Read the current file', inputSchema: { type: 'object', properties: {}, additionalProperties: false } }] }]);
+        registry.defineViewTypes([{ name: 'File', multiplicity: 'multiple', contextual: true, tools: [{
+            name: 'read', description: 'Read the current file', inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+            execute: (_input, context) => ({ success: true, data: { file: context?.file ?? null } }),
+        }] }]);
         const publish = () => c.publishTo(core.committer, core.store.inspect().currentSnapshots ? undefined : registry.viewTypes());
         const owner = {};
         const commit = (mount: object, file: string, refs: readonly AppFrameRef[] = []) => commitAppFrame(c, registry, () => ({
             views: [{ idPrefix: 'editor', type: 'File', name: 'Editor', body: 'Editor',
-                owner: mount, refs, bindings: [{ name: 'read', enabled: () => true, execute: () => ({ success: true, data: { file } }) }] }],
+                owner: mount, refs, context: { file } }],
         }));
         try {
             expect(commit(owner, 'test.txt')).toMatchObject({ok:true});
@@ -127,7 +130,6 @@ describe('shared complete projection frame', () => {
             if (source.status !== 'ready') throw new Error('Expected a published editor');
             const tool = Object.values(source.snapshot.tools)[0]!;
             const receiver = viewToolReceiver(source.snapshot.views[0]!, tool.id)!;
-            const held = registry.retainExecution();
             const selected = { id: 'selected', value: 1, valueSchema: { type: 'number' }, scope: 'private' as const };
 
             // A replacement mount is valid in the registry. Its duplicate Ref fails in the coordinator.
@@ -137,7 +139,7 @@ describe('shared complete projection frame', () => {
             expect(publish().status).toBe('rejected');
             expect(registry.getView('editor_1')?.viewInstanceId).toBe(receiver.viewInstanceId);
             // Probe the registry directly to identify which handler it retained while the source is degraded.
-            expect(await registry.invokeTypeTool(tool, receiver, {})).toMatchObject({ result: { data: { file: 'test.txt' } } });
+            expect(await registry.invokeTypeTool(tool, receiver, {}, { file: 'test.txt' })).toMatchObject({ result: { data: { file: 'test.txt' } } });
 
             expect(commit(owner, 'notes.txt')).toMatchObject({ok:true});
             expect(publish().status).toBe('published');
@@ -145,9 +147,8 @@ describe('shared complete projection frame', () => {
             if (recovered.status !== 'ready') throw new Error('Expected the recovered editor');
             const recoveredReceiver = viewToolReceiver(recovered.snapshot.views[0]!, tool.id)!;
             expect(recoveredReceiver.viewInstanceId).toBe(receiver.viewInstanceId);
-            expect(await held.invokeTypeTool(tool, receiver, {})).toMatchObject({ result: { data: { file: 'test.txt' } } });
-            held.release();
-            expect(await registry.invokeTypeTool(tool, recoveredReceiver, {})).toMatchObject({ result: { data: { file: 'notes.txt' } } });
+            expect(await registry.invokeTypeTool(tool, receiver, {}, { file: 'test.txt' })).toMatchObject({ result: { data: { file: 'test.txt' } } });
+            expect(await registry.invokeTypeTool(tool, recoveredReceiver, {}, { file: 'notes.txt' })).toMatchObject({ result: { data: { file: 'notes.txt' } } });
         } finally {
             c.close();
             registry.dispose();
@@ -161,7 +162,7 @@ describe('shared complete projection frame', () => {
         const complete = (views: ViewSnapshot[]) => commitPreparedFrame(c, () => frame(views, [], accept));
         expect(complete([view()])).toMatchObject({ ok: true });
         expect(publish().status).toBe('published');
-        const failure = complete([view(), view(bb, 'b'.repeat(DEFAULT_SNAPSHOT_LIMITS.maxSnapshotBytes))]);
+        const failure = complete([view(), view(bb, 'b'.repeat(SNAPSHOT_RECEIVE_LIMITS.maxApproxBytes))]);
         expect(failure).toMatchObject({ ok: false });
         const diagnostic = c.failure;
         expect(diagnostic).toMatchObject({ code: 'SNAPSHOT_CAPACITY' });
@@ -190,7 +191,7 @@ describe('shared complete projection frame', () => {
         expect(publish().status).toBe('published');
         const first = replace ? { ...before, viewInstanceId: 'm:3' } : before;
         const accept = vi.fn();
-        expect(commitPreparedFrame(c, () => frame([first, view(bb, 'b'.repeat(DEFAULT_SNAPSHOT_LIMITS.maxSnapshotBytes))], [], accept)))
+        expect(commitPreparedFrame(c, () => frame([first, view(bb, 'b'.repeat(SNAPSHOT_RECEIVE_LIMITS.maxApproxBytes))], [], accept)))
             .toMatchObject({ ok:false });
         expect(accept).not.toHaveBeenCalled();
         expect(publish().status).toBe('rejected');
@@ -205,7 +206,7 @@ describe('shared complete projection frame', () => {
         const { c, frame } = fixture();
         if (hasBaseline) commitPreparedFrame(c, () => frame());
         const accept = vi.fn();
-        const half = DEFAULT_SNAPSHOT_LIMITS.maxSnapshotBytes / 2;
+        const half = SNAPSHOT_RECEIVE_LIMITS.maxApproxBytes / 2;
         const large = [view(aa, 'a'.repeat(half)), view(bb, 'b'.repeat(half))];
         expect(commitPreparedFrame(c, () => frame(large, [], accept)))
             .toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_CAPACITY' } });

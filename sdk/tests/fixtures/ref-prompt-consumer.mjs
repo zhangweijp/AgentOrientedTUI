@@ -48,7 +48,8 @@ function checkSchemaCapacity() {
     const viewType = declaration(refType, padding);
     const { inputSchema, description } = viewType.tools.read;
     const registry = createViewOwnedTools('capacity', 'capacity-1');
-    try { registry.defineViewTypes([{ name: viewType.name, multiplicity: viewType.multiplicity, tools: [{ name: 'read', inputSchema, description }] }]); }
+    try { registry.defineViewTypes([{ name: viewType.name, multiplicity: viewType.multiplicity, contextual: false,
+        tools: [{ name: 'read', inputSchema, description, execute: () => ({ success: true }) }] }]); }
     finally { registry.dispose(); }
     return inputSchema;
   };
@@ -79,7 +80,7 @@ try {
   await mkdir(broken, { recursive: true });
   await writeFile(new URL('index.mjs', broken), "export { broken as default } from '../full-out/ref-prompt-app.js';\n");
   await writeFile(new URL('aoapp.json', broken), JSON.stringify({
-    app_name: 'refs', version: '0.1.0', toolAuthoringProtocol: 'view-type-tools-v10',
+    app_name: 'refs', version: '0.1.0', toolAuthoringProtocol: 'view-type-tools-v11',
     appLifecycleSupport: 'app-lifecycle-v4', entry: { main: './index.mjs' },
   }));
   const brokenId = 'broken_refs';

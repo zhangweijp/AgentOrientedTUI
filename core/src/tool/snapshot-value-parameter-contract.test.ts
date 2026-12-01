@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { RESOLVED_TOOL_ARGUMENT_LIMITS } from '../snapshot/snapshot-support.js';
+import { EXECUTION_ALLOCATION_LIMITS } from '../snapshot/snapshot-support.js';
 import { compileToolParameters } from './tool-parameters.js';
 
 const ref = (kind = 'File', value: any = { type: 'object' }) => ({
@@ -74,10 +74,11 @@ describe('Ref parameters in the shared qualified compiler', () => {
         const a = compile(schema({ file: ref(), z: { type: 'string' } }));
         const b = compile(schema({ z: { type: 'string' }, file: ref() })); expect(a.schema).toEqual(b.schema);
     });
-    it('enforces the complete resolved argument node limit', () => {
-        const c = compile(schema({ file: ref() }, ['file'], true));
-        const resolvedItemsAtLimit = RESOLVED_TOOL_ARGUMENT_LIMITS.maxNodes - 3;
-        expect(c.validateResolvedInput({ file: {}, nodes: Array(resolvedItemsAtLimit).fill(null) }).ok).toBe(true);
-        expect(c.validateResolvedInput({ file: {}, nodes: Array(resolvedItemsAtLimit + 1).fill(null) }).ok).toBe(false);
+    it('accepts values above the retired resolved quotas and protects actual allocations', () => {
+        const contract = compile({ type: 'object', properties: { file: {} } });
+        expect(contract.validateResolvedInput({ file: Array(105_000).fill(null) })).toMatchObject({ ok: true });
+        expect(contract.validateResolvedInput({ file: 'x'.repeat(5 * 1024 * 1024) })).toMatchObject({ ok: true });
+        expect(contract.validateResolvedInput({ file: Array(EXECUTION_ALLOCATION_LIMITS.maxNodes + 1) }))
+            .toMatchObject({ ok: false, code: 'PARAMETER_INPUT_CAPACITY' });
     });
 });

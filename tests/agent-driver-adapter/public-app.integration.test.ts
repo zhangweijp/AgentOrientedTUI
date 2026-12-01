@@ -24,7 +24,7 @@ async function appManifest(folder: string, name: string, source: string) {
     await mkdir(folder, { recursive: true });
     await writeFile(join(folder, 'app.mjs'), source);
     await writeFile(join(folder, 'aoapp.json'), JSON.stringify({ app_name: name, version: '0.1.0',
-        toolAuthoringProtocol: 'view-type-tools-v10', appLifecycleSupport: 'app-lifecycle-v4', entry: { main: './app.mjs' } }));
+        toolAuthoringProtocol: 'view-type-tools-v11', appLifecycleSupport: 'app-lifecycle-v4', entry: { main: './app.mjs' } }));
 }
 
 const author = (name: string) => `
@@ -212,23 +212,41 @@ it('keeps an actual starting owner in the catalog and preserves the healthy peer
     }
 }, 15_000);
 
-it('uses compatible declarations produced by an actual second SDK copy in the hosted App', async () => {
+it.each(['shared', 'independent'] as const)('checks ViewType ownership through a %s installed SDK dependency', async mode => {
     const setup = await fixture();
     const runtime = setup.createRuntime();
     try {
         const indexed = join(setup.folder, 'node_modules', '@aotui');
         const source = consumer ? await realpath(join(consumer, 'node_modules', '@aotui', 'sdk')) : resolve('sdk');
-        const duplicate = join(indexed, 'sdk-copy');
-        await mkdir(duplicate, { recursive: true });
-        await cp(join(source, 'package.json'), join(duplicate, 'package.json'));
-        await cp(join(source, 'dist'), join(duplicate, 'dist'), { recursive: true });
-        if (!consumer) await symlink(resolve('core'), join(indexed, 'core'));
+        const library = join(setup.folder, 'node_modules', 'shared-view-fixture');
+        const sdkName = mode === 'independent' ? '@aotui/sdk-copy' : '@aotui/sdk';
+        await mkdir(library, { recursive: true });
+        if (mode === 'independent') {
+            const duplicate = join(indexed, 'sdk-copy');
+            await mkdir(duplicate, { recursive: true });
+            await cp(join(source, 'package.json'), join(duplicate, 'package.json'));
+            await cp(join(source, 'dist'), join(duplicate, 'dist'), { recursive: true });
+            if (!consumer) await symlink(resolve('core'), join(indexed, 'core'));
+        } else if (!consumer) {
+            await mkdir(indexed, { recursive: true });
+            await symlink(source, join(indexed, 'sdk'));
+        }
+        await writeFile(join(library, 'package.json'), JSON.stringify({
+            name: 'shared-view-fixture', type: 'module', exports: './index.mjs',
+            peerDependencies: { '@aotui/sdk': '*' },
+        }));
+        await writeFile(join(library, 'index.mjs'), `
+import { defineViewType } from ${JSON.stringify(sdkName)};
+export const Guideline = defineViewType({ name: 'Guide', staticText: '# Shared declaration' });
+`);
+        const sideEffect = join(setup.folder, 'registered');
         await appManifest(setup.folder, 'cross_sdk', `
+import { writeFileSync } from 'node:fs';
 import { createApp, createView } from ${JSON.stringify(sdk)};
-import { defineViewType } from '@aotui/sdk-copy';
-const Guideline = defineViewType({ name: 'Guide', staticText: '# Shared declaration' });
+import { Guideline } from 'shared-view-fixture';
 export default createApp({ app_name: 'cross_sdk', initialize(app) {
     app.defineViewTypes([Guideline]);
+    writeFileSync(${JSON.stringify(sideEffect)}, 'registered');
     const page = createView(Guideline);
     const first = app.publish(() => [page.frame()]);
     if (!first.ok) throw Error(first.issue.message);
@@ -237,8 +255,17 @@ export default createApp({ app_name: 'cross_sdk', initialize(app) {
         const desktop = await runtime.createDesktop();
         const { modulePath } = await setup.readAppManifest(setup.folder);
         desktop.registerApp({ installationId: 'copy', name: 'cross_sdk', modulePath });
-        const app = await desktop.openApp('copy');
-        expect(await app.preview()).toMatchObject({ status: 'previewed', views: [{ id: 'Guide', static: true, body: '# Shared declaration' }] });
+        if (mode === 'independent') {
+            await expect(desktop.openApp('copy')).rejects.toMatchObject({
+                cause: { code: 'VIEW_TYPE_INVALID', message: expect.stringContaining('same SDK instance') },
+                closeReport: { resourcesReleased: true },
+            });
+            await expect(readFile(sideEffect)).rejects.toHaveProperty('code', 'ENOENT');
+        } else {
+            const app = await desktop.openApp('copy');
+            expect(await readFile(sideEffect, 'utf8')).toBe('registered');
+            expect(await app.preview()).toMatchObject({ status: 'previewed', views: [{ id: 'Guide', static: true, body: '# Shared declaration' }] });
+        }
     } finally {
         expect(await runtime.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
         await rm(setup.folder, { recursive: true, force: true });

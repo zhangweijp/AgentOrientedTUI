@@ -112,7 +112,8 @@ async function start(root, id, options = {}) {
     x.desktop.output.subscribe(signal => {
         if (signal.reason === 'view_updated' || signal.reason === 'projection_recovered') x.updates++;
     });
-    x.desktop.registerApp({ installationId: id, name: 'system_ide', modulePath: entry, backend: 'fixture',
+    const modulePath = options.wrapEntry ? await options.wrapEntry(entry) : entry;
+    x.desktop.registerApp({ installationId: id, name: 'system_ide', modulePath, backend: 'fixture',
         config: { projectPath: root, ideSessionKey: options.sessionKey ?? id,
             ideHistoryPath: options.historyPath ?? path.join(working, 'history', id + '.json'),
             enableDiagnosticsRead: options.slices !== false, enableWorkspaceCreate: options.slices !== false, AOTUI_DATA_DIR: data },
@@ -168,7 +169,7 @@ async function invoke(x, name, args, { view = 'workspace', status = 'succeeded',
 async function close(x) {
     const report = await x.app.beginClose().completion;
     facts.cleanup.push({ id: x.id, report });
-    assert.equal(report.ok, true, JSON.stringify(report));
+    assert.equal(report.ok, true, JSON.stringify({ report, workerLogs: x.logs }));
     assert.deepEqual(report.appCleanup.map(cleanup => cleanup.status), ['completed']);
     assert.equal(report.resourcesReleased, true);
     assert.equal(x.worker.threadId, -1);

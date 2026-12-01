@@ -143,9 +143,9 @@ if (!host) {
     assert.deepEqual(forbiddenUrls, [], `Forbidden transitive files loaded for ${profile}: ${JSON.stringify(forbiddenUrls)}`);
   }
   if (profile === 'core') {
-    const { changes, activeInvocations, leases, bindings } = facts.load.core;
+    const { changes, activeInvocations, leases } = facts.load.core;
     assert.deepEqual(changes, ['first.md: Guide v1', 'second.md: Guide v2']);
-    assert.deepEqual([activeInvocations, leases, bindings], [0, 0, 0]);
+    assert.deepEqual([activeInvocations, leases], [0, 0]);
   } else {
     assert.equal(facts.load.definedViewType, true);
     assert.equal(facts.load.builtApp, true);
@@ -156,10 +156,11 @@ if (!host) {
       lib: ['ES2022', 'DOM'], types: [], declaration: true, emitDeclarationOnly: true, outDir: './canonical-out',
     }, ['canonical-declarations.ts']);
     const readme = await stageReadmeExample(sdkRoot, 'ts', 'readme-app.ts');
-    const refs = await stageReadmeExample(sdkRoot, 'ts', 'readme-refs.ts', 2);
+    const viewTypes = await stageReadmeExample(sdkRoot, 'ts', 'readme-view-types.ts', 2);
+    const refs = await stageReadmeExample(sdkRoot, 'ts', 'readme-refs.ts', 3);
     await compile(`${profile}-readme`, {
       lib: ['ES2022', 'DOM'], types: [], declaration: true, rootDir: './readme-src', outDir: './readme-out',
-    }, [readme, refs]);
+    }, [readme, viewTypes, refs]);
     const app = path.join(output, 'app');
     await fs.mkdir(app, { recursive: true });
     const names = ['author-plain.ts', 'files.ts', 'file-io.mjs', 'file-io.d.mts'];
@@ -177,7 +178,7 @@ if (!host) {
     facts.manifest = JSON.parse(await fs.readFile(path.join(app, 'aoapp.json'), 'utf8'));
     assert.equal(facts.manifest.app_name, 'delivered_files');
     assert.equal(facts.manifest.entry.main, metadata.main);
-    assert.equal(facts.manifest.toolAuthoringProtocol, 'view-type-tools-v10');
+    assert.equal(facts.manifest.toolAuthoringProtocol, 'view-type-tools-v11');
     assert.equal(facts.manifest.appLifecycleSupport, 'app-lifecycle-v4');
     const [archive] = JSON.parse(await checked(`${profile}-pack`, ['pack', '--json', '--ignore-scripts', '--pack-destination', output, app], 'npm'));
     const file = path.join(output, archive.filename);
@@ -250,7 +251,7 @@ if (!plain) {
   await fs.mkdir(app, { recursive: true });
   await fs.writeFile(path.join(app, 'index.mjs'), "import { workItemsApp } from '../core-out/work-items-plain.js';\nexport default workItemsApp('work_items');\n");
   await fs.writeFile(path.join(app, 'aoapp.json'), JSON.stringify({
-    app_name: 'work_items', version: '0.1.0', toolAuthoringProtocol: 'view-type-tools-v10',
+    app_name: 'work_items', version: '0.1.0', toolAuthoringProtocol: 'view-type-tools-v11',
     appLifecycleSupport: 'app-lifecycle-v4', entry: { main: './index.mjs' },
   }));
   const { receipt, workspace } = lastJson(await checked('source-host-execution', [path.join(output, 'source-host.mjs'), app]));
@@ -264,7 +265,7 @@ if (!plain) {
   await fs.mkdir(assemblyApp, { recursive: true });
   await fs.writeFile(path.join(assemblyApp, 'index.mjs'), "import { workItemsApp } from '../core-out/work-items-plain.js';\nexport default workItemsApp('work_items');\n");
   await fs.writeFile(path.join(assemblyApp, 'aoapp.json'), JSON.stringify({
-    app_name: 'work_items', version: '0.1.0', toolAuthoringProtocol: 'view-type-tools-v10',
+    app_name: 'work_items', version: '0.1.0', toolAuthoringProtocol: 'view-type-tools-v11',
     appLifecycleSupport: 'app-lifecycle-v4', entry: { main: './index.mjs' },
   }));
   const assembly = await checked('assembly-provider-execution', [

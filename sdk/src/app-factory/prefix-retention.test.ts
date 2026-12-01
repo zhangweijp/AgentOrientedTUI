@@ -10,7 +10,7 @@ it('uses one opening sequence and preserves sampled operations across a recovera
         name: 'File', multiplicity: 'multiple',
         tools: { edit: { description: 'Write', execute() {
             writes++;
-            if (failAfterWrite) writePublication = author.publish(() => [frame(stable), frame(overflow, 'x'.repeat(4096))]);
+            if (failAfterWrite) writePublication = author.publish(() => [frame(stable), frame(overflow, 'x'.repeat(96 * 1024 * 1024 + 1))]);
             return { success: true, data: { writes } };
         } } },
         onClose: { execute() { closes++; return { success: true }; } },
@@ -23,7 +23,7 @@ it('uses one opening sequence and preserves sampled operations across a recovera
             context: { payload },
         });
     }
-    const run = bindAuthor(producer, { instanceId: 'prefix-run', maxRetainedBytes: 2048 });
+    const run = bindAuthor(producer, { instanceId: 'prefix-run' });
     function draft() {
         const published = run.projection.nextPublication();
         if ('failure' in published) throw Error(published.failure.issue.message);
@@ -48,13 +48,12 @@ it('uses one opening sequence and preserves sampled operations across a recovera
         const before = draft(), view = before.views[0]!;
         const tool = before.tools[view.toolIds[0]!]!;
         const receiver = { viewId: view.id, viewInstanceId: view.viewInstanceId };
-        const retained = run.registry.retainExecution();
-        try {
-            const invoke = () => retained.invokeTypeTool(tool, receiver, {});
-            const close = () => retained.closeView(view.id, view.viewInstanceId);
+        {
+            const invoke = () => run.registry.invokeTypeTool(tool, receiver, {}, before.viewContexts?.[view.id]);
+            const close = () => run.registry.closeView(view.type, receiver, before.viewContexts?.[view.id]);
             failAfterWrite = true;
             expect(await invoke()).toMatchObject({ status: 'completed', result: { success: true, data: { writes: 1 } } });
-            expect(writePublication).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_CAPACITY' }, cause: { code: 'TOOL_CAPACITY' } });
+            expect(writePublication).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_CAPACITY' }, cause: { code: 'SNAPSHOT_CAPACITY' } });
             expect(run.projection.nextPublication()).toMatchObject({ failure: { issue: { code: 'SNAPSHOT_CAPACITY' } } });
             expect(run.projection.healthy).toBe(false);
             expect(author.readViewId(stable)).toBeUndefined();
@@ -76,6 +75,6 @@ it('uses one opening sequence and preserves sampled operations across a recovera
             expect(await invoke()).toMatchObject({ status: 'rejected', issue: { code: 'VIEW_INSTANCE_REVOKED' } });
             expect(await close()).toMatchObject({ status: 'rejected', issue: { code: 'VIEW_INSTANCE_REVOKED' } });
             expect([writes, closes]).toEqual([3, 1]);
-        } finally { retained.release(); }
+        }
     } finally { await run.close(); }
 });

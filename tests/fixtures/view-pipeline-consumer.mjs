@@ -25,25 +25,22 @@ async function lowLevelProjection() {
     registry.defineViewTypes([
         { name: 'Guide', id: 'guide', staticText: '\nRead the current file.\n' },
         { name: 'Note', id: 'note', staticText: 'Other static guidance.' },
-        { name: 'Status', id: 'status', multiplicity: 'single', tools: [] },
-        { name: 'FileDetail', multiplicity: 'multiple', tools: [] },
+        { name: 'Status', id: 'status', multiplicity: 'single', contextual: false, tools: [] },
+        { name: 'FileDetail', multiplicity: 'multiple', contextual: false, tools: [] },
     ]);
     const interaction = createAppInteraction(core.store, {
         ...identity, policy: {
             project: () => ({ refs: [{ viewId: 'file_a_4', refId: 'current' }], toolIds: [], closeViewIds: [] }),
             authorize: () => true, canReadReceipt: () => true,
         },
-        execution: { retain() {
-            const table = registry.retainExecution();
-            return { execution: { resolve: () => null }, retainExecution: table.retainExecution, release: table.release };
-        } },
+        execution: { retain: () => ({ execution: { resolve: () => null }, retainExecution: () => () => {}, release() {} }) },
     });
     const desktop = createTurnCoordinator();
     try {
         const prepared = commitAppFrame(projection, registry, () => ({ views: [
             { type: 'Guide', owner: {} }, { type: 'Note', owner: {} },
-            { type: 'Status', owner: {}, body: 'Open', bindings: [], refs: [] },
-            { type: 'FileDetail', owner: {}, idPrefix: 'file_a', body: expectedBody, bindings: [], refs: [{
+            { type: 'Status', owner: {}, body: 'Open', refs: [] },
+            { type: 'FileDetail', owner: {}, idPrefix: 'file_a', body: expectedBody, refs: [{
                 id: 'current', scope: 'protected', refType: 'File', valueSchema: fileSchema, value: { id: 'internal-file', text: raw },
             }] },
         ] }));

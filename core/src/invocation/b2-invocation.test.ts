@@ -23,13 +23,12 @@ function fixture(instanceId = 'run') {
     const core = createSnapshotCore({ ...identity, now: () => time });
     const tools = createViewOwnedTools(identity.appId, identity.instanceId);
     const projection = new SemanticProjectionCoordinator({ identity: () => identity });
-    tools.defineViewTypes([{ name: 'Detail', multiplicity: 'single', tools: [
-        { name: 'edit', description: 'Edit', inputSchema: { type: 'object', properties: { note: { type: 'string' } } } },
+    tools.defineViewTypes([{ name: 'Detail', multiplicity: 'single', contextual: false, onClose: { execute: () => ({ success: true }) }, tools: [
+        { name: 'edit', execute: () => ({ success: true }), description: 'Edit', inputSchema: { type: 'object', properties: { note: { type: 'string' } } } },
     ] }]);
     const owner = {};
     const first = commitAppFrame(projection, tools, () => ({ views: [{
-        type: 'Detail', owner, body: 'original', refs: [], bindings: [{ name: 'edit', execute: () => ({ success: true }) }],
-        onClose: { execute: () => ({ success: true }) },
+        type: 'Detail', owner, body: 'original', refs: [],
     }] }));
     if (!first.ok) throw Error(first.issue.message);
     const accepted = projection.publishTo(core.committer, tools.viewTypes());
@@ -53,8 +52,7 @@ function fixture(instanceId = 'run') {
         execution: {
             retain({ sourceEpoch }) {
                 if (sourceEpoch !== projection.token().epoch) throw Error('Wrong source epoch');
-                const held = tools.retainExecution();
-                return { ...held, execution: {
+                return { retainExecution: () => () => {}, release() {}, execution: {
                     resolve: () => ({ execute(context) { entered.push(context.invocationId); return controls.execute(context); } }),
                 } };
             },
@@ -146,13 +144,16 @@ it('returns no admission facts when read permission changes while a duplicate wa
 it.each([false, true])('rechecks asynchronous permission races with the same ID set to %s', async sameId => {
     const f = fixture(), entered = deferred(), actual = deferred<ExecutionFact>();
     const first = deferred<boolean>(), second = deferred<boolean>();
-    const gates = [first, second];
-    f.controls.authorize = () => gates.shift()!.promise;
+    const firstStarted = deferred(), secondStarted = deferred();
+    const gates = [{ gate: first, started: firstStarted }, { gate: second, started: secondStarted }];
+    f.controls.authorize = () => { const { gate, started } = gates.shift()!; started.resolve(); return gate.promise; };
     f.controls.execute = () => { entered.resolve(); return actual.promise; };
     try {
         const { turn, snapshot } = await f.observe();
         const a = turn.invoke(f.request(snapshot, 'a'));
+        await firstStarted.promise;
         const b = turn.invoke(f.request(snapshot, sameId ? 'a' : 'b'));
+        await secondStarted.promise;
         expect(f.interaction.inspect()).toMatchObject({ activeAuthorizations: 2, activeInvocations: 0, receiptEntries: 0 });
         first.resolve(true);
         await entered.promise;
@@ -169,11 +170,16 @@ it.each([false, true])('rechecks asynchronous permission races with the same ID 
 });
 
 it('ends cancelled admission without claiming the ID while the actual policy settles', async () => {
-    const f = fixture(), gate = deferred<boolean>(), abort = new AbortController();
-    f.controls.authorize = ({ invocationId }) => invocationId === 'a' ? gate.promise : true;
+    const f = fixture(), gate = deferred<boolean>(), abort = new AbortController(), authorizing = deferred();
+    f.controls.authorize = ({ invocationId }) => {
+        if (invocationId !== 'a') return true;
+        authorizing.resolve();
+        return gate.promise;
+    };
     try {
         const { turn, snapshot } = await f.observe();
         const pending = turn.invoke(f.request(snapshot, 'a'), { signal: abort.signal });
+        await authorizing.promise;
         abort.abort();
         expect(await pending).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_WAIT_ENDED' } });
         expect(f.interaction.inspect()).toMatchObject({ activeAuthorizations: 1, activeInvocations: 0, receiptEntries: 0 });
@@ -186,11 +192,12 @@ it('ends cancelled admission without claiming the ID while the actual policy set
 
 it.each([4, 5])('checks a 5 ms wait deadline before admitting authorization at %i ms', async elapsed => {
     vi.useFakeTimers();
-    const f = fixture(), gate = deferred<boolean>();
-    f.controls.authorize = () => gate.promise;
+    const f = fixture(), gate = deferred<boolean>(), authorizing = deferred();
+    f.controls.authorize = () => { authorizing.resolve(); return gate.promise; };
     try {
         const { turn, snapshot } = await f.observe();
         const work = turn.invoke(f.request(snapshot, 'a'), { timeoutMs: 5 });
+        await authorizing.promise;
         await vi.advanceTimersByTimeAsync(elapsed);
         gate.resolve(true);
         const result = await work;
@@ -211,13 +218,16 @@ it.each(['denies', 'throws'] as const)('reads the identical request already admi
         if (mode === 'throws') throw Error('private earlier authorization error');
         return value;
     });
+    const authorizing = deferred();
     const permissions = [first, Promise.resolve(true)];
-    f.controls.authorize = () => permissions.shift()!;
+    f.controls.authorize = () => { authorizing.resolve(); return permissions.shift()!; };
     f.controls.execute = () => { entered.resolve(); return actual.promise; };
     try {
         const { turn, snapshot } = await f.observe();
         const request = f.request(snapshot, 'same');
-        const a = turn.invoke(request), b = turn.invoke(request);
+        const a = turn.invoke(request);
+        await authorizing.promise;
+        const b = turn.invoke(request);
         await entered.promise;
         actual.resolve(success());
         const admitted = await b;
@@ -241,7 +251,10 @@ it('a timed-out wait does not cancel the operation, release its source, or free 
         await started.promise;
         await vi.advanceTimersByTimeAsync(5);
         expect(await work).toMatchObject({ status: 'pending', admitted: true, invocationId: 'a' });
+        const reading = deferred();
+        f.controls.read = () => { reading.resolve(); return true; };
         const duplicate = turn.invoke(request, { timeoutMs: 5 });
+        await reading.promise;
         await vi.advanceTimersByTimeAsync(5);
         expect(await duplicate).toEqual(await work);
         expect(f.entered).toEqual(['a']);
@@ -350,9 +363,11 @@ it.each(['readReceipt', 'invoke'] as const)('keeps a timed-out receipt permissio
         const { turn, snapshot } = await f.observe();
         const request = f.request(snapshot, 'a');
         expect(await turn.invoke(request)).toMatchObject(completed);
-        f.controls.read = () => gate.promise;
+        const reading = deferred();
+        f.controls.read = () => { reading.resolve(); return gate.promise; };
         const wait = { timeoutMs: 5 };
         const waiting = method === 'readReceipt' ? f.interaction.readReceipt('a', wait) : turn.invoke(request, wait);
+        await reading.promise;
         await vi.advanceTimersByTimeAsync(5);
         expect(await waiting).toEqual(unavailable);
         expect(f.control.readStats()).toMatchObject({ activeReads: 1, activeInvocations: 0, receiptContents: 1 });
@@ -395,7 +410,7 @@ it('actual large receipts only evict oldest retired bodies and never block new w
     const f = fixture();
     try {
         const { turn, snapshot } = await f.observe();
-        f.controls.execute = ({ invocationId }) => success(invocationId.padEnd(500 * 1024, 'x'));
+        f.controls.execute = ({ invocationId }) => success(invocationId.padEnd(320 * 1024, 'x'));
         for (let index = 0; index < 36; index++) {
             expect((await turn.invoke(f.request(snapshot, 'large-' + index))).status).toBe('completed');
         }
@@ -407,5 +422,149 @@ it('actual large receipts only evict oldest retired bodies and never block new w
         expect(f.interaction.inspect().retiredReceiptBytes).toBeLessThanOrEqual(16 * 1024 * 1024);
         expect((await next.turn.invoke(f.request(next.snapshot, 'new'))).status).toBe('completed');
         expect(f.entered).toHaveLength(37);
+    } finally { await f.dispose(); }
+});
+
+it('returns the new actual result when history is full and preserves its live fingerprint', async () => {
+    const f = fixture();
+    try {
+        const { turn, snapshot } = await f.observe();
+        const data = 'x'.repeat(500 * 1024);
+        f.controls.execute = () => success(data);
+        for (let index = 0; index < 36; ++index) {
+            expect((await turn.invoke(f.request(snapshot, 'pressure-' + index))).status).toBe('completed');
+        }
+        expect(f.interaction.inspect().receiptEntries).toBe(36);
+        expect(f.interaction.inspect().receiptContents).toBeLessThan(36);
+        expect(await f.interaction.readReceipt('pressure-35')).toEqual(unavailable);
+        const request = f.request(snapshot, 'pressure-35');
+        expect(await turn.invoke(request)).toMatchObject({ status: 'unavailable', admitted: true });
+        expect(await turn.invoke({ ...request, input: { note: 'different' } })).toMatchObject({
+            status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ID_CONFLICT' },
+        });
+        expect(f.entered).toHaveLength(36);
+    } finally { await f.dispose(); }
+});
+
+
+it('deduplicates canonical key order using SHA-256 without reauthorizing or reexecuting', async () => {
+    const f = fixture();
+    const digest = vi.spyOn(globalThis.crypto.subtle, 'digest');
+    try {
+        const { turn, snapshot } = await f.observe();
+        const request = { ...f.request(snapshot, 'canonical'), input: { note: 'same' } };
+        const first = await turn.invoke(request);
+        const reordered = Object.fromEntries(Object.entries(request).reverse()) as Invocation;
+        expect(await turn.invoke(reordered)).toEqual(first);
+        expect(await turn.invoke({ ...request, input: { note: 'changed' } })).toMatchObject({
+            status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ID_CONFLICT' },
+        });
+        expect(f.entered).toEqual(['canonical']);
+        expect(f.authorized).toEqual(['canonical']);
+        expect(digest).toHaveBeenCalledTimes(3);
+        expect(digest.mock.calls.every(([algorithm]) => algorithm === 'SHA-256')).toBe(true);
+    } finally { digest.mockRestore(); await f.dispose(); }
+});
+
+it('cancels the fingerprint wait without admitting a call or pretending native work has ended', async () => {
+    const f = fixture(), gate = deferred<ArrayBuffer>(), abort = new AbortController();
+    const digest = vi.spyOn(globalThis.crypto.subtle, 'digest').mockReturnValueOnce(gate.promise);
+    try {
+        const { turn, snapshot } = await f.observe();
+        const work = turn.invoke(f.request(snapshot, 'hashing'), { signal: abort.signal });
+        expect(digest).toHaveBeenCalledOnce();
+        abort.abort();
+        expect(await work).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_WAIT_ENDED' } });
+        expect(f.authorized).toEqual([]);
+        expect(f.entered).toEqual([]);
+        expect(f.interaction.inspect().receiptEntries).toBe(0);
+        f.interaction.close();
+        const closed = vi.fn();
+        void f.interaction.whenClosed().then(closed);
+        await Promise.resolve();
+        expect(closed).not.toHaveBeenCalled();
+        gate.resolve(new ArrayBuffer(32));
+        await f.interaction.whenClosed();
+        expect(closed).toHaveBeenCalledOnce();
+    } finally { gate.resolve(new ArrayBuffer(32)); digest.mockRestore(); await f.dispose(); }
+});
+
+it('does not authorize or dispatch a late fingerprint from a retired Turn', async () => {
+    const f = fixture(), gate = deferred<ArrayBuffer>();
+    const digest = vi.spyOn(globalThis.crypto.subtle, 'digest').mockReturnValueOnce(gate.promise);
+    try {
+        const { turn, snapshot } = await f.observe();
+        const work = turn.invoke(f.request(snapshot, 'old'));
+        expect(digest).toHaveBeenCalledOnce();
+        const next = await f.observe();
+        gate.resolve(new ArrayBuffer(32));
+        expect(await work).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'TURN_NOT_ACTIVE' } });
+        expect(f.authorized).toEqual([]);
+        expect(f.entered).toEqual([]);
+        expect(await next.turn.invoke(f.request(next.snapshot, 'new'))).toMatchObject(completed);
+        expect(f.entered).toEqual(['new']);
+    } finally { gate.resolve(new ArrayBuffer(32)); digest.mockRestore(); await f.dispose(); }
+});
+
+it('bounds outstanding non-cooperative authorization after each caller has stopped waiting', async () => {
+    const f = fixture(), releasePolicy = deferred<boolean>();
+    try {
+        const { turn, snapshot } = await f.observe();
+        let pending = 0;
+        for (let index = 0; index < 130; ++index) {
+            const entered = deferred<void>();
+            const caller = new AbortController();
+            f.controls.authorize = () => { entered.resolve(); return releasePolicy.promise; };
+            const result = turn.invoke(f.request(snapshot, 'pending-policy-' + index), { signal: caller.signal });
+            const first = await Promise.race([result, entered.promise.then(() => 'entered' as const)]);
+            if (first !== 'entered') {
+                expect(first).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_CAPACITY' } });
+                break;
+            }
+            pending++;
+            caller.abort();
+            expect(await result).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_WAIT_ENDED' } });
+        }
+        expect(pending).toBeGreaterThan(100);
+        expect(pending).toBeLessThan(130);
+        expect(f.interaction.inspect()).toMatchObject({ activeAuthorizations: pending, receiptEntries: 0 });
+        expect(f.entered).toEqual([]);
+        f.interaction.close();
+        const closed = vi.fn();
+        void f.interaction.whenClosed().then(closed);
+        await Promise.resolve();
+        expect(closed).not.toHaveBeenCalled();
+        releasePolicy.resolve(true);
+        await f.interaction.whenClosed();
+        expect(closed).toHaveBeenCalledOnce();
+        expect(f.interaction.inspect().activeAuthorizations).toBe(0);
+        expect(f.entered).toEqual([]);
+    } finally { releasePolicy.resolve(true); await f.dispose(); }
+});
+
+it('bounds live dedup records by actual identifier storage without evicting accepted fingerprints', async () => {
+    const f = fixture();
+    try {
+        const { turn, snapshot } = await f.observe();
+        const payload = 'locator'.repeat(73_000);
+        const accepted: string[] = [];
+        for (let index = 0; index < 10; ++index) {
+            const id = payload + index;
+            const result = await turn.invoke(f.request(snapshot, id));
+            if (result.status === 'rejected') {
+                expect(result).toMatchObject({ admitted: false, issue: { code: 'INVOCATION_CAPACITY' } });
+                break;
+            }
+            expect(result).toMatchObject(completed);
+            accepted.push(id);
+        }
+        expect(accepted).toHaveLength(4);
+        expect(f.interaction.inspect().receiptEntries).toBe(accepted.length);
+        const original = f.request(snapshot, accepted[0]!);
+        expect(await turn.invoke(original)).toMatchObject(completed);
+        expect(await turn.invoke({ ...original, input: { note: 'different' } })).toMatchObject({
+            status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ID_CONFLICT' },
+        });
+        expect(f.entered.map(id => id.at(-1))).toEqual(['0', '1', '2', '3']);
     } finally { await f.dispose(); }
 });

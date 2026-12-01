@@ -78,7 +78,7 @@ def fixture_app(consumer, source):
         copyfile(source / "aoapp.json", package / "aoapp.json")
     else:
         copyfile(source, package / "app.mjs")
-        manifest = {"app_name": "contract", "version": "0.1.0", "toolAuthoringProtocol": "view-type-tools-v10",
+        manifest = {"app_name": "contract", "version": "0.1.0", "toolAuthoringProtocol": "view-type-tools-v11",
                     "appLifecycleSupport": "app-lifecycle-v4", "entry": {"main": "./app.mjs"}}
         (package / "aoapp.json").write_text(json.dumps(manifest), encoding="utf-8")
     return temporary, package
@@ -254,6 +254,7 @@ def verify_command(example, executable, examples):
             (folder / name).write_text(text)
         for key, expression, code, path in (("major-1", "major=1", "PROTOCOL_UNSUPPORTED", "$.major"),
                                              ("major-2", "major=2", "PROTOCOL_UNSUPPORTED", "$.major"),
+                                             ("major-3", "major=3", "PROTOCOL_UNSUPPORTED", "$.major"),
                                              ("missing-capability", "requires=('fixture-extra',)", "CAPABILITY_REQUIRED", "$.requires")):
             wrapper = folder / (key + ".py")
             wrapper.write_text('import runpy, sys\nrunpy.run_path(sys.argv[1])["run"](' + expression + ')\n')

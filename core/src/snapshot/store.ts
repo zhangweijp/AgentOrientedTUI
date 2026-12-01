@@ -1,25 +1,44 @@
 import type { Issue } from '../errors.js';
 import { SNAPSHOT_SCHEMA_VERSION } from './types.js';
 import type {
-    StoredSnapshot, CommitResult, HoldResult, SnapshotCommitter, SnapshotCore,
+    JsonObject, JsonValue, StoredSnapshot, CommitResult, HoldResult, SnapshotCommitter, SnapshotCore,
     SnapshotHealth, SnapshotHold, SnapshotLookup, SnapshotRead,
     SnapshotStoreOptions, SnapshotStoreStats, AppIdentityRead, SnapshotDraftEnvelope, MinimalViewType,
 } from './types.js';
-import { diagnosticDigest, SnapshotDataError, utf8Size } from './json.js';
-import { captureSnapshotLimits, snapshotId } from './snapshot-support.js';
+import { diagnosticDigest, measureJson, SnapshotDataError, utf8Size } from './json.js';
+import { SNAPSHOT_RECEIVE_LIMITS, snapshotId } from './snapshot-support.js';
 import { captureSnapshotDraftEnvelope, captureViewTypes, validatePreparedSnapshot } from './validate-snapshot.js';
 
 interface SnapshotEntry {
     readonly snapshot: StoredSnapshot;
     canonical: string | undefined;
+    readonly canonicalBytes: number;
     readonly bytes: number;
     holds: number;
+    readonly viewContexts?: Readonly<Record<string, JsonObject>>;
 }
 const DEFAULT_HELD_SNAPSHOT_BYTES = 32 * 1024 * 1024;
 
 type LiveReader = (() => StoredSnapshot | undefined) & { epoch(): number | undefined; active(): boolean };
 type RejectionStatus = 'degraded' | 'retention-blocked';
 const liveReaders = new WeakMap<StoredSnapshot, WeakRef<LiveReader>>();
+
+const originalContexts = new WeakMap<StoredSnapshot, Readonly<Record<string, JsonObject>>>();
+
+export function originalViewContext(snapshot: StoredSnapshot, viewId: string): JsonObject | undefined {
+    return originalContexts.get(snapshot)?.[viewId];
+}
+
+function sameJson(left: JsonValue | undefined, right: JsonValue | undefined): boolean {
+    if (left === right) return true;
+    if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false;
+    if (Array.isArray(left) !== Array.isArray(right)) return false;
+    const a: JsonObject = left as JsonObject;
+    const b: JsonObject = right as JsonObject;
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length &&
+        keys.every(key => Object.hasOwn(b, key) && sameJson(a[key], b[key]));
+}
 
 /** Read the actual publisher without reentering a Host's store adapter. */
 export function currentPublishedSnapshot(source: StoredSnapshot): StoredSnapshot | undefined {
@@ -77,21 +96,26 @@ function nonEmpty(value: string, label: string): void {
  * The Producer supplies a complete frame. The Core publishes it in one synchronous commit.
  */
 export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore {
-    const limits = captureSnapshotLimits(options);
     const { appId, instanceId } = options;
     nonEmpty(appId, 'appId');
     nonEmpty(instanceId, 'instanceId');
     const now = options.now ?? Date.now;
-    const maxHeldSnapshotBytes = options.maxHeldSnapshotBytes ?? DEFAULT_HELD_SNAPSHOT_BYTES;
-    nonNegativeInteger(maxHeldSnapshotBytes, 'maxHeldSnapshotBytes');
+    function resourceLimit(key: 'maxHeldSnapshotBytes' | 'maxIdentityBytes' | 'maxCurrentBytes', fallback: number) {
+        const field = Object.getOwnPropertyDescriptor(options, key);
+        if (!field && !(key in options)) return fallback;
+        if (!field?.enumerable || !('value' in field)) throw new TypeError(key + ' must be an own data property');
+        if (field.value === undefined) return fallback;
+        nonNegativeInteger(field.value, key);
+        return field.value as number;
+    }
+    const maxHeldSnapshotBytes = resourceLimit('maxHeldSnapshotBytes', DEFAULT_HELD_SNAPSHOT_BYTES);
 
-    const ceilings = { maxIdentityBytes: 8 * 1024 * 1024, maxCurrentBytes: 32 * 1024 * 1024 };
+    const ceilings = { maxIdentityBytes: 8 * 1024 * 1024, maxCurrentBytes: 96 * 1024 * 1024 };
     const retention = {
-        maxIdentityBytes: options.maxIdentityBytes === undefined ? ceilings.maxIdentityBytes : options.maxIdentityBytes,
-        maxCurrentBytes: options.maxCurrentBytes === undefined ? ceilings.maxCurrentBytes : options.maxCurrentBytes,
+        maxIdentityBytes: resourceLimit('maxIdentityBytes', ceilings.maxIdentityBytes),
+        maxCurrentBytes: resourceLimit('maxCurrentBytes', 64 * 1024 * 1024),
     };
     for (const key of Object.keys(retention) as Array<keyof typeof retention>) {
-        nonNegativeInteger(retention[key], key);
         if (retention[key] > ceilings[key]) throw new RangeError(key + ' exceeds hard limit');
     }
     if (appId.length + instanceId.length > retention.maxIdentityBytes ||
@@ -100,6 +124,7 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
     let status: SnapshotHealth | RejectionStatus = 'unready';
     let current: SnapshotEntry | undefined;
     let sealedViewTypes: readonly MinimalViewType[] | undefined;
+    let sealedViewTypeBytes = 0;
     let activeHolds = 0;
     let heldBytes = 0;
     let lastIssue: Issue | undefined;
@@ -118,9 +143,13 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
         if (!Number.isFinite(value) || value < 0) throw new RangeError('Clock must provide finite non-negative milliseconds');
         return value;
     }
+    function discard(entry: SnapshotEntry): void {
+        originalContexts.delete(entry.snapshot);
+        entries.delete(entry.snapshot.id);
+    }
     function retire(entry: SnapshotEntry): void {
         entry.canonical = undefined;
-        if (entry.holds === 0) entries.delete(entry.snapshot.id);
+        if (entry.holds === 0) discard(entry);
     }
     function releaseHold(id: string): () => void {
         let released = false;
@@ -133,7 +162,7 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
             activeHolds--;
             if (entry.holds === 0) {
                 heldBytes -= entry.bytes;
-                if (entry !== current) entries.delete(id);
+                if (entry !== current) discard(entry);
             }
         };
     }
@@ -164,6 +193,7 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
             if (!identity || status === 'stopped') return;
             status = 'stopped';
             sealedViewTypes = undefined;
+            sealedViewTypeBytes = 0;
             lastIssue = undefined;
             const previous = current;
             current = undefined;
@@ -173,11 +203,12 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
             if (!identity) return;
             identity = undefined;
             sealedViewTypes = undefined;
+            sealedViewTypeBytes = 0;
             current = undefined;
             lastIssue = undefined;
             activeHolds = 0;
             heldBytes = 0;
-            entries.clear();
+            for (const entry of entries.values()) discard(entry);
         },
     });
 
@@ -210,14 +241,21 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
             const time = clock();
             let types = sealedViewTypes;
             const first = types === undefined;
+            let declarationBytes = sealedViewTypeBytes;
             let checked: ReturnType<typeof validatePreparedSnapshot>;
             try {
                 const duplicate = () => new SnapshotDataError('SNAPSHOT_INVALID', '$.viewTypes', 'ViewTypes already sealed');
                 if (!first && declarations !== undefined) throw duplicate();
-                types ??= captureViewTypes(declarations, { maxDepth: limits.maxDepth, maxNodes: limits.maxNodes, maxCanonicalBytes: limits.maxSnapshotBytes });
-                checked = validatePreparedSnapshot(input, limits, (appId, instanceId) =>
+                const limits = { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: Math.min(retention.maxCurrentBytes, SNAPSHOT_RECEIVE_LIMITS.maxApproxBytes) };
+                if (types === undefined) {
+                    types = captureViewTypes(declarations, limits);
+                    declarationBytes = measureJson(types, limits);
+                }
+                const frameBudget = retention.maxCurrentBytes - declarationBytes;
+                checked = validatePreparedSnapshot(input, { ...limits, maxApproxBytes: Math.min(limits.maxApproxBytes, frameBudget) },
+                    (appId, instanceId) =>
                     appId === source.appId && instanceId === source.instanceId ? current?.snapshot.tools : undefined,
-                    { types, first });
+                    types, frameBudget);
                 // Input capture can reenter. Check the actual owner after all caller data has been read.
                 if (first && sealedViewTypes !== undefined) throw duplicate();
             } catch (error) {
@@ -255,7 +293,9 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
                 markDegraded(source!, problem, nextStatus);
                 return Object.freeze({ status: 'rejected', issue: problem });
             }
-            const equal = current?.canonical === data.canonicalContent;
+            // Execution equivalence includes private data. Keep the public digest
+            // independent and compare owned Context directly without encoding it.
+            const equal = current?.canonical === data.canonicalContent && sameJson(current.viewContexts, draft.viewContexts);
             if (current && draft.sourceEpoch === acceptedEpoch && !equal) {
                 return rejectDraft(issue('SNAPSHOT_SOURCE_EPOCH_CONFLICT',
                     'Semantic data changed without advancing the source epoch', { appId: draft.appId }));
@@ -289,10 +329,7 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
             if (!Number.isSafeInteger(revision)) {
                 return rejectDraft(issue('SNAPSHOT_CAPACITY', 'Committed revision counter exhausted', { appId: draft.appId }));
             }
-            if (data.bytes > retention.maxCurrentBytes) {
-                return rejectDraft(issue('SNAPSHOT_CAPACITY', 'Current snapshot budget exceeded: maxCurrentBytes', { appId: draft.appId }));
-            }
-            if (heldBytes > maxHeldSnapshotBytes) {
+            if (heldBytes + activeHolds * 192 > maxHeldSnapshotBytes) {
                 // A later sample of the same commit can recheck the actual holds.
                 return rejectDraft(issue('SNAPSHOT_CAPACITY', 'Held snapshot budget prevents a safe commit', { appId: draft.appId }), 'retention-blocked');
             }
@@ -309,15 +346,18 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
                 contentDigest: diagnosticDigest(data.contentBytes),
             }) satisfies StoredSnapshot;
             const record: SnapshotEntry = {
-                snapshot, canonical: data.canonicalContent, bytes: data.bytes,
+                snapshot, canonical: data.canonicalContent, canonicalBytes: data.canonicalBytes, bytes: data.bytes,
                 holds: 0,
+                ...(draft.viewContexts === undefined ? {} : { viewContexts: draft.viewContexts }),
             };
             // The following mutation block has no await and publishes one pointer.
             if (current) retire(current);
             entries.set(snapshot.id, record);
             liveReaders.set(snapshot, liveReader);
+            if (draft.viewContexts !== undefined) originalContexts.set(snapshot, draft.viewContexts);
             current = record;
             sealedViewTypes = types;
+            sealedViewTypeBytes = declarationBytes;
             acceptWatermarks();
             lastIssue = undefined;
             status = 'ready';
@@ -355,6 +395,13 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
             const entry = entries.get(id);
             if (!entry) return Object.freeze({ status: 'rejected',
                 issue: issue('SNAPSHOT_UNAVAILABLE', 'Snapshot unavailable', { snapshotId: id }) });
+            // Each handle owns bookkeeping even when its frame storage is shared.
+            const handleBytes = 192;
+            const historicalCharge = entry === current || entry.holds > 0 ? 0 : entry.bytes;
+            const heldCurrentBytes = current && current.holds > 0 ? current.bytes : 0;
+            if (heldBytes - heldCurrentBytes + historicalCharge + (activeHolds + 1) * handleBytes > maxHeldSnapshotBytes)
+                return Object.freeze({ status: 'rejected',
+                    issue: issue('SNAPSHOT_CAPACITY', 'No Runtime capacity for another Snapshot hold', { snapshotId: id }) });
             if (entry.holds === 0) heldBytes += entry.bytes;
             entry.holds++;
             activeHolds++;
@@ -365,7 +412,7 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
             const heldCurrentBytes = current && current.holds > 0 ? current.bytes : 0;
             return Object.freeze({
                 state: identity ? 'active' : 'disposed',
-                currentBytes: current?.bytes ?? 0,
+                currentBytes: (current ? current.bytes + current.canonicalBytes : 0) + sealedViewTypeBytes,
                 diagnosticBytes: lastIssue ? utf8Size(lastIssue.code) + utf8Size(lastIssue.message) + utf8Size(lastIssue.path ?? '') : 0,
                 currentSnapshots: current ? 1 : 0,
                 heldSnapshots: entries.size - (current ? 1 : 0),

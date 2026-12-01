@@ -369,8 +369,7 @@ describe('TypeScript App factory', () => {
                 } }).initialize(run.context);
                 const old = draftOf(run);
                 const view = old.views[0]!;
-                const execution = run.registry.retainExecution();
-                try {
+                {
                     const failed = author.publish(() => [second.frame({ body: 'Malformed', refs: [malformed] })]);
                     expect.soft(read).not.toHaveBeenCalled();
                     expect(failed).toMatchObject({
@@ -378,7 +377,7 @@ describe('TypeScript App factory', () => {
                     });
                     if (failed.ok) throw Error('Expected rejection');
                     expect(run.projection.nextPublication()).toMatchObject({ failure: { issue: failed.issue } });
-                    expect(await execution.closeView(view.id, view.viewInstanceId)).toMatchObject({ status: 'completed' });
+                    expect(await run.registry.closeView(view.type, { viewId: view.id, viewInstanceId: view.viewInstanceId })).toMatchObject({ status: 'completed' });
                     expect(close).toHaveBeenCalledOnce();
                     expect(Object.values(old.refs)[0]).toMatchObject({ target: { payload: 'retained' } });
                     expect(author.publish(() => [initialFrame(), second.frame({ body: 'Healthy', refs: [initial] })]).ok).toBe(true);
@@ -386,7 +385,7 @@ describe('TypeScript App factory', () => {
                         { id: view.id, viewInstanceId: view.viewInstanceId, body: 'Initial' },
                         { id: 'Detail_2', viewInstanceId: 'm:2', body: 'Healthy' },
                     ]);
-                } finally { execution.release(); }
+                }
             } finally { await run.close(); }
         },
     );
@@ -406,11 +405,10 @@ describe('TypeScript App factory', () => {
             } }).initialize(run.context);
             const draft = draftOf(run), view = draft.views[0]!;
             const receiver = { viewId: view.id, viewInstanceId: view.viewInstanceId };
-            const original = run.registry.retainExecution();
-            try {
-                expect(await original.invokeTypeTool(draft.tools[view.toolIds[0]!]!, receiver, {})).toMatchObject({ status: 'completed' });
-                expect(await original.closeView(view.id, view.viewInstanceId)).toMatchObject({ status: 'completed' });
-            } finally { original.release(); }
+            {
+                expect(await run.registry.invokeTypeTool(draft.tools[view.toolIds[0]!]!, receiver, {})).toMatchObject({ status: 'completed' });
+                expect(await run.registry.closeView(view.type, receiver)).toMatchObject({ status: 'completed' });
+            }
             expect(enabled.mock.calls).toEqual([[]]);
             expect(execute.mock.calls).toEqual([[{ input: {} }]]);
             expect(closeEnabled.mock.calls).toEqual([[]]);
@@ -418,7 +416,7 @@ describe('TypeScript App factory', () => {
         } finally { await run.close(); }
     });
 
-    it('uses one frozen context for enabled, execute and close and keeps the instance service live', async () => {
+    it('keeps the original frozen Context for execute and close and the instance service live', async () => {
         type Context = { target: { path: string }; labels: string[] };
         let observed: SDK.DeepReadonly<Context> | undefined;
         let closed: SDK.DeepReadonly<Context> | undefined;
@@ -432,7 +430,7 @@ describe('TypeScript App factory', () => {
                     if (!observed && service.root === 'left') observed = context;
                     return context.target.path === 'a.txt';
                 }, execute({ context }) {
-                    if (service.root === 'left') expect(context).toBe(observed);
+                    if (service.root === 'left') expect(context).toEqual(observed);
                     expect(Reflect.set(context.target, 'path', 'changed')).toBe(false);
                     return { success: true, data: { target: service.root + '/' + context.target.path, reads: ++service.reads } };
                 } },
@@ -464,29 +462,28 @@ describe('TypeScript App factory', () => {
             expect(Object.isFrozen(observed)).toBe(true);
             expect(Object.isFrozen(observed?.target)).toBe(true);
             expect(Object.isFrozen(observed?.labels)).toBe(true);
-            const leftExecution = left.registry.retainExecution(), rightExecution = right.registry.retainExecution();
-            try {
+            {
                 original.target.path = 'b.txt';
                 original.labels.push('new');
                 expect(exposures[0]!.update().ok).toBe(true);
                 expect(draftOf(left).views[0]).toMatchObject({ id: 'current', viewInstanceId: leftView.viewInstanceId, toolIds: [] });
-                const invokeLeft = () => leftExecution.invokeTypeTool(a.tools[leftView.toolIds[0]!]!, {
+                const invokeLeft = () => left.registry.invokeTypeTool(a.tools[leftView.toolIds[0]!]!, {
                     viewId: leftView.id, viewInstanceId: leftView.viewInstanceId,
-                }, {});
-                const invokeRight = () => rightExecution.invokeTypeTool(b.tools[rightView.toolIds[0]!]!, {
+                }, {}, a.viewContexts?.[leftView.id]);
+                const invokeRight = () => right.registry.invokeTypeTool(b.tools[rightView.toolIds[0]!]!, {
                     viewId: rightView.id, viewInstanceId: rightView.viewInstanceId,
-                }, {});
+                }, {}, b.viewContexts?.[rightView.id]);
                 expect(await invokeLeft()).toMatchObject({ status: 'completed', result: { data: { target: 'left/a.txt', reads: 1 } } });
                 expect(await invokeLeft()).toMatchObject({ status: 'completed', result: { data: { target: 'left/a.txt', reads: 2 } } });
                 expect(await invokeRight()).toMatchObject({ status: 'completed', result: { data: { target: 'right/a.txt', reads: 1 } } });
-                expect(await leftExecution.closeView(leftView.id, leftView.viewInstanceId)).toMatchObject({ status: 'completed' });
-                expect(closed).toBe(observed);
+                expect(await left.registry.closeView(leftView.type, { viewId: leftView.id, viewInstanceId: leftView.viewInstanceId }, a.viewContexts?.[leftView.id])).toMatchObject({ status: 'completed' });
+                expect(closed).toEqual(observed);
                 expect(closed?.labels).toEqual(['old']);
                 expect(exposures[1]!.update().ok).toBe(true);
                 expect(draftOf(right).views[0]?.id).toBe(rightView.id);
                 expect(draftOf(right).views[0]?.viewInstanceId).not.toBe(rightView.viewInstanceId);
                 expect(await invokeRight()).toMatchObject({ status: 'rejected', issue: { code: 'VIEW_INSTANCE_REVOKED' } });
-            } finally { leftExecution.release(); rightExecution.release(); }
+            }
         } finally { await Promise.all([left.close(), right.close()]); }
     });
 
@@ -506,8 +503,11 @@ describe('TypeScript App factory', () => {
                 });
                 for (const target of [() => {}, new Date(), new Array(1), Symbol('value'), undefined, cycle,
                     Object.defineProperty({}, 'id', { get: getter, enumerable: true })]) {
-                    expect(app.publish(() => [page.frame({ body: 'invalid context', context: { target } } as never)]))
-                        .toMatchObject({ ok: false, issue: { path: expect.stringContaining('.context["target"]') } });
+                    const result = app.publish(() => [page.frame({ body: 'invalid context', context: { target } } as never)]);
+                    expect(result).toMatchObject({ ok: false, issue: {
+                        code: 'SNAPSHOT_SERIALIZATION_ERROR', path: '$.views[0].context',
+                    } });
+                    expect(JSON.stringify(result)).not.toContain('target');
                 }
                 expect(getter).not.toHaveBeenCalled();
                 expect(enabled).not.toHaveBeenCalled();

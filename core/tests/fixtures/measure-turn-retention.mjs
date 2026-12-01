@@ -1,8 +1,8 @@
 // Run with node --expose-gc after building Core, or copy this file to an installed Core consumer.
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createHostedAppInteraction, createSnapshotCore, createTurnCoordinator } from '@aotui/core/host';
-import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator } from '@aotui/core/producer';
+import { createHostedAppInteraction, createSnapshotCore, createTurnCoordinator } from '../../dist/host.js';
+import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator } from '../../dist/producer.js';
 
 const mib = 1024 * 1024;
 const mem = () => {
@@ -17,21 +17,22 @@ const core = createSnapshotCore(identity);
 const pages = createViewOwnedTools(identity.appId, identity.instanceId);
 const projection = new SemanticProjectionCoordinator({ identity: () => identity });
 const schema = { type: 'object', properties: { mode: { type: 'string' }, text: { type: 'string' } }, required: ['mode'] };
-pages.defineViewTypes([{ name: 'Page', multiplicity: 'single', tools: [{ name: 'save', description: 'Save', inputSchema: schema }] }]);
 const entered = Promise.withResolvers(), complete = Promise.withResolvers();
 let executions = 0;
-const commit = commitAppFrame(projection, pages, () => ({ views: [{
-    owner: {}, type: 'Page', body: 'Save a document', refs: [], bindings: [{
-        name: 'save', async execute({ mode }) {
+pages.defineViewTypes([{ name: 'Page', multiplicity: 'single', contextual: false, tools: [{
+        name: 'save', description: 'Save', inputSchema: schema, async execute({ mode }) {
             const index = ++executions;
             if (mode === 'hold') { entered.resolve(); await complete.promise; }
             if (mode === 'large') {
-                const value = Buffer.alloc(320 * 1024, 65 + index % 26).toString('ascii');
+                const value = Buffer.alloc(192 * 1024, 65 + index % 26).toString('ascii');
                 return { success: true, data: { value, index } };
             }
             return { success: true, data: { index } };
         },
     }],
+}]);
+const commit = commitAppFrame(projection, pages, () => ({ views: [{
+    owner: {}, type: 'Page', body: 'Save a document', refs: [],
 }] }));
 assert.equal(commit.ok, true);
 assert.equal(projection.publishTo(core.committer, pages.viewTypes()).status, 'published');
@@ -40,15 +41,17 @@ const { interaction, control } = createHostedAppInteraction(core.store, {
     ...identity, policy: {
         project: ({ source }) => ({ toolIds: Object.keys(source.tools), refs: [], closeViewIds: [] }),
         authorize: () => true, canReadReceipt: () => true,
-    }, execution: { retain({ sourceEpoch }) {
-        assert.equal(projection.token().epoch, sourceEpoch);
-        const table = pages.retainExecution();
-        return { retainExecution: table.retainExecution, release: table.release, execution: {
-            resolve: source => ({ async execute({ effectiveInput }) {
-                return table.invokeTypeTool(source.tool, source.receiver, effectiveInput);
+    }, async sampleProjection() {
+        const latest = core.store.readLatest(identity.appId);
+        assert.equal(latest.status, 'ready');
+        const acquired = core.store.acquire(latest.snapshot.id);
+        assert.equal(acquired.status, 'acquired');
+        return { status: 'sampled', hold: acquired.hold, execution: {
+            resolve: source => ({ async execute({ effectiveInput }, context) {
+                return pages.invokeTypeTool(source.tool, source.receiver, effectiveInput, context);
             } }),
         } };
-    } },
+    },
 });
 async function adopt() {
     const observed = await desktop.observe(interaction);
@@ -143,6 +146,6 @@ try {
 await delay(0);
 const used = process.cpuUsage(cpu);
 report('released', { initial, final: mem(), entries: interaction.inspect().receiptEntries, actual: executions,
-    holds: core.store.inspect().activeHolds, bindings: pages.inspect().bindings,
+    holds: core.store.inspect().activeHolds, currentOpenings: pages.inspect().views,
     elapsedMs: Math.round(performance.now() - start), cpuMs: Math.round((used.user + used.system) / 1000),
     maxRssKiB: process.resourceUsage().maxRSS });

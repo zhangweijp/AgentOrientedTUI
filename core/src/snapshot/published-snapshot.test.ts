@@ -20,7 +20,7 @@ const declaredTools = [
     {name:'edit_file', description:'Edit an opened FileView', inputSchema:ordinary.contract.schema},
     {name:'read_ref', description:'Read a captured Ref', inputSchema:snapshotValue.contract.schema},
 ] as const;
-const declarations = [{ name: viewType, multiplicity: 'multiple', tools: declaredTools }] as const;
+const declarations = [{ name: viewType, multiplicity: 'multiple', contextual: false, hasClose: true, tools: declaredTools }] as const;
 
 function draft() {
     return {
@@ -173,8 +173,8 @@ describe('Published Snapshot', () => {
 
 describe('the first accepted frame owns the ViewType declarations', () => {
     const identity = { appId, instanceId };
-    const fixed = (name: string, id = name) => ({ name, multiplicity:'single' as const, id, tools: [] });
-    const multi = (name: string) => ({ name, multiplicity:'multiple' as const, tools: [] });
+    const fixed = (name: string, id = name) => ({ name, multiplicity:'single' as const, id, contextual: false, hasClose: false, tools: [] });
+    const multi = (name: string) => ({ name, multiplicity:'multiple' as const, contextual: false, hasClose: true, tools: [] });
     function frame(sourceEpoch: number, ...views: Array<{type:string; id:string; mount:number}>) {
         return { ...draft(), sourceEpoch, refs:{}, tools:{}, views:views.map(v => ({
             id:v.id,type:v.type,viewInstanceId:'m:'+v.mount,name:v.id,body:'',toolIds:[],canClose:false,
@@ -215,14 +215,14 @@ describe('the first accepted frame owns the ViewType declarations', () => {
         } finally {next.lifecycle.dispose();}
     });
     it('commits no table for foreign, unidentifiable, malformed, stale or over-budget first proposals', () => {
-        const c = createSnapshotCore({...identity,maxCurrentBytes:800});
+        const c = createSnapshotCore({...identity,maxCurrentBytes:1800});
         const table = [fixed('File')];
         try {
             expect(c.committer.accept({...frame(1),instanceId:'other'},[])).toMatchObject({status:'rejected'});
             expect(c.committer.accept({})).toMatchObject({status:'rejected'});
             expect(c.store.readLatest(appId).status).toBe('unready');
             expect(c.committer.accept(frame(1),[...table,...table])).toMatchObject(invalid('$.viewTypes[1].name'));
-            const large = frame(2,file); large.views[0]!.body='x'.repeat(1000);
+            const large = frame(2,file); large.views[0]!.body='x'.repeat(4096);
             expect(c.committer.accept(large,table)).toMatchObject({status:'rejected',issue:{code:'SNAPSHOT_CAPACITY'}});
             expect(c.store.readLatest(appId).status).toBe('degraded');
             expect(c.committer.accept(frame(2),[])).toMatchObject({status:'rejected',issue:{code:'SNAPSHOT_CAPACITY'}});
@@ -254,7 +254,7 @@ describe('the first accepted frame owns the ViewType declarations', () => {
     });
     it('checks Tool multiplicity against the original table at first and subsequent accepts', () => {
         const c=createSnapshotCore(identity);
-        const single=[{name:viewType,multiplicity:'single' as const,id:viewId,tools:declaredTools}];
+        const single=[{name:viewType,multiplicity:'single' as const, contextual: false, hasClose: true,id:viewId,tools:declaredTools}];
         const mismatch=invalid('$.tools['+JSON.stringify(typeId)+'].multiplicity');
         try {
             expect(c.committer.accept(draft(),single)).toMatchObject(mismatch);
@@ -294,10 +294,12 @@ describe('the first accepted frame owns the ViewType declarations', () => {
     });
     it('bounds dormant declarations by the real aggregate JSON budget rather than metadata quota', () => {
         const table=[{name:'Dormant',id:'Dormant',staticText:'x'.repeat(10000)}];
-        const { sourceEpoch, capturedAt, ...frameData } = frame(1);
-        const size = Buffer.byteLength(JSON.stringify({ ...frameData, viewTypes: table }));
+        const probe = createSnapshotCore(identity);
+        expect(probe.committer.accept(frame(1), table).status).toBe('published');
+        const size = probe.store.inspect().currentBytes;
+        probe.lifecycle.dispose();
         for (const limit of [size-1,size]) {
-            const c=createSnapshotCore({...identity,limits:{maxSnapshotBytes:limit}});
+            const c=createSnapshotCore({...identity,maxCurrentBytes:limit});
             try {
                 const r=c.committer.accept(frame(1),table);
                 if(limit===size) expect(r.status).toBe('published');
@@ -308,23 +310,29 @@ describe('the first accepted frame owns the ViewType declarations', () => {
             } finally {c.lifecycle.dispose();}
         }
     });
-    it('charges declarations with the first frame and subsequent frames on their own', () => {
-        const empty=frame(1),table=[fixed('Visible'),{name:'Unused',id:'Unused',staticText:'x'.repeat(256)}];
-        const { sourceEpoch, capturedAt, ...frameData } = empty;
-        const size = Buffer.byteLength(JSON.stringify({ ...frameData, viewTypes: table }));
-        const small=createSnapshotCore({...identity,limits:{maxSnapshotBytes:size-1}});
+    it('continues to charge sealed declarations after the first frame', () => {
+        const empty=frame(1),table=[fixed('Visible'),{name:'Unused',id:'Unused',staticText:'x'.repeat(4096)}];
+        const probe = createSnapshotCore(identity);
+        expect(probe.committer.accept(empty, table).status).toBe('published');
+        const size = probe.store.inspect().currentBytes;
+        probe.lifecycle.dispose();
+        const small=createSnapshotCore({...identity,maxCurrentBytes:size-1});
         try {
             expect(small.committer.accept(empty,table)).toMatchObject({status:'rejected',issue:{code:'SNAPSHOT_CAPACITY'}});
             expect(small.committer.accept(frame(2),[]).status).toBe('published');
         } finally {small.lifecycle.dispose();}
-        const exact=createSnapshotCore({...identity,limits:{maxSnapshotBytes:size}});
+        const exact=createSnapshotCore({...identity,maxCurrentBytes:size});
         try {
-            expect(exact.committer.accept(empty,table).status).toBe('published');
-            expect(exact.store.inspect().currentBytes).toBe(Buffer.byteLength(JSON.stringify({ ...empty, viewTypes: table })));
+            const first = exact.committer.accept(empty, table);
+            if (first.status !== 'published') throw Error('Expected a healthy first Frame');
+            expect(exact.store.inspect().currentBytes).toBe(size);
             expect(exact.committer.accept(empty).status).toBe('unchanged');
             const changed=frame(2,{type:'Visible',id:'Visible',mount:1});
-            expect(exact.committer.accept(changed).status).toBe('published');
-            expect(exact.store.inspect().currentBytes).toBe(Buffer.byteLength(JSON.stringify(changed)));
+            expect(exact.committer.accept(changed)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
+            expect(exact.store.readLatest(identity.appId).status).toBe('degraded');
+            expect(exact.store.getById(first.snapshot.id)).toMatchObject({ status: 'found', snapshot: first.snapshot });
+            expect(exact.store.inspect().currentBytes).toBe(size);
+            expect(exact.committer.accept(frame(3))).toMatchObject({ status: 'published', snapshot: { revision: 2 } });
         } finally {exact.lifecycle.dispose();}
     });
 });

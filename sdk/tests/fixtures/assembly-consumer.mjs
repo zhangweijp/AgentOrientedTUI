@@ -53,11 +53,10 @@ async function openLocalWorkItems(factory, desktopId, appId) {
         execution: {
             retain({ sourceEpoch }) {
                 assert.ok(projection.healthy && projection.token().epoch === sourceEpoch);
-                const held = registry.retainExecution();
-                return { execution: { resolve: source => ({ execute({ effectiveInput }) {
-                    return source.kind === 'closeView' ? held.closeView(source.receiver.viewId, source.receiver.viewInstanceId)
-                        : held.invokeTypeTool(source.tool, source.receiver, effectiveInput);
-                } }) }, retainExecution: held.retainExecution, release: held.release };
+                return { execution: { resolve: source => ({ execute({ effectiveInput }, original) {
+                    return source.kind === 'closeView' ? registry.closeView(source.viewType, source.receiver, original)
+                        : registry.invokeTypeTool(source.tool, source.receiver, effectiveInput, original);
+                } }) }, retainExecution: () => () => {}, release() {} };
             },
         },
     });
@@ -75,9 +74,9 @@ async function openLocalWorkItems(factory, desktopId, appId) {
             finally { projection.close(); registry.dispose(); core.lifecycle.dispose(); }
             const { activeInvocations, activeReads, activeProjects, activeAuthorizations } = authority.inspect();
             const released = { activeInvocations, activeReads, activeProjects, activeAuthorizations,
-                activeHolds: core.store.inspect().activeHolds, bindings: registry.inspect().bindings };
+                activeHolds: core.store.inspect().activeHolds, views: registry.inspect().views };
             assert.deepEqual(released, { activeInvocations: 0, activeReads: 0, activeProjects: 0, activeAuthorizations: 0,
-                activeHolds: 0, bindings: 0 });
+                activeHolds: 0, views: 0 });
             return released;
         },
     };

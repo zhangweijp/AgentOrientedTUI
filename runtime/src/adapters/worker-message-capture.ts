@@ -3,13 +3,19 @@ import type { ViewToolInvocationTerminal } from '@aotui/core/producer';
 import type { AppExecutionIssue, ExecutionReply, ExecutionUpdate } from '../spi/runtime/execution-backend.js';
 
 export const MAX_EXECUTION_MESSAGE_BYTES = 16 * 1024 * 1024;
+export const WORKER_MESSAGE_LIMITS = Object.freeze({
+    maxDepth: 164, maxNodes: 1_048_576, nodeBytes: 48, maxApproxBytes: 48 * 1024 * 1024,
+});
 export const EXECUTION_MESSAGE_LIMITS = Object.freeze({
-    maxDepth: 52, maxNodes: 200_032,
-    maxApproxBytes: MAX_EXECUTION_MESSAGE_BYTES * 2,
+    ...WORKER_MESSAGE_LIMITS,
     maxCanonicalBytes: MAX_EXECUTION_MESSAGE_BYTES,
 });
 const diagnosticLimits = { maxDepth: 3, maxNodes: 16, maxCanonicalBytes: 24 * 1024 };
 const terminalLimits = { maxDepth: 52, maxNodes: 32_032, maxCanonicalBytes: 520 * 1024 };
+const replyEnvelopeLimits = {
+    maxDepth: terminalLimits.maxDepth + 1, maxNodes: terminalLimits.maxNodes + 16,
+    maxCanonicalBytes: terminalLimits.maxCanonicalBytes + diagnosticLimits.maxCanonicalBytes,
+};
 const captured = new WeakSet<object>();
 type Discriminator = 'kind' | 'type';
 
@@ -61,9 +67,21 @@ export function captureExecutionReply(input: unknown, discriminator: Discriminat
     if (discriminator === 'kind' && invocationObject(input) && captured.has(input) && input.kind === 'reply')
         return input as unknown as ExecutionReply;
     try {
-        const value = copyWireJson(input, EXECUTION_MESSAGE_LIMITS);
-        if (!invocationObject(value) || value[discriminator] !== 'reply' ||
-            !text(value.id) || !text(value.appId) || !text(value.instanceId)) return;
+        if (!invocationObject(input) || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) return;
+        const fieldsToRead = new Set([discriminator, 'id', 'appId', 'instanceId', 'status', 'frame', 'viewTypes', 'cleanup', 'issue', 'terminal']);
+        const envelope: Record<string, unknown> = Object.create(null);
+        const projection: Record<string, unknown> = Object.create(null);
+        for (const key of Reflect.ownKeys(input)) {
+            if (typeof key !== 'string' || !fieldsToRead.has(key)) return;
+            const field = Object.getOwnPropertyDescriptor(input, key);
+            if (!field?.enumerable || !('value' in field) || field.value === undefined) return;
+            // The synchronous Receiver is the sole owner that deep-captures Frame data.
+            (key === 'frame' || key === 'viewTypes' ? projection : envelope)[key] = field.value;
+        }
+        const checked = copyWireJson(envelope, replyEnvelopeLimits);
+        if (!invocationObject(checked) || checked[discriminator] !== 'reply' ||
+            !text(checked.id) || !text(checked.appId) || !text(checked.instanceId)) return;
+        const value = Object.freeze({ ...checked, ...projection }) as JsonObject;
         const fields = [discriminator, 'id', 'appId', 'instanceId', 'status'];
         switch (value.status) {
             case 'ready':
@@ -92,7 +110,7 @@ export function readExecutionReply(input: unknown, discriminator: Discriminator 
     const reply = captureExecutionReply(input, discriminator);
     if (reply || !invocationObject(input)) return reply;
     try {
-        // A failed frame validation must still let the owner release its original sample.
+        // A malformed reply can still be correlated to the original pending request.
         const field = (key: string): unknown => Object.getOwnPropertyDescriptor(input, key)?.value;
         if (field(discriminator) !== 'reply' || field('status') !== 'done') return;
         const id = field('id'), appId = field('appId'), instanceId = field('instanceId');

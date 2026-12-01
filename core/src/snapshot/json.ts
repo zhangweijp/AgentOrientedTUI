@@ -32,6 +32,7 @@ export interface JsonCopyLimits {
     readonly maxDepth: number;
     readonly maxNodes: number;
     readonly maxApproxBytes?: number;
+    readonly nodeBytes?: number;
 }
 
 /**
@@ -46,13 +47,19 @@ export function copyJson(input: unknown, limits: JsonCopyLimits): JsonValue {
 }
 
 /** Several values in the same candidate can share the existing copy budget. */
-export function createJsonCopier(limits: JsonCopyLimits): (input: unknown) => JsonValue {
+export function createJsonCopier(limits: JsonCopyLimits) {
     return createJsonWalker(limits, true);
 }
 
+export function createJsonMeasurer(limits: JsonCopyLimits) {
+    return createJsonWalker(limits, false);
+}
+
 /** Check a captured value against a narrower budget without building a second tree. */
-export function checkJsonLimits(input: unknown, limits: JsonCopyLimits): void {
-    createJsonWalker(limits, false)(input);
+export function checkJsonLimits(input: unknown, limits: JsonCopyLimits): boolean {
+    const ownership = { frozen: true };
+    createJsonWalker(limits, false, false, undefined, ownership)(input);
+    return ownership.frozen;
 }
 
 type WireLimits = JsonCopyLimits & { readonly maxCanonicalBytes: number };
@@ -73,8 +80,20 @@ export function checkWireJson(input: unknown, limits: WireLimits, freeze = false
     return ownership.frozen;
 }
 
+export function measureWireJson(input: unknown, limits: WireLimits): number {
+    const measure = createJsonWalker(limits, false, false, limits.maxCanonicalBytes);
+    measure(input);
+    return measure.bytes();
+}
+
+export function measureJson(input: unknown, limits: JsonCopyLimits): number {
+    const measure = createJsonMeasurer(limits);
+    measure(input);
+    return measure.bytes();
+}
+
 function createJsonWalker(limits: JsonCopyLimits, clone: boolean, freeze = false, maxWireBytes?: number,
-    ownership?: { frozen: boolean }): (input: unknown) => JsonValue {
+    ownership?: { frozen: boolean }) {
     const ancestors = new Set<object>();
     let nodes = 0;
     let measuredBytes = 0;
@@ -86,11 +105,15 @@ function createJsonWalker(limits: JsonCopyLimits, clone: boolean, freeze = false
             throw new JsonCopyLimitError('bytes', path, wire ? 'Encoded JSON exceeds the byte limit' : 'Approximate input byte budget exceeded');
         }
     }
-    function walk(value: unknown, path: string, depth: number): JsonValue {
-        if (!wire) reserve(2, path);
-        if (++nodes > limits.maxNodes) {
+    function reserveNodes(count: number, path: string): void {
+        if (!wire) reserve(count * (limits.nodeBytes ?? 2), path);
+        nodes += count;
+        if (nodes > limits.maxNodes) {
             throw new JsonCopyLimitError('nodes', path, 'Node budget exceeded');
         }
+    }
+    function walk(value: unknown, path: string, depth: number): JsonValue {
+        reserveNodes(1, path);
         if (depth > limits.maxDepth) {
             throw new JsonCopyLimitError('depth', path, 'Depth budget exceeded');
         }
@@ -98,7 +121,7 @@ function createJsonWalker(limits: JsonCopyLimits, clone: boolean, freeze = false
             if (value.length > byteLimit) {
                 throw new JsonCopyLimitError('bytes', path, 'String exceeds input byte budget');
             }
-            reserve(utf8Size(wire ? JSON.stringify(value) : value), path);
+            reserve(wire ? jsonStringBytes(value) : value.length * 2, path);
             return value;
         }
         if (value === null || typeof value === 'boolean') {
@@ -158,9 +181,9 @@ function createJsonWalker(limits: JsonCopyLimits, clone: boolean, freeze = false
                     throw new JsonCopyLimitError('bytes', path, 'Object key exceeds byte budget');
                 }
                 const descriptor = Object.getOwnPropertyDescriptor(value, key);
-                const encodedKey = JSON.stringify(key);
-                const fieldPath = path + '[' + encodedKey + ']';
-                reserve(wire ? utf8Size(encodedKey) + 1 : utf8Size(key) + 4, fieldPath);
+                reserve(wire ? jsonStringBytes(key) + 1 : key.length * 2 + 4, path);
+                const diagnosticKey = key.length > 128 ? key.slice(0, 128) + '…' : key;
+                const fieldPath = path + '[' + JSON.stringify(diagnosticKey) + ']';
                 if (!descriptor || !descriptor.enumerable || !('value' in descriptor)) {
                     throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', fieldPath, 'Accessors/hidden properties are forbidden');
                 }
@@ -178,7 +201,7 @@ function createJsonWalker(limits: JsonCopyLimits, clone: boolean, freeze = false
             ancestors.delete(value);
         }
     }
-    return input => walk(input, '$', 0);
+    return Object.assign((input: unknown) => walk(input, '$', 0), { bytes: () => measuredBytes, reserveNodes });
 }
 
 /** Lossless canonical encoding of *strict* JSON data (object field order normalized). */
@@ -191,9 +214,30 @@ export function canonicalJson(value: JsonValue): string {
     ).join(',') + '}';
 }
 
-const encoder = new TextEncoder();
 export function utf8Size(value: string): number {
-    return encoder.encode(value).byteLength;
+    return stringBytes(value, false);
+}
+
+function jsonStringBytes(value: string): number {
+    return stringBytes(value, true) + 2;
+}
+
+function stringBytes(value: string, quoted: boolean): number {
+    let bytes = 0;
+    for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        if (code < 0x80) {
+            if (quoted && (code === 0x22 || code === 0x5c || code < 0x20))
+                bytes += code >= 0x20 || code === 8 || code === 9 || code === 10 || code === 12 || code === 13 ? 2 : 6;
+            else bytes++;
+        } else if (code < 0x800) bytes += 2;
+        else if (code >= 0xd800 && code <= 0xdfff) {
+            const next = value.charCodeAt(i + 1);
+            if (code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) { bytes += 4; i++; }
+            else bytes += quoted ? 6 : 3;
+        } else bytes += 3;
+    }
+    return bytes;
 }
 
 /** For diagnostics only. Equality and authorization compare canonical data, not this hash. */
