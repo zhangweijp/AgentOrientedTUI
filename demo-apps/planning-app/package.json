@@ -1,6 +1,6 @@
 {
   "name": "@aotui/system-planning",
-  "version": "0.1.0",
+  "version": "0.2.0-rc.0",
   "description": "AOTUI Planning Application - Plan/Phase/Todo management for LLM workflows",
   "aotui": {
     "app_name": "planning_app",
@@ -19,7 +19,7 @@
     "test:run": "vitest run"
   },
   "dependencies": {
-    "@aotui/sdk": "0.11.0-rc.0",
+    "@aotui/sdk": "0.11.0-rc.1",
     "sql.js": "^1.13.0"
   },
   "devDependencies": {

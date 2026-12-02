@@ -7,7 +7,7 @@ import type { AppInteractionPolicy, AppObservation, InvocationContext, RegisterA
 import { observeOne, observationSelection } from '../fixtures/batch-two-support.mjs';
 
 const consumer = process.env.AOTUI_PACKAGE_CONSUMER_DIR;
-const evidence = process.env.AOTUI_W08_C1_FACTS_DIR;
+const evidence = process.env.AOTUI_LIFECYCLE_EVIDENCE_DIR;
 const facts: unknown[] = [];
 let folder: string, modulePath: string;
 let runtimePackage: typeof import('@aotui/runtime');

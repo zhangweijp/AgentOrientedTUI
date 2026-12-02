@@ -30,7 +30,7 @@ const lifecycleSupport = 'tests/fixtures/batch-two-support.mjs';
 const patchPath = 'patches/provider-utils-4.0.65.patch';
 const env = { ...process.env, CI: '1' };
 for (const key of Object.keys(env)) {
-    if (/^(?:NODE_PATH|NODE_OPTIONS|NODE_PRESERVE_SYMLINKS|TS_NODE_.*|AOTUI_(?:PACKAGE_CONSUMER_DIR|W08_C1_FACTS_DIR|DATA_DIR)|npm_config_(?:cache|node_linker|modules_dir|virtual_store_dir|enable_global_virtual_store|ignore_scripts))$/i.test(key)) delete env[key];
+    if (/^(?:NODE_PATH|NODE_OPTIONS|NODE_PRESERVE_SYMLINKS|TS_NODE_.*|AOTUI_(?:PACKAGE_CONSUMER_DIR|LIFECYCLE_EVIDENCE_DIR|DATA_DIR)|npm_config_(?:cache|node_linker|modules_dir|virtual_store_dir|enable_global_virtual_store|ignore_scripts))$/i.test(key)) delete env[key];
 }
 env.NPM_CONFIG_CACHE = path.join(scratch, 'npm-cache');
 const evidence = { status: 'running', scratch, startedAt: new Date().toISOString(), toolchain: {
@@ -438,7 +438,7 @@ function consumers(profile) {
                 copy(path.join(inputs, file), path.join(folder, file));
             }
             run(`${label}-lifecycle`, folder, process.execPath, [path.join(folder, 'node_modules/vitest/vitest.mjs'), 'run', lifecycleSpec, '--maxWorkers', '1'],
-                { ...data, AOTUI_PACKAGE_CONSUMER_DIR: folder, AOTUI_W08_C1_FACTS_DIR: report });
+                { ...data, AOTUI_PACKAGE_CONSUMER_DIR: folder, AOTUI_LIFECYCLE_EVIDENCE_DIR: report });
         }, blocked);
     }
 }
