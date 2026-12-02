@@ -22,21 +22,14 @@ export function hasChainedCd(command: string): boolean {
     const parsed = parseCdCommand(trimmed);
     if (parsed.isCd) {
         const target = parsed.target ?? '';
-        if (/(&&|\|\||;|\|)/.test(target)) {
-            return true;
-        }
-        return false;
+        return /(&&|\|\||;|\|)/.test(target);
     }
     return /\bcd\b/.test(trimmed);
 }
 
-export function normalizePath(input: string): string {
-    return path.resolve(input);
-}
-
 export function isPathWithinProject(projectPath: string, candidatePath: string): boolean {
-    const project = normalizePath(projectPath);
-    const candidate = normalizePath(candidatePath);
+    const project = path.resolve(projectPath);
+    const candidate = path.resolve(candidatePath);
     if (candidate === project) {
         return true;
     }
@@ -45,15 +38,15 @@ export function isPathWithinProject(projectPath: string, candidatePath: string):
 
 export function resolveNextCwd(currentCwd: string, projectPath: string, target?: string): string {
     if (!target) {
-        return normalizePath(projectPath);
+        return path.resolve(projectPath);
     }
     if (target === '~') {
-        return normalizePath(os.homedir());
+        return path.resolve(os.homedir());
     }
     if (target.startsWith('~/')) {
-        return normalizePath(path.join(os.homedir(), target.slice(2)));
+        return path.resolve(path.join(os.homedir(), target.slice(2)));
     }
-    return normalizePath(path.resolve(currentCwd, target));
+    return path.resolve(currentCwd, target);
 }
 
 export function splitLines(chunk: string): string[] {

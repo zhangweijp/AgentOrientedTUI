@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { bindAuthor } from '../../../sdk/tests/fixtures/static-tool-cases.mjs';
-import app from '../src/tui/TerminalApp.js';
+import app from '../src/index.js';
 
 async function terminalApp() {
     const run = bindAuthor({ appId: app.app_name, launchConfig: { projectPath: '/tmp' } });
