@@ -34,7 +34,7 @@ import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { threadId } from 'node:worker_threads';
-import { createApp, createView, defineViewType } from ${JSON.stringify(sdkEntry)};
+import { createApp, defineViewType } from ${JSON.stringify(sdkEntry)};
 
 export default createApp({
     app_name: 'close_fixture',
@@ -58,8 +58,7 @@ export default createApp({
             }
             writeFileSync(join(path, 'saved'), last);
         } });
-        const view = createView(root);
-        const first = app.publish(() => [view.frame({ body: 'Close fixture' })]);
+        const first = app.publish(() => [root.frame({ body: 'Close fixture' })]);
         if (!first.ok) throw new Error(first.issue.message);
     },
 });
@@ -79,11 +78,10 @@ async function setValue(desktop: IDesktop, app: RunningApp, value: string): Prom
         const observed = await observeOne(turn, app);
         if (observed.status !== 'observed') throw new Error(JSON.stringify(observed));
         const snapshot = observed.observation;
-        const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, viewIds: ['root'],
-            toolIds: snapshot.tools.map(tool => tool.id), refs: [], closeViewIds: [] }] });
+        const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, views: [{ viewId: 'root', toolIds: snapshot.views[0]!.toolIds }], refs: [], closeViewIds: [] }] });
         if (adopted.status !== 'adopted') throw new Error(JSON.stringify(adopted));
         const result = await turn.invoke({ kind: 'tool', appId: app.appId, invocationId: 'set-' + value,
-            toolId: snapshot.tools[0]!.id, input: { value } });
+            toolId: snapshot.tools[0]!.id, args: { value } });
         if (result.status !== 'completed' || !result.result.success || typeof result.result.data?.threadId !== 'number')
             throw new Error(JSON.stringify(result));
         return result.result.data.threadId;

@@ -3,14 +3,12 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import type { AppLaunchConfig } from '@aotui/core';
-import { APP_LIFECYCLE_PROTOCOL, VIEW_TYPE_TOOL_PROTOCOL } from '@aotui/core/producer';
 import { WORKER_PROTOCOL } from '../../spi/worker-protocol/index.js';
 import { createAppId, createDesktopId } from '../../spi/core/id-factory.js';
 import type { AppExecutionBackend, AppExecutionRequest, ExecutionReply } from '../../spi/runtime/execution-backend.js';
-import { executionHostFixture } from './__tests__/execution-host-fixture.js';
+import { authorSdk, executionHostFixture } from './__tests__/execution-host-fixture.js';
 
 let fixture: Awaited<ReturnType<typeof executionHostFixture>>;
-const markers = `appLifecycleSupport: '${APP_LIFECYCLE_PROTOCOL}', toolAuthoringProtocol: '${VIEW_TYPE_TOOL_PROTOCOL}',`;
 const identity = { appId: createAppId('factory'), desktopId: createDesktopId('desk'), instanceId: 'factory-run' };
 
 beforeAll(async () => { fixture = await executionHostFixture(); });
@@ -74,14 +72,14 @@ it.each([
 });
 
 it.each([
-    ['a callable default export', `export default Object.assign(() => ({ onOpen() {} }), { ${markers} });`],
-    ['a create factory', `export default { ${markers} create() { return {}; } };`],
-    ['an App instance', `export default { ${markers} onOpen() {} };`],
-    ['an incomplete factory', `export default { ${markers} app_name: 'factory' };`],
-    ['a named-only factory', `export const app = { ${markers} app_name: 'factory', initialize() {} };`],
-    ['an absent App name', `export default { ${markers} initialize() {} };`],
-    ['an empty App name', `export default { ${markers} app_name: '', initialize() {} };`],
-    ['a numeric App name', `export default { ${markers} app_name: 1, initialize() {} };`],
+    ['a callable default export', `export default Object.assign(() => ({ onOpen() {} }), { });`],
+    ['a create factory', `export default { create() { return {}; } };`],
+    ['an App instance', `export default { onOpen() {} };`],
+    ['an incomplete factory', `export default { app_name: 'factory' };`],
+    ['a named-only factory', `export const app = { app_name: 'factory', initialize() {} };`],
+    ['an absent App name', `export default { initialize() {} };`],
+    ['an empty App name', `export default { app_name: '', initialize() {} };`],
+    ['a numeric App name', `export default { app_name: 1, initialize() {} };`],
 ])('rejects %s and releases the actual Worker', async (_label, source) => {
     const { host } = await startHost(source);
     await expect(host.start()).rejects.toMatchObject({ code: 'APP_INVALID_EXPORT' });
@@ -90,48 +88,38 @@ it.each([
     });
 });
 
-it.each([
-    [{ appLifecycleSupport: 'app-lifecycle-v3' }, 'APP_LIFECYCLE_UNSUPPORTED', 'factory.appLifecycleSupport'],
-    [{ toolAuthoringProtocol: 'view-type-tools-v9' }, 'APP_AUTHORING_PROTOCOL_UNSUPPORTED', 'factory.toolAuthoringProtocol'],
-    [{ app_name: 'other' }, 'APP_IDENTITY_MISMATCH', 'factory.app_name'],
-])('validates the factory before invoking the initializer %j', async (overrides, code, path) => {
-    const { host } = await startHost(`
-        export default { ${markers} app_name: 'factory',
-            initialize() { throw new Error('must not initialize'); },
-            ...${JSON.stringify(overrides)}
-        };
-    `);
-    await expect(host.start()).rejects.toMatchObject({ code, path });
+it('checks the registered factory name before connecting', async () => {
+    const { host } = await startHost("export default { app_name: 'other', connect() { throw Error('must not enter'); } };");
+    await expect(host.start()).rejects.toMatchObject({ code: 'APP_IDENTITY_MISMATCH', path: 'factory.app_name' });
     await expect(host.beginClose().completion).resolves.toMatchObject({ resourcesReleased: true });
 });
 
-it('does not run a factory metadata accessor', async () => {
+it('reads the connection as a data property without invoking an accessor', async () => {
     const { host, folder } = await startHost(`
         import { writeFileSync } from 'node:fs';
-        const factory = { appLifecycleSupport: '${APP_LIFECYCLE_PROTOCOL}', app_name: 'factory', initialize() {} };
-        Object.defineProperty(factory, 'toolAuthoringProtocol', { get() {
+        export default { app_name: 'factory', get connect() {
             writeFileSync(new URL('./getter', import.meta.url), '');
-            return '${VIEW_TYPE_TOOL_PROTOCOL}';
-        } });
-        export default factory;
+            throw new Error('Getter must not run');
+        } };
     `);
-    await expect(host.start()).rejects.toMatchObject({ code: 'APP_AUTHORING_PROTOCOL_UNSUPPORTED' });
+    await expect(host.start()).rejects.toMatchObject({ code: 'APP_INVALID_EXPORT' });
     await expect(host.beginClose().completion).resolves.toMatchObject({ resourcesReleased: true });
     await expect(readFile(join(folder, 'getter'))).rejects.toHaveProperty('code', 'ENOENT');
 });
 
 it.each([
     ['', false],
-    ['context.publishFrame(() => ({ views: [] }));', true],
-    ['context.publishFrame(() => ({ views: [] })); context.publishFrame(() => { throw Error("bad frame"); });', false],
-    ['context.publishFrame(() => { throw Error("bad frame"); }); context.publishFrame(() => ({ views: [] }));', true],
+    ['context.publish(() => []);', true],
+    ['context.publish(() => []); context.publish(() => { throw Error("bad frame"); });', false],
+    ['context.publish(() => { throw Error("bad frame"); }); context.publish(() => []);', true],
 ] as const)('requires a healthy final local Frame before OPEN %s', async (publish, healthy) => {
     const { host } = await startHost(`
-        export default { ${markers} app_name: 'factory', initialize(context) {
-            context.appLifecycle.register({ close() {} });
+        import { createApp } from ${JSON.stringify(authorSdk)};
+        export default createApp({ app_name: 'factory', initialize(context) {
+            context.registerLifecycle({ close() {} });
             context.defineViewTypes([]);
             ${publish}
-        } };
+        } });
     `);
     try {
         if (healthy) {
@@ -149,15 +137,16 @@ it('reports an invalid initializer return and runs only the registered cleanup',
     const { host, folder } = await startHost(`
         import { writeFileSync } from 'node:fs';
         import { join } from 'node:path';
-        export default { ${markers} app_name: 'factory', initialize(context) {
+        import { createApp } from ${JSON.stringify(authorSdk)};
+        export default createApp({ app_name: 'factory', initialize(context) {
             const directory = context.launchConfig.directory;
-            context.appLifecycle.register({ close() { writeFileSync(join(directory, 'registered'), 'closed'); } });
+            context.registerLifecycle({ close() { writeFileSync(join(directory, 'registered'), 'closed'); } });
             context.defineViewTypes([]);
-            context.publishFrame(() => ({ views: [] }));
+            context.publish(() => []);
             return { close() { writeFileSync(join(directory, 'retired'), 'wrong'); } };
-        } };
+        } });
     `);
-    await expect(host.start()).rejects.toMatchObject({ code: 'E_OPEN_FAILED', message: expect.stringContaining('must return void') });
+    await expect(host.start()).rejects.toMatchObject({ code: 'APP_INVALID_INSTANCE', message: expect.stringContaining('return void') });
     await expect(host.beginClose().completion).resolves.toMatchObject({
         resourcesReleased: true, appCleanup: [{ status: 'completed' }],
     });
@@ -167,15 +156,16 @@ it('reports an invalid initializer return and runs only the registered cleanup',
 
 it('captures the Host configuration and supplies the native and current author ports', async () => {
     const { host } = await startHost(`
-        export default { ${markers} app_name: 'factory', initialize(context) {
+        import { createApp } from ${JSON.stringify(authorSdk)};
+        export default createApp({ app_name: 'factory', initialize(context) {
             const { launchConfig, signal } = context;
             if (!Object.isFrozen(launchConfig) || !Object.isFrozen(launchConfig.nested) ||
                 launchConfig.nested.value !== 'explicit' || !(signal instanceof AbortSignal) ||
                 'persistence' in context || 'projectionLimits' in context || '__AOTUI_APP_CONFIG__' in globalThis)
                 throw new Error('Unexpected execution Context');
             context.defineViewTypes([]);
-            context.publishFrame(() => ({ views: [] }));
-        } };
+            context.publish(() => []);
+        } });
     `, { nested: { value: 'explicit' } });
     try { await expect(host.start()).resolves.toBeUndefined(); }
     finally { await expect(host.beginClose().completion).resolves.toMatchObject({ resourcesReleased: true }); }
@@ -184,11 +174,12 @@ it('captures the Host configuration and supplies the native and current author p
 it.each(['initialize', 'open'] as const)('a real Worker %s reply cannot revive the owner when close starts in its delivery', async phase => {
     const app = await fixture.app(`
         import { writeFileSync } from 'node:fs';
-        export default { ${markers} app_name: 'factory', initialize(context) {
-            context.appLifecycle.register({ close() { writeFileSync(new URL('./cleanup', import.meta.url), 'closed'); } });
+        import { createApp } from ${JSON.stringify(authorSdk)};
+        export default createApp({ app_name: 'factory', initialize(context) {
+            context.registerLifecycle({ close() { writeFileSync(new URL('./cleanup', import.meta.url), 'closed'); } });
             context.defineViewTypes([]);
-            context.publishFrame(() => ({ views: [] }));
-        } };
+            context.publish(() => []);
+        } });
     `);
     const requests: AppExecutionRequest[] = [];
     const backend: AppExecutionBackend = {

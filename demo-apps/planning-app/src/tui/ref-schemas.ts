@@ -1,27 +1,26 @@
-import Type from 'typebox';
 
-const Status = Type.Enum(['pending', 'completed'], { type: 'string' });
+const Status = { enum: ['pending', 'completed'], type: 'string' } as const;
 
 // These are application data contracts. Internal IDs stay in the resolved value;
 // the model supplies the published Ref name rather than assembling these objects.
-export const TaskSchema = Type.Object({
-    id: Type.String(),
-    title: Type.String(),
-    description: Type.Optional(Type.String()),
+export const TaskSchema = { type: 'object', properties: {
+    id: { type: 'string' },
+    title: { type: 'string' },
+    description: { type: 'string' },
     status: Status,
-});
+}, required: ['id', 'title', 'status'] } as const;
 
-export const PhaseSchema = Type.Object({
-    id: Type.String(),
-    title: Type.String(),
-    description: Type.Optional(Type.String()),
+export const PhaseSchema = { type: 'object', properties: {
+    id: { type: 'string' },
+    title: { type: 'string' },
+    description: { type: 'string' },
     status: Status,
-    tasks: Type.Array(TaskSchema),
-});
+    tasks: { type: 'array', items: TaskSchema },
+}, required: ['id', 'title', 'status', 'tasks'] } as const;
 
-export const PlanSchema = Type.Object({
-    id: Type.String(),
-    title: Type.String(),
-    description: Type.Optional(Type.String()),
-    phases: Type.Array(PhaseSchema),
-});
+export const PlanSchema = { type: 'object', properties: {
+    id: { type: 'string' },
+    title: { type: 'string' },
+    description: { type: 'string' },
+    phases: { type: 'array', items: PhaseSchema },
+}, required: ['id', 'title', 'phases'] } as const;

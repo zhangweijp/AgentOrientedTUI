@@ -18,7 +18,7 @@ it('associates the exact cancelled Native result and Console outer result with t
     let source:InstanceType<typeof SemanticAOTUIDrivenSource>|undefined;
     try {
         await writeFile(appPath,`
-import {createApp,createView,defineViewType} from ${JSON.stringify(sdk)};
+import {createApp,defineViewType} from ${JSON.stringify(sdk)};
 import {existsSync,writeFileSync,appendFileSync} from 'node:fs';
 import {setTimeout as pause} from 'node:timers/promises';
 import {join} from 'node:path';
@@ -40,8 +40,7 @@ export default createApp({app_name:'b2receipt',initialize(app) {
             execute:({input})=>once(input.name)}
     }});
     app.defineViewTypes([Work]);
-    const page=createView(Work);
-    const first = app.publish(() => [page.frame({body:'ready'})]);
+    const first = app.publish(() => [Work.frame({body:'ready'})]);
     if (!first.ok) throw new Error(first.issue.message);
 }});
 `);
@@ -53,7 +52,7 @@ export default createApp({app_name:'b2receipt',initialize(app) {
         const app=await desktop.openApp('b2receipt', { policy: {
             async project({source}) {
                 if (blockNextProjection) { blockNextProjection = false; projectionEntered(); await gate; }
-                return { toolIds: Object.keys(source.tools), refs: [], closeViewIds: source.views.filter(view => view.canClose).map(view => view.id) };
+                return { views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), refs: [], closeViewIds: source.views.filter(view => view.canClose).map(view => view.id) };
             }, authorize: () => true, canReadReceipt: () => true,
         } });
         const pending=new PendingAppReceipts();

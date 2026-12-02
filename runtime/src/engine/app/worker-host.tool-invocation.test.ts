@@ -24,7 +24,7 @@ const appSource = `
     import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
     import { join } from 'node:path';
     import { setTimeout } from 'node:timers/promises';
-    import { createApp, createView, defineViewType } from ${JSON.stringify(authorSdk)};
+    import { createApp, defineViewType } from ${JSON.stringify(authorSdk)};
 
     export default createApp({ app_name: 'invocation', initialize(app) {
         const path = name => join(app.launchConfig.directory, name);
@@ -39,7 +39,7 @@ const appSource = `
                     q: { type: 'string' }, e: { enum: ['1'] }, items: { type: 'array', items: { type: 'string' }, minItems: 2 },
                     n: { type: 'integer', minimum: 1, default: 1 }, payload: {},
                 }, required: ['q','e','items'] },
-                enabled: context => context.enabled,
+                enabled: ({ context }) => context.enabled,
                 execute({ input, context }) {
                     enters('find', input, context);
                     return { success: true, data: { view: context.target, args: input } };
@@ -90,18 +90,17 @@ const appSource = `
             return { success: true };
         } } });
         app.defineViewTypes([Detail]);
-        let first = createView(Detail, { idPrefix: 'first' });
-        const second = createView(Detail, { idPrefix: 'second' });
+        let firstKey = 'first';
         let enabled = true;
         let removed = false;
         let state = 'ready';
         function publish() {
             return app.publish(() => [
-                ...(removed ? [] : [first.frame(({ ref }) => {
+                ...(removed ? [] : [Detail.frame(({ ref }) => {
                     ref('word', 'data', { scope: 'public', schema: { type: 'string' } });
-                    return { name: 'first', body: state, context: { enabled, target: 'first' } };
+                    return { key: firstKey, name: 'first', body: state, context: { enabled, target: 'first' } };
                 })]),
-                second.frame({ name: 'second', body: 'Second view', context: { enabled: true, target: 'second' } }),
+                Detail.frame({ key: 'second', name: 'second', body: 'Second view', context: { enabled: true, target: 'second' } }),
             ]);
         }
         const interval = setInterval(() => {
@@ -110,7 +109,7 @@ const appSource = `
             if (command === state) return;
             state = command;
             if (command === 'disable') enabled = false;
-            if (command === 'rebind') first = createView(Detail, { idPrefix: 'first' });
+            if (command === 'rebind') firstKey = 'replacement';
             if (command === 'unmount') removed = true;
             const result = publish();
             writeFileSync(path('ack'), result.ok ? command : 'publish-failed');
@@ -121,7 +120,7 @@ const appSource = `
 `;
 
 const project: AppInteractionPolicy['project'] = ({ source }) => ({
-    toolIds: Object.keys(source.tools), refs: Object.values(source.refs).map(ref => ({ viewId: ref.ownerViewId, refId: ref.id })),
+    views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), refs: Object.values(source.refs).map(ref => ({ viewId: ref.ownerViewId, refId: ref.id })),
     closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
 });
 
@@ -204,7 +203,7 @@ async function start(options: { policy?: AppInteractionPolicy; toolsEnabled?: bo
         const viewId = snapshot.views.find(view => view.name === page)?.id;
         const toolId = snapshot.tools.find(tool => tool.name === name)?.id;
         if (!viewId || !toolId) throw new Error('Expected the sampled route for ' + name + ' on ' + page);
-        return { kind: 'tool', appId, invocationId, viewId, toolId, input };
+        return { kind: 'tool', appId, invocationId, viewId, toolId, args: input };
     }
     const posts = () => sent.filter((item): item is ToolRequest => item.kind === 'invoke' && item.operation === 'tool');
     return { host, wire, sent, direct, delivered, authorized, entries, change, sample, adopt, request, posts,
@@ -230,7 +229,7 @@ it('carries the original validated business input from authorization into the ac
     const { snapshot, turn } = await run.adopt();
     const result = business(await turn.invoke(run.request(snapshot, 'find')));
     expect(result).toEqual({ success: true, data: { view: 'first', args: good } });
-    expect(run.authorized[0]).toMatchObject({ rawInput: good, effectiveInput: good });
+    expect(run.authorized[0]).toMatchObject({ rawArgs: good, effectiveArgs: good });
     expect(run.posts()[0]).toMatchObject({ tool: 'find', viewType: 'Detail', input: good });
     expect(await run.entries()).toEqual([{
         name: 'find', context: { enabled: true, target: 'first' }, input: good, frozen: true, nestedFrozen: true,

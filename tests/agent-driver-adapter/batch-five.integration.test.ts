@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { Window } from 'happy-dom';
 import type { InvocationContext } from '@aotui/runtime';
 import { AUTHOR_TABLE, DIAGRAM, FILES, RAW_PARTS } from '../../sdk/tests/fixtures/batch-five-content.js';
-import { completed, fileDesktop, fileRef, filesPreview, operations } from '../fixtures/phase-five-files.js';
+import { completed, fileAddress, fileDesktop, fileRef, filesPreview, operations } from '../fixtures/phase-five-files.js';
 import { journal, modelCall, observeOne } from '../fixtures/batch-two-support.mjs';
 import { localModel, sourceContext, userText, wireTools } from '../fixtures/provider-mode-local.mjs';
 
@@ -15,7 +15,7 @@ it('preserves authored Markdown and visibly escapes control characters on the ac
     const f = await fileDesktop(file, { policyForApp: () => ({
         project: ({ source }) => ({
             refs: Object.values(source.refs).map(({ ownerViewId: viewId, id: refId }) => ({ viewId, refId })),
-            toolIds: Object.keys(source.tools), closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
+            views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
         }),
         authorize(context) {
             if (context.source.kind === 'tool' && context.source.tool.name === 'edit') edits.push(context);
@@ -52,7 +52,7 @@ it('preserves authored Markdown and visibly escapes control characters on the ac
         expect(wireTools(shown.body)).toContainEqual(expect.objectContaining({ name: 'run_code' }));
         const decoded = new window.DOMParser().parseFromString(pageText(shown.body)!, 'text/xml');
         expect(decoded.querySelectorAll('view')).toHaveLength(1);
-        expect(decoded.documentElement.getAttributeNames()).toEqual(['view_id', 'view_type', 'app_id', 'app_name']);
+        expect(decoded.documentElement.getAttributeNames()).toEqual(['view_id', 'view_type', 'app_id', 'app_name', 'tools']);
         expect(decoded.documentElement.textContent).toContain('# b.txt\n\n' + file);
         expect(decoded.documentElement.textContent).toContain('[Current text](text)');
         expect(decoded.documentElement.textContent).not.toContain('Available references');
@@ -61,7 +61,7 @@ it('preserves authored Markdown and visibly escapes control characters on the ac
         expect(run.history.flatMap(({ role, content }: { role: string; content: unknown }) => role === 'tool' ? [content] : [])).toContainEqual(
             expect.arrayContaining([expect.objectContaining({ toolCallId: 'save-original', output: { type: 'json', value: { success: true } } })]));
         expect(edits).toMatchObject([{ source: { receiver: { viewId: selected.id, viewInstanceId: selected.viewInstanceId } },
-            rawInput: { expected: fileRef(selected), text: invalid } }]);
+            rawArgs: { expected: fileAddress(selected), text: invalid } }]);
         const { invocationId } = edits[0]!;
         expect(invocationId).not.toBe('save-original');
         const original = await running.readReceipt(invocationId);
@@ -69,7 +69,7 @@ it('preserves authored Markdown and visibly escapes control characters on the ac
         expect(await readFile(join(f.folder, 'b.txt'), 'utf8')).toBe(invalid);
         expect((await filesPreview(running)).find(view => view.id === selected.id)?.body).toContain(invalid);
         const escaped = await run.step('Read the visibly escaped text and the exact data reference', [
-            modelCall('inspect-exact', 'system-inspect_ref', { address: fileRef(selected), mode: 'value' }),
+            modelCall('inspect-exact', 'system-inspect_ref', { address: fileAddress(selected), mode: 'value' }),
         ]);
         const escapedMarkup = pageText(escaped.body)!;
         expect(escapedMarkup).toContain(String.raw`raw control \u{001b} and ` + literal);

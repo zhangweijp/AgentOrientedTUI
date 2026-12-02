@@ -16,6 +16,10 @@ const reservedNames = new Set<string>(Object.values(DESKTOP_TOOL_NAMES));
 
 /** Validate and join the fields used in a native Tool alias. */
 export function buildPublicToolName(appName: string, viewType: string, toolName: string): string {
+    return toolNameFor(appName, viewType, toolName, true);
+}
+
+function toolNameFor(appName: string, viewType: string, toolName: string, native: boolean): string {
     const invalid = (path: string, message: string): never => {
         throw Object.assign(new TypeError(`AOTUI_TOOL_NAME_INVALID: ${message}`), { code: 'AOTUI_TOOL_NAME_INVALID', path });
     };
@@ -29,7 +33,7 @@ export function buildPublicToolName(appName: string, viewType: string, toolName:
         }
     }
     const name = fields.map(([, value]) => value).join('-');
-    if (name.length > 64) invalid('publicToolName', `the combined native Tool name has ${name.length} characters; shorten one or more fields to stay within 64.`);
+    if (native && name.length > 64) invalid('publicToolName', `the combined native Tool name has ${name.length} characters; shorten one or more fields to stay within 64.`);
     return name;
 }
 
@@ -38,7 +42,7 @@ type ToolNames = Readonly<{ status: 'ready'; tools: ReadonlyMap<string, ToolDesc
     Readonly<{ status: 'rejected'; issue: ToolNameIssue }>;
 
 /** Name each actual App namespace; a contradictory namespace never gets a winner. */
-export function projectNativeToolNames(snapshots: readonly Pick<AppObservation, 'appId' | 'tools'>[]): readonly ToolNames[] {
+export function projectToolNames(snapshots: readonly Pick<AppObservation, 'appId' | 'tools'>[], entrance: 'native' | 'ptc'): readonly ToolNames[] {
     const namespaces = new Map<string, number>();
     for (const { appId } of snapshots) namespaces.set(appId, (namespaces.get(appId) ?? 0) + 1);
     const collision = (message: string, toolId?: string): ToolNames => ({ status: 'rejected',
@@ -52,7 +56,7 @@ export function projectNativeToolNames(snapshots: readonly Pick<AppObservation, 
             if (identities.has(tool.id)) return collision('One original Tool identity claims more than one route.', tool.id);
             identities.add(tool.id);
             let name: string;
-            try { name = buildPublicToolName(appId, tool.viewType, tool.name); }
+            try { name = toolNameFor(appId, tool.viewType, tool.name, entrance === 'native'); }
             catch (cause) {
                 if (!(cause instanceof Error) || !('code' in cause) || typeof cause.code !== 'string') throw cause;
                 const issue = { code: cause.code, toolId: tool.id,

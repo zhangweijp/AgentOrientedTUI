@@ -1,6 +1,6 @@
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import type { JsonObject } from '@aotui/core';
+import type { JsonObject, RefSlot } from '@aotui/core';
 import { build } from 'esbuild';
 import { expect } from 'vitest';
 import type { AppObservation, IDesktop, RunningApp, Turn, WaitOptions } from '../../index.js';
@@ -40,8 +40,7 @@ export async function inspectObservation<App>(owner: { beginTurn(): Turn<App> },
 export function selection(snapshot: AppObservation) {
     return {
         appId: snapshot.appId, instanceId: snapshot.instanceId,
-        viewIds: snapshot.views.map(view => view.id),
-        toolIds: snapshot.tools.map(tool => tool.id),
+        views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
         refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })),
         closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id),
     };
@@ -60,8 +59,8 @@ export async function adopt(desktop: IDesktop, app: RunningApp) {
     } finally { if (!turn.isCurrent) expect(turn.release()).toEqual([]); }
 }
 
-export function invoke(turn: Turn<never>, snapshot: AppObservation, toolName: string, invocationId: string, input: JsonObject = {}, wait?: WaitOptions) {
+export function invoke(turn: Turn<never>, snapshot: AppObservation, toolName: string, invocationId: string, args: JsonObject = {}, wait?: WaitOptions, refSlots?: readonly RefSlot[]) {
     const tool = snapshot.tools.find(candidate => candidate.name === toolName);
     if (!tool) throw new Error('Expected sampled Tool ' + toolName);
-    return turn.invoke({ kind: 'tool', appId: snapshot.appId, invocationId, toolId: tool.id, input }, wait);
+    return turn.invoke({ kind: 'tool', appId: snapshot.appId, invocationId, toolId: tool.id, args, ...(refSlots && { refSlots }) }, wait);
 }

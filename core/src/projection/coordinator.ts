@@ -19,19 +19,21 @@ export interface AppFrameRef {
     readonly valueSchema: JsonObject;
 }
 
-/** Static instances carry only owner/type; ordinary instances supply a complete body. */
-export type AppFrameView = Readonly<{ owner: object; type: string }> & (
-    | Readonly<{ body?: never; name?: never; idPrefix?: never; refs?: never; context?: never }>
-    | Readonly<{ body: string; name?: string; idPrefix?: string; refs: readonly AppFrameRef[]; context?: JsonObject }>
+/** Static instances carry only their type; ordinary instances supply a complete body. */
+export type AppFrameView = Readonly<{ type: string }> & (
+    | Readonly<{ body?: never; name?: never; key?: never; refs?: never; context?: never }>
+    | Readonly<{ body: string; name?: string; key?: string; refs: readonly AppFrameRef[]; context?: JsonObject }>
 );
 export interface AppProjectionFrame {
     readonly views: readonly AppFrameView[];
 }
-export type PublishResult = Readonly<{ ok: true; viewId(handle: object): string | undefined }> |
+export type PublishResult = Readonly<{ ok: true; viewId(type: string, key?: string): string | undefined }> |
     Readonly<{ ok: false; issue: Issue; cause?: unknown }>;
 
-function success(ids: WeakMap<object, string>): Extract<PublishResult, {ok: true}> {
-    return Object.freeze({ ok: true, viewId: (handle: object) => ids.get(handle) });
+type ViewIds = Map<string, Map<string | undefined, string>>;
+
+function success(ids: ViewIds): Extract<PublishResult, {ok: true}> {
+    return Object.freeze({ ok: true, viewId: (type: string, key?: string) => ids.get(type)?.get(key) });
 }
 
 function stoppedPublication(): Extract<PublishResult, {ok: false}> {
@@ -50,7 +52,7 @@ interface MountedFrame {
     readonly viewTypes: readonly MinimalViewType[];
     readonly accept: () => void;
     readonly viewContexts?: Readonly<Record<string, JsonObject>>;
-    readonly ids: WeakMap<object, string>;
+    readonly ids: ViewIds;
 }
 
 let commitLocalFrame: (projection: SemanticProjectionCoordinator, build: () => MountedFrame) => PublishResult;
@@ -119,28 +121,26 @@ export function commitAppFrame(projection: SemanticProjectionCoordinator, regist
             for (const key of Reflect.ownKeys(entry.value)) {
                 const field = Object.getOwnPropertyDescriptor(entry.value, key);
                 if (!field?.enumerable || !('value' in field) || typeof key !== 'string' ||
-                    !['owner', 'type', 'name', 'body', 'refs', 'context', 'idPrefix'].includes(key))
+                    !['key', 'type', 'name', 'body', 'refs', 'context'].includes(key))
                     throw new SnapshotDataError('SNAPSHOT_INVALID', path, 'Unexpected or non-data frame field');
                 fields.set(key, field.value);
             }
             for (const [key, field] of fields) {
-                let value = field;
-                if (key !== 'owner') {
-                    try { value = copy(value); }
-                    catch (error) {
-                        if (error instanceof SnapshotDataError)
-                            throw new SnapshotDataError(error instanceof JsonCopyLimitError && error.limit === 'bytes' ? 'SNAPSHOT_CAPACITY' : error.code,
-                                path + '.' + key + (key === 'context' ? '' : error.path.slice(1)), error.message);
-                        throw error;
-                    }
+                let value;
+                try { value = copy(field); }
+                catch (error) {
+                    if (error instanceof SnapshotDataError)
+                        throw new SnapshotDataError(error instanceof JsonCopyLimitError && error.limit === 'bytes' ? 'SNAPSHOT_CAPACITY' : error.code,
+                            path + '.' + key + (key === 'context' ? '' : error.path.slice(1)), error.message);
+                    throw error;
                 }
                 if (key === 'context' ? !value || typeof value !== 'object' || Array.isArray(value) :
-                    key !== 'owner' && key !== 'refs' && typeof value !== 'string')
+                    key !== 'refs' && typeof value !== 'string')
                     throw new SnapshotDataError('SNAPSHOT_INVALID', path + '.' + key,
                         key === 'context' ? 'Expected a JSON object' : 'Expected a string');
                 Object.defineProperty(view, key, { enumerable: true, value });
             }
-            const { owner, type, name, body, refs } = view;
+            const { key, type, name, body, refs } = view;
             const captured = Object.hasOwn(view, 'refs') ? refs : [];
             if (!Array.isArray(captured))
                 throw new SnapshotDataError('SNAPSHOT_INVALID', '$.views[' + index + '].refs', 'Expected Ref array');
@@ -151,14 +151,16 @@ export function commitAppFrame(projection: SemanticProjectionCoordinator, regist
                     Object.keys(ref).some(key => !['id', 'scope', 'value', 'valueSchema', 'refType', 'itemType'].includes(key)))
                     throw new SnapshotDataError('SNAPSHOT_INVALID', path, 'Expected a complete Ref declaration');
             }
-            return { view, owner, type, name, body, refs: captured as readonly AppFrameRef[] };
+            return { view, key, type, name, body, refs: captured as readonly AppFrameRef[] };
         });
         const plan = prepareMountedFrame(registry, data.map(entry => entry.view), copy.reserveNodes);
-        const ids = new WeakMap<object, string>();
+        const ids: ViewIds = new Map();
         const contexts: Record<string, JsonObject> = Object.create(null);
         for (const [i, view] of data.entries()) {
             const { viewId, context } = plan.instances[i]!;
-            ids.set(view.owner, viewId);
+            let entries = ids.get(view.type);
+            if (!entries) ids.set(view.type, entries = new Map());
+            entries.set(view.key, viewId);
             if (context !== undefined) contexts[viewId] = context;
         }
         return {
@@ -207,8 +209,8 @@ export class SemanticProjectionCoordinator {
 
     constructor(private readonly source: ProjectionSource) {}
 
-    readViewId(owner: object, registry: ReturnType<typeof createViewOwnedTools>): string | undefined {
-        if (this.healthy) return registry.readViewId(owner);
+    readViewId(registry: ReturnType<typeof createViewOwnedTools>, type: string, key?: string): string | undefined {
+        if (this.healthy) return registry.readViewId(type, key);
     }
 
     assertWritable(): void {

@@ -1,5 +1,5 @@
 import pkg from '../../package.json' with { type: 'json' };
-import { createApp, createView, type Issue, type PublishResult, type ToolResult, type ViewHandle } from '@aotui/sdk';
+import { createApp, type Issue, type PublishResult, type ToolResult } from '@aotui/sdk';
 import type { Plan, Phase, PhaseInput, TaskInput, TaskItem } from '../types.js';
 import { planListContent } from './PlanListView.js';
 import { planDetailContent } from './PlanDetailView.js';
@@ -24,10 +24,9 @@ export default createApp({
 
         let plans: Plan[] = [];
         let activePlanId: string | null = null;
-        let detail: ViewHandle<typeof PlanDetailType> | undefined;
 
         function publish(warning = 'Planning changes were saved. The new pages could not be prepared.') {
-            const result = commit(() => frames(activePlanId, detail));
+            const result = commit(() => frames(activePlanId));
             if (!result.ok) return { projectionWarning: warning, projectionIssue: issueData(result.issue) };
             return {};
         }
@@ -38,12 +37,8 @@ export default createApp({
         }
 
         function showSelection(id: string): PublishResult {
-            const next = activePlanId === id && detail ? detail : createView(PlanDetailType);
-            const result = commit(() => frames(id, next));
-            if (result.ok) {
-                detail = next;
-                activePlanId = id;
-            }
+            const result = commit(() => frames(id));
+            if (result.ok) activePlanId = id;
             return result;
         }
 
@@ -100,7 +95,6 @@ export default createApp({
                 try {
                     return { deleted: true, selectionCleared: true, ...await closePlan(planId) };
                 } catch (error) {
-                    detail = undefined;
                     activePlanId = null;
                     return {
                         deleted: true,
@@ -126,7 +120,6 @@ export default createApp({
         const closePlan = async (planId: string) => {
             if (activePlanId !== planId) return null;
             await planningService.setActivePlanId(desktopId, null);
-            detail = undefined;
             activePlanId = null;
             return publish('The active plan selection was cleared on disk. The new pages could not be prepared.');
         };
@@ -322,16 +315,14 @@ export default createApp({
             addPhase, deletePhase, completePhase, addTask, updateTask, deleteTask, completeTask,
         });
         app.defineViewTypes([RootType, PlanListType, PlanDetailType]);
-        const root = createView(RootType);
-        const list = createView(PlanListType);
-        function frames(id: string | null, selected?: ViewHandle<typeof PlanDetailType>) {
+        function frames(id: string | null) {
             const plan = plans.find(plan => plan.id === id) ?? null;
-            return [root.frame(), list.frame(({ ref }) => ({
+            return [RootType.frame(), PlanListType.frame(({ ref }) => ({
                 body: planListContent(ref, plans, plan),
                 name: plan ? 'Plan List (Active Plan Open)' : 'Plan List',
                 context: { activePlanId: id },
-            })), ...(selected && plan ? [selected.frame(({ ref }) => ({
-                body: planDetailContent(ref, plan), name: 'Plan: ' + plan.title,
+            })), ...(plan ? [PlanDetailType.frame(({ ref }) => ({
+                key: plan.id, body: planDetailContent(ref, plan), name: 'Plan: ' + plan.title,
                 context: { planId: plan.id },
             }))] : [])];
         }

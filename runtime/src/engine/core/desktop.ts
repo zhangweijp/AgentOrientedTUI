@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import {
-    AOTUIError, type AppID, type DesktopID, type ReceiptAccess, type ReceiptLocator, type WaitOptions,
+    AOTUIError, type AppID, type DesktopID, type ReceiptAccess, type ReceiptLocator, type Turn, type WaitOptions,
 } from '@aotui/core';
 import { createTurnCoordinator } from '@aotui/core/host';
 import type { UpdateSignal } from '../../spi/core/signals.js';
@@ -28,6 +29,13 @@ const receiptUnavailable: ReceiptAccess = Object.freeze({
     status: 'unavailable',
     issue: Object.freeze({ code: 'RESULT_UNAVAILABLE', message: 'The original receipt is unavailable.' }),
 });
+
+const turnOwners = new WeakMap<Turn<never>, { desktop: IDesktop; scope: string }>();
+
+export function desktopTurnScope(desktop: IDesktop, turn: Turn<never>): string | undefined {
+    const owner = turnOwners.get(turn);
+    return owner?.desktop === desktop ? owner.scope : undefined;
+}
 
 export class Desktop implements IDesktop {
     private closeHandle?: CloseHandle;
@@ -130,7 +138,9 @@ export class Desktop implements IDesktop {
 
     beginTurn() {
         this.assertActive();
-        return this.turns.beginTurn();
+        const turn = this.turns.beginTurn();
+        turnOwners.set(turn, { desktop: this, scope: randomUUID() });
+        return turn;
     }
 
     async readReceipt(locator: ReceiptLocator, options?: WaitOptions): Promise<ReceiptAccess> {

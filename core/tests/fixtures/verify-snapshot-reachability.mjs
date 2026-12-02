@@ -51,11 +51,10 @@ async function verifyProducerGenerations() {
         }]);
         return weak;
     })();
-    const owner = {};
     const generations = Array.from({ length: 12 }, (_, generation) => {
         const value = { generation };
         const committed = commitAppFrame(projection, registry, () => ({ views: [{
-            owner, type: 'File', body: String(generation), refs: [], context: value,
+            type: 'File', body: String(generation), refs: [], context: value,
         }] }));
         assert.equal(committed.ok, true, committed.issue?.message);
         const stored = projection.nextPublication().draft.viewContexts.File;
@@ -80,7 +79,6 @@ function fixture(instanceId) {
     const projection = new SemanticProjectionCoordinator({ identity: () => identity });
     const registry = createViewOwnedTools(identity.appId, instanceId);
     const turns = createTurnCoordinator();
-    const owner = {};
     let projectedPayload;
     registry.defineViewTypes([{ name: 'File', multiplicity: 'single', contextual: true,
         tools: [{ ...definition, execute: (_args, context) => ({ success: true, data: context.label }) }],
@@ -92,7 +90,8 @@ function fixture(instanceId) {
             assert.equal(ref.scope, 'private');
             // Observe the actual frozen Receiver value, without retaining it in the fixture.
             projectedPayload = new WeakRef(ref.target.payload);
-            return { refs: [{ viewId: 'File', refId: ref.id }], toolIds: Object.keys(source.tools), closeViewIds: ['File'] };
+            return { views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
+                refs: [{ viewId: 'File', refId: ref.id }], closeViewIds: ['File'] };
         },
         authorize: () => true,
         canReadReceipt: () => true,
@@ -103,7 +102,7 @@ function fixture(instanceId) {
         assert.equal(acquired.status, 'acquired');
         return { status: 'sampled', hold: acquired.hold, execution: {
             resolve: operation => ({ execute: (invocation, context) => operation.kind === 'tool'
-                ? registry.invokeTypeTool(operation.tool, operation.receiver, invocation.effectiveInput, context)
+                ? registry.invokeTypeTool(operation.tool, operation.receiver, invocation.effectiveArgs, context)
                 : registry.closeView(operation.viewType, operation.receiver, context) }),
         } };
     } });
@@ -111,7 +110,7 @@ function fixture(instanceId) {
     return {
         turns,
         async sample(label) {
-            const committed = commitAppFrame(projection, registry, () => ({ views: [{ owner, type: 'File', body: label,
+            const committed = commitAppFrame(projection, registry, () => ({ views: [{ type: 'File', body: label,
                 refs: [{ id: 'secret', scope: 'private', value: { label, nested: { data: label } }, valueSchema: { type: 'object' } }],
                 context: { label },
             }] }));
@@ -148,7 +147,7 @@ function fixture(instanceId) {
 
 function adopt(turn, snapshot) {
     const apps = snapshot ? [{ appId: snapshot.appId, instanceId: snapshot.instanceId,
-        viewIds: ['File'], toolIds: snapshot.tools.map(tool => tool.id),
+        views: [{ viewId: 'File', toolIds: snapshot.views[0].toolIds }],
         refs: [{ viewId: 'File', refId: 'secret' }], closeViewIds: ['File'] }] : [];
     const result = turn.adopt({ apps });
     assert.equal(result.status, 'adopted', result.issue?.message);
@@ -192,8 +191,8 @@ async function verifyStoppedSource(mode) {
         await app.stop();
         if (mode === 'active at stop') {
             assert.equal(turn.isCurrent, true);
-            assert.equal(turn.inspectRef('$ref.probe.File.secret', 'schema').status, 'ready');
-            assert.equal(turn.inspectRef('$ref.probe.File.secret', 'value').issue.code, 'REF_VALUE_PRIVATE');
+            assert.equal(turn.inspectRef('probe.File.secret', 'schema').status, 'ready');
+            assert.equal(turn.inspectRef('probe.File.secret', 'value').issue.code, 'REF_VALUE_PRIVATE');
             await verify('stopped source/active turn', () => reachability(first.weak), { ...absent, payload: true });
             assert.deepEqual(turn.release(), []);
         }

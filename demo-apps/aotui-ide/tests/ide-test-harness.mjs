@@ -133,9 +133,9 @@ async function capture(x) {
     return { turn, observation: result.observation };
 }
 function adopt(turn, observation) {
-    const { appId, instanceId, views, tools, refs } = observation;
-    const result = turn.adopt({ apps: [{ appId, instanceId, viewIds: views.map(view => view.id),
-        toolIds: tools.map(tool => tool.id), refs: refs.map(({ viewId, refId, consumers }) => ({
+    const { appId, instanceId, views, refs } = observation;
+    const result = turn.adopt({ apps: [{ appId, instanceId, views: views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
+        refs: refs.map(({ viewId, refId, consumers }) => ({
             viewId, refId, ...(consumers === undefined ? {} : { consumers }),
         })),
         closeViewIds: views.filter(view => view.canClose).map(view => view.id) }] });
@@ -153,7 +153,7 @@ async function invoke(x, name, args, { view = 'workspace', status = 'succeeded',
         const before = x.updates, started = performance.now();
         const identity = { appId: observation.appId, invocationId: 'ide-' + ++sequence };
         const reply = await turn.invoke(name === 'closeView' ? { ...identity, kind: 'closeView', viewId: view } :
-            { ...identity, kind: 'tool', toolId: tool.id, ...(tool.multiplicity === 'multiple' ? { viewId: view } : {}), input: args });
+            { ...identity, kind: 'tool', toolId: tool.id, ...(tool.multiplicity === 'multiple' ? { viewId: view } : {}), args });
         const outcome = reply.status === 'completed' ? reply.result.success ? 'succeeded' : 'failed' : reply.status;
         facts.calls.push({ name, view, status: outcome, elapsedMs: performance.now() - started, reply });
         assert.equal(outcome, status, name + ': ' + JSON.stringify(reply));

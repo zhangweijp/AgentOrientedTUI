@@ -1,4 +1,4 @@
-import { compileValueSchema, isRefId, SnapshotDataError, type JsonValue, type RefScope } from '@aotui/core';
+import { canonicalJson, compileValueSchema, isRefId, SnapshotDataError, type JsonValue, type RefScope } from '@aotui/core';
 import type { AppFrameRef } from '@aotui/core/producer';
 import { exportSchema, schemaDeclarationError, SchemaExportError } from '../tools/schema-export.js';
 import type { AuthorSchema, JsonSchemaObject, SchemaInput } from '../tools/schema-types.js';
@@ -34,12 +34,16 @@ function validateNominalType(type: unknown, path: string): asserts type is strin
         invalid(path, 'Ref type must be non-empty and contain no whitespace, control character or reserved Markdown marker syntax.');
 }
 
-function publicationSchema(id: string, schema: unknown): JsonSchemaObject {
+function publicationSchema(frame: { previousSchema?: string }, id: string, schema: unknown): JsonSchemaObject {
     if (schema === undefined) invalid('Ref ' + id + '.schema', 'Declare a schema for every published Ref.');
     try {
         const valueSchema = exportSchema(schema);
-        const compiled = compileValueSchema(valueSchema);
-        if (!compiled.ok) throw schemaDeclarationError(compiled.issue);
+        const key = canonicalJson(valueSchema);
+        if (frame.previousSchema !== key) {
+            const compiled = compileValueSchema(valueSchema);
+            if (!compiled.ok) throw schemaDeclarationError(compiled.issue);
+            frame.previousSchema = key;
+        }
         return valueSchema;
     } catch (error) {
         if (error instanceof SchemaExportError)
@@ -49,7 +53,7 @@ function publicationSchema(id: string, schema: unknown): JsonSchemaObject {
 }
 
 export function collectFrameRefs(build: FrameCallback<unknown>) {
-    let current: { ids: Set<string>; refs: AppFrameRef[] } | undefined = { ids: new Set(), refs: [] };
+    let current: { ids: Set<string>; refs: AppFrameRef[]; previousSchema?: string } | undefined = { ids: new Set(), refs: [] };
     try {
         return { output: build({ ref }), refs: Object.freeze(current.refs) };
     } finally {
@@ -88,15 +92,15 @@ export function collectFrameRefs(build: FrameCallback<unknown>) {
                 invalid(path + '.scope', 'Declare Ref scope as private, protected or public.');
             if (itemType !== undefined && !Array.isArray(value))
                 invalid(path + '.itemType', 'An itemType requires an array value.');
-            const valueSchema = publicationSchema(id, schema);
+            const valueSchema = publicationSchema(frame, id, schema);
             const slot = frame.refs.length;
-            frame.refs.push({
+            frame.refs.push(Object.freeze({
                 id, scope, valueSchema,
                 // Core Producer captures and validates the raw author value at commit.
                 value: value as JsonValue,
                 ...(refType === undefined ? {} : { refType }),
                 ...(itemType === undefined ? {} : { itemType }),
-            });
+            }));
             return refLink(id, slot);
         } catch (error) {
             frame.ids.delete(id);

@@ -1,15 +1,14 @@
-import Type from 'typebox';
 import { defineViewType, refParam, type JsonValue, type ToolResult } from '@aotui/sdk';
 
-const jsonList = Type.Array(Type.Unknown(), { maxItems: 8 });
-const itemValue = Type.Union([
-    Type.String(), Type.Integer(), Type.Boolean(), Type.Null(), jsonList,
-    Type.Object({ nested: jsonList }, { additionalProperties: false }),
-]);
+const jsonList = { type: 'array', items: {}, maxItems: 8 } as const;
+const itemValue = { anyOf: [
+    { type: 'string' }, { type: 'integer' }, { type: 'boolean' }, { type: 'null' }, jsonList,
+    { type: 'object', properties: { nested: jsonList }, required: ['nested'], additionalProperties: false },
+] } as const;
 export const itemRefOptions = { scope: 'protected' as const, refType: 'Data', schema: itemValue };
-export const listRefOptions = { scope: 'protected' as const, refType: 'Data', itemType: 'Data', schema: Type.Array(itemValue) };
+export const listRefOptions = { scope: 'protected' as const, refType: 'Data', itemType: 'Data', schema: { type: 'array', items: itemValue } as const };
 type ItemValue = string | number | boolean | null | readonly JsonValue[] | { readonly nested: readonly JsonValue[] };
-const operation = Type.Enum(['null', 'reset', 'reverse', 'empty', 'close', 'open', 'invalid', 'oversized', 'wait']);
+const operation = { type: 'string', enum: ['null', 'reset', 'reverse', 'empty', 'close', 'open', 'invalid', 'oversized', 'wait'] } as const;
 
 type Change = (update: (state: State) => State) => ToolResult | void;
 
@@ -18,14 +17,14 @@ export function defineWorkViewTypes(change: Change, options: WorkItemOptions) {
         tools: {
             update: {
                 description: 'Change which work items and values are shown.',
-                inputSchema: Type.Object({
+                inputSchema: { type: 'object', properties: {
                     operation,
-                    options: Type.Optional(Type.Object({
-                        numbers: Type.Array(Type.Union([Type.Integer({ minimum: 0, maximum: 5 }), Type.Null()]), { maxItems: 2 }),
-                        mode: Type.Literal('keep'),
-                        'x-aotui-ref-kind': Type.Optional(Type.Literal('business')),
-                    }, { additionalProperties: false })),
-                }, { additionalProperties: false }),
+                    options: { type: 'object', properties: {
+                        numbers: { type: 'array', items: { anyOf: [{ type: 'integer', minimum: 0, maximum: 5 }, { type: 'null' }] }, maxItems: 2 },
+                        mode: { type: 'string', const: 'keep' },
+                        'x-aotui-ref-kind': { type: 'string', const: 'business' },
+                    }, required: ['numbers', 'mode'], additionalProperties: false },
+                }, required: ['operation'], additionalProperties: false } as const,
                 async execute({ input: { operation } }) {
                     if (operation === 'wait') await options.prepare?.();
                     const receipt = change(state => {
@@ -53,18 +52,18 @@ export function defineWorkViewTypes(change: Change, options: WorkItemOptions) {
     });
 
     const ItemType = defineViewType({ multiplicity: 'multiple',
-        name: 'Item',
+        name: 'Item', idPrefix: selectedViewPrefix,
         tools: {
             inspect: {
                 description: 'Record a selection in the Workspace View.',
-                inputSchema: Type.Object({
+                inputSchema: { type: 'object', properties: {
                     selected: refParam('Data', itemValue),
-                    elements: Type.Optional(Type.Array(refParam('Data', itemValue), { maxItems: 3 })),
-                    text: Type.Optional(Type.String({ default: 'example' })),
-                    'x-aotui-ref-value': Type.Optional(Type.Object({
-                        'x-aotui-parameter-contract': Type.Literal('business'),
-                    }, { default: { 'x-aotui-parameter-contract': 'business' }, additionalProperties: false })),
-                }, { additionalProperties: false }),
+                    elements: { type: 'array', items: refParam('Data', itemValue), maxItems: 3 },
+                    text: { type: 'string', default: 'example' },
+                    'x-aotui-ref-value': { type: 'object', properties: {
+                        'x-aotui-parameter-contract': { type: 'string', const: 'business' },
+                    }, required: ['x-aotui-parameter-contract'], default: { 'x-aotui-parameter-contract': 'business' }, additionalProperties: false },
+                }, required: ['selected'], additionalProperties: false } as const,
                 execute({ input }) {
                     return change(state => ({ ...state, inspections: state.inspections + 1,
                         note: JSON.stringify({ selected: input.selected, elements: input.elements, text: input.text,
@@ -74,7 +73,7 @@ export function defineWorkViewTypes(change: Change, options: WorkItemOptions) {
             },
             count: {
                 description: 'Confirm the selected value is a non-negative integer.',
-                inputSchema: Type.Object({ selected: refParam('Data', Type.Integer({ minimum: 0 })) }, { additionalProperties: false }),
+                inputSchema: { type: 'object', properties: { selected: refParam('Data', { type: 'integer', minimum: 0 }) }, required: ['selected'], additionalProperties: false } as const,
                 execute() { return { success: true }; },
             },
         },
@@ -85,9 +84,8 @@ export function defineWorkViewTypes(change: Change, options: WorkItemOptions) {
 
 export const label = 'Selected [work] \\ item';
 export const selectedViewPrefix = 'billing_export_2026_11';
-export const otherViewPrefix = 'b';
 export const selectedViewId = 'billing_export_2026_11_3';
-export const otherViewId = 'b_2';
+export const otherViewId = 'billing_export_2026_11_2';
 const initialItems = [0, false, '', null, { nested: [1, [false]] }] as const;
 
 export interface State {

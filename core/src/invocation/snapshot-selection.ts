@@ -1,6 +1,6 @@
 import { copyWireJson } from '../snapshot/json.js';
 import { LOCAL_JSON_LIMITS } from '../snapshot/snapshot-support.js';
-import { isAppId, isInstanceName, isRefId, type StoredSnapshot } from '../snapshot/types.js';
+import { isAppId, isInstanceName, isRefId, type StoredSnapshot, type ViewSnapshot, type ViewToolReceiver } from '../snapshot/types.js';
 import { refConsumerAllowed } from '../tool/ref-path.js';
 import { refSelectionKey } from '../tool/snapshot-value-arguments.js';
 import type { AppObservation, Issue, RefConsumer, RefGrant } from './app-interaction-types.js';
@@ -20,7 +20,7 @@ export function snapshotFailure(code: string, message: string, path?: string): n
 
 const jsonLimits = { ...LOCAL_JSON_LIMITS, maxCanonicalBytes: LOCAL_JSON_LIMITS.maxApproxBytes };
 const invalidProject = (path: string): never =>
-    snapshotFailure('SNAPSHOT_PROJECT_INVALID', 'Select only the original Ref, Tool and close grants, once each.', path);
+    snapshotFailure('SNAPSHOT_PROJECT_INVALID', 'Select only original Views, their enabled Tools and Refs, and their available close actions, once each.', path);
 const invalidSelection = (path: string): never =>
     snapshotFailure('TURN_SELECTION_INVALID', 'Select each granted View, Tool, Ref or close action once from its original sample.', path);
 type Invalid = (path: string) => never;
@@ -48,6 +48,19 @@ function selectIds(input: unknown, allowed: ReadonlySet<string>, invalid: Invali
         ids.add(id);
     }
     return ids;
+}
+
+function selectViews(input: unknown, views: ReadonlyMap<string, ViewSnapshot>, invalid: Invalid) {
+    if (!Array.isArray(input) || input.length > views.size) return invalid('$.views');
+    const selected = new Map<string, ReadonlySet<string>>();
+    for (const [index, entry] of input.entries()) {
+        const path = '$.views[' + index + ']';
+        const { viewId, toolIds } = exact(entry, ['viewId', 'toolIds'], [], invalid, path);
+        const view = typeof viewId === 'string' ? views.get(viewId) : undefined;
+        if (!view || selected.has(view.id)) return invalid(path + '.viewId');
+        selected.set(view.id, selectIds(toolIds, new Set(view.toolIds), invalid, path + '.toolIds'));
+    }
+    return selected;
 }
 
 function readRefGrants(input: unknown, invalid: Invalid) {
@@ -79,50 +92,60 @@ function readRefGrants(input: unknown, invalid: Invalid) {
 }
 
 export function projectSnapshot(source: StoredSnapshot, input: unknown, canExposeTools?: () => boolean): SnapshotMetadata {
-    const grant = jsonRecord(input, ['refs', 'toolIds', 'closeViewIds'], invalidProject, '$');
+    const grant = jsonRecord(input, ['views', 'refs', 'closeViewIds'], invalidProject, '$');
+    const selection = selectViews(grant.views, new Map(source.views.map(view => [view.id, view])), invalidProject);
     const refs = readRefGrants(grant.refs, invalidProject);
-    const toolIds = selectIds(grant.toolIds, new Set(Object.keys(source.tools)), invalidProject, '$.toolIds');
-    const close = selectIds(grant.closeViewIds, new Set(source.views.filter(view => view.canClose).map(view => view.id)),
+    const close = selectIds(grant.closeViewIds, new Set(source.views.filter(view => view.canClose && selection.has(view.id)).map(view => view.id)),
         invalidProject, '$.closeViewIds');
     const projectedRefs = Object.values(source.refs).flatMap(ref => {
         const { ownerViewId: viewId, id: refId, scope, refType, itemType, valueSchema } = ref;
         const allowed = refs.get(refSelectionKey(viewId, refId));
-        if (!allowed) return [];
+        if (!allowed || !selection.has(viewId)) return [];
         return [Object.freeze({ ...allowed, scope, valueSchema: valueSchema as SnapshotMetadata['refs'][number]['valueSchema'],
             ...(refType === undefined ? {} : { refType }), ...(itemType === undefined ? {} : { itemType }) })];
     });
     if (projectedRefs.length !== refs.size) return invalidProject('$.refs');
     const exposeTools = canExposeTools === undefined || canExposeTools();
     if (typeof exposeTools !== 'boolean') return invalidProject('$');
-    const views = source.views.map(view => Object.freeze({ ...view,
-        toolIds: Object.freeze(exposeTools ? view.toolIds.filter(id => toolIds.has(id)) : []),
-        canClose: exposeTools && close.has(view.id),
-    }));
-    const tools = exposeTools ? Object.values(source.tools).filter(tool => toolIds.has(tool.id)) : [];
-    return Object.freeze({ views: Object.freeze(views), refs: Object.freeze(projectedRefs),
-        tools: Object.freeze(tools) as SnapshotMetadata['tools'] });
+    const usedTools = new Set<string>();
+    const views = source.views.flatMap(view => {
+        const selected = selection.get(view.id);
+        if (!selected) return [];
+        const toolIds = Object.freeze(exposeTools ? view.toolIds.filter(id => selected.has(id)) : []);
+        for (const id of toolIds) usedTools.add(id);
+        return [Object.freeze({ ...view, toolIds, canClose: exposeTools && close.has(view.id) })];
+    });
+    const tools = Object.values(source.tools).filter(tool => usedTools.has(tool.id));
+    return Object.freeze({ views: Object.freeze(views), refs: Object.freeze(projectedRefs), tools: Object.freeze(tools) });
 }
 
 export function selectSnapshot(snapshot: AppObservation, input: unknown) {
-    const selection = jsonRecord(input, ['viewIds', 'toolIds', 'refs', 'closeViewIds'], invalidSelection, '$');
+    const selection = jsonRecord(input, ['views', 'refs', 'closeViewIds'], invalidSelection, '$');
     const views = new Map(snapshot.views.map(view => [view.id, view]));
-    const viewIds = selectIds(selection.viewIds, new Set(views.keys()), invalidSelection, '$.viewIds');
-    const eligible = new Set<string>();
-    for (const id of viewIds) {
-        for (const tool of views.get(id)!.toolIds) eligible.add(tool);
+    const selected = selectViews(selection.views, views, invalidSelection);
+    const receivers = new Map<string, Map<string, ViewToolReceiver>>();
+    for (const [viewId, toolIds] of selected) {
+        const receiver = Object.freeze({ viewId, viewInstanceId: views.get(viewId)!.viewInstanceId });
+        for (const toolId of toolIds) {
+            let byView = receivers.get(toolId);
+            if (!byView) {
+                byView = new Map();
+                receivers.set(toolId, byView);
+            }
+            byView.set(viewId, receiver);
+        }
     }
-    const toolIds = selectIds(selection.toolIds, eligible, invalidSelection, '$.toolIds');
     const closeViewIds = selectIds(selection.closeViewIds, new Set(snapshot.views.filter(view => view.canClose).map(view => view.id)),
         invalidSelection, '$.closeViewIds');
     const allowedRefs = new Map(snapshot.refs.map(ref => [refSelectionKey(ref.viewId, ref.refId), ref]));
     const refs = new Map<string, RefGrant & { readonly viewInstanceId: string }>();
     for (const [key, ref] of readRefGrants(selection.refs, invalidSelection)) {
         const allowed = allowedRefs.get(key);
-        if (!allowed || !viewIds.has(ref.viewId) ||
+        if (!allowed || !selected.has(ref.viewId) ||
             ref.consumers?.some(consumer => !refConsumerAllowed(allowed.consumers, consumer))) return invalidSelection('$.refs');
         const consumers: readonly RefConsumer[] | undefined = ref.consumers ?? allowed.consumers;
         refs.set(key, Object.freeze({ viewId: ref.viewId, refId: ref.refId, viewInstanceId: views.get(ref.viewId)!.viewInstanceId,
             ...(consumers === undefined ? {} : { consumers }) }));
     }
-    return { viewIds, toolIds, closeViewIds, refs };
+    return { receivers, closeViewIds, refs };
 }

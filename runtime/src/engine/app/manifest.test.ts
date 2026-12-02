@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readAppManifest } from './manifest.js';
-import { APP_LIFECYCLE_PROTOCOL, VIEW_TYPE_TOOL_PROTOCOL } from '@aotui/core/producer';
 import { createRuntime } from '../../facades/facades.js';
 
 let directory: string;
@@ -19,7 +18,6 @@ async function app(fields: Record<string, unknown> = {}) {
     await writeFile(modulePath, 'throw new Error("Discovery must not import the App.");');
     await writeFile(manifestPath, JSON.stringify({
         app_name: '3' + 'a'.repeat(50), version: '1.0.0', description: 'Declared description',
-        toolAuthoringProtocol: VIEW_TYPE_TOOL_PROTOCOL, appLifecycleSupport: APP_LIFECYCLE_PROTOCOL,
         entry: { main: './dist/entry.mjs' }, ...fields,
     }));
     return { modulePath, manifestPath };
@@ -47,9 +45,6 @@ it('rejects unmatched and nonexistent explicit files without falling back to the
 it.each([
     [{ app_name: '' }, 'APP_MANIFEST_INVALID', 'app_name'],
     [{ entry: { main: './dist/missing.mjs' } }, 'APP_MANIFEST_INVALID', 'entry.main'],
-    [{ toolAuthoringProtocol: 'old' }, 'APP_AUTHORING_PROTOCOL_UNSUPPORTED', 'toolAuthoringProtocol'],
-    [{ appLifecycleSupport: 'old' }, 'APP_LIFECYCLE_UNSUPPORTED', 'appLifecycleSupport'],
-    [{ appLifecycleSupport: 'app-lifecycle-v3' }, 'APP_LIFECYCLE_UNSUPPORTED', 'appLifecycleSupport'],
 ] as const)('rejects invalid static fields (%s) with a located diagnostic', async (fields, code, field) => {
     const { manifestPath } = await app(fields);
     const error = await readAppManifest(directory).catch(reason => reason);

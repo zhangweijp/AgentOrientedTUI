@@ -61,7 +61,7 @@ async function prepare(desktop, apps) {
 function adopt({ turn, snapshots }) {
     try {
         const adopted = turn.adopt({ apps: snapshots.map(snapshot => ({ appId: snapshot.appId, instanceId: snapshot.instanceId,
-            viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+            views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
             refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [],
         })) });
         assert.equal(adopted.status, 'adopted');
@@ -72,7 +72,7 @@ function adopt({ turn, snapshots }) {
 function request(snapshot, name, invocationId, input) {
     const tool = snapshot.tools.find(tool => tool.name === name);
     assert.ok(tool, `${snapshot.appId} ${name}`);
-    return { kind: 'tool', appId: snapshot.appId, toolId: tool.id, invocationId, input };
+    return { kind: 'tool', appId: snapshot.appId, toolId: tool.id, invocationId, args: input };
 }
 async function refresh(requests, success = true) {
     const results = await Promise.all(requests.map(item => turn.invoke(item)));
@@ -172,8 +172,8 @@ app["run"](connection=MeasuredConnection())
             const full = projectDesktop(planInput);
             assert.equal(full.status, 'ready');
             assert.equal(compact.status, 'ready');
-            assert.equal(full.selection.turn, candidate.turn);
-            assert.equal(compact.selection.turn, candidate.turn);
+            assert.equal(full.turn, candidate.turn);
+            assert.equal(compact.turn, candidate.turn);
             assert.equal(full.views.some(view => view.content.includes(expectedPrefix(generation))), true);
             presentationBytes = Buffer.byteLength(JSON.stringify(full.views));
             assert.equal(turn.isCurrent, true);

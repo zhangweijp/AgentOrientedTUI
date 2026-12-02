@@ -7,7 +7,5 @@
   "entry": {
     "main": "dist/index.js",
     "types": "dist/index.d.ts"
-  },
-  "toolAuthoringProtocol": "view-type-tools-v11",
-  "appLifecycleSupport": "app-lifecycle-v4"
+  }
 }

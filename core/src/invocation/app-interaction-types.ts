@@ -38,19 +38,21 @@ export type ObserveResult = Readonly<{ status: 'observed'; apps: readonly AppObs
 export type PreviewResult = Readonly<AppIdentity & { status: 'previewed';
     views: readonly Pick<ViewSnapshot, 'id' | 'type' | 'name' | 'viewInstanceId' | 'static' | 'body'>[] }>
     | Readonly<{ status: 'rejected'; issue: Issue }>;
+export type ViewGrant = Readonly<{ viewId: string; toolIds: readonly string[] }>;
+export type AppSelection = Readonly<{
+    views: readonly ViewGrant[];
+    refs: readonly RefGrant[];
+    closeViewIds: readonly string[];
+}>;
 export interface TurnSelection {
     readonly turn?: Turn<never>;
-    readonly apps: readonly Readonly<AppIdentity & {
-        viewIds: readonly string[];
-        toolIds: readonly string[];
-        refs: readonly RefGrant[];
-        closeViewIds: readonly string[];
-    }>[];
+    readonly apps: readonly (AppIdentity & AppSelection)[];
 }
 export type AdoptTurnResult = Readonly<{ status: 'adopted'; cleanupIssues: readonly Issue[] }>
     | Readonly<{ status: 'rejected'; issue: Issue }>;
+export type RefSlot = Readonly<{ param: string; index?: number }>;
 export type Invocation = Readonly<{ invocationId: string; appId: AppID }> & (
-    | Readonly<{ kind: 'tool'; toolId: string; viewId?: string; input: JsonObject }>
+    | Readonly<{ kind: 'tool'; toolId: string; viewId?: string; args: JsonObject; refSlots?: readonly RefSlot[] }>
     | Readonly<{ kind: 'closeView'; viewId: string }>
 );
 export type InspectRefMode = 'schema' | 'value';
@@ -87,8 +89,8 @@ export type InvocationSource = AppIdentity & Readonly<{ snapshotId: string }> & 
 export interface InvocationContext {
     readonly invocationId: string;
     readonly source: InvocationSource;
-    readonly rawInput: JsonObject;
-    readonly effectiveInput: JsonObject;
+    readonly rawArgs: JsonObject;
+    readonly effectiveArgs: JsonObject;
     readonly refSources: readonly SnapshotValueRefSource[];
     readonly signal: CancellationSignal;
 }
@@ -112,8 +114,7 @@ export interface RetainedExecution {
 }
 export interface AppInteractionPolicy {
     project(context: Readonly<{ source: Pick<StoredSnapshot, 'id' | 'appId' | 'instanceId' | 'views' | 'refs' | 'tools'>; signal: CancellationSignal }>):
-        Readonly<{ refs: readonly RefGrant[]; toolIds: readonly string[]; closeViewIds: readonly string[] }>
-        | Promise<Readonly<{ refs: readonly RefGrant[]; toolIds: readonly string[]; closeViewIds: readonly string[] }>>;
+        AppSelection | Promise<AppSelection>;
     authorize(context: InvocationContext): boolean | Promise<boolean>;
     canReadReceipt(metadata: ReceiptMetadata, signal: CancellationSignal): boolean | Promise<boolean>;
 }

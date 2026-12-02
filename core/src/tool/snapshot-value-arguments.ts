@@ -1,14 +1,12 @@
 import { checkJsonLimits, JsonCopyLimitError, measureJson } from '../snapshot/json.js';
 import { EXECUTION_ALLOCATION_LIMITS, REF_SOURCE_ESTIMATE_BYTES, refKey } from '../snapshot/snapshot-support.js';
-import type { JsonValue, RefScope, StoredSnapshot } from '../snapshot/types.js';
+import type { JsonObject, JsonValue, RefScope, StoredSnapshot } from '../snapshot/types.js';
 import type { ToolParameterContract } from './tool-parameters.js';
-import type { RefConsumer, RefGrant } from '../invocation/app-interaction-types.js';
+import type { RefConsumer, RefGrant, RefSlot } from '../invocation/app-interaction-types.js';
 import { parseRefAddress } from './ref-parameters.js';
-import { REF_ADDRESS_PREFIX, decodeRefLiteral, isArrayElementPath, readRefPath, refConsumerAllowed, refPath, scopeAllows,
+import { isArrayElementPath, readRefPath, refConsumerAllowed, refPath, scopeAllows,
     type LocalRefUse, type RefAddress } from './ref-path.js';
 
-type JsonObject = Readonly<Record<string, JsonValue>>;
-type Slot = Readonly<{ param: string; index?: number }>;
 export type SelectedRefGrant = Readonly<RefGrant & { viewInstanceId: string }>;
 export interface RefArgumentSource {
     readonly snapshot: StoredSnapshot;
@@ -41,22 +39,37 @@ function schemaObject(value: JsonValue | undefined): JsonObject | undefined {
     return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : undefined;
 }
 
+export function normalizeRefSlots(slots: readonly RefSlot[]) {
+    for (const slot of slots) {
+        if (slot.index !== undefined && (!Number.isSafeInteger(slot.index) || slot.index < 0))
+            return rejected('TOOL_INVALID_ARGS', 'Ref slot index must be a non-negative safe integer.', refPath(slot.param, slot.index));
+    }
+    // String comparison follows the same UTF-16 key order as canonicalJson.
+    const sorted = [...slots].sort((left, right) => {
+        if (left.param !== right.param) return left.param < right.param ? -1 : 1;
+        return (left.index ?? -1) - (right.index ?? -1);
+    });
+    let previous: RefSlot | undefined;
+    for (const slot of sorted) {
+        if (previous?.param === slot.param && (previous.index === undefined || previous.index === slot.index))
+            return rejected('TOOL_INVALID_ARGS', 'Ref slots must be unique and cannot overlap.', refPath(slot.param, slot.index));
+        previous = slot;
+    }
+    return { status: 'normalized' as const, slots: Object.freeze(sorted) };
+}
+
 /** Resolve complete argument slots against the original adopted Snapshot data. */
 export function prepareViewTypeParameters(
-    sources: ReadonlyMap<string, RefArgumentSource>, receiver: RefConsumer, contract: ToolParameterContract, input: JsonObject,
+    sources: ReadonlyMap<string, RefArgumentSource>, receiver: RefConsumer, contract: ToolParameterContract, args: JsonObject,
+    refSlots: readonly RefSlot[] = [],
     admit: (effective: JsonObject) => void = effective => checkJsonLimits(effective, EXECUTION_ALLOCATION_LIMITS),
 ) {
     const refSources: SnapshotValueRefSource[] = [];
     let remainingExpansion = EXECUTION_ALLOCATION_LIMITS.maxApproxBytes;
 
-    function resolve(value: JsonValue, slot: Slot, schema?: JsonObject): JsonValue {
-        const expectedType = schema?.['x-aotui-ref-kind'];
-        if (typeof value !== 'string' || !value.startsWith(REF_ADDRESS_PREFIX)) {
-            if (expectedType !== undefined) fail('REF_TYPE_MISMATCH', 'Choose a published Ref of type ' + expectedType + '.', slot);
-            return typeof value === 'string' ? decodeRefLiteral(value) : value;
-        }
-        const address = parseRefAddress(value);
-        if (!address) fail('TOOL_INVALID_ARGS', 'Use a complete $ref.app_id.view_id.ref_id address. To quote literal text starting with dollar signs followed by ref., add one leading $.', slot);
+    function resolve(value: JsonValue, slot: RefSlot, expectedType?: JsonValue): JsonValue {
+        const address = typeof value === 'string' ? parseRefAddress(value) : undefined;
+        if (!address || typeof value !== 'string') fail('TOOL_INVALID_ARGS', 'Supply a bare app_id.view_id.ref_id address for this Ref slot.', slot);
         const { appId, viewId, refId, path } = address;
         const origin = sources.get(appId);
         if (!origin || origin.snapshot.appId !== appId) fail('REF_NOT_VISIBLE', 'Choose a Ref from an App in this turn.', slot);
@@ -77,32 +90,68 @@ export function prepareViewTypeParameters(
         if (!selected.found) fail('REF_TARGET_UNSUPPORTED', 'Ref path segment ' + (selected.segment + 1) + ' ' + selected.reason + '.', slot);
         remainingExpansion -= REF_SOURCE_ESTIMATE_BYTES;
         remainingExpansion -= measureJson(selected.value, { ...EXECUTION_ALLOCATION_LIMITS, maxApproxBytes: remainingExpansion });
-        refSources.push(Object.freeze({ ...address, ...slot, appId: origin.snapshot.appId, address: value, scope, ...(refType === undefined ? {} : { refType }),
+        refSources.push(Object.freeze({ ...address, param: slot.param, ...(slot.index === undefined ? {} : { index: slot.index }),
+            appId: origin.snapshot.appId, address: value, scope, ...(refType === undefined ? {} : { refType }),
             instanceId, snapshotId: origin.snapshotId,
             viewInstanceId: owner.viewInstanceId, value: selected.value }));
         return selected.value;
     }
 
     try {
-        if (Object.hasOwn(input, 'view_id')) fail('TOOL_INVALID_ARGS', 'Supply the receiving View separately.', { param: 'view_id' });
-        const properties = schemaObject(contract.schema.properties);
-        const additional = schemaObject(contract.schema.additionalProperties);
-        const effective = Object.freeze(Object.fromEntries(Object.entries(input).map(([param, value]) => {
-            const schema = (properties && Object.hasOwn(properties, param) ? schemaObject(properties[param]) : additional);
-            if (typeof value === 'string' && value.startsWith(REF_ADDRESS_PREFIX) && schema?.type === 'array' &&
-                schemaObject(schema.items)?.['x-aotui-ref-kind'] !== undefined)
-                fail('TOOL_INVALID_ARGS', 'Supply an array of published Ref addresses.', { param });
-            if (!Array.isArray(value) || schema?.['x-aotui-ref-kind'] !== undefined) return [param, resolve(value, { param }, schema)];
-            const positions = schema?.prefixItems;
-            let changed = false;
-            const values = value.map((item, index) => {
-                const itemSchema = Array.isArray(positions) && index < positions.length ? positions[index] : schema?.items;
-                const resolved = resolve(item, { param, index }, schemaObject(itemSchema));
-                changed ||= resolved !== item;
-                return resolved;
-            });
-            return [param, changed ? Object.freeze(values) : value];
-        }))) as JsonObject;
+        if (Object.hasOwn(args, 'view_id')) fail('TOOL_INVALID_ARGS', 'Supply the receiving View separately.', { param: 'view_id' });
+        const normalized = normalizeRefSlots(refSlots);
+        if (normalized.status === 'rejected') return normalized;
+        const byParam = new Map<string, RefSlot[]>();
+        for (const slot of normalized.slots) {
+            const list = byParam.get(slot.param);
+            if (list) list.push(slot);
+            else byParam.set(slot.param, [slot]);
+        }
+        const properties = contract.schema.properties as JsonObject;
+        const resolved = { ...args };
+        for (const [param, slots] of byParam) {
+            const first = slots[0]!;
+            if (!Object.hasOwn(args, param)) fail('TOOL_INVALID_ARGS', 'Ref slot must select a supplied business parameter.', first);
+            const value = args[param]!;
+            const schema = Object.hasOwn(properties, param) ? schemaObject(properties[param]) : undefined;
+            const expectedType = schema?.['x-aotui-ref-kind'];
+            const itemType = schemaObject(schema?.items)?.['x-aotui-ref-kind'];
+            if (first.index === undefined) {
+                if (itemType !== undefined)
+                    fail('TOOL_INVALID_ARGS', 'Mark each array element as a Ref slot.', first);
+                resolved[param] = resolve(value, first, expectedType);
+            } else {
+                if (expectedType !== undefined)
+                    fail('TOOL_INVALID_ARGS', 'Mark the whole parameter as a Ref slot.', first);
+                if (!Array.isArray(value)) fail('TOOL_INVALID_ARGS', 'An indexed Ref slot requires a supplied array.', first);
+                const items: JsonValue[] = value.slice();
+                for (const slot of slots) {
+                    const index = slot.index!;
+                    if (!Object.hasOwn(value, index)) fail('TOOL_INVALID_ARGS', 'Ref slot is outside the supplied array.', slot);
+                    items[index] = resolve(value[index], slot, itemType);
+                }
+                resolved[param] = Object.freeze(items);
+            }
+        }
+        for (const [param, declaration] of Object.entries(properties)) {
+            if (!Object.hasOwn(args, param)) continue;
+            const schema = schemaObject(declaration);
+            const slots = byParam.get(param);
+            const expectedType = schema?.['x-aotui-ref-kind'];
+            if (expectedType !== undefined && !slots)
+                fail('REF_TYPE_MISMATCH', 'Choose a published Ref of type ' + expectedType + '.', { param });
+            const value = args[param];
+            const itemType = schemaObject(schema?.items)?.['x-aotui-ref-kind'];
+            if (itemType !== undefined && Array.isArray(value) && (slots?.length ?? 0) < value.length) {
+                let index = 0;
+                for (const slot of slots ?? []) {
+                    if (slot.index !== index) break;
+                    index++;
+                }
+                fail('REF_TYPE_MISMATCH', 'Choose a published Ref of type ' + itemType + '.', { param, index });
+            }
+        }
+        const effective = Object.freeze(resolved);
         admit(effective);
         const result = contract.validateResolvedInput(effective);
         if (result.ok) return Object.freeze({ status: 'prepared' as const, effectiveArgs: result.value, refSources: Object.freeze(refSources) });
@@ -127,7 +176,7 @@ export function prepareViewTypeParameters(
 class BindingIssue extends Error {
     constructor(readonly code: string, message: string, readonly path: string) { super(message); }
 }
-function fail(code: string, message: string, slot: Slot): never {
+function fail(code: string, message: string, slot: RefSlot): never {
     throw new BindingIssue(code, message, refPath(slot.param, slot.index));
 }
 function rejected(code: string, message: string, path?: string) {

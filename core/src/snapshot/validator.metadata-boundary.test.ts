@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createSnapshotCore } from './store.js';
-import { validatePreparedSnapshot } from './validate-snapshot.js';
+import { captureViewTypes, validatePreparedSnapshot } from './validate-snapshot.js';
 import { canonicalJson, measureJson } from './json.js';
 import { SNAPSHOT_RECEIVE_LIMITS } from './snapshot-support.js';
 import { compileToolParameters } from '../tool/tool-parameters.js';
@@ -125,6 +125,27 @@ describe('Snapshot metadata boundary', () => {
         expect(validatePreparedSnapshot(long,{...SNAPSHOT_RECEIVE_LIMITS,maxApproxBytes:measureJson(long, SNAPSHOT_RECEIVE_LIMITS) - 1})).toMatchObject({
             ok:false,issue:{code:'SNAPSHOT_CAPACITY'},
         });
+    });
+
+    it.each(['bad-name', 'bad.name', 'bad name', '中文', 'edit\n', '', '_99'])
+    ('validates the same ASCII Tool name in sealed declarations and received frames %j', name => {
+        const base = fixture();
+        const namedId = JSON.stringify(['app', 'Type', name]);
+        const named = { ...base.tools[toolId], name, id: namedId };
+        const declaration = [{ name: 'Type', id: 'view', multiplicity: 'single', contextual: false, hasClose: false,
+            tools: [{ name, description: named.description, inputSchema: named.inputSchema }] }];
+        const frame = { ...base, views: [{ ...base.views[0], toolIds: [namedId] }], tools: { [namedId]: named } };
+        if (name === '_99') {
+            expect(() => captureViewTypes(declaration, SNAPSHOT_RECEIVE_LIMITS)).not.toThrow();
+            expect(validatePreparedSnapshot(frame).ok).toBe(true);
+        } else {
+            expect(() => captureViewTypes(declaration, SNAPSHOT_RECEIVE_LIMITS)).toThrow(expect.objectContaining({
+                code: 'SNAPSHOT_INVALID', path: '$.viewTypes[0].tools[0].name',
+            }));
+            expect(validatePreparedSnapshot(frame)).toMatchObject({
+                ok: false, issue: { code: 'SNAPSHOT_INVALID', path: '$.tools[' + JSON.stringify(namedId) + '].name' },
+            });
+        }
     });
 
     it.each([-1, 0, 1])('checks receiver copy allocation at the configured boundary %+i', delta => {

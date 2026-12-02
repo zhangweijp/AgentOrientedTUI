@@ -1,4 +1,4 @@
-import { isInstanceName, isViewTypeName, SnapshotDataError } from '@aotui/core';
+import { isInstanceName, isToolName, isViewTypeName, SnapshotDataError } from '@aotui/core';
 
 const unavailableInXml = /[^\t\n\r -\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]/gu;
 
@@ -23,6 +23,7 @@ export function buildViewMessageMarkup(view: {
     viewId: string;
     viewType: string;
     markup: string;
+    tools?: readonly string[];
 }): string {
     const { appId, viewId, viewType } = view;
     for (const [field, valid] of [
@@ -30,6 +31,9 @@ export function buildViewMessageMarkup(view: {
     ]) {
         if (!valid) throw new SnapshotDataError('SNAPSHOT_INVALID', '$.view.attributes.' + field, 'Invalid View routing identity.');
     }
+    if (view.tools?.some(name => !isToolName(name)))
+        throw new SnapshotDataError('SNAPSHOT_INVALID', '$.view.attributes.tools', 'Invalid View Tool name.');
     const appName = escapeXmlText(view.appName).replace(/"/g, '&quot;').replace(/[\n\t]/g, char => `&#${char.charCodeAt(0)};`);
-    return `<view view_id="${viewId}" view_type="${viewType}" app_id="${appId}" app_name="${appName}">\n${escapeXmlText(view.markup)}\n</view>`;
+    const tools = view.tools === undefined ? '' : ` tools="${view.tools.join(',')}"`;
+    return `<view view_id="${viewId}" view_type="${viewType}" app_id="${appId}" app_name="${appName}"${tools}>\n${escapeXmlText(view.markup)}\n</view>`;
 }

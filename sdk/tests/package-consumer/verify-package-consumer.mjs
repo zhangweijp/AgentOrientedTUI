@@ -128,12 +128,12 @@ if (!host) {
       });
       definedViewType = Board.tools.pick.inputSchema.properties.item['x-aotui-ref-kind'] === 'WorkItem' &&
         !Object.hasOwn(Board.tools.pick.inputSchema.properties.item, 'type');
-      const page = actual.createView(Board);
       const rejectedFrame = { code: 'SNAPSHOT_INVALID', path: '$.frame' };
-      assert.throws(() => page.frame({ body: 'Record', refs: [] }), rejectedFrame);
-      assert.throws(() => page.frame(() => ({ body: 'Record', refs: [] })), rejectedFrame);
+      assert.throws(() => Board.frame({ body: 'Record', refs: [] }), rejectedFrame);
+      assert.throws(() => Board.frame(() => ({ body: 'Record', refs: [] })), rejectedFrame);
       const factory = actual.createApp({ app_name: 'consumer_check', initialize(app) { app.defineViewTypes([Board]); } });
-      builtApp = typeof factory?.app_name === 'string' && typeof factory.initialize === 'function';
+      builtApp = typeof factory?.app_name === 'string' && typeof factory.connect === 'function' &&
+        !Object.hasOwn(factory, 'initialize') && !Object.hasOwn(actual, 'createView');
     }
     const retiredRefExports = ['ref', 'arrayRef', 'formatRef'].filter(name => Object.hasOwn(actual, name));
     console.log(JSON.stringify({ loaded, loadedFiles, definedViewType, builtApp, core: actual.coreFixtureFacts, factory: typeof actual.createApp,
@@ -184,8 +184,8 @@ if (!host) {
     facts.manifest = JSON.parse(await fs.readFile(path.join(app, 'aoapp.json'), 'utf8'));
     assert.equal(facts.manifest.app_name, 'delivered_files');
     assert.equal(facts.manifest.entry.main, metadata.main);
-    assert.equal(facts.manifest.toolAuthoringProtocol, 'view-type-tools-v11');
-    assert.equal(facts.manifest.appLifecycleSupport, 'app-lifecycle-v4');
+    assert.equal(Object.hasOwn(facts.manifest, 'toolAuthoringProtocol'), false);
+    assert.equal(Object.hasOwn(facts.manifest, 'appLifecycleSupport'), false);
     const [archive] = JSON.parse(await checked(`${profile}-pack`, ['pack', '--json', '--ignore-scripts', '--pack-destination', output, app], 'npm'));
     const file = path.join(output, archive.filename);
     facts.artifact = { file, sha256: createHash('sha256').update(await fs.readFile(file)).digest('hex'), dependencies: metadata.dependencies };
@@ -243,7 +243,7 @@ export async function useTurn(desktop: IDesktop, app: RunningApp) {
     // @ts-expect-error The observation has no independently releasable owner.
     observation.release();
     const selection = { apps: [{ appId: observation.appId, instanceId: observation.instanceId,
-      viewIds: observation.views.map(({ id }) => id), toolIds: [], refs: [], closeViewIds: [] }] };
+      views: observation.views.map(({ id }) => ({ viewId: id, toolIds: [] })), refs: [], closeViewIds: [] }] };
     // @ts-expect-error Adoption belongs to the original Preparing Turn.
     desktop.adoptTurn(selection);
     const adopted = turn.adopt(selection);
@@ -293,8 +293,7 @@ if (!plain) {
   await fs.mkdir(app, { recursive: true });
   await fs.writeFile(path.join(app, 'index.mjs'), "import { workItemsApp } from '../core-out/work-items-plain.js';\nexport default workItemsApp('work_items');\n");
   await fs.writeFile(path.join(app, 'aoapp.json'), JSON.stringify({
-    app_name: 'work_items', version: '0.1.0', toolAuthoringProtocol: 'view-type-tools-v11',
-    appLifecycleSupport: 'app-lifecycle-v4', entry: { main: './index.mjs' },
+    app_name: 'work_items', version: '0.1.0', entry: { main: './index.mjs' },
   }));
   const { receipt, workspace } = lastJson(await checked('source-host-execution', [path.join(output, 'source-host.mjs'), app]));
   assert.equal(receipt.outcomeStatus, 'succeeded');
@@ -307,8 +306,7 @@ if (!plain) {
   await fs.mkdir(assemblyApp, { recursive: true });
   await fs.writeFile(path.join(assemblyApp, 'index.mjs'), "import { workItemsApp } from '../core-out/work-items-plain.js';\nexport default workItemsApp('work_items');\n");
   await fs.writeFile(path.join(assemblyApp, 'aoapp.json'), JSON.stringify({
-    app_name: 'work_items', version: '0.1.0', toolAuthoringProtocol: 'view-type-tools-v11',
-    appLifecycleSupport: 'app-lifecycle-v4', entry: { main: './index.mjs' },
+    app_name: 'work_items', version: '0.1.0', entry: { main: './index.mjs' },
   }));
   const assembly = await checked('assembly-provider-execution', [
     '--experimental-import-meta-resolve', path.join(output, 'assembly-consumer.mjs'), assemblyApp,

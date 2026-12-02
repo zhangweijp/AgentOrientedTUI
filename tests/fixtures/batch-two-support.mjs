@@ -25,7 +25,7 @@ function appClient(desktop, appId) {
 export function observationSelection(observation) {
     return {
         appId: observation.appId, instanceId: observation.instanceId,
-        viewIds: observation.views.map(view => view.id), toolIds: observation.tools.map(tool => tool.id),
+        views: observation.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
         refs: observation.refs.map(({ viewId, refId }) => ({ viewId, refId })),
         closeViewIds: observation.views.filter(view => view.canClose).map(view => view.id),
     };

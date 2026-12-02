@@ -9,7 +9,7 @@ import type { AppExecutionBackend, AppExecutionProjection, ExecutionViewType } f
 
 const raw = fileURLToPath(new URL('./fixtures/neutral-raw.py', import.meta.url));
 const vectors: { viewTypes: ExecutionViewType[]; frame: AppExecutionProjection } =
-    JSON.parse(await readFile(new URL('../../examples/app-protocol-v4-vectors.json', import.meta.url), 'utf8'));
+    JSON.parse(await readFile(new URL('../../examples/app-protocol-v5-vectors.json', import.meta.url), 'utf8'));
 
 function custom(frame: AppExecutionProjection, viewTypes: readonly ExecutionViewType[]): AppExecutionBackend {
     return {
@@ -100,12 +100,12 @@ it.each([
         const snapshot = first.observation;
         const adopted = turn.adopt({ apps: [{
             appId: snapshot.appId, instanceId: snapshot.instanceId,
-            viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+            views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
             refs: [{ viewId: 'work', refId: 'text' }], closeViewIds: [],
         }] });
         if (adopted.status !== 'adopted') throw new Error(adopted.issue.message);
         const touch = (invocationId: string) => turn.invoke({ kind: 'tool', appId: app.appId,
-            toolId: snapshot.tools[0]!.id, invocationId, input: {} });
+            toolId: snapshot.tools[0]!.id, invocationId, args: {} });
         const receipt = await touch('write-once');
         expect(receipt).toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
         const preview = await app.preview();
@@ -119,7 +119,7 @@ it.each([
             expect(diagnostic).not.toContain('PRIVATE_CONTEXT_COMMAND_KEY');
             expect(diagnostic).not.toContain('PRIVATE_CONTEXT_COMMAND_VALUE');
         }
-        expect(turn.inspectRef('$ref.seal.work.text', 'value')).toEqual({ status: 'ready', value: 'pre-fault-ref' });
+        expect(turn.inspectRef('seal.work.text', 'value')).toEqual({ status: 'ready', value: 'pre-fault-ref' });
         expect(await touch('write-once')).toEqual(receipt);
         expect(await readFile(join(folder, 'writes'), 'utf8')).toBe('1');
         expect(await touch('repair')).toMatchObject({ status: 'completed', result: { success: true } });

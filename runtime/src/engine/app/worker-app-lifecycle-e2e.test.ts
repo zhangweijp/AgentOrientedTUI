@@ -19,7 +19,7 @@ function runtime(maxWorkers = 1) {
 
 function selection(source: AppObservation) {
     return { appId: source.appId, instanceId: source.instanceId,
-        viewIds: source.views.map(view => view.id), toolIds: source.tools.map(tool => tool.id),
+        views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
         refs: [], closeViewIds: [] };
 }
 
@@ -37,7 +37,7 @@ it.each(['sync', 'async'] as const)('keeps the App write after a real SDK %s cle
     const { owner, read } = await host(`
         import { appendFileSync, writeFileSync } from 'node:fs';
         import { join } from 'node:path';
-        import { createApp, createView, defineViewType } from ${JSON.stringify(authorSdk)};
+        import { createApp, defineViewType } from ${JSON.stringify(authorSdk)};
         export default createApp({ app_name: 'lifecycle', initialize(app) {
             const path = name => join(app.launchConfig.directory, name);
             const Page = defineViewType({ name: 'Page', multiplicity: 'single', tools: {
@@ -51,8 +51,7 @@ it.each(['sync', 'async'] as const)('keeps the App write after a real SDK %s cle
                 },
             } });
             app.defineViewTypes([Page]);
-            const page = createView(Page);
-            app.publish(() => [page.frame({ body: 'App state' })]);
+            app.publish(() => [Page.frame({ body: 'App state' })]);
             app.registerLifecycle({ ${mode === 'async' ? 'async ' : ''}close() {
                 ${mode === 'async' ? 'await Promise.resolve();' : ''}
                 appendFileSync(path('cleanup'), app.signal.aborted ? 'aborted' : 'running');
@@ -71,7 +70,7 @@ it.each(['sync', 'async'] as const)('keeps the App write after a real SDK %s cle
         if (adopted.status !== 'adopted') throw Error(adopted.issue.code);
         await expect(turn.invoke({
             kind: 'tool', appId, toolId: snapshot.tools[0].id, invocationId: 'save-once',
-            input: { value: 7 },
+            args: { value: 7 },
         })).resolves.toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
         const close = owner.beginClose();
         expect(owner.beginClose()).toBe(close);
@@ -144,7 +143,7 @@ it('a Desktop joins actual App initialization and waits for one late-registered 
 it('shares the Tool across two pages, isolates App instances, and replays failed writes without entering again', async () => {
     const { modulePath, folder } = await engine.app(`
         import { appendFileSync } from 'node:fs';
-        import { createApp, createView, defineViewType } from ${JSON.stringify(authorSdk)};
+        import { createApp, defineViewType } from ${JSON.stringify(authorSdk)};
         export default createApp({ app_name: 'lifecycle', initialize(app) {
             const File = defineViewType()({ name: 'File', multiplicity: 'multiple', tools: {
                 save: {
@@ -164,8 +163,8 @@ it('shares the Tool across two pages, isolates App instances, and replays failed
                 },
             } });
             app.defineViewTypes([File]);
-            const files = ['Alpha.txt', 'Beta.txt'].map(file => ({ file, page: createView(File) }));
-            app.publish(() => files.map(({ file, page }) => page.frame({ body: file, context: { file } })));
+            const files = ['Alpha.txt', 'Beta.txt'];
+            app.publish(() => files.map(file => File.frame({ key: file, body: file, context: { file } })));
         } });
     `);
     const system = runtime(2);
@@ -196,19 +195,19 @@ it('shares the Tool across two pages, isolates App instances, and replays failed
         const adopted = turn.adopt({ apps: sources.map(selection) });
         if (adopted.status !== 'adopted') throw Error(adopted.issue.code);
         const save = { kind: 'tool' as const, appId: first.appId, toolId: first.tools[0].id,
-            invocationId: 'save', viewId: first.views[0].id, input: { mode: 'failed' } };
+            invocationId: 'save', viewId: first.views[0].id, args: { mode: 'failed' } };
         await expect(turn.invoke({ ...save, appId: second.appId })).resolves.toMatchObject({ status: 'rejected', admitted: false });
         const failed = await turn.invoke(save);
         expect(failed).toMatchObject({ status: 'completed', admitted: true, result: { success: false,
             error: { code: 'POST_WRITE_FAILED' }, data: { saved: true } } });
         expect(await turn.invoke(save)).toEqual(failed);
-        const throws = { ...save, invocationId: 'throw', viewId: first.views[1].id, input: { mode: 'throw' } };
+        const throws = { ...save, invocationId: 'throw', viewId: first.views[1].id, args: { mode: 'throw' } };
         const unknown = await turn.invoke(throws);
         expect(unknown).toMatchObject({ status: 'unknown', admitted: true });
         expect(JSON.stringify(unknown)).not.toContain('private failure');
         expect(await turn.invoke(throws)).toEqual(unknown);
         await expect(turn.invoke({ ...save, appId: second.appId, toolId: second.tools[0].id, viewId: second.views[1].id,
-            input: { mode: 'complete' } })).resolves.toMatchObject({ status: 'completed', admitted: true,
+            args: { mode: 'complete' } })).resolves.toMatchObject({ status: 'completed', admitted: true,
                 result: { success: true, data: { file: 'Beta.txt' } } });
         await expect(readFile(join(folder, 'first'), 'utf8')).resolves.toBe('Alpha.txt\nBeta.txt\n');
         await expect(readFile(join(folder, 'second'), 'utf8')).resolves.toBe('Beta.txt\n');
@@ -222,7 +221,7 @@ it('a held real Tool can honor the App abort signal and report its outcome befor
         import { appendFileSync, existsSync } from 'node:fs';
         import { join } from 'node:path';
         import { setTimeout } from 'node:timers/promises';
-        import { createApp, createView, defineViewType } from ${JSON.stringify(authorSdk)};
+        import { createApp, defineViewType } from ${JSON.stringify(authorSdk)};
         export default createApp({ app_name: 'lifecycle', initialize(app) {
             const file = name => join(app.launchConfig.directory, name);
             const mark = event => appendFileSync(file('order'), event + '\\n');
@@ -237,8 +236,7 @@ it('a held real Tool can honor the App abort signal and report its outcome befor
                 } },
             } });
             app.defineViewTypes([Page]);
-            const page = createView(Page);
-            app.publish(() => [page.frame({ body: 'Ready to save' })]);
+            app.publish(() => [Page.frame({ body: 'Ready to save' })]);
             app.registerLifecycle({ async close() {
                 mark('cleanup');
                 while (!existsSync(file('release'))) await setTimeout(5);
@@ -257,7 +255,7 @@ it('a held real Tool can honor the App abort signal and report its outcome befor
         const source = observed.observation;
         const adopted = turn.adopt({ apps: [selection(source)] });
         if (adopted.status !== 'adopted') throw Error(adopted.issue.code);
-        const inFlight = turn.invoke({ kind: 'tool', appId, toolId: source.tools[0].id, invocationId: 'held', input: {} });
+        const inFlight = turn.invoke({ kind: 'tool', appId, toolId: source.tools[0].id, invocationId: 'held', args: {} });
         await vi.waitFor(async () => expect(await order()).toBe('entered\n'));
         const closing = running.beginClose();
         await expect(inFlight).resolves.toMatchObject({ status: 'completed', admitted: true, result: { success: false,

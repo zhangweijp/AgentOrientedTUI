@@ -1,11 +1,10 @@
-import Type from 'typebox';
 import { defineViewType, type ToolResult } from '@aotui/sdk';
 import { diskProjectionWarning, type IDESession, type LoadedFileTarget } from '../core/ide-session.js';
 
 const closed = { additionalProperties: false } as const;
-const positionSchema = Type.Object({ line: Type.Number(), character: Type.Number() }, closed);
-const stringArray = () => Type.Array(Type.String());
-const opaqueJsonObject = () => Type.Object({}, { additionalProperties: true });
+const positionSchema = { type: 'object', properties: { line: { type: 'number' }, character: { type: 'number' } }, required: ['line', 'character'], ...closed } as const;
+const stringArray = () => ({ type: 'array', items: { type: 'string' } } as const);
+const opaqueJsonObject = () => ({ type: 'object', properties: {}, additionalProperties: true } as const);
 
 function receipt(name: string, viewId: string, result: ToolResult, omitData = false): ToolResult {
     if (!result.success) return result;
@@ -29,7 +28,7 @@ function fileReceipt(owner: IDESession, name: string, filePath: string, key: str
     return receipt(name, viewId ?? 'workspace', result, omitData);
 }
 
-async function hoverReceipt(owner: IDESession, file: LoadedFileTarget, args: Readonly<Type.Static<typeof positionSchema>>): Promise<ToolResult> {
+async function hoverReceipt(owner: IDESession, file: LoadedFileTarget, args: { readonly line: number; readonly character: number }): Promise<ToolResult> {
     const result = await owner.invokeFile('lsp_hover', args, file);
     if (!result.success) return result;
     const viewId = owner.getLoadedFileViewId(file.path, file.key);
@@ -43,8 +42,8 @@ async function hoverReceipt(owner: IDESession, file: LoadedFileTarget, args: Rea
 
 type FileDetailContext = { ready: boolean; file: LoadedFileTarget };
 type WorkspaceContext = { ready: boolean; hasRoots: boolean; hasFolders: boolean; files: readonly LoadedFileTarget[] };
-const fileReady = ({ ready }: FileDetailContext) => ready;
-const workspaceReady = ({ ready, hasRoots }: WorkspaceContext) => ready && hasRoots;
+const fileReady = ({ context }: { context: FileDetailContext }) => context.ready;
+const workspaceReady = ({ context }: { context: WorkspaceContext }) => context.ready && context.hasRoots;
 
 export const RootType = defineViewType({ name: 'Root', multiplicity: 'single', id: 'root' });
 
@@ -63,66 +62,66 @@ export function defineIDEToolViews(owner: IDESession, enableDiagnosticsRead: boo
 
     const WorkspaceType = defineViewType<WorkspaceContext>()({ name: 'Workspace', multiplicity: 'single', id: 'workspace', tools: {
         search_files_by_pattern: { description: 'Search authorized workspaces by glob pattern and show the current results in SearchResult.',
-            inputSchema: Type.Object({ pattern: Type.String({ description: 'Glob pattern to search.' }), cwd: Type.Optional(Type.String({ description: 'Optional directory inside a workspace root.' })) }, closed),
+            inputSchema: { type: 'object', properties: { pattern: { type: 'string', description: 'Glob pattern to search.' }, cwd: { type: 'string', description: 'Optional directory inside a workspace root.' } }, required: ['pattern'], ...closed } as const,
             enabled: workspaceReady,
             execute: workspaceOperation('search_files_by_pattern', 'search', true),
         },
         search_files_by_content: { description: 'Search authorized workspaces by regular expression and show the current results in SearchResult.',
-            inputSchema: Type.Object({ pattern: Type.String({ description: 'Regular expression to search.' }), include: Type.Optional(Type.String({ description: 'Optional file glob.' })), cwd: Type.Optional(Type.String({ description: 'Optional directory inside a workspace root.' })) }, closed),
+            inputSchema: { type: 'object', properties: { pattern: { type: 'string', description: 'Regular expression to search.' }, include: { type: 'string', description: 'Optional file glob.' }, cwd: { type: 'string', description: 'Optional directory inside a workspace root.' } }, required: ['pattern'], ...closed } as const,
             enabled: workspaceReady,
             execute: workspaceOperation('search_files_by_content', 'search', true),
         },
         multi_open_file: { description: 'Load files inside a workspace and open one FileDetail View per selected file.',
-            inputSchema: Type.Object({ filePaths: Type.Array(Type.String(), { description: 'Absolute paths inside a workspace root.' }), offset: Type.Optional(Type.Number()), limit: Type.Optional(Type.Number()) }, closed),
+            inputSchema: { type: 'object', properties: { filePaths: { type: 'array', items: { type: 'string' }, description: 'Absolute paths inside a workspace root.' }, offset: { type: 'number' }, limit: { type: 'number' } }, required: ['filePaths'], ...closed } as const,
             enabled: workspaceReady,
             execute: workspaceOperation('multi_open_file'),
         },
         multi_close_file: { description: 'Close files currently open at the specified absolute paths, including files reopened at those paths.',
-            inputSchema: Type.Object({ filePaths: stringArray() }, closed),
+            inputSchema: { type: 'object', properties: { filePaths: stringArray() }, required: ['filePaths'], ...closed } as const,
             enabled: workspaceReady,
             execute: workspaceOperation('multi_close_file'),
         },
         create_file: { description: 'Create a new absolute workspace file with exact text. Existing files are never overwritten.',
-            inputSchema: Type.Object({ filePath: Type.String({ description: 'Absolute path inside a workspace root.' }), content: Type.String({ description: 'Exact UTF-8 file text.' }) }, closed),
+            inputSchema: { type: 'object', properties: { filePath: { type: 'string', description: 'Absolute path inside a workspace root.' }, content: { type: 'string', description: 'Exact UTF-8 file text.' } }, required: ['filePath', 'content'], ...closed } as const,
             enabled: workspaceReady,
             execute: workspaceOperation('create_file'),
         },
         batch_edit: { description: 'Apply a bounded ordered list of edits to currently loaded files. Every edit needs filePath, oldString and newString.',
-            inputSchema: Type.Object({ edits: Type.Array(opaqueJsonObject()) }, closed),
-            enabled: context => workspaceReady(context) && context.files.length > 0,
+            inputSchema: { type: 'object', properties: { edits: { type: 'array', items: opaqueJsonObject() } }, required: ['edits'], ...closed } as const,
+            enabled: ({ context }) => workspaceReady({ context }) && context.files.length > 0,
             async execute({ input, context }) {
                 return receipt('batch_edit', 'workspace', await owner.invoke('batch_edit', input, context.files), true);
             },
         },
         multi_open_dirs: { description: 'Expand the named authorized workspace directories.',
-            inputSchema: Type.Object({ dirPaths: stringArray() }, closed),
+            inputSchema: { type: 'object', properties: { dirPaths: stringArray() }, required: ['dirPaths'], ...closed } as const,
             enabled: workspaceReady,
             execute: workspaceOperation('multi_open_dirs'),
         },
         multi_close_dirs: { description: 'Collapse the named workspace directories.',
-            inputSchema: Type.Object({ dirPaths: stringArray() }, closed),
+            inputSchema: { type: 'object', properties: { dirPaths: stringArray() }, required: ['dirPaths'], ...closed } as const,
             enabled: workspaceReady,
             execute: workspaceOperation('multi_close_dirs'),
         },
         add_folder_to_workspace: { description: 'Add an authorized absolute directory as a workspace root.',
-            inputSchema: Type.Object({ folderPath: Type.String({ description: 'Absolute directory path to authorize.' }) }, closed),
-            enabled: ({ ready }) => ready,
+            inputSchema: { type: 'object', properties: { folderPath: { type: 'string', description: 'Absolute directory path to authorize.' } }, required: ['folderPath'], ...closed } as const,
+            enabled: ({ context }) => context.ready,
             execute: workspaceOperation('add_folder_to_workspace'),
         },
         remove_folder_from_workspace: { description: 'Remove an exact workspace root and close files no longer covered by another root.',
-            inputSchema: Type.Object({ folderPath: Type.String({ description: 'Exact listed workspace root.' }) }, closed),
-            enabled: ({ ready, hasFolders }) => ready && hasFolders,
+            inputSchema: { type: 'object', properties: { folderPath: { type: 'string', description: 'Exact listed workspace root.' } }, required: ['folderPath'], ...closed } as const,
+            enabled: ({ context }) => context.ready && context.hasFolders,
             execute: workspaceOperation('remove_folder_from_workspace'),
         },
         refresh_workspace: { description: 'Reload current workspace trees and expand only their root directories.',
-            inputSchema: Type.Object({}, closed),
+            inputSchema: { type: 'object', properties: {}, ...closed } as const,
             enabled: workspaceReady,
             execute: workspaceOperation('refresh_workspace'),
         },
     } });
 
     const FileDetailType = defineViewType<FileDetailContext>()({
-        name: 'FileDetail', multiplicity: 'multiple',
+        name: 'FileDetail', multiplicity: 'multiple', idPrefix: 'fd',
         onClose: {
             async execute({ context }) {
                 return receipt('Close FileDetail', 'workspace', await owner.closeFile(context.file.key));
@@ -131,13 +130,13 @@ export function defineIDEToolViews(owner: IDESession, enableDiagnosticsRead: boo
         tools: {
             write_file: {
                 description: 'Replace the contents of a currently loaded file after checking its disk identity and content.',
-                inputSchema: Type.Object({ content: Type.String({ description: 'Replacement file text.' }) }, closed),
+                inputSchema: { type: 'object', properties: { content: { type: 'string', description: 'Replacement file text.' } }, required: ['content'], ...closed } as const,
                 enabled: fileReady,
                 execute: ({ input, context }) => changeFile(context.file, 'write_file', input),
             },
             edit_file: {
                 description: 'Replace matching text in a currently loaded file. replaceAll defaults to false.',
-                inputSchema: Type.Object({ oldString: Type.String(), newString: Type.String(), replaceAll: Type.Optional(Type.Boolean()) }, closed),
+                inputSchema: { type: 'object', properties: { oldString: { type: 'string' }, newString: { type: 'string' }, replaceAll: { type: 'boolean' } }, required: ['oldString', 'newString'], ...closed } as const,
                 enabled: fileReady,
                 execute: ({ input, context }) => changeFile(context.file, 'edit_file', input),
             },
@@ -148,7 +147,7 @@ export function defineIDEToolViews(owner: IDESession, enableDiagnosticsRead: boo
             },
             rename_file: {
                 description: 'Move a currently loaded file without overwriting the destination, preserving its FileDetail View ID.',
-                inputSchema: Type.Object({ newPath: Type.String({ description: 'Absolute destination path inside a workspace root.' }) }, closed),
+                inputSchema: { type: 'object', properties: { newPath: { type: 'string', description: 'Absolute destination path inside a workspace root.' } }, required: ['newPath'], ...closed } as const,
                 enabled: fileReady,
                 execute: ({ input, context }) => changeFile(context.file, 'rename_file', input, input.newPath),
             },
@@ -194,7 +193,7 @@ export function defineIDEToolViews(owner: IDESession, enableDiagnosticsRead: boo
             },
             read_loaded_diagnostics: {
                 description: 'Read already loaded diagnostics for the selected opened file. This does not run or refresh the language server.',
-                enabled: context => enableDiagnosticsRead && fileReady(context),
+                enabled: call => enableDiagnosticsRead && fileReady(call),
                 execute: ({ context }) => owner.readLoadedDiagnostics(context.file),
             },
         },
@@ -210,14 +209,14 @@ export function defineIDEToolViews(owner: IDESession, enableDiagnosticsRead: boo
     });
 
     const WorkspaceCreateType = defineViewType<{ path: string; identity: string }>()({
-        name: 'WorkspaceCreate', multiplicity: 'multiple',
+        name: 'WorkspaceCreate', multiplicity: 'multiple', idPrefix: 'create',
         tools: {
             create_file_if_absent: {
                 description: 'Create a file under the selected open workspace root. The relative path must stay inside it, its parent must exist, and existing files are never overwritten.',
-                inputSchema: Type.Object({
-                    relativePath: Type.String({ description: 'New file path relative to that workspace root.' }),
-                    content: Type.String({ description: 'Exact UTF-8 text to create.' }),
-                }, closed),
+                inputSchema: { type: 'object', properties: {
+                    relativePath: { type: 'string', description: 'New file path relative to that workspace root.' },
+                    content: { type: 'string', description: 'Exact UTF-8 text to create.' },
+                }, required: ['relativePath', 'content'], ...closed } as const,
                 async execute({ input: { relativePath, content }, context }) {
                     return receipt('create_file_if_absent', 'workspace', await owner.createWorkspaceFile(context, relativePath, content));
                 },

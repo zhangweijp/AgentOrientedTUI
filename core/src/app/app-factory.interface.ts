@@ -1,53 +1,27 @@
-import { APP_LIFECYCLE_PROTOCOL } from './app-lifecycle.interface.js';
-/** App module contract verified by Worker Runtime. */
+import { isInstanceName, type JsonObject } from '../snapshot/types.js';
 
-import type { RuntimeContext } from './app-instance.interface.js';
+export const APP_PROTOCOL = 'aotui-app';
+export const APP_PROTOCOL_MAJOR = 5;
 
-export const VIEW_TYPE_TOOL_PROTOCOL = 'view-type-tools-v11' as const;
+type Receive = (packet: JsonObject) => void;
 
-/** Static App definition loaded from the manifest entry. */
+/** Node module entry for an independent App execution connection. */
 export interface TUIAppFactory {
-    initialize(context: RuntimeContext): void | Promise<void>;
     readonly app_name: string;
-    readonly toolAuthoringProtocol: typeof VIEW_TYPE_TOOL_PROTOCOL;
-    readonly appLifecycleSupport: typeof APP_LIFECYCLE_PROTOCOL;
+    readonly connect: (send: Receive) => Receive;
 }
 
-function matchesAuthoringProtocol(field: PropertyDescriptor | undefined): boolean {
-    return !!field && 'value' in field && field.value === VIEW_TYPE_TOOL_PROTOCOL;
-}
-
-/** Recognizes the managed App factory contract. */
-export function isTUIAppFactory(value: unknown): value is TUIAppFactory {
-    return typeof readAppFactory(value) === 'object';
-}
-
-/** Check the factory export and retain the reason for Worker startup diagnostics. */
-export function readAppFactory(value: unknown): TUIAppFactory |
-    'APP_INVALID_EXPORT' | 'APP_AUTHORING_PROTOCOL_UNSUPPORTED' | 'APP_LIFECYCLE_UNSUPPORTED' {
+/** Read the App export without invoking accessors or entering the connection. */
+export function readAppFactory(value: unknown): TUIAppFactory | 'APP_INVALID_EXPORT' {
     if (typeof value !== 'object' || value === null) return 'APP_INVALID_EXPORT';
     try {
-        if (Array.isArray(value)) return 'APP_INVALID_EXPORT';
+        if (![Object.prototype, null].includes(Object.getPrototypeOf(value))) return 'APP_INVALID_EXPORT';
         const appName = Object.getOwnPropertyDescriptor(value, 'app_name');
-        const initialize = Object.getOwnPropertyDescriptor(value, 'initialize');
-        const appLifecycleSupport = Object.getOwnPropertyDescriptor(value, 'appLifecycleSupport');
-        if (!appName || !('value' in appName) || typeof appName.value !== 'string' || appName.value.length === 0 ||
-            !initialize || !('value' in initialize) || typeof initialize.value !== 'function') {
-            return 'APP_INVALID_EXPORT';
-        }
-        if (!appLifecycleSupport || !('value' in appLifecycleSupport) || appLifecycleSupport.value !== APP_LIFECYCLE_PROTOCOL)
-            return 'APP_LIFECYCLE_UNSUPPORTED';
-        return matchesAuthoringProtocol(Object.getOwnPropertyDescriptor(value, 'toolAuthoringProtocol'))
-            ? value as TUIAppFactory : 'APP_AUTHORING_PROTOCOL_UNSUPPORTED';
+        const connect = Object.getOwnPropertyDescriptor(value, 'connect');
+        return appName?.enumerable && 'value' in appName && isInstanceName(appName.value) &&
+            connect?.enumerable && 'value' in connect && typeof connect.value === 'function'
+            ? value as TUIAppFactory : 'APP_INVALID_EXPORT';
     } catch {
         return 'APP_INVALID_EXPORT';
     }
-}
-
-/** Factory authoring capability, captured without invoking an accessor. */
-export function hasViewTypeToolAuthoringProtocol(factory: unknown): boolean {
-    if (factory === null || typeof factory !== 'object' || Array.isArray(factory)) return false;
-    try {
-        return matchesAuthoringProtocol(Object.getOwnPropertyDescriptor(factory, 'toolAuthoringProtocol'));
-    } catch { return false; }
 }

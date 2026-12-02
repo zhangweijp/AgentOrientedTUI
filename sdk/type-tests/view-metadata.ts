@@ -1,29 +1,25 @@
-import { createView, defineViewType } from '@aotui/sdk';
+import { defineViewType } from '@aotui/sdk';
 
-const Guide = defineViewType({ name: 'Guide', id: 'instructions', staticText: 'Instructions' });
-const Detail = defineViewType({ name: 'Detail', multiplicity: 'multiple' });
-const Directory = defineViewType({ name: 'Directory', multiplicity: 'single', id: 'directory' });
-const single: 'single' = Guide.multiplicity;
-void single;
+export const Guide = defineViewType({ name: 'Guide', id: 'instructions', staticText: 'Instructions' });
+export const Detail = defineViewType({ name: 'Detail', multiplicity: 'multiple', idPrefix: 'report' });
+export const Directory = defineViewType({ name: 'Directory', multiplicity: 'single', id: 'directory' });
 
-export const instructions = createView(Guide);
-export const current = createView(Directory);
-export const report = createView(Detail, { idPrefix: 'report' });
-export const guideFrame = instructions.frame();
-export const reportFrame = report.frame({ body: 'Report', name: 'Quarterly report' });
-// @ts-expect-error A static frame cannot override its immutable text or metadata.
-instructions.frame({ body: 'New instructions' });
-// @ts-expect-error A static ViewType only accepts name, optional ID and staticText.
+export const guideFrame = Guide.frame();
+export const reportFrame = Detail.frame({ key: 'quarter', body: 'Report', name: 'Quarterly report' });
+export const defaultSingle = Directory.frame({ body: 'Directory', key: undefined });
+// @ts-expect-error A static frame cannot override immutable text or metadata.
+Guide.frame({ body: 'New instructions' });
+// @ts-expect-error A static ViewType accepts name, optional ID and staticText.
 defineViewType({ name: 'Static', staticText: 'Help', multiplicity: 'single' });
 // @ts-expect-error A multiple ViewType cannot declare a fixed ID.
 defineViewType({ name: 'Fixed', multiplicity: 'multiple', id: 'fixed' });
-// @ts-expect-error A multiple handle accepts a prefix.
-createView(Detail, { id: 'report' });
-// @ts-expect-error A single ID belongs to the descriptor.
-createView(Directory, { id: 'another' });
-// @ts-expect-error A single handle has no prefix.
-createView(Guide, { idPrefix: 'instructions' });
-// @ts-expect-error Views are updatable by default and have no author region option.
-createView(Guide, { region: 'static' });
-// @ts-expect-error There is no update mode option.
+// @ts-expect-error A single ViewType declares an ID.
+defineViewType({ name: 'Fixed', multiplicity: 'single', idPrefix: 'fixed' });
+// @ts-expect-error A multiple prefix belongs to the declaration.
+Detail.frame({ key: 'quarter', body: 'Report', idPrefix: 'other' });
+// @ts-expect-error A single ID belongs to the declaration.
+Directory.frame({ body: 'Directory', id: 'another' });
+// @ts-expect-error ViewType has no author region option.
+defineViewType({ name: 'Guide', staticText: 'Instructions', region: 'static' });
+// @ts-expect-error A ViewType has no update mode option.
 defineViewType({ name: 'Guide', multiplicity: 'single', updateMode: 'dynamic' });

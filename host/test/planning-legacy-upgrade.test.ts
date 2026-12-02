@@ -132,12 +132,12 @@ describe('planning-app upgrade through Host DesktopManager with AOTUI_DATA_DIR',
                 const openTool = observation.tools.find(t => t.name === 'open_plan');
                 if (!openTool) throw new Error('Expected the open_plan Tool');
                 const adopted = turn.adopt({ apps: [{ appId: observation.appId, instanceId: observation.instanceId,
-                    viewIds: observation.views.map(view => view.id), toolIds: [openTool.id],
+                    views: observation.views.map(view => ({ viewId: view.id, toolIds: view.toolIds.filter(id => id === openTool.id) })),
                     refs: observation.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [] }] });
                 if (adopted.status !== 'adopted') throw new Error(JSON.stringify(adopted.issue));
                 const invokeRes = await turn.invoke({ kind: 'tool', appId: observation.appId,
                     invocationId: 'open-legacy-plan', toolId: openTool.id,
-                    input: { plan: '$ref.planning_app.plan_list.unfinished_plans[0]' },
+                    args: { plan: 'planning_app.plan_list.unfinished_plans[0]' }, refSlots: [{ param: 'plan' }],
                 });
                 expect(invokeRes).toMatchObject({ status: 'completed', result: { success: true } });
             } finally {

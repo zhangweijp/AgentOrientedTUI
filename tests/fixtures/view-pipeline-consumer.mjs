@@ -26,11 +26,12 @@ async function lowLevelProjection() {
         { name: 'Guide', id: 'guide', staticText: '\nRead the current file.\n' },
         { name: 'Note', id: 'note', staticText: 'Other static guidance.' },
         { name: 'Status', id: 'status', multiplicity: 'single', contextual: false, tools: [] },
-        { name: 'FileDetail', multiplicity: 'multiple', contextual: false, tools: [] },
+        { name: 'FileDetail', multiplicity: 'multiple', idPrefix: 'file_a', contextual: false,
+            tools: ['update', 'inspect'].map(name => ({ name, description: name, inputSchema: { type: 'object', properties: {} }, execute() { return { success: true }; } })) },
     ]);
     const interaction = createAppInteraction(core.store, {
         ...identity, policy: {
-            project: () => ({ refs: [{ viewId: 'file_a_4', refId: 'current' }], toolIds: [], closeViewIds: [] }),
+            project: ({ source }) => ({ views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), refs: [{ viewId: 'file_a_4', refId: 'current' }], closeViewIds: [] }),
             authorize: () => true, canReadReceipt: () => true,
         },
         execution: { retain: () => ({ execution: { resolve: () => null }, retainExecution: () => () => {}, release() {} }) },
@@ -38,9 +39,9 @@ async function lowLevelProjection() {
     const desktop = createTurnCoordinator();
     try {
         const prepared = commitAppFrame(projection, registry, () => ({ views: [
-            { type: 'Guide', owner: {} }, { type: 'Note', owner: {} },
-            { type: 'Status', owner: {}, body: 'Open', refs: [] },
-            { type: 'FileDetail', owner: {}, idPrefix: 'file_a', body: expectedBody, refs: [{
+            { type: 'Guide' }, { type: 'Note' },
+            { type: 'Status', body: 'Open', refs: [] },
+            { type: 'FileDetail', key: 'file', body: expectedBody, refs: [{
                 id: 'current', scope: 'protected', refType: 'File', valueSchema: fileSchema, value: { id: 'internal-file', text: raw },
             }] },
         ] }));
@@ -55,9 +56,9 @@ async function lowLevelProjection() {
             const presented = projectDesktop({ turn, apps: [identity],
                 catalog: [{ app: { ...identity, installationId: 'pipeline', name: 'pipeline', status: 'running' } }], capabilities: [] });
             assert.equal(presented.status, 'ready');
-            const adopted = turn.adopt(presented.selection);
+            const adopted = turn.adopt({ turn, apps: [{ ...identity, views: observed.apps[0].observation.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), refs: [{ viewId: 'file_a_4', refId: 'current' }], closeViewIds: [] }] });
             assert.equal(adopted.status, 'adopted');
-            assert.equal(turn.inspectRef('$ref.pipeline.file_a_4.current', 'schema').status, 'ready');
+            assert.equal(turn.inspectRef('pipeline.file_a_4.current', 'schema').status, 'ready');
             return presented.views;
         } finally { assert.deepEqual(turn.release(), []); }
     } finally {
@@ -115,7 +116,7 @@ export async function runViewPipeline(appURL, outputFile, resolutions = {}) {
         assert.equal(message(current, 'note').region, 'static');
         assert.equal(message(current, 'status').region, 'dynamic');
         const parsed = decode(String(initialFile.content));
-        assert.deepEqual(parsed.node.getAttributeNames(), ['view_id', 'view_type', 'app_id', 'app_name']);
+        assert.deepEqual(parsed.node.getAttributeNames(), ['view_id', 'view_type', 'app_id', 'app_name', 'tools']);
         assert.equal(parsed.node.getAttribute('view_type'), 'FileDetail');
         assert.equal(parsed.node.getAttribute('app_name'), 'pipeline');
         assert.equal(parsed.body, expectedBody);

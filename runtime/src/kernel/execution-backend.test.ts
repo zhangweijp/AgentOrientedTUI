@@ -81,7 +81,7 @@ function register(desktop: IDesktop, installationId = 'isolated') {
 
 function choose(snapshot: AppObservation) {
     return { appId: snapshot.appId, instanceId: snapshot.instanceId,
-        viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+        views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
         refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [] };
 }
 
@@ -161,7 +161,7 @@ it.each([false, true])('keeps a dispatched operation and capacity occupied until
         const app = await desktop.openApp(installation);
         const { turn, snapshot } = await observe(desktop, app);
         const request: Invocation = { kind: 'tool', appId: app.appId, invocationId: 'edit-once',
-            toolId: snapshot.tools[0]!.id, input: { value: '$ref.' + app.appId + '.file.text' } };
+            toolId: snapshot.tools[0]!.id, args: { value: app.appId + '.file.text' }, refSlots: [{ param: 'value' }] };
         const pending = turn.invoke(request, { timeoutMs: 10 });
         const run = runs[0]!;
         const sent = await run.invoked.promise;
@@ -399,7 +399,7 @@ it('preserves a late confirmed business result when the grace expires before the
     try {
         const { turn, snapshot } = await observe(desktop, app);
         const request: Invocation = { kind: 'tool', appId: app.appId, invocationId: 'late-result',
-            toolId: snapshot.tools[0]!.id, input: { value: 'late' } };
+            toolId: snapshot.tools[0]!.id, args: { value: 'late' } };
         const settled = turn.invoke(request);
         const wire = await run.invoked.promise;
         const attempt = app.beginClose();

@@ -15,19 +15,23 @@ const fileViewBytes = observation => filesIn(observation).reduce((sum, view) => 
 async function rejectLargePublication(entry) {
     const file = path.join(working, 'local-publication-failure.mjs');
     const errors = pathToFileURL(path.join(modules, '@aotui/core/dist/index.js')).href;
+    const sdk = pathToFileURL(path.join(modules, '@aotui/sdk/dist/index.js')).href;
+    const initialize = new URL('./tui/ScopedIDEApp.js', entry).href;
     await fs.writeFile(file, `
         import app from ${JSON.stringify(entry)};
+        import { createApp } from ${JSON.stringify(sdk)};
+        import { initializeIDE } from ${JSON.stringify(initialize)};
         import { SnapshotDataError } from ${JSON.stringify(errors)};
-        export default { ...app, initialize(context) {
-            return app.initialize({ ...context, publishFrame: build => context.publishFrame(() => {
-                const frame = build();
-                const bytes = frame.views.filter(view => view.type === 'FileDetail')
+        export default createApp({ app_name: app.app_name, initialize(author) {
+            return initializeIDE({ ...author, publish: build => author.publish(() => {
+                const frames = build();
+                const bytes = frames.filter(view => view.viewType.name === 'FileDetail')
                     .reduce((sum, view) => sum + Buffer.byteLength(view.body), 0);
                 if (bytes > ${8 * MiB})
                     throw new SnapshotDataError('SNAPSHOT_CAPACITY', '$.views', 'Fixture exceeded the local byte budget');
-                return frame;
+                return frames;
             }) });
-        } };
+        } });
     `);
     return pathToFileURL(file).href;
 }
@@ -211,7 +215,7 @@ try {
         const { turn, observation } = await capture(app);
         const filePath = path.join(root, 'created.txt'), content = 'created\n' + 'z'.repeat(110 * KiB);
         const toolId = observation.tools.find(tool => tool.name === 'create_file').id;
-        const request = { kind: 'tool', appId: observation.appId, invocationId: 'actually-written', toolId, input: { filePath, content } };
+        const request = { kind: 'tool', appId: observation.appId, invocationId: 'actually-written', toolId, args: { filePath, content } };
         try {
             adopt(turn, observation);
             assert.ok(fileViewBytes(observation) + Buffer.byteLength(content) > 8 * MiB);

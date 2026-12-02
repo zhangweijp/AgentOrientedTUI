@@ -34,14 +34,14 @@ The Source forwards `attention_requested` from a current, enabled App to the Dri
 Use the App or Desktop interaction policy to allow an entire Ref for specific
 receiving mounts when needed. View messages show the selected Ref addresses.
 `system-inspect_ref` can read a visible declaration with `mode: "schema"` and
-an original public value with `mode: "value"`. Both Native calls and
-`tools[name](args)` in `run_code` use `$ref.app_id.view_id.ref_id` with an
-optional path. For a literal argument or direct array element starting with
-one or more dollar signs followed by `ref.`, add one leading `$`. The Source
-uses the same observed mounts for the model schema and dispatch.
-Each business parameter is validated using the App's declaration after any
-reference is resolved. A program can use only the tools published at the
-start of its turn.
+an original public value with `mode: "value"`. Its address is the bare
+`app_id.view_id.ref_id` followed by any selected JSON path.
+Native Tool arguments encode a reference as `"$ref.app_id.view_id.ref_id"`.
+At the root business field or a direct array element, add one leading dollar
+sign to send a literal starting with one or more dollar signs followed by `ref.`.
+In Console code, `ref("app_id.view_id.ref_id")` passes a reference. Ordinary
+strings and imported values retain their contents. After resolution, Core
+validates the input against the original App declaration.
 
 When App access is enabled, the Source advertises `system-open_app` and `system-close_app` with required string `installation_id` and `app_id`, respectively. Choose the applicable ID from the current Context's Desktop list. Open accepts only an installation with no retained owner. Close uses the exact appId and instanceId captured by the Context, even while that owner is closing; it does not open a replacement. A settled close attempt with resourcesReleased=false is not a released installation. An ineligible target is rejected. `setAppsEnabled(false)` removes these App controls. Desktop previews show installation state for inspection. Context tools and their targets are scoped to the conversation.
 
@@ -55,7 +55,7 @@ signatures from the selected pages and their original business declarations.
 Both routes use the same Runtime entry for Ref resolution, binding, authorization
 and parameter validation. Apps own business state and permissions.
 
-The Driver passes the selected Provider's tool schema policy into `getContext(policy)`. The Source reports incompatible ordinary Tools and selects the remaining Tool IDs from each original sample. Each layout uses those same samples for View messages, routes, Refs, Console bindings and close selections. The chosen layout transfers the sample holds and installs the Turn once. Open and close are required when App controls are enabled, including an empty directory. The collapse note is optional, budget page is a positive integer, and Console imports and reset have fixed schemas. Optional incompatible controls and Console bindings are removed together with their qualifications. A required incompatible control rejects the plan. The Driver checks the final encoded request before adopting and sending. A Host calling the Source directly can obtain the policy with `createProviderToolSchemaPolicy(config)`.
+The Driver checks the Native tools against the selected Provider's schema policy. The Console derives its declarations from the App's business schemas. Each entrance routes calls to the page openings it advertised. The Source adopts their per-page union after the complete request passes the Host's budget check. Layout trials share one observation. A Host calling the Source directly can obtain the policy with `createProviderToolSchemaPolicy(config)`.
 
 For a pending Runtime call, the Source reports `INVOCATION_PENDING` with the
 `accepted` outcome so the Agent can check the original operation before retrying.
@@ -96,15 +96,14 @@ values from the current request and check any original receipts before repeating
 writes. Recovering conversation history starts with an empty Console scope.
 
 Each run gets a new binding of `refs` and `tools` from the adopted request.
-Omitting `imports` selects all granted public Refs, and `[]` sets an
-empty root. A failed Ref grant or batch size check rejects the program before it starts.
-A saved copy can outlive its source App. Saved Tool handles expire
-at the end of their run. A reusable function can look up `tools[name]` when it
+Omitting `imports` or passing `[]` starts with an empty `refs` object.
+List bare public addresses to load selected values for calculations. A failed Ref grant or batch size check rejects the program before it starts.
+A saved copy can outlive its source App. Saved Tool handles and Ref markers expire at the end of their run. A reusable function can look up `tools[name]` when it
 is called in a new run. Output and pending callbacks are scoped to their own
 run. Use separate local names when saving copies of the Console bindings.
 Window recovery turns contain only their management Tools.
 
-Console input has a required code string, optional imports array (at most 256 complete addresses), and, in scoped mode only, optional reset boolean. Omitted imports selects all authorized public Refs; an empty array selects none. Null is not omission. The standard schema never changes for strict mode; if a Provider cannot represent it, run_code and its bindings are omitted together. This is an explicit Native-only plan, not a removal of ordinary Tool grants.
+Console input has a required code string, optional imports array (at most 256 complete addresses), and, in scoped mode only, optional reset boolean. Omitted imports and an empty array both select zero values. Supply an array when selecting imports. The standard schema never changes for strict mode; if a Provider cannot represent it, run_code and its bindings are omitted together. This is an explicit Native-only plan, not a removal of ordinary Tool grants.
 
 ### One-shot Console
 

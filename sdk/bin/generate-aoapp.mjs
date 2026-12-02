@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import { captureAppMetadata } from '@aotui/core';
-import { APP_LIFECYCLE_PROTOCOL, VIEW_TYPE_TOOL_PROTOCOL } from '@aotui/core/producer';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readFile, realpath, stat, writeFile } from 'node:fs/promises';
@@ -33,8 +32,6 @@ export async function buildAoappManifest(appDir) {
     ...metadata,
     version,
     entry: { main, ...(types === undefined ? {} : { types }) },
-    toolAuthoringProtocol: VIEW_TYPE_TOOL_PROTOCOL,
-    appLifecycleSupport: APP_LIFECYCLE_PROTOCOL,
   };
 }
 

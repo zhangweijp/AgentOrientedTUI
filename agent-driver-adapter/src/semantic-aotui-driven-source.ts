@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { jsonSchema, ProviderToolSchemaError, type ProviderToolSchemaPolicy, type Tool } from '@aotui/agent-driver-v2';
 import { collapsedWindowText, escapeXmlText, DESKTOP_TOOL_NAMES as desktopToolNames, DEFAULT_AOTUI_SYSTEM_INSTRUCTION,
-    inspectRefSchema as inspectSchema, projectDesktop, routeNativeInvocation, captureSystemInput, diagnosticXmlText, type DesktopCapability, type NativeTool, type CloseViewRoute,
+    inspectRefSchema as inspectSchema, projectDesktop, adoptPresentation, captureSystemInput, diagnosticXmlText, type DesktopCapability, type NativeTool, type PresentationAdoption,
     type ViewPresentation, type WindowPresentation } from '@aotui/runtime/adapters';
 import { isInstanceName, type Issue } from '@aotui/core';
 import { loadAOTUIInstruction } from './load-aotui-instruction.js';
@@ -12,8 +12,7 @@ import type {
 } from '@aotui/runtime';
 import { BUDGET_TOOL, budgetHint, budgetPage, fitModelWindows, type BudgetNotice, type RenderedWindows,
     type WindowBudgetContent, type WindowBudgetReport, type WindowCost } from './window-budget.js';
-import { createConsoleTool, RUN_CODE, type ConsoleRoutedCall } from './console/console-tool.js';
-import { programToolInput, type ProgramToolInput } from './console/declarations.js';
+import { createConsoleTool, consoleInputSchema, RUN_CODE, type ConsoleRoutedCall } from './console/console-tool.js';
 import { createNodeScopedConsoleExecutor, type ConsoleExecutor } from './console/node-process.js';
 
 export interface PendingAppReceipt extends ReceiptLocator {
@@ -38,6 +37,19 @@ const INSPECT_REF = desktopToolNames.inspectRef;
 const unavailable = (toolName: string, toolCallId: string, code: string, message: string, outcomeStatus: 'rejected' | 'unknown' = 'rejected'): ToolResult =>
     ({ toolName, toolCallId, outcomeStatus, error: { code, message } });
 
+function dispatchFailure(name: string, callId: string, error: unknown): ToolResult {
+    const code = object(error) && typeof error.code === 'string' ? error.code : undefined;
+    if (code && ['APP_INSTANCE_CHANGED', 'APP_INSTANCE_MISMATCH', 'APP_INTERACTION_UNAVAILABLE',
+        'VIEW_INSTANCE_REVOKED', 'TURN_NOT_ACTIVE', 'APP_DISABLED'].includes(code))
+        return unavailable(name, callId, code, 'The original target is no longer available.');
+    if (name === desktopToolNames.open && code === 'INSTALL_FAILED')
+        return { toolName: name, toolCallId: callId, outcomeStatus: 'failed', error: { code,
+            message: error instanceof Error ? error.message : 'The App failed to start.' } };
+    const lifecycle = name === desktopToolNames.open || name === desktopToolNames.close;
+    return unavailable(name, callId, lifecycle ? 'APP_LIFECYCLE_UNKNOWN' : 'INVOCATION_RESULT_UNKNOWN',
+        'The operation outcome could not be confirmed. Check the original operation before retrying.', 'unknown');
+}
+
 /** Keep Core receipts internal while returning Tool result data and actionable errors to the Driver. */
 function semanticToolResult(toolName: string, toolCallId: string, result: InvokeResult): ToolResult {
     if (result.status === 'pending') {
@@ -55,28 +67,16 @@ function semanticToolResult(toolName: string, toolCallId: string, result: Invoke
         error: { code: business.error.code, message: business.error.message } };
 }
 
-function inspect(turn: Turn<never>, input: unknown, toolCallId: string): ToolResult {
-    const captured = captureSystemInput({ inputSchema: inspectSchema }, input);
-    if (captured.status === 'rejected') return unavailable(INSPECT_REF, toolCallId,
-        'REF_INSPECTION_INVALID', 'Supply a complete $ref. address and schema or value mode.');
-    const { address, mode } = captured.value;
-    const result = turn.inspectRef(address as string, mode as 'schema' | 'value');
-    return result.status === 'ready' ? { toolName: INSPECT_REF, toolCallId, outcomeStatus: 'succeeded',
-        result: 'schema' in result ? { schema: result.schema } : { value: result.value } }
-        : unavailable(INSPECT_REF, toolCallId, result.issue.code, result.issue.message);
-}
-
-interface ToolRoute { app: AppDiscoveryInfo; programInput: ProgramToolInput }
+type StandardBinding = Extract<ReturnType<typeof adoptPresentation>, { status: 'adopted' }>;
 type DisplayedApp = Omit<AppDiscoveryInfo, 'status'> & { status: AppDiscoveryInfo['status'] | 'collapsed' };
 interface AppIssue { code: string; message: string; path?: string }
 type ViewOpening = Pick<ViewSnapshot, 'id' | 'viewInstanceId'>;
 interface ContextOwner { release(): readonly Issue[] }
 type PresentationEntry = { displayed?: { digest: string; timestamp: number }; bodyBytes?: number; restoreBody?: true };
-type Expansion = { appId: AppID; instanceId: string; view?: ViewOpening };
+type Expansion = { appId: AppID; instanceId: string; view?: ViewOpening; bodies?: ReadonlySet<string> };
 type BudgetReportScope = readonly { installationId: string; appId: AppID; instanceId: string;
     views: readonly ViewOpening[] }[];
 type StoredReport = { report: WindowBudgetReport; scope: BudgetReportScope; key: string; until: number };
-type Control = (input: unknown, callId: string, current: () => Turn<never> | undefined, budget?: ToolExecutionBudget, signal?: AbortSignal) => Promise<ToolResult>;
 const windowKey = (appId: string, viewInstanceId: string) => JSON.stringify([appId, viewInstanceId]);
 
 class AppProjectionError extends Error {
@@ -199,20 +199,6 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
         return this.enabled && this.appsEnabled && !this.disposed && !this.disabledApps.has(installationId);
     }
 
-    private async invokeApp(turn: Turn<never>, route: ToolRoute, nativeTools: readonly NativeTool[], name: string, input: unknown,
-        callId: string, invocationId: string, signal?: AbortSignal): Promise<ConsoleRoutedCall> {
-        if (!this.allowed(route.app)) return { result: unavailable(name, callId, 'APP_DISABLED', 'This application is disabled.'), admitted: false };
-        const resolved = routeNativeInvocation(nativeTools, name, input, invocationId);
-        if (resolved.status === 'rejected')
-            return { result: unavailable(name, callId, resolved.issue.code,
-                resolved.issue.message + (resolved.issue.path ? ' At ' + resolved.issue.path + '.' : '')), admitted: false };
-        try {
-            return this.routedResult(name, callId, await turn.invoke(resolved.invocation, { signal }));
-        } catch {
-            return { result: unavailable(name, callId, 'INVOCATION_RESULT_UNKNOWN', 'Execution could not be confirmed. Check the original operation before retrying.', 'unknown') };
-        }
-    }
-
     private routedResult(name: string, id: string, invoked: InvokeResult): ConsoleRoutedCall {
         const result = semanticToolResult(name, id, invoked);
         if (invoked.status === 'pending') {
@@ -248,11 +234,6 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
         const windowRevision = this.windowRevision;
         const attention = new Map(expansion ? [] : this.pendingAttention);
         const staticRevision = this.staticRevision;
-        // Provider IDs are local to a response. Each adopted context names its own
-        // calls, with repeat waits and Console slots retaining their original IDs.
-        const invocationScope = randomUUID();
-        const identifyInvocation = (callId: string, consoleSlot?: number) =>
-            createHash('sha256').update(JSON.stringify([invocationScope, callId, consoleSlot])).digest('base64url');
         const consoleLifetime = new AbortController();
         let released = false;
         let adopted: DrivenSourceContext | undefined;
@@ -348,6 +329,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                 if (snapshot?.instanceId !== expansion.instanceId || (expansion.view && !required?.length))
                     throw new AppProjectionError('WINDOW_EXPANSION_UNAVAILABLE', 'The expanded View could not be observed.');
                 requiredBodies = new Set(required?.map(view => windowKey(expansion.appId, view.viewInstanceId)));
+                expansion.bodies = requiredBodies;
             }
             const toolCheck = (name: string, schema: NativeTool['inputSchema']) => {
                 const rejected = toolSchema?.check?.(schema);
@@ -355,11 +337,18 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                 const error = new ProviderToolSchemaError(toolSchema!.label, name, rejected.path, rejected.reason);
                 return boundedIssue(error.code, error.message, error.path);
             };
+            const consoleIssue = toolCheck(RUN_CODE, consoleInputSchema(this.consoleExecutor.mode === 'scoped'));
             const projectionFor = ({ hints, managementOnly }: WindowPresentation, capabilities: readonly DesktopCapability[],
-                notice?: BudgetNotice, desktopSuffix?: string, requiredCapabilities: readonly DesktopCapability[] = []) => projectDesktop({
+                notice?: BudgetNotice, desktopSuffix?: string, requiredCapabilities: readonly DesktopCapability[] = [], ptcNames?: ReadonlySet<string>) => projectDesktop({
                 turn,
                 apps: [...catalog.values()].map(snapshot => ({
                     appId: snapshot.appId, instanceId: snapshot.instanceId,
+                    ptcViews: managementOnly || consoleIssue ? [] : snapshot.views.map(view => ({
+                        viewId: view.id, toolIds: ptcNames === undefined ? view.toolIds : view.toolIds.filter(id => {
+                            const tool = snapshot.tools.find(tool => tool.id === id);
+                            return !!tool && ptcNames.has(snapshot.appId + '-' + tool.viewType + '-' + tool.name);
+                        }),
+                    })),
                     layout: new Map(snapshot.views.map(view => {
                         const key = windowKey(snapshot.appId, view.viewInstanceId);
                         const expanding = expansion?.appId === snapshot.appId && expansion.instanceId === snapshot.instanceId &&
@@ -402,7 +391,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
             const render = ({ hints, managementOnly }: WindowPresentation, notice?: BudgetNotice, includeReportTool = false): RenderedWindows => {
                 const messages: MessageWithTimestamp[] = [];
                 const tools: Record<string, Tool> = Object.create(null);
-                const routes = new Map<string, ToolRoute>();
+                let binding: StandardBinding | undefined;
                 const windows: WindowCost[] = [];
                 const presentations = new Map<string, PresentationEntry>();
                 const staticMessages = new Map(this.staticMessages);
@@ -430,17 +419,25 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                 const requiredCapabilities: DesktopCapability[] = [];
                 if (notice || includeReportTool || hasReports) requiredCapabilities.push('readWindowBudget');
                 if (notice) requiredCapabilities.push('collapse', 'expand', 'collapseView', 'expandView');
-                const projected = projectionFor({ hints, managementOnly }, capabilities, notice, activity + budgetText, requiredCapabilities);
+                const present = (ptcNames?: ReadonlySet<string>) =>
+                    projectionFor({ hints, managementOnly }, capabilities, notice, activity + budgetText, requiredCapabilities, ptcNames);
+                let projected = present();
                 assertPlan(projected);
-                const visibleRefs = projected.refs;
+                const inspectTool = projected.tools.find(tool => tool.name === INSPECT_REF);
+                const consoleTool = managementOnly || consoleIssue ? undefined : createConsoleTool([
+                    ...projected.ptcTools,
+                    ...(inspectTool ? [{ name: INSPECT_REF, businessSchema: inspectSchema, multiplicity: 'single' as const, system: true as const }] : []),
+                ], projected.refs, this.consoleExecutor, (id, slot) => binding!.deriveInvocationId(id, slot));
+                if (consoleTool && projected.ptcTools.some(tool => !consoleTool.names.has(tool.name))) {
+                    projected = present(consoleTool.names);
+                    assertPlan(projected);
+                }
                 for (const { issue } of projected.systemIssues) {
                     const content = formatAppIssue(issue);
                     messages.push({ role: 'user', region: 'dynamic', content, timestamp: timestamp('ref-inspection-availability', content) });
                 }
                 for (const tool of projected.tools) {
                     tools[tool.name] = { description: tool.description, inputSchema: jsonSchema(tool.inputSchema) };
-                    if (tool.route) routes.set(tool.name, { app: catalogApps.get(tool.route.appId)!,
-                        programInput: programToolInput(tool.inputSchema, tool.route.businessSchema) });
                 }
                 for (const view of projected.views) {
                     if (view.static && staticMessages.has(view.content)) continue;
@@ -466,29 +463,17 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                     const content = projected.desktop;
                     messages.push({ role: 'user', region: 'dynamic', content, timestamp: timestamp('desktop', content) });
                 }
-                const canInspect = Object.hasOwn(tools, INSPECT_REF);
-                const control = appsEnabled
-                    ? this.controls(displayed, catalog, projected.tools, projected.closeRoutes, identifyInvocation, toolSchema)
-                    : undefined;
-                let consoleTool = managementOnly ? undefined : createConsoleTool(
-                    [...[...routes].map(([name, route]) => ({ name, input: route.programInput })),
-                        ...(canInspect ? [{ name: INSPECT_REF, input: { schema: inspectSchema, refOnly: [] } }] : [])],
-                    visibleRefs, this.consoleExecutor, identifyInvocation);
                 if (consoleTool) {
-                    const issue = toolSchema?.check?.(consoleTool.schema);
-                    if (issue) {
-                        const content = formatAppIssue(boundedIssue('MODEL_TOOL_SCHEMA_UNSUPPORTED',
-                            `Optional tool ${RUN_CODE} is unavailable in ${toolSchema!.label}. ${issue.reason}`, issue.path));
-                        messages.push({ role: 'user', region: 'dynamic', content, timestamp: timestamp('console-availability', content) });
-                        consoleTool = undefined;
-                    } else {
-                        tools[RUN_CODE] = consoleTool.tool;
-                        const content = consoleTool.bindingsMessage;
-                        messages.push({ role: 'user', region: 'dynamic', content, timestamp: timestamp('console-bindings', content) });
-                    }
+                    tools[RUN_CODE] = consoleTool.tool;
+                    const content = consoleTool.bindingsMessage;
+                    messages.push({ role: 'user', region: 'dynamic', content, timestamp: timestamp('console-bindings', content) });
+                } else if (!managementOnly && consoleIssue) {
+                    const content = formatAppIssue(consoleIssue);
+                    messages.push({ role: 'user', region: 'dynamic', content, timestamp: timestamp('console-availability', content) });
                 }
-                const toolsSettlingOnAbort = new Set(routes.keys());
-                if (control?.has(desktopToolNames.closeView)) toolsSettlingOnAbort.add(desktopToolNames.closeView);
+                const budgetTool = projected.tools.find(tool => tool.name === BUDGET_TOOL);
+                const toolsSettlingOnAbort = new Set(projected.tools.filter(tool => tool.route || tool.name === desktopToolNames.closeView)
+                    .map(tool => tool.name));
                 if (consoleTool && this.consoleExecutor.settlesOnAbort) toolsSettlingOnAbort.add(RUN_CODE);
                 for (const { appId, timestamp } of attention.values()) {
                     const id = escapeXmlText(appId).replace(/"/g, '&quot;');
@@ -515,7 +500,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                         if (this.staticRevision !== staticRevision)
                             releaseAfterFailure(owner, new AppProjectionError('SEMANTIC_CONTEXT_RELEASED', 'Static presentation changed; capture the current context.'));
                         const previousOwners = [...this.contexts].filter(prior => prior !== owner);
-                        const result = turn.adopt(projected.selection);
+                        const result = adoptPresentation(this.desktop, turn, projected, { allowApp: app => this.allowed(app) });
                         if (result.status === 'rejected') {
                             const error = Object.assign(new Error('The prepared context could not be adopted.'), {
                                 code: 'SEMANTIC_ADOPTION_FAILED', cause: result.issue,
@@ -534,6 +519,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                         for (const [installationId, signal] of attention) {
                             if (this.pendingAttention.get(installationId) === signal) this.pendingAttention.delete(installationId);
                         }
+                        binding = result;
                         adopted = context;
                         this.reportCleanupIssues(cleanup);
                     },
@@ -542,23 +528,29 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                         if (adopted !== context) return name in tools ? unavailable(name, callId, 'SEMANTIC_CONTEXT_NOT_ADOPTED', 'Adopt this prepared context before invoking its tools.') : undefined;
                         const active = turn;
                         if (!active.isCurrent) return name in tools ? unavailable(name, callId, 'TURN_NOT_ACTIVE', 'Use the currently adopted Desktop turn.') : undefined;
+                        const bound = binding!;
                         if (name === RUN_CODE && consoleTool) {
                             const cancellation = signal ? AbortSignal.any([signal, consoleLifetime.signal]) : consoleLifetime.signal;
-                            return consoleTool.execute(args, callId, active, cancellation, async (name, input, childId, childSignal) => {
-                                if (name === INSPECT_REF && canInspect) return { result: await inspect(active, input, childId) };
-                                const route = routes.get(name);
-                                return route ? this.invokeApp(active, route, projected.tools, name, input, childId, childId, childSignal)
-                                    : { result: unavailable(name, childId, 'TOOL_UNAVAILABLE', 'This Tool was not published in the original request.') };
+                            return consoleTool.execute(args, callId, active, cancellation, async (child, input, slot, childSignal, refSlots) => {
+                                const id = bound.deriveInvocationId(callId, slot);
+                                if (child === INSPECT_REF && inspectTool) {
+                                    if (refSlots?.length) return { result: unavailable(child, id, 'REF_INSPECTION_INVALID', 'Supply a literal bare address.') };
+                                    return { result: await this.nativeResult(bound, projected.adoption, active, inspectTool,
+                                        input, id, undefined, toolSchema, childSignal) };
+                                }
+                                let invoked;
+                                try { invoked = await bound.invokePtc(child, input, refSlots, callId, slot, { signal: childSignal }); }
+                                catch (error) { return { result: dispatchFailure(child, id, error) }; }
+                                return invoked.kind === 'invocation' ? this.routedResult(child, id, invoked.result) :
+                                    { result: unavailable(child, id, invoked.issue.code, invoked.issue.message), admitted: false };
                             }, (locator, result) => this.reportPendingReceipt(locator, result, locator.invocationId));
                         }
-                        if (name === INSPECT_REF && canInspect) return inspect(active, args, callId);
-                        const handler = control?.get(name);
-                        if (handler) return handler(args, callId, () => !released && active.isCurrent ? active : undefined, budget, signal);
-                        const route = routes.get(name);
-                        if (!route) return undefined;
-                        const called = await this.invokeApp(active, route, projected.tools, name, args, callId, identifyInvocation(callId), signal);
-                        if (called.pending) this.reportPendingReceipt(called.pending, called.result);
-                        return called.result;
+                        if (!Object.hasOwn(tools, name)) return;
+                        if (name === BUDGET_TOOL && budgetTool) return this.readBudget(budgetTool, args, callId);
+                        try { return await this.nativeResult(bound, projected.adoption, active, projected.tools.find(tool => tool.name === name)!,
+                            args, callId, budget, toolSchema, signal); }
+                        catch (error) { return dispatchFailure(name, callId, error); }
+
                     },
                 };
                 return { context, windows };
@@ -644,179 +636,98 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
         }
     }
 
-    private controls(apps: readonly DisplayedApp[], catalog: ReadonlyMap<AppID, AppObservation>,
-        tools: readonly NativeTool[], closeRoutes: readonly CloseViewRoute[],
-        identifyInvocation: (callId: string) => string, toolSchema?: ProviderToolSchemaPolicy): Map<string, Control> {
-        const handlers = new Map<string, Control>();
-        const operations = new Map<string, { target: string; result: Promise<ToolResult> }>();
-        const actions = {
-            open: ['registered'], close: ['starting', 'running', 'collapsed', 'closing'], collapse: ['running'], expand: ['collapsed'],
-            collapseView: ['running'], expandView: ['running'], closeView: ['running'],
-        } as const;
-        for (const action of Object.keys(actions) as (keyof typeof actions)[]) {
-            const name = desktopToolNames[action];
-            const tool = tools.find(tool => tool.name === name);
-            if (!tool) continue;
-            const opening = action === 'open';
-            const isView = action === 'collapseView' || action === 'expandView' || action === 'closeView';
-            const expanding = action === 'expand' || action === 'expandView';
-            const fieldName = opening ? 'installation_id' : 'app_id';
-            const required = tool.inputSchema.required as readonly string[];
-            const allowsTarget = (app: DisplayedApp) => (actions[action] as readonly DisplayedApp['status'][]).includes(app.status);
-            const targets = new Map(apps.filter(allowsTarget).flatMap(app => {
-                const id = opening ? app.installationId : app.appId;
-                return id ? [[id, app] as const] : [];
-            }));
-            handlers.set(name, async (input, callId, current, budget, signal) => {
-                const guarded = captureSystemInput(tool, input);
-                if (guarded.status === 'rejected')
-                    return unavailable(name, callId, 'INVALID_APP_TARGET', guarded.issue.message + ' At ' + guarded.issue.path);
-                const value = (key: string): string | undefined => {
-                    const field = guarded.value[key];
-                    return typeof field === 'string' ? field : undefined;
-                };
-                const target = value(fieldName);
-                const viewId = value('view_id');
-                const note = value('note');
-                const captured = target && targets.get(target);
-                if (!captured)
-                    return unavailable(name, callId, 'INVALID_APP_TARGET', 'Supply ' + required.join(', ') + ' using IDs from the current Desktop.');
-                if (!this.allowed(captured)) return unavailable(name, callId, 'APP_DISABLED', 'This application is disabled.');
-                // Use the original presented route, never the latest window inventory.
-                // Core owns both dedup and original close eligibility.
-                if (action === 'closeView') {
-                    const turn = current();
-                    if (!turn) return unavailable(name, callId, 'TURN_NOT_ACTIVE', 'Use the currently adopted Desktop turn.');
-                    const view = closeRoutes.find(route => route.appId === captured.appId && route.viewId === viewId);
-                    if (!view)
-                        return unavailable(name, callId, 'VIEW_CLOSE_NOT_GRANTED', 'Choose a close action in the original request.');
+    private readBudget(budgetTool: NativeTool, args: unknown, callId: string): ToolResult {
+        const captured = captureSystemInput(budgetTool, args);
+        if (captured.status === 'rejected')
+            return unavailable(BUDGET_TOOL, callId, 'WINDOW_BUDGET_REPORT_UNAVAILABLE', captured.issue.message);
+        const report = typeof captured.value.report_id === 'string' ? this.reports.get(captured.value.report_id) : undefined;
+        const page = captured.value.page;
+        if (!report || !this.budgetReportReadable(report) || typeof page !== 'number' || !Number.isSafeInteger(page) || page < 1)
+            return unavailable(BUDGET_TOOL, callId, 'WINDOW_BUDGET_REPORT_UNAVAILABLE', 'Use the report and page from this conversation.');
+        const result = budgetPage(report.report, page);
+        if (page > 1 && !result.windows?.length)
+            return unavailable(BUDGET_TOOL, callId, 'WINDOW_BUDGET_REPORT_UNAVAILABLE', 'This report has no such page.');
+        return { toolName: BUDGET_TOOL, toolCallId: callId, outcomeStatus: 'succeeded', result };
+    }
+
+    private async nativeResult(bound: StandardBinding, adoption: PresentationAdoption, turn: Turn<never>, tool: NativeTool, input: unknown,
+        callId: string, budget?: ToolExecutionBudget, toolSchema?: ProviderToolSchemaPolicy, signal?: AbortSignal): Promise<ToolResult> {
+        const name = tool.name;
+        const route = adoption.systemRoutes.find(route => route.name === name);
+        const changesLayout = route && (route.name === desktopToolNames.expand || route.name === desktopToolNames.collapse ||
+            route.name === desktopToolNames.expandView || route.name === desktopToolNames.collapseView);
+        const captured = (changesLayout || route?.name === desktopToolNames.closeView) ? captureSystemInput(tool, input) : undefined;
+        if (captured?.status === 'rejected') return unavailable(name, callId, captured.issue.code, captured.issue.message);
+        const args = captured?.value ?? input;
+        const target = changesLayout && object(args)
+            ? route.targets.find(entry => entry.appId === Object.getOwnPropertyDescriptor(args, 'app_id')?.value &&
+                (!('viewId' in entry) || entry.viewId === Object.getOwnPropertyDescriptor(args, 'view_id')?.value)) : undefined;
+        const invoke = () => {
+            const notes = target && this.windowNotes.get(target.instanceId);
+            const windowState = target ? { appCollapsed: notes?.has('') ?? false,
+                ...('viewInstanceId' in target ? { viewCollapsed: notes?.has(target.viewInstanceId as string) ?? false } : {}) } : undefined;
+            return bound.invokeNative(name, args, callId, { signal, windowState });
+        };
+        const revision = this.windowRevision;
+        const answer = await invoke();
+        const success = (result: unknown): ToolResult => ({ toolName: name, toolCallId: callId, outcomeStatus: 'succeeded', result });
+        switch (answer.kind) {
+            case 'rejected': return unavailable(name, callId, answer.issue.code, answer.issue.message);
+            case 'invocation': {
+                const called = this.routedResult(name, callId, answer.result);
+                if (answer.removal && called.result.outcomeStatus === 'succeeded') {
+                    called.result.result = { success: true, view_id: object(args) ? args.view_id : undefined,
+                        removal: answer.removal, data: called.result.result };
+                    this.update();
+                }
+                if (called.pending) this.reportPendingReceipt(called.pending, called.result);
+                return called.result;
+            }
+            case 'inspectRef': {
+                const result = answer.result;
+                return result.status === 'ready' ? success('schema' in result ? { schema: result.schema } : { value: result.value })
+                    : unavailable(name, callId, result.issue.code, result.issue.message);
+            }
+            case 'openApp':
+                this.update();
+                return success({ success: true, app_id: answer.result.appId });
+            case 'closeApp': {
+                this.update();
+                const result = answer.result;
+                if (result.status !== 'settled') return { toolName: name, toolCallId: callId, outcomeStatus: 'accepted',
+                    error: { code: 'APP_CLOSE_PENDING', message: 'App shutdown is still pending.' } };
+                const report = result.report;
+                return report.ok && report.resourcesReleased ? success({ success: true, app_id: (report.scope === 'app' ? report.appId : undefined) }) :
+                    { toolName: name, toolCallId: callId, outcomeStatus: 'failed',
+                        result: { success: false, app_id: (report.scope === 'app' ? report.appId : undefined), resources_released: report.resourcesReleased },
+                        error: { code: 'APP_CLOSE_FAILED', message: report.failures[0]?.message ?? 'App resources have not been released.' } };
+            }
+            case 'windowTransition': {
+                const target = answer.target;
+                const view = 'viewId' in target ? { id: target.viewId, viewInstanceId: target.viewInstanceId } : undefined;
+                const expanding = answer.action === 'expandApp' || answer.action === 'expandView';
+                const expanded: Expansion = { appId: target.appId, instanceId: target.instanceId, view };
+                const result = success({ success: true, app_id: target.appId, ...(view ? { view_id: view.id } : {}) });
+                if (expanding && budget) {
                     try {
-                        const invoked = await turn.invoke({ kind: 'closeView', appId: view.appId, viewId: view.viewId,
-                            invocationId: identifyInvocation(callId) }, { signal });
-                        const called = this.routedResult(name,callId,invoked);
-                        if (called.result.outcomeStatus === 'succeeded') {
-                            // No causal post-terminal sample was taken.
-                            called.result.result = {success:true,view_id:view.viewId,removal:'unconfirmed',data:called.result.result};
-                        }
-                        if (called.pending) this.reportPendingReceipt(called.pending,called.result);
-                        this.update();
-                        return called.result;
-                    } catch {
-                        return unavailable(name,callId,'INVOCATION_RESULT_UNKNOWN','The original close outcome could not be confirmed. Do not blindly retry.','unknown');
+                        const issue = await this.checkExpansion(expanded, budget, result, toolSchema, signal);
+                        if (issue) return issue;
+                        const checked = await invoke();
+                        if (checked.kind === 'rejected') return unavailable(name, callId, checked.issue.code, checked.issue.message);
+                        if (checked.kind !== 'windowTransition') throw new Error('Invalid window transition');
+                    } catch (error) {
+                        return unavailable(name, callId, object(error) && typeof error.code === 'string' ? error.code : 'WINDOW_EXPANSION_UNAVAILABLE',
+                            'The expanded request could not be prepared. The window remains collapsed.');
                     }
                 }
-                const identity = JSON.stringify([name, target, viewId]);
-                const earlier = operations.get(callId);
-                if (earlier) return earlier.target === identity ? earlier.result
-                    : unavailable(name, callId, 'INVOCATION_ID_CONFLICT', 'This call ID already belongs to another window operation.');
-                const app = this.currentApp(captured.installationId);
-                if (!app)
-                    return unavailable(name, callId, 'APP_STATE_CHANGED', 'The application state changed; refresh the context.');
-                if (!opening && (!app.appId || app.appId !== captured.appId || app.instanceId !== captured.instanceId))
-                    return unavailable(name, callId, 'APP_INSTANCE_CHANGED', 'The application instance changed; refresh the context.');
-
-                const window = isView && captured.appId ? catalog.get(captured.appId)?.views.find(view => view.id === viewId) : undefined;
-                if (isView && (!window || window.static))
-                    return unavailable(name, callId, 'INVALID_VIEW_TARGET', 'Choose an ordinary View from the original Desktop.');
-                if (!allowsTarget(this.displayed(app)))
-                    return unavailable(name, callId, 'APP_STATE_CHANGED', 'The application state changed; refresh the context.');
-                const collapsed = window && app.instanceId
-                    ? this.windowNotes.get(app.instanceId)?.has(window.viewInstanceId) ?? false : undefined;
-                if (collapsed !== undefined && collapsed !== expanding)
-                    return unavailable(name, callId, 'VIEW_STATE_CHANGED', 'The View layout changed; refresh the context.');
-
-                const apply = async (): Promise<ToolResult> => {
-                    try {
-                        if (!current()) return unavailable(name, callId, 'TURN_NOT_ACTIVE', 'Use the currently adopted Desktop turn.');
-                        const appId = opening ? (await this.desktop.openApp(app.installationId)).appId : app.appId!;
-                        const instanceId = app.instanceId;
-                        const success: ToolResult = { toolName: name, toolCallId: callId, outcomeStatus: 'succeeded',
-                            result: { success: true, app_id: appId, ...(window ? { view_id: window.id } : {}) } };
-                        const bodies = new Set<string>();
-                        const layout = this.windowRevision;
-                        if (window || expanding && budget) {
-                            const preview = await this.runningApp(app).preview();
-                            if (preview.status !== 'previewed') return unavailable(name, callId, preview.issue.code, preview.issue.message);
-                            if (window && !preview.views.some(view => view.id === window.id && view.viewInstanceId === window.viewInstanceId))
-                                return unavailable(name, callId, 'VIEW_INSTANCE_REVOKED', 'The selected View closed or was replaced.');
-                            if (expanding && budget && instanceId) {
-                                for (const view of window ? [window] : preview.views.filter(view =>
-                                    !this.windowNotes.get(instanceId)?.has(view.viewInstanceId)))
-                                    bodies.add(windowKey(appId, view.viewInstanceId));
-                                const issue = await this.checkExpansion({ appId, instanceId, ...(window ? { view: window } : {}) },
-                                    budget, success, toolSchema, signal);
-                                if (issue) return issue;
-                                if (window) {
-                                    const next = await this.runningApp(app).preview();
-                                    if (next.status !== 'previewed' || !next.views.some(view =>
-                                        view.id === window.id && view.viewInstanceId === window.viewInstanceId))
-                                        return unavailable(name, callId, 'VIEW_STATE_CHANGED', 'The selected View changed during budget preparation.');
-                                }
-                            }
-                            const latest = this.currentApp(captured.installationId);
-                            if (!current() || layout !== this.windowRevision || !this.allowed(captured) ||
-                                latest?.status !== 'running' || latest.appId !== appId || latest.instanceId !== instanceId)
-                                return unavailable(name, callId, 'VIEW_STATE_CHANGED', 'The layout changed during preparation. Refresh the Desktop.');
-                        }
-                        switch (action) {
-                            case 'close': {
-                                const report = await this.desktop.beginCloseApp(appId, app.instanceId!).completion;
-                                if (!report.ok || !report.resourcesReleased) {
-                                    this.update();
-                                    return { ...success, outcomeStatus: 'failed', result: { success: false, app_id: appId,
-                                        resources_released: report.resourcesReleased }, error: { code: 'APP_CLOSE_FAILED',
-                                        message: report.resourcesReleased ? 'The App released its resources and reported a cleanup failure.'
-                                            : 'The App stopped accepting work. The Host can retry release of its remaining resources.' } };
-                                }
-                                break;
-                            }
-                            case 'collapse': case 'expand': case 'collapseView': case 'expandView':
-                                this.setVisibility(instanceId!, expanding, window, note); break;
-
-                        }
-                        if (bodies.size) {
-                            const next = new Map(this.presentations);
-                            for (const key of bodies) next.set(key, { ...next.get(key), restoreBody: true });
-                            this.presentations = next;
-                        }
-                        this.update();
-                        return success;
-                    } catch (error) {
-                        const code = object(error) && typeof error.code === 'string' ? error.code : '';
-                        if (code === 'TURN_NOT_ACTIVE') return unavailable(name, callId, code, 'Use the currently adopted Desktop turn.');
-                        if (code === 'APP_INSTANCE_CHANGED' || code === 'APP_INSTANCE_MISMATCH' || code === 'APP_INTERACTION_UNAVAILABLE' || code === 'VIEW_INSTANCE_REVOKED')
-                            return unavailable(name, callId, code, 'The selected window was replaced. Refresh the Desktop.');
-                        if (expanding && budget && error instanceof ProviderToolSchemaError)
-                            return unavailable(name, callId, error.code, error.message + ' The window remains collapsed.');
-                        if (expanding && budget)
-                            return unavailable(name, callId, code || 'WINDOW_EXPANSION_UNAVAILABLE', 'The expanded request could not be prepared.');
-                        return unavailable(name, callId, 'APP_LIFECYCLE_UNKNOWN', 'Window lifecycle completion could not be confirmed.', 'unknown');
-                    }
-                };
-                if (opening && operations.size >= this.maxApps)
-                    return unavailable(name, callId, 'APP_LIFECYCLE_CAPACITY', 'Prepare a new Turn to start another application.');
-                const result = apply();
-                if (opening) operations.set(callId, { target: identity, result });
+                if (this.windowRevision !== revision || !turn.isCurrent || !this.isAppEnabled(target.installationId) || signal?.aborted)
+                    return unavailable(name, callId, 'VIEW_STATE_CHANGED', 'The window layout or authorization changed during preparation.');
+                this.setVisibility(target.instanceId, expanding, view, 'note' in answer ? answer.note : undefined);
+                for (const key of expanded.bodies ?? []) this.presentations.set(key, { ...this.presentations.get(key), restoreBody: true });
+                this.update();
                 return result;
-            });
+            }
         }
-        const budgetTool = tools.find(tool => tool.name === BUDGET_TOOL);
-        if (budgetTool) {
-            handlers.set(BUDGET_TOOL, async (args, callId) => {
-                const captured = captureSystemInput(budgetTool, args);
-                if (captured.status === 'rejected')
-                    return unavailable(BUDGET_TOOL, callId, 'WINDOW_BUDGET_REPORT_UNAVAILABLE', captured.issue.message);
-                const report = typeof captured.value.report_id === 'string' ? this.reports.get(captured.value.report_id) : undefined;
-                const page = captured.value.page;
-                if (!report || !this.budgetReportReadable(report) || typeof page !== 'number' || !Number.isSafeInteger(page) || page < 1)
-                    return unavailable(BUDGET_TOOL, callId, 'WINDOW_BUDGET_REPORT_UNAVAILABLE', 'Use the report and page from this conversation.');
-                const result = budgetPage(report.report, page);
-                if (page > 1 && !result.windows?.length)
-                    return unavailable(BUDGET_TOOL, callId, 'WINDOW_BUDGET_REPORT_UNAVAILABLE', 'This report has no such page.');
-                return { toolName: BUDGET_TOOL, toolCallId: callId, outcomeStatus: 'succeeded', result };
-            });
-        }
-        return handlers;
     }
 
     setEnabled(enabled: boolean): void {

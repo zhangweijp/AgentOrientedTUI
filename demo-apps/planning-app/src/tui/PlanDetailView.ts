@@ -1,10 +1,9 @@
-import Type from 'typebox';
 import type { FrameRef } from '@aotui/sdk';
 import type { Plan, TaskItem } from '../types.js';
 import { PhaseSchema, PlanSchema, TaskSchema } from './ref-schemas.js';
 
-const PhaseList = Type.Array(PhaseSchema);
-const TaskList = Type.Array(TaskSchema);
+const PhaseList = { type: 'array', items: PhaseSchema } as const;
+const TaskList = { type: 'array', items: TaskSchema } as const;
 
 export function planDetailContent(ref: FrameRef, plan: Plan): string {
     const completed = plan.phases.filter(phase => phase.status === 'completed');

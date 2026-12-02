@@ -1,20 +1,10 @@
 import type { JsonValue, RefScope } from '../snapshot/types.js';
 import type { RefConsumer } from '../invocation/app-interaction-types.js';
 
-export const REF_ADDRESS_PREFIX = '$ref.';
-const refLiteralPrefix = /^\$+ref\./;
 const dotProperty = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 
 function isRefDotProperty(key: string): boolean {
     return dotProperty.test(key);
-}
-
-export function encodeRefLiteral(value: string): string {
-    return refLiteralPrefix.test(value) ? '$' + value : value;
-}
-
-export function decodeRefLiteral(value: string): string {
-    return value.startsWith('$$') && refLiteralPrefix.test(value) ? value.slice(1) : value;
 }
 
 export const MAX_REF_ADDRESS_BYTES = 4096;

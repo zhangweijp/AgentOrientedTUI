@@ -10,7 +10,7 @@ function frame(sourceEpoch: number, body = '', viewInstanceId = 'm:1') {
 }
 
 describe('one Runtime receiver for complete frames', () => {
-    it('rejects a compact declaration before materializing its oversized escaped Tool ID', () => {
+    it('rejects an invalid declaration name before materializing its oversized escaped Tool ID', () => {
         const receiver = new SemanticSnapshotReceiver(appId, instanceId);
         const longName = 'tool' + '\0'.repeat(4_500_000);
         const stringify = vi.spyOn(JSON, 'stringify');
@@ -23,7 +23,7 @@ describe('one Runtime receiver for complete frames', () => {
             const materialized = stringify.mock.calls.some(([input]) => Array.isArray(input) && input[2] === longName);
             expect(materialized).toBe(false);
             expect(refused).toMatchObject({ status: 'rejected', issue: {
-                code: 'SNAPSHOT_CAPACITY', path: '$.frame.views[0].tools',
+                code: 'SNAPSHOT_INVALID', path: '$.viewTypes[0].tools[0].name',
             } });
             expect(receiver.accept(frame(2), declarations)).toMatchObject({ status: 'published', snapshot: { revision: 1 } });
         } finally { stringify.mockRestore(); receiver.dispose(); }

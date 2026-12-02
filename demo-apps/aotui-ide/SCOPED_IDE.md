@@ -2,7 +2,7 @@
 
 The package exports a default managed `TUIAppFactory`, created with `createApp` and backed by `ScopedIDEApp`. It has one business owner per App and uses instance-bound Runtime interaction, committed snapshots and App-owned state. Normal Host startup registers the local package on a Desktop and uses the Semantic Source. See the README shipped with `@aotui/runtime`.
 
-During initialization, the IDE creates one session and registers its ViewTypes with `app.defineViewTypes`. It declares Tool inputs once with TypeBox 1.4.3. Each published page carries JSON context for its own bindings, and the handlers access the session through their closures. The README shipped with `@aotui/sdk` includes a runnable author example.
+During initialization, the IDE creates one session and registers its ViewTypes with `app.defineViewTypes`. It declares each Tool input with plain JSON Schema. Each page uses its ViewType’s `frame` method and supplies JSON context. File details use the session’s stable file key to preserve the opening across rename. Handlers access the session through their closures. The README shipped with `@aotui/sdk` includes a runnable author example.
 
 ## Standard installation and explicit custom hosts
 
@@ -147,9 +147,9 @@ node node_modules/@agentina/aotui-ide/examples/local-scoped-ide.mjs \
 
 Both project and data paths are explicit. The session defaults to a stable digest of the real project directory. The example runs with the local operator's permissions and never rebuilds the repository's shared dist. It prints the actual Runtime and IDE module URLs at startup, including normal package-manager resolution.
 
-Send JSON lines with an `op` field. `views` lists pages through the read-only preview. `observe` starts a Preparing Turn and returns its `turn` handle with an `observation` containing Views, Tool schemas and Ref declarations. The initial `ready` event also includes a Preparing Turn and its observation. Send `adopt` with `turn`, `viewIds`, `toolIds`, `refs` and `closeViewIds` to select the actual input. Successful adoption returns the same `turn` handle and any cleanup issues.
+Send JSON lines with an `op` field. `views` lists pages through the read-only preview. `observe` starts a Preparing Turn and returns its `turn` handle with an `observation` containing Views, Tool schemas and Ref declarations. The initial `ready` event also includes a Preparing Turn and its observation. Send `adopt` with `turn`, `views` as an array of `{ viewId, toolIds }`, `refs` and `closeViewIds` to select the actual input. Successful adoption returns the same `turn` handle and any cleanup issues.
 
-For a Tool, send `invoke` with `kind: "tool"`, `turn`, `toolId`, business `input`, and the receiving `viewId` for a multiple ViewType. To close a selected page, use `kind: "closeView"` with its `viewId`. Supply an `invocationId` if you plan to repeat the same request while the Turn is active. When omitted, the example generates one. Core checks the original request and receipt permission before returning the same result. Read the Tool result's `success` field when the invocation has `status: "completed"`.
+For a Tool, send `invoke` with `kind: "tool"`, `turn`, `toolId`, business `args`, and the receiving `viewId` for a multiple ViewType. To close a selected page, use `kind: "closeView"` with its `viewId`. Supply an `invocationId` if you plan to repeat the same request while the Turn is active. When omitted, the example generates one. Core checks the original request and receipt permission before returning the same result. Read the Tool result's `success` field when the invocation has `status: "completed"`.
 
 Use `releaseTurn` with the `turn` handle to discard a Preparing Turn or release the current Active Turn. Release or adopt the Preparing Turn before requesting another observation. Observe and adopt a new Turn after the receiving page is replaced. The data directory holds IDE-owned state and history. Different session keys isolate IDE state, while recent history uses the selected cooperative shared history resource.
 

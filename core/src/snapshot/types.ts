@@ -24,6 +24,9 @@ export function isViewTypeName(value: unknown): value is string {
 export function isRefId(value: unknown): value is string {
     return typeof value === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(value);
 }
+export function isToolName(value: unknown): value is string {
+    return typeof value === 'string' && value.length > 0 && !/[^A-Za-z0-9_]/.test(value);
+}
 /**
  * Runtime Core semantic snapshot types.
  *

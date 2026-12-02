@@ -3,12 +3,12 @@ import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AgentDriverV2Config, MessageWithTimestamp, ToolResult } from '@aotui/agent-driver-v2';
 import type { AppInteractionPolicy, AppPolicyTarget } from '@aotui/runtime';
-import { completed, fileDesktop, fileRef, filesApp, filesPreview, operations } from '../fixtures/phase-five-files.js';
+import { completed, fileAddress, fileDesktop, fileRef, filesApp, filesPreview, operations } from '../fixtures/phase-five-files.js';
 import { fixtureProvider, inspectObservation, journal, modelCall, watchUntil } from '../fixtures/batch-two-support.mjs';
 
 const projectFiles: AppInteractionPolicy['project'] = ({ source }) => ({
     refs: Object.values(source.refs).map(({ id, ownerViewId }) => ({ refId: id, viewId: ownerViewId })),
-    toolIds: Object.keys(source.tools), closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
+    views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
 });
 
 it('binds an edit to both its selected file and the independent source Ref, then detects a real disk conflict', async () => {
@@ -32,20 +32,20 @@ it('binds an edit to both its selected file and the independent source Ref, then
         expect(changed).toMatchObject(completed);
         expect(await readFile(join(f.folder, 'a.txt'), 'utf8')).toBe('Alpha');
         expect(await readFile(join(f.folder, 'b.txt'), 'utf8')).toBe('Alpha');
-        expect(current.turn.inspectRef(fileRef(b), 'value')).toEqual({ status: 'ready', value: 'Bravo' });
+        expect(current.turn.inspectRef(fileAddress(b), 'value')).toEqual({ status: 'ready', value: 'Bravo' });
 
         await writeFile(join(f.folder, 'a.txt'), 'External');
         expect(await current.invoke(operations.open, 'refresh-disk', { name: 'a.txt' })).toMatchObject(completed);
         expect(await filesPreview(running)).toContainEqual(expect.objectContaining({
             id: a.id, viewInstanceId: a.viewInstanceId, body: expect.stringContaining('External'),
         }));
-        expect(current.turn.inspectRef(fileRef(a), 'value')).toEqual({ status: 'ready', value: 'Alpha' });
+        expect(current.turn.inspectRef(fileAddress(a), 'value')).toEqual({ status: 'ready', value: 'Alpha' });
         expect(await current.invoke(operations.edit, 'conflict', { view_id: a.id, expected: fileRef(a), text: 'must not land' }))
             .toMatchObject({ status: 'completed', admitted: true, result: { success: false, error: { code: 'FILE_CHANGED' } } });
         expect(await readFile(join(f.folder, 'a.txt'), 'utf8')).toBe('External');
         expect(await journal(f.folder, 'edits')).toEqual([{ name: 'b.txt', text: 'Alpha' }]);
-        expect(await f.desktop.readReceipt({ appId: running.appId, instanceId: running.instanceId, invocationId: 'edit-b' })).toEqual(changed);
-        expect(await running.readReceipt('edit-b')).toEqual(changed);
+        expect(await f.desktop.readReceipt({ appId: running.appId, instanceId: running.instanceId, invocationId: current.invocationId('edit-b') })).toEqual(changed);
+        expect(await running.readReceipt(current.invocationId('edit-b'))).toEqual(changed);
         expect(current.turn.release()).toEqual([]);
     } finally {
         expect(await f.close()).toMatchObject({ ok: true, resourcesReleased: true, unresolvedInvocations: [] });
@@ -71,7 +71,7 @@ it('uses layout only for future adoption, preserves independent close and never 
 
         expect(await first.executeTool!('system-collapse_view', { ...currentAddress, note: 'Return <A> & check' }, 'fold'))
             .toMatchObject({ outcomeStatus: 'succeeded' });
-        expect(await first.executeTool!('system-inspect_ref', { address: fileRef(left), mode: 'value' }, 'read-original'))
+        expect(await first.executeTool!('system-inspect_ref', { address: fileAddress(left), mode: 'value' }, 'read-original'))
             .toMatchObject({ outcomeStatus: 'succeeded', result: { value: 'Alpha' } });
 
         expect(await first.executeTool!(operations.writable, { name: a, writable: false }, 'disable-app-edit'))
@@ -95,7 +95,7 @@ it('uses layout only for future adoption, preserves independent close and never 
             .toMatchObject({ error: { code: 'SEMANTIC_CONTEXT_RELEASED' } });
         expect(await folded.executeTool!(operations.edit, editInput, 'refused-folded'))
             .toMatchObject({ outcomeStatus: 'rejected', error: { code: 'TOOL_UNAVAILABLE' } });
-        expect(await folded.executeTool!('system-inspect_ref', { address: fileRef(left), mode: 'value' }, 'refused-hidden-ref'))
+        expect(await folded.executeTool!('system-inspect_ref', { address: fileAddress(left), mode: 'value' }, 'refused-hidden-ref'))
             .toMatchObject({ error: { code: 'REF_NOT_VISIBLE' } });
         expect(await folded.executeTool!(operations.edit, { view_id: right.id, expected: fileRef(right), text: 'Sibling remains editable' }, 'right'))
             .toMatchObject({ outcomeStatus: 'succeeded' });
@@ -144,12 +144,12 @@ it('surfaces the once-only write and failed View separately, then clears the act
         await rm(fault);
         // No observe/preview during this wait. The owner receives the lightweight update.
         await watchUntil(() => f.desktop.listApps()[0]?.status === 'running' && !f.desktop.listApps()[0].issue);
-        expect(await running.readReceipt('original-write')).toEqual(written);
+        expect(await running.readReceipt(current.invocationId('original-write'))).toEqual(written);
         const repaired = await f.turn(running);
         expect(repaired.snapshot.views).toContainEqual(expect.objectContaining({
             id: a.id, viewInstanceId: a.viewInstanceId, body: expect.stringContaining('Once only'),
         }));
-        expect(repaired.turn.inspectRef(fileRef(a), 'value')).toEqual({ status: 'ready', value: 'Once only' });
+        expect(repaired.turn.inspectRef(fileAddress(a), 'value')).toEqual({ status: 'ready', value: 'Once only' });
     } finally {
         expect(await f.close()).toMatchObject({ ok: true, resourcesReleased: true });
     }
@@ -176,8 +176,8 @@ it('captures policy for each real App owner and denies a forbidden call before a
         const allowed = await f.turn(first);
         const opened = await allowed.invoke(operations.open, 'allowed-first', { name: 'a.txt' });
         expect(opened).toMatchObject(completed);
-        expect(await first.readReceipt('allowed-first')).toEqual(opened);
-        const locator = { appId: first.appId, instanceId: first.instanceId, invocationId: 'allowed-first' };
+        expect(await first.readReceipt(allowed.invocationId('allowed-first'))).toEqual(opened);
+        const locator = { appId: first.appId, instanceId: first.instanceId, invocationId: allowed.invocationId('allowed-first') };
         const foreign = await f.createDesktop();
         expect(await foreign.readReceipt(locator)).toMatchObject({ status: 'unavailable', issue: { code: 'RESULT_UNAVAILABLE' } });
         expect(await first.beginClose().completion).toMatchObject({ resourcesReleased: true });
@@ -187,7 +187,7 @@ it('captures policy for each real App owner and denies a forbidden call before a
         const denied = await f.turn(second);
         expect(await denied.invoke(operations.open, 'denied-second', { name: 'b.txt' }))
             .toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_PERMISSION_DENIED' } });
-        expect(await second.readReceipt('denied-second')).toMatchObject({ status: 'unavailable' });
+        expect(await second.readReceipt(denied.invocationId('denied-second'))).toMatchObject({ status: 'unavailable' });
         expect(await f.desktop.readReceipt(locator)).toMatchObject({ status: 'unavailable', issue: { code: 'RESULT_UNAVAILABLE' } });
         expect(captures).toEqual([filesApp, second.appId].map(appId => ({ desktopId: f.desktop.id, installationId: 'files', appId, name: filesApp })));
         expect(await filesPreview(second)).toHaveLength(1);
@@ -269,11 +269,11 @@ it('sends the installed Files App pages and native tool schemas in an adopted re
         expect(files).toEqual({ 'a.txt': 'Alpha', 'b.txt': 'Bravo updated' });
 
         await step('fold-a', [modelCall('fold-a', 'system-collapse_view', { app_id: filesApp, view_id: a.id, note: 'See <A>' }),
-            modelCall('read-prior-a', 'system-inspect_ref', { address: fileRef(a), mode: 'value' })]);
+            modelCall('read-prior-a', 'system-inspect_ref', { address: fileAddress(a), mode: 'value' })]);
         expect(results.get('fold-a')).toMatchObject({ outcomeStatus: 'succeeded' });
         expect(results.get('read-prior-a')).toMatchObject({ outcomeStatus: 'succeeded', result: { value: 'Alpha' } });
-        const folded = await step('folded', [modelCall('read-folded-a', 'system-inspect_ref', { address: fileRef(a), mode: 'value' }),
-            modelCall('read-visible-b', 'system-inspect_ref', { address: fileRef(b), mode: 'value' })]);
+        const folded = await step('folded', [modelCall('read-folded-a', 'system-inspect_ref', { address: fileAddress(a), mode: 'value' }),
+            modelCall('read-visible-b', 'system-inspect_ref', { address: fileAddress(b), mode: 'value' })]);
         const foldedPage = folded.messages.find(message => message.role === 'user' &&
             typeof message.content === 'string' && message.content.startsWith(`<view view_id="${a.id}"`));
         expect(foldedPage?.content).toContain('See &lt;A&gt;');

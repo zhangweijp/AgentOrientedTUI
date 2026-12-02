@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createApp, createView, defineViewType } from '@aotui/sdk';
+import { createApp, defineViewType } from '@aotui/sdk';
 
 const string = { type: 'string' };
 const people = { type: 'array', items: {
@@ -40,25 +40,24 @@ export default createApp({ app_name: 'stdio_files', initialize(app) {
             return { success: render().ok };
         } },
     }, onClose: { execute({ context: { name } }) {
-        const keep = pages.filter(page => page.name !== name);
+        const keep = pages.filter(page => page !== name);
         const published = render(keep);
         if (published.ok) pages = keep;
         return published.ok ? { success: true, data: { closed: name } } :
             { success: false, error: { code: published.issue.code, message: published.issue.message } };
     } } });
     app.defineViewTypes([Index, File]);
-    const index = createView(Index);
-    let pages = ['A', 'B'].map(key => ({ name: key + '.txt', view: createView(File, { idPrefix: key }) }));
+    let pages = ['A.txt', 'B.txt'];
     function render(current = pages) {
         return app.publish(() => {
             if (exists('projection-fault')) throw Error('Test publication fault');
-            return [index.frame(), ...current.map(({ name, view }) => view.frame(({ ref }) => {
+            return [Index.frame(), ...current.map(name => File.frame(({ ref }) => {
                 const data = readFileSync(path(name), 'utf8');
                 ref('content', data, { schema: string, scope: 'public' });
                 const list = ref('people', [{ 'display.name': '小梅 & Team' }], {
                     schema: people, scope: 'public', itemType: 'Person',
                 });
-                return { name, body: data + '\n' + list.link('小梅', 0), context: { name } };
+                return { key: name, name, body: data + '\n' + list.link('小梅', 0), context: { name } };
             }))];
         });
     }

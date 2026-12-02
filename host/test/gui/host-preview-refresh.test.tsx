@@ -52,7 +52,7 @@ function assembly(topicId: string, instanceId: string) {
     }] }]);
     const observe = vi.fn();
     const { interaction: authority } = createHostedAppInteraction(core.store, { ...identity, now: Date.now,
-        policy: { project: ({ source }) => ({ refs: [], toolIds: Object.keys(source.tools), closeViewIds: [] }), authorize: () => true, canReadReceipt: () => true },
+        policy: { project: ({ source }) => ({ refs: [], views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), closeViewIds: [] }), authorize: () => true, canReadReceipt: () => true },
         async sampleProjection() {
             observe();
             const latest = core.store.readLatest(identity.appId);
@@ -61,7 +61,7 @@ function assembly(topicId: string, instanceId: string) {
             if (acquired.status !== 'acquired') throw new Error(acquired.issue.message);
             return { status: 'sampled', hold: acquired.hold, execution: {
                 resolve: source => source.kind === 'tool' ? {
-                    execute: ({ effectiveInput }, context) => registry.invokeTypeTool(source.tool, source.receiver, effectiveInput, context),
+                    execute: ({ effectiveArgs }, context) => registry.invokeTypeTool(source.tool, source.receiver, effectiveArgs, context),
                 } : null,
             } };
         } });

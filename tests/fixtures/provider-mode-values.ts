@@ -1,8 +1,7 @@
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { threadId } from 'node:worker_threads';
-import Type from 'typebox';
-import { createApp, createView, defineViewType, type ToolResult } from '@aotui/sdk';
+import { createApp, defineViewType, type ToolResult } from '@aotui/sdk';
 
 export default createApp({
     app_name: 'reference_draft',
@@ -17,33 +16,31 @@ export default createApp({
             name: 'draft', multiplicity: 'single',
             tools: {
                 set_count: { description: 'Save an integer count.',
-                    inputSchema: Type.Object({ count: Type.Integer() }, { additionalProperties: false }),
+                    inputSchema: { type: 'object', properties: { count: { type: 'integer' } }, required: ['count'], additionalProperties: false } as const,
                     execute: ({ input }) => save('count', input.count) },
                 set_mode: { description: 'Choose fast or accurate.',
-                    inputSchema: Type.Object({ mode: Type.String({ enum: ['fast', 'accurate'] }) }, { additionalProperties: false }),
+                    inputSchema: { type: 'object', properties: { mode: { type: 'string', enum: ['fast', 'accurate'] } }, required: ['mode'], additionalProperties: false } as const,
                     execute: ({ input }) => save('mode', input.mode) },
                 set_exact: { description: 'Save the fast mode.',
-                    inputSchema: Type.Object({ exact: Type.Literal('fast') }, { additionalProperties: false }),
+                    inputSchema: { type: 'object', properties: { exact: { type: 'string', const: 'fast' } }, required: ['exact'], additionalProperties: false } as const,
                     execute: ({ input }) => save('exact', input.exact) },
                 set_recipients: { description: 'Set the recipients on this draft.',
-                    inputSchema: Type.Object({ to: Type.Array(Type.String()) }, { additionalProperties: false }),
+                    inputSchema: { type: 'object', properties: { to: { type: 'array', items: { type: 'string' } } }, required: ['to'], additionalProperties: false } as const,
                     execute: ({ input }) => save('to', input.to) },
                 set_text: { description: 'Store the exact text.',
-                    inputSchema: Type.Object({ text: Type.String() }, { additionalProperties: false }),
+                    inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false } as const,
                     execute: ({ input }) => save('text', input.text) },
             },
         });
         app.defineViewTypes([Options, Draft]);
-        const options = createView(Options);
-        const draft = createView(Draft);
-        const modeSchema = Type.String();
+        const modeSchema = { type: 'string' } as const;
         function publish() {
             const result = app.publish(() => [
-                options.frame(({ ref }) => {
+                Options.frame(({ ref }) => {
                     const mode = ref('mode', 'fast', { scope: 'protected', schema: modeSchema });
                     return { body: 'Preferred mode: ' + mode.link('fast') };
                 }),
-                draft.frame({ body: content }),
+                Draft.frame({ body: content }),
             ]);
             if (!result.ok) throw new Error(result.issue.message);
         }

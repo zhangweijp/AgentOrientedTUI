@@ -27,20 +27,67 @@ try {
     const tsc = path.join(consumer, 'node_modules/typescript/bin/tsc');
     await run([tsc, '-p', path.join(folder, 'core-tsconfig.json')], 'Core Tool, Snapshot and declaration types compile with ES2022 only');
     if (!refOnly) await run([path.join(folder, 'core-out/public-core.js')], 'public Core fixture executes');
-    await fs.copyFile(new URL('./fixtures/hosting-types.mts', import.meta.url), path.join(folder, 'hosting-types.mts'));
+    for (const source of ['hosting-types.mts', 'managed-host.ts'])
+        await fs.copyFile(new URL('./fixtures/' + source, import.meta.url), path.join(folder, source));
     await fs.writeFile(path.join(folder, 'hosting-tsconfig.json'), JSON.stringify({
-        compilerOptions: { ...compiler, outDir: './hosting-out' }, files: ['./hosting-types.mts'],
+        compilerOptions: { ...compiler, outDir: './hosting-out' }, files: ['./hosting-types.mts', './managed-host.ts'],
     }));
-    await run([tsc, '-p', path.join(folder, 'hosting-tsconfig.json')], 'Runtime Snapshot/Turn and flat Receipt declarations compile with strict ES2022');
+    await run([tsc, '-p', path.join(folder, 'hosting-tsconfig.json')], 'Runtime standard and low-level Host declarations compile with strict ES2022');
+    const hostApp = path.join(folder, 'managed-app');
+    await fs.mkdir(hostApp);
+    await fs.copyFile(new URL('./fixtures/managed-host-app.mjs', import.meta.url), path.join(hostApp, 'app.mjs'));
+    await fs.writeFile(path.join(hostApp, 'aoapp.json'), JSON.stringify({
+        app_name: 'interaction_example', version: '0.1.0', entry: { main: './app.mjs' },
+    }));
+    const managedRunner = path.join(folder, 'managed-runner.mjs');
+    await fs.writeFile(managedRunner, `import { runManagedHost } from './hosting-out/managed-host.js';
+console.log(JSON.stringify(await runManagedHost(process.argv[2], process.env.AOTUI_DATA_DIR)));`);
+    const managedOutput = await run([managedRunner, hostApp],
+        'independent TypeScript Host adopts the published candidate and executes Native values and Ref slots');
+    facts.standardHost = JSON.parse(managedOutput.stdout);
+    const baselineApp = path.join(folder, 'independent-v5');
+    await fs.mkdir(baselineApp);
+    await fs.copyFile(new URL('./fixtures/raw-app-v5.mjs', import.meta.url), path.join(baselineApp, 'app.mjs'));
+    const vectors = JSON.parse(await fs.readFile(path.join(consumer, 'node_modules/@aotui/runtime/examples/app-protocol-v5-vectors.json'), 'utf8'));
+    await fs.writeFile(path.join(baselineApp, 'app-protocol-v5-vectors.json'), JSON.stringify(vectors));
+    const baselineRunner = path.join(folder, 'baseline-runner.mjs');
+    await fs.writeFile(baselineRunner, `import assert from 'node:assert/strict';
+import { createRuntime } from '@aotui/runtime';
+import { adoptPresentation, projectDesktop } from '@aotui/runtime/adapters';
+const runtime = createRuntime();
+try {
+ const desktop = await runtime.createDesktop();
+ desktop.registerApp({ installationId: 'wire-v5', name: 'protocol_baseline', modulePath: process.argv[2] });
+ const app = await desktop.openApp('wire-v5');
+ const turn = desktop.beginTurn();
+ const observed = await turn.observe([app]);
+ assert.equal(observed.apps[0].observation.views[1].body, 'Ready');
+ const candidate = projectDesktop({ turn, apps: [app], catalog: desktop.listApps().map(app => ({ app })), capabilities: [] });
+ const bound = adoptPresentation(desktop, turn, candidate);
+ assert.equal(bound.status, 'adopted');
+ const name = 'protocol_baseline-Workspace-touch';
+ const result = await bound.invokeNative(name, {}, 'call_0');
+ assert.equal(result.kind, 'invocation');
+ assert.equal(result.result.status, 'completed');
+ assert.equal(result.result.result.data.entered, 1);
+ assert.deepEqual(await bound.invokeNative(name, {}, 'call_0'), result);
+ assert.deepEqual(turn.release(), []);
+ const closing = await app.beginClose().wait();
+ assert.equal(closing.report.resourcesReleased, true);
+ assert.equal(closing.report.appCleanup[0].status, 'completed');
+ console.log(JSON.stringify({ protocol: 'aotui-app', major: 5, handlerEntries: result.result.result.data.entered, resourcesReleased: true }));
+} finally { assert.equal((await runtime.beginClose().completion).resourcesReleased, true); }
+`);
+    const baselineOutput = await run([baselineRunner, path.join(baselineApp, 'app.mjs')],
+        'independent SDK-free Node App executes the packaged v5 wire baseline and releases its Worker');
+    facts.v5WireBaseline = JSON.parse(baselineOutput.stdout);
     const ideTypeImports = `import ideDefault from '@agentina/aotui-ide';
 // @ts-expect-error The IDE package has one default managed factory, not route-specific entries.
 import { ideEntryForRoute } from '@agentina/aotui-ide';`;
     const ideTypeAssertions = `const ideFactory: TUIAppFactory = ideDefault;
-const ideLifecycleSupport: 'app-lifecycle-v4' = ideFactory.appLifecycleSupport;
-const ideToolAuthoringProtocol: 'view-type-tools-v11' = ideFactory.toolAuthoringProtocol;
-void [ideLifecycleSupport, ideToolAuthoringProtocol, ideFactory];`;
-    await fs.writeFile(path.join(folder, 'sdk-types.ts'), `import { Type } from 'typebox';
-import { createApp, createView, defineViewType, refParam, type ArgsOf, type AppLifecycleCallbacks, type FrameRef } from '@aotui/sdk';
+const ideConnect: TUIAppFactory['connect'] = ideFactory.connect;
+void [ideConnect, ideFactory];`;
+    await fs.writeFile(path.join(folder, 'sdk-types.ts'), `import { createApp, defineViewType, refParam, type ArgsOf, type AppLifecycleCallbacks, type FrameRef } from '@aotui/sdk';
 // @ts-expect-error Ref registration is scoped to the Frame callback.
 import { ref } from '@aotui/sdk';
 // @ts-expect-error One scoped declaration handles object and array Refs.
@@ -51,9 +98,11 @@ import { formatRef } from '@aotui/sdk';
 import type { PublishedRef } from '@aotui/sdk';
 ${refOnly ? '' : ideTypeImports}
 import type { TUIAppFactory } from '@aotui/core/producer';
-const Counter = defineViewType({ name: 'Counter', multiplicity: 'multiple', tools: {
+const string = { type: 'string' } as const;
+const RecordSchema = { type: 'object', properties: { id: string }, required: ['id'], additionalProperties: false } as const;
+const Counter = defineViewType({ name: 'Counter', multiplicity: 'multiple', idPrefix: 'counter', tools: {
  increment: {
-  description: 'Increment counter', inputSchema: Type.Object({ amount: Type.Number() }, { additionalProperties: false }),
+  description: 'Increment counter', inputSchema: { type: 'object', properties: { amount: { type: 'number' } }, required: ['amount'] },
   execute({ input }) {
    input.amount.toFixed();
    // @ts-expect-error Numeric inference remains precise.
@@ -63,8 +112,7 @@ const Counter = defineViewType({ name: 'Counter', multiplicity: 'multiple', tool
  },
  inspect_record: {
   description: 'Inspect the displayed record.',
-  inputSchema: Type.Object({ record: refParam('Record', Type.Object({ id: Type.String() }, { additionalProperties: false })) },
-   { additionalProperties: false }),
+  inputSchema: { type: 'object', properties: { record: refParam('Record', RecordSchema) }, required: ['record'] },
   execute({ input }) {
    const id: string = input.record.id;
    // @ts-expect-error The resolved value is an object.
@@ -82,30 +130,27 @@ const Counter = defineViewType({ name: 'Counter', multiplicity: 'multiple', tool
 export type CounterRefArgs = ArgsOf<typeof Counter.tools.inspect_record>;
 const owner: AppLifecycleCallbacks = { async close() {} };
 ${refOnly ? '' : ideTypeAssertions}
-const RecordSchema = Type.Object({ id: Type.String() });
 function recordLink(ref: FrameRef) {
  return ref('current_record', { id: 'record-1' }, { scope: 'protected', refType: 'Record', schema: RecordSchema }).link('Current record');
 }
-function rejectOldFrames(handle: ReturnType<typeof createView<typeof Counter>>) {
+function rejectOldFrames(type: typeof Counter) {
  // @ts-expect-error Frame objects accept only page data.
- handle.frame({ body: 'Record', refs: [] });
+ type.frame({ key: 'record', body: 'Record', refs: [] });
  // @ts-expect-error Frame callbacks return only page data.
- handle.frame(() => ({ body: 'Record', refs: [] }));
+ type.frame(() => ({ key: 'record' as const, body: 'Record', refs: [] } satisfies { key: string; body: string }));
 }
 const factory = createApp({
  app_name: 'package_types',
  initialize(app) {
   app.defineViewTypes([Counter]);
   app.registerLifecycle(owner);
-  const handle = createView(Counter, { idPrefix: 'counter' });
-  app.publish(() => [handle.frame(({ ref }) => ({ body: recordLink(ref) }))]);
+  app.publish(() => [Counter.frame(({ ref }) => ({ key: 'record', body: recordLink(ref) }))]);
  },
 });
-const lifecycleSupport: 'app-lifecycle-v4' = factory.appLifecycleSupport;
-const toolAuthoringProtocol: 'view-type-tools-v11' = factory.toolAuthoringProtocol;
+const connect: TUIAppFactory['connect'] = factory.connect;
 // @ts-expect-error The lifecycle exposes one optional close callback.
 const oldOwner: AppLifecycleCallbacks = { stop() {} };
-void [oldOwner, lifecycleSupport, toolAuthoringProtocol];
+void [oldOwner, connect];
 export default factory;
 `);
     await fs.writeFile(path.join(folder, 'sdk-tsconfig.json'), JSON.stringify({ compilerOptions: { ...compiler, lib: ['ES2022', 'DOM'], types: [], outDir: './sdk-out' }, files: ['./sdk-types.ts'] }));
@@ -138,8 +183,9 @@ export const findApp = (desktop: IDesktop, appId: AppID, instanceId: string) => 
     const witnessPath = path.join(folder, 'ref-witness.jsonl');
     await fs.writeFile(witnessPath, '', { flag: 'wx' });
     await fs.writeFile(toolAppPath, `import { appendFileSync } from 'node:fs';
-import Type from 'typebox';
-import { createApp, createView, defineViewType, refParam } from '@aotui/sdk';
+import { createApp, defineViewType, refParam } from '@aotui/sdk';
+const string = { type: 'string' };
+const FileSchema = { type: 'object', properties: { filePath: string, content: string }, required: ['filePath', 'content'] };
 const filePath = '/open/a.txt';
 // This test-only witness is outside Tool Result and the App projection.
 const witnessFile = ${JSON.stringify(witnessPath)};
@@ -149,10 +195,10 @@ export default createApp({
  initialize(app) {
   let content = 'OLD_PACKAGE_VIEW_VALUE';
   const Guide = defineViewType({ name: 'Root', id: 'root', staticText: 'Package consumer tool test.' });
-  const File = defineViewType()({ multiplicity: 'multiple', name: 'FileDetail', tools: {
+  const File = defineViewType()({ multiplicity: 'multiple', name: 'FileDetail', idPrefix: 'file_a', tools: {
    edit_file: {
     description: 'Replace the contents of an opened file.',
-    inputSchema: Type.Object({ filePath: Type.String(), content: Type.String() }, { additionalProperties: false }),
+    inputSchema: FileSchema,
     execute({ input, context }) {
      witness({ stage: 'handler-entry', name: 'edit_file' });
      if (input.filePath !== context.filePath) {
@@ -169,8 +215,7 @@ export default createApp({
    },
    inspect_snapshot: {
     description: 'Inspect a complete File Ref.',
-    inputSchema: Type.Object({ record: refParam('File', Type.Object({ filePath: Type.String(), content: Type.String() }, { additionalProperties: false })) },
-      { additionalProperties: false }),
+    inputSchema: { type: 'object', properties: { record: refParam('File', FileSchema) }, required: ['record'] },
     execute({ input }) {
      witness({ stage: 'handler-entry', name: 'inspect_snapshot' });
      witness({ stage: 'ref-payload', name: 'inspect_snapshot', payload: input.record, frozen: Object.isFrozen(input.record) });
@@ -180,12 +225,11 @@ export default createApp({
   } });
   app.defineViewTypes([Guide, File]);
   app.registerLifecycle({ close() {} });
-  const guide = createView(Guide), page = createView(File, { idPrefix: 'file_a' });
   function publish() {
-   return app.publish(() => [guide.frame(), page.frame(({ ref }) => {
+   return app.publish(() => [Guide.frame(), File.frame(({ ref }) => {
     const current = ref('current_file', { filePath, content }, { scope: 'protected', refType: 'File',
-      schema: Type.Object({ filePath: Type.String(), content: Type.String() }) });
-    return { body: current.link('Current file') + '\\n\\n' + content, context: { filePath } };
+      schema: FileSchema });
+    return { key: filePath, body: current.link('Current file') + '\\n\\n' + content, context: { filePath } };
    })]);
   }
   const first = publish();
@@ -285,7 +329,7 @@ try {
 import fs from 'node:fs/promises'; import path from 'node:path'; import {tmpdir} from 'node:os';
 import {createDesktopId, createRuntime} from '@aotui/runtime'; import {SemanticAOTUIDrivenSource} from '@aotui/agent-driver-adapter'; import ideFactory from '@agentina/aotui-ide';
 const ideModulePath=import.meta.resolve('@agentina/aotui-ide');
-assert.equal(Object.getOwnPropertyDescriptor(ideFactory,'appLifecycleSupport')?.value,'app-lifecycle-v4');
+assert.equal(typeof Object.getOwnPropertyDescriptor(ideFactory,'connect')?.value,'function');
 const base = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'aotui-public-package-'))), root=path.join(base,'project'); await fs.mkdir(root);
 const file=path.join(root,'example.ts'), unopenedFile=path.join(root,'not-open.ts'); await fs.writeFile(file,'export const answer = 1;\\n'); await fs.writeFile(path.join(root,'tsconfig.json'),'{}');
 const runtime=createRuntime({worker:{timeoutMs:45000,maxWorkers: 1}}); const outcomes=[]; let source, context, report;

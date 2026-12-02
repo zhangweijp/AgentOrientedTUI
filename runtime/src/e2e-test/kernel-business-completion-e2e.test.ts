@@ -12,7 +12,7 @@ async function start() {
         import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
         import { join } from 'node:path';
         import { setTimeout } from 'node:timers/promises';
-        import { createApp, createView, defineViewType } from ${JSON.stringify(authorSdk)};
+        import { createApp, defineViewType } from ${JSON.stringify(authorSdk)};
         export default createApp({ app_name: 'completion', initialize(author) {
             const path = name => join(author.launchConfig.folder, name);
             let value = 'before';
@@ -38,9 +38,8 @@ async function start() {
                 repair: { description: 'Repair the projection', execute() { return { success: publish().ok }; } },
                 work: { description: 'Wait for a real business operation', execute: enteredWork },
             } });
-            const page = createView(type);
             function publish() {
-                return author.publish(() => [page.frame({ body: value, context: { value } })]);
+                return author.publish(() => [type.frame({ body: value, context: { value } })]);
             }
             author.signal.addEventListener('abort', () => writeFileSync(path('stopped'), ''), { once: true });
             author.registerLifecycle({ close() {

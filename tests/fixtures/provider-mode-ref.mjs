@@ -64,7 +64,7 @@ async function setup(folder, { explicit = false, includeConst = true } = {}) {
     const authorizations = [];
     const targetPolicy = { project: ({ source }) => ({
         refs: Object.values(source.refs).map(granted),
-        toolIds: Object.values(source.tools).filter(tool => includeConst || tool.name !== fields.exact).map(tool => tool.id),
+        views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds.filter(id => includeConst || source.tools[id].name !== fields.exact) })),
         closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
     }), authorize(invocation) { authorizations.push(invocation); return true; }, canReadReceipt: () => true };
     const { running: draft } = await installFixture(desktop, draftName, draftName, options('provider-mode-values'), folder, targetPolicy);
@@ -74,7 +74,7 @@ async function setup(folder, { explicit = false, includeConst = true } = {}) {
     const contactPolicy = { project: ({ source }) => ({
         refs: Object.values(source.refs).map(view => ({ ...granted(view),
             ...(explicit && view.scope === 'public' ? { consumers: [receiver] } : {}) })),
-        toolIds: Object.keys(source.tools),
+        views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
         closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
     }), authorize: () => true, canReadReceipt: () => true };
     const { running: contacts } = await installFixture(desktop, 'contacts', 'contacts', options('batch-three-contacts'), folder, contactPolicy);
@@ -139,7 +139,7 @@ export async function refStrategy(folder, strategy, explicit = false) {
     assert.ok(grants.every(ref => explicit ? ref.consumers?.length === 1 : ref.consumers === undefined));
     const disk = async () => JSON.parse(await readFile(join(folder, 'ref-draft.json'), 'utf8'));
     const writes = () => journal(folder, 'ref-writes');
-    const expectWrite = async (id, field, input, expected = input) => {
+    const expectWrite = async (id, field, input, expected = input, raw = input) => {
         const count = (await writes()).length;
         const beforeAuthorization = authorizations.length;
         await run.step(id, [modelCall(id, name(field), { [field]: input })]);
@@ -150,10 +150,10 @@ export async function refStrategy(folder, strategy, explicit = false) {
         assert.deepEqual(value, { field, value: expected });
         assert.equal((await writes()).length, count + 1);
         assert.equal(authorizations.length, beforeAuthorization + 1);
-        const { invocationId, source: binding, rawInput, effectiveInput } = authorizations[beforeAuthorization];
+        const { invocationId, source: binding, rawArgs, effectiveArgs } = authorizations[beforeAuthorization];
         assert.equal(binding.tool.name, fields[field]);
-        assert.deepEqual({ ...rawInput }, { [field]: input });
-        assert.deepEqual({ ...effectiveInput }, { [field]: expected });
+        assert.deepEqual({ ...rawArgs }, { [field]: raw });
+        assert.deepEqual({ ...effectiveArgs }, { [field]: expected });
         assert.notEqual(invocationId, id);
         assert.ok(!JSON.stringify(result).includes(invocationId));
         assert.equal((await readReceipt(id)).status, 'unavailable');
@@ -192,28 +192,28 @@ export async function refStrategy(folder, strategy, explicit = false) {
         assert.equal(Check(schema('exact'), 'accurate'), true);
 
         const facts = {};
-        facts.whole = { path: 'one native address', extraTools: 0, edit: await expectWrite('send whole address', 'to', whole, emails) };
-        facts.integer = { path: 'one native address', extraTools: 0, edit: await expectWrite('send integer address', 'count', score, 7) };
-        facts.mixed = await expectWrite('send mixed single items', 'to', [other, whole + '[1]'], [other, second]);
+        facts.whole = { path: 'one native address', extraTools: 0, edit: await expectWrite('send whole address', 'to', whole, emails, whole.slice(5)) };
+        facts.integer = { path: 'one native address', extraTools: 0, edit: await expectWrite('send integer address', 'count', score, 7, score.slice(5)) };
+        facts.mixed = await expectWrite('send mixed single items', 'to', [other, whole + '[1]'], [other, second], [other, whole.slice(5) + '[1]']);
         assert.equal(Check(schema('to'), numeric), true);
         facts.wrongArray = await expectReject('wrong array address', 'to', numeric, 'REF_VALUE_UNSUPPORTED');
         facts.mode = {
             literal: await expectWrite('literal accurate', 'mode', 'accurate'),
-            address: await expectWrite('protected mode', 'mode', localMode, 'fast'),
+            address: await expectWrite('protected mode', 'mode', localMode, 'fast', localMode.slice(5)),
             rejected: await expectReject('synthetic invalid mode', 'mode', 'turbo', 'TOOL_INVALID_ARGS'),
         };
         facts.exact = {
             literal: await expectWrite('literal fast', 'exact', 'fast'),
-            address: await expectWrite('protected exact', 'exact', localMode, 'fast'),
+            address: await expectWrite('protected exact', 'exact', localMode, 'fast', localMode.slice(5)),
             rejected: await expectReject('synthetic invalid exact', 'exact', 'turbo', 'TOOL_INVALID_ARGS'),
         };
 
         if (strategy === 1) {
             // These are labeled, injected errors; they make no claim about model error frequencies.
-            const wrongItem = await expectWrite('synthetic wrong index', 'text', whole + '[1]', second);
+            const wrongItem = await expectWrite('synthetic wrong index', 'text', whole + '[1]', second, whole.slice(5) + '[1]');
             const unescapedRejected = await expectReject('synthetic unescaped malformed address', 'text', '$ref.example', 'TOOL_INVALID_ARGS');
-            const unescapedSuccess = await expectWrite('synthetic unescaped literal matches an address', 'text', whole + '[0]', first);
-            const escaped = await expectWrite('escaped literal uses exact bytes', 'text', '$' + whole + '[0]', whole + '[0]');
+            const unescapedSuccess = await expectWrite('synthetic unescaped literal matches an address', 'text', whole + '[0]', first, whole.slice(5) + '[0]');
+            const escaped = await expectWrite('escaped literal uses exact bytes', 'text', '$' + whole + '[0]', whole + '[0]', whole + '[0]');
             facts.scoring = {
                 wrongElement: { expected: first, actual: wrongItem.value.value, miss: wrongItem.value.value !== first },
                 unescapedRejected: { outcome: unescapedRejected.result.error.code, writeSucceeded: false },

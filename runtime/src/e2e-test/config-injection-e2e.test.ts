@@ -10,7 +10,7 @@ it.each(['missing', 'empty', 'configured'] as const)(
         const runtime = fixture.createRuntime({ worker: { timeoutMs: 2500 } });
         try {
             const { modulePath } = await fixture.app(`
-                import { createApp, createView, defineViewType } from ${JSON.stringify(authorSdk)};
+                import { createApp, defineViewType } from ${JSON.stringify(authorSdk)};
                 let initializations = 0;
                 export default createApp({ app_name: 'configuration', initialize(author) {
                     initializations++;
@@ -25,9 +25,8 @@ it.each(['missing', 'empty', 'configured'] as const)(
                             success: true, data: { ...context, initializations },
                         }) } },
                     });
-                    const page = createView(viewType);
                     author.defineViewTypes([viewType]);
-                    author.publish(() => [page.frame({ body: argumentsAtRegistration, context: {
+                    author.publish(() => [viewType.frame({ body: argumentsAtRegistration, context: {
                         argumentsAtRegistration,
                         ownConfig: Object.hasOwn(author, 'launchConfig'),
                         frozen: missing || Object.isFrozen(launchConfig),

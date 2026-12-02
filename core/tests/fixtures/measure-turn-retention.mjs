@@ -32,14 +32,14 @@ pages.defineViewTypes([{ name: 'Page', multiplicity: 'single', contextual: false
     }],
 }]);
 const commit = commitAppFrame(projection, pages, () => ({ views: [{
-    owner: {}, type: 'Page', body: 'Save a document', refs: [],
+    type: 'Page', body: 'Save a document', refs: [],
 }] }));
 assert.equal(commit.ok, true);
 assert.equal(projection.publishTo(core.committer, pages.viewTypes()).status, 'published');
 const desktop = createTurnCoordinator();
 const { interaction, control } = createHostedAppInteraction(core.store, {
     ...identity, policy: {
-        project: ({ source }) => ({ toolIds: Object.keys(source.tools), refs: [], closeViewIds: [] }),
+        project: ({ source }) => ({ views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), refs: [], closeViewIds: [] }),
         authorize: () => true, canReadReceipt: () => true,
     }, async sampleProjection() {
         const latest = core.store.readLatest(identity.appId);
@@ -47,8 +47,8 @@ const { interaction, control } = createHostedAppInteraction(core.store, {
         const acquired = core.store.acquire(latest.snapshot.id);
         assert.equal(acquired.status, 'acquired');
         return { status: 'sampled', hold: acquired.hold, execution: {
-            resolve: source => ({ async execute({ effectiveInput }, context) {
-                return pages.invokeTypeTool(source.tool, source.receiver, effectiveInput, context);
+            resolve: source => ({ async execute({ effectiveArgs }, context) {
+                return pages.invokeTypeTool(source.tool, source.receiver, effectiveArgs, context);
             } }),
         } };
     },
@@ -61,12 +61,12 @@ async function adopt() {
         assert.equal(observed.apps[0].status, 'observed');
         const snapshot = observed.apps[0].observation;
         const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId,
-            viewIds: ['Page'], toolIds: [snapshot.tools[0].id], refs: [], closeViewIds: [] }] });
+            views: [{ viewId: 'Page', toolIds: [snapshot.tools[0].id] }], refs: [], closeViewIds: [] }] });
         assert.equal(adopted.status, 'adopted');
         assert.deepEqual(adopted.cleanupIssues, []);
         return { turn, invoke(invocationId, mode, text, options) {
             return turn.invoke({ invocationId, kind: 'tool', appId: snapshot.appId, toolId: snapshot.tools[0].id,
-                input: { mode, ...(text === undefined ? {} : { text }) } }, options);
+                args: { mode, ...(text === undefined ? {} : { text }) } }, options);
         } };
     } finally { if (!turn.isCurrent) assert.deepEqual(turn.release(), []); }
 }

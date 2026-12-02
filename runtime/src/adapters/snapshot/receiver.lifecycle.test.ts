@@ -6,7 +6,7 @@ import { SemanticSnapshotReceiver } from './receiver.js';
 const appId = createAppId('app');
 const instanceId = 'instance';
 const policy: AppInteractionPolicy = {
-    project: ({ source }) => ({ toolIds: Object.keys(source.tools), closeViewIds: [], refs: [] }),
+    project: ({ source }) => ({ views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), closeViewIds: [], refs: [] }),
     authorize: () => true,
     canReadReceipt: () => true,
 };
@@ -39,10 +39,9 @@ it('keeps Runtime receipt time monotonic when the wall clock moves backwards', a
         const first = observed.apps[0]!;
         if (first.status === 'rejected') throw Error(first.issue.message);
         const snapshot = first.observation;
-        const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, viewIds: ['page'],
-            toolIds: [snapshot.tools[0].id], closeViewIds: [], refs: [] }] });
+        const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, views: [{ viewId: 'page', toolIds: [snapshot.tools[0].id] }], closeViewIds: [], refs: [] }] });
         if (adopted.status === 'rejected') throw Error(adopted.issue.message);
-        const request = { kind: 'tool' as const, appId, toolId: snapshot.tools[0].id, input: {} };
+        const request = { kind: 'tool' as const, appId, toolId: snapshot.tools[0].id, args: {} };
         expect(await turn.invoke({ ...request, invocationId: 'first' })).toMatchObject({ status: 'completed' });
         const clock = vi.spyOn(Date, 'now').mockReturnValue(0);
         try {

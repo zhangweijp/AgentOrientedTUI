@@ -1,82 +1,37 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFile, realpath } from 'node:fs/promises';
+import { readFile, realpath, writeFile } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { createAppInteraction, createSnapshotCore, createTurnCoordinator, getTurnObservations } from '@aotui/core/host';
-import { APP_LIFECYCLE_PROTOCOL, commitAppFrame, createViewOwnedTools, hasViewTypeToolAuthoringProtocol, isTUIAppFactory,
-    SemanticProjectionCoordinator } from '@aotui/core/producer';
+import { getTurnObservations } from '@aotui/core/host';
+import { readAppFactory } from '@aotui/core/producer';
+import { createDesktopId, createRuntime } from '@aotui/runtime';
 import { DEFAULT_AOTUI_SYSTEM_INSTRUCTION } from '@aotui/runtime/adapters';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import { AgentDriverV2 } from '@aotui/agent-driver-v2';
 import { otherViewId, selectedViewId } from './core-out/work-items.js';
 
 const select = observation => ({ appId: observation.appId, instanceId: observation.instanceId,
-    viewIds: observation.views.map(view => view.id), toolIds: observation.tools.map(tool => tool.id),
+    views: observation.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
     refs: observation.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [] });
 
-// One known serial App, using only package exports. Keep the wiring visible so it can be measured.
-async function openLocalWorkItems(factory, desktopId, appId, authorize) {
-    const identity = { appId, instanceId: appId + '-work-items-1' };
-    const core = createSnapshotCore(identity);
-    const registry = createViewOwnedTools(identity.appId, identity.instanceId);
-    const projection = new SemanticProjectionCoordinator({ identity: () => identity });
-    const controller = new AbortController();
-    let cleanup, pendingViewTypes;
-    const context = {
-        appId: identity.appId, desktopId, signal: controller.signal,
-        appLifecycle: { protocol: APP_LIFECYCLE_PROTOCOL, register(owner) {
-            assert.equal(cleanup, undefined);
-            cleanup = owner;
-        } },
-        defineViewTypes(definitions) {
-            projection.assertWritable();
-            registry.defineViewTypes(definitions);
-            pendingViewTypes = registry.viewTypes();
-        },
-        readViewId: owner => projection.readViewId(owner, registry),
-        requestAttention() {},
-        publishFrame(build) {
-            const result = commitAppFrame(projection, registry, build);
-            const publication = projection.publishTo(core.committer, pendingViewTypes);
-            if (publication.status !== 'rejected') pendingViewTypes = undefined;
-            if (result.ok) assert.ok(['published', 'unchanged'].includes(publication.status));
-            return result;
-        },
-    };
-    assert.equal(await factory.initialize(context), undefined);
-    const authority = createAppInteraction(core.store, { ...identity,
+async function openWorkItems(desktop, name, modulePath, authorize) {
+    const installationId = name + '_installation';
+    desktop.registerApp({ installationId, name, modulePath });
+    const app = await desktop.openApp(installationId, {
         policy: { project: ({ source }) => ({
+            views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
             refs: Object.values(source.refs).map(ref => ({ viewId: ref.ownerViewId, refId: ref.id })),
-            toolIds: Object.keys(source.tools),
             closeViewIds: [],
         }), authorize, canReadReceipt: () => true },
-        execution: {
-            retain({ sourceEpoch }) {
-                assert.ok(projection.healthy && projection.token().epoch === sourceEpoch);
-                return { execution: { resolve: source => ({ execute({ effectiveInput }, original) {
-                    return source.kind === 'closeView' ? registry.closeView(source.viewType, source.receiver, original)
-                        : registry.invokeTypeTool(source.tool, source.receiver, effectiveInput, original);
-                } }) }, retainExecution: () => () => {}, release() {} };
-            },
-        },
     });
     return {
-        app: { installationId: appId + '_installation', ...identity, name: appId, status: 'running' },
-        readReceipt: authority.readReceipt,
-        interaction: authority,
+        app, appId: app.appId, name,
+        readReceipt: app.readReceipt,
         async close() {
-            controller.abort();
-            core.lifecycle.stop();
-            authority.close();
-            try { await authority.whenClosed(); await cleanup?.close?.(); }
-            finally { projection.close(); registry.dispose(); core.lifecycle.dispose(); }
-            const { activeInvocations, activeReads, activeProjects, activeAuthorizations } = authority.inspect();
-            const released = { activeInvocations, activeReads, activeProjects, activeAuthorizations,
-                activeHolds: core.store.inspect().activeHolds, views: registry.inspect().views };
-            assert.deepEqual(released, { activeInvocations: 0, activeReads: 0, activeProjects: 0, activeAuthorizations: 0,
-                activeHolds: 0, views: 0 });
-            return released;
+            const report = await app.beginClose().completion;
+            assert.ok(report.ok && report.resourcesReleased, JSON.stringify(report));
+            return report;
         },
     };
 }
@@ -108,7 +63,7 @@ assert.equal(await installed('@aotui/agent-driver-v2', adapter), resolutions.dri
 const modules = await realpath('node_modules');
 for (const path of Object.values(resolutions)) assert.ok(path.startsWith(modules + sep), path);
 const factory = (await import(entry)).default;
-assert.ok(isTUIAppFactory(factory) && hasViewTypeToolAuthoringProtocol(factory));
+assert.equal(readAppFactory(factory), factory);
 assert.equal(factory.app_name, manifest.app_name);
 const originalFetch = globalThis.fetch;
 const requests = [];
@@ -116,34 +71,32 @@ const receipts = [];
 const release = {};
 const owners = [];
 let source, driver, turn, unavailableApp;
-const turns = createTurnCoordinator(app => app === unavailableApp ? undefined : owners.find(owner => owner.app === app)?.interaction);
+const runtime = createRuntime({ worker: { maxWorkers: 2, timeoutMs: 30_000 } });
 function authorize(context) {
     turn?.authorizations.push(context);
     return true;
 }
 try {
-    const desktopId = 'assembly';
-    const left = await openLocalWorkItems(factory, desktopId, 'work_items', authorize);
+    const desktop = await runtime.createDesktop({ id: createDesktopId('assembly') });
+    const left = await openWorkItems(desktop, 'work_items', entry, authorize);
     owners.push(left);
-    const local = await openLocalWorkItems(factory, desktopId, 'local', authorize);
+    const localEntry = new URL('local.mjs', pathToFileURL(appDirectory + sep));
+    const compiled = new URL('./core-out/work-items-plain.js', import.meta.url);
+    await writeFile(localEntry, 'import { workItemsApp } from ' + JSON.stringify(compiled.href) +
+        ';\nexport default workItemsApp("local");\n');
+    const local = await openWorkItems(desktop, 'local', localEntry.href, authorize);
     owners.push(local);
-    const managed = left.app;
+    const managed = left;
     const clients = new Map(owners.map(owner => [owner.app.appId, owner]));
-    const activeApps = new Set(owners);
-    // This portable Host owns both instances and delegates the entire turn to Core.
+    // Present and dispatch through the same original Desktop and its Worker Apps.
     delete process.env.AOTUI_SYSTEM_INSTRUCTION_PATH;
-    const desktop = {
-        id: desktopId, listApps: () => [...activeApps].map(owner => owner.app), getSystemLogs: () => [],
-        getRunningApp(appId, instanceId) {
-            const owner = clients.get(appId);
-            assert.equal(instanceId, owner.app.instanceId);
-            return { status: 'ready', app: owner.app };
-        },
-        beginTurn() {
-            const candidate = turns.beginTurn();
-            turn?.preparations.push(candidate);
-            return candidate;
-        },
+    const listApps = desktop.listApps.bind(desktop);
+    desktop.listApps = () => unavailableApp === undefined ? listApps() : listApps().filter(app => app.appId !== unavailableApp);
+    const beginTurn = desktop.beginTurn.bind(desktop);
+    desktop.beginTurn = () => {
+        const candidate = beginTurn();
+        turn?.preparations.push(candidate);
+        return candidate;
     };
     source = new SemanticAOTUIDrivenSource(desktop);
 
@@ -173,7 +126,7 @@ try {
                     assert.equal(result.status, 'observed', JSON.stringify(result));
                     return [result.observation.appId, result.observation];
                 }));
-                if (run.partial) unavailableApp = local.app;
+                if (run.partial) unavailableApp = local.appId;
             }
             return { ...context, async release() { await context.release(); run.released++; } };
         } }],
@@ -207,11 +160,12 @@ try {
         }
         const observedIds = new Map();
         const pending = [...run.authorizations];
+        if (run.error && calls.length) throw run.error;
         assert.equal(run.toolResults.length, calls.length);
         for (const [position, [modelCallId, name, args]] of calls.entries()) {
             const index = pending.findIndex(({ source: origin }) => name.startsWith(origin.appId + '-'));
             assert.notEqual(index, -1, 'Expected a real authorization for ' + modelCallId);
-            const [{ invocationId, source: origin, rawInput }] = pending.splice(index, 1);
+            const [{ invocationId, source: origin, rawArgs, refSources }] = pending.splice(index, 1);
             const { appId, snapshotId, receiver, tool, instanceId } = origin;
             const observed = run.observations.get(appId);
             const originalTool = observed.tools.find(candidate => appId + '-' + candidate.viewType + '-' + candidate.name === name);
@@ -219,10 +173,14 @@ try {
             assert.equal(tool.id, originalTool.id);
             assert.equal(instanceId, observed.instanceId);
             assert.notEqual(invocationId, modelCallId);
-            const { view_id, ...input } = args;
+            const { view_id, ...expectedArgs } = args;
+            const refSlots = Object.hasOwn(expectedArgs, 'selected') ? [{ param: 'selected' }] : [];
+            if (refSlots.length) expectedArgs.selected = expectedArgs.selected.slice('$ref.'.length);
             const originalView = observed.views.find(view => view_id === undefined ? view.type === tool.viewType : view.id === view_id);
             assert.deepEqual(receiver, { viewId: originalView.id, viewInstanceId: originalView.viewInstanceId });
-            assert.deepEqual({ ...rawInput }, input);
+            assert.deepEqual({ ...rawArgs }, expectedArgs);
+            assert.deepEqual(refSources.map(({ param, address }) => ({ param, address })),
+                refSlots.map(({ param }) => ({ param, address: expectedArgs[param] })));
             assert.equal(observedIds.get(appId) ?? snapshotId, snapshotId, 'Every call to one App uses the same original observation');
             observedIds.set(appId, snapshotId);
             const result = await clients.get(appId).readReceipt(invocationId);
@@ -238,7 +196,8 @@ try {
                 assert.equal(modelResult.error.code, result.issue.code);
             }
             receipts.push({ appId, snapshotId, modelCallId,
-                request: { kind: 'tool', appId, toolId: tool.id, invocationId, viewId: receiver.viewId, input: rawInput },
+                request: { kind: 'tool', appId, toolId: tool.id, invocationId, args: rawArgs,
+                    ...(tool.multiplicity === 'multiple' ? { viewId: receiver.viewId } : {}), ...(refSlots.length ? { refSlots } : {}) },
                 result });
         }
         assert.deepEqual(pending, []);
@@ -247,7 +206,7 @@ try {
             wireBytes: run.wireBytes, request });
         return run;
     }
-    const prior = turns.beginTurn();
+    const prior = desktop.beginTurn();
     const captured = await prior.observe(owners.map(owner => owner.app));
     assert.equal(captured.status, 'observed');
     const previous = new Map(captured.apps.map(result => {
@@ -265,7 +224,8 @@ try {
     const reopenedList = 'billing_export_2026_11_4';
     for (const [appId, observed] of previous) {
         const result = await prior.invoke({ kind: 'tool', appId, invocationId: 'prior-count',
-            toolId: observed.tools.find(tool => tool.name === 'count').id, viewId: otherViewId, input: { selected: '$ref.' + appId + '.' + list + '.items[0]' } });
+            toolId: observed.tools.find(tool => tool.name === 'count').id, viewId: otherViewId,
+            args: { selected: appId + '.' + list + '.items[0]' }, refSlots: [{ param: 'selected' }] });
         assert.equal(result.status, 'completed', 'Budget refusal preserved the previously adopted source');
         assert.equal(result.result.success, true);
     }
@@ -277,7 +237,7 @@ try {
         [name + '-open', name + '-Workspace-update', { operation: 'open' }],
         [name + '-stale', name + '-Item-inspect', { view_id: list, selected: '$ref.' + name + '.' + otherViewId + '.selected' }],
     ];
-    const calls = [...scripts(managed.name), ...scripts(local.app.name)];
+    const calls = [...scripts(managed.name), ...scripts(local.name)];
     const before = await run('operate', calls);
     assert.ifError(before.error);
     assert.equal(receipts.length, calls.length);
@@ -297,7 +257,7 @@ try {
     }
     const after = await run('observe', [[managed.name + '-close-list', managed.name + '-Workspace-update', { operation: 'close' }]]);
     assert.ifError(after.error);
-    for (const { appId, name } of [managed, local.app]) {
+    for (const { appId, name } of [managed, local]) {
         const view = (step, viewId) => step.requests[0].messages.filter(m => m.role === 'user' &&
             typeof m.content === 'string' && m.content.startsWith('<view view_id="' + viewId + '"') && m.content.includes('app_id="' + appId + '"'));
         assert.equal(view(before, list).length, 1);
@@ -315,7 +275,7 @@ try {
     assert.equal(receipts.at(-1).result.result.success, true);
     const broken = await run('partial', [], { partial: true });
     assert.equal(broken.error?.code, 'SEMANTIC_ADOPTION_FAILED');
-    assert.equal(broken.error.cause?.code, 'SNAPSHOT_UNAVAILABLE');
+    assert.equal(broken.error.cause?.code, 'TURN_SELECTION_INVALID');
     assert.deepEqual(broken.adoptions, []);
     assert.equal(broken.requests.length, 0);
     assert.deepEqual([...broken.observations.keys()], [managed.appId, local.app.appId]);
@@ -337,7 +297,6 @@ try {
     assert.ok(listMessages[0].content.includes('app_id="local"'));
     assert.ok(recovery.tools.some(tool => tool.function.name === managed.name + '-Item-inspect'), 'Second Item still receives the shared Tool');
     release[managed.appId] = await left.close();
-    activeApps.delete(left);
     owners.splice(owners.indexOf(left), 1);
     const remaining = await run('closed');
     assert.ifError(remaining.error);
@@ -351,8 +310,12 @@ try {
     driver?.stop();
     driver?.dispose();
     await source?.dispose();
-    assert.deepEqual(turns.close(), []);
-    for (const owner of owners) release[owner.app.appId] = await owner.close();
+    try {
+        for (const owner of owners) release[owner.app.appId] = await owner.close();
+    } finally {
+        const report = await runtime.beginClose().completion;
+        assert.ok(report.ok && report.resourcesReleased, JSON.stringify(report));
+    }
 }
 console.log(JSON.stringify({ turns: requests, resolutions, appEntrySHA256: createHash('sha256').update(await readFile(fileURLToPath(entry))).digest('hex'),
     checkedInvocations: receipts.length,

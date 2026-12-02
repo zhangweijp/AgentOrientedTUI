@@ -1,9 +1,8 @@
-import Type from 'typebox';
 import type { FrameRef } from '@aotui/sdk';
 import type { Plan } from '../types.js';
 import { PlanSchema } from './ref-schemas.js';
 
-const PlanList = Type.Array(PlanSchema);
+const PlanList = { type: 'array', items: PlanSchema } as const;
 
 export function planListContent(ref: FrameRef, plans: Plan[], activePlan: Plan | null): string {
     const unfinishedPlans = plans.filter(plan => !plan.phases.length || plan.phases.some(phase => phase.status !== 'completed'));

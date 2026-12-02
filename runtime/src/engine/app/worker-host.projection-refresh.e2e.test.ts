@@ -15,7 +15,7 @@ const appId = createAppId('files');
 
 const appCode = `
 import { writeFileSync } from 'node:fs';
-import { createApp, createView, defineViewType } from ${JSON.stringify(authorSdk)};
+import { createApp, defineViewType } from ${JSON.stringify(authorSdk)};
 export default createApp({ app_name: 'files', initialize(app) {
     const context = { version: 1 };
     let refValue = 'first', writes = 0, open = true, fault = '', reads = 0;
@@ -89,9 +89,7 @@ export default createApp({ app_name: 'files', initialize(app) {
                 description: 'Product test tool.', execute: () => ({ success: true }),
             }])) }) : undefined;
     app.defineViewTypes([Root, File, ...(Guide ? [Guide] : []), ...(Product ? [Product] : [])]);
-    const root = createView(Root), file = createView(File);
-    const guide = Guide && createView(Guide);
-    const product = Product ? Array.from({ length: 1500 }, () => createView(Product)) : [];
+    const product = Product ? Array.from({ length: 1500 }, (_, index) => String(index)) : [];
     const getter = () => Object.defineProperty({}, 'value', {
         get() { reads++; return 'must not be read'; }, enumerable: true,
     });
@@ -104,8 +102,8 @@ export default createApp({ app_name: 'files', initialize(app) {
                     : context;
             const pages = fault === 'tool-product' ? product : fault === 'small-product' ? product.slice(0, 1) : [];
             return [
-                ...(showRoot ? [root.frame({ body: 'stable' })] : []),
-                ...(open ? [file.frame(({ ref }) => {
+                ...(showRoot ? [Root.frame({ body: 'stable' })] : []),
+                ...(open ? [File.frame(({ ref }) => {
                     const textOptions = { scope: 'public', schema: { type: 'string' } };
                     ref('text', refValue, textOptions);
                     if (fault === 'duplicate') ref('text', refValue, textOptions);
@@ -116,8 +114,8 @@ export default createApp({ app_name: 'files', initialize(app) {
                     }
                     return { body, context: data };
                 })] : []),
-                ...(guide ? [guide.frame()] : []),
-                ...pages.map(handle => handle.frame({ body: 'small' })),
+                ...(Guide ? [Guide.frame()] : []),
+                ...pages.map(key => Product.frame({ key, body: 'small' })),
             ];
         });
     }
@@ -173,10 +171,10 @@ async function openFixture(initialEmpty = false, contextPressure = false, toolPr
     };
 }
 
-function invoke(turn: Turn, snapshot: AppObservation, name: string, invocationId = name, input: JsonObject = {}) {
+function invoke(turn: Turn, snapshot: AppObservation, name: string, invocationId = name, args: JsonObject = {}, refSlots?: readonly {param: string}[]) {
     const tool = snapshot.tools.find(value => value.name === name);
     if (!tool) throw Error('Expected tool ' + name);
-    return turn.invoke({ kind: 'tool', appId, toolId: tool.id, invocationId, input });
+    return turn.invoke({ kind: 'tool', appId, toolId: tool.id, invocationId, args, ...(refSlots && {refSlots}) });
 }
 
 it('keeps the original execution version even when the visible bytes are identical', async () => {
@@ -203,7 +201,7 @@ it('reports an atomic projection failure after one real write, allowing repair a
         expect(written).toMatchObject({ status: 'completed', result: { success: true, data: { saved: 1, issue: 'SNAPSHOT_INVALID' } } });
         expect(await run.host.preview()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
         expect(await run.observe()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
-        expect(turn.inspectRef('$ref.files.file.text', 'value')).toEqual({ status: 'ready', value: 'first' });
+        expect(turn.inspectRef('files.file.text', 'value')).toEqual({ status: 'ready', value: 'first' });
         expect(await invoke(turn, first, 'read')).toMatchObject({ status: 'completed', result: { data: { version: 1 } } });
         expect(await invoke(turn, first, 'write')).toEqual(written);
         expect(await invoke(turn, first, 'repair')).toMatchObject({ status: 'completed', result: { success: true } });
@@ -236,7 +234,7 @@ it.each([
             expect(JSON.stringify(part)).not.toContain('PRIVATE_CONTEXT_WORKER_KEY');
             expect(JSON.stringify(part)).not.toContain('PRIVATE_CONTEXT_WORKER_VALUE');
         }
-        expect(turn.inspectRef('$ref.files.file.text', 'value')).toEqual({ status: 'ready', value: 'first' });
+        expect(turn.inspectRef('files.file.text', 'value')).toEqual({ status: 'ready', value: 'first' });
         expect(await invoke(turn, first, 'read')).toMatchObject({ status: 'completed', result: { data: { version: 1 } } });
         expect(await invoke(turn, first, 'write', 'context-write', { kind })).toEqual(receipt);
         expect(await readFile(run.log, 'utf8')).toBe('1');
@@ -256,7 +254,7 @@ it('guards derived Tool relationships on a real Worker without replacing the ado
             result: { success: true, data: { saved: 1, issue: 'SNAPSHOT_CAPACITY' } } });
         expect(await run.observe()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
         expect(await run.host.preview()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
-        expect(turn.inspectRef('$ref.files.file.text', 'value')).toEqual({ status: 'ready', value: 'first' });
+        expect(turn.inspectRef('files.file.text', 'value')).toEqual({ status: 'ready', value: 'first' });
         expect(await invoke(turn, first, 'read')).toMatchObject({ status: 'completed', result: { data: { version: 1 } } });
         expect(await write()).toEqual(receipt);
         expect(await readFile(run.log, 'utf8')).toBe('1');
@@ -272,7 +270,7 @@ it('delivers changed Ref values with the same body and retains original public v
     const run = await openFixture();
     try {
         const original = await run.prepare(), first = original.snapshot, turn = run.adopt(original);
-        const address = '$ref.files.file.text';
+        const address = 'files.file.text';
         expect(await invoke(turn, first, 'vary_ref')).toMatchObject({ status: 'completed', result: { success: true } });
         const updated = await run.prepare(), second = updated.snapshot;
         expect(second.views).toEqual(first.views);
@@ -359,7 +357,7 @@ it('passes an actual 6000-item Ref through the Node backend without a field-coun
     const run = await openFixture();
     try {
         const original = await run.prepare(), sample = original.snapshot, turn = run.adopt(original);
-        expect(await invoke(turn, sample, 'count', 'count-values', { bulk: '$ref.files.file.bulk' })).toMatchObject({
+        expect(await invoke(turn, sample, 'count', 'count-values', { bulk: 'files.file.bulk' }, [{ param: 'bulk' }])).toMatchObject({
             status: 'completed', result: { success: true, data: { count: 6000 } },
         });
     } finally { await run.finish(); }

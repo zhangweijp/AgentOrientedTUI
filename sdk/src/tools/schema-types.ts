@@ -15,16 +15,10 @@ export interface StandardJSONSchemaV1<Input = unknown, Output = Input> {
     };
 }
 
-// TypeBox 1.4 exposes these structural markers in its declarations.
-export type AuthorSchema = JsonSchemaObject | StandardJSONSchemaV1 |
-    { readonly '~kind': string } | { readonly '~unsafe': unknown };
+export type AuthorSchema = JsonSchemaObject | StandardJSONSchemaV1;
 
-type TypeBoxRequired<Properties> = {
-    [Key in keyof Properties]-?: Properties[Key] extends { readonly '~optional': true } ? never : Key;
-}[keyof Properties];
-
-type RequiredKeys<Schema, Properties> = Schema extends { readonly '~kind': 'Object' } ? TypeBoxRequired<Properties>
-    : Schema extends { readonly required: readonly (infer Name)[] } ? Extract<Name, keyof Properties> : never;
+type RequiredKeys<Schema, Properties> =
+    Schema extends { readonly required: readonly (infer Name)[] } ? Extract<Name, keyof Properties> : never;
 
 type ObjectInput<Properties, Required extends keyof Properties> = {
     readonly [Key in Required]: SchemaInput<Properties[Key]>;
@@ -44,16 +38,14 @@ type JsonInput<Schema, Fallback = JsonValue> =
         ? Schema extends { readonly additionalProperties: false } ? Readonly<Record<never, never>> : JsonSchemaObject :
     Schema extends { readonly type: 'array'; readonly prefixItems: infer Items extends readonly unknown[] } ? TupleInput<Items> :
     Schema extends { readonly type: 'array'; readonly items: false } ? readonly [] :
-    Schema extends { readonly type: 'array'; readonly items: infer Items } ?
-        Schema extends { readonly '~kind': 'Tuple' } ?
-            Items extends readonly unknown[] ? TupleInput<Items> : never
-            : ReadonlyArray<SchemaInput<Items>> :
+    Schema extends { readonly type: 'array'; readonly items: infer Items } ? ReadonlyArray<SchemaInput<Items>> :
+    Schema extends { readonly type: 'array' } ? ReadonlyArray<JsonValue> :
     Schema extends { readonly type: 'string' } ? string :
     Schema extends { readonly type: 'number' | 'integer' } ? number :
     Schema extends { readonly type: 'boolean' } ? boolean :
     Schema extends { readonly type: 'null' } ? null : Fallback;
 
 export type SchemaInput<Schema> =
-    Schema extends StandardJSONSchemaV1 ? NonNullable<Schema['~standard']['types']>['input'] :
-    Schema extends { readonly '~unsafe': infer Value } ? Value :
+    Schema extends StandardJSONSchemaV1<infer Input, unknown> ? unknown extends Input ? JsonValue : Input :
+    Schema extends { readonly 'x-aotui-ref-kind': string; readonly 'x-aotui-ref-value': infer Value } ? SchemaInput<Value> :
     Schema extends { readonly anyOf: readonly (infer Branch)[] } ? JsonInput<Schema, unknown> & SchemaInput<Branch> : JsonInput<Schema>;

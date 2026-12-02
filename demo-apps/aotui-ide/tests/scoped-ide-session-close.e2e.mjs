@@ -46,7 +46,7 @@ async function callWorkspaceTool(desktop, running, toolName, input) {
         return await turn.invoke({ kind: 'tool', appId: running.appId,
             invocationId: `${toolName}-${Date.now()}-${Math.random()}`,
             toolId: tool.id,
-            input,
+            args: input,
         });
     } finally {
         assert.deepEqual(turn.release(), []);
@@ -282,7 +282,7 @@ try {
         const opening = turn.invoke({ kind: 'tool', appId: app1.app.appId,
             invocationId: 'open-with-paused-background-save',
             toolId: tool.id,
-            input: { filePaths: [fileA] },
+            args: { filePaths: [fileA] },
         }).finally(() => { openingFinished = true; });
         for (let i = 0; i < 80 && !renamePaused; i++) await new Promise(r => setTimeout(r, 25));
         assert.equal(renamePaused, true);
@@ -353,7 +353,7 @@ try {
             invocationId: 'ide-rename-hang-1',
             toolId: renameTool1.id,
             viewId: view1.id,
-            input: { newPath: dst },
+            args: { newPath: dst },
         });
 
         for (let i = 0; i < 80 && !renamePaused; i++) await new Promise(r => setTimeout(r, 25));

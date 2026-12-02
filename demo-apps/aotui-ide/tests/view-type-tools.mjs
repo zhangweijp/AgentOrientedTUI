@@ -4,51 +4,36 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createApp, createView } from '@aotui/sdk';
+import { createApp } from '@aotui/sdk';
 import { SnapshotDataError } from '../../../core/dist/index.js';
-import { createHostedAppInteraction, createSnapshotCore, createTurnCoordinator } from '../../../core/dist/host.js';
-import * as producer from '../../../core/dist/producer.js';
+import { createRuntime } from '@aotui/runtime';
 import { bindAuthor } from '../../../sdk/tests/fixtures/static-tool-cases.mjs';
 import ide from '../dist/index.js';
 import { IDESession, loadedFileTarget } from '../dist/core/ide-session.js';
 import { ScopedLSP } from '../dist/core/scoped-lsp.js';
+import { initializeIDE } from '../dist/tui/ScopedIDEApp.js';
 import { defineIDEToolViews } from '../dist/tui/ide-tool-contracts.js';
 
-async function fixture(t, factory = ide, launchConfig = {}) {
+async function fixture(t, factory, launchConfig = {}) {
     const working = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'aotui-ide-author-')));
     const projectPath = path.join(working, 'project');
     await fs.mkdir(projectPath);
-    const identity = { appId: 'ide_author_test', instanceId: 'run' };
-    const run = bindAuthor(producer, {
-        ...identity,
-        launchConfig: { AOTUI_DATA_DIR: path.join(working, 'data'), projectPath, enableWorkspaceCreate: true, ...launchConfig },
-    });
-    const { controller, context, projection, registry: pages } = run;
+    const config = { AOTUI_DATA_DIR: path.join(working, 'data'), projectPath, enableWorkspaceCreate: true, ...launchConfig };
+    const run = bindAuthor({ appId: 'ide_author_test', launchConfig: config });
     const registrations = [];
     const result = {
-        identity, projectPath, controller, projection, pages, registrations, rejectPublication: false,
-        initialize: () => factory.initialize({
-            ...context,
-            appLifecycle: { ...context.appLifecycle, register(callbacks) {
-                registrations.push(callbacks);
-                context.appLifecycle.register(callbacks);
-            } },
-            publishFrame: build => context.publishFrame(() => {
-                const frame = build();
-                if (result.rejectPublication) throw new SnapshotDataError('SNAPSHOT_CAPACITY', '$.views', 'Fixture frame limit');
-                return frame;
-            }),
-        }),
+        projectPath, config, stop: run.stop, close: run.close, publication: run.sample, registrations, rejectPublication: false,
+        initialize: () => run.open(),
         async ready() {
             for (let attempt = 0; attempt < 500; attempt++) {
-                const publication = projection.nextPublication();
+                const publication = run.sample();
                 if (publication.draft && Object.values(publication.draft.tools).some(tool => tool.name === 'multi_open_file')) return;
                 await delay(10);
             }
             assert.fail('IDE did not reach a published ready state');
         },
         sample() {
-            const publication = projection.nextPublication();
+            const publication = run.sample();
             assert.ok(publication.draft, JSON.stringify(publication.failure));
             const { views, tools, viewContexts } = publication.draft;
             return {
@@ -57,16 +42,31 @@ async function fixture(t, factory = ide, launchConfig = {}) {
                     const view = views.find(page => page.id === viewId);
                     const tool = Object.values(tools).find(tool => tool.name === name && view?.toolIds.includes(tool.id));
                     assert.ok(view && tool, `${name} is available on ${viewId}`);
-                    return pages.invokeTypeTool(tool, { viewId, viewInstanceId: view.viewInstanceId }, input, viewContexts?.[viewId]);
+                    return run.invokeTool(tool, { viewId, viewInstanceId: view.viewInstanceId }, input, viewContexts?.[viewId]);
                 },
                 close(viewId) {
                     const view = views.find(page => page.id === viewId);
                     assert.equal(view?.canClose, true);
-                    return pages.closeView(view.type, { viewId, viewInstanceId: view.viewInstanceId }, viewContexts?.[viewId]);
+                    return run.closeView(view.type, { viewId, viewInstanceId: view.viewInstanceId }, viewContexts?.[viewId]);
                 },
             };
         },
     };
+    run.connect(factory ?? createApp({ app_name: ide.app_name, initialize(author) {
+        return initializeIDE({ ...author,
+            registerLifecycle(callbacks) {
+                registrations.push(callbacks);
+                author.registerLifecycle(callbacks);
+            },
+            publish(build) {
+                return author.publish(() => {
+                    const frames = build();
+                    if (result.rejectPublication) throw new SnapshotDataError('SNAPSHOT_CAPACITY', '$.views', 'Fixture frame limit');
+                    return frames;
+                });
+            },
+        });
+    } }));
     t.after(async () => {
         try { await run.close(); }
         finally { await fs.rm(working, { recursive: true, force: true }); }
@@ -192,93 +192,95 @@ test('old FileDetail and Workspace batch calls cannot write a newer file version
 });
 
 test('an adopted Workspace bulk close targets the current file at a reopened path', async t => {
-    const app = await fixture(t);
-    const file = path.join(app.projectPath, 'a.txt');
-    const other = path.join(app.projectPath, 'b.txt');
+    const fixtureApp = await fixture(t);
+    const file = path.join(fixtureApp.projectPath, 'a.txt');
+    const other = path.join(fixtureApp.projectPath, 'b.txt');
     await fs.writeFile(file, 'original');
     await fs.writeFile(other, 'untouched');
-    await app.initialize();
-    await app.ready();
-    assert.equal((await call(app, 'multi_open_file', { filePaths: [file, other] })).success, true);
 
-    const { identity, pages, projection } = app;
-    const core = createSnapshotCore(identity);
-    const turns = createTurnCoordinator();
-    const { interaction } = createHostedAppInteraction(core.store, {
-        ...identity,
-        policy: {
-            project: ({ source }) => ({ toolIds: Object.keys(source.tools), refs: [],
-                closeViewIds: source.views.filter(view => view.canClose).map(view => view.id) }),
-            authorize: () => true,
-            canReadReceipt: () => true,
-        },
-        async sampleProjection() {
-            const latest = core.store.readLatest(identity.appId);
-            assert.equal(latest.status, 'ready');
-            const acquired = core.store.acquire(latest.snapshot.id);
-            assert.equal(acquired.status, 'acquired');
-            return { status: 'sampled', hold: acquired.hold, execution: {
-                resolve: source => ({ execute({ effectiveInput }, context) {
-                    return source.kind === 'closeView' ? pages.closeView(source.viewType, source.receiver, context)
-                        : pages.invokeTypeTool(source.tool, source.receiver, effectiveInput, context);
-                } }),
-            } };
-        },
-    });
+    const runtime = createRuntime();
     try {
-        assert.equal(projection.publishTo(core.committer, pages.viewTypes()).status, 'published');
-        const turn = turns.beginTurn();
-        const batch = await turn.observe([interaction]);
-        assert.equal(batch.status, 'observed', JSON.stringify(batch));
-        const observed = batch.apps[0];
-        assert.equal(observed.status, 'observed', JSON.stringify(observed));
-        const { appId, instanceId, views, tools } = observed.observation;
-        const adopted = turn.adopt({ apps: [{ appId, instanceId, viewIds: views.map(view => view.id),
-            toolIds: tools.map(tool => tool.id), refs: [],
-            closeViewIds: views.filter(view => view.canClose).map(view => view.id) }] });
-        assert.equal(adopted.status, 'adopted', JSON.stringify(adopted));
-        assert.deepEqual(adopted.cleanupIssues, []);
-        const original = views.find(view => view.name === 'File: ' + file);
-        const untouched = views.find(view => view.name === 'File: ' + other);
-        assert.ok(original && untouched);
-
-        function closeDetail(invocationId) {
-            return turn.invoke({ kind: 'closeView', appId: identity.appId, invocationId, viewId: original.id });
+        const desktop = await runtime.createDesktop();
+        desktop.registerApp({ installationId: 'ide', name: ide.app_name, modulePath: new URL('../dist/index.js', import.meta.url).href,
+            config: fixtureApp.config });
+        const running = await desktop.openApp('ide');
+        async function preview() {
+            const result = await running.preview();
+            assert.equal(result.status, 'previewed', JSON.stringify(result));
+            return result;
         }
-        function workspaceTool(name) {
-            const tool = tools.find(candidate => candidate.name === name);
-            assert.ok(tool, 'Expected Workspace tool ' + name);
-            return completed(turn.invoke({ kind: 'tool', appId: identity.appId, invocationId: name,
-                toolId: tool.id, input: { filePaths: [file] } }));
+        async function adopt() {
+            const turn = desktop.beginTurn();
+            try {
+                const batch = await turn.observe([running]);
+                assert.equal(batch.status, 'observed', JSON.stringify(batch));
+                const observed = batch.apps[0];
+                assert.equal(observed.status, 'observed', JSON.stringify(observed));
+                const { appId, instanceId, views, tools } = observed.observation;
+                const result = turn.adopt({ apps: [{ appId, instanceId, views: views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
+                    refs: [], closeViewIds: views.filter(view => view.canClose).map(view => view.id) }] });
+                assert.equal(result.status, 'adopted', JSON.stringify(result));
+                assert.deepEqual(result.cleanupIssues, []);
+                return { turn, tools, views };
+            } finally { if (!turn.isCurrent) turn.release(); }
         }
 
-        assert.equal((await completed(closeDetail('close-original'))).data.closed, 1);
-        assert.ok(projection.nextPublication().draft.views.every(view => view.id !== original.id));
-        assert.equal((await workspaceTool('multi_open_file')).data.opened, 1);
-        const reopened = fileView(app, file);
-        assert.notEqual(reopened.id, original.id);
-        assert.notEqual(reopened.viewInstanceId, original.viewInstanceId);
-        assert.equal(projection.publishTo(core.committer).status, 'published');
-        assert.equal(turn.isCurrent, true);
+        let opening;
+        for (let attempt = 0; attempt < 500; attempt++) {
+            const observed = await adopt();
+            if (observed.tools.some(tool => tool.name === 'multi_open_file')) {
+                opening = observed;
+                break;
+            }
+            observed.turn.release();
+            await delay(10);
+        }
+        assert.ok(opening, 'IDE did not reach a published ready state');
+        try {
+            const tool = opening.tools.find(tool => tool.name === 'multi_open_file');
+            assert.ok(tool);
+            assert.equal((await completed(opening.turn.invoke({
+                kind: 'tool', appId: running.appId, invocationId: 'open-both', toolId: tool.id, args: { filePaths: [file, other] },
+            }))).success, true);
+        } finally { opening.turn.release(); }
 
-        const rejected = await closeDetail('close-old-opening');
-        assert.equal(rejected.status, 'rejected');
-        assert.equal(rejected.admitted, true);
-        assert.equal(rejected.issue.code, 'VIEW_INSTANCE_REVOKED');
-        assert.equal(fileView(app, file).viewInstanceId, reopened.viewInstanceId);
+        const { turn, tools, views } = await adopt();
+        try {
+            const original = views.find(view => view.name === 'File: ' + file);
+            const untouched = views.find(view => view.name === 'File: ' + other);
+            assert.ok(original && untouched);
+            const closeDetail = invocationId => turn.invoke({ kind: 'closeView', appId: running.appId, invocationId, viewId: original.id });
+            function workspaceTool(name) {
+                const tool = tools.find(candidate => candidate.name === name);
+                assert.ok(tool, 'Expected Workspace tool ' + name);
+                return completed(turn.invoke({ kind: 'tool', appId: running.appId, invocationId: name,
+                    toolId: tool.id, args: { filePaths: [file] } }));
+            }
+            const fileAt = async () => (await preview()).views.find(view => view.name === 'File: ' + file);
+            assert.equal((await completed(closeDetail('close-original'))).data.closed, 1);
+            assert.equal(await fileAt(), undefined);
+            assert.equal((await workspaceTool('multi_open_file')).data.opened, 1);
+            const reopened = await fileAt();
+            assert.ok(reopened);
+            assert.notEqual(reopened.id, original.id);
+            assert.notEqual(reopened.viewInstanceId, original.viewInstanceId);
+            assert.equal(turn.isCurrent, true);
 
-        const closed = await workspaceTool('multi_close_file');
-        assert.equal(closed.success, true);
-        assert.equal(closed.data.closed, 1);
-        const remaining = app.sample().views.filter(view => view.type === 'FileDetail');
-        assert.deepEqual(remaining.map(view => view.viewInstanceId), [untouched.viewInstanceId]);
+            const rejected = await closeDetail('close-old-opening');
+            assert.equal(rejected.status, 'rejected');
+            assert.equal(rejected.admitted, true);
+            assert.equal(rejected.issue.code, 'VIEW_INSTANCE_REVOKED');
+            assert.equal((await fileAt()).viewInstanceId, reopened.viewInstanceId);
+
+            const closed = await workspaceTool('multi_close_file');
+            assert.equal(closed.success, true);
+            assert.equal(closed.data.closed, 1);
+            const remaining = (await preview()).views.filter(view => view.type === 'FileDetail');
+            assert.deepEqual(remaining.map(view => view.viewInstanceId), [untouched.viewInstanceId]);
+        } finally { turn.release(); }
     } finally {
-        assert.deepEqual(turns.close(), []);
-        core.lifecycle.stop();
-        interaction.close();
-        await interaction.whenClosed();
-        assert.equal(core.store.inspect().activeHolds, 0);
-        core.lifecycle.dispose();
+        const closed = await runtime.beginClose().completion;
+        assert.equal(closed.resourcesReleased, true, JSON.stringify(closed));
     }
 });
 
@@ -317,11 +319,9 @@ test('a rejected publication preserves the opening and a completed write keeps i
     const failed = await completed(original.invoke('multi_open_file', { filePaths: [other] }));
     assert.equal(failed.error.code, 'SNAPSHOT_CAPACITY');
     assert.equal(failed.data.projectionIssue.path, '$.views');
-    assert.equal(app.projection.nextPublication().failure.issue.code, 'SNAPSHOT_CAPACITY');
-    assert.equal(app.pages.getView(view.id).viewInstanceId, view.viewInstanceId);
+    assert.equal(app.publication().failure.issue.code, 'SNAPSHOT_CAPACITY');
     const failedClose = await completed(original.close(view.id));
     assert.equal(failedClose.error.code, 'SNAPSHOT_CAPACITY');
-    assert.equal(app.pages.getView(view.id).viewInstanceId, view.viewInstanceId);
     const written = await completed(original.invoke('write_file', { content: 'committed' }, view.id));
     assert.equal(written.success, true);
     assert.equal(written.data.diskCommitted, true);
@@ -351,10 +351,9 @@ test('a loaded page can close during initialization failure while file tools sta
             app.registerLifecycle({ close: () => owner.close() });
             const { FileDetailType } = defineIDEToolViews(owner, true);
             app.defineViewTypes([FileDetailType]);
-            const view = createView(FileDetailType);
             function render(next) {
                 const result = app.publish(() => [...(next?.files ?? owner.files).values()].map(file =>
-                    view.frame({ body: file.page, context: { ready: owner.ready, file: loadedFileTarget(file) } })));
+                    FileDetailType.frame({ key: file.key, body: file.page, context: { ready: owner.ready, file: loadedFileTarget(file) } })));
                 assert.equal(result.ok, true);
             }
             await owner.start();
@@ -382,7 +381,7 @@ test('a loaded page can close during initialization failure while file tools sta
 test('standard abort notifies the IDE synchronously and cleanup is registered before first publication', async t => {
     const stop = t.mock.method(IDESession.prototype, 'stop');
     const alreadyStopped = await fixture(t);
-    alreadyStopped.controller.abort();
+    alreadyStopped.stop();
     await assert.rejects(alreadyStopped.initialize());
     assert.equal(alreadyStopped.registrations.length, 0);
 
@@ -392,16 +391,16 @@ test('standard abort notifies the IDE synchronously and cleanup is registered be
     assert.equal(failedStartup.registrations.length, 1);
     assert.deepEqual(Object.keys(failedStartup.registrations[0]), ['close']);
     const before = stop.mock.callCount();
-    failedStartup.controller.abort();
+    failedStartup.stop();
     assert.equal(stop.mock.callCount(), before + 1);
     assert.equal(stop.mock.calls.at(-1).this.live, false);
-    await failedStartup.registrations[0].close();
+    assert.equal((await failedStartup.close()).cleanup.status, 'completed');
 
     const starting = await fixture(t);
     await starting.initialize();
     const startCalls = stop.mock.callCount();
-    starting.controller.abort();
+    starting.stop();
     assert.equal(stop.mock.callCount(), startCalls + 1);
-    await starting.registrations[0].close();
+    assert.equal((await starting.close()).cleanup.status, 'completed');
     assert.equal(stop.mock.calls.at(-1).this.inspect().pending, 0);
 });

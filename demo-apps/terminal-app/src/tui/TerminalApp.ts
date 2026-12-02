@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { homedir } from 'node:os';
 import pkg from '../../package.json' with { type: 'json' };
-import { createApp, createView, type Issue, type ToolResult, type ViewHandle } from '@aotui/sdk';
+import { createApp, type Issue, type ToolResult } from '@aotui/sdk';
 import { terminalConsoleBody } from './TerminalConsoleView.js';
 import { terminalBody } from './TerminalView.js';
 import { defineTerminalViews } from './TerminalTools.js';
@@ -55,19 +55,16 @@ export default createApp({
             closeTerminal, sendCommand, sendCommandNewTerminal, setOutputTail,
         });
         app.defineViewTypes([RootType, TerminalConsoleType, TerminalType]);
-        type OpenTerminal = { session: TerminalSession; view: ViewHandle<typeof TerminalType> };
-        let terminals: OpenTerminal[] = [];
+        let terminals: TerminalSession[] = [];
         let terminalCounter = 0;
         const processes = new Map<string, RunningCommand>();
 
-        const root = createView(RootType);
-        const consoleView = createView(TerminalConsoleType);
-        const frames = (entries: readonly OpenTerminal[]) => [
-            root.frame(),
-            consoleView.frame({ name: 'TerminalConsole',
-                body: terminalConsoleBody(projectPath, entries.map(({session}) => session)),
+        const frames = (sessions: readonly TerminalSession[]) => [
+            RootType.frame(),
+            TerminalConsoleType.frame({ name: 'TerminalConsole',
+                body: terminalConsoleBody(projectPath, sessions),
             }),
-            ...entries.map(({view,session}) => view.frame({ name: session.id, body: terminalBody(session),
+            ...sessions.map(session => TerminalType.frame({ key: session.id, name: session.id, body: terminalBody(session),
                 context: { id: session.id, status: session.status, cwd: session.cwd },
             })),
         ];
@@ -89,7 +86,7 @@ export default createApp({
         });
 
         async function closeTerminal(id: string): Promise<ToolResult> {
-            const terminal = terminals.find(entry => entry.session.id === id);
+            const terminal = terminals.find(entry => entry.id === id);
             if (!terminal) return { success: false, error: { code: 'TERMINAL_NOT_FOUND', message: 'Terminal is already closed.' } };
             const running = processes.get(id);
             if (running) stopCommand(running);
@@ -105,18 +102,18 @@ export default createApp({
         }
 
         function setOutputTail(id: string, lines: number): ToolResult {
-            const terminal = terminals.find(entry => entry.session.id === id);
+            const terminal = terminals.find(entry => entry.id === id);
             if (!terminal) return { success: false, error: { code: 'TERMINAL_NOT_FOUND', message: 'Terminal is closed.' } };
-            const previous = terminal.session.outputTail;
-            terminal.session.outputTail += lines;
+            const previous = terminal.outputTail;
+            terminal.outputTail += lines;
             const result = publish();
             if (result.ok) return { success: true, data: { message: 'Visible output expanded.' } };
-            terminal.session.outputTail = previous;
+            terminal.outputTail = previous;
             return projectionFailure(result.issue);
         }
 
         async function sendCommand(id: string, cwd: string, command: string): Promise<ToolResult> {
-            const terminal = terminals.find(entry => entry.session.id === id)?.session;
+            const terminal = terminals.find(entry => entry.id === id);
             if (!terminal) return commandRejected('Terminal not found.');
             if (terminal.status === 'running') return commandRejected('Terminal is busy running another command.');
             if (terminal.cwd !== cwd) return { success: false, error: {
@@ -183,13 +180,12 @@ export default createApp({
                 id: 'Session ' + (terminalCounter + 1), cwd: projectPath, status: 'idle',
                 commands: [], outputTail: DEFAULT_TAIL_LINES,
             };
-            const view = createView(TerminalType, { idPrefix: 'terminal' });
-            const next = [...terminals, { session, view }];
+            const next = [...terminals, session];
             const opened = commit(() => frames(next));
             if (!opened.ok) return projectionFailure(opened.issue);
             terminals = next;
             terminalCounter++;
-            const viewId = opened.viewId(view);
+            const viewId = opened.viewId(TerminalType, session.id);
             if (!viewId) return { success: false, error: { code: 'TERMINAL_VIEW_MISSING', message: 'The new Terminal View was not published.' } };
             const result = await sendCommand(session.id, session.cwd, command);
             return result.success ? { success: true, data: { ...result.data, view_id: viewId } } : result;

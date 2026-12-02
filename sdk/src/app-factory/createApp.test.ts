@@ -1,25 +1,25 @@
 import { describe, expect, it, vi } from 'vitest';
 import { runInNewContext } from 'node:vm';
-import * as producer from '@aotui/core/producer';
+import type { PreparedAppSnapshotDraft } from '@aotui/core/producer';
 import { bindAuthor } from '../../tests/fixtures/static-tool-cases.mjs';
 import * as SDK from '../index.js';
-import { createApp, createView, defineViewType, type AppAuthorContext, type FrameRef, type ViewType } from '../index.js';
+import { createApp, defineViewType, type AppAuthorContext, type FrameRef, type ViewType } from '../index.js';
 
 const Guide = defineViewType({ name: 'Guide', id: 'instructions', staticText: '# Fixed guide' });
 const Directory = defineViewType({ name: 'Directory', multiplicity: 'single' });
 const File = defineViewType({ name: 'File', multiplicity: 'multiple' });
-const bind = (options?: Parameters<typeof bindAuthor>[1]) => bindAuthor(producer, options);
+const bind = bindAuthor;
 
 function draftOf(app: ReturnType<typeof bind>) {
-    const publication = app.projection.nextPublication();
+    const publication = app.sample();
     if ('failure' in publication) throw Error(publication.failure.issue.message);
-    return publication.draft;
+    return publication.draft as PreparedAppSnapshotDraft;
 }
 
 describe('TypeScript App factory', () => {
     it('exports the SDK author API and captures factory metadata without reading accessors', () => {
         expect(Object.keys(SDK).sort()).toEqual([
-            'AOTUIError', 'ViewMultiplicity', 'createApp', 'createView', 'defineViewType', 'refParam',
+            'AOTUIError', 'ViewMultiplicity', 'createApp', 'defineViewType', 'refParam',
         ]);
         const initialize = vi.fn();
         const readName = vi.fn(() => 'file_app');
@@ -30,8 +30,7 @@ describe('TypeScript App factory', () => {
         const factory = createApp(original);
         original.app_name = 'changed';
         expect(factory).toEqual({
-            app_name: 'file_app', initialize: expect.any(Function),
-            appLifecycleSupport: producer.APP_LIFECYCLE_PROTOCOL, toolAuthoringProtocol: producer.VIEW_TYPE_TOOL_PROTOCOL,
+            app_name: 'file_app', connect: expect.any(Function),
         });
         for (const app_name of [null, [], {}, 1, 'System-Ide']) {
             expect(() => createApp({ app_name, initialize } as never))
@@ -49,10 +48,10 @@ describe('TypeScript App factory', () => {
 
     it('registers descriptors once during initialization before the first successful publication', async () => {
         let author!: AppAuthorContext;
-        const page = createView(Directory);
+        const page = Directory;
         const run = bind();
         try {
-            await createApp({ app_name: 'files', async initialize(app) {
+            await run.open(createApp({ app_name: 'files', async initialize(app) {
                 author = app;
                 expect(app.publish(() => [])).toMatchObject({ ok: false, issue: { code: 'VIEW_TYPE_INVALID' } });
                 await Promise.resolve();
@@ -61,8 +60,8 @@ describe('TypeScript App factory', () => {
                 declarations.splice(0);
                 expect(() => app.defineViewTypes([])).toThrow(expect.objectContaining({ code: 'VIEW_TYPE_DUPLICATE' }));
                 expect(app.publish(() => [page.frame({ body: 'directory' })])).toMatchObject({ ok: true });
-            } }).initialize(run.context);
-            expect(run.registry.viewTypes().map((type: { name: string }) => type.name)).toEqual(['Directory', 'File']);
+            } }));
+            expect(run.viewTypes().map((type: { name: string }) => type.name)).toEqual(['Directory', 'File']);
             expect(() => author.defineViewTypes([Directory])).toThrow();
             expect(draftOf(run).views.map(view => view.body)).toEqual(['directory']);
         } finally { await run.close(); }
@@ -74,14 +73,14 @@ describe('TypeScript App factory', () => {
             let define!: AppAuthorContext['defineViewTypes'];
             const run = bind();
             try {
-                const initialized = createApp({ app_name: 'files', initialize(app) {
+                const initialized = run.open(createApp({ app_name: 'files', initialize(app) {
                     define = app.defineViewTypes;
                     if (thrown) throw thrown;
-                } }).initialize(run.context);
-                if (thrown) await expect(initialized).rejects.toBe(thrown);
+                } }));
+                if (thrown) await expect(initialized).rejects.toMatchObject({ code: 'E_OPEN_FAILED', message: thrown.message });
                 else await expect(initialized).rejects.toMatchObject({ code: 'VIEW_TYPE_INVALID' });
                 expect(() => define([Directory])).toThrow();
-                expect(run.registry.viewTypes()).toEqual([]);
+                expect(run.viewTypes()).toEqual([]);
             } finally { await run.close(); }
         }
     });
@@ -97,11 +96,11 @@ describe('TypeScript App factory', () => {
         ] as const) {
             const run = bind();
             try {
-                const initialized = createApp({ app_name: 'files', initialize(app) {
+                const initialized = run.open(createApp({ app_name: 'files', initialize(app) {
                     app.defineViewTypes(bad as readonly ViewType[]);
-                } }).initialize(run.context);
+                } }));
                 await expect(initialized).rejects.toMatchObject({ code });
-                expect(run.registry.viewTypes()).toEqual([]);
+                expect(run.viewTypes()).toEqual([]);
             } finally { await run.close(); }
         }
         expect(read).not.toHaveBeenCalled();
@@ -126,13 +125,14 @@ describe('TypeScript App factory', () => {
             expect(app.publish(() => [])).toMatchObject({ ok: true });
         } });
         try {
-            await factory.initialize(run.context);
+            await run.open(factory);
             expect(Object.keys(author).sort()).toEqual([
                 'appId', 'defineViewTypes', 'desktopId', 'launchConfig', 'publish', 'readViewId',
                 'registerLifecycle', 'requestAttention', 'signal',
             ]);
-            expect(author.signal).toBe(run.controller.signal);
-            expect(author.launchConfig).toBe(launchConfig);
+            expect(author.signal).toBeInstanceOf(AbortSignal);
+            expect(author.launchConfig).toEqual(launchConfig);
+            expect(author.launchConfig).not.toBe(launchConfig);
             expect(draftOf(run).views).toEqual([]);
             author.requestAttention();
             expect(notify).toHaveBeenCalledOnce();
@@ -143,22 +143,13 @@ describe('TypeScript App factory', () => {
         expect(author.publish(() => [])).toMatchObject({ ok: false, issue: { code: 'APP_STOPPED' } });
     });
 
-    it('rejects missing lifecycle support, fake signals, and an already stopped owner', async () => {
+    it('does not enter author initialization when the execution has already stopped', async () => {
         const initialize = vi.fn();
-        const factory = createApp({ app_name: 'files', initialize });
         const run = bind();
+        run.connect(createApp({ app_name: 'files', initialize }));
         try {
-            await expect(factory.initialize({ ...run.context, appLifecycle: undefined } as never))
-                .rejects.toThrow('APP_LIFECYCLE_UNSUPPORTED');
-            const structural = { aborted: false, addEventListener() {}, removeEventListener() {} };
-            const forged = Object.create(AbortSignal.prototype, { aborted: { value: false } });
-            for (const signal of [structural, forged]) {
-                await expect(factory.initialize({ ...run.context, signal })).rejects.toMatchObject({
-                    code: 'APP_INVALID_INSTANCE', path: 'signal',
-                });
-            }
-            run.controller.abort('already stopped');
-            await expect(factory.initialize(run.context)).rejects.toMatchObject({ code: 'PROJECTION_CLOSED' });
+            run.stop();
+            await expect(run.open()).rejects.toMatchObject({ code: 'APP_STOPPED' });
             expect(initialize).not.toHaveBeenCalled();
         } finally { await run.close(); }
     });
@@ -179,7 +170,7 @@ describe('TypeScript App factory', () => {
             }) as unknown as (app: AppAuthorContext) => void,
         });
         try {
-            await expect(factory.initialize(run.context)).rejects.toMatchObject({ code: 'APP_INVALID_INSTANCE', path: 'initialize' });
+            await expect(run.open(factory)).rejects.toMatchObject({ code: 'APP_INVALID_INSTANCE', path: 'initialize' });
         } finally { await run.close(); }
         expect(close).toHaveBeenCalledOnce();
         expect(legacyClose).not.toHaveBeenCalled();
@@ -189,23 +180,23 @@ describe('TypeScript App factory', () => {
 
     it('preserves committed routing IDs across updates and allocates an opening sequence across types', async () => {
         let author!: AppAuthorContext, title = 'index.ts';
-        const guide = createView(Guide);
-        const first = createView(File, { idPrefix: 'fd' }), second = createView(File, { idPrefix: 'fd' });
+        const guide = Guide;
+        const Editor = defineViewType({ name: 'File', multiplicity: 'multiple', idPrefix: 'fd' });
         const reserved = defineViewType({ name: 'Reserved', multiplicity: 'single', id: 'fd_2' });
         const fileData = { 'file.path': 'src/index.ts' };
-        const firstFrame = () => first.frame(({ ref }) => ({
+        const firstFrame = () => Editor.frame(({ ref }) => ({ key: 'first',
             name: title,
             body: '<view>Literal</view>\n' + ref('file', fileData, { scope: 'public', schema: { type: 'object' } }).link('File'),
         }));
-        const secondFrame = () => second.frame({ name: 'index.ts', body: 'second' });
+        const secondFrame = () => Editor.frame({ key: 'second', name: 'index.ts', body: 'second' });
         const run = bind();
         try {
-            await createApp({ app_name: 'files', initialize(app) {
+            await run.open(createApp({ app_name: 'files', initialize(app) {
                 author = app;
-                app.defineViewTypes([Guide, File, reserved]);
-                expect(app.readViewId(first)).toBeUndefined();
+                app.defineViewTypes([Guide, Editor, reserved]);
+                expect(app.readViewId(Editor, 'first')).toBeUndefined();
                 expect(app.publish(() => [guide.frame(), firstFrame()]).ok).toBe(true);
-            } }).initialize(run.context);
+            } }));
             const initial = draftOf(run);
             expect(initial.views).toMatchObject([
                 { id: 'instructions', body: '# Fixed guide', static: true, name: 'instructions', canClose: false, toolIds: [] },
@@ -213,8 +204,8 @@ describe('TypeScript App factory', () => {
             ]);
             const opened = author.publish(() => [firstFrame(), secondFrame()]);
             if (!opened.ok) throw Error(opened.issue.message);
-            expect(opened.viewId(first)).toBe('fd_3');
-            expect(opened.viewId(second)).toBe('fd_4');
+            expect(opened.viewId(Editor, 'first')).toBe('fd_3');
+            expect(opened.viewId(Editor, 'second')).toBe('fd_4');
             title = 'src/index.ts';
             fileData['file.path'] = 'src/renamed.ts';
             expect(author.publish(() => [secondFrame(), firstFrame()]).ok).toBe(true);
@@ -224,29 +215,29 @@ describe('TypeScript App factory', () => {
             expect(Object.values(initial.refs)[0]?.target.payload).toEqual({ 'file.path': 'src/index.ts' });
             expect(Object.values(updated.refs)[0]?.target.payload).toEqual(fileData);
             expect(author.publish(() => [firstFrame()]).ok).toBe(true);
-            expect(author.readViewId(second)).toBeUndefined();
+            expect(author.readViewId(Editor, 'second')).toBeUndefined();
             expect(author.publish(() => [firstFrame(), guide.frame(), secondFrame()]).ok).toBe(true);
             expect(author.readViewId(guide)).toBe('instructions');
             expect(draftOf(run).views[1]!.viewInstanceId).not.toBe(initial.views[0]!.viewInstanceId);
             expect(draftOf(run).views[1]!.body).toBe(initial.views[0]!.body);
-            expect(author.readViewId(second)).toBe('fd_6');
-            expect(opened.viewId(second)).toBe('fd_4');
+            expect(author.readViewId(Editor, 'second')).toBe('fd_6');
+            expect(opened.viewId(Editor, 'second')).toBe('fd_4');
         } finally { await run.close(); }
-        expect(author.readViewId(first)).toBeUndefined();
+        expect(author.readViewId(Editor, 'first')).toBeUndefined();
     });
 
-    it('isolates shared handles across instances and rejects unregistered lookalike descriptors', async () => {
+    it('isolates shared declarations across instances and rejects unregistered lookalike descriptors', async () => {
         const error = new Error('File could not render');
-        const shared = createView(Directory);
+        const shared = Directory;
         let author!: AppAuthorContext;
         const start = (label: string, instance: string) => {
             const run = bind({ instanceId: instance });
-            const initialized = createApp({ app_name: 'files', initialize(app) {
+            const initialized = run.open(createApp({ app_name: 'files', initialize(app) {
                 if (label === 'first') author = app;
                 app.defineViewTypes([Directory]);
                 expect(app.readViewId(shared)).toBeUndefined();
                 expect(app.publish(() => [shared.frame({ body: label })]).ok).toBe(true);
-            } }).initialize(run.context);
+            } }));
             return { ...run, initialized };
         };
         const main = start('first', 'run-first'), other = start('second', 'run-second');
@@ -258,9 +249,9 @@ describe('TypeScript App factory', () => {
             if (failed.ok) throw Error('Expected rejection');
             expect(failed.cause).toBe(error);
             expect(Object.keys(failed)).not.toContain('cause');
-            expect(main.projection.nextPublication()).toMatchObject({ failure: { issue: failed.issue } });
+            expect(main.sample()).toMatchObject({ failure: { issue: failed.issue } });
             expect(author.readViewId(shared)).toBeUndefined();
-            const foreign = createView(defineViewType({ name: 'Directory', multiplicity: 'single' }));
+            const foreign = defineViewType({ name: 'Directory', multiplicity: 'single' });
             expect(author.publish(() => [foreign.frame({ body: 'foreign' })]))
                 .toMatchObject({ ok: false, issue: { code: 'VIEW_TYPE_INVALID' } });
             expect(author.publish(() => [shared.frame({ body: 'replacement' })]).ok).toBe(true);
@@ -271,7 +262,7 @@ describe('TypeScript App factory', () => {
     });
 
     it('registers a Ref once for multiple links and closes the registration scope before returning', async () => {
-        const page = createView(Directory);
+        const page = Directory;
         const options = { scope: 'public', schema: { type: 'string' } } as const;
         let escaped!: FrameRef;
         let link!: (label: string) => string;
@@ -290,10 +281,10 @@ describe('TypeScript App factory', () => {
 
         const run = bind();
         try {
-            await createApp({ app_name: 'files', initialize(app) {
+            await run.open(createApp({ app_name: 'files', initialize(app) {
                 app.defineViewTypes([Directory]);
                 expect(app.publish(() => [frame]).ok).toBe(true);
-            } }).initialize(run.context);
+            } }));
             const draft = draftOf(run);
             expect(draft.views[0]?.body).toBe('[First \\[label\\]&#10;Line](entry)\n[Second](entry)\n[Handwritten](other)');
             expect(Object.values(draft.refs)).toMatchObject([
@@ -305,9 +296,8 @@ describe('TypeScript App factory', () => {
     });
 
     it('rejects a repeated Ref ID before its Schema can reenter and keeps the prior opening and epoch', async () => {
-        const first = createView(File), second = createView(File);
         const options = { scope: 'public', schema: { type: 'string' } } as const;
-        const firstFrame = () => first.frame(({ ref }) => ({
+        const firstFrame = () => File.frame(({ ref }) => ({ key: 'first',
             body: ref('entry', 'first', options).link('First'),
         }));
         const duplicateExport = vi.fn(() => ({ type: 'string' }));
@@ -317,20 +307,20 @@ describe('TypeScript App factory', () => {
         const run = bind();
         try {
             let author!: AppAuthorContext;
-            await createApp({ app_name: 'files', initialize(app) {
+            await run.open(createApp({ app_name: 'files', initialize(app) {
                 author = app;
                 app.defineViewTypes([File]);
                 expect(app.publish(() => [firstFrame()]).ok).toBe(true);
-            } }).initialize(run.context);
+            } }));
             const before = draftOf(run);
-            const failed = author.publish(() => [firstFrame(), second.frame(({ ref }) => {
+            const failed = author.publish(() => [firstFrame(), File.frame(({ ref }) => {
                 ref('entry', 'partial', options);
                 ref('entry', 'duplicate', { scope: 'public', schema: duplicateSchema });
-                return { body: 'Unreachable' };
+                return { key: 'second', body: 'Unreachable' };
             })]);
             expect(failed).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_INVALID', path: 'Ref entry', message: expect.stringContaining('entry') } });
             expect(duplicateExport).not.toHaveBeenCalled();
-            expect(run.projection.nextPublication()).toMatchObject({ failure: { issue: failed.ok ? undefined : failed.issue } });
+            expect(run.sample()).toMatchObject({ failure: { issue: failed.ok ? undefined : failed.issue } });
 
             const reentrantExport = vi.fn(() => {
                 expect(() => register('entry', 'duplicate', { scope: 'public', schema: duplicateSchema }))
@@ -338,12 +328,12 @@ describe('TypeScript App factory', () => {
                 return { type: 'string' };
             });
             let register!: FrameRef;
-            expect(author.publish(() => [firstFrame(), second.frame(({ ref }) => {
+            expect(author.publish(() => [firstFrame(), File.frame(({ ref }) => {
                 register = ref;
                 const entry = ref('entry', 'second', { scope: 'public', schema: { '~standard': {
                     version: 1, vendor: 'test', jsonSchema: { input: reentrantExport, output: reentrantExport },
                 } } });
-                return { body: entry.link('Second') };
+                return { key: 'second', body: entry.link('Second') };
             })]).ok).toBe(true);
             expect(reentrantExport).toHaveBeenCalledOnce();
             expect(duplicateExport).not.toHaveBeenCalled();
@@ -360,7 +350,7 @@ describe('TypeScript App factory', () => {
     });
 
     it('closes registration on callback errors and invalid output before microtasks and output inspection', async () => {
-        const page = createView(Directory);
+        const page = Directory;
         const options = { scope: 'public', schema: { type: 'string' } } as const;
         const boom = Error('frame callback failed');
         const then = vi.fn(() => { throw Error('unexpected then access'); });
@@ -432,7 +422,7 @@ describe('TypeScript App factory', () => {
     });
 
     it('validates array link indexes against the actual value without reading elements', () => {
-        const page = createView(Directory);
+        const page = Directory;
         let escaped!: (label: string, index?: number) => string;
         page.frame(({ ref }) => {
             const arrayOptions = { scope: 'protected', schema: { type: 'array', items: { type: 'string' } } } as const;
@@ -462,9 +452,29 @@ describe('TypeScript App factory', () => {
         expect(() => escaped('First', 0)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref entries' }));
     });
 
+    it('exports each Ref declaration in a page before comparing it with the previous captured Schema', () => {
+        let minimum = 1;
+        const input = vi.fn(() => ({ type: 'array', items: { type: 'string', minLength: minimum } }));
+        const schema: SDK.StandardJSONSchemaV1 = { '~standard': {
+            version: 1, vendor: 'test', jsonSchema: { input, output: input },
+        } };
+        const options = { schema, scope: 'public' } as const;
+        Directory.frame(({ ref }) => {
+            ref('first', ['one'], options);
+            ref('second', ['two'], options);
+            minimum = -1;
+            expect(() => ref('third', ['three'], options)).toThrow(expect.objectContaining({
+                path: expect.stringContaining('Ref third.schema'),
+            }));
+            minimum = 3;
+            return { body: ref('third', ['three'], options).link('Third') };
+        });
+        expect(input).toHaveBeenCalledTimes(4);
+    });
+
     it('validates each new Ref with the Schema captured when it was created', async () => {
         const schema: { type: string; minLength?: number } = { type: 'string' };
-        const page = createView(Directory);
+        const page = Directory;
         const makeFrame = (value: string | number) => page.frame(({ ref }) => {
             ref('entry', value, { scope: 'public', schema });
             return { body: 'Directory' };
@@ -476,28 +486,31 @@ describe('TypeScript App factory', () => {
         schema.type = 'number';
         const numeric = makeFrame(42);
         const run = bind();
+        let author!: AppAuthorContext;
         try {
-            await createApp({ app_name: 'files', initialize(app) {
+            await run.open(createApp({ app_name: 'files', initialize(app) {
+                author = app;
                 app.defineViewTypes([Directory]);
-                const publish = (frame: SDK.ViewFrame) => app.publish(() => [frame]);
-                expect(publish(original).ok).toBe(true);
-                const [previous] = Object.values(draftOf(run).refs);
-                expect(previous).toMatchObject({ valueSchema: { type: 'string' }, target: { payload: 'a' } });
-                expect.soft(publish(short)).toMatchObject({
-                    ok: false, issue: { code: 'SNAPSHOT_INVALID', path: expect.stringContaining('entry') },
-                });
-                expect(publish(numeric).ok).toBe(true);
-                const [current] = Object.values(draftOf(run).refs);
-                expect(current).toMatchObject({ valueSchema: { type: 'number' }, target: { payload: 42 } });
-                expect(previous!.valueSchema).toEqual({ type: 'string' });
-            } }).initialize(run.context);
+                expect(app.publish(() => [original]).ok).toBe(true);
+            } }));
+            const publish = (frame: SDK.ViewFrame) => author.publish(() => [frame]);
+            const [previous] = Object.values(draftOf(run).refs);
+            expect(previous).toMatchObject({ valueSchema: { type: 'string' }, target: { payload: 'a' } });
+            expect.soft(publish(short)).toMatchObject({
+                ok: false, issue: { code: 'SNAPSHOT_INVALID', path: expect.stringContaining('entry') },
+            });
+            expect(publish(numeric).ok).toBe(true);
+            const [current] = Object.values(draftOf(run).refs);
+            expect(current).toMatchObject({ valueSchema: { type: 'number' }, target: { payload: 42 } });
+            expect(previous!.valueSchema).toEqual({ type: 'string' });
+
         } finally { await run.close(); }
     });
 
     it('captures nested ArrayRef Schema at declaration and copies the data at publish time', async () => {
         const schema = { type: 'array', items: { type: 'string', minLength: 1 } };
         const values = ['initial'];
-        const page = createView(Directory);
+        const page = Directory;
         const makeFrame = () => page.frame(({ ref }) => {
             ref('entries', values, { scope: 'public', itemType: 'Entry', schema });
             return { body: 'Directory' };
@@ -507,27 +520,30 @@ describe('TypeScript App factory', () => {
         const stricter = makeFrame();
         values[0] = 'first';
         const run = bind();
+        let author!: AppAuthorContext;
         try {
-            await createApp({ app_name: 'files', initialize(app) {
+            await run.open(createApp({ app_name: 'files', initialize(app) {
+                author = app;
                 app.defineViewTypes([Directory]);
-                const publish = (frame: SDK.ViewFrame) => app.publish(() => [frame]);
-                expect(publish(original).ok).toBe(true);
-                const [previous] = Object.values(draftOf(run).refs);
-                expect(previous).toMatchObject({
-                    itemType: 'Entry', valueSchema: { type: 'array', items: { type: 'string', minLength: 1 } },
-                    target: { payload: ['first'] },
-                });
-                expect(publish(stricter)).toMatchObject({
-                    ok: false, issue: { code: 'SNAPSHOT_INVALID', path: expect.stringContaining('entries') },
-                });
-                values[0] = 'second-published';
-                expect(publish(stricter).ok).toBe(true);
-                expect(Object.values(draftOf(run).refs)[0]).toMatchObject({
-                    itemType: 'Entry', valueSchema: { type: 'array', items: { type: 'string', minLength: 10 } },
-                    target: { payload: ['second-published'] },
-                });
-                expect(previous!.target.payload).toEqual(['first']);
-            } }).initialize(run.context);
+                expect(app.publish(() => [original]).ok).toBe(true);
+            } }));
+            const publish = (frame: SDK.ViewFrame) => author.publish(() => [frame]);
+            const [previous] = Object.values(draftOf(run).refs);
+            expect(previous).toMatchObject({
+                itemType: 'Entry', valueSchema: { type: 'array', items: { type: 'string', minLength: 1 } },
+                target: { payload: ['first'] },
+            });
+            expect(publish(stricter)).toMatchObject({
+                ok: false, issue: { code: 'SNAPSHOT_INVALID', path: expect.stringContaining('entries') },
+            });
+            values[0] = 'second-published';
+            expect(publish(stricter).ok).toBe(true);
+            expect(Object.values(draftOf(run).refs)[0]).toMatchObject({
+                itemType: 'Entry', valueSchema: { type: 'array', items: { type: 'string', minLength: 10 } },
+                target: { payload: ['second-published'] },
+            });
+            expect(previous!.target.payload).toEqual(['first']);
+
         } finally { await run.close(); }
     });
 
@@ -537,7 +553,7 @@ describe('TypeScript App factory', () => {
             scope: 'public' as const, schema: { type: 'string' } as const,
             get refType() { return read(); },
         };
-        const page = createView(Directory);
+        const page = Directory;
         expect.soft(() => page.frame(({ ref }) => ({ body: ref('entry', 'value', options).link('Entry') })))
             .toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref entry.options' }));
         expect(read).not.toHaveBeenCalled();
@@ -549,7 +565,6 @@ describe('TypeScript App factory', () => {
             const read = vi.fn(() => 'getter ran');
             const close = vi.fn(() => ({ success: true as const }));
             const Detail = defineViewType({ name: 'Detail', multiplicity: 'multiple', onClose: { execute: close } });
-            const first = createView(Detail), second = createView(Detail);
             const options = { scope: 'public', schema: { type: 'string' } } as const;
             const faults = {
                 'an accessor': () => Object.defineProperty({ ...options }, 'schema', { get: read }),
@@ -558,33 +573,33 @@ describe('TypeScript App factory', () => {
                 'a symbol field': () => ({ ...options, [Symbol('extra')]: true }),
             };
             const malformed = faults[kind]();
-            const frame = (handle: typeof first, body: string, definition = options) => handle.frame(({ ref }) => {
+            const frame = (key: string, body: string, definition = options) => Detail.frame(({ ref }) => {
                 ref('entry', 'retained', definition);
-                return { body };
+                return { key, body };
             });
-            const initialFrame = () => frame(first, 'Initial');
+            const initialFrame = () => frame('first', 'Initial');
             const run = bind();
             try {
                 let author!: AppAuthorContext;
-                await createApp({ app_name: 'files', initialize(app) {
+                await run.open(createApp({ app_name: 'files', initialize(app) {
                     author = app;
                     app.defineViewTypes([Detail]);
                     expect(app.publish(() => [initialFrame()]).ok).toBe(true);
-                } }).initialize(run.context);
+                } }));
                 const old = draftOf(run);
                 const view = old.views[0]!;
                 {
-                    const failed = author.publish(() => [frame(second, 'Malformed', malformed)]);
+                    const failed = author.publish(() => [frame('second', 'Malformed', malformed)]);
                     expect.soft(read).not.toHaveBeenCalled();
                     expect(failed).toMatchObject({
                         ok: false, issue: { code: 'SNAPSHOT_INVALID', path: 'Ref entry.options' },
                     });
                     if (failed.ok) throw Error('Expected rejection');
-                    expect(run.projection.nextPublication()).toMatchObject({ failure: { issue: failed.issue } });
-                    expect(await run.registry.closeView(view.type, { viewId: view.id, viewInstanceId: view.viewInstanceId })).toMatchObject({ status: 'completed' });
+                    expect(run.sample()).toMatchObject({ failure: { issue: failed.issue } });
+                    expect(await run.closeView(view.type, { viewId: view.id, viewInstanceId: view.viewInstanceId })).toMatchObject({ status: 'completed' });
                     expect(close).toHaveBeenCalledOnce();
                     expect(Object.values(old.refs)[0]).toMatchObject({ target: { payload: 'retained' } });
-                    expect(author.publish(() => [initialFrame(), frame(second, 'Healthy')]).ok).toBe(true);
+                    expect(author.publish(() => [initialFrame(), frame('second', 'Healthy')]).ok).toBe(true);
                     const repaired = draftOf(run);
                     expect(repaired.sourceEpoch).toBe(old.sourceEpoch + 1);
                     expect(repaired.views).toMatchObject([
@@ -605,18 +620,18 @@ describe('TypeScript App factory', () => {
         const Panel = defineViewType({ name: 'Panel', multiplicity: 'single', tools: {
             read: { description: 'Read', enabled, execute },
         }, onClose: { enabled: closeEnabled, execute: close } });
-        const panel = createView(Panel);
+        const panel = Panel;
         const run = bind();
         try {
-            await createApp({ app_name: 'files', initialize(app) {
+            await run.open(createApp({ app_name: 'files', initialize(app) {
                 app.defineViewTypes([Panel]);
                 expect(app.publish(() => [panel.frame({ body: 'Panel' })]).ok).toBe(true);
-            } }).initialize(run.context);
+            } }));
             const draft = draftOf(run), view = draft.views[0]!;
             const receiver = { viewId: view.id, viewInstanceId: view.viewInstanceId };
             {
-                expect(await run.registry.invokeTypeTool(draft.tools[view.toolIds[0]!]!, receiver, {})).toMatchObject({ status: 'completed' });
-                expect(await run.registry.closeView(view.type, receiver)).toMatchObject({ status: 'completed' });
+                expect(await run.invokeTool(draft.tools[view.toolIds[0]!]!, receiver, {})).toMatchObject({ status: 'completed' });
+                expect(await run.closeView(view.type, receiver)).toMatchObject({ status: 'completed' });
             }
             expect(enabled.mock.calls).toEqual([[]]);
             expect(execute.mock.calls).toEqual([[{ input: {} }]]);
@@ -629,30 +644,33 @@ describe('TypeScript App factory', () => {
         const Empty = defineViewType<Record<string, never>>()({
             name: 'Empty', multiplicity: 'single', onClose: { execute: () => ({ success: true }) },
         });
-        const ordinary = createView(Directory), contextual = createView(Empty), guide = createView(Guide);
+        const ordinary = Directory, contextual = Empty, guide = Guide;
         const run = bind();
+        let author!: AppAuthorContext;
         try {
-            await createApp({ app_name: 'files', initialize(app) {
+            await run.open(createApp({ app_name: 'files', initialize(app) {
+                author = app;
                 app.defineViewTypes([Directory, Empty, Guide]);
                 expect(app.publish(() => [
                     guide.frame(), ordinary.frame({ body: 'Ordinary' }), contextual.frame({ body: 'Contextual', context: {} }),
                 ]).ok).toBe(true);
-                const objectDraft = draftOf(run);
-                expect(objectDraft.viewContexts).toEqual({ Empty: {} });
-                for (const context of [{}, undefined]) {
-                    expect(app.publish(() => [ordinary.frame((() => ({ body: 'Invalid', context })) as never)]))
-                        .toMatchObject({ ok: false, issue: { code: 'TOOL_BINDING_INVALID', path: 'View Directory.context' } });
-                }
-                expect(app.publish(() => [contextual.frame((() => ({ body: 'Missing' })) as never)]))
-                    .toMatchObject({ ok: false, issue: { code: 'TOOL_BINDING_INVALID', path: 'View Empty.context' } });
-                expect(app.publish(() => [
-                    guide.frame(), ordinary.frame(() => ({ body: 'Ordinary' })),
-                    contextual.frame(() => ({ body: 'Contextual', context: {} })),
-                ]).ok).toBe(true);
-                const callbackDraft = draftOf(run);
-                expect(callbackDraft.views).toEqual(objectDraft.views);
-                expect(callbackDraft.viewContexts).toEqual(objectDraft.viewContexts);
-            } }).initialize(run.context);
+            } }));
+            const objectDraft = draftOf(run);
+            expect(objectDraft.viewContexts).toEqual({ Empty: {} });
+            for (const context of [{}, undefined]) {
+                expect(author.publish(() => [ordinary.frame((() => ({ body: 'Invalid', context })) as never)]))
+                    .toMatchObject({ ok: false, issue: { code: 'TOOL_BINDING_INVALID', path: 'View Directory.context' } });
+            }
+            expect(author.publish(() => [contextual.frame((() => ({ body: 'Missing' })) as never)]))
+                .toMatchObject({ ok: false, issue: { code: 'TOOL_BINDING_INVALID', path: 'View Empty.context' } });
+            expect(author.publish(() => [
+                guide.frame(), ordinary.frame(() => ({ body: 'Ordinary' })),
+                contextual.frame(() => ({ body: 'Contextual', context: {} })),
+            ]).ok).toBe(true);
+            const callbackDraft = draftOf(run);
+            expect(callbackDraft.views).toEqual(objectDraft.views);
+            expect(callbackDraft.viewContexts).toEqual(objectDraft.viewContexts);
+
         } finally { await run.close(); }
     });
 
@@ -666,7 +684,7 @@ describe('TypeScript App factory', () => {
         const factory = createApp({ app_name: 'files', initialize(app) {
             const service = { reads: 0, root: String(app.launchConfig?.root) };
             const Detail = defineViewType<Context>()({ name: 'Detail', multiplicity: 'single', id: 'current', tools: {
-                read: { description: 'Read the observed file', enabled(context) {
+                read: { description: 'Read the observed file', enabled({ context }) {
                     if (!observed && service.root === 'left') observed = context;
                     return context.target.path === 'a.txt';
                 }, execute({ context }) {
@@ -674,7 +692,7 @@ describe('TypeScript App factory', () => {
                     expect(Reflect.set(context.target, 'path', 'changed')).toBe(false);
                     return { success: true, data: { target: service.root + '/' + context.target.path, reads: ++service.reads } };
                 } },
-            }, onClose: { enabled(context) {
+            }, onClose: { enabled({ context }) {
                 if (!closeCandidate && service.root === 'left') closeCandidate = context;
                 return true;
             }, execute({ context }) {
@@ -682,17 +700,17 @@ describe('TypeScript App factory', () => {
                 return { success: true };
             } } });
             app.defineViewTypes([Detail]);
-            let page = createView(Detail);
-            const update = () => app.publish(() => [page.frame({ body: 'File detail', context: original })]);
-            const replace = () => { page = createView(Detail); return update(); };
+            let key = 'original';
+            const update = () => app.publish(() => [Detail.frame({ key, body: 'File detail', context: original })]);
+            const replace = () => { key = 'replacement'; return update(); };
             exposures.push({ app, update: service.root === 'left' ? update : replace });
             expect(update().ok).toBe(true);
         } });
         const left = bind({ instanceId: 'left', launchConfig: { root: 'left' } });
         const right = bind({ instanceId: 'right', launchConfig: { root: 'right' } });
         try {
-            await factory.initialize(left.context);
-            await factory.initialize(right.context);
+            await left.open(factory);
+            await right.open(factory);
             const a = draftOf(left), b = draftOf(right);
             const leftView = a.views[0]!, rightView = b.views[0]!;
             expect(leftView).toMatchObject({ id: 'current', body: 'File detail', canClose: true });
@@ -707,16 +725,16 @@ describe('TypeScript App factory', () => {
                 original.labels.push('new');
                 expect(exposures[0]!.update().ok).toBe(true);
                 expect(draftOf(left).views[0]).toMatchObject({ id: 'current', viewInstanceId: leftView.viewInstanceId, toolIds: [] });
-                const invokeLeft = () => left.registry.invokeTypeTool(a.tools[leftView.toolIds[0]!]!, {
+                const invokeLeft = () => left.invokeTool(a.tools[leftView.toolIds[0]!]!, {
                     viewId: leftView.id, viewInstanceId: leftView.viewInstanceId,
                 }, {}, a.viewContexts?.[leftView.id]);
-                const invokeRight = () => right.registry.invokeTypeTool(b.tools[rightView.toolIds[0]!]!, {
+                const invokeRight = () => right.invokeTool(b.tools[rightView.toolIds[0]!]!, {
                     viewId: rightView.id, viewInstanceId: rightView.viewInstanceId,
                 }, {}, b.viewContexts?.[rightView.id]);
                 expect(await invokeLeft()).toMatchObject({ status: 'completed', result: { data: { target: 'left/a.txt', reads: 1 } } });
                 expect(await invokeLeft()).toMatchObject({ status: 'completed', result: { data: { target: 'left/a.txt', reads: 2 } } });
                 expect(await invokeRight()).toMatchObject({ status: 'completed', result: { data: { target: 'right/a.txt', reads: 1 } } });
-                expect(await left.registry.closeView(leftView.type, { viewId: leftView.id, viewInstanceId: leftView.viewInstanceId }, a.viewContexts?.[leftView.id])).toMatchObject({ status: 'completed' });
+                expect(await left.closeView(leftView.type, { viewId: leftView.id, viewInstanceId: leftView.viewInstanceId }, a.viewContexts?.[leftView.id])).toMatchObject({ status: 'completed' });
                 expect(closed).toEqual(observed);
                 expect(closed?.labels).toEqual(['old']);
                 expect(exposures[1]!.update().ok).toBe(true);
@@ -732,18 +750,18 @@ describe('TypeScript App factory', () => {
         const Detail = defineViewType<{ target: object }>()({ name: 'Detail', multiplicity: 'multiple', tools: {
             read: { description: 'Read', enabled, execute: () => ({ success: true }) },
         } });
-        const page = createView(Detail), cycle: Record<string, unknown> = {};
+        const page = Detail, cycle: Record<string, unknown> = {};
         cycle.self = cycle;
         const run = bind();
         try {
-            await createApp({ app_name: 'files', initialize(app) {
+            await run.open(createApp({ app_name: 'files', initialize(app) {
                 app.defineViewTypes([Detail]);
-                expect(app.publish(() => [page.frame({ body: 'missing context' } as never)])).toMatchObject({
+                expect(app.publish(() => [page.frame({ key: 'detail', body: 'missing context' } as never)])).toMatchObject({
                     ok: false, issue: { code: 'TOOL_BINDING_INVALID', path: 'View Detail.context' },
                 });
                 for (const target of [() => {}, new Date(), new Array(1), Symbol('value'), undefined, cycle,
                     Object.defineProperty({}, 'id', { get: getter, enumerable: true })]) {
-                    const result = app.publish(() => [page.frame({ body: 'invalid context', context: { target } } as never)]);
+                    const result = app.publish(() => [page.frame({ key: 'detail', body: 'invalid context', context: { target } } as never)]);
                     expect(result).toMatchObject({ ok: false, issue: {
                         code: 'SNAPSHOT_SERIALIZATION_ERROR', path: '$.views[0].context',
                     } });
@@ -751,10 +769,10 @@ describe('TypeScript App factory', () => {
                 }
                 expect(getter).not.toHaveBeenCalled();
                 expect(enabled).not.toHaveBeenCalled();
-                const committed = app.publish(() => [page.frame({ body: 'healthy', context: { target: { id: 'first' } } })]);
+                const committed = app.publish(() => [page.frame({ key: 'detail', body: 'healthy', context: { target: { id: 'first' } } })]);
                 expect(committed).toMatchObject({ ok: true });
-                if (committed.ok) expect(committed.viewId(page)).toBe('Detail_1');
-            } }).initialize(run.context);
+                if (committed.ok) expect(committed.viewId(Detail, 'detail')).toBe('Detail_1');
+            } }));
             expect(enabled).toHaveBeenCalledOnce();
             expect(draftOf(run).views[0]?.body).toBe('healthy');
         } finally { await run.close(); }
@@ -783,11 +801,11 @@ describe('TypeScript App factory', () => {
         const Detail = defineViewType<typeof contextValue>()({
             name: 'Detail', multiplicity: 'multiple', onClose: { execute: () => ({ success: true }) },
         });
-        const control = createView(Control), detail = createView(Detail);
+        const control = Control, detail = Detail;
         const options = { scope: 'private', schema: { type: 'object', properties: { title: { type: 'string' } },
             required: ['title'] } } as const;
         const buildDetail = (payload: typeof refValue) => detail.frame(({ ref }) => ({
-            body: ref('entry', payload, options).link('Entry'),
+            key: 'detail', body: ref('entry', payload, options).link('Entry'),
             context,
         }));
         const detailFrame = buildDetail(value);
@@ -796,11 +814,11 @@ describe('TypeScript App factory', () => {
         const controlFrame = control.frame({ body: 'Control' });
         const run = bind();
         try {
-            await createApp({ app_name: 'files', initialize(app) {
+            await run.open(createApp({ app_name: 'files', initialize(app) {
                 author = app;
                 app.defineViewTypes([Control, Detail]);
                 expect(app.publish(() => [controlFrame, detailFrame]).ok).toBe(true);
-            } }).initialize(run.context);
+            } }));
             expect(enumerateRef).toHaveBeenCalledOnce();
             expect(enumerateContext).toHaveBeenCalledOnce();
             const before = draftOf(run);
@@ -849,13 +867,13 @@ describe('TypeScript App factory', () => {
         for (const id of ['', '123', 'file.a', 'file a', 'file-a', '文件', 'file"', 'file\n', 'file\r\n']) {
             expect(() => defineViewType({ name: 'Static', id, staticText: '' })).toThrow();
         }
-        const page = createView(Directory), guide = createView(Guide);
+        const page = Directory, guide = Guide;
         const run = bind();
         try {
-            await createApp({ app_name: 'files', initialize(app) {
+            await run.open(createApp({ app_name: 'files', initialize(app) {
                 app.defineViewTypes([Directory, Guide]);
                 for (const options of [{ id: 'other' }, { idPrefix: 'other' }, { region: 'static' }]) {
-                    expect(app.publish(() => [createView(Directory, options as never).frame({ body: '' })]).ok).toBe(false);
+                    expect(app.publish(() => [Directory.frame({ body: '', ...options } as never)]).ok).toBe(false);
                 }
                 for (const data of [{ body: 'wrong' }, { name: 'wrong' }, { refs: [] }, { context: {} }, undefined, () => ({ body: 'wrong' })]) {
                     expect(app.publish(() => [(guide.frame as (...args: unknown[]) => SDK.ViewFrame)(data)]).ok).toBe(false);
@@ -877,7 +895,7 @@ describe('TypeScript App factory', () => {
                     return [page.frame({ body: 'nested' })];
                 })).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_INVALID' } });
                 expect(app.publish(() => [page.frame({ body: '' }), guide.frame()]).ok).toBe(true);
-            } }).initialize(run.context);
+            } }));
             expect(draftOf(run).views).toMatchObject([
                 { body: '', viewInstanceId: 'm:1' }, { body: '# Fixed guide', viewInstanceId: 'm:2' },
             ]);

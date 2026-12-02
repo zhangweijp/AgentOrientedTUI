@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AppObservation } from '@aotui/core';
 import { createAppId } from '../spi/core/id-factory.js';
-import { buildPublicToolName, DESKTOP_TOOL_NAMES, projectNativeToolNames } from './public-tool-name.js';
+import { buildPublicToolName, DESKTOP_TOOL_NAMES, projectToolNames } from './public-tool-name.js';
 
 function snapshot(appId: string, ...pairs: [viewType: string, name: string][]): Pick<AppObservation, 'appId' | 'tools'> {
     return { appId: createAppId(appId), tools: pairs.map(([viewType, name]) => ({
@@ -40,7 +40,7 @@ describe('fixed public Tool names', () => {
     it('keeps a declaration name when a same-named declaration appears or disappears', () => {
         for (const pairs of [[['Editor', 'save']], [['Editor', 'save'], ['Search', 'save']], [['Editor', 'save']]] as [string,string][][]) {
             const source = snapshot('workspace', ...pairs);
-            const [first, second] = projectNativeToolNames([source, snapshot('workspace_1', ['Editor', 'save'])]);
+            const [first, second] = projectToolNames([source, snapshot('workspace_1', ['Editor', 'save'])], 'native');
             expect(first).toMatchObject({ status: 'ready' });
             expect(second).toMatchObject({ status: 'ready' });
             if (first?.status !== 'ready' || second?.status !== 'ready') throw Error('Expected named tools');
@@ -56,10 +56,12 @@ describe('fixed public Tool names', () => {
         const duplicate = snapshot('duplicates', ['Inbox', 'read'], ['Inbox', 'read']);
         const duplicateId = snapshot('ids', ['Inbox', 'read'], ['Inbox', 'save']);
         const repeatedIdentity = { ...duplicateId, tools: [duplicateId.tools[0]!, { ...duplicateId.tools[1]!, id: duplicateId.tools[0]!.id }] };
-        expect(projectNativeToolNames([healthy, tooLong, conflict, snapshot('notes', ['Other', 'open']), duplicate, repeatedIdentity])).toMatchObject([
+        expect(projectToolNames([healthy, tooLong, conflict, snapshot('notes', ['Other', 'open']), duplicate, repeatedIdentity], 'native')).toMatchObject([
             { status: 'ready', tools: new Map([['healthy-Inbox-read', healthy.tools[0]]]) },
             { status: 'ready', tools: new Map(), excluded: [{ code: 'AOTUI_TOOL_NAME_INVALID', path: 'publicToolName', toolId: tooLong.tools[0]!.id }] },
             ...Array.from({ length: 4 }, () => ({ status: 'rejected', issue: { code: 'AOTUI_TOOL_NAME_COLLISION', path: 'publicToolName' } })),
         ]);
+        expect(projectToolNames([tooLong], 'ptc')[0]).toMatchObject({ status: 'ready', excluded: [],
+            tools: new Map([['archive-List-' + 'x'.repeat(65), tooLong.tools[0]]]) });
     });
 });

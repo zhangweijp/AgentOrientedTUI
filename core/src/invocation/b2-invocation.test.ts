@@ -26,9 +26,8 @@ function fixture(instanceId = 'run') {
     tools.defineViewTypes([{ name: 'Detail', multiplicity: 'single', contextual: false, onClose: { execute: () => ({ success: true }) }, tools: [
         { name: 'edit', execute: () => ({ success: true }), description: 'Edit', inputSchema: { type: 'object', properties: { note: { type: 'string' } } } },
     ] }]);
-    const owner = {};
     const first = commitAppFrame(projection, tools, () => ({ views: [{
-        type: 'Detail', owner, body: 'original', refs: [],
+        type: 'Detail', body: 'original', refs: [],
     }] }));
     if (!first.ok) throw Error(first.issue.message);
     const accepted = projection.publishTo(core.committer, tools.viewTypes());
@@ -45,7 +44,8 @@ function fixture(instanceId = 'run') {
     const { interaction, control } = createHostedAppInteraction(core.store, {
         ...identity, now: () => time,
         policy: {
-            project: ({ source }) => ({ toolIds: Object.keys(source.tools), refs: [], closeViewIds: source.views.map(view => view.id) }),
+            project: ({ source }) => ({ views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
+                refs: [], closeViewIds: source.views.map(view => view.id) }),
             authorize: context => { authorized.push(context.invocationId); return controls.authorize(context); },
             canReadReceipt: metadata => controls.read(metadata),
         },
@@ -65,13 +65,14 @@ function fixture(instanceId = 'run') {
         const app = result.apps[0]!;
         if (app.status === 'rejected') throw Error(app.issue.message);
         const snapshot = app.observation;
-        const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, viewIds: snapshot.views.map(view => view.id),
-            toolIds: snapshot.tools.map(tool => tool.id), closeViewIds: snapshot.views.map(view => view.id), refs: [] }] });
+        const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId,
+            views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
+            closeViewIds: snapshot.views.map(view => view.id), refs: [] }] });
         if (adopted.status === 'rejected') throw Error(adopted.issue.message);
         return { turn, snapshot };
     }
     const request = (snapshot: AppObservation, invocationId: string): Invocation =>
-        ({ kind: 'tool', appId: snapshot.appId, invocationId, toolId: snapshot.tools[0]!.id, input: {} });
+        ({ kind: 'tool', appId: snapshot.appId, invocationId, toolId: snapshot.tools[0]!.id, args: {} });
     const close = (snapshot: AppObservation, invocationId: string): Invocation =>
         ({ kind: 'closeView', appId: snapshot.appId, invocationId, viewId: snapshot.views[0]!.id });
     async function dispose() {
@@ -163,7 +164,7 @@ it.each([false, true])('rechecks asynchronous permission races with the same ID 
         second.resolve(true);
         if (!sameId) expect(await b).toMatchObject(busy);
         expect(f.interaction.inspect().receiptEntries).toBe(1);
-        const changing = { ...f.request(snapshot, 'a'), input: { note: 'different' } };
+        const changing = { ...f.request(snapshot, 'a'), args: { note: 'different' } };
         expect(await turn.invoke(changing)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ID_CONFLICT' } });
         actual.resolve(success());
         if (sameId) expect(await b).toEqual(await a);
@@ -442,7 +443,7 @@ it('returns the new actual result when history is full and preserves its live fi
         expect(await f.interaction.readReceipt('pressure-35')).toEqual(unavailable);
         const request = f.request(snapshot, 'pressure-35');
         expect(await turn.invoke(request)).toMatchObject({ status: 'unavailable', admitted: true });
-        expect(await turn.invoke({ ...request, input: { note: 'different' } })).toMatchObject({
+        expect(await turn.invoke({ ...request, args: { note: 'different' } })).toMatchObject({
             status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ID_CONFLICT' },
         });
         expect(f.entered).toHaveLength(36);
@@ -455,11 +456,11 @@ it('deduplicates canonical key order using SHA-256 without reauthorizing or reex
     const digest = vi.spyOn(globalThis.crypto.subtle, 'digest');
     try {
         const { turn, snapshot } = await f.observe();
-        const request = { ...f.request(snapshot, 'canonical'), input: { note: 'same' } };
+        const request = { ...f.request(snapshot, 'canonical'), args: { note: 'same' } };
         const first = await turn.invoke(request);
         const reordered = Object.fromEntries(Object.entries(request).reverse()) as Invocation;
         expect(await turn.invoke(reordered)).toEqual(first);
-        expect(await turn.invoke({ ...request, input: { note: 'changed' } })).toMatchObject({
+        expect(await turn.invoke({ ...request, args: { note: 'changed' } })).toMatchObject({
             status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ID_CONFLICT' },
         });
         expect(f.entered).toEqual(['canonical']);
@@ -565,7 +566,7 @@ it('bounds live dedup records by actual identifier storage without evicting acce
         expect(f.interaction.inspect().receiptEntries).toBe(accepted.length);
         const original = f.request(snapshot, accepted[0]!);
         expect(await turn.invoke(original)).toMatchObject(completed);
-        expect(await turn.invoke({ ...original, input: { note: 'different' } })).toMatchObject({
+        expect(await turn.invoke({ ...original, args: { note: 'different' } })).toMatchObject({
             status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ID_CONFLICT' },
         });
         expect(f.entered.map(id => id.at(-1))).toEqual(['0', '1', '2', '3']);

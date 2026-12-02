@@ -2,7 +2,7 @@ export { AOTUIError, type ErrorCode, type Issue } from './errors.js';
 export { captureAppMetadata, type AppMetadata } from './app/app-metadata.js';
 export type { AppLaunchConfig } from './app/app-config.interface.js';
 export type { AppID, DesktopID } from './app/identity.js';
-export { ViewMultiplicity, isInstanceName, isRefId, isViewTypeName } from './snapshot/types.js';
+export { ViewMultiplicity, isInstanceName, isRefId, isToolName, isViewTypeName } from './snapshot/types.js';
 export type { JsonObject, JsonValue, RefScope, ToolDescriptor, ViewSnapshot } from './snapshot/types.js';
 export { canonicalJson, checkJsonLimits, checkWireJson, copyJson, copyWireJson, SnapshotDataError, utf8Size, type JsonCopyLimits } from './snapshot/json.js';
 export { compileToolParameters, compileValueSchema } from './tool/tool-parameters.js';
@@ -11,7 +11,7 @@ export { isToolResultData, type ToolError, type ToolResult } from './tool/tool-r
 export type { RefPath } from './tool/ref-path.js';
 export type { PublishResult } from './projection/coordinator.js';
 export type {
-    AdoptTurnResult, AppObservation, AppObserveResult, CancellationSignal, InspectRefMode, InspectRefResult, Invocation, InvokeResult,
+    AdoptTurnResult, AppObservation, AppObserveResult, AppSelection, CancellationSignal, InspectRefMode, InspectRefResult, Invocation, InvokeResult,
     ObserveResult, PreviewResult, PublicRefValue, ReadPublicRefsResult, Receipt, ReceiptAccess, ReceiptLocator,
-    RefConsumer, RefDescriptor, RefGrant, RefIdentity, Turn, TurnSelection, WaitOptions,
+    RefConsumer, RefDescriptor, RefGrant, RefIdentity, RefSlot, Turn, TurnSelection, ViewGrant, WaitOptions,
 } from './invocation/app-interaction-types.js';

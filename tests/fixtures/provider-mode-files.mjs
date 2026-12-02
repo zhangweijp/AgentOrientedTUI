@@ -6,7 +6,7 @@ import { getTurnObservations } from '@aotui/core/host';
 import { jsonSchema } from '@aotui/agent-driver-v2';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import { createRuntime } from '@aotui/runtime';
-import { projectDesktop, routeNativeInvocation } from '@aotui/runtime/adapters';
+import { projectDesktop, adoptPresentation } from '@aotui/runtime/adapters';
 import { appName, setupFiles } from './batch-ten-delivery.mjs';
 import { consoleBindings, fixtureProvider, installFixture, journal, modelCall, observeOne, watchUntil } from './batch-two-support.mjs';
 import { claudeTurn, foundTool, REGEX_SEARCH, wireBlocks } from './claude-tool-search.mjs';
@@ -128,7 +128,7 @@ export async function independentFiles(folder) {
     let turn;
     async function request(label, calls) {
         const preparing = desktop.beginTurn();
-        let projected;
+        let projected, binding;
         try {
             const sample = await observeOne(preparing, running);
             assert.equal(sample.status, 'observed', JSON.stringify(sample));
@@ -136,7 +136,8 @@ export async function independentFiles(folder) {
                 catalog: desktop.listApps().map(app => ({ app })),
                 capabilities: ['closeView', 'inspectRef'] });
             assert.equal(projected.status, 'ready');
-            const next = preparing.adopt(projected.selection);
+            const next = adoptPresentation(desktop, preparing, projected);
+            binding = next;
             assert.equal(next.status, 'adopted', JSON.stringify(next));
             assert.deepEqual(next.cleanupIssues, []);
             turn = preparing;
@@ -156,12 +157,12 @@ export async function independentFiles(folder) {
         const result = (await response.json()).choices[0].message;
         const receipts = [];
         for (const call of result.tool_calls ?? []) {
-            const routed = routeNativeInvocation(projected.tools, call.function.name, JSON.parse(call.function.arguments), call.id);
-            assert.equal(routed.status, 'ready', JSON.stringify(routed));
-            const receipt = await turn.invoke(routed.invocation);
+            const called = await binding.invokeNative(call.function.name, JSON.parse(call.function.arguments), call.id);
+            assert.equal(called.kind, 'invocation', JSON.stringify(called));
+            const receipt = called.result;
             assert.equal(receipt.status, 'completed', JSON.stringify(receipt));
             assert.equal(receipt.result.success, true, JSON.stringify(receipt));
-            assert.deepEqual(await running.readReceipt(call.id), receipt);
+            assert.deepEqual(await running.readReceipt(binding.deriveInvocationId(call.id)), receipt);
             receipts.push(receipt);
         }
         return { projected, receipts };
@@ -178,7 +179,7 @@ export async function independentFiles(folder) {
         const edits = await request('copy A to B', [modelCall('copy', edit, { view_id: b.id, text: from })]);
         assert.equal(edits.projected.tools.filter(tool => tool.name === edit).length, 1);
         assert.equal(edits.projected.views.filter(view => view.viewId === a.id || view.viewId === b.id).length, 2);
-        assert.deepEqual(turn.inspectRef(from, 'value'), { status: 'ready', value: 'Original A' });
+        assert.deepEqual(turn.inspectRef(from.slice(5), 'value'), { status: 'ready', value: 'Original A' });
         await request('finish', []);
         const disk = await readDisk(folder), writes = await journal(folder, 'writes');
         assert.deepEqual(disk, { A: 'Original A', B: 'Original A' });
@@ -204,8 +205,7 @@ export async function runtimeFiles(folder, provider, mode, task = 'lifecycle') {
     // and select the non-strict Provider mode explicitly for Console requests.
     const run = await localModel(provider, [sourceContext(source.name, async policy => restrictContext(await source.getContext(policy), mode))],
         { strict: mode !== 'console' });
-    const program = (id, code, useRefs = false) => modelCall(id, 'run_code',
-        { code, ...(useRefs ? {} : { imports: [] }), reset: false });
+    const program = (id, code, imports = []) => modelCall(id, 'run_code', { code, imports, reset: false });
     const statement = (operation, args) => 'await tools[' + JSON.stringify(actionName(operation)) + '](' + JSON.stringify(args) + ')';
     const action = (id, name, args) => mode === 'console' ? program(id, statement(name, args))
         : mode === 'dispatch' ? modelCall(id, entry, { operation: name, target: args.view_id ?? args.name, text: args.text ?? '' })
@@ -224,7 +224,7 @@ export async function runtimeFiles(folder, provider, mode, task = 'lifecycle') {
     try {
         const first = await run.step('workspace', [action('open-a', 'open_file', { name: 'A.txt' })]);
         if (mode === 'native' && !wireTools(first.body).some(tool => tool.name === 'run_code'))
-            assert.ok(userText(first.body).some(message => message.includes('Optional tool run_code is unavailable')));
+            assert.ok(userText(first.body).some(message => message.includes('MODEL_TOOL_SCHEMA_UNSUPPORTED') && message.includes('run_code')));
         const a = await page('A.txt');
         assert.ok(a);
         const one = await run.step('only A open', [action('open-b', 'open_file', { name: 'B.txt' })]);
@@ -234,7 +234,7 @@ export async function runtimeFiles(folder, provider, mode, task = 'lifecycle') {
         if (task === 'short') {
             const ref = '$ref.' + appName + '.' + a.id + '.content';
             const copy = mode === 'console' ? program('copy', 'await tools[' + JSON.stringify(edit) + ']({ view_id: ' +
-                JSON.stringify(b.id) + ', text: refs.' + appName + '.' + a.id + '.content });', true)
+                JSON.stringify(b.id) + ', text: refs.' + appName + '.' + a.id + '.content });', [ref.slice(5)])
                 : action('copy', 'edit', { view_id: b.id, text: ref });
             const request = await run.step('copy A to B', [copy]);
             assert.ok(viewText(request.body).some(body => body.includes('view_id="' + a.id + '"') &&
@@ -248,7 +248,7 @@ export async function runtimeFiles(folder, provider, mode, task = 'lifecycle') {
                 const ref = 'refs.' + appName + '.' + b.id + '.content';
                 await run.step('apply four edits to B', [program('loop-edits',
                     'let body = ' + ref + '; for (const suffix of ' + JSON.stringify(updates) + ') { body += suffix; await tools[' +
-                        JSON.stringify(edit) + ']({ view_id: ' + JSON.stringify(b.id) + ', text: body }); }', true)]);
+                        JSON.stringify(edit) + ']({ view_id: ' + JSON.stringify(b.id) + ', text: body }); }', [ref.slice(5)])]);
                 const attempted = run.results.get('loop-edits');
                 assert.equal(attempted?.outcomeStatus, 'failed');
                 assert.deepEqual(attempted.result.subcalls.map(call => [call.status, call.admitted, call.code]), [
@@ -259,7 +259,7 @@ export async function runtimeFiles(folder, provider, mode, task = 'lifecycle') {
                 for (const [index, suffix] of updates.slice(1).entries()) {
                     const id = 'append-after-resample-' + index;
                     await run.step(id, [program(id, 'await tools[' + JSON.stringify(edit) + ']({ view_id: ' +
-                        JSON.stringify(b.id) + ', text: ' + ref + ' + ' + JSON.stringify(suffix) + ' });', true)]);
+                        JSON.stringify(b.id) + ', text: ' + ref + ' + ' + JSON.stringify(suffix) + ' });', [ref.slice(5)])]);
                     assertWrite(run, id);
                 }
             } else {
@@ -348,7 +348,7 @@ export async function claudeBackgroundFiles(folder) {
     const desktop = await runtime.createDesktop();
     const authorizations = [];
     const { running } = await installFixture(desktop, appName, appName, moduleURL, folder, {
-        project: ({ source }) => ({ toolIds: Object.keys(source.tools),
+        project: ({ source }) => ({ views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
             refs: Object.values(source.refs).map(({ ownerViewId: viewId, id: refId }) => ({ viewId, refId })),
             closeViewIds: source.views.filter(view => view.canClose).map(view => view.id) }),
         authorize(invocation) { authorizations.push(invocation); return true; },

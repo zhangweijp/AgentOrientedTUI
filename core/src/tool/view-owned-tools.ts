@@ -3,7 +3,7 @@ import { mapExecutionFact, unknownOutcome } from '../invocation/invocation-outco
 import { checkJsonLimits, checkWireJson, copyJson, createJsonMeasurer, JsonCopyLimitError, SnapshotDataError } from '../snapshot/json.js';
 import { LOCAL_JSON_LIMITS } from '../snapshot/snapshot-support.js';
 import type { JsonObject, MinimalViewType, ToolDescriptor, ToolRoute, ViewToolReceiver } from '../snapshot/types.js';
-import { isInstanceName, isViewTypeName } from '../snapshot/types.js';
+import { isInstanceName, isToolName, isViewTypeName } from '../snapshot/types.js';
 import { compileToolParameters, type ToolParameterContract } from './tool-parameters.js';
 import type { ViewToolInvocationTerminal } from './invocation-terminal.js';
 
@@ -21,7 +21,7 @@ interface AppTypeToolDefinition {
 }
 type Ordinary = Readonly<{ name: string; contextual: boolean; tools: readonly AppTypeToolDefinition[]; onClose?: Close }>;
 export type AppViewTypeDefinition = Readonly<{ name: string; id?: string; staticText: string }> |
-    (Ordinary & (Readonly<{ multiplicity: 'single'; id?: string }> | Readonly<{ multiplicity: 'multiple' }>));
+    (Ordinary & (Readonly<{ multiplicity: 'single'; id?: string }> | Readonly<{ multiplicity: 'multiple'; idPrefix?: string }>));
 
 export interface ViewInstance {
     readonly viewId: string;
@@ -35,9 +35,9 @@ type Tool = Readonly<{
     execute: AppTypeToolDefinition['execute'];
     enabled?: Enabled;
 }>;
-type DeclaredType = Readonly<{ declaration: MinimalViewType; tools: ReadonlyMap<string, Tool>; alwaysEnabled: number; onClose?: Close }>;
-type Mounted = Readonly<{ owner: object; view: ViewInstance; naming: string }>;
-type ViewCandidate = Readonly<{ type: string; owner: object; idPrefix?: string; context?: JsonObject }>;
+type DeclaredType = Readonly<{ declaration: MinimalViewType; naming: string; tools: ReadonlyMap<string, Tool>; alwaysEnabled: number; onClose?: Close }>;
+type Mounted = Readonly<{ key: string | undefined; view: ViewInstance }>;
+type ViewCandidate = Readonly<{ type: string; key?: string; context?: JsonObject }>;
 interface MountPlan {
     readonly instances: readonly (ViewInstance & {
         readonly toolIds: readonly string[];
@@ -166,7 +166,7 @@ export function createViewOwnedTools(appId: string, appInstanceId: string) {
                 const types = new Map<string, DeclaredType>();
                 const reserved = new Set<string>();
                 for (const definition of dataArray(definitions, '$.viewTypes')) {
-                    ownDataRecord(definition, ['name', 'multiplicity', 'id', 'staticText', 'contextual', 'tools', 'onClose'], '$.viewTypes');
+                    ownDataRecord(definition, ['name', 'multiplicity', 'id', 'idPrefix', 'staticText', 'contextual', 'tools', 'onClose'], '$.viewTypes');
                     const { name: viewType } = definition;
                     if (!isViewTypeName(viewType)) fail('VIEW_INVALID', 'Expected a valid ViewType name');
                     if (types.has(viewType)) fail('VIEW_DUPLICATE', 'Duplicate ViewType ' + viewType);
@@ -174,20 +174,20 @@ export function createViewOwnedTools(appId: string, appInstanceId: string) {
                     const multiplicity = isStatic ? 'single' : (definition as Ordinary & { multiplicity: unknown }).multiplicity;
                     if (multiplicity !== 'single' && multiplicity !== 'multiple') fail('VIEW_INVALID', 'Invalid ViewType multiplicity');
                     ownDataRecord(definition, isStatic ? ['name', 'id', 'staticText'] : [
-                        'name', 'multiplicity', 'contextual', 'tools', 'onClose', ...(multiplicity === 'single' ? ['id'] : []),
+                        'name', 'multiplicity', 'contextual', 'tools', 'onClose', multiplicity === 'single' ? 'id' : 'idPrefix',
                     ], viewType);
-                    const id = 'id' in definition ? definition.id : viewType;
-                    if (!isInstanceName(id)) fail('VIEW_INVALID', 'Invalid fixed View ID');
+                    const naming = 'id' in definition ? definition.id : 'idPrefix' in definition ? definition.idPrefix : viewType;
+                    if (!isInstanceName(naming)) fail('VIEW_INVALID', 'Invalid View ID or prefix');
                     if (multiplicity === 'single') {
-                        if (reserved.has(id)) fail('VIEW_DUPLICATE', 'Duplicate fixed View ID ' + id);
-                        reserved.add(id);
+                        if (reserved.has(naming)) fail('VIEW_DUPLICATE', 'Duplicate fixed View ID ' + naming);
+                        reserved.add(naming);
                     }
                     const tools = new Map<string, Tool>();
                     if ('staticText' in definition) {
                         if (typeof definition.staticText !== 'string') fail('VIEW_INVALID', 'Expected static text');
-                        const declaration = { name: viewType, id, staticText: definition.staticText };
+                        const declaration = { name: viewType, id: naming, staticText: definition.staticText };
                         allocation(declaration);
-                        types.set(viewType, { declaration: Object.freeze(declaration), tools, alwaysEnabled: 0 });
+                        types.set(viewType, { declaration: Object.freeze(declaration), naming, tools, alwaysEnabled: 0 });
                         continue;
                     }
                     const { contextual, onClose } = definition;
@@ -197,12 +197,12 @@ export function createViewOwnedTools(appId: string, appInstanceId: string) {
                         if (typeof onClose?.execute !== 'function' || (Object.hasOwn(onClose, 'enabled') && typeof onClose.enabled !== 'function'))
                             fail('TOOL_BINDING_INVALID', 'Invalid fixed close behavior');
                     }
-                    allocation({ name: viewType, id, multiplicity, contextual, hasClose: onClose !== undefined, tools: [] });
+                    allocation({ name: viewType, naming, multiplicity, contextual, hasClose: onClose !== undefined, tools: [] });
                     let alwaysEnabled = 0;
                     for (const tool of dataArray(definition.tools, viewType + '.tools')) {
                         ownDataRecord(tool, ['name', 'description', 'inputSchema', 'execute', 'enabled'], viewType + '.tools');
                         const { name, description, execute, enabled } = tool;
-                        if (!nonEmpty(name) || !nonEmpty(description) || typeof execute !== 'function' ||
+                        if (!isToolName(name) || !nonEmpty(description) || typeof execute !== 'function' ||
                             (Object.hasOwn(tool, 'enabled') && typeof enabled !== 'function'))
                             fail('TOOL_INVALID', 'Expected Tool name, description and fixed behavior');
                         if (tools.has(name)) fail('TOOL_DUPLICATE', 'Duplicate Tool ' + viewType + '.' + name);
@@ -229,8 +229,8 @@ export function createViewOwnedTools(appId: string, appInstanceId: string) {
                         Object.freeze({ name, description, inputSchema })));
                     const wire = { name: viewType, contextual, hasClose: onClose !== undefined, tools: wireTools };
                     const declaration: MinimalViewType = Object.freeze(multiplicity === 'single'
-                        ? { ...wire, multiplicity, id } : { ...wire, multiplicity });
-                    types.set(viewType, { declaration, tools, alwaysEnabled, ...(onClose ? { onClose: Object.freeze({ ...onClose }) } : {}) });
+                        ? { ...wire, multiplicity, id: naming } : { ...wire, multiplicity });
+                    types.set(viewType, { declaration, naming, tools, alwaysEnabled, ...(onClose ? { onClose: Object.freeze({ ...onClose }) } : {}) });
                 }
                 assertActive();
                 declarations = Object.freeze([...types.values()].map(type => type.declaration));
@@ -249,8 +249,13 @@ export function createViewOwnedTools(appId: string, appInstanceId: string) {
             if (!types) fail('VIEW_INVALID', 'Supply ViewType declarations before the first Frame');
             const previous = mounted;
             const next = new Map<string, Mounted>();
-            const previousByOwner = new Map([...previous.values()].map(entry => [entry.owner, entry]));
-            const owners = new Set<object>();
+            const previousByType = new Map<string, Map<string | undefined, ViewInstance>>();
+            for (const { key, view } of previous.values()) {
+                let entries = previousByType.get(view.viewType);
+                if (!entries) previousByType.set(view.viewType, entries = new Map());
+                entries.set(key, view);
+            }
+            const keysByType = new Map<string, Set<string | undefined>>();
             const tools = new Map<string, ToolDescriptor>();
             const reserve = (count: number, path: string) => {
                 try { reserveNodes(count, path); }
@@ -262,29 +267,25 @@ export function createViewOwnedTools(appId: string, appInstanceId: string) {
             };
             let nextMountSequence = mountSequence;
             const candidates = views.map((candidate, index) => {
-                const { owner, type, context } = candidate;
+                const { key, type, context } = candidate;
                 const path = '$.views[' + index + ']';
-                if (!owner || typeof owner !== 'object') fail('VIEW_INVALID', 'View requires a stable owner');
-                if (owners.has(owner)) fail('VIEW_DUPLICATE', 'Duplicate View owner for ' + type);
-                owners.add(owner);
                 const definition = types.get(type);
                 if (!definition) fail('VIEW_INVALID', 'Register ViewType ' + type + ' before opening it');
-                const { declaration } = definition;
+                const { declaration, naming } = definition;
                 const isStatic = 'staticText' in declaration;
                 const single = 'id' in declaration;
-                const fields = isStatic ? ['owner', 'type'] : [
-                    'owner', 'type', 'body', 'name', 'context', 'refs', ...(single ? [] : ['idPrefix']),
-                ];
-                if (Reflect.ownKeys(candidate).some(key => typeof key !== 'string' || !fields.includes(key)))
+                const fields = isStatic ? ['type'] : ['type', 'key', 'body', 'name', 'context', 'refs'];
+                if (Reflect.ownKeys(candidate).some(field => typeof field !== 'string' || !fields.includes(field)))
                     throw new SnapshotDataError('SNAPSHOT_INVALID', path, 'Unexpected instance field for ' + type);
+                if (key === '' || (!single && key === undefined))
+                    throw new SnapshotDataError('SNAPSHOT_INVALID', path + '.key', 'Expected a non-empty View key');
+                let claimed = keysByType.get(type);
+                if (!claimed) keysByType.set(type, claimed = new Set());
+                if (claimed.has(key)) fail('VIEW_DUPLICATE', 'Duplicate View key for ' + type);
+                claimed.add(key);
                 if ((!isStatic && declaration.contextual) !== Object.hasOwn(candidate, 'context'))
                     throw new SnapshotDataError('TOOL_BINDING_INVALID', path + '.context', 'Context must match the fixed ViewType declaration');
-                const naming = single ? declaration.id : candidate.idPrefix ?? type;
-                if (!isInstanceName(naming)) fail('VIEW_INVALID', 'Invalid View ID or prefix');
-                const continuous = previousByOwner.get(owner);
-                if (continuous && (continuous.view.viewType !== type || naming !== continuous.naming))
-                    fail('VIEW_INVALID', 'Use a new handle to change ViewType or prefix');
-                let view = continuous?.view;
+                let view = previousByType.get(type)?.get(key);
                 if (!view) {
                     do {
                         if (nextMountSequence === Number.MAX_SAFE_INTEGER) fail('VIEW_CAPACITY', 'View sequence exhausted');
@@ -294,7 +295,7 @@ export function createViewOwnedTools(appId: string, appInstanceId: string) {
                         viewType: type, viewInstanceId: 'm:' + nextMountSequence });
                 }
                 if (next.has(view.viewId)) fail('VIEW_DUPLICATE', 'Duplicate View ID ' + view.viewId);
-                next.set(view.viewId, { owner, view, naming });
+                next.set(view.viewId, { key, view });
                 const toolPath = path + '.toolIds';
                 reserve(1 + definition.alwaysEnabled, toolPath);
                 return { view, definition, context, path, toolPath };
@@ -335,8 +336,8 @@ export function createViewOwnedTools(appId: string, appInstanceId: string) {
         viewTypes: () => declarations,
         inspect: () => Object.freeze({ state: disposed ? 'disposed' as const : 'active' as const, views: mounted.size }),
         getView(id: string): ViewInstance | undefined { return mounted.get(id)?.view; },
-        readViewId(owner: object): string | undefined {
-            for (const entry of mounted.values()) if (entry.owner === owner) return entry.view.viewId;
+        readViewId(type: string, key?: string): string | undefined {
+            for (const entry of mounted.values()) if (entry.view.viewType === type && entry.key === key) return entry.view.viewId;
         },
         async closeView(viewType: string, receiver: ViewToolReceiver, suppliedContext?: JsonObject): Promise<ViewToolInvocationTerminal> {
             const definition = declared?.get(viewType);

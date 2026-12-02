@@ -15,8 +15,6 @@ ASCII_INSTANCE_ONLY = re.compile(r"^[A-Za-z0-9_]+$")
 ASCII_REF_ID = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 ASCII_DOT_PROP = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
 DECIMAL_INDEX = re.compile(r"^(0|[1-9][0-9]*)$")
-REF_LITERAL_ENCODE = re.compile(r"^\$+ref\.")
-REF_LITERAL_DECODE = re.compile(r"^\$\$+ref\.")
 
 
 def is_well_formed_scalar_sequence(s: str) -> bool:
@@ -75,21 +73,17 @@ def scan_rfc8259_string(text: str, start_quote: int) -> tuple[str, int] | None:
 
 
 def parse_ref_address(address: str) -> dict | None:
-    """Pure ABNF grammar parser for AOTUI `$ref.` addresses (zero JS/Acorn dependency)."""
+    """Pure ABNF grammar parser for bare AOTUI Ref addresses."""
     if not isinstance(address, str) or not is_well_formed_scalar_sequence(address):
         return None
     if len(address.encode("utf-8")) > MAX_REF_ADDRESS_BYTES:
         return None
-    if not address.startswith("$ref."):
-        return None
-
     # Parse app-id . view-id . ref-id
-    rest = address[5:]
-    d1 = rest.find(".")
+    d1 = address.find(".")
     if d1 <= 0:
         return None
-    app_id = rest[:d1]
-    rest2 = rest[d1 + 1 :]
+    app_id = address[:d1]
+    rest2 = address[d1 + 1 :]
     d2 = rest2.find(".")
     if d2 <= 0:
         return None
@@ -197,14 +191,6 @@ def format_ref_path(path: list[str | int]) -> str:
     return "".join(parts)
 
 
-def encode_ref_literal(value: str) -> str:
-    return "$" + value if REF_LITERAL_ENCODE.match(value) else value
-
-
-def decode_ref_literal(value: str) -> str:
-    return value[1:] if value.startswith("$$") and REF_LITERAL_DECODE.match(value) else value
-
-
 def format_slot_path(param: str, index: int | None = None) -> str:
     key = f".{param}" if ASCII_DOT_PROP.fullmatch(param) else f"[{canonical_json_string(param)}]"
     suffix = "" if index is None else f"[{index}]"
@@ -265,8 +251,8 @@ def check_simple_schema(value, schema: dict | None, path: str) -> str | None:
 
 def evaluate_slot_case(fixture: dict, case: dict) -> dict:
     """Independent Python evaluator of AOTUI slot dispatch, nominal refParam, scope, and path rules."""
-    raw_input = case["input"]
-    if "view_id" in raw_input:
+    args = case["args"]
+    if "view_id" in args:
         return {"status": "rejected", "code": "TOOL_INVALID_ARGS", "path": "$.view_id"}
 
     refs_by_key = {(r["viewId"], r["viewInstanceId"], r["id"]): r for r in fixture["refs"]}
@@ -274,18 +260,11 @@ def evaluate_slot_case(fixture: dict, case: dict) -> dict:
     recv_inst = case["receiverViewInstanceId"]
     schema = {"additionalProperties": False, **case["schema"]}
     props = schema.get("properties", {})
-    addl = schema.get("additionalProperties") if isinstance(schema.get("additionalProperties"), dict) else None
-
     used_slots: list[str] = []
+    ref_sources: list[dict] = []
 
-    def resolve_one(val, param: str, index: int | None, slot_schema: dict | None):
+    def resolve_one(val, param: str, index: int | None, expected_kind: str | None):
         slot_path = format_slot_path(param, index)
-        expected_kind = slot_schema.get("x-aotui-ref-kind") if isinstance(slot_schema, dict) else None
-        if not isinstance(val, str) or not val.startswith("$ref."):
-            if expected_kind is not None:
-                return None, {"status": "rejected", "code": "REF_TYPE_MISMATCH", "path": slot_path}
-            return (decode_ref_literal(val) if isinstance(val, str) else val), None
-
         parsed = parse_ref_address(val)
         if parsed is None:
             return None, {"status": "rejected", "code": "TOOL_INVALID_ARGS", "path": slot_path}
@@ -297,7 +276,7 @@ def evaluate_slot_case(fixture: dict, case: dict) -> dict:
             return None, {"status": "rejected", "code": "REF_NOT_VISIBLE", "path": slot_path}
         ref_desc = refs_by_key.get((parsed["viewId"], owner["viewInstanceId"], parsed["refId"]))
         if ref_desc is None:
-            return None, {"status": "rejected", "code": "REF_NOT_FOUND", "path": slot_path}
+            return None, {"status": "rejected", "code": "REF_NOT_VISIBLE", "path": slot_path}
 
         scope = ref_desc["scope"]
         allowed = scope == "public" or scope == "protected" or (scope == "private" and owner["viewInstanceId"] == recv_inst)
@@ -323,44 +302,71 @@ def evaluate_slot_case(fixture: dict, case: dict) -> dict:
                 cur = cur[seg]
 
         used_slots.append(slot_path)
+        ref_sources.append({"param": param, **({} if index is None else {"index": index}), "address": val})
         return cur, None
 
-    effective = {}
-    for param, value in raw_input.items():
-        p_schema = props[param] if param in props else addl
-        if (
-            isinstance(value, str)
-            and value.startswith("$ref.")
-            and isinstance(p_schema, dict)
-            and p_schema.get("type") == "array"
-            and isinstance(p_schema.get("items"), dict)
-            and "x-aotui-ref-kind" in p_schema["items"]
-        ):
-            return {"status": "rejected", "code": "TOOL_INVALID_ARGS", "path": format_slot_path(param)}
+    def item_kind(declaration):
+        items = declaration.get("items")
+        return items.get("x-aotui-ref-kind") if isinstance(items, dict) else None
 
-        if not isinstance(value, list) or (isinstance(p_schema, dict) and "x-aotui-ref-kind" in p_schema):
-            resolved, err = resolve_one(value, param, None, p_schema)
+    invalid_slot = lambda param, index: {"status": "rejected", "code": "TOOL_INVALID_ARGS",
+                                         "path": format_slot_path(param, index)}
+    slots = case.get("refSlots", [])
+    for slot in slots:
+        if "index" in slot and (type(slot["index"]) is not int or not 0 <= slot["index"] <= MAX_SAFE_INTEGER):
+            return invalid_slot(slot["param"], slot["index"])
+    canonical = sorted(slots, key=lambda slot: (slot["param"].encode("utf-16-be", errors="surrogatepass"), slot.get("index", -1)))
+    seen: dict[str, set] = {}
+    for slot in canonical:
+        param, index = slot["param"], slot.get("index")
+        indices = seen.setdefault(param, set())
+        if None in indices or index in indices:
+            return invalid_slot(param, index)
+        indices.add(index)
+
+    effective = dict(args)
+    for slot in canonical:
+        param, index = slot["param"], slot.get("index")
+        if param not in args:
+            return invalid_slot(param, index)
+        value = args[param]
+        declaration = props.get(param, {})
+        kind = declaration.get("x-aotui-ref-kind")
+        item = item_kind(declaration)
+        if index is None:
+            if item is not None:
+                return invalid_slot(param, index)
+            resolved, err = resolve_one(value, param, index, kind)
             if err:
                 return err
             effective[param] = resolved
         else:
-            prefix = p_schema.get("prefixItems") if isinstance(p_schema, dict) else None
-            items_s = p_schema.get("items") if isinstance(p_schema, dict) else None
-            arr_out = []
-            for idx, item in enumerate(value):
-                item_s = prefix[idx] if isinstance(prefix, list) and idx < len(prefix) else (items_s if isinstance(items_s, dict) else None)
-                resolved, err = resolve_one(item, param, idx, item_s)
-                if err:
-                    return err
-                arr_out.append(resolved)
-            effective[param] = arr_out
+            if kind is not None or not isinstance(value, list) or index >= len(value):
+                return invalid_slot(param, index)
+            resolved, err = resolve_one(value[index], param, index, item)
+            if err:
+                return err
+            if effective[param] is value:
+                effective[param] = list(value)
+            effective[param][index] = resolved
+
+    for param, declaration in props.items():
+        if param not in args:
+            continue
+        indices = seen.get(param, set())
+        if "x-aotui-ref-kind" in declaration and not indices:
+            return {"status": "rejected", "code": "REF_TYPE_MISMATCH", "path": format_slot_path(param)}
+        if item_kind(declaration) is not None and isinstance(args[param], list):
+            for index in range(len(args[param])):
+                if index not in indices:
+                    return {"status": "rejected", "code": "REF_TYPE_MISMATCH", "path": format_slot_path(param, index)}
 
     err_path = check_simple_schema(effective, schema, "$")
     if err_path is not None:
         from_ref = any(err_path == s or err_path.startswith(s + ".") or err_path.startswith(s + "[") for s in used_slots)
         return {"status": "rejected", "code": "REF_VALUE_UNSUPPORTED" if from_ref else "TOOL_INVALID_ARGS", "path": err_path}
 
-    return {"status": "prepared", "effectiveArgs": effective}
+    return {"status": "prepared", "effectiveArgs": effective, "refSources": ref_sources}
 
 
 def main():
@@ -373,7 +379,7 @@ def main():
         assert actual == v["expected"], f"Python parse_ref_address failed on {v['name']}: got {actual!r}, expected {v['expected']!r}"
 
     root_address_sizes = ((4095, True), (4096, True), (4097, False))
-    prefix = "$ref.files.File."
+    prefix = "files.File."
     for size, accepted in root_address_sizes:
         ref_id = "r" * (size - len(prefix))
         address = prefix + ref_id
@@ -386,17 +392,12 @@ def main():
         assert actual == v["expected"], f"Python format_ref_path failed on {v['name']}: got {actual!r}, expected {v['expected']!r}"
         if "roundTripRoot" in v:
             r = v["roundTripRoot"]
-            full = f"$ref.{r['appId']}.{r['viewId']}.{r['refId']}{actual}"
+            full = f"{r['appId']}.{r['viewId']}.{r['refId']}{actual}"
             parsed = parse_ref_address(full)
             assert parsed == {**r, "path": v["path"]}, f"Python round-trip failed on {v['name']}"
             assert format_ref_path(parsed["path"]) == actual, f"Python idempotency failed on {v['name']}"
 
     assert format_ref_path(["\u00e9"]) != format_ref_path(["e\u0301"])
-
-    for v in suite["literalEscaping"]:
-        assert encode_ref_literal(v["rawLiteral"]) == v["encoded"], f"Python encode_ref_literal failed on {v['name']}"
-        assert decode_ref_literal(encode_ref_literal(v["rawLiteral"])) == v["rawLiteral"]
-        assert decode_ref_literal(v["decodeInput"]) == v["decoded"], f"Python decode_ref_literal failed on {v['name']}"
 
     fx = suite["slotResolution"]["fixture"]
     for c in suite["slotResolution"]["cases"]:
@@ -417,7 +418,6 @@ def main():
         "counts": {
             "parseRefAddress": len(suite["parseRefAddress"]) + len(root_address_sizes),
             "formatRefPath": len(suite["formatRefPath"]),
-            "literalEscaping": len(suite["literalEscaping"]),
             "slotResolution": len(suite["slotResolution"]["cases"]),
         },
         "status": "ALL_PASSED",

@@ -1,4 +1,3 @@
-import { realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -30,7 +29,6 @@ describe('Batch 1 refParam business contract and adapter projections', () => {
             await mkdir(join(folder, 'node_modules', '@aotui'), { recursive: true });
             await symlink(resolve(root, 'node_modules/@aotui/core'), join(folder, 'node_modules/@aotui/core'));
             await symlink(resolve(root, 'node_modules/@aotui/sdk'), join(folder, 'node_modules/@aotui/sdk'));
-            await symlink(realpathSync(resolve(root, 'sdk/node_modules/typebox')), join(folder, 'node_modules/typebox'));
 
             await writeFile(join(folder, 'package.json'), JSON.stringify({
                 name: 'work-board-fixture',
@@ -41,16 +39,14 @@ describe('Batch 1 refParam business contract and adapter projections', () => {
                 main: './entry.mjs',
             }));
             const entryPath = join(folder, 'entry.mjs');
-            await writeFile(entryPath, `import Type from 'typebox';
-import { writeFile } from 'node:fs/promises';
+            await writeFile(entryPath, `import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { createApp, createView, defineViewType, refParam } from '@aotui/sdk';
+import { createApp, defineViewType, refParam } from '@aotui/sdk';
 
-export const WorkItemSchema = Type.Object({
-    id: Type.String(),
-    title: Type.String(),
-    priority: Type.Integer(),
-}, { additionalProperties: false });
+export const WorkItemSchema = {
+    type: 'object', properties: { id: { type: 'string' }, title: { type: 'string' }, priority: { type: 'integer' } },
+    required: ['id', 'priority', 'title'], additionalProperties: false,
+};
 let arbitraryCalls = 0;
 let refCalls = 0;
 let writes = 0;
@@ -58,14 +54,13 @@ let choiceCalls = 0;
 
 export const BoardType = defineViewType()({
     name: 'Board',
-    multiplicity: 'multiple',
+    multiplicity: 'multiple', idPrefix: 'board',
     tools: {
         assign: {
             description: 'Assign the selected WorkItem.',
-            inputSchema: Type.Object({
-                item: refParam('WorkItem', WorkItemSchema),
-                note: Type.Optional(Type.String()),
-            }, { additionalProperties: false }),
+            inputSchema: { type: 'object', properties: {
+                item: refParam('WorkItem', WorkItemSchema), note: { type: 'string' },
+            }, required: ['item'], additionalProperties: false },
             execute({ input }) {
                 return {
                     success: true,
@@ -80,11 +75,10 @@ export const BoardType = defineViewType()({
         },
         round_trip: {
             description: 'Report the actual JSON values received by this handler.',
-            inputSchema: Type.Object({
-                body: Type.Unknown(),
-                values: Type.Array(Type.Unknown()),
-                nested: Type.Object({ payload: Type.Unknown() }, { additionalProperties: false }),
-            }),
+            inputSchema: { type: 'object', properties: {
+                body: {}, values: { type: 'array', items: {} },
+                nested: { type: 'object', properties: { payload: {} }, required: ['payload'], additionalProperties: false },
+            }, required: ['body', 'values', 'nested'] },
             execute({ input }) {
                 return { success: true, data: { received: input,
                     type: input.body === null ? 'null' : Array.isArray(input.body) ? 'array' : typeof input.body,
@@ -130,19 +124,18 @@ export default createApp({
     initialize(app) {
         app.defineViewTypes([BoardType]);
         const { publish: publishAuthorFrame, readViewId } = app;
-        const board = (() => { const handle = createView(BoardType, { idPrefix: 'board' }); const displayName = 'Work board'; return { handle, frame: () => handle.frame(({ ref }) => {
+        publishAuthorFrame(() => [BoardType.frame(({ ref }) => {
                     ref('work_item', ${JSON.stringify(workItem)}, {
                         scope: 'public',
                         refType: 'WorkItem',
                         schema: WorkItemSchema,
                     });
-                    ref('fast', 'fast', { scope: 'public', schema: Type.String() });
-                    ref('turbo', 'turbo', { scope: 'public', schema: Type.String() });
-                    ref('wrong_value', 'text', { scope: 'protected', refType: 'WorkItem', schema: Type.String() });
-                    return { name: displayName, body: 'Work item ready for selection.', context: { path: ${JSON.stringify(folder)} } };
-                }) }; })();
-        publishAuthorFrame(() => ([board]).map(page => page.frame()));
-        if (readViewId(board.handle) !== 'board_1') throw new Error('Plain author did not receive the committed View ID');
+                    ref('fast', 'fast', { scope: 'public', schema: { type: 'string' } });
+                    ref('turbo', 'turbo', { scope: 'public', schema: { type: 'string' } });
+                    ref('wrong_value', 'text', { scope: 'protected', refType: 'WorkItem', schema: { type: 'string' } });
+                    return { key: 'work', name: 'Work board', body: 'Work item ready for selection.', context: { path: ${JSON.stringify(folder)} } };
+                })]);
+        if (readViewId(BoardType, 'work') !== 'board_1') throw new Error('Plain author did not receive the committed View ID');
     },
 });
 `);
@@ -199,9 +192,9 @@ export default createApp({
                 typeof message.content === 'string' && message.content.startsWith('## Console bindings for this request'));
             expect(bindings).toHaveLength(1);
             const declaration = bindings[0]!.content;
-            expect(declaration).toContain('readonly item: string');
-            expect(declaration).toContain('"item" require a published "WorkItem" address.');
-            expect(declaration).toContain('readonly body: JsonValue');
+            expect(declaration).toContain('readonly item: RefArgument');
+            expect(declaration).toContain('"item" require ref(address) from a published "WorkItem".');
+            expect(declaration).toContain('readonly body: BusinessArgument');
             expect(declaration).toContain('work_item');
 
             const rejectedNative = await current.executeTool!(appId + '-Board-assign', {
@@ -241,6 +234,7 @@ export default createApp({
             }
 
             const consoleResult = await current.executeTool!('run_code', {
+                imports: [appId + '.board_1.work_item'],
                 code: `
 let literalError, inlineError;
 try {
@@ -253,7 +247,7 @@ try {
 } catch (error) {
     inlineError = error?.code ?? String(error);
 }
-const ok = await tools[${JSON.stringify(appId + '-Board-assign')}]({ view_id: 'board_1', item: ${JSON.stringify('$ref.' + appId + '.board_1.work_item')}, note: 'via-console' });
+const ok = await tools[${JSON.stringify(appId + '-Board-assign')}]({ view_id: 'board_1', item: ref(${JSON.stringify(appId + '.board_1.work_item')}), note: 'via-console' });
 const roundTrips = [];
 for (const body of ${JSON.stringify(values)}) {
     roundTrips.push(await tools[${JSON.stringify(toolName)}]({ view_id: 'board_1', body, values: [body, null], nested: { payload: body } }));
@@ -298,9 +292,9 @@ console.log(JSON.stringify({ literalError, inlineError, ok, roundTrips }));
             } });
             const consoleChoice = await current.executeTool!('run_code', { code: `
 let rejected;
-try { await tools[${JSON.stringify(choiceName)}](${JSON.stringify(choiceInput(turbo))}); }
+try { await tools[${JSON.stringify(choiceName)}]({ view_id: 'board_1', choices: [ref(${JSON.stringify(turbo.slice(5))})] }); }
 catch (error) { rejected = { code: error.code, message: error.message }; }
-const ok = await tools[${JSON.stringify(choiceName)}](${JSON.stringify({ ...choiceInput(fast), literal_const: spellings[0], tuple: spellings.slice(0, 3), escaped: spellings, nested: { literal: '$ref.x' } })});
+const ok = await tools[${JSON.stringify(choiceName)}]({ ...${JSON.stringify({ view_id: 'board_1', literal_const: originals[0], tuple: originals.slice(0, 3), escaped: originals, nested: { literal: '$ref.x' } })}, choices: [ref(${JSON.stringify(fast.slice(5))})] });
 console.log(JSON.stringify({ rejected, ok }));
 ` }, 'choice-console');
             expect(consoleChoice).toMatchObject({ outcomeStatus: 'succeeded' });
@@ -314,7 +308,7 @@ console.log(JSON.stringify({ rejected, ok }));
             expect(writeSchema.jsonSchema.properties.value).toMatchObject({ anyOf: [
                 { enum: spellings }, { type: 'string', description: expect.stringContaining('$ref.') },
             ] });
-            expect(declaration).toContain(JSON.stringify(spellings[1]));
+            expect(declaration).toContain(JSON.stringify(originals[1]));
             const rejectedText = await current.executeTool!(writeTool, { view_id: 'board_1', value: 'turbo' }, 'native-bad-text');
             expect(rejectedText).toMatchObject({ outcomeStatus: 'rejected', error: { code: 'TOOL_INVALID_ARGS' } });
             for (const [index, value] of spellings.entries()) {
@@ -322,7 +316,7 @@ console.log(JSON.stringify({ rejected, ok }));
                     .toMatchObject({ outcomeStatus: 'succeeded' });
             }
             const writeFromConsole = await current.executeTool!('run_code', { code: `
-for (const value of ${JSON.stringify(spellings)}) {
+for (const value of ${JSON.stringify(originals)}) {
     await tools[${JSON.stringify(writeTool)}]({ view_id: 'board_1', value });
 }
 ` }, 'console-edit');
@@ -349,11 +343,11 @@ for (const value of ${JSON.stringify(spellings)}) {
                 expect(refused, JSON.stringify({ id, refused })).toMatchObject({ outcomeStatus: 'rejected', error: { code } });
             }
             const denied = await current.executeTool!('run_code', { code:
-                'const codes = []; for (const item of ' + JSON.stringify(refusals.map(entry => entry[1])) + ') {'
-                + 'try { await tools[' + JSON.stringify(assign) + ']({ view_id: "board_1", item }); }'
-                + 'catch (error) { codes.push(error.code); }} console.log(JSON.stringify(codes));' }, 'ref-checks');
+                'const codes = []; for (const item of ' + JSON.stringify(refusals.map(entry => entry[1].slice(5))) + ') {'
+                + 'try { await tools[' + JSON.stringify(assign) + ']({ view_id: "board_1", item: ref(item) }); }'
+                + 'catch (error) { codes.push(error.code ?? error.message); }} console.log(JSON.stringify(codes));' }, 'ref-checks');
             expect(denied).toMatchObject({ outcomeStatus: 'succeeded' });
-            expect(JSON.parse(String((denied!.result as { output: string[] }).output[0]))).toEqual(refusals.map(entry => entry[2]));
+            expect(JSON.parse(String((denied!.result as { output: string[] }).output[0]))).toEqual(['Supply a bare Ref address.', 'REF_TYPE_MISMATCH', 'REF_NOT_VISIBLE']);
             expect(await current.executeTool!(assign, { view_id: 'board_1', item: '$ref.' + appId + '.board_1.work_item' }, 'after-ref-checks'))
                 .toMatchObject({ outcomeStatus: 'succeeded', result: { calls: 1, received: workItem } });
         } finally {
@@ -376,31 +370,29 @@ it('keeps Editor.save declaration stable through real mounts and Ref changes and
         for (const name of ['core', 'sdk']) await symlink(resolve(root, 'node_modules/@aotui', name), join(folder, 'node_modules/@aotui', name));
         const modulePath = join(folder, 'app.mjs');
         await writeFile(modulePath, `
-import { createApp, createView, defineViewType } from '@aotui/sdk';
+import { createApp, defineViewType } from '@aotui/sdk';
 const inputSchema = { type: 'object', properties: { choice: { type: 'string', enum: ['fast', 'accurate'] } }, required: ['choice'], additionalProperties: false };
 const Search = defineViewType({ name: 'Search', multiplicity: 'single', tools: {
     save: { description: 'Save the Search.', inputSchema, execute() { return { success: true }; } },
 } });
 export default createApp({ app_name: 'workspace', initialize(app) {
     let step = 0;
-    const Editor = defineViewType({ name: 'Editor', multiplicity: 'multiple', tools: {
+    const Editor = defineViewType({ name: 'Editor', multiplicity: 'multiple', idPrefix: 'editor', tools: {
         save: { description: 'Save the selected Editor.', inputSchema, execute() {
             step++; publish(); return { success: true, data: { step } };
         } },
     } });
     app.defineViewTypes([Editor, Search]);
-    const first = createView(Editor, { idPrefix: 'editor' });
-    const second = createView(Editor, { idPrefix: 'editor' });
-    const search = createView(Search);
+
     const commit = app.publish;
     function publish() {
-        const views = [first.frame(({ ref }) => {
+        const views = [Editor.frame(({ ref }) => {
             if (step > 0) ref('choice', step < 4 ? (step === 1 ? 'fast' : 'accurate') : 7,
                 { scope: step < 4 ? 'public' : step === 4 ? 'protected' : 'private', schema: { type: step < 4 ? 'string' : 'integer' } });
-            return { body: 'Editor step ' + step };
+            return { key: 'first', body: 'Editor step ' + step };
         })];
-        if (step >= 2 && step < 5) views.push(second.frame({ body: 'Second Editor' }));
-        if (step >= 3 && step < 5) views.push(search.frame({ body: 'Search' }));
+        if (step >= 2 && step < 5) views.push(Editor.frame({ key: 'second', body: 'Second Editor' }));
+        if (step >= 3 && step < 5) views.push(Search.frame({ body: 'Search' }));
         commit(() => views);
     }
     publish();
@@ -408,7 +400,7 @@ export default createApp({ app_name: 'workspace', initialize(app) {
 `);
         const badPath = join(folder, 'compiler-fault.mjs');
         await writeFile(badPath, `
-import { createApp, createView, defineViewType } from '@aotui/sdk';
+import { createApp, defineViewType } from '@aotui/sdk';
 const Invalid = defineViewType({ name: 'Draft', multiplicity: 'single', tools: {
     revise: { description: 'A Core-valid declaration outside the model profile.', inputSchema: {
         type: 'object', properties: { choice: { type: 'array', items: { type: 'string' }, anyOf: [{ const: ['fast'] }] } }, required: ['choice'],
@@ -416,8 +408,7 @@ const Invalid = defineViewType({ name: 'Draft', multiplicity: 'single', tools: {
 } });
 export default createApp({ app_name: 'compiler_fault', initialize(app) {
     app.defineViewTypes([Invalid]);
-    const draft = createView(Invalid);
-    app.publish(() => [draft.frame({ body: 'Healthy business data' })]);
+    app.publish(() => [Invalid.frame({ body: 'Healthy business data' })]);
 } });
 `);
         const desktop = await runtime.createDesktop();
@@ -498,7 +489,7 @@ it.each(['ordinary', 'all-filtered', 'receiver-closed'])('adopts one actual Work
         const sdk = pathToFileURL(resolve('sdk/dist/index.js')).href;
         const entry = join(folder, 'app.mjs');
         await writeFile(entry, `
-import {createApp,createView,defineViewType} from ${JSON.stringify(sdk)};
+import {createApp,defineViewType} from ${JSON.stringify(sdk)};
 const mode = ${JSON.stringify(mode)};
 const unsupported = {type:'object',properties:{choice:{type:'array',items:{type:'string'},anyOf:[{const:['fast']}]}},required:['choice']};
 const readInput = {type:'object',properties:{number:{type:'integer'}},required:['number']};
@@ -509,14 +500,13 @@ export default createApp({app_name:'narrow',initialize(app){
         advance:{description:'Advance the current page',inputSchema:mode==='all-filtered'?unsupported:empty,
             execute(){version++;show();return {success:true,data:{version}};}},
         read:{description:'Read from the captured page context',inputSchema:mode==='all-filtered'?unsupported:readInput,
-            enabled:context=>context.version===1,execute:({input,context})=>({success:true,data:{number:input.number,version:context.version}})},
+            enabled:({context})=>context.version===1,execute:({input,context})=>({success:true,data:{number:input.number,version:context.version}})},
         excluded:{description:'Incompatible model declaration',inputSchema:unsupported,
-            execute:()=>{throw Error('Must not dispatch an excluded Tool');}},
+            execute:({input})=>({success:true,data:{accepted:input.choice}})},
     },onClose:{execute:()=>({success:true,data:{closeCalled:true}})}});
     app.defineViewTypes([detail]);
-    const page=createView(detail);
     function show() {
-        const result=app.publish(()=>mode==='receiver-closed'&&version===2?[]:[page.frame(({ ref }) => {
+        const result=app.publish(()=>mode==='receiver-closed'&&version===2?[]:[detail.frame(({ ref }) => {
             ref('value',version,{
                 scope:version===1?'public':'private',refType:'Number',schema:{type:'integer'}
             });
@@ -547,7 +537,7 @@ export default createApp({app_name:'narrow',initialize(app){
             expect(sampled.views[0]?.body).toBe('version-1');
             expect(initial.isCurrent).toBe(true);
             expect(await initial.invoke({ kind: 'tool', appId: running.appId, invocationId: 'advance-external', toolId: advance.id,
-                input: mode === 'all-filtered' ? { choice: ['fast'] } : {} }))
+                args: mode === 'all-filtered' ? { choice: ['fast'] } : {} }))
                 .toMatchObject({ status: 'completed', admitted: true, result: { success: true, data: { version: 2 } } });
             expect(await running.preview()).toMatchObject({ status: 'previewed', views: mode === 'receiver-closed' ? [] : [{ body: 'version-2' }] });
         };
@@ -563,33 +553,38 @@ export default createApp({app_name:'narrow',initialize(app){
                 expect(text).toContain('version-1');
                 expect(text).not.toContain('version-2');
                 expect(text).toContain('MODEL_TOOL_SCHEMA_UNSUPPORTED');
-                const ref = '$ref.narrow.detail.value';
+                expect(text).toContain('Native Tool Calling');
+                const ref = 'narrow.detail.value';
                 expect(captured.inspectRef(ref, 'value')).toEqual({ status: 'ready', value: 1 });
-                for (const denied of sampled!.tools.filter(tool => !business.includes('narrow-Detail-' + tool.name))) {
-                    const name = 'narrow-Detail-' + denied.name;
-                    expect(business).not.toContain(name);
-                    expect(modelContext!.tools[name]).toBeUndefined();
-                    expect(await captured.invoke({ kind: 'tool', appId: running.appId, toolId: denied.id,
-                        invocationId: 'denied-' + denied.id, input: {} })).toMatchObject({
-                        status: 'rejected', admitted: false, issue: { code: 'TOOL_UNAVAILABLE' },
-                    });
+                const ptcOnly = 'narrow-Detail-excluded';
+                expect(modelContext!.tools[ptcOnly]).toBeUndefined();
+                expect(text).toContain(ptcOnly);
+                const byConsole = await modelContext!.executeTool!('run_code', {
+                    code: 'inspect((await tools["narrow-Detail-excluded"]({ choice: ["fast"] })).accepted);',
+                }, 'ptc-only');
+                if (mode === 'receiver-closed') {
+                    expect(byConsole).toMatchObject({ result: { subcalls: [{ status: 'rejected', code: 'VIEW_INSTANCE_REVOKED' }] } });
+                } else {
+                    expect(byConsole).toMatchObject({ outcomeStatus: 'succeeded', result: {
+                        subcalls: [{ toolName: ptcOnly, status: 'completed', admitted: true }],
+                    } });
                 }
                 const close = await captured.invoke({ kind: 'closeView', appId: running.appId, viewId: 'detail', invocationId: 'close-original' });
                 expect(close).toMatchObject(mode === 'receiver-closed'
                     ? { status: 'rejected', admitted: true, issue: { code: 'VIEW_INSTANCE_REVOKED' } }
                     : { status: 'completed', admitted: true, result: { success: true, data: { closeCalled: true } } });
                 if (mode === 'all-filtered') return;
-                const result = await modelContext!.executeTool!('narrow-Detail-read', { number: ref }, 'native-frozen');
+                const result = await modelContext!.executeTool!('narrow-Detail-read', { number: '$ref.' + ref }, 'native-frozen');
                 if (mode === 'receiver-closed') {
                     expect(result).toMatchObject({ error: { code: 'VIEW_INSTANCE_REVOKED' } });
                     return;
                 }
                 expect(result).toMatchObject({ outcomeStatus: 'succeeded', result: { number: 1, version: 1 } });
                 const console = await modelContext!.executeTool!('run_code', {
-                    code: 'inspect(typeof tools["narrow-Detail-excluded"]); inspect((await tools["narrow-Detail-read"]({ number: "$ref.narrow.detail.value" })).version);',
+                    code: 'inspect(typeof tools["narrow-Detail-excluded"]); inspect((await tools["narrow-Detail-read"]({ number: ref("narrow.detail.value") })).version);',
                 }, 'console-frozen');
                 expect(console, JSON.stringify(console)).toMatchObject({ outcomeStatus: 'succeeded',
-                    result: { output: ['undefined', '1'], scope: 'retained',
+                    result: { output: ['function', '1'], scope: 'retained',
                         subcalls: [{ toolName: 'narrow-Detail-read', status: 'completed', admitted: true }] } });
             });
             expect(begin).toHaveBeenCalledTimes(1);

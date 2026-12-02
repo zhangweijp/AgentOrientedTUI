@@ -1,5 +1,6 @@
 import { createRuntime, type AppExecutionBackend, type IDesktop, type Invocation, type RunningApp, type Turn } from '@aotui/runtime';
 import type { Receipt, ReceiptAccess } from '@aotui/core';
+import { adoptPresentation, projectDesktop, type BoundPresentation, type StandardInvocationResult } from '@aotui/runtime/adapters';
 
 export function register(desktop: IDesktop, modulePath: string): void {
     desktop.registerApp({ installationId: 'files', name: 'files', modulePath, config: { folder: 'example' } });
@@ -11,7 +12,7 @@ export function register(desktop: IDesktop, modulePath: string): void {
 }
 
 export async function invoke(app: RunningApp, turn: Turn, toolId: string): Promise<ReceiptAccess> {
-    const request: Invocation = { kind: 'tool', appId: app.appId, invocationId: 'edit-1', toolId, input: {} };
+    const request: Invocation = { kind: 'tool', appId: app.appId, invocationId: 'edit-1', toolId, args: {} };
     const outcome = await turn.invoke(request, { timeoutMs: 100 });
     if (outcome.status === 'completed') {
         const receipt: Receipt = outcome;
@@ -28,4 +29,16 @@ export async function invoke(app: RunningApp, turn: Turn, toolId: string): Promi
 
 export function configured(backend: AppExecutionBackend) {
     return createRuntime({ executionBackends: { sample: backend } });
+}
+
+export function standard(desktop: IDesktop, turn: Turn<RunningApp>, app: RunningApp): BoundPresentation {
+    const candidate = projectDesktop({ turn, apps: [{ ...app, nativeViews: [], ptcViews: [] }], capabilities: ['open', 'close'],
+        catalog: desktop.listApps().map(entry => ({ app: entry })), excludedTools: [] });
+    const result = adoptPresentation(desktop, turn, candidate, { allowApp: entry => entry.status === 'running' });
+    if (result.status === 'rejected') throw Error(result.issue.message);
+    return result;
+}
+
+export function native(bound: BoundPresentation): Promise<StandardInvocationResult> {
+    return bound.invokeNative('system-close_app', { app_id: 'files' }, 'call_0', { timeoutMs: 3 });
 }

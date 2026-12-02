@@ -1,12 +1,11 @@
-import Type from 'typebox';
 import {
-    createApp, createView, defineViewType,
+    createApp, defineViewType,
     type AppAuthorContext, type AppID, type AppLaunchConfig, type AppLifecycleCallbacks,
     type CreateAppConfig, type DesktopID, type FrameRef, type Issue, type JsonSchemaObject, type PublishResult,
-    type StandardJSONSchemaV1, type ToolError, type ToolResult, type TUIAppFactory, type ViewHandle,
+    type StandardJSONSchemaV1, type ToolError, type ToolResult, type TUIAppFactory,
 } from '@aotui/sdk';
 import type { Issue as CoreIssue, JsonObject, ToolError as CoreToolError, ToolResult as CoreToolResult } from '@aotui/core';
-import type { AppLifecycleCallbacks as CoreLifecycle, TUIAppFactory as CoreFactory } from '@aotui/core/producer';
+import type { TUIAppFactory as CoreFactory } from '@aotui/core/producer';
 // @ts-expect-error Core's structural cancellation and raw producer contracts aren't SDK author exports.
 import type { RuntimeContext } from '@aotui/sdk';
 // @ts-expect-error Placement is derived from staticText.
@@ -21,8 +20,10 @@ import type { ContextualViewType } from '@aotui/sdk';
 import type { PlainViewType } from '@aotui/sdk';
 // @ts-expect-error ViewType needs no public subtype or metadata helper.
 import type { ContextToolMetadata } from '@aotui/sdk';
-// @ts-expect-error ViewHandle already expresses the identity.
-import type { ViewHandleIdentity } from '@aotui/sdk';
+// @ts-expect-error The ViewType and key identify a page.
+import type { ViewHandle } from '@aotui/sdk';
+// @ts-expect-error Frames come from the ViewType.
+import { createView } from '@aotui/sdk';
 // @ts-expect-error Register through the frame callback's ref function.
 import { ref } from '@aotui/sdk';
 // @ts-expect-error The scoped function also registers array values.
@@ -48,10 +49,7 @@ type PublicChecks = [
     Assert<Equal<Issue, CoreIssue>>,
     Assert<Equal<AppLaunchConfig, JsonObject>>,
     Assert<Equal<AppAuthorContext['launchConfig'], AppLaunchConfig | undefined>>,
-    Assert<Equal<AppLifecycleCallbacks, CoreLifecycle>>,
     Assert<Equal<AppAuthorContext['signal'], AbortSignal>>,
-    Assert<Equal<Parameters<AppAuthorContext['readViewId']>, [handle: ViewHandle]>>,
-    Assert<Equal<Parameters<Extract<PublishResult, { ok: true }>['viewId']>, [handle: ViewHandle]>>,
 ];
 void (null as unknown as PublicChecks);
 
@@ -68,18 +66,17 @@ const config: CreateAppConfig = {
         const launch: AppLaunchConfig | undefined = context.launchConfig;
         const request = new Request('https://example.invalid/', { signal: context.signal });
         context.signal.throwIfAborted();
-        const note = createView(Note);
         context.defineViewTypes([Note]);
-        const result: PublishResult = context.publish(() => [note.frame({ body: 'Note' })]);
-        if (result.ok) result.viewId(note);
+        const result: PublishResult = context.publish(() => [Note.frame({ body: 'Note' })]);
+        if (result.ok) result.viewId(Note);
         else void result.issue.code;
         const registered: void = context.registerLifecycle(cleanup);
         // @ts-expect-error No author-controlled lifecycle starter.
         context.registerCleanup(cleanup);
-        context.readViewId(note);
+        context.readViewId(Note);
         // @ts-expect-error Preparation takes complete frames.
-        context.publish(() => [note]);
-        // @ts-expect-error The author handle is required for a routing ID.
+        context.publish(() => [Note]);
+        // @ts-expect-error The registered ViewType is required for a routing ID.
         context.readViewId('Note');
         // @ts-expect-error Projection limit settings are not an author input.
         context.projectionLimits;
@@ -92,13 +89,15 @@ const config: CreateAppConfig = {
 };
 export const factory: TUIAppFactory = createApp(config);
 const managed: CoreFactory = factory;
-const lifecycleProtocol: 'app-lifecycle-v4' = factory.appLifecycleSupport;
-const authoringProtocol: 'view-type-tools-v11' = factory.toolAuthoringProtocol;
-void [managed, lifecycleProtocol, authoringProtocol];
+const receive = factory.connect(packet => { const json: JsonObject = packet; void json; });
+receive({ type: 'hello', protocol: 'aotui-app', major: 5 });
+// @ts-expect-error The App module exports connect rather than a Runtime lifecycle injection.
+factory.initialize;
+void managed;
 
-const RecordSchema = Type.Object({ id: Type.String(), labels: Type.Array(Type.String()) });
+const RecordSchema = { type: 'object', properties: { id: { type: 'string' }, labels: { type: 'array', items: { type: 'string' } } }, required: ['id', 'labels'] } as const;
 const recordOptions = { scope: 'protected', refType: 'Record', schema: RecordSchema } as const;
-const recordsOptions = { scope: 'protected', itemType: 'Record', schema: Type.Array(RecordSchema) } as const;
+const recordsOptions = { scope: 'protected', itemType: 'Record', schema: { type: 'array', items: RecordSchema } as const } as const;
 const record = { id: 'file (draft).txt', labels: ['Ready'] } as const;
 const records = [record] as const;
 const tuple = [2, 'fixed'] as const;
@@ -110,12 +109,11 @@ export function checkFrameUnion(
     mixed: { body: string } | { body: string; refs: string[] },
     valid: { body: string } | ((scope: { readonly ref: FrameRef }) => { body: string }),
 ): void {
-    const note = createView(Note);
-    note.frame(valid);
+    Note.frame(valid);
     // @ts-expect-error Every possible direct frame must use the supported fields.
-    note.frame(mixed);
+    Note.frame(mixed);
     // @ts-expect-error Every possible callback result must use the supported fields.
-    note.frame(() => mixed);
+    Note.frame(() => mixed);
 }
 
 export function checkRefSourceTypes(ref: FrameRef, unknownValue: unknown, mixed: string | readonly number[]): string {
@@ -123,7 +121,7 @@ export function checkRefSourceTypes(ref: FrameRef, unknownValue: unknown, mixed:
     const list = ref('records', records, recordsOptions);
     const plain = ref('plain', tuple, { scope: 'private', schema: plainTuple });
     const standard = ref('standard', tuple, { scope: 'public', schema: standardTuple });
-    const typeBoxTuple = ref('tuple', tuple, { scope: 'private', schema: Type.Tuple([Type.Number(), Type.Literal('fixed')]) });
+    const fixedTuple = ref('tuple', tuple, { scope: 'private', schema: { type: 'array', prefixItems: [{ type: 'number' }, { type: 'string', const: 'fixed' }], items: false, minItems: 2 } as const });
     const optional = ref('optional', { id: 'a', note: null }, { scope: 'public', schema: standardRecord });
     const broadSchema: JsonSchemaObject = { anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'number' } }] };
     const ambiguous = ref('ambiguous', mixed, { scope: 'public', schema: broadSchema });
@@ -155,11 +153,11 @@ export function checkRefSourceTypes(ref: FrameRef, unknownValue: unknown, mixed:
     ref('wrong', { note: 'a' }, { scope: 'public', schema: standardRecord });
     return [
         single.link('Current'), list.link('All'), list.link('First', 0), plain.link('Second', 1),
-        standard.link('First', 0), typeBoxTuple.link('Second', 1), optional.link('Optional'),
+        standard.link('First', 0), fixedTuple.link('Second', 1), optional.link('Optional'),
         ambiguous.link('May be a list'), knownArray.link('First', 0),
     ].join('\n');
 }
 
 export function frameWithRef(unknownValue: unknown, mixed: string | readonly number[]) {
-    return createView(Note).frame(({ ref }) => ({ body: checkRefSourceTypes(ref, unknownValue, mixed) }));
+    return Note.frame(({ ref }) => ({ body: checkRefSourceTypes(ref, unknownValue, mixed) }));
 }

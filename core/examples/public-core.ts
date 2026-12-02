@@ -19,7 +19,7 @@ function localApp(appId: string, instanceId: string, types: readonly AppViewType
         ...identity,
         policy: {
             project: ({ source }) => ({
-                toolIds: Object.keys(source.tools),
+                views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
                 refs: Object.values(source.refs).map(ref => ({ viewId: ref.ownerViewId, refId: ref.id })),
                 closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
             }),
@@ -30,10 +30,10 @@ function localApp(appId: string, instanceId: string, types: readonly AppViewType
             check(projection.healthy && projection.token().epoch === sourceEpoch,
                 'The sample must belong to the current committed source');
             const execution: ExecutionResolver = {
-                resolve: source => ({ execute({ effectiveInput }, original) {
+                resolve: source => ({ execute({ effectiveArgs }, original) {
                     return source.kind === 'closeView'
                         ? pages.closeView(source.viewType, source.receiver, original)
-                        : pages.invokeTypeTool(source.tool, source.receiver, effectiveInput, original);
+                        : pages.invokeTypeTool(source.tool, source.receiver, effectiveArgs, original);
                 } }),
             };
             return { execution, retainExecution: () => () => {}, release() {} };
@@ -78,21 +78,20 @@ const editor = localApp('editor', 'editor-run', [{ name: 'Detail', multiplicity:
     },
 }] }]);
 const desktop = createTurnCoordinator();
-const sourceOwner = {}, draftOwner = {};
-function showEditor(owner: object, file: string, enabled: boolean) {
+function showEditor(key: string, file: string, enabled: boolean) {
     editor.publish(() => ({ views: [{
-        type: 'Detail', owner, body: file, context: { file, enabled }, refs: [],
+        type: 'Detail', key, body: file, context: { file, enabled }, refs: [],
     }] }));
 }
 function select(snapshot: AppObservation) {
     const refs: RefGrant[] = snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId }));
     return { appId: snapshot.appId, instanceId: snapshot.instanceId,
-        viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+        views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
         refs, closeViewIds: [] };
 }
 
 function showLibrary(title: string) {
-    source.publish(() => ({ views: [{ type: 'List', owner: sourceOwner, body: '[' + title + '](doc)', refs: [{
+    source.publish(() => ({ views: [{ type: 'List', body: '[' + title + '](doc)', refs: [{
         id: 'doc', refType: 'Document', scope: 'public', valueSchema: documentSchema, value: { title },
     }] }] }));
 }
@@ -118,16 +117,17 @@ async function observePair(): Promise<{ turn: Turn; draft: AppObservation }> {
     }
 }
 
-const address = '$ref.library.List.doc';
+const address = 'library.List.doc';
 function insert(draft: AppObservation, invocationId: string): Invocation {
-    return { kind: 'tool', appId: draft.appId, toolId: draft.tools[0].id, invocationId, input: { document: address } };
+    return { kind: 'tool', appId: draft.appId, toolId: draft.tools[0].id, invocationId,
+        args: { document: address }, refSlots: [{ param: 'document' }] };
 }
 try {
     showLibrary('Guide v1');
-    showEditor(draftOwner, 'first.md', true);
+    showEditor('draft', 'first.md', true);
     const first = await observePair();
     showLibrary('Guide v2');
-    showEditor(draftOwner, 'second.md', true);
+    showEditor('draft', 'second.md', true);
     const firstReceipt = await first.turn.invoke(insert(first.draft, 'first-insert'));
     check(firstReceipt.status === 'completed' && firstReceipt.result.success, 'Expected a completed first edit');
     const current = await observePair();
@@ -138,14 +138,14 @@ try {
     check(read.status === 'ready' && 'value' in read && JSON.stringify(read.value) === '{"title":"Guide v2"}',
         'Original public data must remain readable after the source App exits');
 
-    showEditor(draftOwner, 'third.md', false);
+    showEditor('draft', 'third.md', false);
     const request = insert(current.draft, 'second-insert');
     const receipt = await current.turn.invoke(request);
     check(receipt.status === 'completed' && receipt.result.success, 'Expected a completed second edit');
     check(changes.length === 2 && changes[0] === 'first.md: Guide v1' && changes[1] === 'second.md: Guide v2',
         'Each edit must use the context and Ref from its own sample');
 
-    showEditor({}, 'reopened.md', true);
+    showEditor('reopened', 'reopened.md', true);
     const rejected = await current.turn.invoke({ ...request, invocationId: 'new-insert' });
     check(rejected.status === 'rejected' && rejected.admitted, 'Producer must reject entry to the replaced page');
     const duplicate = await current.turn.invoke(request);

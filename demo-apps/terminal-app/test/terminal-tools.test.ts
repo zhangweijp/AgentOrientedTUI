@@ -3,15 +3,14 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import * as producer from '@aotui/core/producer';
 import { bindAuthor } from '../../../sdk/tests/fixtures/static-tool-cases.mjs';
 import app from '../src/tui/TerminalApp.js';
 
 async function terminalApp() {
-    const run = bindAuthor(producer, { appId: app.app_name, launchConfig: { projectPath: '/tmp' } });
-    await app.initialize(run.context);
+    const run = bindAuthor({ appId: app.app_name, launchConfig: { projectPath: '/tmp' } });
+    await run.open(app);
     function capture() {
-        const publication = run.projection.nextPublication();
+        const publication = run.sample();
         if (!('draft' in publication)) throw new Error(publication.failure.issue.message);
         const { views, tools, viewContexts } = publication.draft;
         return {
@@ -19,11 +18,11 @@ async function terminalApp() {
             call(viewId: string, name: string, input: Readonly<Record<string, unknown>>) {
                 const view = views.find(view => view.id === viewId)!;
                 const tool = Object.values(tools).find(tool => tool.name === name)!;
-                return run.registry.invokeTypeTool(tool, { viewId, viewInstanceId: view.viewInstanceId }, input, viewContexts?.[viewId]);
+                return run.invokeTool(tool, { viewId, viewInstanceId: view.viewInstanceId }, input, viewContexts?.[viewId]);
             },
             close(viewId: string) {
                 const view = views.find(view => view.id === viewId)!;
-                return run.registry.closeView(view.type, { viewId, viewInstanceId: view.viewInstanceId }, viewContexts?.[viewId]);
+                return run.closeView(view.type, { viewId, viewInstanceId: view.viewInstanceId }, viewContexts?.[viewId]);
             },
         };
     }

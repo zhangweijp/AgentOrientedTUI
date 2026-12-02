@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { SNAPSHOT_SCHEMA_VERSION } from '../snapshot/types.js';
-import { canonicalJson, compileToolParameters, utf8Size, type AppObservation, type JsonObject } from '../index.js';
+import { canonicalJson, compileToolParameters, utf8Size, type AppObservation, type JsonObject, type RefSlot } from '../index.js';
 import { createAppInteraction, createSnapshotCore, createTurnCoordinator, prepareViewTypeParameters } from '../host.js';
 import { createViewOwnedTools } from '../producer.js';
 import { refKey } from '../snapshot/snapshot-support.js';
@@ -11,6 +11,9 @@ const ref = (kind = 'Note', payload: any = { type: 'object' }) => ({
     'x-aotui-ref-kind': kind, 'x-aotui-ref-value': payload });
 const list = () => ref('Note[]', { type: 'array', items: { type: 'object' } });
 const notes = [{ id: 'n1', title: 'First', meta: { rank: 1 } }, { id: 'n2', title: 'Second', meta: { rank: 2 } }];
+const aSlot = { param: 'a' };
+const bothSlots = [aSlot, { param: 'b' }];
+const addresses = { a: 'app.aa_1.a', b: 'app.aa_1.b' };
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
 function frozen(value: any): void {
@@ -29,13 +32,13 @@ function fixture(fields: Record<string, any> = { a: ref(), b: ref() }, required 
     const core = createSnapshotCore({ appId: 'app', instanceId: 'run' }), registry = createViewOwnedTools('app', 'run');
     cleanup.push(() => { registry.dispose(); core.lifecycle.dispose(); });
     const entries: any[] = [], dispatches: any[] = [], projected: string[] = [];
-    registry.defineViewTypes([{ name: 'NoteView', multiplicity: 'multiple', contextual: false, tools: [{
+    registry.defineViewTypes([{ name: 'NoteView', multiplicity: 'multiple', idPrefix: 'aa', contextual: false, tools: [{
         name: 'inspect', description: 'Inspect refs', inputSchema: schema, execute(args) {
             frozen(args); entries.push(args);
             return { success: true, data: { message: 'Recorded.' } };
         },
     }] }]);
-    const plan = prepareMountedFrame(registry, [{ idPrefix: 'aa', type: 'NoteView', owner: {} }]);
+    const plan = prepareMountedFrame(registry, [{ key: 'note', type: 'NoteView' }]);
     plan.accept();
     const [view] = plan.instances, [tool] = plan.tools;
     const receiver = {viewId:view.viewId,viewInstanceId:view.viewInstanceId};
@@ -58,14 +61,14 @@ function fixture(fields: Record<string, any> = { a: ref(), b: ref() }, required 
         project({ source }) {
             projected.push(source.id);
             return { refs: Object.values(source.refs).map(r => ({ viewId: r.ownerViewId, refId: r.id })),
-                toolIds: Object.keys(source.tools), closeViewIds: [] };
+                views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), closeViewIds: [] };
         },
         authorize: () => true, canReadReceipt: () => true,
     }, execution: { retain() {
         return { retainExecution: () => () => {}, release() {}, execution: {
             resolve: source => source.kind === 'tool' ? { execute: context => {
                 dispatches.push(context);
-                return registry.invokeTypeTool(source.tool, source.receiver, context.effectiveInput);
+                return registry.invokeTypeTool(source.tool, source.receiver, context.effectiveArgs);
             } } : null,
         } };
     } } });
@@ -79,11 +82,11 @@ function fixture(fields: Record<string, any> = { a: ref(), b: ref() }, required 
     const sources = new Map([['app', { snapshot: original, snapshotId: 'argument-fixture-sample',
         refs: new Map(visible.map(grant => [refSelectionKey(grant.viewId, grant.refId), grant])),
     }]]);
-    function prepare(args: any) {
-        return prepareViewTypeParameters(sources, { appId: original.appId, instanceId: 'run', ...receiver }, contract, args);
+    function prepare(args: any, slots?: readonly RefSlot[]) {
+        return prepareViewTypeParameters(sources, { appId: original.appId, instanceId: 'run', ...receiver }, contract, args, slots);
     }
-    function prepared(args: any) {
-        const p = prepare(args); expect(p.status, JSON.stringify(p)).toBe('prepared');
+    function prepared(args: any, slots?: readonly RefSlot[]) {
+        const p = prepare(args, slots); expect(p.status, JSON.stringify(p)).toBe('prepared');
         if (p.status !== 'prepared') throw Error(p.issue.code); return p;
     }
     async function observe() {
@@ -94,15 +97,16 @@ function fixture(fields: Record<string, any> = { a: ref(), b: ref() }, required 
         if (app.status !== 'observed') throw new Error(app.issue.message);
         return { turn, snapshot: app.observation };
     }
-    const selection = (snapshot: AppObservation) => ({ appId: snapshot.appId, instanceId: snapshot.instanceId, viewIds: snapshot.views.map(view => view.id),
-        toolIds: snapshot.tools.map(tool => tool.id), refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [] });
+    const selection = (snapshot: AppObservation) => ({ appId: snapshot.appId, instanceId: snapshot.instanceId,
+        views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
+        refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [] });
     function adopt({ turn, snapshot }: Awaited<ReturnType<typeof observe>>) {
         const result = turn.adopt({ apps: [selection(snapshot)] });
         if (result.status !== 'adopted') throw new Error(result.issue.message);
         return turn;
     }
-    const request = (invocationId: string, input: JsonObject = { a: '$ref.app.aa_1.a', b: '$ref.app.aa_1.b' }) => ({
-        kind: 'tool' as const, appId: original.appId, invocationId, toolId: tool.id, viewId: view.viewId, input,
+    const request = (invocationId: string, args: JsonObject = addresses, refSlots: readonly RefSlot[] = bothSlots) => ({
+        kind: 'tool' as const, appId: original.appId, invocationId, toolId: tool.id, viewId: view.viewId, args, refSlots,
     });
     return { core, view, original, publish, entries, dispatches, projected, prepare, prepared, client, turns, observe, selection, adopt, request };
 }
@@ -162,7 +166,7 @@ describe('sample adoption with object and array Refs', () => {
         f.publish({ a: notes[1], b: notes[0] });
         const unadopted = await f.observe();
         const selection = f.selection(unadopted.snapshot);
-        expect(unadopted.turn.adopt({ apps: [{ ...selection, viewIds: ['missing'] }] })).toMatchObject({ status: 'rejected' });
+        expect(unadopted.turn.adopt({ apps: [{ ...selection, views: [{ viewId: 'missing', toolIds: [] }] }] })).toMatchObject({ status: 'rejected' });
         unadopted.turn.release();
         expect(unadopted.turn.adopt({ apps: [selection] })).toMatchObject({ status: 'rejected' });
         expect(await old.invoke(f.request('still-original'))).toMatchObject({ status: 'completed', admitted: true });
@@ -184,11 +188,11 @@ describe('multi/optional: actual registration, original source, and instance inv
         const f = fixture(fields as any, ['a', 'b'], values as any);
         const sample = await f.observe(), turn = f.adopt(sample);
         f.publish({ b: [], a: { changed: true } });
-        const result = await turn.invoke(f.request('original', { b: '$ref.app.aa_1.b', a: '$ref.app.aa_1.a', ordinary: 'keep' }));
+        const result = await turn.invoke(f.request('original', { b: addresses.b, a: addresses.a, ordinary: 'keep' }, bothSlots.slice().reverse()));
         expect(result, JSON.stringify(result)).toMatchObject({ status: 'completed', admitted: true });
         expect(f.entries).toEqual([{ ...values as any, ordinary: 'keep' }]); expect(f.dispatches).toHaveLength(1);
-        expect(f.dispatches[0].rawInput).toEqual({ a: '$ref.app.aa_1.a', b: '$ref.app.aa_1.b', ordinary: 'keep' });
-        expect(f.dispatches[0].refSources).toEqual(['b', 'a'].map(param => expect.objectContaining({ param, refId: param,
+        expect(f.dispatches[0].rawArgs).toEqual({ ...addresses, ordinary: 'keep' });
+        expect(f.dispatches[0].refSources).toEqual(['a', 'b'].map(param => expect.objectContaining({ param, refId: param,
             refType: (fields as any)[param]['x-aotui-ref-kind'], snapshotId: f.projected[0], viewId: f.view.viewId, viewInstanceId: f.view.viewInstanceId })));
         frozen(f.entries[0]); turn.release();
         expect(await turn.invoke(f.request('released'))).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'TURN_NOT_ACTIVE' } });
@@ -201,27 +205,27 @@ describe('multi/optional: actual registration, original source, and instance inv
     });
     it('resolves a present optional list while keeping the absent optional object absent', () => {
         const f = fixture({ a: ref(), b: list(), c: ref() }, ['a'], { a: notes[0], b: notes });
-        const p = f.prepared({ a: '$ref.app.aa_1.a', b: '$ref.app.aa_1.b' }); expect(p.effectiveArgs).toEqual({ a: notes[0], b: notes });
+        const p = f.prepared(addresses, bothSlots); expect(p.effectiveArgs).toEqual({ a: notes[0], b: notes });
         expect(Object.hasOwn(p.effectiveArgs, 'c')).toBe(false); expect(p.refSources.map(s => s.param)).toEqual(['a', 'b']); frozen(p.effectiveArgs);
     });
     it('permits the same Ref in compatible fields without acquiring another source lease', () => {
-        const f = fixture(); const p = f.prepared({ a: '$ref.app.aa_1.a', b: '$ref.app.aa_1.a' }); expect(p.effectiveArgs).toEqual({ a: notes[0], b: notes[0] });
+        const f = fixture(); const p = f.prepared({ a: addresses.a, b: addresses.a }, bothSlots); expect(p.effectiveArgs).toEqual({ a: notes[0], b: notes[0] });
         expect(p.effectiveArgs.a).toBe(p.effectiveArgs.b); expect(p.refSources.map(s => s.refId)).toEqual(['a', 'a']);
         expect(f.core.store.inspect().activeHolds).toBe(0);
     });
-    it.each([['missing', {}, 'TOOL_INVALID_ARGS'], ['ungranted', { b: '$ref.app.aa_1.missing' }, 'REF_NOT_VISIBLE'],
-        ['wrong type', { b: '$ref.app.aa_1.b' }, 'REF_TYPE_MISMATCH'], ['invalid ordinary', { b: '$ref.app.aa_1.b', ordinary: 'changed' }, 'TOOL_INVALID_ARGS']])
+    it.each([['missing', {}, 'TOOL_INVALID_ARGS'], ['ungranted', { b: 'app.aa_1.missing' }, 'REF_NOT_VISIBLE'],
+        ['wrong type', { b: addresses.b }, 'REF_TYPE_MISMATCH'], ['invalid ordinary', { b: addresses.b, ordinary: 'changed' }, 'TOOL_INVALID_ARGS']])
         ('rejects second Ref %s before dispatch or business', async (kind, input, code) => {
             const f = fixture(undefined, undefined, undefined, kind === 'wrong type' ? { b: 'Task' } : {});
             const turn = f.adopt(await f.observe());
-            const result = await turn.invoke(f.request('denied', { a: '$ref.app.aa_1.a', ...input as JsonObject }));
+            const result = await turn.invoke(f.request('denied', { a: addresses.a, ...input as JsonObject }, kind === 'missing' ? [aSlot] : bothSlots));
             expect(result).toMatchObject({ status: 'rejected', admitted: false, issue: { code } });
             expect(f.dispatches).toEqual([]); expect(f.entries).toEqual([]); turn.release();
             expect(f.core.store.inspect().activeHolds).toBe(0);
         });
     it.each([undefined, null, '', [], {}, 0, false])('rejects present invalid optional value %j rather than skipping it', b => {
         const f = fixture({ a: ref(), b: ref() }, ['a']);
-        expect(f.prepare({ a: '$ref.app.aa_1.a', b })).toMatchObject({ status: 'rejected', issue: { code: 'REF_TYPE_MISMATCH' } });
+        expect(f.prepare({ a: addresses.a, b }, [aSlot])).toMatchObject({ status: 'rejected', issue: { code: 'REF_TYPE_MISMATCH' } });
         expect(f.core.store.inspect().activeHolds).toBe(0);
     });
 });
@@ -235,8 +239,8 @@ function measure(value: any) {
     }; walk(value, 0); return { nodes, depth, canonical: utf8Size(canonicalJson(value)) };
 }
 function nested(n: number): any { let x = {}; while (n--) x = { next: x }; return x; }
-function budgetResult(f: ReturnType<typeof fixture>, args: any, over: boolean) {
-    const p = f.prepare(args);
+function budgetResult(f: ReturnType<typeof fixture>, args: any, slots: readonly RefSlot[], over: boolean) {
+    const p = f.prepare(args, slots);
     if (over) expect(p).toMatchObject({ status: 'rejected', issue: { code: 'REF_ARGUMENT_BUDGET_EXCEEDED' } });
     else expect(p.status, JSON.stringify(p)).toBe('prepared');
     expect(f.core.store.inspect().activeHolds).toBe(0);
@@ -244,11 +248,12 @@ function budgetResult(f: ReturnType<typeof fixture>, args: any, over: boolean) {
 describe('multi/optional: actual execution admission after Ref resolution', () => {
     it.each([true, false])('counts a repeated Ref independently of field order (large first %s)', largeFirst => {
         const large = { text: 'x'.repeat(512 * 1024) };
-        const address = '$ref.app.aa_1.a';
+        const arraySlots = (length: number) => Array.from({ length }, (_, index) => ({ param: 'a', index }));
+        const address = addresses.a;
         const f = fixture({ a: {}, b: {} }, [], { a: large });
         budgetResult(f, largeFirst ? { a: Array(200).fill(address), b: 'literal' } :
-            { b: 'literal', a: Array(200).fill(address) }, true);
-        const permitted = f.prepare({ b: 'literal', a: Array(12).fill(address) });
+            { b: 'literal', a: Array(200).fill(address) }, arraySlots(200), true);
+        const permitted = f.prepare({ b: 'literal', a: Array(12).fill(address) }, arraySlots(12));
         if (permitted.status !== 'prepared') throw Error(permitted.issue.message);
         expect(permitted.refSources).toHaveLength(12);
         expect(permitted.effectiveArgs.a).toEqual(Array(12).fill(large));
@@ -256,6 +261,6 @@ describe('multi/optional: actual execution admission after Ref resolution', () =
     it.each([23, 25, 45, 64])('accepts a valid Ref at depth %i from the complete args root', depth => {
         const values = { a: notes[0], b: nested(depth - 1) };
         expect(measure(values).depth).toBe(depth);
-        budgetResult(fixture(undefined, undefined, values), { a: '$ref.app.aa_1.a', b: '$ref.app.aa_1.b' }, false);
+        budgetResult(fixture(undefined, undefined, values), addresses, bothSlots, false);
     });
 });

@@ -1,6 +1,6 @@
 import { canonicalJson, checkWireJson, copyWireJson, SnapshotDataError } from '@aotui/core';
 import type { AppObservation, Issue, JsonObject, JsonValue, RefDescriptor, ToolDescriptor } from '@aotui/core';
-import { encodeRefLiteral, REF_ADDRESS_PREFIX } from '@aotui/core/host';
+import { encodeRefLiteral, REF_ADDRESS_PREFIX } from './native-invocation.js';
 
 export interface PresentedRef {
     readonly source: Pick<AppObservation, 'appId' | 'instanceId'>;

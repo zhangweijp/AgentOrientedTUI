@@ -5,10 +5,10 @@ export { createDesktopId } from './spi/core/id-factory.js';
 export { readAppManifest, type AppManifest } from './engine/app/manifest.js';
 export { AOTUIError } from '@aotui/core';
 export type {
-    AdoptTurnResult, AppID, AppLaunchConfig, AppObservation, AppObserveResult, DesktopID, ErrorCode, InspectRefMode, InspectRefResult,
-    Invocation, InvokeResult, Issue, JsonValue, ObserveResult, PreviewResult, PublicRefValue, ReadPublicRefsResult,
-    Receipt, ReceiptAccess, ReceiptLocator, RefConsumer, RefDescriptor, RefGrant, RefIdentity, RefPath, ToolDescriptor,
-    ToolError, ToolResult, Turn, TurnSelection, ViewSnapshot, WaitOptions,
+    AdoptTurnResult, AppID, AppLaunchConfig, AppObservation, AppObserveResult, AppSelection, DesktopID, ErrorCode, InspectRefMode, InspectRefResult,
+    Invocation, InvokeResult, Issue, JsonObject, JsonValue, ObserveResult, PreviewResult, PublicRefValue, ReadPublicRefsResult,
+    Receipt, ReceiptAccess, ReceiptLocator, RefConsumer, RefDescriptor, RefGrant, RefIdentity, RefPath, RefSlot, ToolDescriptor,
+    ToolError, ToolResult, Turn, TurnSelection, ViewGrant, ViewSnapshot, WaitOptions,
 } from '@aotui/core';
 export type { AppInteractionPolicy, InvocationContext, ReceiptMetadata } from '@aotui/core/host';
 export type { UpdateSignal } from './spi/core/signals.js';

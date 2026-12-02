@@ -8,7 +8,7 @@ export type ConsoleInputs = Readonly<{ status: 'ready'; refs: Tree; paths: reado
 export const consoleInputCapacity = { code: 'CONSOLE_INPUT_CAPACITY', message: 'Console inputs exceed the limit. Supply a smaller imports list.' };
 
 export function prepareConsoleInputs(turn: Pick<Turn, 'readPublicRefs'>, imports?: readonly string[]): ConsoleInputs {
-    const selected = turn.readPublicRefs(imports);
+    const selected = turn.readPublicRefs(imports ?? []);
     if (selected.status === 'rejected')
         return selected.issue.code === 'REF_READ_CAPACITY' ? { status: 'rejected', issue: consoleInputCapacity } : selected;
 

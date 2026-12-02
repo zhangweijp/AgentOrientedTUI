@@ -1,4 +1,3 @@
-import Type from 'typebox';
 import { defineViewType, type ToolResult } from '@aotui/sdk';
 
 export const RootType = defineViewType({ name: 'Root', id: 'root_1', staticText: [
@@ -12,20 +11,20 @@ export function defineFileViewTypes(services: {
     closeFile(path: string): ToolResult;
     editFile(path: string, content: string): ToolResult;
 }) {
-    const WorkspaceType = defineViewType<{ hasOpenFiles: boolean }>()({ multiplicity: 'multiple', name: 'Workspace', tools: {
+    const WorkspaceType = defineViewType<{ hasOpenFiles: boolean }>()({ multiplicity: 'multiple', name: 'Workspace', idPrefix: 'workspace', tools: {
         open_file: { description: 'Open a demo file and read its FileDetail View.',
-            inputSchema: Type.Object({ filePath: Type.String() }, { additionalProperties: false }),
+            inputSchema: { type: 'object', properties: { filePath: { type: 'string' } }, required: ['filePath'], additionalProperties: false } as const,
             execute: ({ input }) => services.openFile(input.filePath),
         },
         close_file: { description: 'Close an opened demo file.',
-            inputSchema: Type.Object({ filePath: Type.String() }, { additionalProperties: false }),
-            enabled: ({ hasOpenFiles }) => hasOpenFiles,
+            inputSchema: { type: 'object', properties: { filePath: { type: 'string' } }, required: ['filePath'], additionalProperties: false } as const,
+            enabled: ({ context }) => context.hasOpenFiles,
             execute: ({ input }) => services.closeFile(input.filePath),
         },
     } });
-    const FileDetailType = defineViewType<{ filePath: string }>()({ multiplicity: 'multiple', name: 'FileDetail', tools: {
+    const FileDetailType = defineViewType<{ filePath: string }>()({ multiplicity: 'multiple', name: 'FileDetail', idPrefix: 'file', tools: {
         edit_file: { description: 'Edit an opened demo file and read its updated View.',
-            inputSchema: Type.Object({ content: Type.String() }, { additionalProperties: false }),
+            inputSchema: { type: 'object', properties: { content: { type: 'string' } }, required: ['content'], additionalProperties: false } as const,
             execute: ({ input, context }) => services.editFile(context.filePath, input.content),
         },
     } });

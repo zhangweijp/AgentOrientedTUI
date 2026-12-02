@@ -40,7 +40,7 @@ async function adopt(app, check) {
     try {
         const result = turn.adopt({ apps: [{
             appId: snapshot.appId, instanceId: snapshot.instanceId,
-            viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+            views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
             refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })),
             closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id),
         }] });
@@ -48,11 +48,11 @@ async function adopt(app, check) {
         assert.deepEqual(result.cleanupIssues, []);
         return {
             turn, snapshot,
-            request(name, input, viewId) {
+            request(name, args, viewId, refSlots) {
                 const tool = snapshot.tools.find(value => value.name === name);
                 assert.ok(tool, 'Expected tool ' + name);
                 return { kind: 'tool', appId: app.appId, invocationId: 'call-' + ++lastId,
-                    toolId: tool.id, input, ...(viewId ? { viewId } : {}) };
+                    toolId: tool.id, args, ...(viewId ? { viewId } : {}), ...(refSlots ? { refSlots } : {}) };
             },
             close(viewId) { return turn.invoke({ kind: 'closeView', appId: app.appId, viewId, invocationId: 'close-' + ++lastId }); },
         };
@@ -93,11 +93,12 @@ async function files(label, app, folder, refId, expectedArg) {
         const opened = await adopt(app);
         const a = named(opened.snapshot, 'A.txt'), b = named(opened.snapshot, 'B.txt');
         assert.equal(opened.snapshot.tools.filter(tool => tool.name === 'edit').length, 1);
-        const original = '$ref.' + app.appId + '.' + a.id + '.' + refId;
-        const previousB = '$ref.' + app.appId + '.' + b.id + '.' + refId;
+        const original = app.appId + '.' + a.id + '.' + refId;
+        const previousB = app.appId + '.' + b.id + '.' + refId;
         success(await opened.close(a.id));
         assert.deepEqual(opened.turn.inspectRef(original, 'value'), { status: 'ready', value: 'Source A' });
-        const request = opened.request('edit', { text: original, ...(expectedArg ? { expected: previousB } : {}) }, b.id);
+        const request = opened.request('edit', { text: original, ...(expectedArg ? { expected: previousB } : {}) }, b.id,
+            [{ param: 'text' }, ...(expectedArg ? [{ param: 'expected' }] : [])]);
         const receipt = await opened.turn.invoke(request);
         success(receipt);
         assert.deepEqual(await opened.turn.invoke(request), receipt);

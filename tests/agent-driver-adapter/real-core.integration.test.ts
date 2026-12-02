@@ -21,7 +21,7 @@ const workspace = { name: 'Workspace', id: 'workspace', multiplicity: 'single',
 } satisfies MinimalViewType;
 const invalidAlias = { name: 'InvalidAlias', id: 'invalid_alias', multiplicity: 'single',
     contextual: false, hasClose: false,
-    tools: [{ name: 'run-file', description: 'Test the native alias boundary.', inputSchema }],
+    tools: [{ name: 'run_' + 'x'.repeat(68), description: 'Test the native alias boundary.', inputSchema }],
 } satisfies MinimalViewType;
 const quietWorkspace = { ...workspace, tools: [] };
 
@@ -119,11 +119,10 @@ it.each([
         const first = await observeOne(turn, app);
         if (first.status !== 'observed') throw new Error(first.issue.message);
         const snapshot = first.observation;
-        const selection = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, viewIds: ['work'],
-            toolIds: [snapshot.tools[0]!.id], refs: [{ viewId: 'work', refId: 'text' }], closeViewIds: [] }] });
+        const selection = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, views: [{ viewId: 'work', toolIds: [snapshot.tools[0]!.id] }], refs: [{ viewId: 'work', refId: 'text' }], closeViewIds: [] }] });
         if (selection.status !== 'adopted') throw new Error(selection.issue.message);
         expect(await turn.invoke({ kind: 'tool', appId: app.appId, toolId: snapshot.tools[0]!.id,
-            invocationId: 'fault', input: {} })).toMatchObject({ status: 'completed', result: { success: true } });
+            invocationId: 'fault', args: {} })).toMatchObject({ status: 'completed', result: { success: true } });
         const source = new SemanticAOTUIDrivenSource(desktop, { includeInstruction: false });
         try {
             const next = await source.getContext();
@@ -134,7 +133,7 @@ it.each([
                 const diagnostics = messages + JSON.stringify(desktop.getSystemLogs());
                 expect(diagnostics).not.toContain('PRIVATE_CONTEXT_COMMAND_KEY');
                 expect(diagnostics).not.toContain('PRIVATE_CONTEXT_COMMAND_VALUE');
-                expect(turn.inspectRef('$ref.privacy.work.text', 'value')).toEqual({ status: 'ready', value: 'pre-fault-ref' });
+                expect(turn.inspectRef('privacy.work.text', 'value')).toEqual({ status: 'ready', value: 'pre-fault-ref' });
             } finally { await next.release?.(); }
         } finally { source.dispose(); }
         expect(turn.release()).toEqual([]);
@@ -161,13 +160,13 @@ it('isolates a provider alias diagnostic while preserving independent real App s
         try {
             const first = await source.getContext();
             await first.adopt!();
-            expect(first.tools['bad_app-InvalidAlias-run-file']).toBeUndefined();
+            expect(first.tools['bad_app-InvalidAlias-' + invalidAlias.tools[0]!.name]).toBeUndefined();
             expect(first.tools['shared_app-Workspace-run']).toBeDefined();
             expect(first.tools['shared_app_1-Workspace-run']).toBeDefined();
             expect(first.tools['healthy_app-Workspace-run']).toBeDefined();
             const text = first.messages.map(message => String(message.content)).join('\n');
             for (const body of ['BAD_APP_BODY', 'FIRST_BODY', 'SECOND_BODY', 'HEALTHY_APP_BODY']) expect(text).toContain(body);
-            expect(text).toContain('<view view_id="workspace" view_type="Workspace" app_id="healthy_app" app_name="healthy_app">');
+            expect(text).toContain('<view view_id="workspace" view_type="Workspace" app_id="healthy_app" app_name="healthy_app" tools="run">');
             expect(text).toContain('\n&lt;view id="literal"&gt;HEALTHY_APP_BODY&lt;/view&gt;\n</view>');
             expect(text).toContain('AOTUI_TOOL_NAME_INVALID');
             expect(await first.executeTool!('shared_app-Workspace-run', { value: 'one' }, 'shared-first'))
@@ -291,7 +290,7 @@ it('executes and replays two legitimate Provider calls that reuse a request-loca
     const provider = await fixtureProvider();
     const admitted: string[] = [];
     const desktop = await runtime.createDesktop({ policyForApp: () => ({
-        project: ({ source }) => ({ toolIds: Object.keys(source.tools), refs: [], closeViewIds: [] }),
+        project: ({ source }) => ({ views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), refs: [], closeViewIds: [] }),
         authorize: ({ invocationId }) => { admitted.push(invocationId); return true; },
         canReadReceipt: () => true,
     }) });

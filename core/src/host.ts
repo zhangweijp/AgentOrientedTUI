@@ -2,7 +2,7 @@ export { createSnapshotCore } from './snapshot/store.js';
 export { createAppInteraction, createHostedAppInteraction } from './invocation/app-interaction.js';
 export { createTurnCoordinator, getTurnObservations } from './invocation/request-sources.js';
 export { parseRefAddress } from './tool/ref-parameters.js';
-export { encodeRefLiteral, formatRefPath, REF_ADDRESS_PREFIX, refConsumerAllowed, refPath, scopeAllows } from './tool/ref-path.js';
+export { formatRefPath, refConsumerAllowed, refPath, scopeAllows } from './tool/ref-path.js';
 export { prepareViewTypeParameters, type RefArgumentSource, type SnapshotValueRefSource } from './tool/snapshot-value-arguments.js';
 export { captureSnapshotPrepareIssue, INVOCATION_INPUT_LIMITS } from './snapshot/snapshot-support.js';
 export { captureSnapshotDraftEnvelope } from './snapshot/validate-snapshot.js';

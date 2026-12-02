@@ -11,7 +11,7 @@ import sys
 
 
 PROTOCOL = "aotui-app"
-MAJOR = 4
+MAJOR = 5
 MAX_LINE_BYTES = 16 * 1024 * 1024
 MAX_FILE_READ_BYTES = 16 * 1024 * 1024
 MAX_TERMINAL_BYTES = 520 * 1024
@@ -371,7 +371,16 @@ def run(app_type=FilesApp, connection=None, protocol=PROTOCOL, major=MAJOR,
     peer.send({"type": "hello", "protocol": protocol, "major": major, "capabilities": capabilities, "requires": requires})
     if not isinstance(hello, dict) or hello.get("type") != "hello" or hello.get("protocol") != protocol or hello.get("major") != major:
         return
-    if any(name not in capabilities for name in hello.get("requires", ())) or any(name not in hello.get("capabilities", ()) for name in requires):
+    def valid_names(values):
+        return (isinstance(values, list) and all(isinstance(name, str) and name for name in values)
+                and len(set(values)) == len(values))
+
+    offered, required = hello.get("capabilities", []), hello.get("requires", [])
+    if (set(hello) - {"type", "protocol", "major", "capabilities", "requires"}
+            or not valid_names(offered) or not valid_names(required)):
+        return
+    negotiated = set(offered).intersection(capabilities)
+    if not set(required).union(requires).issubset(negotiated):
         return
     request = peer.read()
     if (not isinstance(request, dict) or request.get("type") != "initialize" or
@@ -389,16 +398,18 @@ def run(app_type=FilesApp, connection=None, protocol=PROTOCOL, major=MAJOR,
                 "TRANSPORT_MESSAGE_TOO_LARGE", "The current Frame exceeds the App JSONL send limit.")})
 
     app = None
-    try:
-        if (set(request) - {"config"} != {"type", "id", *identity, "desktopId", "name", "toolsEnabled", "capabilities"}
-                or type(request["toolsEnabled"]) is not bool or not isinstance(request["capabilities"], list)
-                or any(name not in capabilities for name in request["capabilities"])):
-            raise ValueError("Invalid App initialization packet.")
-        app = app_type(peer, request)
-    except (ValueError, OSError) as failure:
-        reply(request["id"], "failed", issue=problem("APP_CONFIG_INVALID", str(failure), "$.config.folder"))
+    opened = False
+    if (set(request) - {"config"} != {"type", "id", *identity, "desktopId", "name", "toolsEnabled", "capabilities"}
+            or type(request["toolsEnabled"]) is not bool or not valid_names(request["capabilities"])
+            or set(request["capabilities"]) != negotiated):
+        reply(request["id"], "failed", issue=problem("APP_PROTOCOL_INVALID", "Invalid App initialization packet."))
     else:
-        reply(request["id"], "ready")
+        try:
+            app = app_type(peer, request)
+        except (ValueError, OSError) as failure:
+            reply(request["id"], "failed", issue=problem("APP_CONFIG_INVALID", str(failure), "$.config.folder"))
+        else:
+            reply(request["id"], "ready")
 
     while (request := peer.read()) is not None:
         if not isinstance(request, dict) or not isinstance(request.get("id"), str) or not request["id"]:
@@ -423,7 +434,8 @@ def run(app_type=FilesApp, connection=None, protocol=PROTOCOL, major=MAJOR,
                 reply(id_, "failed", issue=issue)
         elif kind == "open":
             issue = (problem("APP_ALREADY_OPEN", "The App already opened.")
-                     if app.frame is not None else app.publish(app.files))
+                     if opened else app.publish(app.files))
+            opened = True
             if issue is None:
                 reply(id_, "done", frame=app.frame, viewTypes=VIEW_TYPES)
             else:

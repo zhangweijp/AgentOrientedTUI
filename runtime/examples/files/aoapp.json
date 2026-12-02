@@ -4,7 +4,5 @@
   "version": "0.1.0",
   "entry": {
     "main": "../../dist/examples/files/app.mjs"
-  },
-  "toolAuthoringProtocol": "view-type-tools-v11",
-  "appLifecycleSupport": "app-lifecycle-v4"
+  }
 }

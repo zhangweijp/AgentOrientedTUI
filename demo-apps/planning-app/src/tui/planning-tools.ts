@@ -1,61 +1,60 @@
 import { defineViewType, refParam, type Issue, type JsonValue, type ToolResult } from '@aotui/sdk';
-import Type from 'typebox';
 import { PlanSchema, PhaseSchema, TaskSchema } from './ref-schemas.js';
 import type { PhaseCompletion, PhaseInput, Plan, TaskInput } from '../types.js';
 import { rootBody } from './RootView.js';
 
-const taskInput = Type.Object({
-    title: Type.String(),
-    description: Type.Optional(Type.String()),
-});
-const tasksInput = Type.Array(taskInput, { description: 'Initial tasks for this phase.' });
-const phaseInput = Type.Object({
-    title: Type.String(),
-    description: Type.Optional(Type.String()),
-    tasks: Type.Optional(tasksInput),
-}, { additionalProperties: false });
-const planInput = Type.Object({
-    title: Type.String({ description: 'Plan title' }),
-    description: Type.Optional(Type.String({ description: 'Optional plan description' })),
-    phases: Type.Optional(Type.Array(phaseInput, { description: 'Initial phases for the plan.' })),
-}, { additionalProperties: false });
+const taskInput = { type: 'object', properties: {
+    title: { type: 'string' },
+    description: { type: 'string' },
+}, required: ['title'] } as const;
+const tasksInput = { type: 'array', items: taskInput, description: 'Initial tasks for this phase.' } as const;
+const phaseInput = { type: 'object', properties: {
+    title: { type: 'string' },
+    description: { type: 'string' },
+    tasks: tasksInput,
+}, required: ['title'], additionalProperties: false } as const;
+const planInput = { type: 'object', properties: {
+    title: { type: 'string', description: 'Plan title' },
+    description: { type: 'string', description: 'Optional plan description' },
+    phases: { type: 'array', items: phaseInput, description: 'Initial phases for the plan.' },
+}, required: ['title'], additionalProperties: false } as const;
 
-const updatePlanInput = Type.Object({
+const updatePlanInput = { type: 'object', properties: {
     plan: refParam('Plan', PlanSchema),
-    title: Type.Optional(Type.String({ description: 'New plan title' })),
-    description: Type.Optional(Type.String({ description: 'New plan description' })),
-}, { additionalProperties: false });
+    title: { type: 'string', description: 'New plan title' },
+    description: { type: 'string', description: 'New plan description' },
+}, required: ['plan'], additionalProperties: false } as const;
 
-const targetPlanInput = Type.Object({
+const targetPlanInput = { type: 'object', properties: {
     plan: refParam('Plan', PlanSchema),
-}, { additionalProperties: false });
+}, required: ['plan'], additionalProperties: false } as const;
 
-const planDetailPhaseInput = Type.Object({
+const planDetailPhaseInput = { type: 'object', properties: {
     phase: refParam('Phase', PhaseSchema),
-}, { additionalProperties: false });
+}, required: ['phase'], additionalProperties: false } as const;
 
-const addPhaseInput = Type.Object({
+const addPhaseInput = { type: 'object', properties: {
     plan: refParam('Plan', PlanSchema),
-    title: Type.String({ description: 'Phase title' }),
-    description: Type.Optional(Type.String({ description: 'Optional phase description' })),
-    tasks: Type.Optional(tasksInput),
-}, { additionalProperties: false });
+    title: { type: 'string', description: 'Phase title' },
+    description: { type: 'string', description: 'Optional phase description' },
+    tasks: tasksInput,
+}, required: ['plan', 'title'], additionalProperties: false } as const;
 
-const addTaskInput = Type.Object({
+const addTaskInput = { type: 'object', properties: {
     phase: refParam('Phase', PhaseSchema),
-    title: Type.String({ description: 'Task title' }),
-    description: Type.Optional(Type.String({ description: 'Optional task description' })),
-}, { additionalProperties: false });
+    title: { type: 'string', description: 'Task title' },
+    description: { type: 'string', description: 'Optional task description' },
+}, required: ['phase', 'title'], additionalProperties: false } as const;
 
-const planDetailTaskInput = Type.Object({
+const planDetailTaskInput = { type: 'object', properties: {
     task: refParam('Task', TaskSchema),
-}, { additionalProperties: false });
+}, required: ['task'], additionalProperties: false } as const;
 
-const updateTaskInput = Type.Object({
+const updateTaskInput = { type: 'object', properties: {
     task: refParam('Task', TaskSchema),
-    title: Type.Optional(Type.String({ description: 'New task title' })),
-    description: Type.Optional(Type.String({ description: 'New task description' })),
-}, { additionalProperties: false });
+    title: { type: 'string', description: 'New task title' },
+    description: { type: 'string', description: 'New task description' },
+}, required: ['task'], additionalProperties: false } as const;
 
 type ProjectionIssue = Pick<Issue, 'code' | 'message' | 'path'>;
 type ProjectionFeedback = { projectionWarning?: string; projectionIssue?: ProjectionIssue };
@@ -235,7 +234,7 @@ export function definePlanningViews(actions: PlanningActions) {
             },
         },
         close_plan: { description: 'Close the active plan.',
-            enabled: ({ activePlanId }) => activePlanId !== null,
+            enabled: ({ context }) => context.activePlanId !== null,
             async execute({ context: { activePlanId } }) {
                 if (activePlanId === null) return { success: false, error: { code: 'PLAN_NOT_FOUND', message: 'There is no active plan to close.' } };
                 try {

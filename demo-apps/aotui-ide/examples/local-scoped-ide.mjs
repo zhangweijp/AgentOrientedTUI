@@ -137,13 +137,13 @@ if (values.help) {
                             }
                             case 'observe': value = await observe(); break;
                             case 'adopt': {
-                                const { turn, viewIds, toolIds, refs, closeViewIds } = command;
+                                const { turn, views, refs, closeViewIds } = command;
                                 if (!preparing || preparing.id !== turn) {
                                     value = { status: 'rejected', issue: { code: 'TURN_NOT_ACTIVE', message: 'Choose the Preparing Turn' } };
                                     break;
                                 }
                                 const { appId, instanceId } = client;
-                                const result = preparing.turn.adopt({ apps: [{ appId, instanceId, viewIds, toolIds, refs, closeViewIds }] });
+                                const result = preparing.turn.adopt({ apps: [{ appId, instanceId, views, refs, closeViewIds }] });
                                 if (result.status === 'adopted') {
                                     active = preparing;
                                     preparing = undefined;

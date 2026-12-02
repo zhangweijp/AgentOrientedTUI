@@ -7,7 +7,7 @@ import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import { createRuntime, type RunningApp } from '@aotui/runtime';
 
 function appSource(): string {
-    return `import { createApp, createView, defineViewType } from '@aotui/sdk';
+    return `import { createApp, defineViewType } from '@aotui/sdk';
         export default createApp({ app_name: 'empty_app', initialize(app) {
             const Empty = defineViewType()({ multiplicity: 'multiple', name: 'EmptyType', tools: {
                 ping: {
@@ -27,14 +27,13 @@ function appSource(): string {
             } });
             const Healthy = defineViewType({ multiplicity: 'single', name: 'HealthyType', id: 'healthy_view' });
             app.defineViewTypes([Healthy, Empty]);
-            const sibling = createView(Healthy);
             const pages = [
                 ['no_children', ''], ['whitespace', '  \\n  '], ['conditional', ''],
-            ].map(([name, body]) => ({ name, body, handle: createView(Empty, { idPrefix: name }) }));
+            ].map(([name, body]) => ({ name, body }));
             function publish() {
                 return app.publish(() => [
-                    sibling.frame({ body: 'HEALTHY_SIBLING_BODY' }),
-                    ...pages.map(({ name, body, handle }, slot) => handle.frame({ name, body, context: { slot } })),
+                    Healthy.frame({ body: 'HEALTHY_SIBLING_BODY' }),
+                    ...pages.map(({ name, body }, slot) => Empty.frame({ key: name, name, body, context: { slot } })),
                 ]);
             }
             const first = publish();

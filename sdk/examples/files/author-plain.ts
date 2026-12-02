@@ -1,4 +1,4 @@
-import { createApp, createView, defineViewType, type ToolResult, type ViewHandle } from '@aotui/sdk';
+import { createApp, defineViewType, type ToolResult } from '@aotui/sdk';
 import { fileIO, type FileText } from './file-io.mjs';
 import { fileChanged, fileEncoding, fileReadOnly, fileShared, fileUnavailable, textInput, textSchema } from './files.js';
 
@@ -28,12 +28,12 @@ export default createApp({
             },
         });
         const File = defineViewType<FileContext>()({
-            name: 'file', multiplicity: 'multiple',
+            name: 'file', multiplicity: 'multiple', idPrefix: 'doc',
             onClose: { execute: ({ context }) => close(context.name) },
             tools: {
                 edit: {
                     description: 'Write exact text to the selected file.', inputSchema: textInput,
-                    enabled: ({ writable }) => writable,
+                    enabled: ({ context }) => context.writable,
                     execute: ({ context, input }) => write(context, input.text),
                 },
                 inspect_text: {
@@ -43,21 +43,19 @@ export default createApp({
             },
         });
         app.defineViewTypes([Directory, File]);
-        const directory = createView(Directory);
-        type OpenFile = FileText & { readonly view: ViewHandle<typeof File> };
-        type Workspace = { readonly files: ReadonlyMap<string, OpenFile>; readonly aWritable: boolean };
+        type Workspace = { readonly files: ReadonlyMap<string, FileText>; readonly aWritable: boolean };
         let current: Workspace = { files: new Map(), aWritable: true };
 
         function frames(state: Workspace) {
-            return [directory.frame({
+            return [Directory.frame({
                 body: 'Files: ' + (io.list().join(', ') || 'none') +
                     '\nOpen files: ' + ([...state.files.keys()].join(', ') || 'none'),
             }), ...Array.from(state.files, ([name, file]) => {
                 const writable = name !== 'A.txt' || state.aWritable;
-                return file.view.frame(({ ref }) => {
+                return File.frame(({ ref }) => {
                     const content = ref('content', file.text, { scope: writable ? 'public' : 'private', schema: textSchema });
                     return {
-                        name, body: name + '\n' + file.text + '\n' + content.link('Content'),
+                        key: name, name, body: name + '\n' + file.text + '\n' + content.link('Content'),
                         context: { name, version: file.version, writable },
                     };
                 });
@@ -69,15 +67,14 @@ export default createApp({
             if (content === undefined) return fileUnavailable;
             const existing = current.files.get(name);
             if (existing) {
-                const id = readViewId(existing.view);
+                const id = readViewId(File, name);
                 return id === undefined ? success : { success: true, data: { view_id: id } };
             }
-            const file = { view: createView(File, { idPrefix: 'doc' }), ...content };
-            const next = { ...current, files: new Map(current.files).set(name, file) };
+            const next = { ...current, files: new Map(current.files).set(name, content) };
             const result = app.publish(() => frames(next));
             if (!result.ok) return rejectedPageChange(result.issue);
             current = next;
-            const id = result.viewId(file.view);
+            const id = result.viewId(File, name);
             return id === undefined ? success : { success: true, data: { view_id: id } };
         }
         function refresh(journalWritten = true): ToolResult {

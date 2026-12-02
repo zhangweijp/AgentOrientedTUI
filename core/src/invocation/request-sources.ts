@@ -1,7 +1,6 @@
 import { plainConfigObject } from '../snapshot/projection-limits.js';
 import { LOCAL_JSON_LIMITS } from '../snapshot/snapshot-support.js';
-import { isAppId, isInstanceName } from '../snapshot/types.js';
-import { viewToolReceiver } from '../tool/source-binding.js';
+import { isAppId, isInstanceName, type ViewToolReceiver } from '../snapshot/types.js';
 import type { RefArgumentSource } from '../tool/snapshot-value-arguments.js';
 import type {
     AdoptTurnResult, AppObservation, AppObserveResult, CancellationSignal, ExecutionResolver, InspectRefMode, InstanceInteraction,
@@ -12,8 +11,7 @@ import { collectCleanup, noCleanupIssues, type SampleResult, type SnapshotOwner 
 import { inspectTurnRef, readTurnPublicRefs } from './public-refs.js';
 
 export interface SelectedApp extends RefArgumentSource {
-    readonly viewIds: ReadonlySet<string>;
-    readonly toolIds: ReadonlySet<string>;
+    readonly receivers: ReadonlyMap<string, ReadonlyMap<string, ViewToolReceiver>>;
     readonly closeViewIds: ReadonlySet<string>;
     isExecutable(): boolean;
     execution(): ExecutionResolver | undefined;
@@ -70,15 +68,16 @@ export function captureOperation(app: SelectedApp, request: Invocation) {
         return Object.freeze({ status: 'found' as const, source });
     }
 
-    const tool = app.toolIds.has(request.toolId) && tools[request.toolId];
-    if (!tool) return rejectOperation('TOOL_UNAVAILABLE', 'The adopted turn did not select this Tool.');
+    const receivers = app.receivers.get(request.toolId);
+    const tool = tools[request.toolId];
+    if (!receivers || !tool) return rejectOperation('TOOL_UNAVAILABLE', 'The adopted turn did not select this Tool.');
     const single = tool.multiplicity === 'single';
-    if (single ? request.viewId !== undefined : !isInstanceName(request.viewId))
-        return rejectOperation('TOOL_INVALID_ARGS',
-            single ? 'Omit the receiving View ID for a single-instance ViewType.' : 'Supply the receiving View ID.',
-            '$.viewId');
-    const view = views.find(candidate => candidate.type === tool.viewType && (single || candidate.id === request.viewId));
-    const receiver = view && app.viewIds.has(view.id) ? viewToolReceiver(view, tool.id) : undefined;
+    const { viewId } = request;
+    if (single && viewId !== undefined)
+        return rejectOperation('TOOL_INVALID_ARGS', 'Omit the receiving View ID for a single-instance ViewType.', '$.viewId');
+    if (!single && !isInstanceName(viewId))
+        return rejectOperation('TOOL_INVALID_ARGS', 'Supply the receiving View ID.', '$.viewId');
+    const receiver = viewId === undefined ? receivers.values().next().value : receivers.get(viewId);
     if (!receiver) return rejectOperation('TOOL_UNAVAILABLE', 'The selected View cannot receive this Tool in the adopted turn.', '$.viewId');
     const source: InvocationSource = Object.freeze({ ...origin, kind: 'tool', tool, receiver });
     return Object.freeze({ status: 'found' as const, source });
@@ -96,7 +95,7 @@ interface InstalledTurn extends BoundTurn {
     readonly apps: Map<string, TurnApp>;
 }
 
-const selectionFields = ['appId', 'instanceId', 'viewIds', 'toolIds', 'refs', 'closeViewIds'] as const;
+const selectionFields = ['appId', 'instanceId', 'views', 'refs', 'closeViewIds'] as const;
 const settledObservations = new WeakMap<Turn<never>, readonly AppObserveResult[]>();
 
 export function getTurnObservations(turn: Turn<never>): readonly AppObserveResult[] | undefined {

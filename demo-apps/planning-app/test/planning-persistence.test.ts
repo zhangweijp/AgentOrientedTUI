@@ -115,7 +115,7 @@ async function planTools(desktop: IDesktop, running: RunningApp) {
         if (observed?.status !== 'observed') throw new Error(JSON.stringify(observed));
         const { appId, instanceId, views, tools, refs } = observed.observation;
         const adopted = turn.adopt({ apps: [{
-            appId, instanceId, viewIds: views.map(view => view.id), toolIds: tools.map(tool => tool.id),
+            appId, instanceId, views: views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
             refs: refs.map(({ viewId, refId, consumers }) => ({ viewId, refId, ...(consumers ? { consumers } : {}) })),
             closeViewIds: [],
         }] });
@@ -128,13 +128,13 @@ async function planTools(desktop: IDesktop, running: RunningApp) {
     }
 }
 
-async function callTool(desktop: IDesktop, running: RunningApp, toolName: string, input: AppLaunchConfig) {
+async function callTool(desktop: IDesktop, running: RunningApp, toolName: string, args: AppLaunchConfig, refSlots: readonly { param: string }[] = []) {
     const { turn, tools } = await planTools(desktop, running);
     try {
         const tool = tools.find(item => item.name === toolName);
         if (!tool) throw new Error(`Missing tool ${toolName}`);
         return await turn.invoke({
-            kind: 'tool', appId: running.appId, invocationId: randomUUID(), toolId: tool.id, input,
+            kind: 'tool', appId: running.appId, invocationId: randomUUID(), toolId: tool.id, args, refSlots,
         });
     } finally {
         expect(turn.release()).toEqual([]);
@@ -164,8 +164,8 @@ describe('planning-app self-managed sqlite persistence (Worker E2E)', () => {
             await waitForObservedText(firstDesktop, firstApp, 'Legacy Migration Plan');
 
             const openReceipt = await callTool(firstDesktop, firstApp, 'open_plan', {
-                plan: `$ref.${firstApp.appId}.plan_list.unfinished_plans[0]`,
-            });
+                plan: `${firstApp.appId}.plan_list.unfinished_plans[0]`,
+            }, [{ param: 'plan' }]);
             expect(openReceipt).toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
             await waitForObservedText(firstDesktop, firstApp, 'Legacy Task 1');
 
@@ -213,8 +213,8 @@ describe('planning-app self-managed sqlite persistence (Worker E2E)', () => {
         try {
             const desktop = await runtime.createDesktop({ id: desktopId });
             const running = await openPlanning(desktop, 'planning-selection', { planningDbPath: dbPath });
-            const listRef = `$ref.${running.appId}.plan_list`;
-            const detailRef = `$ref.${running.appId}.plan_detail`;
+            const listRef = `${running.appId}.plan_list`;
+            const detailRef = `${running.appId}.plan_detail`;
             const success = { status: 'completed', admitted: true, result: { success: true } };
 
             expect(await callTool(desktop, running, 'create_plan', { title: 'Release', phases: [
@@ -225,10 +225,10 @@ describe('planning-app self-managed sqlite persistence (Worker E2E)', () => {
             const detailBefore = before.views.find(view => view.id === 'plan_detail')!;
             expect(detailBefore.body).toContain('[Review](upcoming_phases[0])');
 
-            expect(await callTool(desktop, running, 'update_plan', { plan: `${listRef}.active_plan`, title: 'Release v2' })).toMatchObject(success);
-            expect(await callTool(desktop, running, 'update_task', { task: `${detailRef}.pending_tasks[1]`, title: 'Ship' })).toMatchObject(success);
-            expect(await callTool(desktop, running, 'complete_task', { task: `${detailRef}.pending_tasks[1]` })).toMatchObject(success);
-            expect(await callTool(desktop, running, 'complete_phase', { phase: `${detailRef}.upcoming_phases[0]` })).toMatchObject({
+            expect(await callTool(desktop, running, 'update_plan', { plan: `${listRef}.active_plan`, title: 'Release v2' }, [{ param: 'plan' }])).toMatchObject(success);
+            expect(await callTool(desktop, running, 'update_task', { task: `${detailRef}.pending_tasks[1]`, title: 'Ship' }, [{ param: 'task' }])).toMatchObject(success);
+            expect(await callTool(desktop, running, 'complete_task', { task: `${detailRef}.pending_tasks[1]` }, [{ param: 'task' }])).toMatchObject(success);
+            expect(await callTool(desktop, running, 'complete_phase', { phase: `${detailRef}.upcoming_phases[0]` }, [{ param: 'phase' }])).toMatchObject({
                 ...success, result: { success: true, data: { tasksCompleted: 1 } },
             });
 
@@ -354,7 +354,7 @@ export default appFactory;
                 kind: 'tool', appId: app1.appId,
                 invocationId: 'create-hang-1',
                 toolId: createTool.id,
-                input: { title: 'Interrupted Plan' },
+                args: { title: 'Interrupted Plan' },
             }, { timeoutMs: 12000 });
 
             const pauseDeadline = Date.now() + 5000;

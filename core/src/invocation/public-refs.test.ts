@@ -36,11 +36,11 @@ describe('Ref inspection and batch reads from adopted data', () => {
         ]);
         const sources = new Map([['files', source]]);
         for (const scope of ['private', 'protected']) {
-            expect(inspectTurnRef(sources, '$ref.files.file.' + scope + '.optional', 'schema')).toEqual({ status: 'ready', schema: field });
-            expect(inspectTurnRef(sources, '$ref.files.file.' + scope, 'value')).toMatchObject({ status: 'rejected', issue: { code: 'REF_VALUE_PRIVATE' } });
+            expect(inspectTurnRef(sources, 'files.file.' + scope + '.optional', 'schema')).toEqual({ status: 'ready', schema: field });
+            expect(inspectTurnRef(sources, 'files.file.' + scope, 'value')).toMatchObject({ status: 'rejected', issue: { code: 'REF_VALUE_PRIVATE' } });
         }
-        expect(inspectTurnRef(sources, '$ref.files.file.public.optional', 'value')).toEqual({ status: 'ready', value: 'original' });
-        expect(inspectTurnRef(sources, '$ref.files.file.public.missing', 'schema')).toMatchObject({ status: 'rejected', issue: { code: 'REF_NOT_VISIBLE' } });
+        expect(inspectTurnRef(sources, 'files.file.public.optional', 'value')).toEqual({ status: 'ready', value: 'original' });
+        expect(inspectTurnRef(sources, 'files.file.public.missing', 'schema')).toMatchObject({ status: 'rejected', issue: { code: 'REF_NOT_VISIBLE' } });
         const all = readTurnPublicRefs(sources);
         expect(all).toEqual({ status: 'ready', refs: [
             { appId: 'files', viewId: 'file', refId: 'public', path: [], value: { optional: 'original' } },
@@ -48,13 +48,13 @@ describe('Ref inspection and batch reads from adopted data', () => {
         if (all.status !== 'ready') throw Error(all.issue.message);
         expect(all.refs[0]?.value).toBe(source.snapshot.refs[refKey('file', 'm:1', 'public')]?.target.payload);
         expect(readTurnPublicRefs(sources, [])).toEqual({ status: 'ready', refs: [] });
-        expect(readTurnPublicRefs(sources, ['$ref.files.file.public.optional', '$ref.files.file.public["optional"]'])).toEqual({
+        expect(readTurnPublicRefs(sources, ['files.file.public.optional', 'files.file.public["optional"]'])).toEqual({
             status: 'ready', refs: [{ appId: 'files', viewId: 'file', refId: 'public', path: ['optional'], value: 'original' }],
         });
-        expect(readTurnPublicRefs(sources, ['$ref.files.file.public', '$ref.files.file.protected'])).toEqual({
+        expect(readTurnPublicRefs(sources, ['files.file.public', 'files.file.protected'])).toEqual({
             status: 'rejected', issue: { code: 'REF_VALUE_PRIVATE', message: expect.any(String) },
         });
-        expect(readTurnPublicRefs(sources, ['$ref.files.file.public', '$ref.files.file.public['])).toEqual({
+        expect(readTurnPublicRefs(sources, ['files.file.public', 'files.file.public['])).toEqual({
             status: 'rejected', issue: { code: 'REF_INSPECTION_INVALID', message: expect.any(String), path: '$.addresses[1]' },
         });
     });
@@ -64,10 +64,10 @@ describe('Ref inspection and batch reads from adopted data', () => {
         const invalid = { status: 'rejected', issue: { code: 'REF_INSPECTION_INVALID', path: '$.addresses[0]' } };
         expect(readTurnPublicRefs(new Map(), addresses)).toMatchObject(invalid);
         let getterCalls = 0;
-        Object.defineProperty(addresses, '0', { enumerable: true, get() { getterCalls++; return '$ref.files.file.selected'; } });
+        Object.defineProperty(addresses, '0', { enumerable: true, get() { getterCalls++; return 'files.file.selected'; } });
         expect(readTurnPublicRefs(new Map(), addresses)).toMatchObject(invalid);
         expect(getterCalls).toBe(0);
-        const ownLength = new Proxy(['$ref.files.file.selected'], {
+        const ownLength = new Proxy(['files.file.selected'], {
             get(target, key, receiver) {
                 if (key === 'length') throw new Error('Array length was read through get');
                 return Reflect.get(target, key, receiver);
@@ -83,8 +83,8 @@ describe('Ref inspection and batch reads from adopted data', () => {
         const expected = { status: 'ready', refs: entries.map(entry => ({ appId: 'files', viewId: 'file', refId: entry.id, path: [], value: entry.value })) };
         expect(readTurnPublicRefs(sources)).toMatchObject({ status: 'ready', refs: [...expected.refs,
             { appId: 'files', viewId: 'file', refId: id, path: [], value: 0 }] });
-        expect(readTurnPublicRefs(sources, entries.map(entry => '$ref.files.file.' + entry.id))).toEqual(expected);
-        const addresses = Array<string>(160).fill('$ref.files.file.' + id);
+        expect(readTurnPublicRefs(sources, entries.map(entry => 'files.file.' + entry.id))).toEqual(expected);
+        const addresses = Array<string>(160).fill('files.file.' + id);
         expect(Buffer.byteLength(JSON.stringify(addresses), 'utf8')).toBeGreaterThan(REF_READ_ADDRESS_LIMITS.maxCanonicalBytes);
         expect(readTurnPublicRefs(sources, addresses)).toEqual(limited);
     });
@@ -95,8 +95,8 @@ describe('Ref inspection and batch reads from adopted data', () => {
     ])('rejects the complete batch on $reason across independent sources', ({ value, schema }) => {
         const entries = [{ id: 'data', scope: 'public' as const, value, schema }];
         const sources = new Map([['a', sample('a', entries)], ['b', sample('b', entries)]]);
-        expect(readTurnPublicRefs(sources, ['$ref.a.file.data'])).toMatchObject({ status: 'ready' });
-        expect(readTurnPublicRefs(sources, ['$ref.b.file.data'])).toMatchObject({ status: 'ready' });
-        expect(readTurnPublicRefs(sources, ['$ref.a.file.data', '$ref.b.file.data'])).toEqual(limited);
+        expect(readTurnPublicRefs(sources, ['a.file.data'])).toMatchObject({ status: 'ready' });
+        expect(readTurnPublicRefs(sources, ['b.file.data'])).toMatchObject({ status: 'ready' });
+        expect(readTurnPublicRefs(sources, ['a.file.data', 'b.file.data'])).toEqual(limited);
     });
 });

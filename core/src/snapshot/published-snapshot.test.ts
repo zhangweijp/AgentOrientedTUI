@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { compileToolParameters } from '../tool/tool-parameters.js';
-import { createSnapshotCore } from './store.js';
+import { createSnapshotCore, originalViewContext } from './store.js';
 import { refKey } from './snapshot-support.js';
 import { validatePreparedSnapshot } from './validate-snapshot.js';
 import { SNAPSHOT_SCHEMA_VERSION } from './types.js';
@@ -38,6 +38,48 @@ function draft() {
 }
 
 describe('Published Snapshot', () => {
+    it('encodes changed public content once and preserves the original Context and digest across recovery', () => {
+        const core = createSnapshotCore({ appId, instanceId });
+        const contextual = [{ ...declarations[0], contextual: true }];
+        const input = (epoch: number, version: number, body = '# Current file') => {
+            const data = draft();
+            data.views[0]!.body = body;
+            return { ...data, sourceEpoch: epoch, viewContexts: { [viewId]: { version } } };
+        };
+        const first = core.committer.accept(input(1, 1), contextual);
+        if (first.status !== 'published') throw Error('Expected the first Frame to publish');
+        const held = core.store.acquire(first.snapshot.id);
+        if (held.status !== 'acquired') throw Error('Expected to retain the original observation');
+        const originalEncode = TextEncoder.prototype.encode;
+        const encode = vi.spyOn(TextEncoder.prototype, 'encode');
+        try {
+            expect(core.committer.accept(input(2, 1))).toMatchObject({ status: 'unchanged', snapshot: first.snapshot });
+            const changed = core.committer.accept(input(3, 2));
+            if (changed.status !== 'published') throw Error('The private Context change must advance the revision');
+            expect(changed.snapshot.revision).toEqual(first.snapshot.revision + 1);
+            expect(changed.snapshot.contentDigest).toBe(first.snapshot.contentDigest);
+            expect(originalViewContext(changed.snapshot, viewId)).toEqual({ version: 2 });
+            expect(encode).not.toHaveBeenCalled();
+
+            encode.mockImplementationOnce(() => { throw Error('encoding failed'); });
+            expect(core.committer.accept(input(4, 3, 'changed body'))).toMatchObject({
+                status: 'rejected', issue: { code: 'SNAPSHOT_SERIALIZATION_ERROR', path: '$' },
+            });
+            expect(core.store.readLatest(appId).status).toBe('degraded');
+            expect(originalViewContext(held.hold.snapshot, viewId)).toEqual({ version: 1 });
+            encode.mockImplementation(originalEncode);
+            const repaired = core.committer.accept(input(5, 3, 'changed body'));
+            if (repaired.status !== 'published') throw Error('Expected recovery from a fresh complete Frame');
+            expect(repaired.snapshot.revision).toBe(changed.snapshot.revision + 1);
+            expect(repaired.snapshot.contentDigest).not.toBe(changed.snapshot.contentDigest);
+            expect(encode).toHaveBeenCalledTimes(2);
+        } finally {
+            encode.mockRestore();
+            held.hold.release();
+            core.lifecycle.dispose();
+        }
+    });
+
     it('accepts a type Tool with opening identity and a Ref parameter with its real View payload owner', () => {
         const result = validatePreparedSnapshot(draft());
         expect(result.ok).toBe(true);

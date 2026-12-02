@@ -16,11 +16,12 @@ function draft(inputSchema = schema(), sequence = 1): any {
 }
 const setup = () => createViewOwnedTools('app', 'run');
 function register(registry: ReturnType<typeof setup>, inputSchema: Readonly<Record<string, unknown>> = input()) {
-    registry.defineViewTypes([{ name: "FileDetail", multiplicity: 'multiple', contextual: false, tools: [{ name: 'inspect', description: 'Inspect', inputSchema, execute: () => ({ success: true }) }] }]);
+    registry.defineViewTypes([{ name: 'FileDetail', multiplicity: 'multiple', idPrefix: 'fd', contextual: false,
+        tools: [{ name: 'inspect', description: 'Inspect', inputSchema, execute: () => ({ success: true }) }] }]);
 }
 function publish(registry: ReturnType<typeof setup>) {
-    const frame = prepareMountedFrame(registry, [1, 2].map(() => ({
-        idPrefix: 'fd', type: 'FileDetail', owner: {},
+    const frame = prepareMountedFrame(registry, ['one', 'two'].map(key => ({
+        type: 'FileDetail', key,
     })));
     frame.accept();
     return frame;

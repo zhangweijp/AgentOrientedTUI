@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import Type from 'typebox';
 import { createRuntime, readAppManifest } from '@aotui/runtime';
 import { createViewOwnedTools } from '@aotui/core/producer';
 import { projectNativeToolSchema } from '@aotui/runtime/adapters';
@@ -40,7 +39,7 @@ function checkSchemaCapacity() {
     name: 'Capacity',
     tools: { read: {
       description: 'Read the selected value.',
-      inputSchema: Type.Object({ target: refParam(refType, Type.Object({}, { additionalProperties: false })) }, { description: padding, additionalProperties: false }),
+      inputSchema: { type: 'object', properties: { target: refParam(refType, { type: 'object', properties: {}, additionalProperties: false }) }, required: ['target'], description: padding, additionalProperties: false },
       execute: () => ({ success: true }),
     } },
   });
@@ -80,8 +79,7 @@ try {
   await mkdir(broken, { recursive: true });
   await writeFile(new URL('index.mjs', broken), "export { broken as default } from '../full-out/ref-prompt-app.js';\n");
   await writeFile(new URL('aoapp.json', broken), JSON.stringify({
-    app_name: 'refs', version: '0.1.0', toolAuthoringProtocol: 'view-type-tools-v11',
-    appLifecycleSupport: 'app-lifecycle-v4', entry: { main: './index.mjs' },
+    app_name: 'refs', version: '0.1.0', entry: { main: './index.mjs' },
   }));
   const brokenId = 'broken_refs';
   const manifest = await readAppManifest(fileURLToPath(broken));
@@ -100,7 +98,7 @@ try {
     modulePath: fileURLToPath(new URL('./full-out/ref-prompt-app.js', import.meta.url)) });
   const app = await desktop.openApp('refs_install', { policy: {
     project: ({ source }) => ({
-      toolIds: Object.keys(source.tools),
+      views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
       refs: Object.values(source.refs).map(({ ownerViewId: viewId, id: refId }) => ({ viewId, refId })),
       closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
     }),
@@ -129,12 +127,13 @@ try {
         [active] = adopted;
         turn.adoptions.push('adopted');
       });
-      for (const { invocationId, source: origin, rawInput } of capture.authorized) {
+      for (const { invocationId, source: origin, rawArgs, refSources } of capture.authorized) {
         assert.equal(origin.kind, 'tool');
         assert.equal(origin.appId, app.appId);
         assert.equal(origin.instanceId, app.instanceId);
+        const refSlots = refSources.map(({ param, index }) => index === undefined ? { param } : { param, index });
         const request = { kind: origin.kind, appId: origin.appId, toolId: origin.tool.id, invocationId,
-          viewId: origin.receiver.viewId, input: rawInput };
+          viewId: origin.receiver.viewId, args: rawArgs, ...(refSlots.length ? { refSlots } : {}) };
         turn.receipts.push({ request, tool: origin.tool.name, result: await app.readReceipt(invocationId) });
       }
     }
@@ -234,7 +233,17 @@ try {
       assert.notEqual(request.invocationId, id);
       assert.ok(!JSON.stringify(modelResult).includes(request.invocationId));
       assert.equal(request.viewId, 'editor_3');
-      assert.deepEqual({ ...request.input }, args);
+      const expectedArgs = { ...args };
+      const expectedSlots = [];
+      if (typeof args.target === 'string') {
+        expectedArgs.target = args.target.slice('$ref.'.length);
+        expectedSlots.push({ param: 'target' });
+      } else if (Array.isArray(args.target)) {
+        expectedArgs.target = args.target.map(value => value.slice('$ref.'.length));
+        for (const index of args.target.keys()) expectedSlots.push({ param: 'target', index });
+      }
+      assert.deepEqual({ ...request.args }, expectedArgs);
+      assert.deepEqual(request.refSlots ?? [], expectedSlots);
       assert.equal(result.status, 'completed', name + ': ' + JSON.stringify(result));
       assert.equal(result.admitted, true);
       assert.equal(result.result.success, true);

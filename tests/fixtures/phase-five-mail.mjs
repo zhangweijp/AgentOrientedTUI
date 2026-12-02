@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { threadId } from 'node:worker_threads';
-import { createApp, createView, defineViewType } from '@aotui/sdk';
+import { createApp, defineViewType } from '@aotui/sdk';
 
 export default createApp({
     app_name: 'mail',
@@ -10,7 +10,7 @@ export default createApp({
         const folder = app.launchConfig.folder;
         const Control = defineViewType({ name: 'control', multiplicity: 'single', tools: {
             replace: { description: 'Open a new blank draft in place of the current one.', execute() {
-                draft = createView(Draft);
+                draftKey++;
                 body = 'A new draft';
                 return publish();
             } },
@@ -30,11 +30,10 @@ export default createApp({
                 },
             },
         } });
-        const control = createView(Control);
-        let draft = createView(Draft), body = 'Ready to choose recipients';
+        let draftKey = 1, body = 'Ready to choose recipients';
         app.defineViewTypes([Control, Draft]);
         function publish() {
-            const result = app.publish(() => [control.frame({ body: 'Manage draft' }), draft.frame({ body })]);
+            const result = app.publish(() => [Control.frame({ body: 'Manage draft' }), Draft.frame({ key: String(draftKey), body })]);
             if (!result.ok) throw new Error(result.issue.message);
             return { success: true };
         }

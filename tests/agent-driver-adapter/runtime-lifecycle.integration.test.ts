@@ -38,7 +38,7 @@ beforeAll(async () => {
     await writeFile(modulePath, `
 import { appendFileSync } from 'node:fs';
 import { isMainThread } from 'node:worker_threads';
-import { createApp, createView, defineViewType, refParam } from ${JSON.stringify(sdk)};
+import { createApp, defineViewType, refParam } from ${JSON.stringify(sdk)};
 if (isMainThread) throw Error('App code was loaded by registration');
 export default createApp({ app_name: 'interaction_example', initialize(app) {
     const text = { type: 'string' };
@@ -58,10 +58,9 @@ export default createApp({ app_name: 'interaction_example', initialize(app) {
             execute({ input, context }) { return { success: true, data: { original: context.name, selected: input.selected.name } }; } },
     }, onClose: { execute() { return { success: true }; } } });
     app.defineViewTypes([Guide, Detail]);
-    const guide = createView(Guide), detail = createView(Detail);
     let value = 'original';
     function render() {
-        return app.publish(() => [guide.frame(), detail.frame(({ ref }) => {
+        return app.publish(() => [Guide.frame(), Detail.frame(({ ref }) => {
             ref('file', { name: value }, { refType: 'File', schema: payload, scope: 'public' });
             return { body: value, context: { name: value } };
         })]);
@@ -80,7 +79,7 @@ afterAll(async () => {
 const installation = (extra: Partial<Pick<RegisterAppOptions, 'toolsEnabled' | 'config'>> = {}) => ({
     installationId: 'files', name: 'interaction_example', modulePath, ...extra,
 });
-const address = (app: RunningApp) => '$ref.' + app.appId + '.detail.file';
+const address = (app: RunningApp) => app.appId + '.detail.file';
 
 function adopt(turn: Turn<RunningApp>, observation: AppObservation) {
     const acquired = turn.adopt({ apps: [observationSelection(observation)] });
@@ -90,7 +89,7 @@ function adopt(turn: Turn<RunningApp>, observation: AppObservation) {
 
 const grants: AppInteractionPolicy['project'] = ({ source }) => ({
     refs: Object.values(source.refs).map(({ ownerViewId: viewId, id: refId }) => ({ viewId, refId })),
-    toolIds: Object.keys(source.tools), closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
+    views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
 });
 function gate() {
     let release!: () => void;
@@ -133,16 +132,16 @@ it.each([undefined, true, false])('preserves the fixed Host execution gate %s ov
             expect(context.messages.some(message => String(message.content).includes('view_id="detail"'))).toBe(true);
             expect(Boolean(context.tools[select])).toBe(toolsEnabled !== false);
             if (toolsEnabled !== false) {
-                expect(await context.executeTool?.(select, { selected: address(app) }, 'typed'))
+                expect(await context.executeTool?.(select, { selected: '$ref.' + address(app) }, 'typed'))
                     .toMatchObject({ outcomeStatus: 'succeeded', result: { original: 'original', selected: 'original' } });
                 expect(await context.executeTool?.(write, { text: 'declined' }, 'declined'))
                     .toMatchObject({ outcomeStatus: 'failed', error: { code: 'E_HANDLER_ERROR', message: 'Business declined' } });
                 expect(await context.executeTool?.(write, { text: 'throw' }, 'throw'))
                     .toMatchObject({ outcomeStatus: 'unknown' });
                 expect(authorized).toMatchObject([
-                    { source: { tool: { name: 'choose' } }, rawInput: { selected: address(app) } },
-                    { source: { tool: { name: 'write' } }, rawInput: { text: 'declined' } },
-                    { source: { tool: { name: 'write' } }, rawInput: { text: 'throw' } },
+                    { source: { tool: { name: 'choose' } }, rawArgs: { selected: address(app) } },
+                    { source: { tool: { name: 'write' } }, rawArgs: { text: 'declined' } },
+                    { source: { tool: { name: 'write' } }, rawArgs: { text: 'throw' } },
                 ]);
                 const [, declined, thrown] = authorized;
                 expect(await app.readReceipt(declined!.invocationId))
@@ -186,7 +185,7 @@ it.each(['project', 'authorize'] as const)('joins in-flight %s before physical o
                 const snapshot: AppObservation = observed.observation;
                 adopt(turn, snapshot);
                 return await turn.invoke({ kind: 'tool', appId: app.appId, invocationId: 'during-policy',
-                    toolId: snapshot.tools.find(tool => tool.name === 'write')!.id, input: { text: 'must not run' } });
+                    toolId: snapshot.tools.find(tool => tool.name === 'write')!.id, args: { text: 'must not run' } });
             } finally { expect(turn.release()).toEqual([]); }
         })();
         await started.open;

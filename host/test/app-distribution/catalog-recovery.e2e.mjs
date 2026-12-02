@@ -168,15 +168,13 @@ async function runNpm(facts) {
         await createFile(join(folder, 'package.json'), JSON.stringify({
             name: packageName, version, type: 'module', main: './app.js', files: ['app.js', 'aoapp.json'],
         }));
-        await createFile(join(folder, 'aoapp.json'), JSON.stringify({ app_name: appName, version, entry: { main: entry },
-            toolAuthoringProtocol: 'view-type-tools-v11', appLifecycleSupport: 'app-lifecycle-v4' }));
-        await createFile(join(folder, 'entry.mjs'), `import { createApp, createView, defineViewType } from ${JSON.stringify(sdkEntry)};
+        await createFile(join(folder, 'aoapp.json'), JSON.stringify({ app_name: appName, version, entry: { main: entry } }));
+        await createFile(join(folder, 'entry.mjs'), `import { createApp, defineViewType } from ${JSON.stringify(sdkEntry)};
 const Notes = defineViewType({ name: 'Notes', multiplicity: 'single' });
 export default createApp({ app_name: ${JSON.stringify(appName)},
     initialize(app) {
         app.defineViewTypes([Notes]);
-        const note = createView(Notes);
-        const result = app.publish(() => [note.frame({ body: ${JSON.stringify(body)} })]);
+        const result = app.publish(() => [Notes.frame({ body: ${JSON.stringify(body)} })]);
         if (!result.ok) throw new Error(result.issue.message);
     },
 });

@@ -32,7 +32,7 @@ beforeAll(async () => {
         import { existsSync, writeFileSync } from 'node:fs';
         import { join } from 'node:path';
         import { setTimeout } from 'node:timers/promises';
-        import { createApp, createView, defineViewType } from ${JSON.stringify(sdk)};
+        import { createApp, defineViewType } from ${JSON.stringify(sdk)};
 
         export default createApp({ app_name: 'node_files', initialize(app) {
             const path = name => join(app.launchConfig.directory, name);
@@ -44,7 +44,7 @@ beforeAll(async () => {
                     read: {
                         description: 'Read the frozen version',
                         inputSchema: { type: 'object', properties: { n: { type: 'integer' } }, required: ['n'] },
-                        enabled: context => context.enabled,
+                        enabled: ({ context }) => context.enabled,
                         execute: ({ context }) => ({ success: true, data: { version: context.version } }),
                     },
                     change: { description: 'Disable reads on the current page', execute() {
@@ -55,7 +55,7 @@ beforeAll(async () => {
                         return { success: !result.ok };
                     } },
                     reopen: { description: 'Open a replacement page', execute() {
-                        enabled = true; page = createView(detail); return { success: publish().ok };
+                        enabled = true; opening++; return { success: publish().ok };
                     } },
                     size: {
                         description: 'Measure a business input',
@@ -70,18 +70,17 @@ beforeAll(async () => {
                     } },
                 },
                 onClose: { execute() {
-                    return { success: app.publish(() => [guidePage.frame()]).ok };
+                    return { success: app.publish(() => [guide.frame()]).ok };
                 } },
             });
             app.defineViewTypes([guide, detail]);
-            const guidePage = createView(guide);
-            let page = createView(detail);
+            let opening = 1;
             function publish() {
-                return app.publish(() => [guidePage.frame(), page.frame(({ ref }) => {
+                return app.publish(() => [guide.frame(), detail.frame(({ ref }) => {
                     ref('entries', [version], { scope: 'protected', refType: 'List', itemType: 'Number',
                         schema: { type: 'array', items: { type: 'integer' } },
                     });
-                    return { body: 'detail ' + version, context: { version, enabled } };
+                    return { key: String(opening), body: 'detail ' + version, context: { version, enabled } };
                 })]);
             }
             app.signal.addEventListener('abort', () => writeFileSync(path('stopped'), ''), { once: true });
@@ -307,14 +306,12 @@ it('reports a cleanup failure and a drained channel while a Worker still keeps a
 });
 
 it.each([
-    { factory: { initialize: null }, code: 'APP_INVALID_EXPORT' },
-    { factory: { toolAuthoringProtocol: 'view-type-tools-v9', appLifecycleSupport: 'app-lifecycle-v4' }, code: 'APP_AUTHORING_PROTOCOL_UNSUPPORTED' },
-    { factory: { toolAuthoringProtocol: 'view-type-tools-v11', appLifecycleSupport: 'app-lifecycle-v3' }, code: 'APP_LIFECYCLE_UNSUPPORTED' },
-    { factory: { toolAuthoringProtocol: 'view-type-tools-v11', appLifecycleSupport: 'app-lifecycle-v4', app_name: 'different' }, code: 'APP_IDENTITY_MISMATCH' },
-])('rejects an incompatible factory with $code and releases an uninitialized Worker', async ({ factory, code }) => {
-    const run = await launch({ source: `
-        export default { app_name: 'node_files', initialize() { throw new Error('must not run'); }, ...${JSON.stringify(factory)} };
-    ` });
+    ["{ app_name: 'node_files', initialize() {} }", 'APP_INVALID_EXPORT'],
+    ["{ app_name: 'node_files', connect() {} }", 'APP_INVALID_EXPORT'],
+    ["{ app_name: 'different', connect() { throw Error('must not enter'); } }", 'APP_IDENTITY_MISMATCH'],
+    ["{ app_name: 'node_files', connect(send) { return () => send({ type:'hello', protocol:'aotui-app', major:4 }); } }", 'PROTOCOL_UNSUPPORTED'],
+])('rejects an incompatible factory with %s and releases an uninitialized Worker', async (factory, code) => {
+    const run = await launch({ source: 'export default ' + factory });
     try {
         expect(await run.request({ kind: 'initialize', id: 'init' })).toMatchObject({ status: 'failed', issue: { code } });
         expect(await run.request({ kind: 'close', id: 'close' })).toMatchObject({ status: 'done', cleanup: { status: 'not-required' } });
@@ -326,15 +323,16 @@ it('preserves the first startup failure and cleans up its partially initialized 
     const run = await launch({ source: `
         import { writeFileSync } from 'node:fs';
         import { join } from 'node:path';
-        export default {
-            app_name: 'node_files', appLifecycleSupport: 'app-lifecycle-v4', toolAuthoringProtocol: 'view-type-tools-v11',
+        import { createApp } from ${JSON.stringify(new URL('../../../sdk/dist/index.js', import.meta.url).href)};
+        export default createApp({
+            app_name: 'node_files',
             initialize(context) {
-                context.appLifecycle.register({ close() {
+                context.registerLifecycle({ close() {
                     writeFileSync(join(context.launchConfig.directory, 'partial-cleanup'), '');
                 } });
                 throw Object.assign(new Error('Workspace path missing'), { path: 'config.workspace' });
             },
-        };
+        });
     ` });
     try {
         const failure = await run.start();
@@ -344,5 +342,36 @@ it('preserves the first startup failure and cleans up its partially initialized 
         expect(await run.request({ kind: 'close', id: 'close' })).toMatchObject({ status: 'done', cleanup: { status: 'completed' } });
         await expect(readFile(join(run.directory, 'partial-cleanup'))).resolves.toBeDefined();
         await run.received('exited');
+    } finally { await run.handle.terminate(); }
+});
+
+it.each([false, true])('settles a stop during startup with author entry %s', async entered => {
+    const sdk = new URL('../../../sdk/dist/index.js', import.meta.url).href;
+    const run = await launch({ source: `
+        import { appendFileSync, writeFileSync } from 'node:fs';
+        import { join } from 'node:path';
+        import { createApp } from ${JSON.stringify(sdk)};
+        export default createApp({ app_name: 'node_files', async initialize(app) {
+            const dir = app.launchConfig.directory;
+            writeFileSync(join(dir, 'entered'), '');
+            await new Promise(resolve => app.signal.addEventListener('abort', resolve, {once: true}));
+            app.registerLifecycle({close() { appendFileSync(join(dir, 'cleanup'), 'once'); }});
+        }});
+    ` });
+    try {
+        expect(await run.request({ kind: 'initialize', id: 'init' })).toHaveProperty('status', 'ready');
+        if (entered) {
+            run.send({ kind: 'open', id: 'opening' });
+            await vi.waitFor(() => readFile(join(run.directory, 'entered')));
+        }
+        expect(await run.request({ kind: 'stop', id: 'stop' })).toHaveProperty('status', 'done');
+        const result = entered ? await run.received('reply', 'opening') : await run.request({ kind: 'open', id: 'opening' });
+        expect(result).toMatchObject({ status: 'failed', issue: { code: 'APP_STOPPED' } });
+        expect(await run.request({ kind: 'close', id: 'close' })).toMatchObject({
+            status: 'done', cleanup: { status: entered ? 'completed' : 'not-required' },
+        });
+        await run.received('exited');
+        if (entered) expect(await readFile(join(run.directory, 'cleanup'), 'utf8')).toBe('once');
+        else await expect(readFile(join(run.directory, 'entered'))).rejects.toHaveProperty('code', 'ENOENT');
     } finally { await run.handle.terminate(); }
 });

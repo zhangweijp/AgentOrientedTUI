@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import * as producer from '@aotui/core/producer';
-import { createApp, createView } from '@aotui/sdk';
+import { createApp } from '@aotui/sdk';
 import { bindAuthor } from '../../../sdk/tests/fixtures/static-tool-cases.mjs';
 import { definePlanningViews } from '../src/tui/planning-tools.js';
 import type { Plan } from '../src/types.js';
@@ -22,7 +21,7 @@ const closeFixtures: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of closeFixtures.splice(0)) await close(); });
 
 async function pageTools(kind: 'list' | 'detail', { activePlan, plans, detailPlanId, ...actions }: FixtureActions) {
-    const run = bindAuthor(producer, { appId: 'planning_app' });
+    const run = bindAuthor({ appId: 'planning_app' });
     closeFixtures.push(run.close);
     const app = createApp({
         app_name: 'planning_app',
@@ -33,21 +32,19 @@ async function pageTools(kind: 'list' | 'detail', { activePlan, plans, detailPla
                 ...actions,
             } as PlanningActions);
             author.defineViewTypes([PlanListType, PlanDetailType]);
-            const list = createView(PlanListType);
-            const detail = createView(PlanDetailType);
             const published = author.publish(() => kind === 'list'
-                ? [list.frame({ body: 'Plan List', context: { activePlanId: activePlan?.id ?? null } })]
-                : [detail.frame({ body: 'Plan Detail', context: { planId: detailPlanId ?? activePlan!.id } })]);
+                ? [PlanListType.frame({ body: 'Plan List', context: { activePlanId: activePlan?.id ?? null } })]
+                : [PlanDetailType.frame({ body: 'Plan Detail', context: { planId: detailPlanId ?? activePlan!.id } })]);
             expect(published.ok).toBe(true);
         },
     });
-    await app.initialize(run.context);
-    const published = run.projection.nextPublication();
+    await run.open(app);
+    const published = run.sample();
     if (!('draft' in published)) throw new Error(published.failure.issue.message);
     const [view] = published.draft.views;
     return Object.fromEntries(Object.values(published.draft.tools).map(tool => [tool.name, {
         async execute(input: Readonly<Record<string, unknown>>) {
-            const receipt = await run.registry.invokeTypeTool(tool, { viewId: view.id, viewInstanceId: view.viewInstanceId }, input, published.draft.viewContexts?.[view.id]);
+            const receipt = await run.invokeTool(tool, { viewId: view.id, viewInstanceId: view.viewInstanceId }, input, published.draft.viewContexts?.[view.id]);
             if (receipt.status !== 'completed') throw new Error(JSON.stringify(receipt));
             return receipt.result;
         },

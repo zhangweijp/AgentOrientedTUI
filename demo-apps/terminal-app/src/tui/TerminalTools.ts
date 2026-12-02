@@ -1,5 +1,4 @@
 import { defineViewType, type ToolResult } from '@aotui/sdk';
-import Type from 'typebox';
 import type { TerminalSession } from '../types.js';
 import { rootBody } from './RootView.js';
 
@@ -12,13 +11,13 @@ interface TerminalActions {
 
 type TerminalContext = Pick<TerminalSession, 'id' | 'status' | 'cwd'>;
 
-const commandInput = Type.Object({
-    command: Type.String({ description: 'Shell command' }),
-}, { additionalProperties: false });
+const commandInput = { type: 'object', properties: {
+    command: { type: 'string', description: 'Shell command' },
+}, required: ['command'], additionalProperties: false } as const;
 
-const loadMoreOutputInput = Type.Object({
-    tail_lines: Type.Number({ description: 'Positive number of additional lines' }),
-}, { additionalProperties: false });
+const loadMoreOutputInput = { type: 'object', properties: {
+    tail_lines: { type: 'number', description: 'Positive number of additional lines' },
+}, required: ['tail_lines'], additionalProperties: false } as const;
 
 export function defineTerminalViews({ closeTerminal, sendCommand, sendCommandNewTerminal, setOutputTail }: TerminalActions) {
     const RootType = defineViewType({ name: 'Root', id: 'root', staticText: rootBody });
@@ -29,10 +28,10 @@ export function defineTerminalViews({ closeTerminal, sendCommand, sendCommandNew
         },
     } });
 
-    const TerminalType = defineViewType<TerminalContext>()({ name: 'Terminal', multiplicity: 'multiple', tools: {
+    const TerminalType = defineViewType<TerminalContext>()({ name: 'Terminal', multiplicity: 'multiple', idPrefix: 'terminal', tools: {
         send_command_to_exist_terminal: { description: 'Start a shell command in this Terminal. Read that Terminal View for output and completion.',
             inputSchema: commandInput,
-            enabled: ({ status }) => status !== 'running',
+            enabled: ({ context }) => context.status !== 'running',
             execute: ({ input: { command }, context: { id, cwd } }) => sendCommand(id, cwd, command),
         },
         load_more_output: { description: 'Show more lines of output in this Terminal.',

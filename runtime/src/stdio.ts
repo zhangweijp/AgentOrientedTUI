@@ -1,19 +1,20 @@
 #!/usr/bin/env node
 import type { AppID, AppLaunchConfig, CloseReport, Invocation, Issue, ReceiptAccess,
-    RegisterAppOptions, RunningApp, Turn, TurnSelection, UpdateSignal } from './index.js';
-import type { DesktopCapability, ViewPresentation } from './adapters/index.js';
+    RegisterAppOptions, RunningApp, Turn, TurnSelection, UpdateSignal, ViewGrant } from './index.js';
+import type { BoundPresentation, DesktopCapability, PresentationAdoption, ViewPresentation, WindowState } from './adapters/index.js';
 
 // Keep protocol frames on stdout while the App and Runtime can log to stderr.
 const protocolWrite = process.stdout.write.bind(process.stdout);
 process.stdout.write = process.stderr.write.bind(process.stderr);
 const { createRuntime } = await import('./index.js');
-const { projectDesktop, DESKTOP_TOOL_NAMES, captureSystemInput, inspectRefSchema } = await import('./adapters/index.js');
+const { adoptPresentation, projectDesktop, DESKTOP_TOOL_NAMES, captureSystemInput, inspectRefSchema } = await import('./adapters/index.js');
 const { readRuntimeProtocolIssue } = await import('./adapters/initialization-error.js');
+const { desktopTurnScope } = await import('./engine/core/desktop.js');
 
 const runtime = createRuntime();
 const desktop = await runtime.createDesktop();
 const protocol = 'aotui-stdio';
-const majorVersion = 5;
+const majorVersion = 6;
 const maxRequestBytes = 1024 * 1024;
 const outputEvents = 'output-events';
 const commandApps = 'command-apps';
@@ -21,8 +22,7 @@ const supportedCapabilities = [outputEvents, commandApps];
 
 type WireTurn = Readonly<{ id: string; turn: Turn<RunningApp> }>;
 let preparing: WireTurn | undefined;
-let active: WireTurn | undefined;
-let turnSequence = 0n;
+let active: (WireTurn & Readonly<{ presentation?: BoundPresentation }>) | undefined;
 const subscribed = new Map<string, AppID>();
 let capabilities: ReadonlySet<string> | undefined;
 let closing = false;
@@ -255,7 +255,7 @@ function observe(params: RecordValue) {
 }
 
 function present(params: RecordValue) {
-    only(params, ['turnId', 'apps', 'catalog', 'capabilities', 'compact']);
+    only(params, ['turnId', 'apps', 'catalog', 'capabilities', 'compact', 'excludedTools']);
     const id = text(params, 'turnId');
     const candidate = preparing;
     if (candidate?.id !== id) return { status: 'rejected', issue: inactiveTurn };
@@ -266,7 +266,7 @@ function present(params: RecordValue) {
     });
     const selected = params.apps.map((value: unknown) => {
         const item = record(value, 'an App layout');
-        only(item, ['appId', 'instanceId', 'views', 'collapsed', 'note']);
+        only(item, ['appId', 'instanceId', 'views', 'nativeViews', 'ptcViews']);
         const appId = text(item, 'appId') as AppID, instanceId = text(item, 'instanceId');
         const layout = new Map<string, ViewPresentation>();
         if (!Array.isArray(item.views)) error('INVALID_REQUEST', 'Provide a views layout array.');
@@ -294,42 +294,57 @@ function present(params: RecordValue) {
                 default: error('INVALID_REQUEST', 'Choose body, hint, collapsed or omitted.');
             }
         }
-        return { appId, instanceId, layout, collapsed: optionalBoolean(item, 'collapsed'), note: optionalText(item, 'note') };
+        return { appId, instanceId, layout, nativeViews: item.nativeViews as readonly ViewGrant[] | undefined,
+            ptcViews: item.ptcViews as readonly ViewGrant[] | undefined };
     });
     const installed = new Map(desktop.listApps().map(app => [app.installationId, app]));
-    const catalogIds = strings(params.catalog, 'catalog');
-    if (new Set(catalogIds).size !== catalogIds.length) error('INVALID_REQUEST', 'Choose each catalog installation once.');
-    const catalog = catalogIds.map(id => {
-        const app = installed.get(id) ?? error('INVALID_REQUEST', 'Select an installed application.');
-        const source = selected.find(source => source.appId === app.appId && source.instanceId === app.instanceId);
-        return { app, ...(source?.note === undefined ? {} : { note: source.note }),
-            ...(source?.collapsed === undefined ? {} : { expanded: !source.collapsed }) };
+    if (!Array.isArray(params.catalog)) error('INVALID_REQUEST', 'Provide catalog as an array.');
+    const catalog = params.catalog.map(value => {
+        const item = record(value, 'an App catalog entry');
+        only(item, ['installationId', 'collapsed', 'note']);
+        const installationId = text(item, 'installationId');
+        const app = installed.get(installationId) ?? error('INVALID_REQUEST', 'Select an installed application.');
+        const collapsed = optionalBoolean(item, 'collapsed');
+        return { app, expanded: collapsed === undefined ? undefined : !collapsed, note: optionalText(item, 'note') };
     });
     const result = projectDesktop({ turn: candidate.turn, apps: selected, catalog, capabilities: caps,
-        compact: optionalBoolean(params, 'compact') === true });
+        compact: optionalBoolean(params, 'compact') === true,
+        excludedTools: params.excludedTools as Parameters<typeof projectDesktop>[0]['excludedTools'] });
     if (result.status === 'rejected') return { status: 'rejected', issues: result.issues, systemIssues: result.systemIssues };
-    return { status: 'ready', closeRoutes: result.closeRoutes, views: result.views, desktop: result.desktop, instruction: result.instruction,
-        selection: { turnId: id, apps: result.selection.apps },
+    const adoption = { turnId: id, ...result.adoption };
+    // Reserve the bridge fields for a subsequent adoption request before returning the candidate.
+    if (Buffer.byteLength(JSON.stringify({ id: 0, method: 'adoptTurn', params: { turnId: id, presentation: adoption } })) > maxRequestBytes)
+        return { status: 'rejected', issue: { code: 'TURN_SELECTION_INVALID', message: 'The candidate exceeds the stdio adoption request limit.' } };
+    return { status: 'ready', views: result.views, desktop: result.desktop, instruction: result.instruction, adoption,
+        ptcTools: result.ptcTools, refs: result.refs,
         tools: result.tools.map(({ name, description, inputSchema: schema, route }) => ({
-            name, description, schema, ...(route ? { appId: route.appId, toolId: route.toolId, multiplicity: route.multiplicity } : {}),
+            name, description, schema, ...route,
         })), issues: result.issues, systemIssues: result.systemIssues };
 }
 
 function adoptTurn(params: RecordValue) {
-    only(params, ['turnId', 'selection']);
+    only(params, ['turnId', 'selection', 'presentation']);
     const id = text(params, 'turnId');
     const candidate = preparing;
     if (candidate?.id !== id) return { status: 'rejected', issue: inactiveTurn };
-    const selection = record(params.selection, 'selection');
-    only(selection, ['turnId', 'apps']);
-    if (Object.hasOwn(selection, 'turnId') && selection.turnId !== id)
-        return { status: 'rejected', issue: { code: 'TURN_SELECTION_INVALID',
-            message: 'The presentation belongs to another turn.', path: '$.selection.turnId' } };
-    // Core validates the original observation, identities and complete selection.
-    const result = candidate.turn.adopt({ apps: selection.apps as TurnSelection['apps'] });
+    const standard = Object.hasOwn(params, 'presentation');
+    if (standard === Object.hasOwn(params, 'selection'))
+        return { status: 'rejected', issue: { code: 'TURN_SELECTION_INVALID', message: 'Provide either presentation or selection.' } };
+    let result: ReturnType<typeof adoptPresentation> | ReturnType<WireTurn['turn']['adopt']>;
+    if (standard) {
+        const { turnId, ...adoption } = record(params.presentation, 'presentation');
+        if (turnId !== id) return { status: 'rejected', issue: { code: 'TURN_SELECTION_INVALID',
+            message: 'The presentation belongs to another turn.', path: '$.presentation.turnId' } };
+        result = adoptPresentation(desktop, candidate.turn, { status: 'ready', turn: candidate.turn,
+            adoption: adoption as unknown as PresentationAdoption });
+    } else {
+        const selection = record(params.selection, 'selection');
+        only(selection, ['apps']);
+        result = candidate.turn.adopt({ apps: selection.apps as TurnSelection['apps'] });
+    }
     if (result.status === 'rejected') return result;
     preparing = undefined;
-    active = candidate;
+    active = { ...candidate, ...('invokeNative' in result ? { presentation: result } : {}) };
     return { status: 'adopted', turnId: id, cleanupIssues: result.cleanupIssues };
 }
 
@@ -370,17 +385,33 @@ async function dispatch(method: string, params: RecordValue): Promise<unknown> {
         case 'beginTurn': {
             only(params, []);
             const turn = desktop.beginTurn();
-            const id = 'turn-' + ++turnSequence;
+            const id = desktopTurnScope(desktop, turn)!;
             preparing = { id, turn };
             return { turnId: id };
         }
         case 'observe': return observe(params);
         case 'presentTurn': return present(params);
         case 'adoptTurn': return adoptTurn(params);
+        case 'invokeNative': {
+            only(params, ['turnId', 'name', 'args', 'callId', 'timeoutMs', 'windowState']);
+            if (!currentTurn(params)) return { kind: 'rejected', issue: inactiveTurn };
+            const presentation = active?.presentation;
+            if (!presentation) return { kind: 'rejected', issue: { code: 'TOOL_UNAVAILABLE',
+                message: 'This Turn was adopted without a standard presentation.' } };
+            const result = await presentation.invokeNative(text(params, 'name'), params.args, text(params, 'callId'), {
+                ...waitOptions(params), windowState: params.windowState as WindowState | undefined,
+            });
+            if (result.kind !== 'openApp') return result;
+            if (closing || inputStopped) error(connectionClosing.code, connectionClosing.message);
+            return { kind: 'openApp', result: opened(result.result) };
+        }
         case 'invoke': {
             const { turnId: _turnId, timeoutMs: _timeout, ...invocation } = params;
             const current = currentTurn(params);
             if (!current) return { status: 'rejected', admitted: false, issue: inactiveTurn };
+            if (Object.hasOwn(invocation, 'input')) return { status: 'rejected', admitted: false, issue: {
+                code: 'INVOCATION_INVALID', message: 'Use args and optional refSlots for a Host Tool invocation.', path: '$.input',
+            } };
             return current.invoke(invocation as Invocation, waitOptions(params));
         }
         case 'readPublicRefs': {
@@ -461,6 +492,7 @@ const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 async function respond(line: Buffer) {
     let id: RequestId | null = null;
     let method: string | undefined;
+    let nativeName: unknown;
     let payload: { result: unknown } | { error: Issue };
     try {
         let parsed: unknown;
@@ -473,8 +505,10 @@ async function respond(line: Buffer) {
         id = requestId;
         requests.add(id);
         method = text(request, 'method');
+        if (method === 'invokeNative') nativeName = own(request.params, 'name');
         payload = { result: await dispatch(method, request.params === undefined ? {} : record(request.params, 'params')) };
-    } catch (cause) { payload = { error: method === 'openApp' ? openAppIssue(cause) : issueFrom(cause) }; }
+    } catch (cause) { payload = { error: method === 'openApp' || nativeName === DESKTOP_TOOL_NAMES.open
+        ? openAppIssue(cause) : issueFrom(cause) }; }
     try { await sendFrame({ id, ...payload }); }
     finally { if (id !== null) requests.delete(id); }
 }

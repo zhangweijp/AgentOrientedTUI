@@ -88,7 +88,7 @@ it('binds one observation to the original Desktop, Turn and running handle', asy
             expect(await turn.observe([app])).toMatchObject({ status: 'rejected', issue: { code: 'TURN_ALREADY_OBSERVED' } });
             expect(await other.observe([isolated])).toMatchObject({ status: 'observed' });
             const selection = { turn, apps: [{ appId: app.appId, instanceId: app.instanceId,
-                viewIds: [], toolIds: [], refs: [], closeViewIds: [] }] };
+                views: [], refs: [], closeViewIds: [] }] };
             expect(other.adopt(selection).status).toBe('rejected');
             expect(turn.adopt(selection)).toMatchObject({ status: 'adopted' });
             expect(turn.isCurrent).toBe(true);

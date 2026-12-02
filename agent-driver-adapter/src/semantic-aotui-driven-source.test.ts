@@ -14,6 +14,11 @@ import { createProviderToolSchemaPolicy, type MeasureModelRequest } from '@aotui
 // The Adapter unit fixture injects Desktop outcomes, including intentionally
 // malformed metadata. The Worker E2E uses the real Core Turn and Presenter.
 const settled = vi.hoisted(() => new WeakMap<Turn<never>, readonly AppObserveResult[]>());
+const scopes = vi.hoisted(() => new WeakMap<Turn<never>, string>());
+vi.mock('../../runtime/dist/engine/core/desktop.js', async importOriginal => ({
+    ...await importOriginal<typeof import('../../runtime/dist/engine/core/desktop.js')>(),
+    desktopTurnScope: (_desktop: IDesktop, turn: Turn<never>) => scopes.get(turn),
+}));
 vi.mock('@aotui/core/host', async importOriginal => ({
     ...await importOriginal<typeof import('@aotui/core/host')>(),
     getTurnObservations: (turn: Turn<never>) => settled.get(turn),
@@ -133,6 +138,7 @@ function harness(installed = [app('one')], options: SemanticAOTUIDrivenSourceOpt
                     return cleanup.flatMap(release => release());
                 },
             };
+            scopes.set(turn, crypto.randomUUID());
             held.set(turn, releases);
             preparing = turn;
             return turn;
@@ -143,7 +149,10 @@ function harness(installed = [app('one')], options: SemanticAOTUIDrivenSourceOpt
             return { appId: id as AppID, instanceId: id + '-instance' };
         }),
         beginAppClose: vi.fn(async (_appId: string, _instance: string) => ({ ok: true, resourcesReleased: true })),
-        beginCloseApp: (appId: string, instanceId: string) => ({ completion: desktop.beginAppClose(appId, instanceId) }),
+        beginCloseApp: (appId: string, instanceId: string) => {
+            const completion = desktop.beginAppClose(appId, instanceId);
+            return { completion, wait: async () => ({ status: 'settled', report: { scope:'app', appId, failures:[], ...await completion } }) };
+        },
         output: { subscribe: vi.fn((listener: (signal: UpdateSignal) => void) => updates.add(listener)),
             unsubscribe: vi.fn((listener: (signal: UpdateSignal) => void) => updates.delete(listener)) },
         getRunningApp: vi.fn((appId: string, instanceId: string) => {
@@ -323,7 +332,7 @@ describe('SemanticAOTUIDrivenSource', () => {
         for (const args of [{}, { app_id: 1 }, { app_id: 'one', extra: true }, Object.assign(Object.create({ app_id: 'one' }), { extra: true }),
             Object.defineProperty({}, 'app_id', { enumerable: true, get: getter })]) {
             expect(await first.executeTool!(closeApp, args, 'malformed')).toMatchObject({
-                outcomeStatus: 'rejected', error: { code: 'INVALID_APP_TARGET' },
+                outcomeStatus: 'rejected', error: { code: 'INVALID_SYSTEM_INPUT' },
             });
         }
         expect(getter).not.toHaveBeenCalled();
@@ -412,7 +421,7 @@ describe('SemanticAOTUIDrivenSource', () => {
         const target = { app_id: 'one', view_id: 'workspace' };
         try {
             expect(h.adopt.mock.calls[0]?.[0].apps[0]).toMatchObject({
-                viewIds: ['workspace'], toolIds: ['tool'], refs: [{ viewId: 'workspace', refId: 'selected' }], closeViewIds: ['workspace'],
+                views: [{viewId: 'workspace', toolIds: ['tool']}], refs: [{ viewId: 'workspace', refId: 'selected' }], closeViewIds: ['workspace'],
             });
             expect(await initial.executeTool!('system-collapse_view', { ...target, note: 'Keep selection' }, 'fold')).toMatchObject({ outcomeStatus: 'succeeded' });
             expect(await initial.executeTool!(edit, {}, 'after-fold')).toMatchObject({ outcomeStatus: 'succeeded' });
@@ -421,7 +430,7 @@ describe('SemanticAOTUIDrivenSource', () => {
             expect(JSON.stringify(folded.messages)).toContain('Keep selection');
             expect(JSON.stringify(folded.messages)).not.toContain('$ref.one.workspace.selected');
             expect(h.adopt.mock.calls.at(-1)?.[0].apps[0]).toMatchObject({
-                viewIds: [], toolIds: [], refs: [], closeViewIds: ['workspace'],
+                views: [], refs: [], closeViewIds: ['workspace'],
             });
             expect(await folded.executeTool!('system-close_view', target, 'independent-close')).toMatchObject({ outcomeStatus: 'succeeded' });
             const close = h.clients[0]!.client.invoke.mock.calls.at(-1)?.[0];
@@ -457,7 +466,7 @@ describe('SemanticAOTUIDrivenSource', () => {
             const result = await collapsed.executeTool!('system-expand_view', target, 'expand', { checkExpansion });
             expect(checkExpansion).toHaveBeenCalledOnce();
             if (change === 'retitle') expect(result).toMatchObject({ outcomeStatus: 'succeeded' });
-            else expect(result?.error?.code).toBe('VIEW_STATE_CHANGED');
+            else expect(result?.error?.code).toBe('VIEW_INSTANCE_REVOKED');
         } finally {
             await collapsed.release?.();
             h.source.dispose();
@@ -684,7 +693,7 @@ describe('SemanticAOTUIDrivenSource', () => {
             ({ status: 'pending', admitted: true, appId, instanceId: 'one-instance', invocationId }));
         const result = await context.executeTool!(name, {}, 'original-native', undefined, signal);
         const [request, options] = h.clients[0].client.invoke.mock.calls[0]!;
-        expect(request).toEqual({ kind: 'tool', appId: 'one', invocationId: expect.any(String), input: {}, toolId: 'tool' });
+        expect(request).toEqual({ kind: 'tool', appId: 'one', invocationId: expect.any(String), args: {}, toolId: 'tool' });
         expect(request.invocationId).not.toBe('original-native');
         expect(options?.signal).toBe(signal);
         expect(result).toMatchObject({ outcomeStatus: 'accepted', toolCallId: 'original-native' });
@@ -762,7 +771,7 @@ describe('SemanticAOTUIDrivenSource', () => {
         await invalid.adopt?.();
         const badClient = h.clients.find(entry => entry.appId === 'bad')!.client;
         expect(badClient.release).not.toHaveBeenCalled();
-        expect(h.adopt.mock.calls[0]![0].apps.find(item => item.appId === 'bad')?.toolIds).toEqual([]);
+        expect(h.adopt.mock.calls[0]![0].apps.find(item => item.appId === 'bad')?.views[0]?.toolIds).toEqual(['tool']);
 
         h.snapshots.set('bad', snapshot('bad', 2, 'read'));
         await invalid.release!();
@@ -874,7 +883,7 @@ it('withdraws hinted business routes and fixed optional Console according to the
         expect(hinted.context.messages.some(message => String(message.content).includes('input tokens'))).toBe(false);
         await hinted.context.adopt?.();
         expect(h.adopt.mock.calls.at(-1)?.[0].apps).toMatchObject([
-            { viewIds: [], toolIds: [], refs: [], closeViewIds: ['workspace'] },
+            { views: [], refs: [], closeViewIds: ['workspace'] },
         ]);
         expect(hinted.context.tools.run_code).toBeDefined();
         const reportId = hinted.context.messages.map(message => String(message.content).match(/report_id ([a-f0-9-]+)/)?.[1]).find(Boolean);
@@ -1018,7 +1027,7 @@ describe('model-visible presentation contract', () => {
             body }] });
         const context = await consume(h.source);
         const message = String(context.messages.find(item => String(item.content).startsWith('<view '))?.content);
-        expect(message.split('\n')[0]).toBe('<view view_id="workspace" view_type="AnyView" app_id="one" app_name="one">');
+        expect(message.split('\n')[0]).toBe('<view view_id="workspace" view_type="AnyView" app_id="one" app_name="one" tools="multi_open_file">');
         expect(message).toContain('\n&lt;view id="literal"&gt;body from file&lt;/view&gt;\n</view>');
         expect(message.match(/<view\b/g)).toHaveLength(1);
         await context.release!(); h.source.dispose();
@@ -1126,7 +1135,7 @@ describe('model-visible presentation contract', () => {
         expect(getReceiver).not.toHaveBeenCalled();
         await two.executeTool!(name, { view_id: 'second', filePath: '/b.txt' }, 'business-id');
         expect(h.clients[0].client.invoke.mock.calls[0]?.[0]).toEqual(expect.objectContaining({
-            toolId: 'tool', viewId: 'second', input: {  filePath: '/b.txt' },
+            toolId: 'tool', viewId: 'second', args: {  filePath: '/b.txt' },
         }));
         await one.release!(); await two.release!(); h.source.dispose();
     });
@@ -1143,7 +1152,7 @@ describe('model-visible presentation contract', () => {
         expect(context.messages.filter(message => String(message.content).startsWith('<view '))).toHaveLength(2);
         await context.executeTool!(name, { view_id: 'second' }, 'receiver');
         expect(h.clients[0].client.invoke.mock.calls[0]?.[0]).toEqual(expect.objectContaining({
-            toolId: 'tool', viewId: 'second', input: {  },
+            toolId: 'tool', viewId: 'second', args: {  },
         }));
         await context.release!(); h.source.dispose();
     });

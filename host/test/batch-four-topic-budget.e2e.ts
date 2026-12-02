@@ -52,7 +52,7 @@ mock.method(runtime, 'createDesktop', (options?: CreateDesktopOptions) => {
     const edited: InvocationContext[] = [];
     authorizedEdits.set(options.id, edited);
     return createRuntimeDesktop({ ...options, policyForApp: () => ({
-        project: ({ source }) => ({ toolIds: Object.keys(source.tools),
+        project: ({ source }) => ({ views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
             refs: Object.values(source.refs).map(ref => ({ viewId: ref.ownerViewId, refId: ref.id })),
             closeViewIds: source.views.filter(view => view.canClose).map(view => view.id) }),
         authorize(context) {
@@ -131,9 +131,9 @@ async function exercise(label: string, sessionId: string, run: RunTurn) {
     const a = preview.views.find(view => view.name === 'a.txt');
     const b = preview.views.find(view => view.name === 'b.txt');
     assert.ok(a && b && a.id !== b.id);
-    const ref = (viewId: string) => '$ref.' + appId + '.' + viewId + '.text';
+    const ref = (viewId: string) => appId + '.' + viewId + '.text';
     const edit = (id: string, viewId: string, text: string) =>
-        modelCall(id, editTool, { view_id: viewId, expected: ref(viewId), text });
+        modelCall(id, editTool, { view_id: viewId, expected: '$ref.' + ref(viewId), text });
     function page(request: Request, viewId: string) {
         const found = modelViews(request.body.messages).filter(view => view.appId === appId && view.id === viewId);
         assert.equal(found.length, 1);
@@ -186,8 +186,8 @@ async function exercise(label: string, sessionId: string, run: RunTurn) {
     assert.notEqual(invocationId, write);
     assert.equal(editAuthorization.source.appId, appId);
     assert.equal(editAuthorization.source.instanceId, owner.app.instanceId);
-    assert.deepEqual({ ...editAuthorization.rawInput }, { text: editedB, expected: ref(b.id) });
-    assert.deepEqual({ ...editAuthorization.effectiveInput }, { text: editedB, expected: originalB });
+    assert.deepEqual({ ...editAuthorization.rawArgs }, { text: editedB, expected: ref(b.id) });
+    assert.deepEqual({ ...editAuthorization.effectiveArgs }, { text: editedB, expected: originalB });
     assert.ok(!inHistory.content.includes(invocationId));
     assert.equal((await owner.app.readReceipt(write)).status, 'unavailable');
     const receipt = await owner.app.readReceipt(invocationId);

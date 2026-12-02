@@ -21,7 +21,7 @@ function fixture(options: { contextual?: boolean; read?: Pick<Tool, 'execute' | 
     registry.defineViewTypes([
         { name: 'Single', multiplicity: 'single', id: 'tab_1', contextual: options.contextual ?? false,
             tools: [{ ...definition, execute, ...options.read }], ...(options.close ? { onClose: options.close } : {}) },
-        { name: 'Tab', multiplicity: 'multiple', contextual: !!options.tabClose, tools: [],
+        { name: 'Tab', multiplicity: 'multiple', idPrefix: 'tab', contextual: !!options.tabClose, tools: [],
             ...(options.tabClose ? { onClose: options.tabClose } : {}) },
         { name: 'Guide', staticText: '' },
     ]);
@@ -33,17 +33,17 @@ function fixture(options: { contextual?: boolean; read?: Pick<Tool, 'execute' | 
     const dispose = () => { projection.close(); registry.dispose(); core.lifecycle.dispose(); };
     return { registry, projection, core, commit, sample, dispose };
 }
-const tab = (owner = {}, body = ''): AppFrameView => ({ owner, type: 'Tab', idPrefix: 'tab', body, refs: [] });
-const page = (owner: object, context?: JsonObject): AppFrameView => ({
-    owner, type: 'Single', body: 'body', refs: [], ...(context === undefined ? {} : { context }),
+const tab = (key = 'default', body = ''): AppFrameView => ({ key, type: 'Tab', body, refs: [] });
+const page = (key: string, context?: JsonObject): AppFrameView => ({
+    key, type: 'Single', body: 'body', refs: [], ...(context === undefined ? {} : { context }),
 });
 const rejectInAnotherRealm = (): Promise<never> => runInNewContext('Promise.reject(new Error("foreign rejection"))');
 
 describe('phase 1: local committed data and fixed ViewType behavior', () => {
     it('installs original View identities only through commitAppFrame', () => {
-        const f = fixture(), owner = {}, replacement = {}, install = vi.fn();
+        const f = fixture(), key = 'original', replacement = 'replacement', install = vi.fn();
         try {
-            expect(f.commit(page(owner)).ok).toBe(true);
+            expect(f.commit(page(key)).ok).toBe(true);
             const initial = f.sample();
             if (initial.status === 'rejected') throw Error(initial.issue.message);
             const original = initial.snapshot.views[0]!;
@@ -77,15 +77,15 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
     });
 
     it('reserves every fixed ID before opening, uses one sequence, and freezes static declaration', () => {
-        const f = fixture(), first = {}, single = {}, guide = {};
+        const f = fixture(), first = 'first', single = 'single';
         try {
             const a = tab(first);
             const b = page(single);
-            const c = { owner: guide, type: 'Guide' } as const;
+            const c = { type: 'Guide' } as const;
             const result = f.commit(a, b, c);
             expect(result.ok).toBe(true);
             if (!result.ok) throw Error(result.issue.message);
-            expect([result.viewId(first), result.viewId(single), result.viewId(guide)]).toEqual(['tab_2', 'tab_1', 'Guide']);
+            expect([result.viewId('Tab', first), result.viewId('Single', single), result.viewId('Guide')]).toEqual(['tab_2', 'tab_1', 'Guide']);
             const firstFrame = f.sample();
             if (firstFrame.status === 'rejected') throw Error(firstFrame.issue.message);
             expect(firstFrame.snapshot.views.map(v => [v.id, v.viewInstanceId])).toEqual([['tab_2','m:2'], ['tab_1','m:3'], ['Guide','m:4']]);
@@ -106,13 +106,13 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
     });
 
     it('captures private Context once before both predicates and rejects frame behavior replacement', async () => {
-        const owner = {}, read = vi.fn((_args: JsonObject, _context?: JsonObject) => execute());
+        const key = 'original', read = vi.fn((_args: JsonObject, _context?: JsonObject) => execute());
         const close = vi.fn((_context?: JsonObject) => execute());
         const enabled = vi.fn((context?: JsonObject) => context?.canRun === true);
         const f = fixture({ contextual: true, read: { execute: read, enabled }, close: { execute: close, enabled } });
         const state = { canRun: true, target: { name: 'a', fields: [1, 2] } };
         try {
-            expect(f.commit(page(owner, state)).ok).toBe(true);
+            expect(f.commit(page(key, state)).ok).toBe(true);
             const captured = enabled.mock.calls[0]![0]!;
             expect(captured).not.toBe(state);
             expect(enabled.mock.calls[1]![0]).toBe(captured);
@@ -129,7 +129,7 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             const receiver = { viewId: view.id, viewInstanceId: view.viewInstanceId };
             expect(sampled.snapshot).not.toHaveProperty('viewContexts');
             state.target.name = 'b'; state.target.fields.push(3); state.canRun = false;
-            expect(f.commit(page(owner, state)).ok).toBe(true);
+            expect(f.commit(page(key, state)).ok).toBe(true);
             expect(f.registry.getView(view.id)?.viewInstanceId).toBe(view.viewInstanceId);
             expect(await f.registry.invokeTypeTool(tool, receiver, {}, captured)).toMatchObject({ status: 'completed' });
             expect(await f.registry.closeView(view.type, receiver, captured)).toMatchObject({ status: 'completed' });
@@ -137,9 +137,9 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             expect(close.mock.calls[0]![0]?.target).toEqual({ name: 'a', fields: [1, 2] });
             expect(enabled).toHaveBeenCalledTimes(4);
             const later = vi.fn(execute);
-            expect(f.commit({ ...page({}, state), bindings: [{ name: 'read', execute: later }] } as unknown as AppFrameView).ok).toBe(false);
+            expect(f.commit({ ...page('fresh', state), bindings: [{ name: 'read', execute: later }] } as unknown as AppFrameView).ok).toBe(false);
             expect(f.registry.getView(view.id)?.viewInstanceId).toBe(view.viewInstanceId);
-            expect(f.commit(page({}, state)).ok).toBe(true);
+            expect(f.commit(page('fresh', state)).ok).toBe(true);
             expect(f.registry.getView(view.id)?.viewInstanceId).toBe('m:2');
             expect(await f.registry.invokeTypeTool(tool, receiver, {}, captured))
                 .toMatchObject({ status: 'rejected', issue: { code: 'VIEW_INSTANCE_REVOKED' } });
@@ -150,34 +150,34 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
     });
 
     it('captures every page and Ref before an enabled callback can mutate author data', async () => {
-        const owner = {}, replacement = {}, data = { target: { name: 'a' } };
+        const key = 'original', replacement = 'replacement', data = { target: { name: 'a' } };
         const close = vi.fn((_context?: JsonObject) => execute());
         const canClose = vi.fn((_context?: JsonObject) => true);
         const enumerateRefValue = vi.fn((target: typeof data.target) => Reflect.ownKeys(target));
         const refValue = new Proxy(data.target, { ownKeys: enumerateRefValue });
         const view = {
-            owner, type: 'Tab', idPrefix: 'tab', body: 'a', context: data,
+            key, type: 'Tab', body: 'a', context: data,
             refs: [{ id: 'target', value: refValue, scope: 'private' as const, valueSchema: { type: 'object' } }],
         };
         const f = fixture({ tabClose: { enabled: canClose, execute: close }, read: {
             execute, enabled: () => {
-                view.owner = replacement;
+                view.key = replacement;
                 view.body = 'b';
                 data.target.name = 'b';
                 return true;
             },
         } });
         try {
-            const result = f.commit(page({}), view);
+            const result = f.commit(page('fresh'), view);
             if (!result.ok) throw Error(result.issue.message);
             expect(enumerateRefValue).toHaveBeenCalledOnce();
             const sample = f.sample();
             if (sample.status === 'rejected') throw Error(sample.issue.message);
             const visible = sample.snapshot.views[1]!;
             expect(visible).toMatchObject({ id: 'tab_2', body: 'a', canClose: true });
-            expect(result.viewId(owner)).toBe(visible.id);
-            expect(f.projection.readViewId(owner, f.registry)).toBe(visible.id);
-            expect(f.projection.readViewId(replacement, f.registry)).toBeUndefined();
+            expect(result.viewId('Tab', key)).toBe(visible.id);
+            expect(f.projection.readViewId(f.registry, 'Tab', key)).toBe(visible.id);
+            expect(f.projection.readViewId(f.registry, 'Tab', replacement)).toBeUndefined();
             expect(Object.values(sample.snapshot.refs)[0]?.target.payload).toEqual({ name: 'a' });
             const captured = canClose.mock.calls[0]![0];
             expect(captured).toEqual({ target: { name: 'a' } });
@@ -188,16 +188,16 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
     });
 
     it('uses the same captured View fields when Ref copying changes an author record', () => {
-        const f = fixture(), owner = {}, replacement = {};
+        const f = fixture(), key = 'original', replacement = 'replacement';
         const value = new Proxy({ target: 'original' }, {
             ownKeys(target) {
-                view.owner = replacement;
+                view.key = replacement;
                 view.body = 'changed';
                 return Reflect.ownKeys(target);
             },
         });
         const view = {
-            owner, type: 'Tab', idPrefix: 'tab', body: 'original',
+            key, type: 'Tab', body: 'original',
             refs: [{ id: 'target', value, scope: 'private' as const, valueSchema: { type: 'object' } }],
         };
         try {
@@ -207,9 +207,9 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             if (sample.status === 'rejected') throw Error(sample.issue.message);
             const { id, body } = sample.snapshot.views[0]!;
             expect(body).toBe('original');
-            expect(result.viewId(owner)).toBe(id);
-            expect(f.projection.readViewId(owner, f.registry)).toBe(id);
-            expect(f.projection.readViewId(replacement, f.registry)).toBeUndefined();
+            expect(result.viewId('Tab', key)).toBe(id);
+            expect(f.projection.readViewId(f.registry, 'Tab', key)).toBe(id);
+            expect(f.projection.readViewId(f.registry, 'Tab', replacement)).toBeUndefined();
         } finally { f.dispose(); }
     });
 
@@ -220,9 +220,9 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
         let reject = false;
         const read = vi.fn(execute);
         const f = fixture({ read: { execute: read, enabled: () => reject ? rejectedPromise() as unknown as boolean : true } });
-        const owner = {}, replacement = {};
+        const key = 'original', replacement = 'replacement';
         try {
-            expect(f.commit(page(owner)).ok).toBe(true);
+            expect(f.commit(page(key)).ok).toBe(true);
             const sample = f.sample();
             if (sample.status === 'rejected') throw Error(sample.issue.message);
             const view = sample.snapshot.views[0]!;
@@ -252,7 +252,7 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
                 code: 'SNAPSHOT_INVALID', path: '$.build', message: 'Projection builder must be synchronous',
             } });
             expect(commitAppFrame(f.projection, f.registry, () => thenable as never).ok).toBe(false);
-            expect(f.commit(page({})).ok).toBe(false);
+            expect(f.commit(page('fresh')).ok).toBe(false);
             expect(getThen).not.toHaveBeenCalled();
             expect(f.commit(tab()).ok).toBe(true);
             expect(f.sample().status).toBe('published');
@@ -263,7 +263,7 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
         const predicate = vi.fn(() => true), read = vi.fn(execute), close = vi.fn(execute);
         const f = fixture({ read: { execute: read, enabled: predicate }, close: { execute: close, enabled: predicate } });
         try {
-            expect(f.commit(page({})).ok).toBe(true);
+            expect(f.commit(page('fresh')).ok).toBe(true);
             const result = f.sample();
             if (result.status === 'rejected') throw Error(result.issue.message);
             const v = result.snapshot.views[0]!;
@@ -284,14 +284,14 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             for (const context of [null, [], { value: undefined }, { value: NaN }, { value: Infinity }, { value: 1n },
                 { value: () => 0 }, { value: new Map() }, { value: new Date() }, cycle, accessor,
                 { value: Array(2) }, { [Symbol()]: 0 }, Object.create({hidden:1})]) {
-                const result = f.commit({ ...page({}), context } as AppFrameView);
+                const result = f.commit({ ...page('fresh'), context } as AppFrameView);
                 expect(result.ok).toBe(false);
                 if (!result.ok) expect(result.issue.path).toContain('.context');
                 expect(f.registry.inspect().views).toBe(0);
             }
             expect(predicate).not.toHaveBeenCalled();
             expect(get).not.toHaveBeenCalled();
-            expect(f.commit(page({}, {good:1})).ok).toBe(true);
+            expect(f.commit(page('fresh', {good:1})).ok).toBe(true);
             expect(f.registry.getView('tab_1')?.viewInstanceId).toBe('m:1');
         } finally { f.dispose(); }
     });
@@ -300,7 +300,7 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
         const nested = vi.fn(() => f.commit(tab()));
         const f = fixture({ read: { execute, enabled: () => { expect(nested().ok).toBe(false); return true; } } });
         try {
-            expect(f.commit(page({})).ok).toBe(false);
+            expect(f.commit(page('fresh')).ok).toBe(false);
             expect(nested).toHaveBeenCalledOnce();
             expect(f.registry.inspect().views).toBe(0);
             expect(commitAppFrame(f.projection, f.registry, (async () => ({views: []})) as any).ok).toBe(false);
@@ -310,20 +310,20 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
     });
 
     it('exposes only the local result contract and keeps historical handle resolution scoped to its commit', () => {
-        const f = fixture(), owner = {};
+        const f = fixture(), key = 'original';
         try {
-            const first = f.commit(tab(owner));
+            const first = f.commit(tab(key));
             expect(first.ok).toBe(true);
             if (!first.ok) throw Error(first.issue.message);
             expect(Object.keys(first).sort()).toEqual(['ok', 'viewId']);
-            expect(first.viewId(owner)).toBe('tab_2');
+            expect(first.viewId('Tab', key)).toBe('tab_2');
             expect(f.commit().ok).toBe(true);
-            expect(f.projection.readViewId(owner, f.registry)).toBeUndefined();
-            const later = f.commit(tab(owner));
+            expect(f.projection.readViewId(f.registry, 'Tab', key)).toBeUndefined();
+            const later = f.commit(tab(key));
             if (!later.ok) throw Error(later.issue.message);
-            expect(later.viewId(owner)).toBe('tab_3');
-            expect(first.viewId(owner)).toBe('tab_2');
-            const rejected = f.commit({...tab(owner), body: 42} as any);
+            expect(later.viewId('Tab', key)).toBe('tab_3');
+            expect(first.viewId('Tab', key)).toBe('tab_2');
+            const rejected = f.commit({...tab(key), body: 42} as any);
             expect(rejected.ok).toBe(false);
             expect(rejected).not.toHaveProperty('state');
             expect(rejected).not.toHaveProperty('epoch');
@@ -331,11 +331,11 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
     });
 
     it('fails closed for held original handlers if installation cannot be confirmed', async () => {
-        const owner = {}, read = vi.fn(execute), f = fixture({ read: { execute: read } });
+        const key = 'original', read = vi.fn(execute), f = fixture({ read: { execute: read } });
         const originalPrepare = viewTools.prepareMountedFrame;
         const prepare = vi.spyOn(viewTools, 'prepareMountedFrame');
         try {
-            expect(f.commit(page(owner)).ok).toBe(true);
+            expect(f.commit(page(key)).ok).toBe(true);
             const received = f.sample();
             if (received.status === 'rejected') throw Error(received.issue.message);
             const v = received.snapshot.views[0]!, tool = Object.values(received.snapshot.tools)[0]!;
@@ -343,7 +343,7 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
                 const plan = originalPrepare(registry, views);
                 return { ...plan, accept() { plan.accept(); throw Error('uncertain installation'); } };
             });
-            const failed = f.commit(page(owner));
+            const failed = f.commit(page(key));
             expect(failed.ok).toBe(false);
             expect(f.registry.inspect().state).toBe('disposed');
             expect(f.projection.healthy).toBe(false);
@@ -354,15 +354,15 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
     });
 
     it('rejects stale legacy/unknown Ref fields and itemType on a nonarray before installation', () => {
-        const f = fixture(), owner = {};
+        const f = fixture(), key = 'original';
         const ref = { id:'data', scope:'public', value:1, valueSchema:{type:'number'} } as const;
         try {
             for (const r of [{...ref, continuity:[1,1,1]}, {...ref, itemType:'Number'}, {...ref, refType:''}, {...ref, array:true}]) {
-                expect(f.commit({...tab(owner),refs:[r]} as AppFrameView).ok).toBe(false);
+                expect(f.commit({...tab(key),refs:[r]} as AppFrameView).ok).toBe(false);
                 expect(f.registry.inspect().views).toBe(0);
             }
             const value = [1,2];
-            expect(f.commit({...tab(owner),refs:[{...ref,value,valueSchema:{type:'array',items:{type:'number'}},itemType:'Number'}]} as AppFrameView).ok).toBe(true);
+            expect(f.commit({...tab(key),refs:[{...ref,value,valueSchema:{type:'array',items:{type:'number'}},itemType:'Number'}]} as AppFrameView).ok).toBe(true);
             const result = f.sample();
             if (result.status === 'rejected') throw Error(result.issue.message);
             value.push(3);
@@ -375,23 +375,23 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
 
     it('accepts data beyond the retired Frame, depth and node quotas and guards real local allocations', () => {
         const f = fixture({ contextual: true });
-        const owner = {};
+        const key = 'original';
         try {
             let deep: JsonObject = {};
             for (let i = 0; i < 64; i++) deep = { deep };
             const body = 'x'.repeat(9 * 1024 * 1024);
-            const ok = f.commit(tab(owner, body), page({}, { deep, nodes: Array(105_000).fill(null) }));
+            const ok = f.commit(tab(key, body), page('fresh', { deep, nodes: Array(105_000).fill(null) }));
             expect(ok).toMatchObject({ ok: true });
             const result = f.sample();
             if (result.status === 'rejected') throw Error(result.issue.message);
             expect(result.snapshot.views[0]?.body).toBe(body);
-            expect(f.registry.getView(ok.ok ? ok.viewId(owner)! : '')?.viewInstanceId).toBe('m:2');
-            expect(f.commit(tab(owner), page({}, { nodes: Array(1_000_000_000) })).ok).toBe(false);
+            expect(f.registry.getView(ok.ok ? ok.viewId('Tab', key)! : '')?.viewInstanceId).toBe('m:2');
+            expect(f.commit(tab(key), page('fresh', { nodes: Array(1_000_000_000) })).ok).toBe(false);
             for (let i = 0; i <= LOCAL_JSON_LIMITS.maxDepth; i++) deep = { deep };
-            expect(f.commit(tab(owner), page({}, deep)).ok).toBe(false);
+            expect(f.commit(tab(key), page('fresh', deep)).ok).toBe(false);
             expect(f.registry.inspect().views).toBe(2);
             expect(f.projection.token().epoch).toBe(1);
-            expect(f.commit(tab(owner)).ok).toBe(true);
+            expect(f.commit(tab(key)).ok).toBe(true);
             expect(f.registry.getView('tab_2')?.viewInstanceId).toBe('m:2');
         } finally { f.dispose(); }
     });
@@ -415,26 +415,26 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
     it('distinguishes an empty contextual object from an absent field', () => {
         const ordinary = fixture(), contextual = fixture({ contextual: true });
         try {
-            expect(ordinary.commit(page({}, {})).ok).toBe(false);
-            expect(contextual.commit(page({})).ok).toBe(false);
-            expect(contextual.commit(page({}, {})).ok).toBe(true);
+            expect(ordinary.commit(page('fresh', {})).ok).toBe(false);
+            expect(contextual.commit(page('fresh')).ok).toBe(false);
+            expect(contextual.commit(page('fresh', {})).ok).toBe(true);
             expect(contextual.projection.nextPublication()).toMatchObject({ draft: { viewContexts: { tab_1: {} } } });
-            expect(contextual.commit({ owner: {}, type: 'Guide', context: {} } as AppFrameView).ok).toBe(false);
+            expect(contextual.commit({ type: 'Guide', context: {} } as AppFrameView).ok).toBe(false);
         } finally { ordinary.dispose(); contextual.dispose(); }
     });
 
     it.each(['malformed', 'capacity'] as const)('keeps private Context keys out of public %s diagnostics', kind => {
         const f = fixture({ contextual: true, maxCurrentBytes: 8192 });
-        const owner = {};
-        const key = 'PRIVATE_CONTEXT_PRODUCER_KEY';
+        const key = 'original';
+        const secretKey = 'PRIVATE_CONTEXT_PRODUCER_KEY';
         const value = 'PRIVATE_CONTEXT_PRODUCER_VALUE';
         try {
-            expect(f.commit(page(owner, {})).ok).toBe(true);
+            expect(f.commit(page(key, {})).ok).toBe(true);
             const first = f.sample();
             if (first.status !== 'published') throw new Error('Expected initial Frame: ' + JSON.stringify(first));
             const epoch = f.projection.token().epoch;
-            const context = kind === 'malformed' ? { [key]: { [value]: undefined } } : { [key]: value.repeat(200) };
-            const result = f.commit(page(owner, context as unknown as JsonObject));
+            const context = kind === 'malformed' ? { [secretKey]: { [value]: undefined } } : { [secretKey]: value.repeat(200) };
+            const result = f.commit(page(key, context as unknown as JsonObject));
             const publication = f.projection.nextPublication();
             const observed = f.sample();
             const latest = f.core.store.readLatest(identity.appId);
@@ -450,10 +450,10 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             expect(observed).toMatchObject({ status: 'rejected', issue });
             expect(latest).toMatchObject({ status: 'degraded', issue });
             const diagnostics = JSON.stringify([result, 'failure' in publication ? publication.failure : null, observed, latest]);
-            expect(diagnostics).not.toContain(key);
+            expect(diagnostics).not.toContain(secretKey);
             expect(diagnostics).not.toContain(value);
             expect(f.projection.token().epoch).toBe(epoch + (kind === 'capacity' ? 1 : 0));
-            expect(f.commit(page(owner, { healthy: true })).ok).toBe(true);
+            expect(f.commit(page(key, { healthy: true })).ok).toBe(true);
             expect(f.sample()).toMatchObject({ status: 'published', snapshot: { views: [{ viewInstanceId: first.snapshot.views[0]!.viewInstanceId }] } });
         } finally { f.dispose(); }
     });
@@ -461,10 +461,10 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
     it.each(['fixed', 'conditional'] as const)('bounds %s Tool relationships before installing the candidate', mode => {
         const registry = createViewOwnedTools(identity.appId, identity.instanceId);
         const projection = new SemanticProjectionCoordinator({ identity: () => identity });
-        const anchor = page({});
+        const anchor = page('fresh');
         let enabled = true, evaluated = 0;
         const predicate = () => { evaluated++; return enabled; };
-        const views = Array.from({ length: 1500 }, () => ({ owner: {}, type: 'Product', body: 'small', refs: [] }));
+        const views = Array.from({ length: 1500 }, (_, index) => ({ key: String(index), type: 'Product', body: 'small', refs: [] }));
         const tools = Array.from({ length: 1500 }, (_, index) => ({ ...definition, name: 'tool_' + index, execute,
             ...(mode === 'conditional' ? { enabled: predicate } : {}),
         }));
@@ -492,7 +492,7 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             enabled = false;
             const recovered = commit([anchor, ...(mode === 'conditional' ? views : views.slice(0, 2))]);
             if (!recovered.ok) throw new Error(recovered.issue.message);
-            expect(recovered.viewId(views[0]!.owner)).toBe('Product_2');
+            expect(recovered.viewId('Product', views[0]!.key)).toBe('Product_2');
             const publication = projection.nextPublication();
             if (!('draft' in publication)) throw new Error(publication.failure.issue.message);
             expect(publication.draft.views[1]!.toolIds).toHaveLength(mode === 'conditional' ? 0 : tools.length);
@@ -503,7 +503,7 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
     it('rejects a forged receiver frame without rolling back the local commit', () => {
         const f = fixture();
         try {
-            expect(f.commit(page({}), {owner:{},type:'Guide'}).ok).toBe(true);
+            expect(f.commit(page('fresh'), { type: 'Guide' }).ok).toBe(true);
             const publication = f.projection.nextPublication();
             if (!('draft' in publication)) throw Error('Expected local publication');
             const draft = publication.draft;

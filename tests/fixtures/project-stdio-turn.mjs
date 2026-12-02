@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createRuntime } from '@aotui/runtime';
-import { projectDesktop } from '@aotui/runtime/adapters';
+import { adoptPresentation, projectDesktop } from '@aotui/runtime/adapters';
 
 const { folder, plan } = JSON.parse(readFileSync(0, 'utf8'));
-const [installationId] = plan.catalog;
+const [{ installationId, collapsed, note }] = plan.catalog;
 const [layout] = plan.apps;
 assert.equal(plan.catalog.length, 1);
 assert.equal(plan.apps.length, 1);
@@ -22,22 +22,24 @@ try {
         const observed = await turn.observe([app]);
         assert.equal(observed.status, 'observed');
         assert.equal(observed.apps[0].status, 'observed');
-        const apps = [{ appId: app.appId, instanceId: app.instanceId,
+        const apps = [{ appId: app.appId, instanceId: app.instanceId, nativeViews: layout.nativeViews, ptcViews: layout.ptcViews,
             layout: new Map(layout.views.map(({ viewInstanceId, ...presentation }) => [viewInstanceId, presentation])) }];
-        const catalog = [{ app: desktop.listApps()[0], ...(layout.collapsed === undefined ? {} : { expanded: !layout.collapsed }),
-            ...(layout.note === undefined ? {} : { note: layout.note }) }];
+        const catalog = [{ app: desktop.listApps()[0], ...(collapsed === undefined ? {} : { expanded: !collapsed }),
+            ...(note === undefined ? {} : { note }) }];
         const projected = projectDesktop({ turn, apps, catalog, capabilities: plan.capabilities, compact: plan.compact === true });
         assert.equal(projected.status, 'ready');
-        assert.equal(projected.selection.turn, turn);
-        assert.deepEqual(turn.adopt(projected.selection), { status: 'adopted', cleanupIssues: [] });
+        assert.equal(projected.turn, turn);
+        const adopted = adoptPresentation(desktop, turn, projected);
+        assert.equal(adopted.status, 'adopted');
+        assert.deepEqual(adopted.cleanupIssues, []);
 
         process.stdout.write(JSON.stringify({ instanceId: app.instanceId, presentation: {
             status: projected.status, views: projected.views, desktop: projected.desktop, instruction: projected.instruction,
-            closeRoutes: projected.closeRoutes,
+            adoption: projected.adoption, refs: projected.refs, ptcTools: projected.ptcTools,
             tools: projected.tools.map(({ name, description, inputSchema: schema, route }) => ({
-                name, description, schema, ...(route ? { appId: route.appId, toolId: route.toolId, multiplicity: route.multiplicity } : {}),
+                name, description, schema, ...route,
             })),
-            selection: { apps: projected.selection.apps }, issues: projected.issues, systemIssues: projected.systemIssues,
+            issues: projected.issues, systemIssues: projected.systemIssues,
         } }));
     } finally {
         assert.deepEqual(turn.release(), []);

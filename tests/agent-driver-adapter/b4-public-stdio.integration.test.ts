@@ -6,15 +6,16 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import type { PresentationAdoption } from '@aotui/runtime/adapters';
 import type { AppID, AppObservation, Issue, ObserveResult, TurnSelection } from '@aotui/runtime';
 
 type Fields = Record<string, unknown>;
 type Reply = { id: number | null; result?: unknown; error?: Issue };
 type App = { app: string; appId: AppID; instanceId: string };
 type Selection = TurnSelection['apps'][number];
-type Plan = { status: string; selection: { turnId: string; apps: Selection[] }; tools: (Fields & { name: string })[];
+type Plan = { status: string; adoption: PresentationAdoption & { turnId: string }; tools: (Fields & { name: string })[];
     views: { appId: AppID; instanceId: string; content: string; static?: true }[];
-    closeRoutes: { appId: string; viewId: string }[]; desktop: string; issues: unknown[]; systemIssues: unknown[] };
+    desktop: string; issues: unknown[]; systemIssues: unknown[] };
 const consumer = process.env.AOTUI_PACKAGE_CONSUMER_DIR;
 const cli = resolve(consumer ?? '.', consumer ? 'node_modules/@aotui/runtime/dist/stdio.js' : 'runtime/dist/stdio.js');
 const sdk = consumer ? '@aotui/sdk' : pathToFileURL(resolve('sdk/dist/index.js')).href;
@@ -66,10 +67,10 @@ function bridge() {
     };
 }
 
-const vectors = JSON.parse(readFileSync(join(examples, 'stdio-v5-vectors.json'), 'utf8'));
+const vectors = JSON.parse(readFileSync(join(examples, 'stdio-v6-vectors.json'), 'utf8'));
 const hello: { protocol: string; majorVersion: number } = vectors.initialize.params;
 const source = `
-import { createApp, createView, defineViewType } from ${JSON.stringify(sdk)};
+import { createApp, defineViewType } from ${JSON.stringify(sdk)};
 import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
@@ -90,8 +91,7 @@ export default createApp({ app_name: 'narrow', initialize(app) {
         writeFileSync(join(app.launchConfig.folder, 'cleanup-entered'), '');
         while (!existsSync(join(app.launchConfig.folder, 'cleanup-release'))) await setTimeout(5);
     } });
-    const guide = createView(Guide), page = createView(Detail);
-    const published = app.publish(() => [guide.frame(), page.frame(({ ref }) => {
+    const published = app.publish(() => [Guide.frame(), Detail.frame(({ ref }) => {
         ref('data', 'alpha', { scope: 'public', refType: 'Text', schema: string });
         ref('limited', 'secret', { scope: 'protected', schema: string });
         ref('numbers', [1, 2], { scope: 'public', itemType: 'Score', schema: { type: 'array', items: number } });
@@ -119,14 +119,14 @@ async function observe(client: ReturnType<typeof bridge>, turnId: string, ...app
 
 function choose(sample: AppObservation): Selection {
     return {
-        appId: sample.appId, instanceId: sample.instanceId, viewIds: sample.views.map(view => view.id),
-        toolIds: sample.tools.filter(tool => tool.name === 'read').map(tool => tool.id),
+        appId: sample.appId, instanceId: sample.instanceId,
+        views: sample.views.map(view => ({ viewId: view.id, toolIds: view.toolIds.filter(id => sample.tools.some(tool => tool.id === id && tool.name === 'read')) })),
         refs: sample.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [],
     };
 }
 
-it('switches directly to major 5 and adopts exactly the selected native Tools, Ref and close actions', async () => {
-    const folder = await mkdtemp(join(consumer ?? tmpdir(), 'aotui-stdio-v5-'));
+it('switches directly to major 6 and adopts exactly the selected native Tools, Ref and close actions', async () => {
+    const folder = await mkdtemp(join(consumer ?? tmpdir(), 'aotui-stdio-v6-'));
     const client = bridge();
     const modulePath = join(folder, 'app.mjs');
     await writeFile(modulePath, source);
@@ -175,16 +175,16 @@ it('switches directly to major 5 and adopts exactly the selected native Tools, R
         expect(await adoptFirst(selection)).toMatchObject({ status: 'rejected' });
         const read = first.tools.find(tool => tool.name === 'read')!.id;
         const bad = first.tools.find(tool => tool.name === 'bad')!.id;
-        const address = '$ref.' + app.appId + '.detail.data';
-        const limited = '$ref.' + app.appId + '.detail.limited';
-        const invocation = { turnId: firstTurnId, kind: 'tool', appId: app.appId, toolId: read, invocationId: 'read', input: { value: address } };
+        const address = app.appId + '.detail.data';
+        const limited = app.appId + '.detail.limited';
+        const invocation = { turnId: firstTurnId, kind: 'tool', appId: app.appId, toolId: read, invocationId: 'read', args: { value: address }, refSlots: [{ param: 'value' }] };
         const receipt = await client.call('invoke', invocation);
         expect(receipt).toMatchObject({ status: 'completed', admitted: true, appId: app.appId, instanceId: app.instanceId,
             invocationId: 'read', result: { success: true, data: { value: 'alpha', calls: 1 } } });
         expect(await client.call('invoke', invocation)).toEqual(receipt);
         expect(await client.call('invoke', { ...invocation, invocationId: 'view-null', viewId: null }))
             .toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_INVALID' } });
-        expect(await client.call('invoke', { ...invocation, invocationId: 'bad', toolId: bad, input: { choice: ['fast'] } }))
+        expect(await client.call('invoke', { ...invocation, invocationId: 'bad', toolId: bad, args: { choice: ['fast'] }, refSlots: [] }))
             .toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'TOOL_UNAVAILABLE' } });
         expect(await client.call('readReceipt', { app: app.app, invocationId: 'read' })).toEqual(receipt);
         expect(await client.call('readReceipt', { appId: app.appId, instanceId: app.instanceId, invocationId: 'read' })).toEqual(receipt);
@@ -204,14 +204,13 @@ it('switches directly to major 5 and adopts exactly the selected native Tools, R
         const mount = second.views.find(view => view.id === 'detail')!;
         const opening = { appId: app.appId, instanceId: app.instanceId };
         const plan = { turnId: secondTurnId, apps: [{ ...opening, views: [{ viewInstanceId: mount.viewInstanceId,
-            kind: 'collapsed', note: 'hold <&>' }] }], catalog: ['files'], capabilities: ['closeView', 'inspectRef'] };
+            kind: 'collapsed', note: 'hold <&>' }] }], catalog: [{installationId:'files'}], capabilities: ['closeView', 'inspectRef'] };
         expect(await client.request('presentTurn', { ...plan, apps: [{ snapshotId: 'old', views: [] }] }))
             .toMatchObject({ error: { code: 'INVALID_REQUEST' } });
         expect(await client.request('presentTurn', { ...plan, apps: [{ ...opening, instanceId: 'different', views: [] }] }))
             .toMatchObject({ error: { code: 'TURN_SELECTION_INVALID' } });
         const collapsed = await client.call<Plan>('presentTurn', plan);
-        expect(collapsed).toMatchObject({ status: 'ready', selection: { turnId: secondTurnId, apps: [{ ...opening, viewIds: ['guide'],
-            toolIds: [], refs: [], closeViewIds: ['detail'] }] }, closeRoutes: [{ appId: app.appId, viewId: 'detail' }] });
+        expect(collapsed).toMatchObject({ status: 'ready', adoption: { turnId: secondTurnId, apps: [{ ...opening, views: [{viewId:'guide', nativeToolIds:[], ptcToolIds:[]}], refs: [], closeViewIds: ['detail'] }] } });
         expect(collapsed.views[0]).toMatchObject({ static: true, content: expect.stringContaining('Static instructions') });
         expect(collapsed.views[1].content).toContain('hold &lt;&amp;&gt;');
         const body = { ...plan, apps: [{ ...opening, views: [] }] };
@@ -223,18 +222,18 @@ it('switches directly to major 5 and adopts exactly the selected native Tools, R
         expect(normal.views[1].content).toContain('Original &lt;&amp;&gt; body');
         expect(normal.views[1].content).not.toContain('Available references');
         expect(normal.views[1].content).not.toContain('Score');
-        expect(normal.selection.apps[0].refs).toContainEqual({ viewId: 'detail', refId: 'numbers' });
+        expect(normal.adoption.apps[0].refs).toContainEqual({ viewId: 'detail', refId: 'numbers' });
         expect(await client.call('inspectRef', { turnId: firstTurnId, address, mode: 'value' }))
             .toEqual({ status: 'ready', value: 'alpha' });
         expect(await client.call('releaseTurn', { turnId: secondTurnId })).toEqual({ cleanupIssues: [] });
         const thirdTurnId = await begin(client);
         expect(thirdTurnId).not.toBe(secondTurnId);
         expect(await observe(client, thirdTurnId, app)).toEqual([second]);
-        expect(await client.call('adoptTurn', { turnId: thirdTurnId, selection: collapsed.selection }))
-            .toMatchObject({ status: 'rejected', issue: { code: 'TURN_SELECTION_INVALID', path: '$.selection.turnId' } });
+        expect(await client.call('adoptTurn', { turnId: thirdTurnId, presentation: collapsed.adoption }))
+            .toMatchObject({ status: 'rejected', issue: { code: 'TURN_SELECTION_INVALID', path: '$.presentation.turnId' } });
         expect(await client.call('releaseTurn', { turnId: secondTurnId })).toEqual({ cleanupIssues: [] });
         const finalPlan = await client.call<Plan>('presentTurn', { ...plan, turnId: thirdTurnId });
-        expect(await client.call('adoptTurn', { turnId: thirdTurnId, selection: finalPlan.selection }))
+        expect(await client.call('adoptTurn', { turnId: thirdTurnId, presentation: finalPlan.adoption }))
             .toEqual({ status: 'adopted', turnId: thirdTurnId, cleanupIssues: [] });
         expect(await client.call('releaseTurn', { turnId: firstTurnId })).toEqual({ cleanupIssues: [] });
         expect(await client.call('invoke', invocation)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'TURN_NOT_ACTIVE' } });
@@ -278,10 +277,10 @@ it('keeps frozen cross-App data across close waits and the original physical exi
         await writeFile(join(folder, 'cleanup-release'), '');
         const finished = await client.call('closeApp', where);
         expect(finished).toMatchObject({ status: 'settled', report: { ok: true, resourcesReleased: true } });
-        const address = '$ref.' + sourceApp.appId + '.detail.data';
+        const address = sourceApp.appId + '.detail.data';
         expect(await client.call('inspectRef', { turnId, address, mode: 'value' })).toEqual({ status: 'ready', value: 'alpha' });
-        const toolId = choose(writeSample).toolIds[0]!;
-        const forwarded = await client.call('invoke', { turnId, kind: 'tool', appId: receiver.appId, toolId, invocationId: 'forward', input: { value: address } });
+        const toolId = choose(writeSample).views.flatMap(view => view.toolIds)[0]!;
+        const forwarded = await client.call('invoke', { turnId, kind: 'tool', appId: receiver.appId, toolId, invocationId: 'forward', args: { value: address }, refSlots:[{param:'value'}] });
         expect(forwarded).toMatchObject({ status: 'completed', result: { data: { value: 'alpha' } } });
         const again = await client.call<App>('openApp', { installationId: 'source' });
         expect(again.instanceId).not.toBe(sourceApp.instanceId);
@@ -332,11 +331,11 @@ it('bounds the complete public Ref result while retaining each selected source',
             await client.call('registerApp', { installationId, name: 'narrow', modulePath, config: { large: true } });
             const app = await client.call<App>('openApp', { installationId });
             apps.push(app);
-            addresses.push('$ref.' + app.appId + '.detail.large');
+            addresses.push(app.appId + '.detail.large');
         }
         const turnId = await begin(client);
         const observations = await observe(client, turnId, ...apps);
-        const picked: Selection[] = observations.map(item => ({ ...choose(item), toolIds: [], refs: [{ viewId: 'detail', refId: 'large' }] }));
+        const picked: Selection[] = observations.map(item => ({ ...choose(item), views: item.views.map(view => ({viewId:view.id,toolIds:[]})), refs: [{ viewId: 'detail', refId: 'large' }] }));
         expect(await client.call('adoptTurn', { turnId, selection: { apps: picked } })).toEqual({ status: 'adopted', turnId, cleanupIssues: [] });
         const one = await client.call<{ status: string; refs: { value: string }[] }>('readPublicRefs',
             { turnId, addresses: [addresses[0], addresses[0]] });
@@ -356,7 +355,7 @@ it('bounds the complete public Ref result while retaining each selected source',
     }
 }, 15000);
 
-it('preserves bounded startup diagnostics and actual cleanup reports over major 5', async () => {
+it('preserves bounded startup diagnostics and actual cleanup reports over major 6', async () => {
     const folder = await mkdtemp(join(consumer ?? tmpdir(), 'aotui-stdio-startup-'));
     const client = bridge();
     try {

@@ -24,8 +24,7 @@ async function fixture() {
 async function appManifest(folder: string, name: string, source: string) {
     await mkdir(folder, { recursive: true });
     await writeFile(join(folder, 'app.mjs'), source);
-    await writeFile(join(folder, 'aoapp.json'), JSON.stringify({ app_name: name, version: '0.1.0',
-        toolAuthoringProtocol: 'view-type-tools-v11', appLifecycleSupport: 'app-lifecycle-v4', entry: { main: './app.mjs' } }));
+    await writeFile(join(folder, 'aoapp.json'), JSON.stringify({ app_name: name, version: '0.1.0', entry: { main: './app.mjs' } }));
 }
 
 const author = (name: string) => `
@@ -33,7 +32,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { isMainThread, threadId } from 'node:worker_threads';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createApp, createView, defineViewType, refParam } from ${JSON.stringify(sdk)};
+import { createApp, defineViewType, refParam } from ${JSON.stringify(sdk)};
 export default createApp({ app_name: ${JSON.stringify(name)}, async initialize(app) {
     if (isMainThread || 'document' in globalThis) throw Error('Expected plain Node Worker');
     const launch = app.launchConfig;
@@ -50,7 +49,6 @@ export default createApp({ app_name: ${JSON.stringify(name)}, async initialize(a
                 enum: ['open', 'disable', 'close', 'fault', 'repair'],
             } }, required: ['mode'] }, execute({ input }) {
                 if (input.mode === 'repair') mode = 'open';
-                else if (input.mode === 'open' && mode === 'close') { mode = 'open'; b.handle = createView(Detail, { idPrefix: 'B' }); }
                 else mode = input.mode;
                 const published = publish();
                 return { success: true, data: { state: mode, ...(published.ok ? {} : { issue: published.issue.code }) } };
@@ -60,7 +58,7 @@ export default createApp({ app_name: ${JSON.stringify(name)}, async initialize(a
     const Detail = defineViewType()({ name: 'Detail', multiplicity: 'multiple', tools: {
         edit: { description: 'Write text to the selected file', inputSchema: { type: 'object', properties: {
                 selected: refParam('File', File), text: Text,
-            }, required: ['selected', 'text'] }, enabled: context => context.write,
+            }, required: ['selected', 'text'] }, enabled: ({ context }) => context.write,
             execute({ input, context }) {
                 if (input.selected.name !== context.name) return { success: false,
                     error: { code: 'WRONG_FILE', message: 'Choose this page’s File Ref' } };
@@ -70,16 +68,15 @@ export default createApp({ app_name: ${JSON.stringify(name)}, async initialize(a
             } },
     } });
     app.defineViewTypes([Guide, Index, Detail]);
-    const guide = createView(Guide), index = createView(Index);
-    const a = { name: 'A.txt', handle: createView(Detail, { idPrefix: 'A' }) };
-    const b = { name: 'B.txt', handle: createView(Detail, { idPrefix: 'B' }) };
+    const a = 'A.txt';
+    const b = 'B.txt';
     function publish() {
         return app.publish(() => {
             if (mode === 'fault') throw Error('View projection failed');
             const entries = mode === 'close' ? [a] : [a, b];
-            return [guide.frame(), index.frame({ body: 'File controls' }), ...entries.map(({ handle, name }) => handle.frame(({ ref }) => {
+            return [Guide.frame(), Index.frame({ body: 'File controls' }), ...entries.map(name => Detail.frame(({ ref }) => {
                 const selection = ref('selection', { name }, { refType: 'File', schema: File, scope: 'public' });
-                return { name, body: readFileSync(path(name), 'utf8') + '\\n' + selection.link('Selected file'),
+                return { key: name, name, body: readFileSync(path(name), 'utf8') + '\\n' + selection.link('Selected file'),
                     context: { name, write: mode !== 'disable' || name === 'A.txt' } };
             }))];
         });
@@ -91,7 +88,7 @@ export default createApp({ app_name: ${JSON.stringify(name)}, async initialize(a
 
 const openTargets = (content: unknown) => String(content).startsWith('<view ');
 const grants: AppInteractionPolicy['project'] = ({ source }) => ({
-    toolIds: Object.keys(source.tools), refs: Object.values(source.refs).map(({ ownerViewId: viewId, id: refId }) => ({ viewId, refId })),
+    views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), refs: Object.values(source.refs).map(({ ownerViewId: viewId, id: refId }) => ({ viewId, refId })),
     closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
 });
 
@@ -246,37 +243,28 @@ export function selectionLink(ref) {
         const sideEffect = join(setup.folder, 'registered');
         await appManifest(setup.folder, 'cross_sdk', `
 import { writeFileSync } from 'node:fs';
-import { createApp, createView, defineViewType } from ${JSON.stringify(sdk)};
+import { createApp, defineViewType } from ${JSON.stringify(sdk)};
 import { Guideline, selectionLink } from 'shared-view-fixture';
 export default createApp({ app_name: 'cross_sdk', initialize(app) {
     const Selection = defineViewType({ name: 'Selection', multiplicity: 'single' });
     app.defineViewTypes([Guideline, Selection]);
     writeFileSync(${JSON.stringify(sideEffect)}, 'registered');
-    const guide = createView(Guideline), page = createView(Selection);
-    const first = app.publish(() => [guide.frame(), page.frame(({ ref }) => ({ body: selectionLink(ref) }))]);
+    const first = app.publish(() => [Guideline.frame(), Selection.frame(({ ref }) => ({ body: selectionLink(ref) }))]);
     if (!first.ok) throw Error(first.issue.message);
 } });
 `);
         const desktop = await runtime.createDesktop();
         const { modulePath } = await setup.readAppManifest(setup.folder);
         desktop.registerApp({ installationId: 'copy', name: 'cross_sdk', modulePath });
-        if (mode === 'independent') {
-            await expect(desktop.openApp('copy')).rejects.toMatchObject({
-                cause: { code: 'VIEW_TYPE_INVALID', message: expect.stringContaining('same SDK instance') },
-                closeReport: { resourcesReleased: true },
-            });
-            await expect(readFile(sideEffect)).rejects.toHaveProperty('code', 'ENOENT');
-        } else {
-            const app = await desktop.openApp('copy');
-            expect(await readFile(sideEffect, 'utf8')).toBe('registered');
-            expect(await app.preview()).toMatchObject({ status: 'previewed', views: [
-                { id: 'Guide', static: true, body: '# Shared declaration' },
-                { id: 'Selection', body: '[Shared item](item)' },
-            ] });
-            expect(await inspectObservation(desktop, app)).toMatchObject({ status: 'observed', observation: {
-                refs: [{ viewId: 'Selection', refId: 'item', scope: 'public' }],
-            } });
-        }
+        const app = await desktop.openApp('copy');
+        expect(await readFile(sideEffect, 'utf8')).toBe('registered');
+        expect(await app.preview()).toMatchObject({ status: 'previewed', views: [
+            { id: 'Guide', static: true, body: '# Shared declaration' },
+            { id: 'Selection', body: '[Shared item](item)' },
+        ] });
+        expect(await inspectObservation(desktop, app)).toMatchObject({ status: 'observed', observation: {
+            refs: [{ viewId: 'Selection', refId: 'item', scope: 'public' }],
+        } });
     } finally {
         expect(await runtime.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
         await rm(setup.folder, { recursive: true, force: true });

@@ -25,20 +25,18 @@ async function waitFor(read, target) {
 
 try {
     await mkdir(home);
-    await writeFile(join(folder, 'entry.mjs'), `import { createApp, createView, defineViewType } from '@aotui/sdk';
+    await writeFile(join(folder, 'entry.mjs'), `import { createApp, defineViewType } from '@aotui/sdk';
 const Item = defineViewType({ name: 'Item', multiplicity: 'single', id: 'current' });
 export default createApp({ app_name: '${name}', initialize(app) {
     const { launchConfig, publish } = app;
     if (launchConfig?.AOTUI_DATA_DIR !== ${JSON.stringify(dataDir)}) throw Error('Expected the Host data directory in launchConfig.');
     app.defineViewTypes([Item]);
-    const current = createView(Item);
-    const result = publish(() => [current.frame({ body: 'View from the custom manifest entry' })]);
+    const result = publish(() => [Item.frame({ body: 'View from the custom manifest entry' })]);
     if (!result.ok) throw new Error(result.issue.message);
 }});
 `);
     await writeFile(join(folder, 'aoapp.json'), JSON.stringify({
-        app_name: name, version: '0.1.0', toolAuthoringProtocol: 'view-type-tools-v11',
-        appLifecycleSupport: 'app-lifecycle-v4', entry: { main: './entry.mjs' },
+        app_name: name, version: '0.1.0', entry: { main: './entry.mjs' },
     }));
     await runCli('install', '.');
     const first = JSON.parse(await readFile(config, 'utf8')).apps[name];

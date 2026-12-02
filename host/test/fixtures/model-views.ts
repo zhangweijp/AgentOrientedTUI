@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-const envelope = /^<view view_id="([A-Za-z0-9_]+)" view_type="([A-Za-z0-9_]+)" app_id="([A-Za-z0-9_]+)" app_name="([A-Za-z0-9_]+)">\n/;
+const envelope = /^<view view_id="([A-Za-z0-9_]+)" view_type="([A-Za-z0-9_]+)" app_id="([A-Za-z0-9_]+)" app_name="([A-Za-z0-9_]+)"(?: tools="(?:[A-Za-z0-9_]+(?:,[A-Za-z0-9_]+)*)?")?>\n/;
 
 export function modelViews<Message extends { role: string; content: unknown }>(messages: readonly Message[]) {
     return messages.flatMap(message => {

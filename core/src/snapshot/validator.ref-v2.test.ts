@@ -36,7 +36,7 @@ describe('complete Ref root addresses at publication', () => {
     const identity = { appId: 'files' + 'a'.repeat(900), instanceId: 'run' };
     const viewId = 'file' + 'v'.repeat(900);
     const viewType = { name: 'File', id: viewId, multiplicity: 'single', contextual: false, hasClose: true, tools: [] } as const;
-    const prefix = '$ref.' + identity.appId + '.' + viewId + '.';
+    const prefix = identity.appId + '.' + viewId + '.';
     const refIdAt = (bytes: number) => 'r'.repeat(bytes - prefix.length);
     const value = { name: 'test.txt' };
     const pageRef = (id: string) => ({ id, scope: 'public' as const, valueSchema: { type: 'object' }, value });
@@ -46,8 +46,8 @@ describe('complete Ref root addresses at publication', () => {
         const registry = createViewOwnedTools(identity.appId, identity.instanceId);
         const producer = new SemanticProjectionCoordinator({ identity: () => identity });
         const noRefsId = 'n'.repeat(4096);
-        const original = {}, replacement = {};
-        const file = (owner: object, bytes: number) => ({ owner, type: 'File', body: 'File',
+        const original = 'before', replacement = 'after';
+        const file = (key: string, bytes: number) => ({ key, type: 'File', body: 'File',
             refs: [pageRef('summary'), pageRef(refIdAt(bytes))] });
         try {
             registry.defineViewTypes([
@@ -74,7 +74,7 @@ describe('complete Ref root addresses at publication', () => {
             expect(registry.getView(viewId)?.viewInstanceId).toBe('m:1');
             expect(producer.publishTo(core.committer)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
 
-            const overview = { owner: {}, type: 'Overview', body: 'No refs', refs: [] };
+            const overview = { type: 'Overview', body: 'No refs', refs: [] };
             expect(commitAppFrame(producer, registry, () => ({ views: [file(replacement, 4096), overview] })))
                 .toMatchObject({ ok: true });
             const recovered = producer.publishTo(core.committer);

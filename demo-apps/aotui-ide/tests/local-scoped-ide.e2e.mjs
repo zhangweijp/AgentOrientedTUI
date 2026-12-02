@@ -66,8 +66,8 @@ function start(extra = [], nodeArgs = []) {
     async function call({ turn, observation }, name, input) {
         const { views, tools, refs } = observation;
         if (active !== turn) {
-            const result = await send({ op: 'adopt', turn, viewIds: views.map(view => view.id),
-                toolIds: tools.map(tool => tool.id), refs: refs.map(({ viewId, refId }) => ({ viewId, refId })),
+            const result = await send({ op: 'adopt', turn, views: views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
+                refs: refs.map(({ viewId, refId }) => ({ viewId, refId })),
                 closeViewIds: views.filter(view => view.canClose).map(view => view.id) });
             assert.equal(result.status, 'adopted', JSON.stringify(result));
             assert.deepEqual(result.cleanupIssues, []);
@@ -80,7 +80,7 @@ function start(extra = [], nodeArgs = []) {
         assert.ok(receiver, 'Expected a View for ' + name);
         const invocationId = 'local-' + sequence;
         const request = { op: 'invoke', kind: 'tool', invocationId, turn, toolId: tool.id,
-            ...(tool.multiplicity === 'multiple' ? { viewId: receiver.id } : {}), input };
+            ...(tool.multiplicity === 'multiple' ? { viewId: receiver.id } : {}), args: input };
         const result = await send(request);
         assert.equal(result.status, 'completed', JSON.stringify(result));
         assert.equal(result.result.success, true, JSON.stringify(result));

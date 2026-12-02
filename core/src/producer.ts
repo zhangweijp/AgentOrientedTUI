@@ -9,6 +9,4 @@ export type {
     MinimalViewType, PreparedAppSnapshotDraft, SnapshotDraftEnvelope, SnapshotPrepareIssue, ToolRoute, ViewToolReceiver,
 } from './snapshot/types.js';
 export type { ViewToolInvocationTerminal } from './tool/invocation-terminal.js';
-export { APP_LIFECYCLE_PROTOCOL, type AppLifecycleCallbacks, type AppLifecyclePort } from './app/app-lifecycle.interface.js';
-export type { RuntimeContext } from './app/app-instance.interface.js';
-export { hasViewTypeToolAuthoringProtocol, isTUIAppFactory, readAppFactory, VIEW_TYPE_TOOL_PROTOCOL, type TUIAppFactory } from './app/app-factory.interface.js';
+export { APP_PROTOCOL, APP_PROTOCOL_MAJOR, readAppFactory, type TUIAppFactory } from './app/app-factory.interface.js';

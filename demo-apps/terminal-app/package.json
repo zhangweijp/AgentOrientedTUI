@@ -16,8 +16,7 @@
     "test:run": "vitest run"
   },
   "dependencies": {
-    "@aotui/sdk": "0.10.0",
-    "typebox": "1.4.3"
+    "@aotui/sdk": "0.10.0"
   },
   "devDependencies": {
     "@types/node": "^22.15.21",

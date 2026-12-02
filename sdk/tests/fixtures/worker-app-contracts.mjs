@@ -25,7 +25,7 @@ async function sample(turn, apps) {
 }
 function selection(observation) {
     return { appId: observation.appId, instanceId: observation.instanceId,
-        viewIds: observation.views.map(view => view.id), toolIds: observation.tools.map(tool => tool.id),
+        views: observation.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
         refs: observation.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [] };
 }
 
@@ -65,10 +65,10 @@ try {
   }
   assert.deepEqual(first.refs.filter(ref => ref.refId === 'items').map(ref => [ref.scope, ref.refType, ref.itemType]), [['protected', 'Data', 'Data']]);
   const selections = [
-   [otherViewId, '$ref.' + appId + '.' + otherViewId + '.selected', false],
-   [selectedViewId, '$ref.' + appId + '.' + selectedViewId + '.selected', null],
-   [otherViewId, '$ref.' + appId + '.' + selectedViewId + '.items[0]', 0],
-   [otherViewId, '$ref.' + appId + '.' + selectedViewId + '.items', [0, false, '', null, { nested: [1, [false]] }]],
+   [otherViewId, appId + '.' + otherViewId + '.selected', false],
+   [selectedViewId, appId + '.' + selectedViewId + '.selected', null],
+   [otherViewId, appId + '.' + selectedViewId + '.items[0]', 0],
+   [otherViewId, appId + '.' + selectedViewId + '.items', [0, false, '', null, { nested: [1, [false]] }]],
   ];
   for (const [index, [id, selected, expected]] of selections.entries()) {
    const current = observation;
@@ -76,7 +76,7 @@ try {
    const tools = current.tools.filter(tool => tool.name === 'inspect');
    assert.equal(tools.length, 1);
    const result = await turn.invoke({ kind: 'tool', appId, toolId: tools[0].id,
-    invocationId: 'work-' + index, viewId: id, input: {  selected } });
+    invocationId: 'work-' + index, viewId: id, args: { selected }, refSlots: [{ param: 'selected' }] });
    assert.equal(result.status, 'completed', JSON.stringify(result));
    assert.equal(result.result.success, true);
    const updated = await observe();
@@ -136,12 +136,12 @@ if (profile === 'full') {
     return openModule(desktop, mode, 'copy_views', entry, { word: mode });
    }
    const pages = [];
-   for (const mode of ['local', 'explicit']) {
+   for (const mode of ['local', 'explicit', 'direct']) {
     const app = await install(mode);
     const { appId } = app;
     pages.push({ mode, app, appId });
    }
-   assert.deepEqual(pages.map(page => page.appId), ['copy_views', 'copy_views_1']);
+   assert.deepEqual(pages.map(page => page.appId), ['copy_views', 'copy_views_1', 'copy_views_2']);
    const turn = desktop.beginTurn();
    try {
     const observations = await sample(turn, pages.map(({ app }) => app));
@@ -160,7 +160,7 @@ if (profile === 'full') {
      assert.equal(tool.name, 'choose');
      assert.deepEqual(tool.inputSchema.required, ['value']);
      const request = { kind: 'tool', appId, toolId: tool.id,
-       invocationId: 'select-' + mode, input: { value: '$ref.' + appId + '.detail.value' } };
+       invocationId: 'select-' + mode, args: { value: appId + '.detail.value' }, refSlots: [{ param: 'value' }] };
      const result = await turn.invoke(request);
      assert.equal(result.status, 'completed', JSON.stringify(result));
      assert.equal(result.result.success, true);
@@ -174,12 +174,12 @@ if (profile === 'full') {
     }
    } finally { assert.deepEqual(turn.release(), []); }
    facts.rejectedCopyDeclarations = [];
-   for (const mode of ['direct', 'same-name', 'other-name']) {
+   for (const mode of ['same-name', 'other-name']) {
     await assert.rejects(install(mode), error => {
      assert.equal(error.code, 'INSTALL_FAILED');
      const open = error.cause;
      assert.equal(open?.code, 'VIEW_TYPE_INVALID');
-     assert.match(open.message, /same SDK instance/);
+     assert.match(open.message, /registered by this App instance/);
      assert.equal(error.closeReport.resourcesReleased, true);
      facts.rejectedCopyDeclarations.push({ mode, code: open.code });
      return true;
@@ -228,22 +228,22 @@ if (profile === 'full') {
    current = await capture(c=>views(c,'file_demo').length===4 && c.tools['file_demo-FileDetail-edit_file'] && c.tools['file_demo_1-FileDetail-edit_file']);
    const observed = current;
    assert.equal(Object.keys(current.tools).filter(n=>n==='file_demo-FileDetail-edit_file').length,1);
-   const edit = await call(current,'file_demo','edit_file',{view_id:'file_a_3',content:'UPDATED_A'});
+   const edit = await call(current,'file_demo','edit_file',{view_id:'file_3',content:'UPDATED_A'});
    assert.equal(edit.outcomeStatus,'succeeded'); assert.ok(!JSON.stringify(edit).includes('UPDATED_A'));
    assert.equal((await call(current,'file_demo','close_file',{filePath:'b.txt'})).outcomeStatus,'succeeded');
-   const denied = await call(current,'file_demo','edit_file',{view_id:'file_b_4',content:'MUST_NOT_APPEAR'});
+   const denied = await call(current,'file_demo','edit_file',{view_id:'file_4',content:'MUST_NOT_APPEAR'});
    assert.equal(denied.outcomeStatus,'rejected');assert.equal(denied.error.code,'VIEW_INSTANCE_REVOKED');
-   current = await capture(c=>views(c,'file_demo','file_a_3')[0]?.includes('UPDATED_A') && views(c,'file_demo','file_b_4').length===0);
-   assert.ok(views(current,'file_demo_1','file_a_3')[0].includes('Initial A'));
-   assert.ok(!views(current,'file_demo_1','file_a_3')[0].includes('UPDATED_A'));
+   current = await capture(c=>views(c,'file_demo','file_3')[0]?.includes('UPDATED_A') && views(c,'file_demo','file_4').length===0);
+   assert.ok(views(current,'file_demo_1','file_3')[0].includes('Initial A'));
+   assert.ok(!views(current,'file_demo_1','file_3')[0].includes('UPDATED_A'));
    assert.equal(views(current,'file_demo','root_1')[0],catalog);
    assert.equal((await call(current,'file_demo','close_file',{filePath:'a.txt'})).outcomeStatus,'succeeded');
-   const stale = await call(observed,'file_demo','edit_file',{view_id:'file_a_3',content:'STALE'});assert.equal(stale.outcomeStatus,'rejected');
+   const stale = await call(observed,'file_demo','edit_file',{view_id:'file_3',content:'STALE'});assert.equal(stale.outcomeStatus,'rejected');
    current = await capture(c=>!c.tools['file_demo-FileDetail-edit_file'] && views(c,'file_demo').length===2);
    assert.ok(current.tools['file_demo_1-FileDetail-edit_file'],'Other App still active');
    assert.equal((await call(current,'file_demo','open_file',{filePath:'a.txt'})).outcomeStatus,'succeeded');
    current = await capture(c=>!!c.tools['file_demo-FileDetail-edit_file']);
-   assert.equal((await call(observed,'file_demo','edit_file',{view_id:'file_a_3',content:'STALE_AGAIN'})).outcomeStatus,'rejected');
+   assert.equal((await call(observed,'file_demo','edit_file',{view_id:'file_3',content:'STALE_AGAIN'})).outcomeStatus,'rejected');
    assert.equal(views(current,'file_demo','root_1')[0],catalog);
    facts.fileExample = true;
   } finally {
@@ -319,9 +319,9 @@ if (profile === 'full') {
   try {
    const localPath = new URL('./managed-host-app/', import.meta.url);
    await fs.mkdir(localPath, { recursive: true });
+   await fs.copyFile(new URL('./managed-host-app.mjs', import.meta.url), new URL('./index.mjs', localPath));
    await fs.writeFile(new URL('aoapp.json', localPath), JSON.stringify({
-    app_name: 'interaction_example', version: '0.1.0', entry: { main: '../managed-host-app.mjs' },
-    toolAuthoringProtocol: 'view-type-tools-v11', appLifecycleSupport: 'app-lifecycle-v4',
+    app_name: 'interaction_example', version: '0.1.0', entry: { main: './index.mjs' },
    }));
    const result = await runManagedHost(fileURLToPath(localPath), data);
    assert.equal(result.outcomes.length,2);assert.ok(result.outcomes.every(receipt=>receipt.status==='completed' && receipt.result.success));

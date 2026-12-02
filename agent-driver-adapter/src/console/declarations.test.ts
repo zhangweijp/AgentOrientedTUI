@@ -3,9 +3,8 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { compileToolParameters, type JsonValue } from '@aotui/core';
-import { NATIVE_RESTRICTED_REF_ADDRESS_SCHEMA, projectNativeToolSchema } from '@aotui/runtime/adapters';
 import { expect, it } from 'vitest';
-import { consoleDeclarations, programToolInput } from './declarations.js';
+import { consoleDeclarations } from './declarations.js';
 
 type Schema = Readonly<Record<string, JsonValue>>;
 const marker = { 'x-aotui-ref-kind': 'Choice', 'x-aotui-ref-value': { type: 'string' } };
@@ -23,45 +22,37 @@ const result = compileToolParameters({
 if (!result.ok) throw Error(JSON.stringify(result.issue));
 const business = result.contract.schema;
 const name = 'workspace-Editor-save';
-const standard = projectNativeToolSchema({ multiplicity: 'multiple', viewType: 'Editor', inputSchema: business });
 const json = <T>(value: T): T => JSON.parse(JSON.stringify(value));
-const declaration = (schema: Schema) => consoleDeclarations([{ name, input: programToolInput(schema, business) }], []);
+const declaration = (businessSchema: Schema) => consoleDeclarations([{ name, businessSchema, multiplicity: 'multiple' }], []);
 
-it('carries nominal hints from the business schema across a JSON round trip', () => {
-    const original = declaration(standard);
-    expect(declaration(json(standard))).toEqual(original);
-    expect(consoleDeclarations([{ name, input: programToolInput(json(standard), json(business)) }], [])).toEqual(original);
+it('derives nominal inputs and ordinary values directly from a JSON business contract', () => {
+    const original = declaration(business);
+    expect(declaration(json(business))).toEqual(original);
     expect(original.names).toEqual([name]);
     expect(original.issues).toEqual([]);
-    expect(original.declaration).toContain('readonly item: string');
-    expect(original.declaration).toContain('readonly parts: ReadonlyArray<string>');
-    expect(original.declaration).toContain('readonly ordinary: string');
-    expect(original.declaration).toContain('readonly choices: ReadonlyArray<string> | string');
-
-    expect(original.declaration).toContain('"item" require a published "Choice" address');
-    expect(original.declaration).toContain('"parts" elements require a published "Choice" address');
-    const schema = { ...standard, properties: { ...standard.properties as Schema,
-        item: { ...NATIVE_RESTRICTED_REF_ADDRESS_SCHEMA, pattern: '^x' } } };
-    expect(declaration(schema).issues).toMatchObject([{ tool: name, path: '$.properties.item.pattern' }]);
-    expect(declaration(json(schema))).toEqual(declaration(schema));
+    expect(original.declaration).toContain('readonly item: RefArgument');
+    expect(original.declaration).toContain('readonly parts: ReadonlyArray<RefArgument>');
+    expect(original.declaration).toContain('readonly ordinary: Argument<string>');
+    expect(original.declaration).toContain('"item" require ref(address) from a published "Choice"');
+    const schema = { ...business, properties: { ...business.properties as Schema, ordinary: {type:'string',pattern:'^x'} } };
+    expect(declaration(schema).issues).toMatchObject([{ tool: name, path: '$.properties.ordinary.pattern' }]);
 });
-
 it('strictly compiles actual generated declarations and rejects each illegal input independently', () => {
-    const generated = declaration(json(standard)).declaration;
+    const generated = declaration(json(business)).declaration;
     const folder = mkdtempSync(join(tmpdir(), 'aotui-b-types-'));
     const config = join(folder, 'tsconfig.json');
     const options = { target: 'ES2022', module: 'ESNext', lib: ['ES2022'], types: [],
         strict: true, exactOptionalPropertyTypes: true, skipLibCheck: false, noEmit: true };
     const positive = [
-        'tools["workspace-Editor-save"]({ view_id: "editor_1", choices: ["$ref.workspace.editor_1.fast"], item: "$ref.workspace.editor_1.fast", parts: ["$ref.workspace.editor_1.fast"], ordinary: "$HOME" });',
-        'tools["workspace-Editor-save"]({ view_id: "editor_1", choices: "$ref.workspace.editor_1.all", item: "$ref.workspace.editor_1.fast", parts: [], ordinary: "plain" });',
+        'tools["workspace-Editor-save"]({ view_id: "editor_1", choices: [ref("workspace.editor_1.fast")], item: ref("workspace.editor_1.fast"), parts: [ref("workspace.editor_1.fast")], ordinary: "$HOME" });',
+        'tools["workspace-Editor-save"]({ view_id: "editor_1", choices: ref("workspace.editor_1.all"), item: ref("workspace.editor_1.fast"), parts: [], ordinary: "plain" });',
     ];
     const negative = [
-        'tools["workspace-Editor-save"]({ choices: ["fast"], item: "$ref.x", parts: [], ordinary: "plain" });',
-        'tools["workspace-Editor-save"]({ view_id: "editor_1", choices: [true], item: "$ref.x", parts: [], ordinary: "plain" });',
+        'tools["workspace-Editor-save"]({ choices: ["fast"], item: ref("workspace.editor_1.x"), parts: [], ordinary: "plain" });',
+        'tools["workspace-Editor-save"]({ view_id: "editor_1", choices: [true], item: ref("workspace.editor_1.x"), parts: [], ordinary: "plain" });',
         'tools["workspace-Editor-save"]({ view_id: "editor_1", choices: ["fast"], item: 4, parts: [], ordinary: "plain" });',
-        'tools["workspace-Editor-save"]({ view_id: "editor_1", choices: ["fast"], item: "$ref.x", parts: "$ref.x", ordinary: "plain" });',
-        'tools["workspace-Editor-save"]({ view_id: "editor_1", choices: ["fast"], item: "$ref.x", parts: [], ordinary: "plain", optional: undefined });',
+        'tools["workspace-Editor-save"]({ view_id: "editor_1", choices: ["fast"], item: ref("workspace.editor_1.x"), parts: "$ref.x", ordinary: "plain" });',
+        'tools["workspace-Editor-save"]({ view_id: "editor_1", choices: ["fast"], item: ref("workspace.editor_1.x"), parts: [], ordinary: "plain", optional: undefined });',
     ];
     try {
         writeFileSync(config, JSON.stringify({ compilerOptions: options, files: ['case.ts'] }));

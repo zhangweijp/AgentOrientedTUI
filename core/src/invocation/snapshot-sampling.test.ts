@@ -27,11 +27,11 @@ function fixture(options: Omit<SnapshotStoreOptions, 'appId' | 'instanceId'> & {
             execute: () => ({ success: true }) })),
         onClose: { enabled: context => context?.index === 0, execute: () => ({ success: true }) },
     }]);
-    const owners = Array.from({ length: viewCount }, () => ({}));
-    function publish(text = 'before', count = owners.length) {
+    const keys = Array.from({ length: viewCount }, (_, index) => String(index));
+    function publish(text = 'before', count = keys.length) {
         const result = commitAppFrame(producer, registry, () => ({
-            views: owners.slice(0, count).map((owner, index) => ({
-                owner, type: 'File', body: text, refs: [{
+            views: keys.slice(0, count).map((key, index) => ({
+                key, type: 'File', body: text, refs: [{
                     id: 'text', scope: 'protected', value: { text: 'private-payload-' + text }, valueSchema,
                     refType: 'FileText',
                 }],
@@ -96,31 +96,56 @@ describe('Snapshot sampling and system project grants', () => {
         } finally { f.dispose(); }
     });
 
-    it('keeps every page visible when policy grants no tools and when the execution capability is read-only', () => {
+    it('observes only the selected pages and derives the shared tool table from their grants', () => {
+        const f = fixture();
+        try {
+            const { observation } = f.observe(source => ({
+                views: [{ viewId: source.views[1]!.id, toolIds: [] }],
+                refs: [{ viewId: source.views[1]!.id, refId: 'text' }],
+                closeViewIds: [],
+            }));
+            expect(observation.views.map(view => view.id)).toEqual(['File_2']);
+            expect(observation.tools).toEqual([]);
+            expect(observation.refs).toMatchObject([{ viewId: 'File_2', refId: 'text' }]);
+        } finally { f.dispose(); }
+    });
+
+    it('honors read-only page selections, tool flags, and an explicit empty selection', () => {
         const f = fixture();
         try {
             const readOnly = f.observe(undefined, () => false);
-            const empty = f.observe(() => ({ refs: [], toolIds: [], closeViewIds: [] }));
+            const empty = f.observe(() => ({ views: [], refs: [], closeViewIds: [] }));
+            const bodiesOnly = f.observe(source => ({ views: source.views.map(view => ({ viewId: view.id, toolIds: [] })),
+                refs: [], closeViewIds: [] }));
             expect(readOnly.observation.refs).toHaveLength(2);
             expect(empty.observation.refs).toHaveLength(0);
-            for (const { observation: snapshot, owner } of [readOnly, empty]) {
+            expect(empty.observation.views).toEqual([]);
+            expect(empty.observation.tools).toEqual([]);
+            for (const { observation: snapshot, owner } of [readOnly, bodiesOnly]) {
                 expect(snapshot.views.map(view => view.id)).toEqual(['File_1', 'File_2']);
                 expect(snapshot.views.every(view => !view.canClose && view.toolIds.length === 0)).toBe(true);
                 expect(snapshot.tools).toEqual([]);
                 owner.release();
             }
+            empty.owner.release();
         } finally { f.dispose(); }
     });
 
     const invalidGrants: [string, (grant: ReturnType<typeof allSnapshotGrants>) => unknown][] = [
-        ['missing close list', ({ refs, toolIds }) => ({ refs, toolIds })],
-        ['extra root', grant => ({ ...grant, views: [] })],
+        ['missing close list', ({ refs, views }) => ({ refs, views })],
+        ['old flat selection fields', grant => ({ ...grant, viewIds: [], toolIds: [] })],
+        ['unknown View', grant => ({ ...grant, views: [{ viewId: 'forged', toolIds: [] }] })],
+        ['duplicate View', grant => ({ ...grant, views: [grant.views[0], grant.views[0]] })],
+        ['extra View opening field', grant => ({ ...grant, views: [{ ...grant.views[0], viewInstanceId: 'm:1' }] })],
+        ['excluded Ref page', grant => ({ ...grant, views: [grant.views[0]] })],
+        ['excluded close page', grant => ({ ...grant, views: [grant.views[1]], refs: [] })],
         ['wrong owner', grant => ({ ...grant, refs: [{ viewId: 'absent', refId: 'text' }] })],
         ['old opening field', grant => ({ ...grant, refs: [{ ...grant.refs[0], viewInstanceId: 'm:1' }] })],
         ['unknown Ref', grant => ({ ...grant, refs: [{ ...grant.refs[0], refId: 'forged' }] })],
         ['duplicate Ref', grant => ({ ...grant, refs: [grant.refs[0], grant.refs[0]] })],
-        ['duplicate Tool', grant => ({ ...grant, toolIds: [grant.toolIds[0], grant.toolIds[0]] })],
-        ['unknown Tool', grant => ({ ...grant, toolIds: ['forged'] })],
+        ['duplicate Tool', grant => ({ ...grant, views: [{ ...grant.views[0], toolIds: [grant.views[0]!.toolIds[0], grant.views[0]!.toolIds[0]] }] })],
+        ['unknown Tool', grant => ({ ...grant, views: [{ ...grant.views[0], toolIds: ['forged'] }] })],
+        ['tool disabled on the selected View', grant => ({ ...grant, views: [grant.views[0], { ...grant.views[1], toolIds: grant.views[0]!.toolIds }] })],
         ['disabled close', grant => ({ ...grant, closeViewIds: ['File_2'] })],
         ['duplicate close', grant => ({ ...grant, closeViewIds: ['File_1', 'File_1'] })],
         ['null consumers', grant => ({ ...grant, refs: [{ ...grant.refs[0], consumers: null }] })],
@@ -131,7 +156,7 @@ describe('Snapshot sampling and system project grants', () => {
             return { ...grant, refs: [{ ...grant.refs[0], consumers: [target, target] }] };
         }],
         ['sparse array', grant => ({ ...grant, refs: new Array(1) })],
-        ['non-finite value', grant => ({ ...grant, toolIds: [Infinity] })],
+        ['non-finite value', grant => ({ ...grant, views: [{ ...grant.views[0], toolIds: [Infinity] }] })],
         ['symbol', grant => ({ ...grant, [Symbol('hidden')]: 'secret' })],
         ['cycle', grant => { const refs: unknown[] = []; refs.push(refs); return { ...grant, refs }; }],
     ];
@@ -156,7 +181,7 @@ describe('Snapshot sampling and system project grants', () => {
         try {
             expect(faulty.begin(retain)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SAMPLE_FAILED' } });
             const prepared = f.begin();
-            const grant = Object.defineProperty({ toolIds: [], closeViewIds: [] }, 'refs', { enumerable: true, get: accessor });
+            const grant = Object.defineProperty({ views: [], closeViewIds: [] }, 'refs', { enumerable: true, get: accessor });
             expect(f.operations.complete(prepared.reservation, grant)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_PROJECT_INVALID' } });
             expect(accessor).not.toHaveBeenCalled();
             expect(f.core.store.inspect().activeHolds).toBe(0);

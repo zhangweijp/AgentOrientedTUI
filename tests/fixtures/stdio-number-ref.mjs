@@ -1,5 +1,5 @@
 import { threadId } from 'node:worker_threads';
-import { createApp, createView, defineViewType } from '@aotui/sdk';
+import { createApp, defineViewType } from '@aotui/sdk';
 
 const Integer = { type: 'integer' };
 const String = { type: 'string' };
@@ -10,8 +10,7 @@ export default createApp({ app_name: 'contract', initialize(app) {
             execute: ({ input }) => ({ success: true, data: { value: input.value, frozen: Object.isFrozen(input), threadId } }) },
     } });
     app.defineViewTypes([Page]);
-    const page = createView(Page);
-    const published = app.publish(() => [page.frame(({ ref }) => {
+    const published = app.publish(() => [Page.frame(({ ref }) => {
         if (app.launchConfig.compatible) ref('label', 7, { schema: Integer, scope: 'public' });
         else ref('label', 'seven', { schema: String, scope: 'public' });
         return { body: 'Reference value' };

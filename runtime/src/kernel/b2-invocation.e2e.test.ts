@@ -29,7 +29,7 @@ async function fixture() {
         await writeFile(modulePath, `
 import { existsSync, writeFileSync } from 'node:fs';
 import { setTimeout } from 'node:timers/promises';
-import { createApp, createView, defineViewType } from ${JSON.stringify(sdkEntry)};
+import { createApp, defineViewType } from ${JSON.stringify(sdkEntry)};
 
 export default createApp({
     app_name: 'invocation_fixture',
@@ -44,7 +44,7 @@ export default createApp({
                     inputSchema: { type: 'object', properties: { replace: { type: 'boolean' } }, required: ['replace'] },
                     execute({ input }) {
                         label = 'B';
-                        if (input.replace) page = createView(detail);
+                        if (input.replace) opening++;
                         publish();
                         return { success: true };
                     },
@@ -64,15 +64,15 @@ export default createApp({
             },
             onClose: { execute({ context }) {
                 order.push('B');
-                page = undefined;
+                page = false;
                 publish();
                 return { success: true, data: { label: context.label, order: [...order] } };
             } },
         });
         app.defineViewTypes([detail]);
-        let page = createView(detail);
+        let page = true, opening = 1;
         function publish() {
-            const result = app.publish(() => page ? [page.frame({ body: label, context: { label } })] : []);
+            const result = app.publish(() => page ? [detail.frame({ key: String(opening), body: label, context: { label } })] : []);
             if (!result.ok) throw new Error(result.issue.message);
         }
         publish();
@@ -96,16 +96,15 @@ async function adopt(desktop: IDesktop, app: RunningApp, closeOnly = false) {
         if (observed.status !== 'observed') throw new Error(JSON.stringify(observed));
         const snapshot = observed.observation;
         const selection = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId,
-            viewIds: closeOnly ? [] : snapshot.views.map(view => view.id),
-            toolIds: closeOnly ? [] : snapshot.tools.map(tool => tool.id), refs: [],
+            views: closeOnly ? [] : snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), refs: [],
             closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id) }] });
         if (selection.status !== 'adopted') throw new Error(JSON.stringify(selection));
         const change = (replace: boolean): Invocation => ({
-            kind: 'tool', appId: app.appId, invocationId: 'change', input: { replace },
+            kind: 'tool', appId: app.appId, invocationId: 'change', args: { replace },
             toolId: snapshot.tools.find(tool => tool.name === 'change')!.id,
         });
         const work = (action: 'A' | 'C'): Invocation => ({
-            kind: 'tool', appId: app.appId, invocationId: action, input: { action },
+            kind: 'tool', appId: app.appId, invocationId: action, args: { action },
             toolId: snapshot.tools.find(tool => tool.name === 'work')!.id,
         });
         const close = (invocationId: string): Invocation => ({

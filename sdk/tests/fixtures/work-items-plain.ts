@@ -1,5 +1,5 @@
-import { createApp, createView, type ToolResult } from '@aotui/sdk';
-import { defineWorkViewTypes, initialState, itemRefOptions, label, listRefOptions, otherViewPrefix, selectedViewPrefix,
+import { createApp, type ToolResult } from '@aotui/sdk';
+import { defineWorkViewTypes, initialState, itemRefOptions, label, listRefOptions,
     workspaceText, type State, type WorkItemOptions } from './work-items.js';
 
 export function workItemsApp(app_name: string, options: WorkItemOptions = {}) {
@@ -20,25 +20,20 @@ export function workItemsApp(app_name: string, options: WorkItemOptions = {}) {
             };
             const { WorkspaceType, ItemType } = defineWorkViewTypes(change, options);
             defineViewTypes([WorkspaceType, ItemType]);
-            const workspace = createView(WorkspaceType);
-            const other = createView(ItemType, { idPrefix: otherViewPrefix });
-            let selected = createView(ItemType, { idPrefix: selectedViewPrefix });
             function prepareCurrentProjection() {
-                const published = commit(() => {
-                    const next = [workspace.frame({ body: workspaceText(state) }),
-                        other.frame(({ ref }) => ({ body: ref('selected', false, itemRefOptions).link('Other item') }))];
+                return commit(() => {
+                    const next = [WorkspaceType.frame({ body: workspaceText(state) }),
+                        ItemType.frame(({ ref }) => ({ key: 'other', body: ref('selected', false, itemRefOptions).link('Other item') }))];
                     if (state.open) {
-                        next.push(selected.frame(({ ref }) => {
+                        next.push(ItemType.frame(({ ref }) => {
                             const selectedRef = ref('selected', state.value, itemRefOptions);
                             const items = ref('items', state.items, listRefOptions);
-                            return { body: [selectedRef.link(label), items.link('All items'),
+                            return { key: 'selected', body: [selectedRef.link(label), items.link('All items'),
                                 ...state.items.map((_, index) => items.link(`Item ${index + 1}`, index))].join('\n') };
                         }));
                     }
                     return next;
                 });
-                if (published.ok && !state.open) selected = createView(ItemType, { idPrefix: selectedViewPrefix });
-                return published;
             }
             const first = prepareCurrentProjection();
             if (!first.ok) throw Object.assign(new Error(first.issue.message), first.issue);

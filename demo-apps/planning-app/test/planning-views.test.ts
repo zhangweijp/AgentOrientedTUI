@@ -1,5 +1,4 @@
-import * as producer from '@aotui/core/producer';
-import { createApp, createView, defineViewType, type FrameRef } from '@aotui/sdk';
+import { createApp, defineViewType, type FrameRef } from '@aotui/sdk';
 import { describe, expect, it } from 'vitest';
 import { bindAuthor } from '../../../sdk/tests/fixtures/static-tool-cases.mjs';
 import { planDetailContent } from '../src/tui/PlanDetailView.js';
@@ -19,21 +18,20 @@ const currentPlan: Plan = {
 };
 
 async function publishView(content: (ref: FrameRef) => string) {
-    const run = bindAuthor(producer, { appId: 'planning_app' });
+    const run = bindAuthor({ appId: 'planning_app' });
     try {
-        await createApp({
+        await run.open(createApp({
             app_name: 'planning_app',
             initialize(app) {
                 const type = defineViewType({ name: 'Selection', multiplicity: 'single' });
                 app.defineViewTypes([type]);
-                const view = createView(type);
-                const result = app.publish(() => [view.frame(({ ref }) => ({ body: content(ref) }))]);
+                const result = app.publish(() => [type.frame(({ ref }) => ({ body: content(ref) }))]);
                 if (!result.ok) throw new Error(result.issue.message);
             },
-        }).initialize(run.context);
-        const publication = run.projection.nextPublication();
+        }));
+        const publication = run.sample();
         if (!('draft' in publication)) throw new Error(publication.failure.issue.message);
-        const { views, refs } = publication.draft as producer.PreparedAppSnapshotDraft;
+        const { views, refs } = publication.draft;
         return { body: views[0]!.body, refs: Object.values(refs) };
     } finally {
         await run.close();

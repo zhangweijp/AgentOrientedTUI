@@ -19,9 +19,6 @@ importers:
       sql.js:
         specifier: ^1.13.0
         version: 1.14.0
-      typebox:
-        specifier: 1.4.3
-        version: 1.4.3
     devDependencies:
       '@types/node':
         specifier: ^22.15.21
@@ -624,9 +621,6 @@ packages:
     resolution: {integrity: sha512-LgO3D9yZJjApUiuUfl9iFAwrtaX4+lok3wJIqttGoKCHlWUqHqbQpnxCf82L8FjgKsh4iGo78hqJwgL8F6To2A==}
     engines: {node: '>=14.0.0'}
 
-  typebox@1.4.3:
-    resolution: {integrity: sha512-u3nyf7ZciAv1GOijVpI0TDt9At5wmEi7lSHSlRrnjuThv1DcB7fgGBqqrz+fGZ54jAfTpOOX0JXwxSIg3pnxQA==}
-
   typescript@7.0.2:
     resolution: {integrity: sha512-8FYau96o3NKOhbjKi/qNvG/W5jhzxkbdm5sj9AbZ/5T5sWqn3hJgLfGx27sRKZWTvyzCP8dLRBTf5tBTSRVUNA==}
     engines: {node: '>=16.20.0'}
@@ -1179,8 +1173,6 @@ snapshots:
       picomatch: 4.0.4
 
   tinyrainbow@3.2.0: {}
-
-  typebox@1.4.3: {}
 
   typescript@7.0.2:
     optionalDependencies:

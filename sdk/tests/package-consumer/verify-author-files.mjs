@@ -3,9 +3,8 @@ import { link, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
-import { createApp, createView } from '@aotui/sdk';
+import { createApp } from '@aotui/sdk';
 import { createAppInteraction, createSnapshotCore, createTurnCoordinator } from '@aotui/core/host';
-import * as producer from '@aotui/core/producer';
 import { bindAuthor } from './static-tool-cases.mjs';
 import Files from './unpacked-files/package/dist/author-plain.js';
 import FaultFiles from './runtime-files/app.mts';
@@ -15,7 +14,7 @@ import { defineViewType as defineCopiedViewType } from './sdk-copy/dist/index.js
 async function exercise(factory, launchConfig, run) {
   const appId = factory.app_name;
   const identity = { appId, instanceId: 'installed-app' };
-  const local = bindAuthor(producer, { ...identity, launchConfig });
+  const local = bindAuthor({ ...identity, launchConfig });
   const core = createSnapshotCore(identity);
   const turns = createTurnCoordinator();
   let first = true;
@@ -23,27 +22,27 @@ async function exercise(factory, launchConfig, run) {
     ...identity,
     policy: {
       project: ({ source }) => ({
-        toolIds: Object.keys(source.tools),
+        views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
         refs: Object.values(source.refs).map(({ ownerViewId: viewId, id: refId }) => ({ viewId, refId })),
         closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
       }),
       authorize: () => true,
       canReadReceipt: () => true,
     },
-    execution: { retain({ sourceEpoch }) {
-      assert.equal(local.projection.healthy, true);
-      assert.equal(local.projection.token().epoch, sourceEpoch);
-      const execution = { resolve: source => ({ execute({ effectiveInput }, original) {
-        const { viewId, viewInstanceId } = source.receiver;
-        return source.kind === 'closeView' ? local.registry.closeView(source.viewType, source.receiver, original)
-          : local.registry.invokeTypeTool(source.tool, source.receiver, effectiveInput, original);
+    execution: { retain() {
+      const execution = { resolve: source => ({ execute({ effectiveArgs }, original) {
+        return source.kind === 'closeView' ? local.closeView(source.viewType, source.receiver, original)
+          : local.invokeTool(source.tool, source.receiver, effectiveArgs, original);
       } }) };
       return { execution, retainExecution: () => () => {}, release() {} };
     } },
   });
 
   async function capture(turn) {
-    const delivery = local.projection.publishTo(core.committer, first ? local.registry.viewTypes() : undefined);
+    const sample = local.sample();
+    const delivery = sample.failure
+      ? core.committer.rejectPrepared(undefined, sample.failure.issue)
+      : core.committer.accept({ schemaVersion: 10, capturedAt: 0, ...sample.draft }, first ? local.viewTypes() : undefined);
     if (delivery.status !== 'rejected') first = false;
     const result = await turn.observe([interaction]);
     return result.status === 'observed' ? result.apps[0] : result;
@@ -62,8 +61,7 @@ async function exercise(factory, launchConfig, run) {
       const adopted = turn.adopt({ apps: [{
         appId: snapshot.appId,
         instanceId: snapshot.instanceId,
-        viewIds: snapshot.views.map(view => view.id),
-        toolIds: snapshot.tools.map(tool => tool.id),
+        views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
         refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })),
         closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id),
       }] });
@@ -71,27 +69,30 @@ async function exercise(factory, launchConfig, run) {
       assert.deepEqual(adopted.cleanupIssues, []);
       return {
         snapshot, turn,
-        tool(name, invocationId, input, viewId) {
+        tool(name, invocationId, args, viewId, refSlots) {
           const tool = snapshot.tools.find(candidate => candidate.name === name);
           assert.ok(tool, 'Expected tool ' + name);
-          return turn.invoke({ kind: 'tool', appId, invocationId, toolId: tool.id, input, ...(viewId ? { viewId } : {}) });
+          return turn.invoke({ kind: 'tool', appId, invocationId, toolId: tool.id, args,
+            ...(viewId === undefined ? {} : { viewId }), ...(refSlots === undefined ? {} : { refSlots }) });
         },
         close(viewId, invocationId) { return turn.invoke({ kind: 'closeView', appId, invocationId, viewId }); },
-        ref(viewId, key) { return '$ref.' + appId + '.' + viewId + '.' + key; },
+        ref(viewId, key) { return appId + '.' + viewId + '.' + key; },
       };
     } finally { if (!turn.isCurrent) assert.deepEqual(turn.release(), []); }
   }
 
   try {
-    await factory.initialize(local.context);
+    await local.open(factory);
     return await run({ adopt, observe, readReceipt: invocationId => interaction.readReceipt(invocationId) });
   } finally {
     assert.deepEqual(turns.close(), []);
     core.lifecycle.stop();
     interaction.close();
     await interaction.whenClosed();
-    await local.close();
-    assert.equal(local.registry.inspect().views, 0);
+    local.stop();
+    const closed = await local.close();
+    assert.equal(closed.status, 'done', JSON.stringify(closed));
+    assert.ok(['completed', 'not-required'].includes(closed.cleanup.status), JSON.stringify(closed));
     assert.equal(core.store.inspect().activeHolds, 0);
     core.lifecycle.dispose();
   }
@@ -151,9 +152,8 @@ try {
     app_name: 'copied_type',
     initialize(app) {
       app.defineViewTypes([copiedType]);
-      const view = createView(copiedType);
       const data = { text: 'Original' };
-      const first = app.publish(() => [view.frame({ body: data.text, context: data })]);
+      const first = app.publish(() => [copiedType.frame({ body: data.text, context: data })]);
       assert.equal(first.ok, true);
       data.text = 'Modified';
     },
@@ -186,8 +186,8 @@ try {
     assert.equal(stale.admitted, true);
     assert.equal(stale.issue.code, 'VIEW_INSTANCE_REVOKED');
 
-    completed(await opened.tool('edit', 'copy-a-to-b', { text: originalA }, b.id));
-    completed(await opened.tool('edit', 'copy-a-to-b', { text: originalA }, b.id));
+    completed(await opened.tool('edit', 'copy-a-to-b', { text: originalA }, b.id, [{ param: 'text' }]));
+    completed(await opened.tool('edit', 'copy-a-to-b', { text: originalA }, b.id, [{ param: 'text' }]));
     assert.equal(await readFile(pathB, 'utf8'), 'Original A');
     assert.equal(await readFile(pathA, 'utf8'), 'Original A');
     const outdated = completed(await opened.tool('edit', 'old-version', { text: 'Rejected write' }, b.id), false);
@@ -232,11 +232,12 @@ try {
     const opened = await openBoth(adopt);
     const b = named(opened.snapshot, 'B.txt');
     const expected = opened.ref(b.id, 'text');
-    const encoding = completed(await opened.tool('edit', 'malformed-text', { text: '\ud800', expected }, b.id), false);
+    const expectedSlot = [{ param: 'expected' }];
+    const encoding = completed(await opened.tool('edit', 'malformed-text', { text: '\ud800', expected }, b.id, expectedSlot), false);
     assert.equal(encoding.error.code, 'FILE_TEXT_ENCODING');
     const aliasPath = join(root, 'alias-of-b.txt');
     await link(pathB, aliasPath);
-    const shared = completed(await opened.tool('edit', 'rejected-hard-link', { text: 'Rejected write', expected }, b.id), false);
+    const shared = completed(await opened.tool('edit', 'rejected-hard-link', { text: 'Rejected write', expected }, b.id, expectedSlot), false);
     assert.equal(shared.error.code, 'FILE_SHARED');
     assert.equal(await readFile(pathB, 'utf8'), 'Original A');
     await rm(aliasPath);
@@ -244,7 +245,7 @@ try {
     const ready = await adopt();
     const marker = join(root, '.fail-file-view');
     await writeFile(marker, '');
-    const receipt = await ready.tool('edit', 'write-then-fail', { text: 'Saved despite render error', expected: ready.ref(b.id, 'text') }, b.id);
+    const receipt = await ready.tool('edit', 'write-then-fail', { text: 'Saved despite render error', expected: ready.ref(b.id, 'text') }, b.id, expectedSlot);
     const result = completed(receipt);
     assert.equal(result.data.saved, true);
     assert.equal(result.data.projection, 'SNAPSHOT_INVALID');

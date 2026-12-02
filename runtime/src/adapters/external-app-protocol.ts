@@ -1,27 +1,35 @@
-import { checkWireJson, type JsonObject, type JsonValue } from '@aotui/core';
+import { checkJsonLimits, checkWireJson, type JsonObject, type JsonValue } from '@aotui/core';
+import { APP_PROTOCOL, APP_PROTOCOL_MAJOR } from '@aotui/core/producer';
 import {
-    captureExecutionUpdate, exact, EXECUTION_MESSAGE_LIMITS, invocationObject, readExecutionReply, text,
+    captureExecutionUpdate, exact, EXECUTION_MESSAGE_LIMITS, invocationObject, readExecutionReply, text, WORKER_MESSAGE_LIMITS,
 } from './worker-message-capture.js';
 import type { TransportEvents } from './execution-transport.js';
 import { runtimeProtocolError } from './initialization-error.js';
 import type { AppExecutionLaunch, AppExecutionRequest } from '../spi/runtime/execution-backend.js';
 
-const protocol = 'aotui-app';
-const major = 4;
+const protocol = APP_PROTOCOL;
+const major = APP_PROTOCOL_MAJOR;
 const supported = ['attention'] as const;
 const names = (value: JsonValue | undefined): value is readonly string[] =>
     Array.isArray(value) && value.every(text) && new Set(value).size === value.length;
 
-/** Translate JSONL envelopes. The execution owner correlates each request and reply. */
-export function externalAppProtocol(launch: AppExecutionLaunch, write: (packet: object) => void,
-    emit: TransportEvents, maxLineBytes: number) {
+/** Both transports speak the App protocol. The execution owner correlates replies. */
+export function externalAppProtocol(
+    launch: Pick<AppExecutionLaunch, 'appId' | 'instanceId' | 'desktopId' | 'name' | 'config' | 'toolsEnabled'>,
+    write: (packet: JsonObject) => void, emit: TransportEvents, maxLineBytes?: number,
+) {
     const { appId, instanceId, desktopId, name, config, toolsEnabled } = launch;
     const identity = { appId, instanceId };
-    const lineLimits = { ...EXECUTION_MESSAGE_LIMITS, maxCanonicalBytes: maxLineBytes };
+    const lineLimits = maxLineBytes === undefined ? undefined : { ...EXECUTION_MESSAGE_LIMITS, maxCanonicalBytes: maxLineBytes };
     let greeting: string | undefined;
     let capabilities: readonly string[] = [];
     let initializeAttempted = false;
     let startupSealed = false;
+
+    function checkPacket(packet: JsonObject) {
+        if (lineLimits) checkWireJson(packet, lineLimits);
+        else checkJsonLimits(packet, WORKER_MESSAGE_LIMITS);
+    }
 
     function sealStartup(): 'not-dispatched' | 'cleanup-required' {
         startupSealed = true;
@@ -40,7 +48,7 @@ export function externalAppProtocol(launch: AppExecutionLaunch, write: (packet: 
         }
         const packet = { type: kind, id, ...(kind === 'invoke' ? identity : {}), ...details };
         try {
-            checkWireJson(packet, lineLimits);
+            checkPacket(packet);
         } catch (error) {
             if (kind !== 'invoke') throw error;
             emit({ kind: 'reply', id, ...identity, status: 'tool', terminal: {
@@ -78,7 +86,7 @@ export function externalAppProtocol(launch: AppExecutionLaunch, write: (packet: 
             fail('APP_PROTOCOL_INVALID', 'Expected a list of distinct capability names.', !names(offered) ? '$.capabilities' : '$.requires');
             return;
         }
-        const missing = required.find(name => !supported.some(known => known === name));
+        const missing = required.find(name => !offered.includes(name) || !supported.some(known => known === name));
         if (missing) {
             fail('CAPABILITY_REQUIRED', 'App requires unsupported capability ' + missing.slice(0, 128) + '.', '$.requires');
             return;
@@ -87,7 +95,7 @@ export function externalAppProtocol(launch: AppExecutionLaunch, write: (packet: 
         const packetForInitialize = { type: 'initialize', id, ...identity, desktopId, name, toolsEnabled, capabilities,
             ...(config === undefined ? {} : { config }) };
         try {
-            checkWireJson(packetForInitialize, lineLimits);
+            checkPacket(packetForInitialize);
             // Even a thrown write can precede delivery of the initialize packet.
             initializeAttempted = true;
             write(packetForInitialize);
@@ -101,25 +109,28 @@ export function externalAppProtocol(launch: AppExecutionLaunch, write: (packet: 
         if (greeting !== undefined) {
             const id = greeting;
             greeting = undefined;
+            if (!lineLimits) checkJsonLimits(value, WORKER_MESSAGE_LIMITS);
             negotiate(id, value);
             return;
         }
-        if (value.type === 'hello' && startupSealed) return;
+        const field = (name: string): unknown => Object.getOwnPropertyDescriptor(value, name)?.value;
+        const type = field('type');
+        if (type === 'hello' && startupSealed) return;
         if (!initializeAttempted) throw new Error('Received an App packet before initialize.');
-        if (value.type === 'reply') {
-            if (value.appId !== appId || value.instanceId !== instanceId) return;
+        if (type === 'reply') {
+            if (field('appId') !== appId || field('instanceId') !== instanceId) return;
             const reply = readExecutionReply(value, 'type');
             if (reply) emit(reply);
             return;
         }
-        if (value.type === 'update') {
-            if (value.appId !== appId || value.instanceId !== instanceId) return;
+        if (type === 'update') {
+            if (field('appId') !== appId || field('instanceId') !== instanceId) return;
             const update = captureExecutionUpdate(value, 'type');
             if (update && update.reason !== 'attention_requested') emit(update);
             return;
         }
-        if (value.type === 'attention') {
-            if (value.appId === appId && value.instanceId === instanceId && capabilities.includes('attention') &&
+        if (type === 'attention') {
+            if (field('appId') === appId && field('instanceId') === instanceId && capabilities.includes('attention') &&
                 exact(value, ['type', 'appId', 'instanceId'])) {
                 emit({ kind: 'update', ...identity, reason: 'attention_requested' });
             }

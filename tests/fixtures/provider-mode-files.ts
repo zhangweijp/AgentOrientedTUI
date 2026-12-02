@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createApp, createView, defineViewType, type ToolResult, type ViewHandle } from '@aotui/sdk';
+import { createApp, defineViewType, type ToolResult } from '@aotui/sdk';
 import { fileIO, type FileText } from './file-io.mjs';
 import { fileChanged, fileEncoding, fileReadOnly, fileShared, fileUnavailable, textInput, textSchema } from './files.js';
 
@@ -30,28 +30,28 @@ export default createApp({
             },
         });
         const File = defineViewType<FileContext>()({
-            name: 'file', multiplicity: 'multiple',
+            name: 'file', multiplicity: 'multiple', idPrefix: 'doc',
             onClose: { execute: ({ context }) => close(context.name) },
             tools: {
                 edit: { description: 'Write exact text to the selected file.', inputSchema: textInput,
-                    enabled: ({ writable }) => writable, execute: ({ context, input }) => write(context, input.text) },
+                    enabled: ({ context }) => context.writable, execute: ({ context, input }) => write(context, input.text) },
                 inspect_text: { description: 'Report the selected text value.', inputSchema: textInput,
                     execute: ({ input }) => ({ success: true, data: { text: input.text } }) },
             },
         });
         app.defineViewTypes([Directory, File]);
-        const directory = createView(Directory);
-        type OpenFile = FileText & { view: ViewHandle<typeof File> };
+        type OpenFile = FileText & { opening: string };
+        let nextOpening = 1;
         let files = new Map<string, OpenFile>();
         let aWritable = true;
 
         function publish(pages = files) {
             return app.publish(() => [
-                directory.frame({ body: 'Files A.txt and B.txt.' }),
-                ...Array.from(pages, ([name, { text, version, view }]) => view.frame(({ ref }) => {
+                Directory.frame({ body: 'Files A.txt and B.txt.' }),
+                ...Array.from(pages, ([name, { text, version, opening }]) => File.frame(({ ref }) => {
                     const writable = name !== 'A.txt' || aWritable;
                     const content = ref('content', text, { scope: writable ? 'public' : 'private', schema: textSchema });
-                    return { name, body: name + '\n' + text + '\n' + content.link('Content'),
+                    return { key: opening, name, body: name + '\n' + text + '\n' + content.link('Content'),
                         context: { name, version, writable } };
                 })),
             ]);
@@ -73,7 +73,9 @@ export default createApp({
             const content = io.read(name);
             if (!content) return fileUnavailable;
             if (!replace && files.has(name)) return success;
-            return updatePages(new Map(files).set(name, { ...content, view: createView(File, { idPrefix: 'doc' }) }));
+            const result = updatePages(new Map(files).set(name, { ...content, opening: String(nextOpening) }));
+            if (result.success) nextOpening++;
+            return result;
         }
         function close(name: string): ToolResult {
             const pages = new Map(files);

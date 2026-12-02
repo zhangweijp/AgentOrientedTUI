@@ -44,8 +44,7 @@ export function publishAppFrame() {
   const projection = new SemanticProjectionCoordinator({ identity: () => identity });
   const registry = createViewOwnedTools(identity.appId, identity.instanceId);
   registry.defineViewTypes([{ name: 'Guide', staticText: 'Guide' }]);
-  const owner = {};
-  const committed = commitAppFrame(projection, registry, () => ({ views: [{ owner, type: 'Guide' }] }));
+  const committed = commitAppFrame(projection, registry, () => ({ views: [{ type: 'Guide' }] }));
   // @ts-expect-error The public coordinator cannot install caller-supplied snapshot identities.
   projection.commit(() => ({ views: [], refs: [], tools: [], accept() {} }));
   // @ts-expect-error The raw preparation method is private at runtime too.
@@ -54,7 +53,7 @@ export function publishAppFrame() {
   projection.confirmsPublication({});
   // @ts-expect-error A registry cannot install openings independently of the frame.
   registry.prepareFrame([]);
-  return committed.ok ? committed.viewId(owner) : committed.issue;
+  return committed.ok ? committed.viewId('Guide') : committed.issue;
 }
 export function publicSnapshotIssues(coordinator: SemanticProjectionCoordinator, envelope: SnapshotDraftEnvelope, diagnostic: Issue) {
   const core = createSnapshotCore(defaultLimits);

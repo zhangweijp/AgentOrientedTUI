@@ -24,7 +24,7 @@ npm pkg set "dependencies.@aotui/sdk=$(node -p "require('./node_modules/@aotui/s
 将代码存为 `src/app.ts`。便笺内容由当前 App 实例持有。编辑工具通过闭包访问它，页面类型和工具定义一次注册。
 
 ```ts
-import { createApp, createView, defineViewType, type ToolResult } from '@aotui/sdk';
+import { createApp, defineViewType, type ToolResult } from '@aotui/sdk';
 
 export default createApp({
   app_name: 'notes',
@@ -48,9 +48,8 @@ export default createApp({
       },
     });
     app.defineViewTypes([Note]);
-    const page = createView(Note);
     function publish() {
-      return app.publish(() => [page.frame({ body: text })]);
+      return app.publish(() => [Note.frame({ body: text })]);
     }
     const first = publish();
     if (!first.ok) throw first.cause ?? new Error(first.issue.message);
@@ -82,20 +81,22 @@ npm pack
 
 ## 页面、工具与 Context
 
-`initialize(app)` 内调用一次 `app.defineViewTypes([...])`，然后开始提交。不同 App 实例可分别闭包持有文件服务、数据库连接或内存状态。Handle 由 `createView(type)` 创建，拿同一 Handle 发布更新，用新 Handle 表达重新打开。正文直接传入 Markdown 原文，呈现边界统一包装并转义 XML，保留 Markdown 字面量。工具与 Ref 使用原业务值。类型名区分大小写，使用 ASCII 字母、数字、下划线，至少含一个字母。
+`initialize(app)` 内调用一次 `app.defineViewTypes([...])`，然后用原注册的 ViewType 构建 Frame。独立安装 SDK 的组件可提供 ViewType 和 Frame。不同 App 实例可在闭包中各自持有文件服务、数据库连接或内存状态。正文传入 Markdown 原文，呈现边界负责 XML 转义。ViewType 名区分大小写，使用 ASCII 字母、数字和下划线，至少含一个字母。Tool 名使用相同字符集，可全为数字。
 
 | 页面声明 | 创建与发布 | 调用 |
 | --- | --- | --- |
-| `{ name, multiplicity: 'single', id?, tools?, onClose? }` | `createView(type)`。公开 ID 取声明的 `id` 或类型名。重开沿用公开 ID，旧调用仍属于原来的打开实例。 | 传业务参数 |
-| `{ name, multiplicity: 'multiple', tools?, onClose? }` | `createView(type, { idPrefix })`，前缀可省略。框架分配不复用的 ID。 | 选择接收页面的 `view_id` 并传业务参数 |
-| `{ name, id?, staticText }` | `createView(type)` 后调用 `handle.frame()`。适合内容固定的说明页。 | 纯文本页面 |
+| `{ name, multiplicity: 'single', id?, tools?, onClose? }` | `Type.frame({ body, name?, key? })`，使用固定公开 ID。 | 传业务参数 |
+| `{ name, multiplicity: 'multiple', idPrefix?, tools?, onClose? }` | `Type.frame({ key, body, name? })`，框架为新打开的页面分配 `<前缀>_<序号>`。 | 选择接收页面的 `view_id` 并传业务参数 |
+| `{ name, id?, staticText }` | `Type.frame()`，使用固定公开 ID。 | 纯文本页面 |
 
-没有 Ref 的普通页面用 `handle.frame({ body, name? })`。需要实例依据时使用 `defineViewType<FileContext>()({...})`，并在该类型的每个 Frame 中传入 `context`，例如文件名、版本和可写标志。Core 同步复制并深冻结 JSON Context。`enabled(context)`、`execute({ input, context })`、`onClose.execute({ context })` 使用同次提交的冻结数据。普通 direct 声明的 `enabled()` 是零参数函数。业务服务留在 App 实例闭包里，执行时复核当前对象、权限和版本。
+固定 ID 和前缀默认取类型名。相邻成功提交里同一类型的同一个 `key` 延续原打开身份，重排页面也如此。成功省略页面后，再提交相同 `key` 会打开新实例。单页切换 `key` 时保留固定公开 ID，同时更换打开身份。常驻单页可省略 `key`。为可重命名且需要保留同一打开页的文件使用稳定的打开槽位作为 `key`。框架按原字符串精确匹配非空 `key`。需要 Agent 区分多个页面中的业务对象时，请在正文显示有意义的文件名或计划名，`name` 用作页面元数据。
+
+需要实例依据时使用 `defineViewType<FileContext>()({...})`，在每个 Frame 中传入 JSON 对象 `context`，例如文件名、版本和可写标志。Core 同步复制并深冻结 Context。工具和关闭的 `enabled({ context })` 以及 `execute` 使用原提交依据。无 Context 的声明使用零参数 `enabled()` 和关闭回调，Tool 回调接收 `{ input }`。业务服务留在 App 实例闭包里，执行时复核当前对象、权限和版本。
 
 两种普通 ViewType 声明写法（有 Context 时注意中间的 `()`）：
 
 ```ts
-import { createView, defineViewType } from '@aotui/sdk';
+import { defineViewType } from '@aotui/sdk';
 
 // 无 Context：直接传配置，Frame 不提供 context。
 const Panel = defineViewType({
@@ -105,20 +106,18 @@ const Panel = defineViewType({
         execute: () => ({ success: true }),
     } },
 });
-const panel = createView(Panel);
-panel.frame({ body: 'Panel' });
+Panel.frame({ body: 'Panel' });
 
 // 有 Context：先指定类型，再传配置，每个 Frame 提供实际 context。
 type FileContext = { path: string; version: string };
 const File = defineViewType<FileContext>()({
-    name: 'File', multiplicity: 'multiple',
+    name: 'File', multiplicity: 'multiple', idPrefix: 'file',
     tools: { inspect: {
         description: 'Inspect the selected file version.',
         execute: ({ context }) => ({ success: true, data: { version: context.version } }),
     } },
 });
-const file = createView(File);
-file.frame({ body: 'File', context: { path: 'test.txt', version: 'v1' } });
+File.frame({ key: 'slot-1', body: 'File', context: { path: 'test.txt', version: 'v1' } });
 ```
 
 Context 是 App 自有的 JSON 执行依据，不是 Tool Input Schema 或默认值。声明有 Context 的页面漏传时报告 `Supply the instance context object for this ViewType`；无 Context 页面多传时报 `This ViewType does not accept context`。不要用类型断言或默认空对象掩盖错误。
@@ -129,7 +128,8 @@ Context 是 App 自有的 JSON 执行依据，不是 Tool Input Schema 或默认
 
 ## 提交与资源
 
-`app.publish(() => [handle.frame(...), ...])` 同步构建并提交完整投影。成功时可用返回的 `viewId(handle)` 读取本次提交的路由 ID，`app.readViewId(handle)` 查询当前健康提交。失败返回 `{ ok: false, issue, cause? }`。构建或校验失败会使投影不可正常观察，下一次完整成功提交可恢复。首次提交失败应让初始化失败。
+`app.publish(() => [Type.frame(...), ...])` 同步提交所有打开的页面。成功结果的 `result.viewId(Type, key?)` 查询该次提交，`app.readViewId(Type, key?)` 查询当前健康提交。多页必须传 `key`，单页省略时只匹配默认槽，静态页只传类型。查询未打开的合法页面返回 `undefined`。失败返回 `{ ok: false, issue, cause? }`，保留上次成功的打开身份和序号，故障期间当前查询返回 `undefined`。下一次完整成功提交可恢复。初始化完成时必须具备健康首帧。
+
 
 在 App 初始化时注册一次 ViewType 的工具与关闭行为。每次发布捕获并冻结 Ref 值和页面 Context。后续调用和关闭根据实际采用的观察使用原 Context；业务服务可通过闭包读取当前状态。Host 的普通快照和模型呈现只使用已发布的公开投影。
 
@@ -143,24 +143,23 @@ Context 是 App 自有的 JSON 执行依据，不是 Tool Input Schema 或默认
 
 ## 声明业务参数和 Ref 值
 
-默认使用普通 JSON Schema（TypeScript 中可用 `as const` 保留字面类型）声明工具参数与 Ref 值。也接受可导出 draft-2020-12 的 Standard JSON Schema v1；现有 TypeBox 作者用法继续受支持，但新 App 和示例优先普通 JSON Schema，无须为此安装 TypeBox。工具输入根是带有 `properties` 的对象，省略 `inputSchema` 时接受空对象。工具根上的 `additionalProperties` 缺省为 `false`，显式 `true` 允许附加属性。嵌套声明保持自身规则。`{}` 可用于接受有界 JSON 的普通字段。缺省可选键保持缺席。Core 处理实际导出的业务 Schema，自定义业务规则由 App 执行。
+默认使用普通 JSON Schema，可用 `as const` 保留字面类型。第三方库可使用 Standard JSON Schema v1 导出 draft-2020-12。缺少公开输入类型信息时，SDK 的输入类型是 `JsonValue`。已有 TypeBox 声明可以改写成普通 JSON Schema，或使用库提供的公开标准导出。工具输入根是带 `properties` 的对象，省略 `inputSchema` 时接受空对象。根字段 `additionalProperties` 缺省为 `false`，显式 `true` 允许附加属性。嵌套声明保持自身规则。普通字段可用 `{}` 接受有界 JSON。`ArgsOf<typeof Type.tools.operation>` 可获取实际回调的只读输入类型。
 
 框架支持对象、数组、固定元组、`enum`、`const`、`anyOf` 和常见范围约束。Standard Schema 可放在 Tool 输入根、Ref 值或 `refParam` 值的位置，作为普通子属性时先导出 JSON Schema。Schema 声明中使用 `pattern` 关键字会报错。App 可以使用同名普通业务字段，并自行校验格式。
 
-在同一个 `handle.frame(({ ref }) => ...)` 回调中声明 Ref 并构建正文。回调同步执行一次，返回 `body`、可选的 `name`，以及 ViewType 要求的 `context`。`ref(id, value, { scope, schema, refType?, itemType? })` 把只读 JSON 值登记到该 Frame。`link(label)` 生成 `[标签](id)`。数组的 `link(label, index)` 必须在同一回调内调用，生成 `[标签](id[index])`。一项 Ref 只声明一次，可以生成多个标记，也可以省略标记。复杂页面可把 `ref` 传给同步辅助函数，参数类型用 SDK 导出的 `FrameRef`。
+在同一个 `Type.frame(({ ref }) => ...)` 回调中声明 Ref 并构建正文。回调同步执行一次，返回正文和该 ViewType 所需的 `key`、`context` 等参数。`ref(id, value, { scope, schema, refType?, itemType? })` 将只读 JSON 值登记到该 Frame。`link(label)` 生成 `[标签](id)`。数组的 `link(label, index)` 必须在同一回调内调用，生成 `[标签](id[index])`。一项 Ref 可生成多个标记，也可省略标记。同步辅助函数可用 SDK 导出的 `FrameRef` 类型接收 `ref`。
 
 每项 Ref 都声明完整值的 Schema，使用 `type`、`enum`、`const` 或带明确备选形状的 `anyOf`。在回调内登记时捕获 Schema，Core 提交时复制、校验并冻结实际值。同一 Frame 内重复 ID 会报错，回调结束后登记函数失效。Ref 的 scope 为 `private`（发布页）、`protected`（同一 App 实例）或 `public`（可跨 App）。实际可用范围取决于原观察、采用时的选择及接收者授权。
 
 ```ts
-import { createView, defineViewType } from '@aotui/sdk';
+import { defineViewType } from '@aotui/sdk';
 
 const PersonSchema = {
   type: 'object', properties: { email: { type: 'string' } }, required: ['email'],
 } as const;
 const PeopleSchema = { type: 'array', items: PersonSchema } as const;
 const Contacts = defineViewType({ name: 'Contacts', id: 'list', multiplicity: 'single' });
-const page = createView(Contacts);
-page.frame(({ ref }) => {
+Contacts.frame(({ ref }) => {
   const people = ref('people', [{ email: 'reader@example.test' }], {
     scope: 'public', schema: PeopleSchema, refType: 'Contacts', itemType: 'Person',
   });
@@ -168,6 +167,6 @@ page.frame(({ ref }) => {
 });
 ```
 
-若 App ID 为 `contacts`，该页的地址 `$ref.contacts.list.people` 选中整个数组，`$ref.contacts.list.people[0]` 选中首个元素，后接 `.email` 可选中邮箱字符串。`refParam('Contacts', PeopleSchema)` 要求实际已发布的 `Contacts` 根值。`refParam('Person', PersonSchema)` 可选实际标记为 `Person` 的数组元素。根名义与元素名义分别由 `refType` 和 `itemType` 声明。
+若 App ID 为 `contacts`，地址 `contacts.list.people` 选中整个数组，`contacts.list.people[0]` 选中首个元素，后接 `.email` 可选中邮箱字符串。`refParam('Contacts', PeopleSchema)` 要求实际已发布的 `Contacts` 根值。`refParam('Person', PersonSchema)` 可选实际标记为 `Person` 的数组元素。根名义与元素名义分别由 `refType` 和 `itemType` 声明。
 
-普通字段接收兼容字面值或获准的 Ref 路径。在具名参数的最外层或直接数组元素位置，以一个或多个 `$` 紧跟 `ref.` 开头的字面值需要再加一个 `$`，例如用 `$$ref.x` 传入字面量 `$ref.x`。用 `["display.name"]` 选择含点号的对象键，用 `[0]` 选择数组元素。[SDK 声明](dist/index.d.ts)
+Native Tool 用 `"$ref.contacts.list.people[0]"` 表达引用，Console 用 `ref("contacts.list.people[0]")`。Native 的顶层参数或直接数组元素如果要传以一个或多个 `$` 紧跟 `ref.` 开头的字面量，再加一个 `$`，例如用 `$$ref.x` 传入 `$ref.x`。用 `["display.name"]` 选择含点号的对象键，用 `[0]` 选择数组元素。[SDK 声明](dist/index.d.ts)

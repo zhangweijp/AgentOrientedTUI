@@ -7,17 +7,17 @@ afterAll(async () => { await fixture?.remove(); });
 
 it('isolates real Worker samples and keeps original Ref and Context through a same-ID View reopening', async () => {
     const { modulePath } = await fixture.app(`
-        import { createApp, createView, defineViewType } from ${JSON.stringify(authorSdk)};
+        import { createApp, defineViewType } from ${JSON.stringify(authorSdk)};
         export default createApp({ app_name: 'identity', initialize(author) {
             let target = 'A';
             const prefix = author.launchConfig.prefix;
             const read = { description: 'Read the frozen target',
-                enabled: context => context.enabled,
+                enabled: ({ context }) => context.enabled,
                 execute: ({ context }) => ({ success: true, data: { target: context.target } }),
             };
             const detail = defineViewType()({ name: 'Detail', id: 'detail', multiplicity: 'single', tools: { read },
-                onClose: { enabled: context => context.enabled, execute({ context }) {
-                    page = undefined;
+                onClose: { enabled: ({ context }) => context.enabled, execute({ context }) {
+                    pageOpen = false;
                     return { success: publish().ok, data: { closed: context.target } };
                 } },
             });
@@ -28,7 +28,7 @@ it('isolates real Worker samples and keeps original Ref and Context through a sa
                 } },
                 reopen: { description: 'Open a new Detail page', execute() {
                     target = 'A';
-                    page = createView(detail);
+                    pageOpen = true;
                     return { success: publish().ok };
                 } },
                 receive: { description: 'Receive text from the original frame',
@@ -36,12 +36,12 @@ it('isolates real Worker samples and keeps original Ref and Context through a sa
                     execute: ({ input }) => ({ success: true, data: { text: input.text } }),
                 },
             } });
-            const root = createView(panel);
-            let page = createView(detail);
+
+            let pageOpen = true;
             function publish() {
                 const text = prefix + target;
                 const enabled = target === 'A';
-                return author.publish(() => [root.frame({ body: 'Panel' }), ...(page ? [page.frame(({ ref }) => {
+                return author.publish(() => [panel.frame({ body: 'Panel' }), ...(pageOpen ? [detail.frame(({ ref }) => {
                     ref('value', text, { scope: enabled ? 'public' : 'private', schema: { type: 'string' } });
                     return { body: text, context: { target: text, enabled } };
                 })] : [])]);
@@ -81,7 +81,7 @@ it('isolates real Worker samples and keeps original Ref and Context through a sa
         const { turn, snapshot } = await adopt(left, first);
         const original = snapshot.views.find(view => view.id === 'detail')!;
         expect(original).toMatchObject({ id: 'detail', body: 'one-A', canClose: true });
-        const address = '$ref.' + first.appId + '.detail.value';
+        const address = '' + first.appId + '.detail.value';
         expect(await invoke(turn, snapshot, 'update', 'change')).toMatchObject({
             status: 'completed', admitted: true, result: { success: true },
         });
@@ -105,7 +105,7 @@ it('isolates real Worker samples and keeps original Ref and Context through a sa
             status: 'completed', admitted: true, result: { success: true, data: { closed: 'one-A' } },
         });
         expect(await first.preview()).toMatchObject({ status: 'previewed', views: [{ id: 'panel' }] });
-        expect(await invoke(turn, snapshot, 'receive', 'copy-after-source-closed', { text: address })).toMatchObject({
+        expect(await invoke(turn, snapshot, 'receive', 'copy-after-source-closed', { text: address }, undefined, [{ param: 'text' }])).toMatchObject({
             status: 'completed', admitted: true, result: { success: true, data: { text: 'one-A' } },
         });
         expect(await invoke(turn, snapshot, 'reopen', 'reopen-A')).toMatchObject({

@@ -1,8 +1,8 @@
 import type { Issue } from '../errors.js';
-import { isInstanceName, isRefId, isViewTypeName, SNAPSHOT_SCHEMA_VERSION } from './types.js';
-import { canonicalJson, copyJson, JsonCopyLimitError, measureJson, measureWireJson, SnapshotDataError, type JsonCopyLimits } from './json.js';
+import { isInstanceName, isRefId, isToolName, isViewTypeName, SNAPSHOT_SCHEMA_VERSION } from './types.js';
+import { canonicalJson, sameJson, copyJson, createJsonCopier, JsonCopyLimitError, measureWireJson, SnapshotDataError, type JsonCopyLimits } from './json.js';
 import { SNAPSHOT_RECEIVE_LIMITS, refKey } from './snapshot-support.js';
-import { MAX_REF_ADDRESS_BYTES, REF_ADDRESS_PREFIX } from '../tool/ref-path.js';
+import { MAX_REF_ADDRESS_BYTES } from '../tool/ref-path.js';
 import { compileCapturedToolParameters, compileValueSchema, getCapturedToolParameters } from '../tool/tool-parameters.js';
 import type { SnapshotDraftEnvelope, MinimalViewType } from './types.js';
 import type {
@@ -11,15 +11,13 @@ import type {
 
 type Plain = Readonly<Record<string, JsonValue>>;
 type SnapshotValidationFailure = Readonly<{ ok: false; issue: Issue; envelope?: SnapshotDraftEnvelope }>;
-type SnapshotValidation =
-    | Readonly<{ ok: true; value: Readonly<{
-        draft: PreparedAppSnapshotDraft;
-        canonicalContent: string;
-        canonicalBytes: number;
-        contentBytes: Uint8Array;
-        bytes: number;
-    }> }>
-    | SnapshotValidationFailure;
+type PreparedContent = Readonly<{
+    draft: PreparedAppSnapshotDraft;
+    canonicalContent: string;
+    canonicalBytes: number;
+    bytes: number;
+}>;
+type SnapshotValidation<T> = Readonly<{ ok: true; value: T }> | SnapshotValidationFailure;
 type CapturedDraft = Readonly<{ ok: true; draft: PreparedAppSnapshotDraft }> | SnapshotValidationFailure;
 
 function fail(path: string, message: string): never {
@@ -142,7 +140,8 @@ export function captureViewTypes(input: unknown, limits: JsonCopyLimits): readon
                 const toolPath = path + '.tools[' + j + ']';
                 const tool = obj(rawTool, toolPath);
                 exact(tool, ['name', 'description', 'inputSchema'], toolPath);
-                const name = str(tool.name, toolPath + '.name');
+                const { name } = tool;
+                if (!isToolName(name)) fail(toolPath + '.name', 'Tool name must match [A-Za-z0-9_]+.');
                 if (toolNames.has(name)) fail(toolPath + '.name', 'Duplicate Tool name');
                 toolNames.add(name);
                 str(tool.description, toolPath + '.description');
@@ -228,6 +227,7 @@ export function validateCapturedSnapshot(
             fail('$.viewContexts', 'Context requires an ordinary current View');
         const refs = obj(root.refs, '$.refs');
         const refEntries = Object.entries(refs);
+        let previousRef: { schema: Plain; validate: Extract<ReturnType<typeof compileValueSchema>, { ok: true }>['validate'] } | undefined;
         for (const [key, value] of refEntries) {
             const path = '$.refs[' + JSON.stringify(key) + ']';
             const ref = obj(value, path);
@@ -242,8 +242,8 @@ export function validateCapturedSnapshot(
                 fail(path + '.scope', 'Unknown Ref scope');
             if (key !== refKey(owner, instanceId, id)) fail(path, 'Ref key does not match its owning View mount');
             if (mounted.get(owner)?.instanceId !== instanceId || mounted.get(owner)?.static) fail(path, 'Ref requires an ordinary current View instance');
-            // The validated IDs are ASCII. The prefix already includes its dot.
-            const rootAddressBytes = REF_ADDRESS_PREFIX.length + appId.length + owner.length + id.length + 2;
+            // The validated IDs and the two separators are ASCII.
+            const rootAddressBytes = appId.length + owner.length + id.length + 2;
             if (rootAddressBytes > MAX_REF_ADDRESS_BYTES) {
                 const entry = refEntries.findIndex(([refEntryKey]) => refEntryKey === key) + 1;
                 fail(path + '.id', 'Ref entry ' + entry + ' in $.refs needs shorter App, View, or Ref IDs to fit a complete address within ' +
@@ -256,12 +256,15 @@ export function validateCapturedSnapshot(
                 fail(path + '.itemType', 'An itemType requires an array value');
             const payloadPath = path + '.target.payload';
             const schema = obj(ref.valueSchema, path + '.valueSchema');
-            const compiled = compileValueSchema(schema);
-            if (!compiled.ok) {
-                const issuePath = path + '.valueSchema' + compiled.issue.path.slice(1);
-                throw new SnapshotDataError('SNAPSHOT_INVALID', issuePath, compiled.issue.message);
+            if (!previousRef || !sameJson(previousRef.schema, schema)) {
+                const compiled = compileValueSchema(schema);
+                if (!compiled.ok) {
+                    const issuePath = path + '.valueSchema' + compiled.issue.path.slice(1);
+                    throw new SnapshotDataError('SNAPSHOT_INVALID', issuePath, compiled.issue.message);
+                }
+                previousRef = { schema, validate: compiled.validate };
             }
-            const mismatch = compiled.validate(target.payload!);
+            const mismatch = previousRef.validate(target.payload!);
             if (mismatch) {
                 throw new SnapshotDataError('SNAPSHOT_INVALID', payloadPath + mismatch.path.slice(1), mismatch.message);
             }
@@ -289,7 +292,8 @@ export function validateCapturedSnapshot(
             const tool = obj(value, path);
             exact(tool, ['id', 'name', 'viewType', 'multiplicity', 'description', 'inputSchema'], path);
             const id = str(tool.id, path + '.id');
-            const name = str(tool.name, path + '.name');
+            const { name } = tool;
+            if (!isToolName(name)) fail(path + '.name', 'Tool name must match [A-Za-z0-9_]+.');
             const viewType = str(tool.viewType, path + '.viewType');
             if (!isViewTypeName(viewType)) fail(path + '.viewType', 'Invalid ViewType name');
             const multiplicity = tool.multiplicity;
@@ -335,17 +339,19 @@ export function validateCapturedSnapshot(
 }
 
 /** Independently capture received data and derive identity from the validated draft. */
-export function validatePreparedSnapshot(
+export function prepareSnapshotContent(
     input: unknown,
     limits: JsonCopyLimits = SNAPSHOT_RECEIVE_LIMITS,
     previousTools?: (appId: string, instanceId: string) => Readonly<Record<string, ToolDescriptor>> | undefined,
     types?: readonly MinimalViewType[],
     retainedBudget = Number.MAX_SAFE_INTEGER,
-): SnapshotValidation {
+): SnapshotValidation<PreparedContent> {
     const envelope = captureSnapshotDraftEnvelope(input);
-    let copied: JsonValue;
+    let copied: JsonValue, bytesOwned: number;
     try {
-        copied = copyJson(input, limits);
+        const copy = createJsonCopier(limits);
+        copied = copy(input);
+        bytesOwned = copy.bytes();
     } catch (error) {
         return rejected(error, envelope, input);
     }
@@ -355,7 +361,6 @@ export function validatePreparedSnapshot(
     try {
         const { schemaVersion, views, refs, tools } = draft;
         const content = { schemaVersion, views, refs, tools };
-        const bytesOwned = measureJson(draft, limits);
         const canonicalBudget = Math.max(0, Math.floor((retainedBudget - bytesOwned) / 2));
         const wireLimits = { ...SNAPSHOT_RECEIVE_LIMITS,
             maxCanonicalBytes: Math.min(canonicalBudget, SNAPSHOT_RECEIVE_LIMITS.maxApproxBytes) };
@@ -364,9 +369,31 @@ export function validatePreparedSnapshot(
         // upper bound on the number of code units, charged at two bytes per unit.
         const canonicalBytes = publicBytes * 2;
         const canonicalContent = canonicalJson(content as unknown as JsonValue);
-        const contentBytes = new TextEncoder().encode(canonicalContent);
-        return Object.freeze({ ok: true, value: Object.freeze({ draft, canonicalContent, canonicalBytes, contentBytes, bytes: bytesOwned }) });
+        return Object.freeze({ ok: true, value: Object.freeze({ draft, canonicalContent, canonicalBytes, bytes: bytesOwned }) });
     } catch (error) {
-        return rejected(error, captureSnapshotDraftEnvelope(draft), draft);
+        return rejectPreparedContent(error, draft);
+    }
+}
+
+export function rejectPreparedContent(error: unknown, draft: PreparedAppSnapshotDraft): SnapshotValidationFailure {
+    return rejected(error, captureSnapshotDraftEnvelope(draft), draft);
+}
+
+/** The public validator exposes the captured canonical UTF-8 bytes. */
+export function validatePreparedSnapshot(
+    input: unknown,
+    limits: JsonCopyLimits = SNAPSHOT_RECEIVE_LIMITS,
+    previousTools?: (appId: string, instanceId: string) => Readonly<Record<string, ToolDescriptor>> | undefined,
+    types?: readonly MinimalViewType[],
+    retainedBudget = Number.MAX_SAFE_INTEGER,
+): SnapshotValidation<PreparedContent & Readonly<{ contentBytes: Uint8Array }>> {
+    const result = prepareSnapshotContent(input, limits, previousTools, types, retainedBudget);
+    if (!result.ok) return result;
+    const { draft, canonicalContent, canonicalBytes, bytes } = result.value;
+    try {
+        const contentBytes = new TextEncoder().encode(canonicalContent);
+        return Object.freeze({ ok: true, value: Object.freeze({ draft, canonicalContent, canonicalBytes, contentBytes, bytes }) });
+    } catch (error) {
+        return rejectPreparedContent(error, draft);
     }
 }

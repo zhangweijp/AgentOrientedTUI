@@ -1,14 +1,13 @@
 import { appendFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { threadId } from 'node:worker_threads';
-import Type from 'typebox';
-import { createApp, createView, defineViewType, type ToolResult } from '@aotui/sdk';
+import { createApp, defineViewType, type ToolResult } from '@aotui/sdk';
 
-const Contact = Type.Object({ email: Type.String(), 'display.name': Type.String() }, { additionalProperties: false });
-const People = Type.Array(Contact);
-const Text = Type.String();
-const SaveInput = Type.Object({ text: Text }, { additionalProperties: false });
-type Directory = { revision: string; people: Type.Static<typeof People>; withdrawn?: boolean; privateScore?: boolean;
+const Contact = { type: 'object', properties: { email: { type: 'string' }, 'display.name': { type: 'string' } }, required: ['email', 'display.name'], additionalProperties: false } as const;
+const People = { type: 'array', items: Contact } as const;
+const Text = { type: 'string' } as const;
+const SaveInput = { type: 'object', properties: { text: Text }, required: ['text'], additionalProperties: false } as const;
+type Directory = { revision: string; people: { email: string; 'display.name': string }[]; withdrawn?: boolean; privateScore?: boolean;
     score?: number; emails?: string[]; numbers?: number[] };
 
 export default createApp({
@@ -36,21 +35,20 @@ export default createApp({
                 execute: ({ input }) => store('team', input.text) },
         } });
         app.defineViewTypes([List, Team]);
-        const list = createView(List), team = createView(Team);
 
         function publish() {
             const result = app.publish(() => {
-                const teamPage = team.frame({ body: '# Team notes' });
+                const teamPage = Team.frame({ body: '# Team notes' });
                 if (!opened) return [teamPage];
-                return [list.frame(({ ref }) => {
+                return [List.frame(({ ref }) => {
                     if (!directory.withdrawn) {
                         ref('people', directory.people, { scope: 'public', itemType: 'Contact', schema: People });
                         ref('secret', 'only-on-list', { scope: 'private', schema: Text });
                         ref('team', 'inside-contacts', { scope: 'protected', schema: Text });
                         ref('empty', [], { scope: 'protected', itemType: 'Contact', schema: People });
-                        ref('score', directory.score ?? 7, { scope: directory.privateScore ? 'private' : 'public', schema: Type.Integer() });
-                        if (directory.emails) ref('emails', directory.emails, { scope: 'public', schema: Type.Array(Text) });
-                        if (directory.numbers) ref('numbers', directory.numbers, { scope: 'public', schema: Type.Array(Type.Integer()) });
+                        ref('score', directory.score ?? 7, { scope: directory.privateScore ? 'private' : 'public', schema: { type: 'integer' } as const });
+                        if (directory.emails) ref('emails', directory.emails, { scope: 'public', schema: { type: 'array', items: Text } as const });
+                        if (directory.numbers) ref('numbers', directory.numbers, { scope: 'public', schema: { type: 'array', items: { type: 'integer' } } as const });
                     }
                     return { body: '# Contacts\nDirectory version ' + directory.revision };
                 }), teamPage];

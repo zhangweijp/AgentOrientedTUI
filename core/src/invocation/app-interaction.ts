@@ -5,7 +5,7 @@ import { EXECUTION_ALLOCATION_LIMITS, INVOCATION_INPUT_LIMITS, REF_SOURCE_ESTIMA
 import type { AppIdentityReader, JsonObject, JsonValue, SnapshotHold, SnapshotStore } from '../snapshot/types.js';
 import { isAppId } from '../snapshot/types.js';
 import { getCapturedToolParameters } from '../tool/tool-parameters.js';
-import { prepareViewTypeParameters, type SnapshotValueRefSource } from '../tool/snapshot-value-arguments.js';
+import { normalizeRefSlots, prepareViewTypeParameters, type SnapshotValueRefSource } from '../tool/snapshot-value-arguments.js';
 import { collectCleanup, createSnapshotOperations, noCleanupIssues, previewCommittedApp,
     type SampleResult, type SnapshotReservation } from './snapshot-sampling.js';
 import { captureOperation, registerRequestSource, type BoundTurn, type SelectedApp } from './request-sources.js';
@@ -13,7 +13,7 @@ import { exactFields, jsonObject, mapExecutionFact, unknownOutcome, type Executi
 import type {
     AppInteractionPolicy, AppInteractionSource, CancellationSignal, ExecutionBinding, ExecutionResolver, InstanceInteraction,
     Invocation, InvocationContext, InvokeResult, Issue, Receipt, ReceiptAccess, ReceiptLocator,
-    ReceiptMetadata, WaitOptions,
+    ReceiptMetadata, RefSlot, WaitOptions,
 } from './app-interaction-types.js';
 
 const requestLimits = INVOCATION_INPUT_LIMITS;
@@ -23,7 +23,7 @@ const maxRecordBytes = 4 * 1024 * 1024;
 const maxReceiptBytes = 32 * 1024 * 1024;
 const receiptTtlMs = 60_000;
 const maxRetiredReceiptBytes = 16 * 1024 * 1024;
-const EMPTY_INPUT = Object.freeze({});
+const EMPTY_ARGS = Object.freeze({});
 const EMPTY_REFS: readonly SnapshotValueRefSource[] = Object.freeze([]);
 
 function issue(code: string, message: string): Issue { return Object.freeze({ code, message }); }
@@ -61,24 +61,43 @@ function dataProperties(raw: unknown, required: readonly string[], optional: rea
 }
 
 function capturedRequest(raw: unknown, admittedBytes: number): Invocation {
+    const invalidRequest = (path: string, message = 'Supply a complete bounded Tool or close invocation.'): never =>
+        fail(Object.freeze({ code: 'INVOCATION_INVALID', message, path }));
     try {
         const data = copyJson(raw, { ...requestLimits, maxApproxBytes: admittedBytes });
         if (!jsonObject(data) || !nonEmpty(data.invocationId) || !isAppId(data.appId)) throw new TypeError();
         const common = { invocationId: data.invocationId, appId: data.appId };
         const fields = ['kind', 'invocationId', 'appId'];
-        if (data.kind === 'tool' && exactFields(data, [...fields, 'toolId', 'input',
-            ...(Object.hasOwn(data, 'viewId') ? ['viewId'] : [])]) && nonEmpty(data.toolId) && jsonObject(data.input) &&
+        if (data.kind === 'tool' && Object.hasOwn(data, 'input'))
+            invalidRequest('$.input', 'Supply business parameters in args and identify Ref slots in refSlots.');
+        if (data.kind === 'tool' && exactFields(data, [...fields, 'toolId', 'args',
+            ...(Object.hasOwn(data, 'viewId') ? ['viewId'] : []), ...(Object.hasOwn(data, 'refSlots') ? ['refSlots'] : [])]) &&
+            nonEmpty(data.toolId) && jsonObject(data.args) &&
             (data.viewId === undefined || nonEmpty(data.viewId))) {
-            return Object.freeze({ ...common, kind: 'tool', toolId: data.toolId, input: data.input,
-                ...(data.viewId === undefined ? {} : { viewId: data.viewId }) });
+            let refSlots: readonly RefSlot[] = [];
+            const slots = data.refSlots;
+            if (slots !== undefined) {
+                if (!Array.isArray(slots)) return invalidRequest('$.refSlots', 'Supply an array of Ref slots.');
+                for (const [index, slot] of slots.entries()) {
+                    if (!jsonObject(slot) || typeof slot.param !== 'string' ||
+                        !exactFields(slot, Object.hasOwn(slot, 'index') ? ['param', 'index'] : ['param']) ||
+                        (slot.index !== undefined && typeof slot.index !== 'number'))
+                        invalidRequest('$.refSlots[' + index + ']', 'Supply a Ref slot with a parameter name and optional numeric index.');
+                }
+                const normalized = normalizeRefSlots(slots as readonly RefSlot[]);
+                if (normalized.status === 'rejected') fail(normalized.issue);
+                refSlots = normalized.slots;
+            }
+            return Object.freeze({ ...common, kind: 'tool', toolId: data.toolId, args: data.args,
+                ...(data.viewId === undefined ? {} : { viewId: data.viewId }),
+                ...(refSlots.length ? { refSlots } : {}) });
         }
         if (data.kind === 'closeView' && exactFields(data, [...fields, 'viewId']) && nonEmpty(data.viewId))
             return Object.freeze({ ...common, kind: 'closeView', viewId: data.viewId });
         throw new TypeError();
     } catch (error) {
-        fail(Object.freeze({ code: 'INVOCATION_INVALID', message: 'Supply a complete bounded Tool or close invocation.',
-            path: isSnapshotDataError(error) ? error.path.slice(0, 512) : '$',
-        }));
+        if (error instanceof InteractionFailure) throw error;
+        return invalidRequest(isSnapshotDataError(error) ? error.path.slice(0, 512) : '$');
     }
 }
 
@@ -515,19 +534,19 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
                     fail(dispatchCapacity);
                 }
             }
-            let effectiveInput: JsonObject = EMPTY_INPUT;
+            let effectiveArgs: JsonObject = EMPTY_ARGS;
             let refSources = EMPTY_REFS;
-            const rawInput = request.kind === 'tool' ? request.input : EMPTY_INPUT;
-            if (source.kind === 'tool') {
+            const rawArgs = request.kind === 'tool' ? request.args : EMPTY_ARGS;
+            if (request.kind === 'tool' && source.kind === 'tool') {
                 const contract = getCapturedToolParameters(source.tool.inputSchema);
                 if (!contract) return rejected(issue('TOOL_SCHEMA_UNAVAILABLE', 'The original Tool schema is unavailable.'), invocationId);
                 const receiver = { appId, instanceId, ...source.receiver };
-                const prepared = prepareViewTypeParameters(turn.apps, receiver, contract, rawInput, checkOperation);
+                const prepared = prepareViewTypeParameters(turn.apps, receiver, contract, rawArgs, request.refSlots, checkOperation);
                 if (prepared.status === 'rejected') fail(prepared.issue);
-                effectiveInput = prepared.effectiveArgs;
+                effectiveArgs = prepared.effectiveArgs;
                 refSources = prepared.refSources;
             } else checkOperation();
-            const context = { invocationId: request.invocationId, source, rawInput, effectiveInput, refSources };
+            const context = { invocationId: request.invocationId, source, rawArgs, effectiveArgs, refSources };
             const decision = await permission('authorize', wait, signal => policy.authorize(Object.freeze({ ...context, signal })),
                 inputCharge + dispatchCharge + refSources.length * REF_SOURCE_ESTIMATE_BYTES);
             const concurrent = earlier();

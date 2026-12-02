@@ -69,7 +69,7 @@ export async function filesPreview(running: RunningApp) {
     return snapshot.views;
 }
 
-async function filesTurn({ projectDesktop, routeNativeInvocation }: Packages['adapters'], desktop: IDesktop, running: RunningApp,
+async function filesTurn({ projectDesktop, adoptPresentation }: Packages['adapters'], desktop: IDesktop, running: RunningApp,
     layout?: ReadonlyMap<string, ViewPresentation>) {
     const turn = desktop.beginTurn();
     try {
@@ -79,16 +79,18 @@ async function filesTurn({ projectDesktop, routeNativeInvocation }: Packages['ad
         const snapshot = first.observation;
         const presentation = projectDesktop({ turn, apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, ...(layout ? { layout } : {}) }],
             catalog: desktop.listApps().map(app => ({ app })), capabilities: ['closeView', 'inspectRef', 'collapseView', 'expandView'] });
-        const adopted = turn.adopt(presentation.selection);
+        const adopted = adoptPresentation(desktop, turn, presentation);
         if (adopted.status === 'rejected') throw new Error(adopted.issue.code + ' ' + adopted.issue.message);
         if (adopted.cleanupIssues.length) throw new Error(JSON.stringify(adopted.cleanupIssues));
-        return { turn, snapshot, presentation, invoke(name: string, id: string, input: unknown) {
-            const routed = routeNativeInvocation(presentation.tools, name, input, id);
-            if (routed.status === 'rejected') throw new Error(routed.issue.code + ' ' + routed.issue.message);
-            return turn.invoke(routed.invocation);
+        return { turn, snapshot, presentation, invocationId: adopted.deriveInvocationId, async invoke(name: string, id: string, input: unknown) {
+            const called = await adopted.invokeNative(name, input, id);
+            if (called.kind === 'rejected') return { status: 'rejected' as const, admitted: false as const, issue: called.issue };
+            if (called.kind !== 'invocation') throw new Error('Expected an App operation');
+            return called.result;
         } };
     } finally { if (!turn.isCurrent) turn.release(); }
 }
 
-export const fileRef = (view: { id: string }) => '$ref.' + filesApp + '.' + view.id + '.text';
+export const fileAddress = (view: { id: string }) => filesApp + '.' + view.id + '.text';
+export const fileRef = (view: { id: string }) => '$ref.' + fileAddress(view);
 export const completed = { status: 'completed', admitted: true, result: { success: true } };

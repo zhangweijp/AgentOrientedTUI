@@ -1,6 +1,5 @@
 import { compileToolParameters, compileValueSchema } from '@aotui/core';
 import { describe, expect, it } from 'vitest';
-import Type from 'typebox';
 import schemaContractVectors from '../../../core/src/tool/schema-contract-vectors.json' with { type: 'json' };
 import { exportSchema } from './schema-export.js';
 import { defineViewType, refParam } from './view-type-tool.js';
@@ -64,117 +63,67 @@ describe('exportSchema', () => {
   });
 
   it('accepts an arbitrary JSON field and requires a declared shape for refParam', () => {
-    const ordinary = compileToolParameters(exportSchema(Type.Object({ body: Type.Unknown() })));
+    const ordinary = compileToolParameters(exportSchema({ type: 'object', properties: { body: {} } }));
     expect(ordinary).toMatchObject({ ok: true, contract: { schema: { properties: { body: {} } } } });
-    const ref = compileToolParameters(exportSchema(Type.Object({ item: refParam('Item', Type.Unknown()) })));
+    const ref = compileToolParameters(exportSchema({ type: 'object', properties: { item: refParam('Item', {}) } }));
     expect(ref).toMatchObject({ ok: false, issue: {
       code: 'PARAMETER_DECLARATION_INVALID', path: '$.properties.item["x-aotui-ref-value"]',
     } });
   });
-  it('removes only TypeBox node metadata and keeps JSON Schema fields and descriptions', () => {
-    const input = Type.Object({
-      filePath: Type.String({ description: 'Absolute path of an opened file.', minLength: 1 }),
-      replaceAll: Type.Optional(Type.Boolean({ description: 'Replace every match.' })),
-      mode: Type.Enum(['name', 'content']),
-    }, { additionalProperties: false });
 
-    expect(exportSchema(input)).toEqual({
-      type: 'object',
-      required: ['filePath', 'mode'],
-      properties: {
-        filePath: { type: 'string', description: 'Absolute path of an opened file.', minLength: 1 },
-        replaceAll: { type: 'boolean', description: 'Replace every match.' },
-        mode: { enum: ['name', 'content'], type: 'string' },
-      },
-      additionalProperties: false,
-    });
+  it('preserves property and default data with tilde-prefixed names', () => {
+    const input = {
+      type: 'object', properties: { '~kind': { type: 'string', default: { '~kind': 'user value' } } },
+      required: ['~kind'], additionalProperties: false,
+    };
+    expect(exportSchema(input)).toEqual(input);
   });
 
-  it('preserves property and default data named like TypeBox metadata', () => {
-    const input = Type.Object({
-      '~kind': Type.String({ default: { '~kind': 'user value' } }),
-    }, { additionalProperties: false });
-
-    expect(exportSchema(input)).toEqual({
-      type: 'object', required: ['~kind'],
-      properties: { '~kind': { type: 'string', default: { '~kind': 'user value' } } },
-      additionalProperties: false,
-    });
-  });
-
-  it('accepts only recognized TypeBox markers and refuses hidden semantics with a path', () => {
-    const refined = Type.Object({ path: Type.Refine(Type.String(), value => value.startsWith('/')) });
-    expect(() => exportSchema(refined)).toThrowError(expect.objectContaining({
-      name: 'SchemaExportError', code: 'TOOL_SCHEMA_UNSUPPORTED', path: '$.properties.path.~refine',
-    }));
-
-    const codec = Type.Object({ path: Type.Decode(Type.String(), value => value) });
-    expect(() => exportSchema(codec)).toThrowError(expect.objectContaining({
-      code: 'TOOL_SCHEMA_UNSUPPORTED', path: '$.properties.path.~codec',
-    }));
-
-    const unknown = Type.Object({ path: Type.String() });
-    Object.defineProperty(unknown.properties.path!, '~author-rule', { value: true });
-    expect(() => exportSchema(unknown)).toThrowError(expect.objectContaining({
-      code: 'TOOL_SCHEMA_UNSUPPORTED', path: '$.properties.path.~author-rule',
-    }));
-  });
-
-  it('checks hidden data and accepts portable Ref parameters', () => {
+  it('rejects hidden author-library fields as non-JSON and accepts the portable Ref structure', () => {
+    const raw = { type: 'object', properties: { path: { type: 'string' } } };
+    for (const key of ['~kind', '~refine', '~metadata']) {
+      const rule = Object.defineProperty({ ...raw.properties.path }, key, { value: 'not part of JSON' });
+      expect(() => exportSchema({ ...raw, properties: { path: rule } })).toThrow(expect.objectContaining({
+        code: 'TOOL_SCHEMA_INVALID', path: '$.properties.path.' + key,
+      }));
+    }
     const defaultValue = Object.defineProperty({}, '~kind', { value: 'String' });
     expect(() => exportSchema({ type: 'object', properties: { item: { default: defaultValue } } }))
       .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_INVALID', path: '$.properties.item.default.~kind' }));
-
-    const field = { 'x-aotui-ref-kind': 'Note', 'x-aotui-ref-value': { type: 'object' } };
+    const field = refParam('Note', { type: 'object' });
+    expect(Reflect.ownKeys(field)).toEqual(['x-aotui-ref-kind', 'x-aotui-ref-value']);
     const input = { type: 'object', properties: { item: field } };
     expect(compileToolParameters(exportSchema(input))).toMatchObject({ ok: true });
-    Object.defineProperty(field, '~unsafe', { value: true });
-    expect(() => exportSchema(input)).toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_UNSUPPORTED', path: '$.properties.item.~unsafe' }));
+    const altered = Object.defineProperty({ ...field }, '~unsafe', { value: true });
+    expect(() => exportSchema({ ...input, properties: { item: altered } }))
+      .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_INVALID', path: '$.properties.item.~unsafe' }));
   });
 
-  it('ignores Optional and Readonly metadata only on Schema nodes', () => {
-    const input = Type.Object({
-      list: Type.Readonly(Type.Optional(Type.Array(Type.String()))),
-    }, { additionalProperties: false });
-    expect(exportSchema(input)).toEqual({
-      type: 'object', properties: { list: { type: 'array', items: { type: 'string' } } },
-      additionalProperties: false,
-    });
-  });
-
-  it('exports fixed TypeBox positions as 2020-12 and keeps array values as data', () => {
-    const seat = Type.Tuple([Type.String({ description: 'Row' }), Type.Integer({ minimum: 1 }), Type.Tuple([])], {
-      description: 'Seat', default: ['A', 12, []], enum: [['A', 12, []], ['B', 3, []]],
-    });
-    expect(exportSchema(Type.Readonly(Type.Optional(seat)))).toEqual({
+  it('preserves 2020-12 tuple positions and array data', () => {
+    const seat = {
       type: 'array', description: 'Seat', default: ['A', 12, []], enum: [['A', 12, []], ['B', 3, []]],
-      prefixItems: [{ type: 'string', description: 'Row' }, { type: 'integer', minimum: 1 },
-        { type: 'array', items: false, minItems: 0 }], items: false, minItems: 3,
-    });
-    expect(JSON.stringify(seat)).toContain('additionalItems');
-  });
-
-  it.each([
-    [Type.Tuple([Type.String()], { minItems: 0 }), '$.minItems'],
-    [Type.Tuple([Type.String()], { maxItems: 2 }), '$.maxItems'],
-    [Type.Tuple([Type.String()], { prefixItems: [Type.Integer()] }), '$.prefixItems'],
-    [{ type: 'array', items: [{ type: 'string' }], additionalItems: false, minItems: 1 }, '$.items'],
-  ])('reports incompatible tuple declarations at %j', (value, path) => {
-    expect(() => exportSchema(value)).toThrowError(expect.objectContaining({ path }));
+      prefixItems: [{ type: 'string', description: 'Row' }, { type: 'integer', minimum: 1 }, { type: 'array', items: false, minItems: 0 }],
+      items: false, minItems: 3,
+    };
+    expect(exportSchema(seat)).toEqual(seat);
+    const result = compileValueSchema(exportSchema(seat));
+    if (!result.ok) throw new Error(result.issue.message);
+    expect(result.validate(['A', 12, []])).toBeUndefined();
+    expect(result.validate(['A', 12, [], 1])).toBeDefined();
   });
 
   it('charges structural commas only for validated exported keys at the byte boundary', () => {
-    const input = Type.Object({ entry: Type.Readonly(Type.Optional(Type.String({ description: '' }))) }, { additionalProperties: true });
+    const input = { type: 'object', properties: { entry: { type: 'string', description: '' } }, additionalProperties: true };
     const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
-    input.properties.entry!.description = 'x'.repeat(64 * 1024 - bytes(input));
+    input.properties.entry.description = 'x'.repeat(64 * 1024 - bytes(input));
     const exported = exportSchema(input);
     expect(bytes(exported)).toBe(64 * 1024);
-    expect(exported.properties).toEqual({ entry: { type: 'string', description: input.properties.entry!.description } });
+    expect(exported.properties).toEqual({ entry: { type: 'string', description: input.properties.entry.description } });
 
-    input.properties.entry!.description += 'x';
+    input.properties.entry.description += 'x';
     expect(() => exportSchema(input)).toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_CAPACITY' }));
     let reads = 0;
-    Object.defineProperty(input.properties.entry!, '~unknown', { get() { reads++; return true; } });
+    Object.defineProperty(input.properties.entry, '~unknown', { get() { reads++; return true; } });
     expect(() => exportSchema(input)).toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_INVALID', path: '$.properties.entry.~unknown' }));
     expect(reads).toBe(0);
   });
@@ -187,28 +136,11 @@ describe('exportSchema', () => {
     expect(() => exportSchema(input)).toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_CAPACITY' }));
   });
 
-  it('normalizes only unconstrained opaque objects supported by the Runtime profile', () => {
-    const input = Type.Object({
-      context: Type.Object({}, { additionalProperties: true }),
-      contexts: Type.Array(Type.Object({})),
-      restricted: Type.Object({}, { additionalProperties: false }),
-    });
-    expect(exportSchema(input)).toEqual({
-      type: 'object',
-      required: ['context', 'contexts', 'restricted'],
-      properties: {
-        context: { type: 'object' },
-        contexts: { type: 'array', items: { type: 'object' } },
-        restricted: { type: 'object', properties: {}, additionalProperties: false },
-      },
-    });
-  });
-
-  it('keeps the export cost of fields removed during opaque object normalization', () => {
-    const input = Type.Object({ opaque: Type.Object({}), after: Type.String({ description: '' }) }, { additionalProperties: false });
+  it('charges the draft marker against the exporter budget before removing it', () => {
+    const input = { $schema: 'https://json-schema.org/draft/2020-12/schema', type: 'string', description: '' };
     const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
     const exportedBytes = bytes(exportSchema(input));
-    input.properties.after!.description = 'x'.repeat(64 * 1024 - exportedBytes);
+    input.description = 'x'.repeat(64 * 1024 - exportedBytes);
     expect(bytes(input)).toBeGreaterThan(64 * 1024);
     expect(() => exportSchema(input)).toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_CAPACITY' }));
   });
@@ -266,12 +198,12 @@ describe('exportSchema', () => {
     const properties = Object.fromEntries(Array.from({ length: 2600 }, (_, i) => [`p${i}`, { type: 'string' }]));
     expect(() => exportSchema({ type: 'object', properties })).toThrowError(expect.objectContaining({ code: 'TOOL_SCHEMA_CAPACITY' }));
 
-    const large = Type.Object({ value: Type.String({ description: 'x'.repeat(70_000) }) });
+    const large = { type: 'object', properties: { value: { type: 'string', description: 'x'.repeat(70_000) } } };
     expect(() => exportSchema(large)).toThrowError(expect.objectContaining({ code: 'TOOL_SCHEMA_CAPACITY' }));
   });
 
   it('returns a fresh immutable JSON copy without freezing the author library object', () => {
-    const input = Type.Object({ path: Type.String() });
+    const input = { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] };
     const first = exportSchema(input);
     const second = exportSchema(input);
     expect(first).not.toBe(input);
@@ -320,7 +252,7 @@ describe('exportSchema', () => {
     (_name, vector) => {
       const exported = exportSchema(vector.schema);
       const compiled = compileValueSchema(exported);
-      const nominal = compileToolParameters(exportSchema(Type.Object({ item: refParam('Item', vector.schema) })));
+      const nominal = compileToolParameters(exportSchema({ type: 'object', properties: { item: refParam('Item', vector.schema) }, required: ['item'] }));
       if (vector.expect !== 'valid') {
         const code = vector.expect === 'unsupported' ? 'PARAMETER_DECLARATION_UNSUPPORTED' : 'PARAMETER_DECLARATION_INVALID';
         expect(compiled).toMatchObject({ ok: false, issue: { code } });

@@ -55,7 +55,7 @@ const sameIssue = (left: Issue, right: Issue) => left.code === right.code && lef
 
 const defaultPolicy: AppInteractionPolicy = {
     project: ({ source }) => ({
-        toolIds: Object.keys(source.tools),
+        views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
         refs: Object.values(source.refs).map(({ ownerViewId: viewId, id: refId }) => ({ viewId, refId })),
         closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
     }),
@@ -233,14 +233,14 @@ export class AppWorkerHost {
             : { ...receiver, operation: 'closeView' };
     }
 
-    private invoke({ source, effectiveInput, invocationId }: InvocationContext, context?: JsonObject): Promise<ExecutionFact> {
+    private invoke({ source, effectiveArgs, invocationId }: InvocationContext, context?: JsonObject): Promise<ExecutionFact> {
         if (!this.running || this.closedChannel || !this.connection)
             return Promise.resolve({ status: 'rejected', issue: unavailable });
         if (this.options.toolsEnabled === false)
             return Promise.resolve({ status: 'rejected', issue: { code: 'TOOL_UNAVAILABLE', message: 'App operations are disabled.' } });
         if (this.business) throw new Error('The Core dispatched more than one operation for this App.');
         const id = randomUUID();
-        const request = this.operation(id, source, effectiveInput, context);
+        const request = this.operation(id, source, effectiveArgs, context);
         return new Promise(resolve => {
             this.business = { id, invocationId, resolve };
             try { this.connection!.transport.send(request); }

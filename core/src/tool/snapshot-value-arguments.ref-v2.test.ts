@@ -24,7 +24,7 @@ function fixture(declareName = true, requiredName = 'File') {
     const sources = new Map([['app', { snapshot: source.snapshot, snapshotId: 'original-sample',
         refs: new Map([[refSelectionKey(grant.viewId, grant.refId), grant]]) }]]);
     return { core, publish, contract, prepare(receiver = { appId: source.snapshot.appId, instanceId: 'run', viewId: 'aa', viewInstanceId: 'm:1' }) {
-        return prepareViewTypeParameters(sources, receiver, contract, { file: '$ref.app.aa.id', choice: 'ok' });
+        return prepareViewTypeParameters(sources, receiver, contract, { file: 'app.aa.id', choice: 'ok' }, [{ param: 'file' }]);
     } };
 }
 describe('R09/R10 original Ref preparation with newly admitted profile', () => {

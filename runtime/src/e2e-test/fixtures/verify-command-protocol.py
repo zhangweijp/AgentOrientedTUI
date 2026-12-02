@@ -1,4 +1,4 @@
-"""Run the installed-style reference App as a real v4 JSONL peer."""
+"""Run the installed-style reference App as a real v5 JSONL peer."""
 
 from io import BytesIO
 import json
@@ -41,12 +41,12 @@ def observe(id_):
 
 class CommandProtocol(unittest.TestCase):
     def setUp(self):
-        directory = self.enterContext(TemporaryDirectory(prefix="aotui-command-v4-"))
+        directory = self.enterContext(TemporaryDirectory(prefix="aotui-command-v5-"))
         self.folder = Path(directory)
         (self.folder / "A.txt").write_text("Alpha", encoding="utf-8")
         (self.folder / "B.txt").write_text("Beta", encoding="utf-8")
 
-    def talk(self, *requests, tools_enabled=True, major=4):
+    def talk(self, *requests, tools_enabled=True, major=5):
         hello = {"type": "hello", "protocol": "aotui-app", "major": major, "capabilities": ["attention"], "requires": []}
         start = request("initialize", "init", **IDENTITY, desktopId="desktop", name="Files",
                         config={"folder": str(self.folder)}, toolsEnabled=tools_enabled, capabilities=["attention"])
@@ -57,8 +57,8 @@ class CommandProtocol(unittest.TestCase):
                 process.stdin.write(json.dumps(value) + "\n")
                 process.stdin.flush()
             send(hello)
-            self.assertEqual(json.loads(process.stdout.readline()), {**hello, "major": 4})
-            if major == 4:
+            self.assertEqual(json.loads(process.stdout.readline()), {**hello, "major": 5})
+            if major == 5:
                 for item in (start, request("open", "open"), *requests, request("stop", "stop"), request("close", "close")):
                     call = item(replies) if callable(item) else item
                     send(call)
@@ -75,7 +75,7 @@ class CommandProtocol(unittest.TestCase):
                             break
             process.stdin.close()
             self.assertEqual(process.wait(timeout=10), 0)
-        if major == 4:
+        if major == 5:
             self.assertEqual(replies["init"]["status"], "ready")
             self.assertEqual(replies["stop"]["status"], "done")
             self.assertEqual(replies["close"]["cleanup"]["status"], "not-required")
@@ -91,8 +91,8 @@ class CommandProtocol(unittest.TestCase):
             self.assertEqual(error["code"], code)
         return terminal
 
-    def test_major_four_only_and_single_declaration(self):
-        for major in (1, 2, 3):
+    def test_major_five_only_and_single_declaration(self):
+        for major in (1, 2, 3, 4):
             rejected, _ = self.talk(major=major)
             self.assertEqual(rejected, {})
         replies, _ = self.talk(observe("preview"), observe("sample"),

@@ -1,5 +1,5 @@
 import type { Issue } from '../errors.js';
-import type { JsonValue } from './types.js';
+import type { JsonObject, JsonValue } from './types.js';
 
 const snapshotError = Symbol.for('@aotui/core/snapshot-data-error');
 
@@ -44,6 +44,17 @@ export interface JsonCopyLimits {
  */
 export function copyJson(input: unknown, limits: JsonCopyLimits): JsonValue {
     return createJsonCopier(limits)(input);
+}
+
+export function sameJson(left: JsonValue | undefined, right: JsonValue | undefined): boolean {
+    if (left === right) return true;
+    if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false;
+    if (Array.isArray(left) !== Array.isArray(right)) return false;
+    const a: JsonObject = left as JsonObject;
+    const b: JsonObject = right as JsonObject;
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length &&
+        keys.every(key => Object.hasOwn(b, key) && sameJson(a[key], b[key]));
 }
 
 /** Several values in the same candidate can share the existing copy budget. */

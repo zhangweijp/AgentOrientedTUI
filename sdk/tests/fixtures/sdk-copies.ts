@@ -1,8 +1,7 @@
-import Type from 'typebox';
-import { createApp, createView, defineViewType, refParam } from '@aotui/sdk';
+import { createApp, defineViewType, refParam } from '@aotui/sdk';
 import { defineViewType as defineInCopy, type FrameRef as CopiedFrameRef } from '@aotui/sdk-copy';
 
-const valueOptions = { scope: 'private', refType: 'CopyValue', schema: Type.String() } as const;
+const valueOptions = { scope: 'private', refType: 'CopyValue', schema: { type: 'string' } as const } as const;
 
 function selectLink(ref: CopiedFrameRef, word: string) {
   return ref('value', word, valueOptions).link('Select');
@@ -14,7 +13,7 @@ function declareFile(define: typeof defineViewType, select: (value: string) => v
     tools: {
       choose: {
         description: 'Choose the value published by the file page.',
-        inputSchema: Type.Object({ value: refParam('CopyValue', Type.String()) }, { additionalProperties: false }),
+        inputSchema: { type: 'object', properties: { value: refParam('CopyValue', { type: 'string' }) }, required: ['value'], additionalProperties: false } as const,
         execute({ input }) {
           select(input.value);
           return { success: true };
@@ -34,10 +33,9 @@ export function copyApp(mode: 'local' | 'direct' | 'explicit' | 'same-name' | 'o
       const Page = mode === 'same-name' || mode === 'other-name'
         ? declareFile(defineInCopy, select, mode === 'other-name' ? 'other' : 'file') : Registered;
       defineViewTypes([Registered]);
-      const handle = createView(Page);
       const word = String(launchConfig?.word);
       function publish() {
-        const result = commit(() => [handle.frame(({ ref }) => {
+        const result = commit(() => [Page.frame(({ ref }) => {
           const link = mode === 'explicit' ? selectLink(ref, word) : ref('value', word, valueOptions).link('Select');
           return { body: appId + ' ' + link + '\n\nSelected ' + selected };
         })]);

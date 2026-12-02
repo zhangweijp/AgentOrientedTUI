@@ -27,7 +27,7 @@ async function demo(packageDir: string, initialize?: (folder: string) => Promise
         const desktop = await runtime.createDesktop({ policyForApp: () => ({
             project: ({ source }) => ({
                 refs: Object.values(source.refs).map(({ ownerViewId: viewId, id: refId }) => ({ viewId, refId })),
-                toolIds: Object.keys(source.tools), closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
+                views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
             }),
             authorize(context) { authorized.push(context); return true; },
             canReadReceipt: () => true,
@@ -162,17 +162,16 @@ it('presents real Terminal output and routes tail updates to the selected openin
             const expand = snapshot.tools.find(tool => tool.name === 'load_more_output');
             const open = snapshot.tools.find(tool => tool.name === 'new_terminal_and_send_command');
             if (!expand || !open) throw new Error('Expected Terminal tools in the original sample.');
-            const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, viewIds: snapshot.views.map(view => view.id),
-                toolIds: [expand.id, open.id], refs: [], closeViewIds: [second.id] }] });
+            const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, views: snapshot.views.map(view => ({viewId: view.id, toolIds: view.toolIds.filter(id => id === expand.id || id === open.id)})), refs: [], closeViewIds: [second.id] }] });
             if (adopted.status === 'rejected') throw new Error(adopted.issue.message);
             {
                 await expect(turn.invoke({ kind: 'closeView', appId: app.appId, viewId: second.id, invocationId: 'close second terminal' }))
                     .resolves.toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
                 await expect(turn.invoke({ kind: 'tool', appId: app.appId, toolId: open.id, invocationId: 'reopen terminal',
-                    input: { command: 'printf REOPENED-TERMINAL' } }))
+                    args: { command: 'printf REOPENED-TERMINAL' } }))
                     .resolves.toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
                 await expect(turn.invoke({ kind: 'tool', appId: app.appId, toolId: expand.id, viewId: second.id,
-                    invocationId: 'edit old terminal', input: { tail_lines: 1 } }))
+                    invocationId: 'edit old terminal', args: { tail_lines: 1 } }))
                     .resolves.toMatchObject({ status: 'rejected', admitted: true, issue: { code: 'VIEW_INSTANCE_REVOKED' } });
                 const reopened = await watchUntil(async () => (await preview(app.running)).find(view =>
                     view.type === 'Terminal' && view.body.includes('REOPENED-TERMINAL')));

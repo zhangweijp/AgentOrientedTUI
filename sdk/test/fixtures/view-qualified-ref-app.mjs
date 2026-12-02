@@ -1,4 +1,4 @@
-import { createApp, createView, defineViewType, refParam } from '@aotui/sdk';
+import { createApp, defineViewType, refParam } from '@aotui/sdk';
 
 const Phase = {
     type: 'object', properties: { owner: { type: 'string' }, title: { type: 'string' } },
@@ -11,7 +11,7 @@ export default createApp({
     app_name: 'refviews',
     initialize(app) {
         let ownerB = 'B', open = true;
-        const Plan = defineViewType({ multiplicity: 'multiple', name: 'Phases', tools: {
+        const Plan = defineViewType({ multiplicity: 'multiple', name: 'Phases', idPrefix: 'plan', tools: {
             read_item: {
                 description: 'Read one phase.', inputSchema: input('phase', refParam('Phase', Phase)),
                 execute: ({ input: { phase } }) => ({ success: true, data: { owner: phase.owner, readonly: Object.isFrozen(phase) } }),
@@ -28,23 +28,21 @@ export default createApp({
             close_b: { description: 'Close plan B.', execute() { open = false; return publish(); } },
         } });
         app.defineViewTypes([Guide, Plan]);
-        const guide = createView(Guide);
         function plan(name, readOwner) {
-            const handle = createView(Plan, { idPrefix: name });
-            return () => handle.frame(({ ref }) => {
+            return () => Plan.frame(({ ref }) => {
                 const owner = readOwner();
                 const title = 'Design ' + owner;
                 const phases = ref('completed_phases', [{ owner, title }], {
                     schema: Phases, scope: 'protected', refType: 'PhaseList', itemType: 'Phase',
                 });
-                return { name, body: phases.link('Completed phases') + '\n' + phases.link(title, 0) };
+                return { key: name, name, body: phases.link('Completed phases') + '\n' + phases.link(title, 0) };
             });
         }
         const a = plan('plan_a', () => 'A');
         const b = plan('plan_b', () => ownerB);
         function publish() {
             const result = app.publish(() => [
-                guide.frame({ body: 'Select a Ref using its containing View id and local name.' }), a(), ...(open ? [b()] : []),
+                Guide.frame({ body: 'Select a Ref using its containing View id and local name.' }), a(), ...(open ? [b()] : []),
             ]);
             if (!result.ok) throw new Error(result.issue.message);
             return { success: true };

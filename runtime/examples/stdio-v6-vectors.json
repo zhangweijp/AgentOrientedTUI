@@ -1,0 +1,54 @@
+{
+  "initialize": {
+    "params": { "protocol": "aotui-stdio", "majorVersion": 6 },
+    "result": { "protocol": "aotui-stdio", "majorVersion": 6, "capabilities": [] }
+  },
+  "unsupportedMajor": 5,
+  "retiredMethods": ["releaseSample"],
+  "nativeRefEncoding": [
+    {
+      "name": "single prefixed address",
+      "wire": { "text": "$ref.notes.page.value" },
+      "args": { "text": "notes.page.value" },
+      "refSlots": [{ "param": "text" }]
+    },
+    {
+      "name": "literal dollar signs and bare addresses",
+      "wire": { "first": "$$ref.notes.page.value", "next": "$$$ref.x", "bare": "notes.page.value", "path": "$HOME" },
+      "args": { "first": "$ref.notes.page.value", "next": "$$ref.x", "bare": "notes.page.value", "path": "$HOME" }
+    },
+    {
+      "name": "direct elements, complete property names and nested data",
+      "wire": { "array.key": ["$ref.notes.page.values[0]", "$$ref.x", ["$ref.x"], { "$ref": "$ref.x" }] },
+      "args": { "array.key": ["notes.page.values[0]", "$ref.x", ["$ref.x"], { "$ref": "$ref.x" }] },
+      "refSlots": [{ "param": "array.key", "index": 0 }]
+    }
+  ],
+  "emptyTurn": [
+    {
+      "method": "beginTurn",
+      "params": {},
+      "result": { "turnId": "turn-example" }
+    },
+    {
+      "method": "observe",
+      "params": { "turnId": "turn-example", "apps": [] },
+      "result": { "status": "observed", "apps": [] }
+    },
+    {
+      "method": "adoptTurn",
+      "params": { "turnId": "turn-example", "selection": { "apps": [] } },
+      "result": { "status": "adopted", "turnId": "turn-example", "cleanupIssues": [] }
+    },
+    {
+      "method": "readPublicRefs",
+      "params": { "turnId": "turn-example", "addresses": [] },
+      "result": { "status": "ready", "refs": [] }
+    },
+    {
+      "method": "releaseTurn",
+      "params": { "turnId": "turn-example" },
+      "result": { "cleanupIssues": [] }
+    }
+  ]
+}

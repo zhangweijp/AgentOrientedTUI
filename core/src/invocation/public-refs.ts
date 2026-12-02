@@ -16,9 +16,9 @@ type Sources = ReadonlyMap<string, RefArgumentSource>;
 
 function invalidAddresses(index?: number) {
     return rejected(index === undefined ? {
-        code: 'REF_INSPECTION_INVALID', message: 'Supply an array of complete $ref.app_id.view_id.ref_id addresses.',
+        code: 'REF_INSPECTION_INVALID', message: 'Supply an array of bare app_id.view_id.ref_id addresses.',
     } : {
-        code: 'REF_INSPECTION_INVALID', message: 'Supply a complete $ref.app_id.view_id.ref_id address.',
+        code: 'REF_INSPECTION_INVALID', message: 'Supply a bare app_id.view_id.ref_id address.',
         path: '$.addresses[' + index + ']',
     });
 }
@@ -39,7 +39,7 @@ function publicValue(original: StoredRef, path: RefPath) {
 export function inspectTurnRef(sources: Sources, address: string, mode: InspectRefMode): InspectRefResult {
     const parsed = parseRefAddress(address);
     if (!parsed || (mode !== 'schema' && mode !== 'value')) return rejected({
-        code: 'REF_INSPECTION_INVALID', message: 'Supply a complete $ref.app_id.view_id.ref_id address and schema or value mode.',
+        code: 'REF_INSPECTION_INVALID', message: 'Supply a bare app_id.view_id.ref_id address and schema or value mode.',
     });
     const source = sources.get(parsed.appId);
     const original = source && selectedRef(source, parsed);

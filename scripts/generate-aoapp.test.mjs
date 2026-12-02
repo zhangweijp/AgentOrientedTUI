@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { APP_LIFECYCLE_PROTOCOL, VIEW_TYPE_TOOL_PROTOCOL } from '@aotui/core/producer';
 import { buildAoappManifest, writeAoappManifest } from '../sdk/bin/generate-aoapp.mjs';
 
 async function fixture(t, fields = {}) {
@@ -22,8 +21,7 @@ test('generates the manifest from package.json without executing the App entry',
   const directory = await fixture(t);
   const manifest = await buildAoappManifest(directory);
   assert.deepEqual(manifest, { app_name: 'system_ide', description: 'IDE app', whatItIs: 'IDE', whenToUse: 'Use for code work',
-    version: '1.2.3', entry: { main: './dist/custom.mjs', types: './dist/index.d.ts' },
-    toolAuthoringProtocol: VIEW_TYPE_TOOL_PROTOCOL, appLifecycleSupport: APP_LIFECYCLE_PROTOCOL });
+    version: '1.2.3', entry: { main: './dist/custom.mjs', types: './dist/index.d.ts' } });
   await writeAoappManifest(directory, manifest);
   assert.deepEqual(JSON.parse(await readFile(join(directory, 'aoapp.json'), 'utf8')), manifest);
 });

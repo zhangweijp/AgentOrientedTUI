@@ -7,16 +7,16 @@ it('exposes shared validation, producer operations and trusted Host operations o
     expect(Object.keys(core).sort()).toEqual([
         'AOTUIError', 'SnapshotDataError', 'ViewMultiplicity', 'canonicalJson', 'captureAppMetadata',
         'checkJsonLimits', 'checkWireJson', 'compileToolParameters', 'compileValueSchema', 'copyJson', 'copyWireJson',
-        'isInstanceName', 'isRefId', 'isToolResultData', 'isViewTypeName', 'utf8Size',
+        'isInstanceName', 'isRefId', 'isToolName', 'isToolResultData', 'isViewTypeName', 'utf8Size',
     ].sort());
     expect(Object.keys(producer).sort()).toEqual([
-        'APP_LIFECYCLE_PROTOCOL', 'SemanticProjectionCoordinator', 'VIEW_TYPE_TOOL_PROTOCOL',
+        'APP_PROTOCOL', 'APP_PROTOCOL_MAJOR', 'SemanticProjectionCoordinator',
         'ViewToolContractError', 'captureSnapshotDraftEnvelope', 'captureSnapshotPrepareIssue', 'captureViewTypes', 'commitAppFrame',
-        'createRefCapture', 'createViewOwnedTools', 'hasViewTypeToolAuthoringProtocol', 'isTUIAppFactory', 'readAppFactory', 'validatePreparedSnapshot',
+        'createRefCapture', 'createViewOwnedTools', 'readAppFactory', 'validatePreparedSnapshot',
     ].sort());
     expect(Object.keys(host).sort()).toEqual([
-        'INVOCATION_INPUT_LIMITS', 'REF_ADDRESS_PREFIX', 'captureSnapshotDraftEnvelope', 'captureSnapshotPrepareIssue', 'createAppInteraction',
-        'createHostedAppInteraction', 'createSnapshotCore', 'createTurnCoordinator', 'encodeRefLiteral', 'formatRefPath', 'getTurnObservations', 'parseRefAddress',
+        'INVOCATION_INPUT_LIMITS', 'captureSnapshotDraftEnvelope', 'captureSnapshotPrepareIssue', 'createAppInteraction',
+        'createHostedAppInteraction', 'createSnapshotCore', 'createTurnCoordinator', 'formatRefPath', 'getTurnObservations', 'parseRefAddress',
         'prepareViewTypeParameters', 'refConsumerAllowed', 'refPath', 'scopeAllows',
     ].sort());
 });
@@ -29,7 +29,10 @@ it('distinguishes stored metadata, terminal receipts, admission and waiting in t
     expectTypeOf<core.AppObservation['refs'][number]>().toEqualTypeOf<core.RefDescriptor>();
     expectTypeOf<keyof core.AppObservation>().toEqualTypeOf<'appId' | 'instanceId' | 'views' | 'tools' | 'refs'>();
     expectTypeOf<keyof core.TurnSelection['apps'][number]>().toEqualTypeOf<
-        'appId' | 'instanceId' | 'viewIds' | 'toolIds' | 'refs' | 'closeViewIds'>();
+        'appId' | 'instanceId' | keyof core.AppSelection>();
+    expectTypeOf<core.AppSelection['views'][number]>().toEqualTypeOf<core.ViewGrant>();
+    expectTypeOf<keyof Extract<core.Invocation, { kind: 'tool' }>>().toEqualTypeOf<
+        'invocationId' | 'appId' | 'kind' | 'toolId' | 'viewId' | 'args' | 'refSlots'>();
 });
 
 it('dispatches the original committed binding only through its adopted turn, then reads the flat receipt', async () => {
@@ -38,26 +41,27 @@ it('dispatches the original committed binding only through its adopted turn, the
     const projection = new producer.SemanticProjectionCoordinator({ identity: () => identity });
     const snapshots = host.createSnapshotCore(identity);
     let calls = 0;
-    registry.defineViewTypes([{ name: 'Detail', multiplicity: 'multiple', contextual: true, tools: [
+    registry.defineViewTypes([{ name: 'Detail', multiplicity: 'multiple', idPrefix: 'doc', contextual: true, tools: [
         { name: 'read', description: 'Read', inputSchema: { type: 'object', properties: {} },
             execute(_args, context) { calls++; return { success: true, data: context }; } },
     ] }]);
     const commit = producer.commitAppFrame(projection, registry, () => ({ views: [{
-        type: 'Detail', idPrefix: 'doc', owner: {}, body: 'Read document', context: { version: 19 },
+        type: 'Detail', key: 'document', body: 'Read document', context: { version: 19 },
         refs: [{ id: 'secret', valueSchema: { type: 'string' }, scope: 'private', value: 'private content' }],
     }] }));
     expect(commit.ok).toBe(true);
     expect(projection.publishTo(snapshots.committer, registry.viewTypes()).status).toBe('published');
     const interaction = host.createAppInteraction(snapshots.store, {
         ...identity, policy: {
-            project: ({ source }) => ({ refs: [{ viewId: 'doc_1', refId: 'secret' }], toolIds: Object.keys(source.tools), closeViewIds: [] }),
+            project: ({ source }) => ({ views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
+                refs: [{ viewId: 'doc_1', refId: 'secret' }], closeViewIds: [] }),
             authorize: () => true, canReadReceipt: () => true,
         }, execution: { retain({ sourceEpoch }) {
             expect(projection.token().epoch).toBe(sourceEpoch);
             return { retainExecution: () => () => {}, release() {}, execution: { resolve(source) { return {
-                async execute({ effectiveInput }, original) {
+                async execute({ effectiveArgs }, original) {
                     if (source.kind !== 'tool') throw Error('Expected Tool');
-                    return registry.invokeTypeTool(source.tool, source.receiver, effectiveInput, original);
+                    return registry.invokeTypeTool(source.tool, source.receiver, effectiveArgs, original);
                 },
             }; } } };
         } },
@@ -74,16 +78,16 @@ it('dispatches the original committed binding only through its adopted turn, the
         expect(snapshot.refs[0]).not.toHaveProperty('target');
         const { id } = snapshot.views[0];
         const adopted = turn.adopt({ apps: [{
-            appId: snapshot.appId, instanceId: snapshot.instanceId, viewIds: [id], toolIds: [snapshot.tools[0].id],
+            appId: snapshot.appId, instanceId: snapshot.instanceId, views: [{ viewId: id, toolIds: [snapshot.tools[0].id] }],
             refs: [{ viewId: id, refId: 'secret' }], closeViewIds: [],
         }] });
         if (adopted.status !== 'adopted') throw Error(adopted.issue.message);
         expect(snapshot).not.toHaveProperty('release');
         expect(desktop).not.toHaveProperty('adoptTurn');
         expect(desktop).not.toHaveProperty('observe');
-        expect(turn.inspectRef('$ref.app.doc_1.secret', 'schema')).toMatchObject({ status: 'ready' });
-        expect(turn.inspectRef('$ref.app.doc_1.secret', 'value')).toMatchObject({ status: 'rejected' });
-        const request: core.Invocation = { appId: snapshot.appId, kind: 'tool', toolId: snapshot.tools[0].id, viewId: id, invocationId: 'call', input: {} };
+        expect(turn.inspectRef('app.doc_1.secret', 'schema')).toMatchObject({ status: 'ready' });
+        expect(turn.inspectRef('app.doc_1.secret', 'value')).toMatchObject({ status: 'rejected' });
+        const request: core.Invocation = { appId: snapshot.appId, kind: 'tool', toolId: snapshot.tools[0].id, viewId: id, invocationId: 'call', args: {} };
         const result = await turn.invoke(request);
         expect(result).toEqual({ appId: 'app', instanceId: 'instance', invocationId: 'call', admitted: true,
             status: 'completed', result: { success: true, data: { version: 19 } } });

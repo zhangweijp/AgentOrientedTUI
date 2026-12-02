@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { completed, fileDesktop, fileRef, filesApp, filesPreview, operations } from '../fixtures/phase-five-files.js';
+import { completed, fileAddress, fileDesktop, fileRef, filesApp, filesPreview, operations } from '../fixtures/phase-five-files.js';
 import { inspectObservation, journal, modelCall } from '../fixtures/batch-two-support.mjs';
 import { INPUT, OUTPUT, wireCost } from '../fixtures/batch-four-support.mjs';
 import { localModel, sourceContext, userText, wireTools } from '../fixtures/provider-mode-local.mjs';
@@ -26,7 +26,7 @@ it('validates the actual budgeted Provider request and permits operations only f
 
         const edited = await run.step('Only a.txt is in the budget', [
             call('hidden-b', b.id, 'must never be written'), call('visible-a', a.id, 'A new text'),
-            modelCall('inspect-hidden', 'system-inspect_ref', { address: fileRef(b), mode: 'value' }),
+            modelCall('inspect-hidden', 'system-inspect_ref', { address: fileAddress(b), mode: 'value' }),
         ]);
         expect(page(edited.body, a.id)).toMatch(/Alpha[\s\S]*\[Current text\]\(text\)/);
         expect(page(edited.body, a.id)).not.toContain('Available references');
@@ -85,7 +85,7 @@ it('keeps the original model Turn when a healthy Worker Commit exceeds receiver 
         for (const reading of [await running.preview(), await inspectObservation(f.desktop, running)])
             expect(reading).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
         expect(original.turn.isCurrent).toBe(true);
-        expect(original.turn.inspectRef(fileRef(a), 'value')).toEqual({ status: 'ready', value: 'Alpha' });
+        expect(original.turn.inspectRef(fileAddress(a), 'value')).toEqual({ status: 'ready', value: 'Alpha' });
         await writeFile(join(f.folder, 'b.txt'), 'b'.repeat(4_600_000));
         expect(await original.invoke(operations.open, 'reload-b', { name: 'b.txt' })).toMatchObject(completed);
         const after = await f.turn(running);

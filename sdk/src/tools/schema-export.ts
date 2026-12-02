@@ -39,14 +39,6 @@ const draft = 'https://json-schema.org/draft/2020-12/schema';
 
 type Position = 'schema' | 'schema-map' | 'schema-array' | 'data';
 
-const TYPEBOX_KINDS = new Set([
-    'Any', 'Array', 'BigInt', 'Boolean', 'Call', 'Constructor', 'Cyclic', 'Deferred', 'Dependent',
-    'Enum', 'ExtendsFalse', 'ExtendsTrue', 'ExtendsUnion', 'Function', 'Generic', 'Identifier',
-    'Inferrable', 'Infer', 'Integer', 'Intersect', 'Literal', 'Never', 'Null', 'Number', 'Object',
-    'Parameter', 'Record', 'Ref', 'Rest', 'String', 'Symbol', 'TemplateLiteral', 'This', 'Tuple',
-    'Undefined', 'Union', 'Unknown', 'Void',
-]);
-
 const SCHEMA_MAP_KEYS = new Set([
     'properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas',
 ]);
@@ -214,32 +206,17 @@ function copyObject(input: object, position: Position, path: string, depth: numb
     const keys = Reflect.ownKeys(descriptors);
     if (keys.some(key => typeof key === 'symbol')) fail('TOOL_SCHEMA_INVALID', path, 'Symbol properties are not supported');
 
+    const exportedKeys: string[] = [];
     for (const rawKey of keys) {
         const key = rawKey as string;
         const descriptor = descriptors[key]!;
         const fieldPath = propertyPath(path, key);
+        if (standard && key === '~standard') continue;
         if (!('value' in descriptor)) fail('TOOL_SCHEMA_INVALID', fieldPath, 'Accessors are not supported');
-        if (!descriptor.enumerable) {
-            if (standard && key === '~standard') continue;
-            if (position !== 'schema') fail('TOOL_SCHEMA_INVALID', fieldPath, 'Hidden data properties are not supported');
-            if (key === '~kind') {
-                if (typeof descriptor.value !== 'string' || !TYPEBOX_KINDS.has(descriptor.value)) {
-                    fail('TOOL_SCHEMA_UNSUPPORTED', fieldPath, 'Unknown TypeBox Schema kind');
-                }
-                continue;
-            }
-            if (key === '~optional' || key === '~readonly') {
-                if (descriptor.value !== true)
-                    fail('TOOL_SCHEMA_INVALID', fieldPath, 'Malformed TypeBox metadata');
-                continue;
-            }
-            if (key === '~unsafe' && descriptor.value === null && nominal) continue;
-            if (key.startsWith('~')) fail('TOOL_SCHEMA_UNSUPPORTED', fieldPath, 'TypeBox metadata has runtime semantics and cannot be exported');
-            fail('TOOL_SCHEMA_INVALID', fieldPath, 'Hidden properties are not supported');
-        }
+        if (!descriptor.enumerable) fail('TOOL_SCHEMA_INVALID', fieldPath, 'Use a plain JSON Schema or the Standard JSON Schema exporter.');
+        exportedKeys.push(key);
     }
 
-    const exportedKeys = (keys as string[]).filter(key => descriptors[key]!.enumerable);
     addBytes(budget, 2 + Math.max(0, exportedKeys.length - 1), path);
     const output: Record<string, unknown> = {};
     for (const key of exportedKeys) {
@@ -247,7 +224,7 @@ function copyObject(input: object, position: Position, path: string, depth: numb
         const keyPath = propertyPath(path, key);
         addBytes(budget, encodedStringBytes(key, budget, keyPath) + 1, keyPath);
         const nextPosition = position === 'schema'
-            ? key === 'items' && Array.isArray(descriptor.value) ? 'schema-array' : childPosition(position, key)
+            ? childPosition(position, key)
             : position === 'schema-map' ? 'schema' : 'data';
         const value = copyValue(descriptor.value, nextPosition, keyPath, depth + 1, budget,
             nominal && key === 'x-aotui-ref-value');
@@ -265,22 +242,6 @@ function copyObject(input: object, position: Position, path: string, depth: numb
         });
     }
 
-    const typeBoxKind = Object.hasOwn(descriptors, '~kind') && !descriptors['~kind']!.enumerable ? descriptors['~kind']!.value : undefined;
-    const tupleKind = position === 'schema' && typeBoxKind === 'Tuple';
-    if (position === 'schema' && (tupleKind || Array.isArray(output.items))) {
-        const tuple = output.items;
-        if (!tupleKind) fail('TOOL_SCHEMA_UNSUPPORTED', propertyPath(path, 'items'), 'Use Type.Tuple or JSON Schema 2020-12 prefixItems.');
-        if (Object.hasOwn(output, 'prefixItems')) fail('TOOL_SCHEMA_INVALID', propertyPath(path, 'prefixItems'), 'Type.Tuple already defines the positions.');
-        if (output.type !== 'array' || !Array.isArray(tuple) || output.additionalItems !== false)
-            fail('TOOL_SCHEMA_INVALID', propertyPath(path, 'items'), 'Type.Tuple requires fixed positions and no additional items.');
-        if (output.minItems !== tuple.length) fail('TOOL_SCHEMA_INVALID', propertyPath(path, 'minItems'), 'Match the tuple length.');
-        if (output.maxItems !== undefined && output.maxItems !== tuple.length)
-            fail('TOOL_SCHEMA_INVALID', propertyPath(path, 'maxItems'), 'Match the tuple length.');
-        delete output.additionalItems;
-        if (tuple.length > 0) output.prefixItems = tuple;
-        output.items = false;
-    }
-
     if (position === 'schema' && Object.hasOwn(output, 'enum') && !Object.hasOwn(output, 'type')) {
         const values = output.enum;
         if (Array.isArray(values) && values.length > 0 && values.every(value => typeof value === 'string')) {
@@ -293,18 +254,6 @@ function copyObject(input: object, position: Position, path: string, depth: numb
         }
     }
 
-    // The ordinary Runtime profile represents opaque JSON objects as
-    // `{ type: 'object' }`. It is equivalent only when there are no field
-    // rules, no required keys, and arbitrary properties remain allowed.
-    if (position === 'schema' && depth > 0 && typeBoxKind === 'Object' && output.type === 'object' &&
-        output.properties !== null && typeof output.properties === 'object' && !Array.isArray(output.properties) &&
-        Object.keys(output.properties).length === 0 &&
-        (output.required === undefined || Array.isArray(output.required) && output.required.length === 0) &&
-        (output.additionalProperties === undefined || output.additionalProperties === true)) {
-        delete output.properties;
-        delete output.required;
-        delete output.additionalProperties;
-    }
     return Object.freeze(output);
 }
 

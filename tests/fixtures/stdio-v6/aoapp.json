@@ -1,0 +1,5 @@
+{
+  "app_name": "stdio_files",
+  "version": "0.1.0",
+  "entry": { "main": "./app.mjs" }
+}

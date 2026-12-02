@@ -20,7 +20,6 @@ function fixture({ maxHeldSnapshotBytes, multiplicity = 'single', toolName = 'ed
     const core = createSnapshotCore({ ...identity, maxHeldSnapshotBytes });
     const projection = new SemanticProjectionCoordinator({ identity: () => identity });
     const registry = createViewOwnedTools(identity.appId, identity.instanceId);
-    const owner = {};
     let time = 10, clockFails = false, hostLive = true, toolsVisible = true, first = true;
     const entries: Array<{ value: JsonValue; target: JsonValue }> = [];
     const execute = (input: JsonObject, context?: JsonObject) => {
@@ -33,9 +32,9 @@ function fixture({ maxHeldSnapshotBytes, multiplicity = 'single', toolName = 'ed
     }];
     registry.defineViewTypes(multiplicity === 'single' ? [{ name: 'Record', multiplicity, contextual: true, id: 'page', tools }]
         : [{ name: 'Record', multiplicity, contextual: true, tools }]);
-    function publish(target: string, enabled = true, handle = owner, body = target) {
+    function publish(target: string, enabled = true, body = target) {
         const view: AppFrameView = {
-            owner: handle, type: 'Record', body, refs: [], context: { target, enabled },
+            type: 'Record', key: 'record', body, refs: [], context: { target, enabled },
         };
         const result = commitAppFrame(projection, registry, () => ({ views: [view] }));
         if (!result.ok) throw Error(result.issue.message);
@@ -47,7 +46,7 @@ function fixture({ maxHeldSnapshotBytes, multiplicity = 'single', toolName = 'ed
 
     const controls = {
         project: ({ source }: Parameters<AppInteractionPolicy['project']>[0]): ReturnType<AppInteractionPolicy['project']> =>
-            ({ toolIds: Object.keys(source.tools), refs: [], closeViewIds: [] }),
+            ({ views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), refs: [], closeViewIds: [] }),
         authorize: (_context: InvocationContext): ReturnType<AppInteractionPolicy['authorize']> => true,
         canReadReceipt: (_metadata: ReceiptMetadata): ReturnType<AppInteractionPolicy['canReadReceipt']> => true,
         resolve: (binding: ExecutionBinding): ExecutionBinding | null => binding,
@@ -73,9 +72,9 @@ function fixture({ maxHeldSnapshotBytes, multiplicity = 'single', toolName = 'ed
                 return { retainExecution: () => () => {}, release() {}, execution: {
                     resolve: () => controls.resolve({
                         execute(context, original) {
-                            const { source, effectiveInput } = context;
+                            const { source, effectiveArgs } = context;
                             if (source.kind !== 'tool') return { status: 'rejected', issue: { code: 'VIEW_CLOSE_NOT_GRANTED', message: 'The fixture has no close action.' } };
-                            return registry.invokeTypeTool(source.tool, source.receiver, effectiveInput, original);
+                            return registry.invokeTypeTool(source.tool, source.receiver, effectiveArgs, original);
                         },
                     }),
                 } };
@@ -91,13 +90,13 @@ function fixture({ maxHeldSnapshotBytes, multiplicity = 'single', toolName = 'ed
         const app = result.apps[0]!;
         if (app.status === 'rejected') throw Error(app.issue.message);
         const snapshot = app.observation;
-        const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, viewIds: snapshot.views.map(view => view.id),
-            toolIds: snapshot.tools.map(tool => tool.id), refs: [], closeViewIds: [] }] });
+        const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId,
+            views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), refs: [], closeViewIds: [] }] });
         if (adopted.status === 'rejected') throw Error(adopted.issue.message);
         return { snapshot, turn };
     }
     const request = (snapshot: AppObservation, invocationId = 'call', value?: JsonValue): Invocation => ({
-        kind: 'tool', appId: snapshot.appId, invocationId, toolId: snapshot.tools[0]!.id, input: value === undefined ? {} : { value },
+        kind: 'tool', appId: snapshot.appId, invocationId, toolId: snapshot.tools[0]!.id, args: value === undefined ? {} : { value },
         ...(multiplicity === 'multiple' ? { viewId: snapshot.views[0]!.id } : {}),
     });
     async function dispose() {
@@ -109,7 +108,7 @@ function fixture({ maxHeldSnapshotBytes, multiplicity = 'single', toolName = 'ed
         registry.dispose();
         core.lifecycle.dispose();
     }
-    return { core, config, entries, authorized, projected, read, controls, turns, projection, registry, owner, interaction, adopt,
+    return { core, config, entries, authorized, projected, read, controls, turns, projection, registry, interaction, adopt,
         request, publish, dispose, setTime: (value: number) => { time = value; },
         failClock: (value: boolean) => { clockFails = value; },
         setHostLive: (value: boolean) => { hostLive = value; },
@@ -131,8 +130,8 @@ it('captures ordinary arguments and the original handler context before awaiting
         expect(result).toMatchObject({ status: 'completed', admitted: true, result: { success: true,
             data: { value: { nested: ['original'] }, target: 'a' },
         } });
-        expect(f.authorized[0]?.rawInput).toEqual({ value: { nested: ['original'] } });
-        expect(Object.isFrozen(f.authorized[0]?.effectiveInput)).toBe(true);
+        expect(f.authorized[0]?.rawArgs).toEqual({ value: { nested: ['original'] } });
+        expect(Object.isFrozen(f.authorized[0]?.effectiveArgs)).toBe(true);
         expect(f.authorized[0]?.source.snapshotId).toBe(f.projected[0]);
         const future = await f.adopt();
         expect(future.snapshot.tools).toHaveLength(0);
@@ -170,7 +169,7 @@ it('keeps independent execution evidence when only the private Context changes',
         const original = await f.adopt();
         const previous = f.core.store.readLatest(original.snapshot.appId);
         if (previous.status !== 'ready') throw Error('Missing original data');
-        f.publish('new target', true, f.owner, 'a');
+        f.publish('new target', true, 'a');
         const current = f.core.store.readLatest(original.snapshot.appId);
         if (current.status !== 'ready') throw Error('Missing current data');
         expect(current.snapshot.id).not.toBe(previous.snapshot.id);
@@ -188,7 +187,7 @@ it('keeps independent execution evidence when only the private Context changes',
     } finally { await f.dispose(); }
 });
 
-it.each(['actor', 'observationId', 'mode', 'source', 'effects', 'tasks', 'viewInstanceId'] as const)
+it.each(['actor', 'observationId', 'mode', 'source', 'effects', 'tasks', 'viewInstanceId', 'input'] as const)
 ('rejects caller-supplied invocation authority field %s before policy or business callbacks', async field => {
     const f = fixture();
     try {
@@ -205,7 +204,7 @@ it('rejects request and execution-binding accessors without invoking them', asyn
     const f = fixture(), getter = vi.fn(() => { throw Error('private getter'); });
     try {
         const { snapshot, turn } = await f.adopt();
-        const request = Object.defineProperty(f.request(snapshot), 'input', { enumerable: true, get: getter });
+        const request = Object.defineProperty(f.request(snapshot), 'args', { enumerable: true, get: getter });
         expect(await turn.invoke(request)).toMatchObject({ admitted: false, issue: { code: 'INVOCATION_INVALID' } });
         f.controls.resolve = binding => Object.defineProperty(binding, 'execute', { enumerable: true, get: getter });
         expect(await turn.invoke(f.request(snapshot))).toMatchObject({ admitted: false, issue: { code: 'EXECUTION_BINDING_FAILED' } });
@@ -272,7 +271,7 @@ it.each([
         const { snapshot, turn } = await f.adopt();
         const valid = f.request(snapshot, 'a', 'valid');
         const request = kind === 'routing input'
-            ? { ...valid, input: { view_id: 'page' } }
+            ? { ...valid, args: { view_id: 'page' } }
             : f.request(snapshot, 'a', raw());
         expect(await turn.invoke(request)).toMatchObject({ status: 'rejected', admitted: false });
         expect(f.authorized).toEqual([]);

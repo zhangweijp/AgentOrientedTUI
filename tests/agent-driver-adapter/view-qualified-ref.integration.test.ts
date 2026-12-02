@@ -34,7 +34,7 @@ it('selects same-name lists and elements by View through SDK, Worker and Source,
         expect(messages).toContain('[Completed phases](completed_phases)');
         expect(messages).not.toContain('Available references');
         expect(messages).not.toContain('(type PhaseList, element type Phase)');
-        const address = '$ref.refviews.' + a + '.completed_phases';
+        const address = 'refviews.' + a + '.completed_phases';
         expect(await current.executeTool!('system-inspect_ref', { address, mode: 'schema' }, 'describe-list')).toMatchObject({
             outcomeStatus: 'succeeded', result: { schema: { type: 'array', items: { required: ['owner', 'title'] } } },
         });

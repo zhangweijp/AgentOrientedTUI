@@ -32,11 +32,10 @@ async function register(source: string) {
 
 function app(initialize: string) {
     return `
-        import { createApp, createView, defineViewType } from ${JSON.stringify(authorSdk)};
+        import { createApp, defineViewType } from ${JSON.stringify(authorSdk)};
         export default createApp({ app_name: 'diagnostics', async initialize(app) {
             const Page = defineViewType({ name: 'Page', multiplicity: 'single' });
             app.defineViewTypes([Page]);
-            const page = createView(Page);
             ${initialize}
         } });
     `;
@@ -47,7 +46,7 @@ it.each([
     ['OPEN', 'E_OPEN_FAILED', 'initial-render-sentinel', app(`
         function render() { throw new TypeError('initial-render-sentinel'); }
         const output = render();
-        app.publish(() => [page.frame(output)]);
+        app.publish(() => [Page.frame(output)]);
     `)],
 ] as const)('preserves the first %s failure through AppManager and releases its actual Worker', async (phase, code, message, source) => {
     const { manager, capacity } = await register(source);
@@ -87,7 +86,7 @@ it('preserves a completed App write and the original startup failure when cleanu
 });
 
 it('opens and closes a healthy real App and releases the registered route for a fresh instance', async () => {
-    const { manager, capacity } = await register(app(`app.publish(() => [page.frame({ body: 'ready' })]);`));
+    const { manager, capacity } = await register(app(`app.publish(() => [Page.frame({ body: 'ready' })]);`));
     const owner = await manager.openApp('fixture');
     try {
         expect(owner.appId).toBe(appId);

@@ -16,13 +16,14 @@ function fixture(checkDispatch?: Parameters<typeof createHostedAppInteraction>[1
     const core = createSnapshotCore(identity);
     const registry = createViewOwnedTools(identity.appId, identity.instanceId);
     const projection = new SemanticProjectionCoordinator({ identity: () => identity });
-    const handle = {}, events: string[] = [];
+    const events: string[] = [];
     const entered = vi.fn<(context: InvocationContext) => void>();
     const controls = {
         authorize: (_context: InvocationContext): ReturnType<AppInteractionPolicy['authorize']> => true,
         read: (): ReturnType<AppInteractionPolicy['canReadReceipt']> => true,
         project: ({source}: Parameters<AppInteractionPolicy['project']>[0]): ReturnType<AppInteractionPolicy['project']> =>
-            ({ toolIds: Object.keys(source.tools), refs: [], closeViewIds: source.views.filter(view => view.canClose).map(view => view.id) }),
+            ({ views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
+                refs: [], closeViewIds: source.views.filter(view => view.canClose).map(view => view.id) }),
         delayDispatch: undefined as ((context: InvocationContext) => Promise<void>) | undefined,
         finishClose: (): ToolResult | Promise<ToolResult> => ({ success: true }),
     };
@@ -41,8 +42,8 @@ function fixture(checkDispatch?: Parameters<typeof createHostedAppInteraction>[1
         if (received.status === 'rejected') throw Error(received.issue.message);
     }
     let first = true;
-    function publish(target: string, owner = handle, canClose = true, body = target) {
-        const view: AppFrameView = { owner, type: 'Detail', body, context: { target, canClose }, refs: [] };
+    function publish(target: string, key = 'original', canClose = true, body = target) {
+        const view: AppFrameView = { key, type: 'Detail', body, context: { target, canClose }, refs: [] };
         const result = commitAppFrame(projection, registry, () => ({ views: [view] }));
         if (!result.ok) throw Error(result.issue.message);
         const received = projection.publishTo(core.committer, first ? registry.viewTypes() : undefined);
@@ -68,7 +69,7 @@ function fixture(checkDispatch?: Parameters<typeof createHostedAppInteraction>[1
                         if (controls.delayDispatch) await controls.delayDispatch(context);
                         const { source } = context;
                         return source.kind === 'tool'
-                            ? registry.invokeTypeTool(source.tool, source.receiver, context.effectiveInput, original)
+                            ? registry.invokeTypeTool(source.tool, source.receiver, context.effectiveArgs, original)
                             : registry.closeView(source.viewType, source.receiver, original);
                     } }),
                 } };
@@ -81,9 +82,9 @@ function fixture(checkDispatch?: Parameters<typeof createHostedAppInteraction>[1
         if (result.status === 'rejected') throw Error(result.issue.message);
         const app = result.apps[0]!;
         if (app.status === 'rejected') throw Error(app.issue.message);
-        const snapshot = app.observation, views = snapshot.views.map(view => view.id);
-        const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, viewIds: closeOnly ? [] : views,
-            toolIds: closeOnly ? [] : snapshot.tools.map(tool => tool.id), refs: [],
+        const snapshot = app.observation;
+        const views = snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds }));
+        const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, views: closeOnly ? [] : views, refs: [],
             closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id) }] });
         if (adopted.status === 'rejected') throw Error(adopted.issue.message);
         return { snapshot, turn };
@@ -91,7 +92,7 @@ function fixture(checkDispatch?: Parameters<typeof createHostedAppInteraction>[1
     const close = (snapshot: AppObservation, invocationId = 'close'): Invocation =>
         ({ kind: 'closeView', appId: snapshot.appId, invocationId, viewId: snapshot.views[0]!.id });
     const edit = (snapshot: AppObservation, invocationId = 'edit'): Invocation =>
-        ({ kind: 'tool', appId: snapshot.appId, invocationId, toolId: snapshot.tools[0]!.id, input: {} });
+        ({ kind: 'tool', appId: snapshot.appId, invocationId, toolId: snapshot.tools[0]!.id, args: {} });
     async function dispose() {
         turns.close();
         interaction.close();
@@ -173,7 +174,7 @@ it.each(['tool', 'closeView'] as const)('rejects delayed %s entry against a same
         const request = kind === 'tool' ? f.edit(snapshot) : f.close(snapshot);
         const work = turn.invoke(request);
         await entered.promise;
-        f.publish('replacement', {});
+        f.publish('replacement', 'new opening');
         gate.resolve();
         const rejected = await work;
         expect(rejected).toMatchObject({ status: 'rejected', admitted: true, issue: { code: 'VIEW_INSTANCE_REVOKED' } });
@@ -192,7 +193,7 @@ it('allows an already entered close to settle its actual business result after r
         const { turn, snapshot } = await f.adopt();
         const work = turn.invoke(f.close(snapshot));
         await entered.promise;
-        f.publish('replacement', {});
+        f.publish('replacement', 'new opening');
         gate.resolve(business);
         const result = await work;
         expect(result).toMatchObject({ status: 'completed', admitted: true, result: business });
@@ -250,7 +251,7 @@ for (const order of ['rep', 'rpe', 'erp', 'epr', 'pre', 'per']) {
             expect(f.core.store.inspect().activeHolds).toBeGreaterThanOrEqual(1);
             const release: Record<string, () => void> = {
                 r: () => read.resolve(true), e: () => execution.resolve({ success: true }),
-                p: () => project.resolve({ toolIds: [], refs: [], closeViewIds: [] }),
+                p: () => project.resolve({ views: [], refs: [], closeViewIds: [] }),
             };
             for (const [index, task] of [...order].entries()) {
                 release[task]!();
@@ -268,7 +269,7 @@ for (const order of ['rep', 'rpe', 'erp', 'epr', 'pre', 'per']) {
         } finally {
             read.resolve(true);
             execution.resolve({ success: true });
-            project.resolve({ toolIds: [], refs: [], closeViewIds: [] });
+            project.resolve({ views: [], refs: [], closeViewIds: [] });
             await f.dispose();
         }
     });

@@ -5,13 +5,13 @@ import { createViewOwnedTools, prepareMountedFrame, type AppViewTypeDefinition }
 
 type Definition = Extract<AppViewTypeDefinition, { multiplicity: 'multiple' }>;
 const schema = { type: 'object', properties: { amount: { type: 'integer' } }, required: ['amount'], additionalProperties: false };
-const a = { idPrefix: 'a', type: 'Counter', owner: {} };
-const b = { idPrefix: 'b', type: 'Counter', owner: {} };
+const a = { type: 'Counter', key: 'a' };
+const b = { type: 'Counter', key: 'b' };
 const success = () => ({ success: true as const });
 
 function fixture(behavior: Partial<Definition['tools'][number]> = {}, onClose?: Definition['onClose']) {
     const registry = createViewOwnedTools('app', 'run');
-    registry.defineViewTypes([{ name: 'Counter', multiplicity: 'multiple', contextual: true,
+    registry.defineViewTypes([{ name: 'Counter', multiplicity: 'multiple', idPrefix: 'counter', contextual: true,
         tools: [{ name: 'add', description: 'Add', inputSchema: schema, execute: success,
             enabled: context => context?.enabled !== false, ...behavior }],
         ...(onClose ? { onClose } : {}),
@@ -94,7 +94,7 @@ describe('Fixed ViewType behavior and current opening identity', () => {
             expect(predicate).toHaveBeenCalledTimes(4);
             expect(execute).toHaveBeenCalledWith({ amount: 1 }, { enabled: true });
             expect(close).toHaveBeenCalledWith({ enabled: true });
-            prepareMountedFrame(registry, [page({ ...a, owner: {} })]).accept();
+            prepareMountedFrame(registry, [page({ ...a, key: 'new' })]).accept();
             expect(await registry.invokeTypeTool(tool, receiver(opening), { amount: 1 }, opening.context))
                 .toMatchObject({ status: 'rejected', issue: { code: 'VIEW_INSTANCE_REVOKED' } });
             expect(await registry.closeView('Counter', receiver(opening), opening.context))
@@ -116,20 +116,20 @@ describe('Fixed ViewType behavior and current opening identity', () => {
             current.accept();
             expect(() => stale.accept()).toThrow(/superseded/);
             expect(registry.inspect()).toEqual({ state: 'active', views: 1 });
-            expect(registry.readViewId(b.owner)).toBe('b_1');
+            expect(registry.readViewId(b.type, b.key)).toBe('counter_1');
             expect(registry).not.toHaveProperty('retainExecution');
         } finally { registry.dispose(); }
         expect(registry.inspect()).toEqual({ state: 'disposed', views: 0 });
         expect(() => prepareMountedFrame(registry, [])).toThrow(/VIEW_REGISTRY_CLOSED/);
     });
 
-    it('keeps the old owner live until a same-ID replacement is accepted', () => {
+    it('keeps the old opening live until a same-ID replacement is accepted', () => {
         const registry = createViewOwnedTools('app', 'run');
         registry.defineViewTypes([{ name: 'SingleCounter', multiplicity: 'single', id: 'a', contextual: false, tools: [] }]);
-        const singleView = { type: 'SingleCounter', owner: {} };
+        const singleView = { type: 'SingleCounter', key: 'original' };
         const previous = prepareMountedFrame(registry, [singleView]);
         previous.accept();
-        const next = prepareMountedFrame(registry, [{ ...singleView, owner: {} }]);
+        const next = prepareMountedFrame(registry, [{ ...singleView, key: 'replacement' }]);
         expect(registry.getView('a')?.viewInstanceId).toBe(previous.instances[0]!.viewInstanceId);
         next.accept();
         expect(registry.getView('a')?.viewInstanceId).toBe(next.instances[0]!.viewInstanceId);
@@ -139,18 +139,18 @@ describe('Fixed ViewType behavior and current opening identity', () => {
     it('skips occupied fixed identifiers in either frame order and keeps the shared sequence on rejection', () => {
         for (const singleFirst of [true, false]) {
             const registry = createViewOwnedTools('app', 'run');
-            registry.defineViewTypes([{ name: 'Tab', multiplicity: 'multiple', contextual: false, tools: [] },
+            registry.defineViewTypes([{ name: 'Tab', multiplicity: 'multiple', idPrefix: '3view', contextual: false, tools: [] },
                 { name: 'Guide', id: '3view_1', staticText: 'guide' }]);
-            const guide = { type: 'Guide', owner: {} };
-            const tab = { type: 'Tab', idPrefix: '3view', owner: {} };
+            const guide = { type: 'Guide' };
+            const tab = { type: 'Tab', key: 'tab' };
             const first = prepareMountedFrame(registry, singleFirst ? [guide, tab] : [tab, guide]);
             expect(first.instances.map(view => view.viewId)).toEqual(singleFirst ? ['3view_1', '3view_2'] : ['3view_2', '3view_1']);
             first.accept();
             const reordered = prepareMountedFrame(registry, singleFirst ? [tab, guide] : [guide, tab]);
             expect(reordered.instances).toEqual([...first.instances].reverse());
             reordered.accept();
-            const nextTab = { ...tab, owner: {} };
-            expect(() => prepareMountedFrame(registry, [tab, nextTab, guide, { ...guide, owner: {} }])).toThrow(/VIEW_DUPLICATE/);
+            const nextTab = { ...tab, key: 'next' };
+            expect(() => prepareMountedFrame(registry, [tab, nextTab, guide, { ...guide }])).toThrow(/VIEW_DUPLICATE/);
             const recovered = prepareMountedFrame(registry, [guide, tab, nextTab]);
             expect(recovered.instances.map(view => view.viewId)).toEqual(['3view_1', '3view_2', singleFirst ? '3view_3' : '3view_4']);
             registry.dispose();
@@ -166,10 +166,10 @@ describe('Fixed ViewType behavior and current opening identity', () => {
         registry.defineViewTypes([
             { name: 'x_y', multiplicity: 'single', id: '4_2', contextual: false, tools: [] },
             { name: 'x_4', multiplicity: 'single', id: '___', contextual: false, tools: [] },
-            { name: 'xy', multiplicity: 'multiple', contextual: false, tools: [] },
+            { name: 'xy', multiplicity: 'multiple', idPrefix: '4_2', contextual: false, tools: [] },
         ]);
         const frame = prepareMountedFrame(registry, [
-            { type: 'x_y', owner: {} }, { type: 'x_4', owner: {} }, { type: 'xy', idPrefix: '4_2', owner: {} },
+            { type: 'x_y' }, { type: 'x_4' }, { type: 'xy', key: 'xyz' },
         ]);
         expect(frame.instances.map(view => view.viewId)).toEqual(['4_2', '___', '4_2_3']);
         registry.dispose();
@@ -195,22 +195,21 @@ describe('Fixed ViewType behavior and current opening identity', () => {
         expect(await registry.invokeTypeTool(tool, selected, { amount: 1 }, {})).toMatchObject({ status: 'rejected' });
     });
 
-    it('does not retain closed prefixes and never reuses a consumed opening identity', () => {
+    it('does not retain closed keys and never reuses a consumed opening identity', () => {
         const registry = fixture();
         try {
             for (let i = 1; i <= 1000; i++) {
-                const prefix = 'p' + i + 'x'.repeat(100);
-                const owner = {};
-                const plan = prepareMountedFrame(registry, [page({ ...a, idPrefix: prefix, owner })]);
-                expect(plan.instances[0]).toMatchObject({ viewId: prefix + '_' + i, viewInstanceId: 'm:' + i });
+                const key = 'p' + i + 'x'.repeat(100);
+                const plan = prepareMountedFrame(registry, [page({ ...a, key })]);
+                expect(plan.instances[0]).toMatchObject({ viewId: 'counter_' + i, viewInstanceId: 'm:' + i });
                 plan.accept();
                 prepareMountedFrame(registry, []).accept();
-                expect(registry.readViewId(owner)).toBeUndefined();
+                expect(registry.readViewId('Counter', key)).toBeUndefined();
                 expect(registry.inspect().views).toBe(0);
             }
-            const prefix = 'p1' + 'x'.repeat(100);
-            expect(prepareMountedFrame(registry, [page({ ...a, idPrefix: prefix })]).instances[0])
-                .toMatchObject({ viewId: prefix + '_1001', viewInstanceId: 'm:1001' });
+            const key = 'p1' + 'x'.repeat(100);
+            expect(prepareMountedFrame(registry, [page({ ...a, key })]).instances[0])
+                .toMatchObject({ viewId: 'counter_1001', viewInstanceId: 'm:1001' });
         } finally { registry.dispose(); }
     });
 });

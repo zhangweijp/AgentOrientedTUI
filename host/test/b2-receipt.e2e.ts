@@ -55,7 +55,7 @@ function within<T>(promise: Promise<T>, label: string): Promise<T> {
 }
 try {
     await writeFile(app, `
-import {createApp,createView,defineViewType} from ${JSON.stringify(sdk)};
+import {createApp,defineViewType} from ${JSON.stringify(sdk)};
 import {watch,existsSync,writeFileSync,appendFileSync} from 'node:fs';
 import {join} from 'node:path';
 export default createApp({app_name:'b2receipt',initialize(a){
@@ -83,8 +83,7 @@ export default createApp({app_name:'b2receipt',initialize(a){
         probe:{description:'Ordinary tool not allowed by close-only selection',inputSchema:{type:'object',properties:{}},execute:()=>{throw Error('must not enter from a close-only turn')}}
     }});
     a.defineViewTypes([Work,Aux]);
-    const page=createView(Work),aux=createView(Aux);
-    const commit=a.publish(()=>[page.frame({body:'ready'}),aux.frame({body:'independent close'})]);
+    const commit=a.publish(()=>[Work.frame({body:'ready'}),Aux.frame({body:'independent close'})]);
     if(!commit.ok)throw Error(commit.issue.message);
 }});
 `);
@@ -168,7 +167,7 @@ export default createApp({app_name:'b2receipt',initialize(a){
                         const {observation}=observed;
                         const {appId,instanceId}=observation;
                         const aux=observation.views.find(v=>v.type==='Aux')!;assert.equal(aux.canClose,true);
-                        const selected=turn.adopt({apps:[{appId,instanceId,viewIds:[],toolIds:[],refs:[],closeViewIds:[aux.id]}]});
+                        const selected=turn.adopt({apps:[{appId,instanceId,views: [],refs:[],closeViewIds:[aux.id]}]});
                         assert.equal(selected.status,'adopted');
                         assert.deepEqual(selected.cleanupIssues,[]);
                         const probe=observation.tools.find(t=>t.name==='probe')!;

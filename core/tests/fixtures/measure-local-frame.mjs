@@ -21,7 +21,7 @@ function measure(label, pages, bodySize, refSize, contextSize, iterations = 20) 
         {name:'View', multiplicity:'multiple', contextual:true, tools:[]},
         {name:'Plain', multiplicity:'multiple', contextual:false, tools:[]},
     ]);
-    const owners = Array.from({length:pages}, () => ({}));
+    const keys = Array.from({length:pages}, (_, index) => String(index));
     const body = 'a'.repeat(bodySize), payload = 'r'.repeat(refSize), context = {data:'c'.repeat(contextSize)};
     const durations = [];
     let maxRss = 0, maxHeap = 0, frameBytes = 0, cpuUser = 0, cpuSystem = 0;
@@ -31,7 +31,7 @@ function measure(label, pages, bodySize, refSize, contextSize, iterations = 20) 
         for (let i = 0; i < iterations + 3; i++) {
             const start = performance.now(), cpu = process.cpuUsage();
             const result = commitAppFrame(projection, registry, () => ({
-                views: owners.map((owner, index) => ({owner, type:index === 0 ? 'View' : 'Plain', body:index === 0 ? body + i : '',
+                views: keys.map((key, index) => ({key, type:index === 0 ? 'View' : 'Plain', body:index === 0 ? body + i : '',
                     refs:index === 0 ? [{id:'value',scope:'public',value:payload,valueSchema:{type:'string'}}] : [],
                     ...(index === 0 ? {context} : {})}))
             }));
@@ -66,7 +66,7 @@ function sampledInteraction(identity, projection, registry, receiver) {
     const { interaction } = createHostedAppInteraction(receiver.store, { ...identity, policy: {
         project: ({ source }) => ({
             refs: Object.values(source.refs).map(ref => ({ viewId: ref.ownerViewId, refId: ref.id })),
-            toolIds: Object.keys(source.tools), closeViewIds: [],
+            views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), closeViewIds: [],
         }),
         authorize: () => true,
         canReadReceipt: () => true,
@@ -78,7 +78,7 @@ function sampledInteraction(identity, projection, registry, receiver) {
         assert.equal(acquired.status, 'acquired');
         return { status: 'sampled', hold: acquired.hold, execution: {
             resolve: source => source.kind === 'tool' ? {
-                execute: ({ effectiveInput }, context) => registry.invokeTypeTool(source.tool, source.receiver, effectiveInput, context),
+                execute: ({ effectiveArgs }, context) => registry.invokeTypeTool(source.tool, source.receiver, effectiveArgs, context),
             } : null,
         } };
     } });
@@ -97,7 +97,7 @@ function sampledInteraction(identity, projection, registry, receiver) {
         adopt({ turn, snapshot }) {
             const result = turn.adopt({ apps: [{
                 appId: snapshot.appId, instanceId: snapshot.instanceId,
-                viewIds: snapshot.views.map(view => view.id), toolIds: snapshot.tools.map(tool => tool.id),
+                views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
                 refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [],
             }] });
             assert.equal(result.status, 'adopted', JSON.stringify(result.issue));
@@ -110,8 +110,9 @@ function sampledInteraction(identity, projection, registry, receiver) {
     };
 }
 
-function toolRequest(snapshot, invocationId, input = {}) {
-    return { kind: 'tool', appId: snapshot.appId, invocationId, toolId: snapshot.tools[0].id, input };
+function toolRequest(snapshot, invocationId, args = {}, refSlots) {
+    return { kind: 'tool', appId: snapshot.appId, invocationId, toolId: snapshot.tools[0].id, args,
+        ...(refSlots === undefined ? {} : { refSlots }) };
 }
 
 // Hold actual frozen Runtime snapshots, never merely a count.
@@ -121,7 +122,6 @@ async function measureRetention(label, bodyBytes, refBytes, contextBytes, expect
     const registry = createViewOwnedTools(identity.appId, identity.instanceId);
     const projection = new SemanticProjectionCoordinator({identity: () => identity});
     const receiver = createSnapshotCore(identity);
-    const owner = {};
     const inputSchema = {type:'object',properties:{},additionalProperties:false};
     registry.defineViewTypes([{name:'View',multiplicity:'single',id:'view',contextual:true,tools:[{
         name:'read',description:'Read captured generation',inputSchema,
@@ -132,7 +132,7 @@ async function measureRetention(label, bodyBytes, refBytes, contextBytes, expect
     const observations = [];
     let rejectedAt, rejection;
     const commit = i => commitAppFrame(projection, registry, () => ({views:[{
-        owner,type:'View',body:(String(i)+'b').repeat(Math.ceil(bodyBytes/(String(i).length+1))).slice(0,bodyBytes),
+        type:'View',body:(String(i)+'b').repeat(Math.ceil(bodyBytes/(String(i).length+1))).slice(0,bodyBytes),
         context:{ generation:i, data:(String(i)+'c').repeat(Math.ceil(contextBytes/(String(i).length+1))).slice(0,contextBytes) },
         refs:[{id:'value',scope:'public',value:(String(i)+'r').repeat(Math.ceil(refBytes/(String(i).length+1))).slice(0,refBytes),valueSchema:{type:'string'}}],
     }]}));
@@ -169,7 +169,7 @@ async function measureRetention(label, bodyBytes, refBytes, contextBytes, expect
                 assert.equal(receipt.status, 'completed', JSON.stringify(receipt.issue));
                 assert.equal(receipt.result.data.generation, i);
                 assert.equal(receipt.result.data.length, contextBytes);
-                const ref = turn.inspectRef('$ref.measure.view.value', 'value');
+                const ref = turn.inspectRef('measure.view.value', 'value');
                 assert.equal(ref.status, 'ready');
                 assert.ok(ref.value.startsWith(String(i) + 'r'));
                 assert.equal(ref.value.length, refBytes);
@@ -211,7 +211,7 @@ async function measureExpansion(){
     const identity={appId:'measure',instanceId:'expand'};
     const registry=createViewOwnedTools(identity.appId,identity.instanceId);
     const projection=new SemanticProjectionCoordinator({identity:()=>identity});
-    const receiver=createSnapshotCore(identity),owner={};
+    const receiver=createSnapshotCore(identity);
     const inputSchema={type:'object',properties:{values:{type:'array',items:{type:'string'}}},required:['values'],additionalProperties:false};
     let entered = 0;
     registry.defineViewTypes([{name:'View',id:'view',multiplicity:'single',contextual:false,tools:[{
@@ -224,14 +224,15 @@ async function measureExpansion(){
     try{
         const value='字'.repeat(450000);
         assert.equal(commitAppFrame(projection, registry, () => ({ views: [{
-            owner, type: 'View', body: 'payload', refs: [{ id: 'value', scope: 'public', value, valueSchema: { type: 'string' } }],
+            type: 'View', body: 'payload', refs: [{ id: 'value', scope: 'public', value, valueSchema: { type: 'string' } }],
         }] })).ok, true);
         const pub=projection.nextPublication();assert.ok('draft' in pub);
         const received=receiver.committer.accept(pub.draft,registry.viewTypes());assert.equal(received.status,'published');
         const sample = await interaction.sample();
         const { snapshot } = sample;
         const turn = interaction.adopt(sample);
-        const run = (n, i) => turn.invoke(toolRequest(snapshot, n + '-' + i, { values: Array(n).fill('$ref.measure.view.value') }));
+        const run = (n, i) => turn.invoke(toolRequest(snapshot, n + '-' + i, { values: Array(n).fill('measure.view.value') },
+            Array.from({ length: n }, (_, index) => ({ param: 'values', index }))));
         global.gc?.();const before=memory(),durations=[],start=performance.now(),cpu=process.cpuUsage();
         for(let i=0;i<50;i++){
             const t=performance.now(),r=await run(3, i);

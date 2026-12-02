@@ -1,17 +1,15 @@
-// Strict compile-only probes against the built SDK root.
-import { createApp, createView, defineViewType, refParam, type ViewFrame, type ViewHandle, type StandardJSONSchemaV1 } from '@aotui/sdk';
-import Type from 'typebox';
+import { createApp, defineViewType, refParam, type ViewFrame, type ViewType, type StandardJSONSchemaV1 } from '@aotui/sdk';
 const Guide = defineViewType({ name: 'Guide', staticText: '# Guide' });
 declare const standard: StandardJSONSchemaV1<{ suffix: string }>;
 
 type Context = { file: { text: string }; tags: string[] };
 const Detail = defineViewType<Context>()({
-    name: 'Detail', multiplicity: 'multiple',
+    name: 'Detail', multiplicity: 'multiple', idPrefix: 'fd',
     tools: {
         read: {
             description: 'Read the item',
-            inputSchema: Type.Object({ suffix: Type.String(), selection: refParam('Item', Type.Object({ id: Type.String() })) }),
-            enabled(context) {
+            inputSchema: { type: 'object', properties: { suffix: { type: 'string' }, selection: refParam('Item', { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] }) }, required: ['suffix', 'selection'] } as const,
+            enabled({ context }) {
                 // @ts-expect-error Enabled only receives frozen Context.
                 context.tags.push('changed');
                 // @ts-expect-error Nested Context is readonly.
@@ -42,7 +40,7 @@ const Detail = defineViewType<Context>()({
         },
     },
     onClose: {
-        enabled(context) {
+        enabled({ context }) {
             // @ts-expect-error Close predicate sees the same readonly Context.
             context.file.text = 'changed';
             return context.file.text.length > 0;
@@ -75,18 +73,19 @@ const Panel = defineViewType({
     },
     onClose: { enabled: () => true, execute: () => ({ success: true }) },
 });
-const guide = createView(Guide);
-const detail = createView(Detail, { idPrefix: 'fd' });
-const close = createView(CloseOnly);
-const panel = createView(Panel);
-const empty = createView(EmptyContext);
+const guide = Guide;
+const detail = Detail;
+const close = CloseOnly;
+const panel = Panel;
+const empty = EmptyContext;
 const original = { file: { text: 'A' }, tags: ['first'] } as const;
 const frames: ViewFrame[] = [
     guide.frame(),
-    detail.frame({ body: 'File', context: original }),
+    detail.frame({ key: 'slot', body: 'File', context: original }),
     close.frame({ body: 'Close', context: { target: 'notes.txt' } }),
     panel.frame({ body: 'Panel' }),
     detail.frame(({ ref }) => ({
+        key: 'slot',
         body: ref('file', original.file.text, { scope: 'public', schema: { type: 'string' } }).link('File'),
         name: 'File detail',
         context: original,
@@ -95,11 +94,11 @@ const frames: ViewFrame[] = [
     empty.frame({ body: 'Empty', context: {} }),
     empty.frame(() => ({ body: 'Empty', context: {} })),
 ];
-const identity: ViewHandle = detail;
-void identity;
+const definition: ViewType = detail;
+void definition;
 
-// @ts-expect-error Handle options cannot store a render closure.
-createView(Panel, { render: () => ({ body: 'wrong' }) });
+// @ts-expect-error Frame options cannot include a render closure.
+Panel.frame({ body: 'Panel', render: () => ({ body: 'wrong' }) });
 // @ts-expect-error A static frame only indicates opening.
 guide.frame({ body: 'wrong' });
 // @ts-expect-error Static pages have no frame callback.
@@ -111,15 +110,19 @@ panel.frame(() => ({ body: 'Panel', context: {} }));
 // @ts-expect-error A context field with undefined is still a field.
 panel.frame(() => ({ body: 'Panel', context: undefined }));
 // @ts-expect-error Typed frames require context.
-detail.frame({ body: 'File' });
+detail.frame({ key: 'slot', body: 'File' });
 // @ts-expect-error Typed frame callbacks require context.
-detail.frame(() => ({ body: 'File' }));
+detail.frame(() => ({ key: 'slot', body: 'File' }));
 // @ts-expect-error An empty typed Context is still required.
 empty.frame(() => ({ body: 'Empty' }));
 // @ts-expect-error Typed contexts have their declared shape.
-detail.frame({ body: 'File', context: { file: { text: 2 }, tags: [] } });
+detail.frame({ key: 'slot', body: 'File', context: { file: { text: 2 }, tags: [] } });
 // @ts-expect-error Callback Context has the same declared shape.
-detail.frame(() => ({ body: 'File', context: { file: { text: 2 }, tags: [] } }));
+detail.frame(() => ({ key: 'slot', body: 'File', context: { file: { text: 2 }, tags: [] } }));
+// @ts-expect-error A multiple frame requires an exact key.
+detail.frame({ body: 'File', context: original });
+// @ts-expect-error A multiple callback result requires an exact key.
+detail.frame(() => ({ body: 'File', context: original }));
 // @ts-expect-error Close-only declarations also require typed Context.
 close.frame({ body: 'Close' });
 // @ts-expect-error Routing ID belongs to the declaration.
@@ -127,7 +130,7 @@ panel.frame({ body: 'Panel', id: 'other' });
 // @ts-expect-error A frame cannot define its own close callback.
 panel.frame({ body: 'Panel', onClose: () => ({ success: true }) });
 // @ts-expect-error Binding keys were retired.
-detail.frame({ body: 'File', context: original, bindingKey: 'wrong' });
+detail.frame({ key: 'slot', body: 'File', context: original, bindingKey: 'wrong' });
 // @ts-expect-error The frame must register refs using its callback function.
 panel.frame({ body: 'Panel', refs: [] });
 // @ts-expect-error Frame callbacks cannot return a manual publication array.
@@ -153,10 +156,14 @@ createApp({
         app.defineViewTypes([Guide, Panel, Detail, CloseOnly]);
         const result = app.publish(() => frames);
         if (result.ok) {
-            const id: string | undefined = result.viewId(detail);
+            const id: string | undefined = result.viewId(detail, 'slot');
+            // @ts-expect-error A multiple page requires an exact key.
+            result.viewId(detail);
+            // @ts-expect-error Static page queries do not take a key.
+            result.viewId(guide, 'slot');
             // @ts-expect-error Epochs belong to Core.
             result.epoch;
-            // @ts-expect-error Only a handle can identify a published View.
+            // @ts-expect-error Only a ViewType can identify a published View.
             result.viewId({});
             void id;
         } else {

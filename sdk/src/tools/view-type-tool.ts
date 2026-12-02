@@ -1,5 +1,7 @@
-import { compileToolParameters, isInstanceName, isViewTypeName, type JsonObject, type JsonValue, type ToolResult, type ViewMultiplicity } from '@aotui/core';
+import { compileToolParameters, isInstanceName, isToolName, isViewTypeName, SnapshotDataError,
+    type JsonObject, type JsonValue, type ToolResult, type ViewMultiplicity } from '@aotui/core';
 import type { AppViewTypeDefinition } from '@aotui/core/producer';
+import { buildViewFrame, type BuildFrame, type MultipleFrame, type SingleFrame, type ViewFrame } from '../app-factory/frames.js';
 import { exportSchema, schemaDeclarationError } from './schema-export.js';
 import type { AuthorSchema, JsonSchemaObject, SchemaInput, StandardJSONSchemaV1 } from './schema-types.js';
 
@@ -12,73 +14,90 @@ type ToolSchema = StandardJSONSchemaV1 | {
 };
 type InputSchema<Schema> = [Extract<Schema, ToolSchema>] extends [never]
     ? typeof emptyInputSchema : Extract<Schema, ToolSchema>;
-// An omitted schema leaves an unknown entry without widening the other tools.
 type ToolSchemas = Readonly<Record<string, unknown>>;
 type ToolCall<Input, Context> = { readonly input: Input } &
     ([Context] extends [undefined] ? {} : { readonly context: Context });
-type Enabled<Context> = [Context] extends [undefined] ? () => boolean : (context: Context) => boolean;
+type Enabled<Context> = [Context] extends [undefined] ? () => boolean : (call: { readonly context: Context }) => boolean;
 type ToolReturn = ToolResult | Promise<ToolResult>;
+type ToolInput<S> = DeepReadonly<SchemaInput<InputSchema<S>>>;
 
 type AuthorTools<Context, Schemas extends ToolSchemas> = {
     readonly [Key in keyof Schemas]: {
         readonly description: string;
         readonly inputSchema?: Schemas[Key] & ToolSchema;
-        readonly execute: (call: ToolCall<DeepReadonly<SchemaInput<InputSchema<NoInfer<Schemas[Key]>>>>, Context>) => ToolReturn;
+        readonly execute: (call: ToolCall<ToolInput<NoInfer<Schemas[Key]>>, Context>) => ToolReturn;
         readonly enabled?: Enabled<Context>;
     };
 };
 
-declare const schemaType: unique symbol;
-declare const contextType: unique symbol;
-type ToolDefinition<Schema extends ToolSchema> = {
-    readonly description: string;
-    readonly inputSchema: JsonSchemaObject;
-    readonly [schemaType]: Schema;
+type ToolFields = { readonly description: string; readonly inputSchema: JsonSchemaObject };
+type CloseBinding = {
+    readonly execute: (call: never) => ToolReturn;
+    readonly enabled?: (call: never) => boolean;
 };
-
-/** Immutable shared metadata for a ViewType. */
-export interface ViewType<Schemas extends ToolSchemas = Readonly<Record<string, ToolSchema>>, M extends ViewMultiplicity = ViewMultiplicity,
-    Context = unknown, StaticText extends string | undefined = string | undefined> {
-    readonly [contextType]: unknown extends Context ? (context: never) => unknown : (context: Context) => Context;
+type SharedViewFields = {
     readonly name: string;
-    readonly multiplicity: M;
-    readonly id?: string;
-    readonly staticText: StaticText;
-    readonly tools: { readonly [Key in keyof Schemas]: ToolDefinition<InputSchema<Schemas[Key]>> };
-}
+    readonly contextual: boolean;
+    readonly tools: Readonly<Record<string, ToolFields & CloseBinding>>;
+    readonly onClose?: CloseBinding;
+};
+type StaticViewType = { readonly name: string; readonly id: string; readonly staticText: string; frame(): ViewFrame };
+type OrdinaryViewType = SharedViewFields & (
+    | { readonly multiplicity: 'single'; readonly id: string; readonly frame: (input: never) => ViewFrame }
+    | { readonly multiplicity: 'multiple'; readonly idPrefix: string; readonly frame: (input: never) => ViewFrame }
+);
+
+/** Immutable local declaration. Each App registers the actual definition used by its Frames. */
+export type ViewType<Schemas extends ToolSchemas | undefined = undefined, Mode extends ViewMultiplicity = ViewMultiplicity,
+    Context = undefined> = Schemas extends ToolSchemas ? TypedViewType<Schemas, Mode, Context> : StaticViewType | OrdinaryViewType;
+
+type TypedViewType<Schemas extends ToolSchemas, M extends ViewMultiplicity, Context> = {
+    readonly name: string;
+    readonly contextual: [Context] extends [undefined] ? false : true;
+    readonly tools: {
+        readonly [Key in keyof Schemas]: ToolFields & {
+            readonly execute: (call: ToolCall<ToolInput<Schemas[Key]>, Context>) => ToolReturn;
+            readonly enabled?: Enabled<Context>;
+        };
+    };
+    readonly onClose?: CloseDeclaration<Context>;
+} & (M extends 'multiple' ? {
+    readonly multiplicity: 'multiple';
+    readonly idPrefix: string;
+    readonly frame: BuildFrame<MultipleFrame<Context>>;
+} : {
+    readonly multiplicity: 'single';
+    readonly id: string;
+    readonly frame: BuildFrame<SingleFrame<Context>>;
+});
+
+export type ViewIdQuery = <D extends ViewType>(type: D, ...key:
+    [D] extends [StaticViewType] ? [] :
+    [D] extends [OrdinaryViewType] ? 'multiple' extends D['multiplicity'] ? [key: string] : [key?: string | undefined] : never
+) => string | undefined;
 
 export type DeepReadonly<Value> = [JsonValue] extends [Value] ? Value : Value extends readonly unknown[]
     ? { readonly [Key in keyof Value]: DeepReadonly<Value[Key]> }
     : Value extends object ? { readonly [Key in keyof Value]: DeepReadonly<Value[Key]> } : Value;
 
-export type ArgsOf<Definition> = Definition extends ToolDefinition<infer Schema>
-    ? DeepReadonly<SchemaInput<Schema>> : never;
-
-type ContextOf<D extends ViewType> = ReturnType<D[typeof contextType]>;
-export type ViewContextProps<D extends ViewType> = unknown extends ContextOf<D> ? never :
-    [ContextOf<D>] extends [undefined] ? { readonly context?: never } :
-    undefined extends ContextOf<D> ? never : { readonly context: ContextOf<D> };
+export type ArgsOf<Definition> = Definition extends { readonly execute: (call: infer Call) => ToolReturn }
+    ? Call extends { readonly input: infer Input } ? Input : never : never;
 
 export interface RefParameter<Schema extends AuthorSchema> {
     readonly 'x-aotui-ref-kind': string;
     readonly 'x-aotui-ref-value': Schema;
-    readonly '~unsafe': SchemaInput<Schema>;
 }
 
 /** Declare an explicit Ref parameter. The handler receives its resolved read-only business value. */
 export function refParam<const Schema extends AuthorSchema>(refType: string, valueSchema: Schema): RefParameter<Schema> {
-    const declaration = {
-        'x-aotui-ref-kind': refType,
-        'x-aotui-ref-value': valueSchema,
-    };
-    // Retain the structural type witness when composing with TypeBox 1.4.
-    return Object.defineProperty(declaration, '~unsafe', { value: null, configurable: true, writable: true }) as RefParameter<Schema>;
+    return Object.freeze({ 'x-aotui-ref-kind': refType, 'x-aotui-ref-value': valueSchema });
 }
 
 type ViewTypeDeclaration<M extends ViewMultiplicity> = {
     readonly name: string;
     readonly multiplicity: M;
     readonly id?: [M] extends ['single'] ? string : never;
+    readonly idPrefix?: [M] extends ['multiple'] ? string : never;
     readonly staticText?: never;
 };
 
@@ -87,12 +106,14 @@ type StaticViewTypeDeclaration = {
     readonly id?: string;
     readonly staticText: string;
     readonly multiplicity?: never;
+    readonly idPrefix?: never;
     readonly tools?: never;
     readonly onClose?: never;
 };
-type CloseDeclaration<Context> = [Context] extends [undefined]
-    ? { readonly enabled?: () => boolean; readonly execute: () => ToolReturn }
-    : { readonly enabled?: (context: Context) => boolean; readonly execute: (call: { readonly context: Context }) => ToolReturn };
+type CloseDeclaration<Context> = {
+    readonly enabled?: Enabled<Context>;
+    readonly execute: [Context] extends [undefined] ? () => ToolReturn : (call: { readonly context: Context }) => ToolReturn;
+};
 type ContextBusinessDeclaration<C, S extends ToolSchemas> =
     | ({ readonly tools: AuthorTools<C, S>; readonly onClose?: CloseDeclaration<C> }
         & (keyof S extends never ? { readonly onClose: CloseDeclaration<C> } : unknown))
@@ -100,35 +121,50 @@ type ContextBusinessDeclaration<C, S extends ToolSchemas> =
 interface DefineContextualViewType<C extends object> {
     <const M extends ViewMultiplicity, const S extends ToolSchemas = {}>(
         declaration: ViewTypeDeclaration<M> & ContextBusinessDeclaration<DeepReadonly<C>, S>,
-    ): ViewType<S, M, DeepReadonly<C>, undefined>;
+    ): ViewType<S, M, DeepReadonly<C>>;
 }
 export function defineViewType<C extends object>(): DefineContextualViewType<C>;
 export function defineViewType<const M extends ViewMultiplicity, const S extends ToolSchemas = {}>(
     declaration: ViewTypeDeclaration<M> & { readonly tools?: AuthorTools<undefined, S>; readonly onClose?: CloseDeclaration<undefined> },
-): ViewType<S, M, undefined, undefined>;
-export function defineViewType(declaration: StaticViewTypeDeclaration): ViewType<{}, 'single', undefined, string>;
+): ViewType<S, M, undefined>;
+export function defineViewType(declaration: StaticViewTypeDeclaration): StaticViewType;
 export function defineViewType(declaration?: unknown): unknown {
-    return arguments.length === 0
-        ? (input: unknown) => captureType(input, true).descriptor
-        : captureType(declaration, false).descriptor;
+    return arguments.length === 0 ? (input: unknown) => define(input, true) : define(declaration, false);
+}
+
+function define(input: unknown, contextual: boolean): ViewType {
+    const fields = captureType(input, contextual);
+    const viewType = Object.freeze({
+        ...fields,
+        frame(...args: readonly unknown[]): ViewFrame { return buildViewFrame(viewType, args); },
+    });
+    return viewType;
 }
 
 type OrdinaryDefinition = Extract<AppViewTypeDefinition, { multiplicity: string }>;
 type Binding = OrdinaryDefinition['tools'][number];
-type CloseBinding = NonNullable<OrdinaryDefinition['onClose']>;
-type CapturedViewType = Readonly<{
-    descriptor: ViewType;
-    definition: AppViewTypeDefinition;
-    contextual: boolean;
-}>;
+type Close = NonNullable<OrdinaryDefinition['onClose']>;
+type ContextCall = { readonly context: JsonObject };
+type Callback = ((call: { readonly input: JsonObject; readonly context?: JsonObject }) => ToolReturn);
+type CloseCallback = (call?: ContextCall) => ToolReturn;
+type EnableCallback = (call?: ContextCall) => boolean;
+type StaticFields = Omit<StaticViewType, 'frame'>;
+type OrdinaryFields = Omit<SharedViewFields, 'tools' | 'onClose'> & {
+    readonly tools: Readonly<Record<string, ToolFields & {
+        readonly execute: Callback;
+        readonly enabled?: EnableCallback;
+    }>>;
+    readonly onClose?: { readonly execute: CloseCallback; readonly enabled?: EnableCallback };
+} & ({ readonly multiplicity: 'single'; readonly id: string } | { readonly multiplicity: 'multiple'; readonly idPrefix: string });
 
-const definedTypes = new WeakMap<object, CapturedViewType>();
-const typeFields = new Set(['name', 'multiplicity', 'id', 'staticText', 'tools', 'onClose']);
+const typeFields = ['name', 'multiplicity', 'id', 'idPrefix', 'staticText', 'tools', 'onClose'];
+const registeredFields = new Set([...typeFields, 'contextual', 'frame']);
+const authorFields = new Set(typeFields);
 const bindingFields = new Set(['execute', 'enabled']);
-const authorToolFields = new Set(['description', 'inputSchema', ...bindingFields]);
+const toolFields = new Set(['description', 'inputSchema', ...bindingFields]);
 
-function fail(code: string, reason: string, path?: string): never {
-    throw Object.assign(new TypeError(code + ': ' + reason), { code, reason, path });
+function fail(code: string, reason: string, path: string): never {
+    throw new SnapshotDataError(code, path, reason);
 }
 
 function dataProperties(value: unknown, label: string, code: string, allowed?: ReadonlySet<string>) {
@@ -145,98 +181,108 @@ function dataProperties(value: unknown, label: string, code: string, allowed?: R
     return result;
 }
 
-function captureCallbacks(fields: ReadonlyMap<string, unknown>, label: string) {
+function captureCallbacks(fields: ReadonlyMap<string, unknown>, label: string, code: string) {
     const execute = fields.get('execute'), enabled = fields.get('enabled');
     if (typeof execute !== 'function' || (fields.has('enabled') && typeof enabled !== 'function'))
-        fail('TOOL_DEFINITION_INVALID', label + ' requires execute and optional enabled functions', label);
-    return { execute, ...(enabled === undefined ? {} : { enabled: enabled as NonNullable<Binding['enabled']> }) };
+        fail(code, label + ' requires execute and optional enabled functions', label);
+    return { execute, ...(enabled === undefined ? {} : { enabled: enabled as EnableCallback }) };
 }
 
-function captureType(declaration: unknown, contextual: boolean): CapturedViewType {
-    const code = 'TOOL_DEFINITION_INVALID';
-    const fields = dataProperties(declaration, 'ViewType', code, typeFields);
+function captureType(declaration: unknown, contextual?: boolean): StaticFields | OrdinaryFields {
+    const registering = contextual === undefined;
+    const code = registering ? 'VIEW_TYPE_INVALID' : 'TOOL_DEFINITION_INVALID';
+    const fields = dataProperties(declaration, 'ViewType', code, registering ? registeredFields : authorFields);
     const name = fields.get('name');
-    if (!isViewTypeName(name)) fail(code, 'ViewType.name must use ASCII letters, digits or underscores and contain an ASCII letter', 'ViewType.name');
-    const isStatic = fields.has('staticText');
-    const staticText = fields.get('staticText');
-    const multiplicity = isStatic ? 'single' : fields.get('multiplicity');
+    if (!isViewTypeName(name))
+        fail(code, 'ViewType.name must use ASCII letters, digits or underscores and contain an ASCII letter', 'ViewType.name');
+    if (registering && typeof fields.get('frame') !== 'function') fail(code, 'ViewType requires a frame function', name + '.frame');
+    if (fields.has('staticText')) {
+        const staticText = fields.get('staticText');
+        const id = fields.has('id') || registering ? fields.get('id') : name;
+        if (typeof staticText !== 'string' || !isInstanceName(id) || contextual ||
+            [...fields.keys()].some(field => !['name', 'id', 'staticText', 'frame'].includes(field)))
+            fail(code, 'A static ViewType declares only name, fixed id and staticText', name);
+        return { name, id, staticText };
+    }
+
+    const multiplicity = fields.get('multiplicity');
     if (multiplicity !== 'single' && multiplicity !== 'multiple')
         fail(code, 'ViewType.multiplicity must be single or multiple', name + '.multiplicity');
-    if (isStatic && (typeof staticText !== 'string' || contextual || multiplicity !== 'single' ||
-        (fields.has('multiplicity') || fields.has('tools') || fields.has('onClose'))))
-        fail(code, 'A static ViewType declares only name, optional id and staticText', name);
-    const id = fields.get('id');
-    if (fields.has('id') && (multiplicity !== 'single' || !isInstanceName(id)))
-        fail(code, 'Only a single ViewType accepts a valid fixed id', name + '.id');
-
-    const declared = fields.has('tools') ? dataProperties(fields.get('tools'), name + '.tools', code) : new Map<string, unknown>();
-    const tools: Record<string, { description: string; inputSchema: JsonSchemaObject }> = Object.create(null);
-    const definitions: Binding[] = [];
+    const namingField = multiplicity === 'single' ? 'id' : 'idPrefix';
+    const naming = fields.has(namingField) || registering ? fields.get(namingField) : name;
+    if (!isInstanceName(naming) || fields.has(multiplicity === 'single' ? 'idPrefix' : 'id'))
+        fail(code, 'Declare a valid ' + namingField + ' for this ViewType', name + '.' + namingField);
+    const expectsContext = registering ? fields.get('contextual') : contextual;
+    if (typeof expectsContext !== 'boolean') fail(code, 'Declare whether the ViewType expects Context', name + '.contextual');
+    const declared = fields.has('tools') || registering
+        ? dataProperties(fields.get('tools'), name + '.tools', code) : new Map<string, unknown>();
+    const tools: Record<string, OrdinaryFields['tools'][string]> = Object.create(null);
     for (const [key, input] of declared) {
         const label = name + '.' + key;
-        const tool = dataProperties(input, label, code, authorToolFields);
+        const tool = dataProperties(input, label, code, toolFields);
         const description = tool.get('description');
-        if (!key.trim() || typeof description !== 'string' || !description.trim())
-            fail(code, 'Tool name and description are required', label);
-        const { execute, ...optional } = captureCallbacks(tool, label);
-        const authorExecute = execute as (call: { input: JsonObject; context?: JsonObject }) => ToolReturn;
-        const run: Binding['execute'] = (input, context) =>
-            context === undefined ? authorExecute({ input }) : authorExecute({ input, context });
-        const schema = tool.has('inputSchema') ? tool.get('inputSchema') : emptyInputSchema;
-        const compiled = compileToolParameters(exportSchema(schema));
-        if (!compiled.ok) throw schemaDeclarationError(compiled.issue);
-        const inputSchema = compiled.contract.schema;
-        tools[key] = Object.freeze({ description, inputSchema });
-        definitions.push(Object.freeze({ name: key, description, inputSchema, execute: run, ...optional }));
+        if (!isToolName(key) || typeof description !== 'string' || !description.trim())
+            fail(code, 'Expected an ASCII Tool name and a description', label);
+        const { execute, ...optional } = captureCallbacks(tool, label, code);
+        let inputSchema = tool.get('inputSchema') as JsonSchemaObject;
+        if (!registering) {
+            const compiled = compileToolParameters(exportSchema(tool.has('inputSchema') ? inputSchema : emptyInputSchema));
+            if (!compiled.ok) throw schemaDeclarationError(compiled.issue);
+            inputSchema = compiled.contract.schema;
+        }
+        tools[key] = Object.freeze({ description, inputSchema, execute: execute as Callback, ...optional });
     }
-    let onClose: CloseBinding | undefined;
+    let onClose: OrdinaryFields['onClose'];
     if (fields.has('onClose')) {
-        if (isStatic) fail(code, 'A static ViewType does not declare onClose', name + '.onClose');
         const label = name + '.onClose';
-        const { execute, ...optional } = captureCallbacks(dataProperties(fields.get('onClose'), label, code, bindingFields), label);
-        const authorExecute = execute as (call?: { context: JsonObject }) => ToolReturn;
-        const run: CloseBinding['execute'] = context =>
-            context === undefined ? authorExecute() : authorExecute({ context });
-        onClose = Object.freeze({ execute: run, ...optional });
+        const { execute, ...optional } = captureCallbacks(dataProperties(fields.get('onClose'), label, code, bindingFields), label, code);
+        onClose = Object.freeze({ execute: execute as CloseCallback, ...optional });
     }
-    if (contextual && declared.size === 0 && !onClose)
+    if (expectsContext && declared.size === 0 && !onClose)
         fail(code, 'A typed ViewType requires a Tool or onClose', name);
-    const fixedId = typeof id === 'string' ? { id } : {};
-    const behavior = { contextual, tools: Object.freeze(definitions), ...(onClose === undefined ? {} : { onClose }) };
-    const definition: AppViewTypeDefinition = Object.freeze(typeof staticText === 'string'
-        ? { name, ...fixedId, staticText }
-        : multiplicity === 'single' ? { name, multiplicity, ...fixedId, ...behavior } : { name, multiplicity, ...behavior });
-    const descriptor = { name, multiplicity, ...fixedId, ...(typeof staticText === 'string' ? { staticText } : {}), tools: Object.freeze(tools) } as ViewType;
-    const captured = { descriptor: Object.freeze(descriptor), definition, contextual };
-    definedTypes.set(descriptor, captured);
-    return captured;
+    const behavior = { name, contextual: expectsContext, tools: Object.freeze(tools), ...(onClose ? { onClose } : {}) };
+    return multiplicity === 'single' ? { ...behavior, multiplicity, id: naming } : { ...behavior, multiplicity, idPrefix: naming };
 }
 
-export function readViewType(input: unknown): CapturedViewType {
-    const code = 'VIEW_TYPE_INVALID';
-    if (!input || typeof input !== 'object') fail(code, 'Use defineViewType to declare each ViewType');
-    const own = definedTypes.get(input);
-    if (own) return own;
-    fail(code, 'Use defineViewType from the same SDK instance. Composable packages must share @aotui/sdk.');
+function enabledBinding(enabled: EnableCallback | undefined): Pick<Close, 'enabled'> {
+    if (enabled === undefined) return {};
+    return { enabled: context => context === undefined ? enabled() : enabled({ context }) };
 }
 
-export function captureViewTypes(viewTypes: unknown): ReadonlyMap<string, CapturedViewType> {
+function producerDefinition(type: StaticFields | OrdinaryFields): AppViewTypeDefinition {
+    if ('staticText' in type) return type;
+    const tools = Object.entries(type.tools).map(([name, { description, inputSchema, execute, enabled }]): Binding => ({
+        name, description, inputSchema,
+        execute: (input, context) => context === undefined ? execute({ input }) : execute({ input, context }),
+        ...enabledBinding(enabled),
+    }));
+    const behavior = { name: type.name, contextual: type.contextual, tools,
+        ...(type.onClose ? { onClose: closeBinding(type.onClose) } : {}) };
+    return type.multiplicity === 'single'
+        ? { ...behavior, multiplicity: 'single', id: type.id }
+        : { ...behavior, multiplicity: 'multiple', idPrefix: type.idPrefix };
+
+    function closeBinding({ execute, enabled }: NonNullable<OrdinaryFields['onClose']>): Close {
+        return { execute: context => context === undefined ? execute() : execute({ context }), ...enabledBinding(enabled) };
+    }
+}
+
+export function captureViewTypes(viewTypes: unknown): readonly { reference: ViewType; definition: AppViewTypeDefinition }[] {
     if (!Array.isArray(viewTypes) || Object.getPrototypeOf(viewTypes) !== Array.prototype)
         fail('VIEW_TYPE_INVALID', 'App requires a plain viewTypes array', 'viewTypes');
     const descriptors = Object.getOwnPropertyDescriptors(viewTypes);
     const length = Object.getOwnPropertyDescriptor(viewTypes, 'length')?.value;
     if (!Number.isSafeInteger(length) || length < 0 || Reflect.ownKeys(descriptors).length !== length + 1)
         fail('VIEW_TYPE_INVALID', 'Expected only dense viewTypes array elements', 'viewTypes');
-    const types = new Map<string, CapturedViewType>();
-    for (let i = 0; i < length; i++) {
-        const field = descriptors[String(i)];
-        const path = 'viewTypes[' + i + ']';
+    const names = new Set<string>();
+    return Array.from({ length }, (_, index) => {
+        const field = descriptors[String(index)];
+        const path = 'viewTypes[' + index + ']';
         if (!field || !field.enumerable || !('value' in field))
             fail('VIEW_TYPE_INVALID', 'Expected a ViewType data element', path);
-        const type = readViewType(field.value);
-        const { name } = type.descriptor;
-        if (types.has(name)) fail('VIEW_TYPE_DUPLICATE', 'Duplicate ViewType ' + name, path);
-        types.set(name, type);
-    }
-    return types;
+        const type = captureType(field.value);
+        if (names.has(type.name)) fail('VIEW_TYPE_DUPLICATE', 'Duplicate ViewType ' + type.name, path);
+        names.add(type.name);
+        return { reference: field.value as ViewType, definition: producerDefinition(type) };
+    });
 }

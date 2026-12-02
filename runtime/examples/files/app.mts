@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, ftruncateSync, openSync,
   readdirSync, readFileSync, realpathSync, unwatchFile, watchFile, writeSync, type BigIntStats } from 'node:fs';
 import { join } from 'node:path';
-import { createApp, createView, defineViewType, type ToolResult, type ViewHandle } from '@aotui/sdk';
+import { createApp, defineViewType, type ToolResult } from '@aotui/sdk';
 
 type FileVersion = Readonly<{ value: string; version: string }>;
 type FileContext = Readonly<{ name: string; version: string; writable: boolean }>;
@@ -68,15 +68,14 @@ export default createApp({
         edit: {
           description: 'Write text to the receiving page. Select the text Ref shown on that page for expected.',
           inputSchema: { type: 'object', properties: { text, expected: text }, required: ['text', 'expected'] },
-          enabled: ({ writable }) => writable,
+          enabled: ({ context }) => context.writable,
           execute: ({ input, context }) => edit(context, input),
         },
       },
     });
 
     app.defineViewTypes([Directory, File]);
-    const directory = createView(Directory);
-    type OpenFile = FileVersion & { readonly writable: boolean; readonly view: ViewHandle<typeof File> };
+    type OpenFile = FileVersion & { readonly writable: boolean };
     let files = new Map<string, OpenFile>();
 
     function directoryFiles() {
@@ -101,15 +100,15 @@ export default createApp({
     }
 
     function frames(open: ReadonlyMap<string, OpenFile>) {
-      return [directory.frame({
+      return [Directory.frame({
         body: 'Files: ' + (directoryFiles().sort().map(name => JSON.stringify(name)).join(', ') || 'none') +
           '\n\nOpen: ' + ([...open.keys()].join(', ') || 'none'),
       }), ...Array.from(open, ([name, entry]) => {
         if (testTrace && existsSync(fault)) throw faultError;
-        return entry.view.frame(({ ref }) => {
+        return File.frame(({ ref }) => {
           const current = ref('text', entry.value, { scope: 'public', schema: text });
           return {
-            name, body: '# ' + name + '\n\n' + entry.value + '\n\n' + current.link('Current text'),
+            key: name, name, body: '# ' + name + '\n\n' + entry.value + '\n\n' + current.link('Current text'),
             context: { name, version: entry.version, writable: entry.writable },
           };
         });
@@ -147,7 +146,7 @@ export default createApp({
         files.set(name, { ...existing, ...content });
         return publishChange();
       }
-      const next = new Map(files).set(name, { ...content, writable: true, view: createView(File) });
+      const next = new Map(files).set(name, { ...content, writable: true });
       const result = app.publish(() => frames(next));
       if (!result.ok) return rejectedPageChange(result.issue);
       files = next;

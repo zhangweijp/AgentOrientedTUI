@@ -66,7 +66,7 @@ try {
             assert.ok(view.body.includes('control:' + control));
             const runtimePackage = pathToFileURL(path.join(modules, '@aotui/runtime/package.json'));
             const manifest = JSON.parse(await fs.readFile(runtimePackage, 'utf8'));
-            const { projectDesktop } = await import(new URL(manifest.exports['./adapters'].import, runtimePackage));
+            const { adoptPresentation, projectDesktop } = await import(new URL(manifest.exports['./adapters'].import, runtimePackage));
             const { appId, instanceId } = observation;
             const presentation = projectDesktop({ turn, apps: [{ appId, instanceId }],
                 catalog: app.desktop.listApps().map(app => ({ app })), capabilities: [] });
@@ -76,7 +76,7 @@ try {
             assert.equal(displayed.content.includes(control), false);
             assert.ok(view.body.includes('control:' + control), 'The original observation still contains the control character');
             assert.equal(await fs.readFile(file, 'utf8'), original);
-            const adopted = turn.adopt(presentation.selection);
+            const adopted = adoptPresentation(app.desktop, turn, presentation);
             assert.equal(adopted.status, 'adopted', JSON.stringify(adopted));
             assert.deepEqual(adopted.cleanupIssues, []);
             const edit = await invoke(app, 'edit_file', { oldString: 'literal:' + literal, newString: 'edited:' + literal },

@@ -1,11 +1,11 @@
 {
   "hello": {
     "protocol": "aotui-app",
-    "major": 4
+    "major": 5
   },
   "unknownOptional": "example.future-feature",
   "unknownRequired": "example.mandatory-feature",
-  "incompatibleMajor": 3,
+  "incompatibleMajor": 4,
   "text": "Read <文件> & review 🙂\r\nEOF",
   "xmlText": "Read &lt;文件&gt; &amp; review 🙂&#13;\nEOF",
   "viewTypes": [

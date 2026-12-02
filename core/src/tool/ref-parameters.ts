@@ -2,7 +2,7 @@ import { utf8Size } from '../snapshot/json.js';
 import { isInstanceName, isRefId } from '../snapshot/types.js';
 import { MAX_REF_ADDRESS_BYTES, MAX_REF_PATH_SEGMENTS, type RefAddress } from './ref-path.js';
 
-const addressRoot = /^\$ref\.([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\.([A-Za-z_][A-Za-z0-9_]*)/;
+const addressRoot = /^([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\.([A-Za-z_][A-Za-z0-9_]*)/;
 const loneSurrogate = /[\uD800-\uDFFF]/u;
 
 export function parseRefAddress(address: string): RefAddress | undefined {

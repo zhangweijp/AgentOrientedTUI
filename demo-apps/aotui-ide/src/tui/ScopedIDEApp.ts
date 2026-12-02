@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { createView, type AppAuthorContext, type ViewHandle } from '@aotui/sdk';
+import type { AppAuthorContext } from '@aotui/sdk';
 import { fileViewName, IDESession, loadedFileTarget, type IDEFile, type IDEProjectionState } from '../core/ide-session.js';
 import { IDEError } from '../core/ide-errors.js';
 import { RootType, defineIDEToolViews } from './ide-tool-contracts.js';
@@ -89,10 +89,7 @@ Shows matches for the latest successful search. Use Workspace's multi_open_file 
 export function initializeIDE(app: AppAuthorContext): void {
     app.signal.throwIfAborted();
     const config = app.launchConfig ?? {};
-    const owner = new IDESession(resolveIDEOptions(app), render, key => {
-        const view = fileViews.get(key);
-        return view && app.readViewId(view);
-    });
+    const owner = new IDESession(resolveIDEOptions(app), render, key => app.readViewId(FileDetailType, key));
     const stop = () => owner.stop();
     app.registerLifecycle({ close() {
         app.signal.removeEventListener('abort', stop);
@@ -107,11 +104,6 @@ export function initializeIDE(app: AppAuthorContext): void {
     const { WorkspaceType, FileDetailType, SearchResultType, WorkspaceCreateType } =
         defineIDEToolViews(owner, config.enableDiagnosticsRead !== false);
     app.defineViewTypes([RootType, WorkspaceType, FileDetailType, SearchResultType, WorkspaceCreateType]);
-    const root = createView(RootType);
-    const workspace = createView(WorkspaceType);
-    let fileViews = new Map<string, ViewHandle<typeof FileDetailType>>();
-    let rootViews = new Map<string, ViewHandle<typeof WorkspaceCreateType>>();
-    let search: { incarnation: number; view: ViewHandle<typeof SearchResultType> } | undefined;
 
     function render(next?: Partial<IDEProjectionState>): void {
         const state: IDEProjectionState = {
@@ -119,20 +111,10 @@ export function initializeIDE(app: AppAuthorContext): void {
             unavailableRoots: owner.unavailableRoots, warnings: owner.warnings, ...next,
         };
         const ready = owner.live && owner.ready;
-        const byKey = new Map([...state.files.values()].map(file => [file.key, file]));
-        const nextFiles = new Map([...byKey.keys()].map(key => [key, fileViews.get(key) ?? createView(FileDetailType, { idPrefix: 'fd' })]));
-        const nextRoots = new Map<string, ViewHandle<typeof WorkspaceCreateType>>();
-        if (config.enableWorkspaceCreate === true && ready) {
-            for (const { path: folder, identity } of state.roots) {
-                const key = folder + ':' + identity;
-                nextRoots.set(key, rootViews.get(key) ?? createView(WorkspaceCreateType, { idPrefix: 'create' }));
-            }
-        }
-        const nextSearch = state.search && (search?.incarnation === state.search.incarnation ? search : {
-            incarnation: state.search.incarnation, view: createView(SearchResultType),
-        });
+        const search = state.search;
+        const workspaceRoots = config.enableWorkspaceCreate === true && ready ? state.roots : [];
         const result = app.publish(() => [
-            root.frame({ name: 'IDE', body: [
+            RootType.frame({ name: 'IDE', body: [
                 rootBody,
                 ...(config.enableWorkspaceCreate === true ? [
                     '### WorkspaceCreate',
@@ -142,7 +124,7 @@ export function initializeIDE(app: AppAuthorContext): void {
                 ...(!owner.ready ? [owner.error ? 'Initialization failed: ' + owner.error : 'Restoring the IDE session…'] : []),
                 ...state.warnings.map(warning => '- ' + warning),
             ].join('\n\n') }),
-            workspace.frame({
+            WorkspaceType.frame({
                 name: 'Workspace', body: workspaceBody(state, owner.lastBatch),
                 context: {
                     ready, hasRoots: state.roots.length > 0,
@@ -150,31 +132,25 @@ export function initializeIDE(app: AppAuthorContext): void {
                     files: [...state.files.values()].map(loadedFileTarget),
                 },
             }),
-            ...Array.from(nextFiles, ([key, view]) => {
-                const file = byKey.get(key)!;
-                return view.frame({ body: fileBody(file), name: fileViewName(file.observed.path),
-                    context: { ready, file: loadedFileTarget(file) } });
-            }),
-            ...(nextSearch && state.search ? [nextSearch.view.frame({ name: 'Search Results',
-                body: ['## Search: ' + state.search.query, state.search.paths.length + ' matching files. This result is complete for its accepted search profile.',
-                    state.search.paths.map(file => '- ' + file).join('\n')].join('\n\n'),
-                context: { incarnation: state.search.incarnation },
+            ...Array.from(state.files.values(), file => FileDetailType.frame({
+                key: file.key, body: fileBody(file), name: fileViewName(file.observed.path),
+                context: { ready, file: loadedFileTarget(file) },
+            })),
+            ...(search ? [SearchResultType.frame({ key: String(search.incarnation), name: 'Search Results',
+                body: ['## Search: ' + search.query, search.paths.length + ' matching files. This result is complete for its accepted search profile.',
+                    search.paths.map(file => '- ' + file).join('\n')].join('\n\n'),
+                context: { incarnation: search.incarnation },
             })] : []),
-            ...state.roots.flatMap(({path: folder, identity}) => {
-                const view = nextRoots.get(folder + ':' + identity);
-                return view ? [view.frame({ name: 'Workspace: ' + folder,
-                    body: '## Workspace: ' + folder + '\n\nUse this page’s XML view_id with create_file_if_absent. The application checks that it is still open and authorized.',
-                    context: { path: folder, identity },
-                })] : [];
-            }),
+            ...workspaceRoots.map(({ path: folder, identity }) => WorkspaceCreateType.frame({
+                key: JSON.stringify([folder, identity]), name: 'Workspace: ' + folder,
+                body: '## Workspace: ' + folder + '\n\nUse this page’s XML view_id with create_file_if_absent. The application checks that it is still open and authorized.',
+                context: { path: folder, identity },
+            })),
         ]);
         if (!result.ok) {
             const { code, message, path } = result.issue;
             throw new IDEError(code, 'none', { projectionIssue: { code, message, ...(path === undefined ? {} : { path }) } });
         }
-        fileViews = nextFiles;
-        rootViews = nextRoots;
-        search = nextSearch ?? undefined;
     }
 
     render();

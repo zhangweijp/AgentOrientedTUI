@@ -179,9 +179,8 @@ describe('Receiver acceptance failure is explicit and preserves held data', () =
         const producer = new SemanticProjectionCoordinator({ identity: () => identity });
         const registry = createViewOwnedTools(identity.appId, identity.instanceId);
         registry.defineViewTypes([{ name: 'Detail', multiplicity: 'single', id: 'v', contextual: false, tools: [] }]);
-        const owner = {};
         const commit = (value: string) => commitAppFrame(producer, registry, () => ({
-            views: [{ owner, type: 'Detail', body: value,
+            views: [{ type: 'Detail', body: value,
                 refs: [{ id: 'r', scope: 'protected', valueSchema: { type: 'object' }, value: { value } }] }],
         }));
         try {
