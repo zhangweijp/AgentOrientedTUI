@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import type { AppInteractionPolicy } from '@aotui/core/host';
-import { createRuntime } from '../../facades/facades.js';
+import { createRuntime } from '../../index.js';
 import type { AppExecutionBackend } from '../../spi/runtime/execution-backend.js';
 
 const policy: AppInteractionPolicy = {

@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import type { AppObservation, Invocation } from '@aotui/core';
 import { inspectObservation, observeOne } from '../e2e-test/__tests__/hosted-node-fixture.js';
-import { createRuntime } from '../facades/facades.js';
+import { createRuntime } from '../index.js';
 import type { CloseHandle } from '../spi/runtime/close.interface.js';
 import type { IDesktop, RunningApp } from '../spi/runtime/kernel.interface.js';
 import type {

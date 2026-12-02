@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readAppManifest } from './manifest.js';
-import { createRuntime } from '../../facades/facades.js';
+import { createRuntime } from '../../index.js';
 
 let directory: string;
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'aotui-manifest-')); });

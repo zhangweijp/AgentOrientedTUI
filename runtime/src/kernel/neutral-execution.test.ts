@@ -1,6 +1,6 @@
 import { inspectObservation, observeOne, selection } from '../e2e-test/__tests__/hosted-node-fixture.js';
 import { afterEach, expect, it, vi } from 'vitest';
-import { createRuntime } from '../facades/facades.js';
+import { createRuntime } from '../index.js';
 import type {
     AppExecutionBackend, AppExecutionEvent, AppExecutionLaunch, AppExecutionProjection, AppExecutionRequest, ExecutionReply,
 } from '../spi/runtime/execution-backend.js';

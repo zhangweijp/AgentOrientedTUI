@@ -2,7 +2,7 @@ import type { MessagePort } from 'node:worker_threads';
 import { copyJson, isInstanceName, isViewTypeName } from '@aotui/core';
 import { exact, WORKER_MESSAGE_LIMITS, invocationObject, text } from '../../adapters/worker-message-capture.js';
 import type { AppExecutionLaunch, AppExecutionRequest, ExecutionReply, ExecutionUpdate } from '../runtime/execution-backend.js';
-import { WORKER_PROTOCOL } from './types.js';
+export const WORKER_PROTOCOL = 'app-worker/v15' as const;
 
 type WorkerIdentity = Pick<AppExecutionLaunch, 'appId' | 'instanceId'>;
 

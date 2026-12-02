@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { Desktop } from './desktop.js';
-import { createRuntime } from '../../facades/facades.js';
+import { createRuntime } from '../../index.js';
 import { createDesktopId } from '../../spi/core/id-factory.js';
 import { SignalBus } from './signal-bus.js';
 import { DesktopLogger } from './desktop-logger.js';

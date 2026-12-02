@@ -4,7 +4,7 @@ import { externalAppProtocol } from '../adapters/external-app-protocol.js';
 import { type TransportEvent } from '../adapters/execution-transport.js';
 import { WORKER_MESSAGE_LIMITS, invocationObject, text } from '../adapters/worker-message-capture.js';
 import { createAppId } from '../spi/core/id-factory.js';
-import { captureWorkerRequest, WORKER_PROTOCOL, type MainToWorkerMessage, type WorkerToMainMessage } from '../spi/worker-protocol/index.js';
+import { captureWorkerRequest, WORKER_PROTOCOL, type MainToWorkerMessage, type WorkerToMainMessage } from '../spi/worker-protocol/messages.js';
 
 const boot: unknown = workerData;
 if (!boot || typeof boot !== 'object' || !('port' in boot) || !(boot.port instanceof MessagePort) ||

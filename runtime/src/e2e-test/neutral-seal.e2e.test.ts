@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, it, vi } from 'vitest';
 import { inspectObservation, observeOne } from './__tests__/hosted-node-fixture.js';
-import { createRuntime } from '../facades/facades.js';
+import { createRuntime } from '../index.js';
 import type { AppExecutionBackend, AppExecutionProjection, ExecutionViewType } from '../spi/runtime/execution-backend.js';
 
 const raw = fileURLToPath(new URL('./fixtures/neutral-raw.py', import.meta.url));

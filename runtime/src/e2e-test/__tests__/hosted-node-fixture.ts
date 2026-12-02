@@ -11,7 +11,7 @@ export { authorSdk } from '../../engine/app/__tests__/execution-host-fixture.js'
 export async function hostedNodeFixture() {
     const worker = await executionHostFixture();
     try {
-        const entry = join(dirname(worker.workerFile), '../facades/facades.js');
+        const entry = join(dirname(worker.workerFile), '../adapters/test-runtime.js');
         await build({
             entryPoints: [fileURLToPath(new URL('../../index.ts', import.meta.url))], outfile: entry,
             bundle: true, platform: 'node', format: 'esm', packages: 'external',

@@ -409,9 +409,6 @@ async function dispatch(method: string, params: RecordValue): Promise<unknown> {
             const { turnId: _turnId, timeoutMs: _timeout, ...invocation } = params;
             const current = currentTurn(params);
             if (!current) return { status: 'rejected', admitted: false, issue: inactiveTurn };
-            if (Object.hasOwn(invocation, 'input')) return { status: 'rejected', admitted: false, issue: {
-                code: 'INVOCATION_INVALID', message: 'Use args and optional refSlots for a Host Tool invocation.', path: '$.input',
-            } };
             return current.invoke(invocation as Invocation, waitOptions(params));
         }
         case 'readPublicRefs': {

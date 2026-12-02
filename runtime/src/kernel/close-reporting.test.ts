@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { createRuntime } from '../facades/facades.js';
+import { createRuntime } from '../index.js';
 import { DesktopLogger } from '../engine/core/desktop-logger.js';
 import { createDesktopId } from '../spi/core/id-factory.js';
 
