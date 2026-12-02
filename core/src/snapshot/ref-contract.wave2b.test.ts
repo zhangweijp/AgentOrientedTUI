@@ -9,8 +9,6 @@ import { compileToolParameters } from '../tool/tool-parameters.js';
 const fixtureJsonSchema = { anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'null' }, { type: 'object' }, { type: 'array', items: {} }] };
 
 
-// Evidence of CURRENT Core/DOM-adapter behavior, not a proposed Ref executor.
-// Identities and declarations below are fixtures, not mounts performed by SDK.
 const appId = 'wave2b';
 const instanceId = 'wave2b-run';
 const mountA = 'm:1';
@@ -30,11 +28,11 @@ function draft(sourceEpoch = 1, valueA: JsonValue = { value: 'A' }, a = mountA):
         refs: {
             [refKey('fd_' + a.slice(2), a, 'file')]: { valueSchema: fixtureJsonSchema, scope: 'protected',
                 id: 'file', ownerViewId: 'fd_' + a.slice(2), ownerViewInstanceId: a, refType: 'File',
-                target: { kind: 'snapshot-value', payload: valueA },
+                value: valueA,
             },
             [refKey('fd_2', mountB, 'file')]: { valueSchema: { type: 'object' }, scope: 'protected',
                 id: 'file', ownerViewId: 'fd_2', ownerViewInstanceId: mountB, refType: 'File',
-                target: { kind: 'snapshot-value', payload: { value: 'B' } },
+                value: { value: 'B' },
             },
         },
         tools: { [toolId]: { multiplicity: 'multiple',
@@ -57,8 +55,8 @@ const keyB = refKey('fd_2', mountB, 'file');
 describe('Stored Ref ownership and frozen data', () => {
     it('stores two same-named Refs under their exact openings', () => {
         const source = publish(start());
-        expect(source.refs[keyA].target.payload).toEqual({ value: 'A' });
-        expect(source.refs[keyB].target.payload).toEqual({ value: 'B' });
+        expect(source.refs[keyA].value).toEqual({ value: 'A' });
+        expect(source.refs[keyB].value).toEqual({ value: 'B' });
         expect(Object.hasOwn(source.refs, refKey('fd_1', mountB, 'file'))).toBe(false);
     });
 
@@ -72,11 +70,11 @@ describe('Stored Ref ownership and frozen data', () => {
         expect(fresh.views).toEqual(old.views);
         expect(fresh.tools).toEqual(old.tools);
         const historical = held.hold.snapshot.refs[keyA];
-        expect(historical.target.payload).toEqual({ nested: { value: 'A' } });
-        const payload = historical.target.payload as { nested: { value: string } };
+        expect(historical.value).toEqual({ nested: { value: 'A' } });
+        const payload = historical.value as { nested: { value: string } };
         expect(Object.isFrozen(payload.nested)).toBe(true);
         expect(() => { payload.nested.value = 'mutation'; }).toThrow(TypeError);
-        expect(fresh.refs[keyA].target.payload).toEqual({ nested: { value: 'B' } });
+        expect(fresh.refs[keyA].value).toEqual({ nested: { value: 'B' } });
         expect(core.store.getById(old.id)).toMatchObject({ status: 'found', snapshot: { tools: { [toolId]: { id: toolId } } } });
         held.hold.release(); expect(core.store.inspect().activeHolds).toBe(0);
     });
@@ -85,7 +83,7 @@ describe('Stored Ref ownership and frozen data', () => {
         const core = start(); const old = publish(core);
         const held = core.store.acquire(old.id); if (held.status !== 'acquired') throw Error('holder');
         const fresh = publish(core, draft(2, { value: 'replacement' }, 'm:3'));
-        expect(held.hold.snapshot.refs[keyA].target.payload).toEqual({ value: 'A' });
+        expect(held.hold.snapshot.refs[keyA].value).toEqual({ value: 'A' });
         expect(Object.hasOwn(fresh.refs, keyA)).toBe(false);
         expect(Object.hasOwn(old.refs, refKey('fd_1', 'm:3', 'file'))).toBe(false);
         expect(fresh.views.find(view => view.id === 'fd_2')?.toolIds).toEqual(old.views.find(view => view.id === 'fd_2')?.toolIds);
@@ -99,7 +97,7 @@ describe('Stored Ref ownership and frozen data', () => {
         const core = start(); const input = draft();
         const source = publish(core, { ...input, refs: { [refKey('fd_2', mountB, 'file')]: input.refs[refKey('fd_2', mountB, 'file')] } });
         expect(Object.hasOwn(source.refs, keyA)).toBe(false);
-        expect(source.refs[keyB].target.payload).toEqual({ value: 'B' });
+        expect(source.refs[keyB].value).toEqual({ value: 'B' });
         expect(Object.hasOwn(source.refs, refKey('fd_1', mountA, '[File B](file)'))).toBe(false);
     });
 
@@ -121,21 +119,23 @@ describe('Stored Ref ownership and frozen data', () => {
             ...input.refs,
             [refKey('fd_1', mountA, 'file')]: {
                 ...input.refs[refKey('fd_1', mountA, 'file')], refType: 'Todo',
-                target: { kind: 'snapshot-value', payload: { id: 'no-resource-is-opened', version: 'v1' } },
+                value: { id: 'no-resource-is-opened', version: 'v1' },
             },
         } });
         expect(source.refs[keyA]).toMatchObject({
             refType: 'Todo',
-            target: { kind: 'snapshot-value', payload: { id: 'no-resource-is-opened', version: 'v1' } },
+            value: { id: 'no-resource-is-opened', version: 'v1' },
         });
     });
 
-    it('rejects a malformed owner, unknown target category and unknown descriptor fields', () => {
+    it('requires the owning opening and an explicit JSON value on each descriptor', () => {
         const input = draft(); const key = refKey('fd_1', mountA, 'file');
+        const { value, ...descriptor } = input.refs[key];
         for (const ref of [
             { ...input.refs[key], ownerViewInstanceId: mountB },
-            { ...input.refs[key], target: { kind: 'resource', payload: {} } },
-            { ...input.refs[key], target: { kind: 'entity', entityType: 'File', entityId: 'old' } },
+            descriptor,
+            { ...descriptor, target: { kind: 'snapshot-value', payload: value } },
+            { ...input.refs[key], target: value },
             { ...input.refs[key], extraAuthority: true },
         ]) expect(validatePreparedSnapshot({ ...input, refs: { ...input.refs, [key]: ref } })).toMatchObject({
             ok: false, issue: { code: 'SNAPSHOT_INVALID' },
@@ -145,11 +145,18 @@ describe('Stored Ref ownership and frozen data', () => {
         } })).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_INVALID' } });
     });
 
+    it('preserves null and object keys in ordinary Ref data', () => {
+        const businessRecord = { target: { kind: 'snapshot-value', payload: null }, value: '$ref.x' };
+        const stored = publish(start(), draft(1, businessRecord));
+        expect(stored.refs[keyA].value).toEqual(businessRecord);
+        expect(publish(start(), draft(1, null)).refs[keyA].value).toBeNull();
+    });
+
     it('stopping an App removes its current Snapshot while pinned Ref data is retained', () => {
         const core = start(); const source = publish(core);
         const held = core.store.acquire(source.id); if (held.status !== 'acquired') throw Error('holder');
         core.lifecycle.stop();
-        expect(held.hold.snapshot.refs[keyA].target.payload).toEqual({ value: 'A' });
+        expect(held.hold.snapshot.refs[keyA].value).toEqual({ value: 'A' });
         expect(core.store.readLatest(appId)).toMatchObject({ status: 'stopped' });
         held.hold.release(); expect(core.store.inspect().activeHolds).toBe(0);
     });
@@ -159,7 +166,7 @@ describe('Wave 2B: current JSON budgets at prospective expansion boundaries (no 
     it('a Snapshot-legal payload can exceed the existing Tool args byte budget', () => {
         const core = start(); const value = { text: 'x'.repeat(140 * 1024) };
         const source = publish(core, draft(1, value));
-        expect(source.refs[keyA].target.payload).toEqual(value);
+        expect(source.refs[keyA].value).toEqual(value);
         expect(() => copyJson({ file: value }, argsLimits)).toThrow('byte budget');
     });
 

@@ -81,7 +81,7 @@ export function bindAuthor({
       for (const { viewId, value, ...ref } of frame.refs) {
         const opening = openings.get(viewId);
         refs[JSON.stringify([viewId, opening, ref.id])] = { ...ref, ownerViewId: viewId,
-          ownerViewInstanceId: opening, target: { kind: 'snapshot-value', payload: value } };
+          ownerViewInstanceId: opening, value };
       }
       return { frame, draft: { ...identity, sourceEpoch: frame.sourceEpoch, views, tools, refs,
         ...(Object.keys(viewContexts).length === 0 ? {} : { viewContexts }) } };

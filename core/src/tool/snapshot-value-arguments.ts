@@ -86,7 +86,7 @@ export function prepareViewTypeParameters(
         const refType = !path.length ? ref.refType : isArrayElementPath(path) ? ref.itemType : undefined;
         if (expectedType !== undefined && refType !== expectedType)
             fail('REF_TYPE_MISMATCH', 'Choose a published Ref of type ' + expectedType + '.', slot);
-        const selected = readRefPath(ref.target.payload, path);
+        const selected = readRefPath(ref.value, path);
         if (!selected.found) fail('REF_TARGET_UNSUPPORTED', 'Ref path segment ' + (selected.segment + 1) + ' ' + selected.reason + '.', slot);
         remainingExpansion -= REF_SOURCE_ESTIMATE_BYTES;
         remainingExpansion -= measureJson(selected.value, { ...EXECUTION_ALLOCATION_LIMITS, maxApproxBytes: remainingExpansion });

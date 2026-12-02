@@ -1,7 +1,7 @@
 import type { Issue } from '../errors.js';
 import type { AppID } from '../app/identity.js';
 
-export const SNAPSHOT_SCHEMA_VERSION = 10 as const;
+export const SNAPSHOT_SCHEMA_VERSION = 11 as const;
 
 type DeclaredTool = Readonly<{ name: string; description: string; inputSchema: JsonValue }>;
 export type MinimalViewType =
@@ -42,8 +42,6 @@ export type JsonValue =
 
 export type JsonObject = Readonly<Record<string, JsonValue>>;
 
-export type RefTarget = Readonly<{ kind: 'snapshot-value'; payload: JsonValue }>;
-
 /**
  * Semantic snapshots present the currently active ViewType capabilities alongside
  * data References owned by real View instances. Each View carries only the
@@ -68,7 +66,7 @@ export interface StoredRef {
     readonly itemType?: string;
     readonly scope: RefScope;
     readonly valueSchema: JsonObject;
-    readonly target: RefTarget;
+    readonly value: JsonValue;
 }
 export interface ToolDescriptor {
     readonly id: string;

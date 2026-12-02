@@ -49,11 +49,11 @@ function exact(value: Plain, fields: readonly string[], path: string, optional: 
         if (!fields.includes(field) && !optional.includes(field)) fail(path + '.' + field, 'Unknown Snapshot field');
     }
 }
-export function monotonicId(value: string, prefix: 'm:', path: string): number {
+function openingNumber(value: string, path: string): number {
     const suffix = value.slice(2);
     const n = Number(suffix);
-    if (!value.startsWith(prefix) || !Number.isSafeInteger(n) || n <= 0 || String(n) !== suffix)
-        fail(path, 'Expected a monotonic ' + prefix + ' positive integer');
+    if (!value.startsWith('m:') || !Number.isSafeInteger(n) || n <= 0 || String(n) !== suffix)
+        fail(path, 'Expected a monotonic m: positive integer');
     return n;
 }
 export function captureSnapshotDraftEnvelope(input: unknown): SnapshotDraftEnvelope | undefined {
@@ -190,7 +190,7 @@ export function validateCapturedSnapshot(
             const id = str(view.id, path + '.id');
             if (!isInstanceName(id)) fail(path + '.id', 'Invalid View ID');
             const instanceId = str(view.viewInstanceId, path + '.viewInstanceId');
-            const mount = monotonicId(instanceId, 'm:', path + '.viewInstanceId');
+            const mount = openingNumber(instanceId, path + '.viewInstanceId');
             const type = str(view.type, path + '.type');
             if (!isViewTypeName(type)) fail(path + '.type', 'Invalid ViewType name');
             const declaration = declaredTypes?.get(type);
@@ -231,7 +231,7 @@ export function validateCapturedSnapshot(
         for (const [key, value] of refEntries) {
             const path = '$.refs[' + JSON.stringify(key) + ']';
             const ref = obj(value, path);
-            exact(ref, ['id', 'ownerViewId', 'ownerViewInstanceId', 'scope', 'target', 'valueSchema'], path, ['refType', 'itemType']);
+            exact(ref, ['id', 'ownerViewId', 'ownerViewInstanceId', 'scope', 'value', 'valueSchema'], path, ['refType', 'itemType']);
             const id = ref.id;
             if (!isRefId(id)) fail(path + '.id', 'Ref ID must match [A-Za-z_][A-Za-z0-9_]*.');
             const owner = str(ref.ownerViewId, path + '.ownerViewId');
@@ -249,12 +249,8 @@ export function validateCapturedSnapshot(
                 fail(path + '.id', 'Ref entry ' + entry + ' in $.refs needs shorter App, View, or Ref IDs to fit a complete address within ' +
                     MAX_REF_ADDRESS_BYTES + ' UTF-8 bytes.');
             }
-            const target = obj(ref.target, path + '.target');
-            if (target.kind !== 'snapshot-value') fail(path + '.target.kind', 'Unknown Ref target kind');
-            exact(target, ['kind', 'payload'], path + '.target');
-            if (Object.hasOwn(ref, 'itemType') && !Array.isArray(target.payload))
+            if (Object.hasOwn(ref, 'itemType') && !Array.isArray(ref.value))
                 fail(path + '.itemType', 'An itemType requires an array value');
-            const payloadPath = path + '.target.payload';
             const schema = obj(ref.valueSchema, path + '.valueSchema');
             if (!previousRef || !sameJson(previousRef.schema, schema)) {
                 const compiled = compileValueSchema(schema);
@@ -264,9 +260,9 @@ export function validateCapturedSnapshot(
                 }
                 previousRef = { schema, validate: compiled.validate };
             }
-            const mismatch = previousRef.validate(target.payload!);
+            const mismatch = previousRef.validate(ref.value);
             if (mismatch) {
-                throw new SnapshotDataError('SNAPSHOT_INVALID', payloadPath + mismatch.path.slice(1), mismatch.message);
+                throw new SnapshotDataError('SNAPSHOT_INVALID', path + '.value' + mismatch.path.slice(1), mismatch.message);
             }
         }
 

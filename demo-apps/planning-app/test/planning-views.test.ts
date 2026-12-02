@@ -44,8 +44,8 @@ describe('Planning View object selection', () => {
         expect(refs.map(item => item.id)).toEqual(['unfinished_plans', 'active_plan']);
 
         expect(text).toContain('[Current plan](active_plan)');
-        expect(refs[0]).toMatchObject({ scope: 'private', itemType: 'Plan', target: { payload: [currentPlan] } });
-        expect(refs[1]).toMatchObject({ scope: 'private', refType: 'Plan', target: { payload: currentPlan } });
+        expect(refs[0]).toMatchObject({ scope: 'private', itemType: 'Plan', value: [currentPlan] });
+        expect(refs[1]).toMatchObject({ scope: 'private', refType: 'Plan', value: currentPlan });
         expect(text).toContain('[Current plan](unfinished_plans[0])');
         expect(text).toContain(currentPlan.description);
         expect(text).not.toContain(currentPlan.id);
@@ -57,9 +57,9 @@ describe('Planning View object selection', () => {
 
         expect(text).toContain('[Current plan](plan_detail_current)');
         expect(text).toContain('[Current phase](current_phase)');
-        expect(refs.find(item => item.id === 'plan_detail_current')).toMatchObject({ scope: 'private', refType: 'Plan', target: { payload: currentPlan } });
-        expect(refs.find(item => item.id === 'current_phase')).toMatchObject({ scope: 'private', refType: 'Phase', target: { payload: phase } });
-        expect(refs.find(item => item.id === 'pending_tasks')).toMatchObject({ scope: 'private', itemType: 'Task', target: { payload: phase.tasks } });
+        expect(refs.find(item => item.id === 'plan_detail_current')).toMatchObject({ scope: 'private', refType: 'Plan', value: currentPlan });
+        expect(refs.find(item => item.id === 'current_phase')).toMatchObject({ scope: 'private', refType: 'Phase', value: phase });
+        expect(refs.find(item => item.id === 'pending_tasks')).toMatchObject({ scope: 'private', itemType: 'Task', value: phase.tasks });
         expect(text).toContain('[Current task](pending_tasks[0])');
         expect(text).not.toContain(currentPlan.id);
         expect(text).not.toContain(phase.id);

@@ -2,7 +2,6 @@ export { commitAppFrame, SemanticProjectionCoordinator } from './projection/coor
 export type { AppFrameRef, AppFrameView, AppProjectionFrame, ProjectionSource } from './projection/coordinator.js';
 export { createViewOwnedTools, ViewToolContractError } from './tool/view-owned-tools.js';
 export type { AppViewTypeDefinition, ViewInstance } from './tool/view-owned-tools.js';
-export { createRefCapture, type RefCapture, type RefValueCheck } from './snapshot/ref-capture.js';
 export { captureSnapshotPrepareIssue } from './snapshot/snapshot-support.js';
 export { captureSnapshotDraftEnvelope, captureViewTypes, validatePreparedSnapshot } from './snapshot/validate-snapshot.js';
 export type {

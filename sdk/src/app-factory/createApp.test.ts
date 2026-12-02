@@ -212,8 +212,8 @@ describe('TypeScript App factory', () => {
             const updated = draftOf(run);
             expect(updated.views.map(view => view.id)).toEqual(['fd_4', 'fd_3']);
             expect(updated.views[1]).toMatchObject({ name: title, viewInstanceId: initial.views[1]!.viewInstanceId });
-            expect(Object.values(initial.refs)[0]?.target.payload).toEqual({ 'file.path': 'src/index.ts' });
-            expect(Object.values(updated.refs)[0]?.target.payload).toEqual(fileData);
+            expect(Object.values(initial.refs)[0]?.value).toEqual({ 'file.path': 'src/index.ts' });
+            expect(Object.values(updated.refs)[0]?.value).toEqual(fileData);
             expect(author.publish(() => [firstFrame()]).ok).toBe(true);
             expect(author.readViewId(Editor, 'second')).toBeUndefined();
             expect(author.publish(() => [firstFrame(), guide.frame(), secondFrame()]).ok).toBe(true);
@@ -288,8 +288,8 @@ describe('TypeScript App factory', () => {
             const draft = draftOf(run);
             expect(draft.views[0]?.body).toBe('[First \\[label\\]&#10;Line](entry)\n[Second](entry)\n[Handwritten](other)');
             expect(Object.values(draft.refs)).toMatchObject([
-                { id: 'entry', scope: 'public', target: { payload: 'selected' } },
-                { id: 'unlinked', scope: 'public', target: { payload: 'known address' } },
+                { id: 'entry', scope: 'public', value: 'selected' },
+                { id: 'unlinked', scope: 'public', value: 'known address' },
             ]);
             expect(render).toHaveBeenCalledOnce();
         } finally { await run.close(); }
@@ -343,7 +343,7 @@ describe('TypeScript App factory', () => {
                 { id: 'File_1', viewInstanceId: before.views[0]!.viewInstanceId, body: '[First](entry)' },
                 { id: 'File_2', viewInstanceId: 'm:2', body: '[Second](entry)' },
             ]);
-            expect(Object.values(after.refs).map(ref => [ref.ownerViewId, ref.id, ref.target.payload])).toEqual([
+            expect(Object.values(after.refs).map(ref => [ref.ownerViewId, ref.id, ref.value])).toEqual([
                 ['File_1', 'entry', 'first'], ['File_2', 'entry', 'second'],
             ]);
         } finally { await run.close(); }
@@ -495,13 +495,13 @@ describe('TypeScript App factory', () => {
             } }));
             const publish = (frame: SDK.ViewFrame) => author.publish(() => [frame]);
             const [previous] = Object.values(draftOf(run).refs);
-            expect(previous).toMatchObject({ valueSchema: { type: 'string' }, target: { payload: 'a' } });
+            expect(previous).toMatchObject({ valueSchema: { type: 'string' }, value: 'a' });
             expect.soft(publish(short)).toMatchObject({
                 ok: false, issue: { code: 'SNAPSHOT_INVALID', path: expect.stringContaining('entry') },
             });
             expect(publish(numeric).ok).toBe(true);
             const [current] = Object.values(draftOf(run).refs);
-            expect(current).toMatchObject({ valueSchema: { type: 'number' }, target: { payload: 42 } });
+            expect(current).toMatchObject({ valueSchema: { type: 'number' }, value: 42 });
             expect(previous!.valueSchema).toEqual({ type: 'string' });
 
         } finally { await run.close(); }
@@ -531,7 +531,7 @@ describe('TypeScript App factory', () => {
             const [previous] = Object.values(draftOf(run).refs);
             expect(previous).toMatchObject({
                 itemType: 'Entry', valueSchema: { type: 'array', items: { type: 'string', minLength: 1 } },
-                target: { payload: ['first'] },
+                value: ['first'],
             });
             expect(publish(stricter)).toMatchObject({
                 ok: false, issue: { code: 'SNAPSHOT_INVALID', path: expect.stringContaining('entries') },
@@ -540,9 +540,9 @@ describe('TypeScript App factory', () => {
             expect(publish(stricter).ok).toBe(true);
             expect(Object.values(draftOf(run).refs)[0]).toMatchObject({
                 itemType: 'Entry', valueSchema: { type: 'array', items: { type: 'string', minLength: 10 } },
-                target: { payload: ['second-published'] },
+                value: ['second-published'],
             });
-            expect(previous!.target.payload).toEqual(['first']);
+            expect(previous!.value).toEqual(['first']);
 
         } finally { await run.close(); }
     });
@@ -598,7 +598,7 @@ describe('TypeScript App factory', () => {
                     expect(run.sample()).toMatchObject({ failure: { issue: failed.issue } });
                     expect(await run.closeView(view.type, { viewId: view.id, viewInstanceId: view.viewInstanceId })).toMatchObject({ status: 'completed' });
                     expect(close).toHaveBeenCalledOnce();
-                    expect(Object.values(old.refs)[0]).toMatchObject({ target: { payload: 'retained' } });
+                    expect(Object.values(old.refs)[0]).toMatchObject({ value: 'retained' });
                     expect(author.publish(() => [initialFrame(), frame('second', 'Healthy')]).ok).toBe(true);
                     const repaired = draftOf(run);
                     expect(repaired.sourceEpoch).toBe(old.sourceEpoch + 1);
@@ -824,9 +824,9 @@ describe('TypeScript App factory', () => {
             const before = draftOf(run);
             const originalDetail = before.views[1]!;
             const [record] = Object.values(before.refs);
-            expect(record).toMatchObject({ scope: 'private', target: { payload: { title: 'Original' } } });
+            expect(record).toMatchObject({ scope: 'private', value: { title: 'Original' } });
             expect(before.viewContexts?.[originalDetail.id]).toEqual({ title: 'Original' });
-            expect(Object.isFrozen(record!.target.payload)).toBe(true);
+            expect(Object.isFrozen(record!.value)).toBe(true);
             expect(Object.isFrozen(refValue)).toBe(false);
 
             const getTitle = vi.fn(() => 'Accessed getter');
@@ -853,8 +853,8 @@ describe('TypeScript App factory', () => {
             expect(exportToolSchema).toHaveBeenCalledOnce();
             expect(enumerateRef).toHaveBeenCalledTimes(3);
             expect(enumerateContext).toHaveBeenCalledTimes(3);
-            expect(Object.values(repaired.refs)[0]?.target.payload).toEqual({ title: 'Mutation from enabled' });
-            expect(record?.target.payload).toEqual({ title: 'Original' });
+            expect(Object.values(repaired.refs)[0]?.value).toEqual({ title: 'Mutation from enabled' });
+            expect(record?.value).toEqual({ title: 'Original' });
         } finally { await run.close(); }
     });
 

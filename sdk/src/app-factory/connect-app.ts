@@ -78,9 +78,9 @@ function frameOf(draft: PreparedAppSnapshotDraft): JsonObject {
             return { ...opening, name, body, tools: toolIds.map(key => draft.tools[key]!.name), canClose,
                 ...(context === undefined ? {} : { context }) };
         }),
-        refs: Object.values(draft.refs).map(({ ownerViewId, id, scope, refType, itemType, valueSchema, target }) => ({
+        refs: Object.values(draft.refs).map(({ ownerViewId, id, scope, refType, itemType, valueSchema, value }) => ({
             viewId: ownerViewId, id, scope, ...(refType === undefined ? {} : { refType }),
-            ...(itemType === undefined ? {} : { itemType }), valueSchema, value: target.payload,
+            ...(itemType === undefined ? {} : { itemType }), valueSchema, value,
         })),
     };
 }

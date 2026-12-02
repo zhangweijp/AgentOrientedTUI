@@ -12,10 +12,10 @@ it('exposes shared validation, producer operations and trusted Host operations o
     expect(Object.keys(producer).sort()).toEqual([
         'APP_PROTOCOL', 'APP_PROTOCOL_MAJOR', 'SemanticProjectionCoordinator',
         'ViewToolContractError', 'captureSnapshotDraftEnvelope', 'captureSnapshotPrepareIssue', 'captureViewTypes', 'commitAppFrame',
-        'createRefCapture', 'createViewOwnedTools', 'readAppFactory', 'validatePreparedSnapshot',
+        'createViewOwnedTools', 'readAppFactory', 'validatePreparedSnapshot',
     ].sort());
     expect(Object.keys(host).sort()).toEqual([
-        'INVOCATION_INPUT_LIMITS', 'captureSnapshotDraftEnvelope', 'captureSnapshotPrepareIssue', 'createAppInteraction',
+        'INVOCATION_INPUT_LIMITS', 'SNAPSHOT_SCHEMA_VERSION', 'captureSnapshotDraftEnvelope', 'captureSnapshotPrepareIssue', 'createAppInteraction',
         'createHostedAppInteraction', 'createSnapshotCore', 'createTurnCoordinator', 'formatRefPath', 'getTurnObservations', 'parseRefAddress',
         'prepareViewTypeParameters', 'refConsumerAllowed', 'refPath', 'scopeAllows',
     ].sort());
@@ -75,7 +75,7 @@ it('dispatches the original committed binding only through its adopted turn, the
         if (app.status !== 'observed') throw Error(app.issue.message);
         const snapshot = app.observation;
         expect(JSON.stringify(snapshot)).not.toContain('private content');
-        expect(snapshot.refs[0]).not.toHaveProperty('target');
+        expect(snapshot.refs[0]).not.toHaveProperty('value');
         const { id } = snapshot.views[0];
         const adopted = turn.adopt({ apps: [{
             appId: snapshot.appId, instanceId: snapshot.instanceId, views: [{ viewId: id, toolIds: [snapshot.tools[0].id] }],

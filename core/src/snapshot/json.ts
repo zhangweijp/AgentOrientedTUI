@@ -76,12 +76,7 @@ export function checkJsonLimits(input: unknown, limits: JsonCopyLimits): boolean
 type WireLimits = JsonCopyLimits & { readonly maxCanonicalBytes: number };
 
 export function copyWireJson(input: unknown, limits: WireLimits): JsonValue {
-    return createWireJsonCopier(limits)(input);
-}
-
-/** Capture several values under one cumulative encoded JSON budget. */
-export function createWireJsonCopier(limits: WireLimits): (input: unknown) => JsonValue {
-    return createJsonWalker(limits, true, false, limits.maxCanonicalBytes);
+    return createJsonWalker(limits, true, false, limits.maxCanonicalBytes)(input);
 }
 
 /** Validate bounded JSON and report whether the checked tree is frozen. */

@@ -94,7 +94,7 @@ export function noInstanceBypass(client: InstanceInteraction, request: Invocatio
 }
 export function describeRef(ref: RefDescriptor) {
   // @ts-expect-error Ordinary snapshot metadata does not expose private data.
-  ref.target;
+  ref.value;
   return ref.valueSchema;
 }
 export function inspectObservation(sample: AppObservation) {

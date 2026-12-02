@@ -252,7 +252,7 @@ export class SemanticProjectionCoordinator {
             if (valueSchema === undefined) throw new SnapshotDataError('SNAPSHOT_INVALID', 'Ref ' + viewId + '.' + id + '.valueSchema', 'Declare a schema for every published Ref.');
             values[key] = Object.freeze({ id, ownerViewId: viewId, ownerViewInstanceId: viewInstanceId,
                 scope, ...(refType === undefined ? {} : { refType }), ...(itemType === undefined ? {} : { itemType }),
-                valueSchema, target: Object.freeze({ kind: 'snapshot-value', payload: value }) });
+                valueSchema, value });
         }
         const definitions: Record<string, ToolDescriptor> = Object.create(null);
         for (const tool of tools) {

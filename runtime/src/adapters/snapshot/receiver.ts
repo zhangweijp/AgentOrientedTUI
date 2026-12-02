@@ -1,14 +1,13 @@
 import { checkJsonLimits, checkWireJson, SnapshotDataError, type AppID, type Issue, type JsonObject, type JsonValue, type ToolDescriptor, type ViewSnapshot } from '@aotui/core';
 import { performance } from 'node:perf_hooks';
-import { captureSnapshotDraftEnvelope, createHostedAppInteraction, createSnapshotCore,
+import { captureSnapshotDraftEnvelope, createHostedAppInteraction, createSnapshotCore, SNAPSHOT_SCHEMA_VERSION,
     type AppInteractionPolicy, type CommitResult, type SnapshotDraftEnvelope } from '@aotui/core/host';
-import { captureViewTypes, type PreparedAppSnapshotDraft } from '@aotui/core/producer';
+import { captureViewTypes } from '@aotui/core/producer';
 import { exact, invocationObject, text, EXECUTION_MESSAGE_LIMITS, WORKER_MESSAGE_LIMITS } from '../worker-message-capture.js';
 import type { ExecutionViewType } from '../../spi/runtime/execution-backend.js';
 
 type HostOptions = Parameters<typeof createHostedAppInteraction>[1];
 type SampleProjection = NonNullable<HostOptions['sampleProjection']>;
-const version: PreparedAppSnapshotDraft['schemaVersion'] = 10;
 const monotonicNow = () => Math.floor(performance.timeOrigin + performance.now());
 
 function invalid(path: string, message: string): never {
@@ -117,7 +116,7 @@ function frameData(raw: unknown, types: ReadonlyMap<string, ExecutionViewType>, 
         if (Object.hasOwn(refs, key)) invalid(path + '.id', 'Duplicate Ref in App frame');
         refs[key] = { id, ownerViewId: viewId, ownerViewInstanceId: owner.viewInstanceId, scope, valueSchema,
             ...(refType === undefined ? {} : { refType }), ...(itemType === undefined ? {} : { itemType }),
-            target: { kind: 'snapshot-value', payload: value } };
+            value };
     }
     return { sourceEpoch, views, refs, tools, ...(Object.keys(viewContexts).length ? { viewContexts } : {}) };
 }
@@ -155,7 +154,7 @@ export class SemanticSnapshotReceiver {
             const types = this.types ?? new Map(first!.map(type => [type.name, type]));
             const data = frameData(frame, types, this.appId);
             const draft = {
-                schemaVersion: version, ...data, appId: this.appId, instanceId: this.instanceId,
+                schemaVersion: SNAPSHOT_SCHEMA_VERSION, ...data, appId: this.appId, instanceId: this.instanceId,
                 capturedAt: this.now(),
             };
             const result = this.core.committer.accept(draft, first);

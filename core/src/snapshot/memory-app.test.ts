@@ -43,7 +43,7 @@ class MemoryTaskApp {
             refs[refKey('task_list', 'm:1', refId)] = { valueSchema: { type: 'object' }, scope: 'protected',
                 id: refId, ownerViewId: 'task_list', ownerViewInstanceId: 'm:1',
                 refType: 'Task',
-                target: { kind: 'snapshot-value', payload: { id: task.id, revision: task.revision } },
+                value: { id: task.id, revision: task.revision },
             };
             labels.push('[' + task.title + '](' + refId + ')');
         }
@@ -77,7 +77,7 @@ describe('M1 isolated in-memory App → Snapshot → Ref → Tool descriptor →
         const held = core.store.acquire(originalId); if (held.status !== 'acquired') throw Error('holder');
         const key = refKey('task_list', 'm:1', 'pending_0');
         const old = held.hold.snapshot.refs[key];
-        const observedTarget = old.target.payload as { id: string; revision: number };
+        const observedTarget = old.value as { id: string; revision: number };
         const toolId = JSON.stringify([app.appId, 'TaskList', 'complete_task']);
         expect(held.hold.snapshot.tools[toolId]).toMatchObject({ id: toolId });
 
@@ -89,7 +89,7 @@ describe('M1 isolated in-memory App → Snapshot → Ref → Tool descriptor →
         expect(final.status).toBe('published');
 
         const stillOld = held.hold.snapshot.refs[key];
-        expect(stillOld).toMatchObject({ target: { kind: 'snapshot-value', payload: { id: 'a', revision: 1 } } });
+        expect(stillOld).toMatchObject({ value: { id: 'a', revision: 1 } });
         const staleAttempt = app.complete(observedTarget.id, observedTarget.revision);
         expect(staleAttempt).toBe('stale');
         expect(core.store.readLatest('tasks').status).toBe('ready');

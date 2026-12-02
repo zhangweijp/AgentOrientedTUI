@@ -11,7 +11,7 @@ function draft(appId = 'a', instanceId = 'i', sourceEpoch = 1, value = 'old') {
     return { schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId, instanceId, sourceEpoch, capturedAt: 0,
         views: [{ toolIds: [], canClose: false, id: 'v', viewInstanceId: 'm:1', type: 'Detail', name: value, body: value }],
         refs: { [refKey('v', 'm:1', 'r')]: { valueSchema: { type: 'object' }, scope: 'protected', id: 'r', ownerViewId: 'v', ownerViewInstanceId: 'm:1', refType: 'Value',
-            target: { kind: 'snapshot-value' as const, payload: { value } } } }, tools: {} };
+            value: { value } } }, tools: {} };
 }
 const declarations = [{ name: 'Detail', multiplicity: 'single', contextual: false, hasClose: true, id: 'v', tools: [] }] as const;
 const declarationBytes = measureJson(declarations, SNAPSHOT_RECEIVE_LIMITS);
@@ -88,7 +88,7 @@ describe('W09-A Snapshot finite retention', () => {
         expect(core.store.getById(old.id)).toMatchObject({ status: 'found', snapshot: old });
         expect(core.store.inspect().currentBytes).toBe(cap);
         expect(core.committer.accept(draft('a', 'i', 1000, 'new'))).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
-        expect(old.refs[refKey('v', 'm:1', 'r')].target.payload).toEqual({ value: 'first-value' });
+        expect(old.refs[refKey('v', 'm:1', 'r')].value).toEqual({ value: 'first-value' });
         const next = draft('a', 'i', 1001, 'new');
         expect(published(core, next).revision).toBe(2);
         expect(core.store.inspect().currentBytes).toBe(size(next, true));
@@ -168,7 +168,7 @@ describe('W09-A Snapshot finite retention', () => {
         const stats = c.store.inspect(); expect(stats.state).toBe('disposed');
         for (const [key, value] of Object.entries(stats)) if (key !== 'state') expect(value).toBe(0);
         expect(Object.isFrozen(stats)).toBe(true); expect(c.store.inspect()).not.toBe(stats); expect(reads).toBe(before);
-        expect(snapshot.refs[refKey('v', 'm:1', 'r')].target).toEqual({ kind: 'snapshot-value', payload: { value: 'old' } });
+        expect(snapshot.refs[refKey('v', 'm:1', 'r')].value).toEqual({ value: 'old' });
     });
 });
 
@@ -200,7 +200,7 @@ describe('Receiver acceptance failure is explicit and preserves held data', () =
             expect(core.store.readLatest('a')).toMatchObject({ status: 'degraded', issue: { code: 'SNAPSHOT_CAPACITY' } });
             expect(core.store.inspect()).toMatchObject({ currentBytes: before.currentBytes, currentSnapshots: 1, activeHolds: 1 });
             expect(core.store.getById(first.id)).toMatchObject({ status: 'found', snapshot: first });
-            expect(hold.hold.snapshot.refs[refKey('v', 'm:1', 'r')].target.payload).toEqual({ value: 'old' });
+            expect(hold.hold.snapshot.refs[refKey('v', 'm:1', 'r')].value).toEqual({ value: 'old' });
             expect(producer.healthy).toBe(true);
 
             hold.hold.release();

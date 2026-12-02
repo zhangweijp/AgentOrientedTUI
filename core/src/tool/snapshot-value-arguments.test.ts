@@ -28,7 +28,7 @@ function fixture() {
         multiplicity: 'single' as const, description: 'Select a value', inputSchema: contract.schema };
     function ref(id: string, payload: JsonValue, valueSchema: JsonObject, extra: Partial<StoredRef> = {}): StoredRef {
         return { id, ownerViewId: 'list', ownerViewInstanceId: 'm:1', refType: 'Contact', scope: 'protected',
-            target: { kind: 'snapshot-value', payload }, valueSchema, ...extra };
+            value: payload, valueSchema, ...extra };
     }
     function publish(sequence: number, value: typeof body) {
         const values = [

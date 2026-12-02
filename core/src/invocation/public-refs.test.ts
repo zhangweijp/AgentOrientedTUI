@@ -14,7 +14,7 @@ function sample(appId: string, entries: readonly { id: string; scope: RefScope; 
             views: [{ id: viewId, viewInstanceId, type: 'File', name: 'File', body: '', toolIds: [], canClose: false }],
             tools: {}, refs: Object.fromEntries(entries.map(entry => [refKey(viewId, viewInstanceId, entry.id), {
                 id: entry.id, ownerViewId: viewId, ownerViewInstanceId: viewInstanceId, scope: entry.scope,
-                valueSchema: entry.schema, target: { kind: 'snapshot-value', payload: entry.value },
+                valueSchema: entry.schema, value: entry.value,
             }])),
         }, [{ name: 'File', multiplicity: 'single', contextual: false, hasClose: true, id: viewId, tools: [] }]);
         if (result.status !== 'published') throw new Error('Expected a Ref fixture publication');
@@ -46,7 +46,7 @@ describe('Ref inspection and batch reads from adopted data', () => {
             { appId: 'files', viewId: 'file', refId: 'public', path: [], value: { optional: 'original' } },
         ] });
         if (all.status !== 'ready') throw Error(all.issue.message);
-        expect(all.refs[0]?.value).toBe(source.snapshot.refs[refKey('file', 'm:1', 'public')]?.target.payload);
+        expect(all.refs[0]?.value).toBe(source.snapshot.refs[refKey('file', 'm:1', 'public')]?.value);
         expect(readTurnPublicRefs(sources, [])).toEqual({ status: 'ready', refs: [] });
         expect(readTurnPublicRefs(sources, ['files.file.public.optional', 'files.file.public["optional"]'])).toEqual({
             status: 'ready', refs: [{ appId: 'files', viewId: 'file', refId: 'public', path: ['optional'], value: 'original' }],

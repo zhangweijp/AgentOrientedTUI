@@ -24,7 +24,7 @@ describe('R01 qualified Ref Snapshot admission', () => {
                 views: [{ toolIds: [], canClose: false, id: 'aa', viewInstanceId: 'm:1', type: 'File', name: 'File',
                     body: 'File' }],
                 refs: { [key]: { id, ownerViewId: 'aa', ownerViewInstanceId: 'm:1', refType: 'string', scope: 'public',
-                    target: { kind: 'snapshot-value', payload: 'value' }, valueSchema: { type: 'string' } } },
+                    value: 'value', valueSchema: { type: 'string' } } },
             }, [{ name: 'File', multiplicity: 'single', contextual: false, hasClose: true, id: 'aa', tools: [] }]);
             expect(result).toMatchObject({ status: 'rejected',
                 issue: { code: 'SNAPSHOT_INVALID', path: '$.refs[' + JSON.stringify(key) + '].id' } });
@@ -62,7 +62,7 @@ describe('complete Ref root addresses at publication', () => {
                 const sample = producer.publishTo(core.committer, bytes === 4095 ? registry.viewTypes() : undefined);
                 if (sample.status !== 'published') throw new Error('Expected a published Ref');
                 expect(parseRefAddress(root)).toEqual({ appId: identity.appId, viewId, refId, path: [] });
-                expect(sample.snapshot.refs[refKey(viewId, 'm:1', refId)]?.target.payload).toEqual(value);
+                expect(sample.snapshot.refs[refKey(viewId, 'm:1', refId)]?.value).toEqual(value);
             }
             expect(parseRefAddress(prefix + refIdAt(4096) + '.name')).toBeUndefined();
 
@@ -92,7 +92,7 @@ describe('complete Ref root addresses at publication', () => {
                 const { value, ...ref } = pageRef(id);
                 return [refKey(viewId, viewInstanceId, id), {
                     ...ref, ownerViewId: viewId, ownerViewInstanceId: viewInstanceId,
-                    target: { kind: 'snapshot-value', payload: value },
+                    value,
                 }];
             }));
             return { ...identity, schemaVersion: SNAPSHOT_SCHEMA_VERSION, sourceEpoch,
@@ -115,7 +115,7 @@ describe('complete Ref root addresses at publication', () => {
                 if (recovered.status !== 'published') throw new Error('Expected a corrected receiver sample');
                 expect(recovered.snapshot.views[0]?.viewInstanceId).toBe('m:2');
                 expect(recovered.snapshot.revision).toBe(initial.snapshot.revision + 1);
-                expect(retained.hold.snapshot.refs[refKey(viewId, 'm:1', refIdAt(4096))].target.payload).toEqual(value);
+                expect(retained.hold.snapshot.refs[refKey(viewId, 'm:1', refIdAt(4096))].value).toEqual(value);
             } finally { retained.hold.release(); }
         } finally { core.lifecycle.dispose(); }
     });

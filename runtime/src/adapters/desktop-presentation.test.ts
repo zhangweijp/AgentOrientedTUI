@@ -83,10 +83,10 @@ function bindApp(initial: FixtureApp) {
             return [JSON.stringify([viewId, owner.viewInstanceId, id]), {
                 id, ownerViewId: viewId, ownerViewInstanceId: owner.viewInstanceId, valueSchema, scope,
                 ...(refType === undefined ? {} : { refType }), ...(itemType === undefined ? {} : { itemType }),
-                target: { kind: 'snapshot-value' as const, payload },
+                value: payload,
             }];
         }));
-        const result = core.committer.accept({ ...identity, schemaVersion: 10, sourceEpoch: ++epoch, capturedAt: epoch,
+        const result = core.committer.accept({ ...identity, schemaVersion: 11, sourceEpoch: ++epoch, capturedAt: epoch,
             views, refs, tools: Object.fromEntries(tools.map(tool => [tool.id, tool])),
             ...(context === undefined ? {} : { viewContexts: Object.fromEntries(views.filter(view => !view.static).map(view => [view.id, context])) }),
         } satisfies PreparedAppSnapshotDraft, epoch === 1 ? types : undefined);
