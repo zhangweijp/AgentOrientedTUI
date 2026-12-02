@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import type { PreparedAppSnapshotDraft } from '@aotui/core/producer';
+import type { PreparedAppSnapshotDraft } from '@aotui/core';
 import { bindAuthor } from '../../tests/fixtures/static-tool-cases.mjs';
 import { createApp, defineViewType, type AppAuthorContext, type PublishResult } from '../index.js';
 

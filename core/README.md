@@ -2,9 +2,9 @@
 
 Core defines how an App commits complete pages and how a Host samples, adopts and invokes them. Its three ES2022 entries serve separate consumers.
 
-- `@aotui/core` provides shared contracts, JSON validation and business Schema compilation.
-- `@aotui/core/producer` provides App factory and lifecycle contracts, ViewType registration, Ref capture and atomic `commitAppFrame`.
-- `@aotui/core/host` provides trusted snapshot storage, execution assembly and `createTurnCoordinator`.
+- `@aotui/core` provides shared App protocol and factory contracts, JSON validation and business Schema compilation.
+- `@aotui/core/producer` provides ViewType registration, synchronous Frame capture and atomic `commitAppFrame`.
+- `@aotui/core/host` validates received ViewType declarations and provides trusted snapshot storage, execution assembly and `createTurnCoordinator`.
 
 Use one `createSnapshotCore` per App instance. The first accepted frame supplies its complete ViewType declarations, including types with no open pages. Pass them to `committer.accept(frame, viewTypes)` or `projection.publishTo(committer, viewTypes)`. A failed first frame can be corrected and resubmitted with the declarations. After acceptance the table is sealed.
 

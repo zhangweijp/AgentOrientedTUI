@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { compileToolParameters, type AppObservation, type JsonObject, type JsonValue, type ViewSnapshot } from '@aotui/core';
 import { createAppInteraction, createSnapshotCore, createTurnCoordinator } from '@aotui/core/host';
-import type { MinimalViewType, PreparedAppSnapshotDraft } from '@aotui/core/producer';
+import type { MinimalViewType, PreparedAppSnapshotDraft } from '@aotui/core';
 import { createAppId } from '../spi/core/id-factory.js';
 import type { AppDiscoveryInfo } from '../spi/runtime/kernel.interface.js';
 import { DESKTOP_TOOL_NAMES, projectDesktop, type ViewPresentation } from './index.js';

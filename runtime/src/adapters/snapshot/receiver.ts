@@ -1,8 +1,7 @@
 import { checkJsonLimits, checkWireJson, SnapshotDataError, type AppID, type Issue, type JsonObject, type JsonValue, type ToolDescriptor, type ViewSnapshot } from '@aotui/core';
 import { performance } from 'node:perf_hooks';
-import { captureSnapshotDraftEnvelope, createHostedAppInteraction, createSnapshotCore, SNAPSHOT_SCHEMA_VERSION,
+import { captureSnapshotDraftEnvelope, captureViewTypes, createHostedAppInteraction, createSnapshotCore, SNAPSHOT_SCHEMA_VERSION,
     type AppInteractionPolicy, type CommitResult, type SnapshotDraftEnvelope } from '@aotui/core/host';
-import { captureViewTypes } from '@aotui/core/producer';
 import { exact, invocationObject, text, EXECUTION_MESSAGE_LIMITS, WORKER_MESSAGE_LIMITS } from '../worker-message-capture.js';
 import type { ExecutionViewType } from '../../spi/runtime/execution-backend.js';
 

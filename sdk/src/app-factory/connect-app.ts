@@ -1,10 +1,10 @@
 import {
-    checkJsonLimits, copyJson, isInstanceName, isToolName, isViewTypeName, SnapshotDataError,
+    APP_PROTOCOL, APP_PROTOCOL_MAJOR, checkJsonLimits, copyJson, isInstanceName, isToolName, isViewTypeName, SnapshotDataError,
     type AppID, type AppLaunchConfig, type DesktopID, type Issue, type JsonObject, type JsonValue,
+    type PreparedAppSnapshotDraft, type TUIAppFactory, type ViewToolInvocationTerminal,
 } from '@aotui/core';
 import {
-    APP_PROTOCOL, APP_PROTOCOL_MAJOR, captureSnapshotPrepareIssue, createViewOwnedTools, SemanticProjectionCoordinator,
-    type PreparedAppSnapshotDraft, type TUIAppFactory, type ViewToolInvocationTerminal,
+    captureSnapshotPrepareIssue, createViewOwnedTools, SemanticProjectionCoordinator,
 } from '@aotui/core/producer';
 import type { AppAuthorContext } from './createApp.js';
 import { SchemaExportError } from '../tools/schema-export.js';

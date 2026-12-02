@@ -3,9 +3,7 @@ export type { AppFrameRef, AppFrameView, AppProjectionFrame, ProjectionSource } 
 export { createViewOwnedTools, ViewToolContractError } from './tool/view-owned-tools.js';
 export type { AppViewTypeDefinition, ViewInstance } from './tool/view-owned-tools.js';
 export { captureSnapshotPrepareIssue } from './snapshot/snapshot-support.js';
-export { captureSnapshotDraftEnvelope, captureViewTypes, validatePreparedSnapshot } from './snapshot/validate-snapshot.js';
+export { validatePreparedSnapshot } from './snapshot/validate-snapshot.js';
 export type {
-    MinimalViewType, PreparedAppSnapshotDraft, SnapshotDraftEnvelope, SnapshotPrepareIssue, ToolRoute, ViewToolReceiver,
+    SnapshotDraftEnvelope, SnapshotPrepareIssue, ToolRoute, ViewToolReceiver,
 } from './snapshot/types.js';
-export type { ViewToolInvocationTerminal } from './tool/invocation-terminal.js';
-export { APP_PROTOCOL, APP_PROTOCOL_MAJOR, readAppFactory, type TUIAppFactory } from './app/app-factory.interface.js';

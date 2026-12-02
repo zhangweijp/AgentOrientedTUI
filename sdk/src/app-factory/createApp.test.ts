@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { runInNewContext } from 'node:vm';
-import type { PreparedAppSnapshotDraft } from '@aotui/core/producer';
+import type { PreparedAppSnapshotDraft } from '@aotui/core';
 import { bindAuthor } from '../../tests/fixtures/static-tool-cases.mjs';
 import * as SDK from '../index.js';
 import { createApp, defineViewType, type AppAuthorContext, type FrameRef, type ViewType } from '../index.js';
@@ -19,7 +19,7 @@ function draftOf(app: ReturnType<typeof bind>) {
 describe('TypeScript App factory', () => {
     it('exports the SDK author API and captures factory metadata without reading accessors', () => {
         expect(Object.keys(SDK).sort()).toEqual([
-            'AOTUIError', 'ViewMultiplicity', 'createApp', 'defineViewType', 'refParam',
+            'AOTUIError', 'createApp', 'defineViewType', 'refParam',
         ]);
         const initialize = vi.fn();
         const readName = vi.fn(() => 'file_app');
@@ -39,10 +39,10 @@ describe('TypeScript App factory', () => {
         expect(initialize).not.toHaveBeenCalled();
     });
 
-    it('rejects outer ViewType registration without evaluating the retired field', () => {
+    it.each(['viewTypes', 'typo'])('rejects unexpected config field %s without evaluating it', field => {
         const read = vi.fn();
-        const legacy = { app_name: 'files', get viewTypes() { return read(); }, initialize() {} };
-        expect(() => createApp(legacy)).toThrow(expect.objectContaining({ code: 'APP_INVALID_EXPORT', path: 'viewTypes' }));
+        const config = { app_name: 'files', get [field]() { return read(); }, initialize() {} };
+        expect(() => createApp(config)).toThrow(expect.objectContaining({ code: 'APP_INVALID_EXPORT', path: field }));
         expect(read).not.toHaveBeenCalled();
     });
 

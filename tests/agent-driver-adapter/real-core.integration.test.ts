@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { JsonObject, Turn } from '@aotui/core';
-import type { MinimalViewType } from '@aotui/core/producer';
+import type { MinimalViewType } from '@aotui/core';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import { AgentDriverV2, type AgentDriverV2Config, type MessageWithTimestamp, type ToolResult } from '@aotui/agent-driver-v2';
 import {

@@ -1,5 +1,4 @@
-import { copyWireJson, isToolResultData, type JsonObject, type JsonValue } from '@aotui/core';
-import type { ViewToolInvocationTerminal } from '@aotui/core/producer';
+import { copyWireJson, isToolResultData, type JsonObject, type JsonValue, type ViewToolInvocationTerminal } from '@aotui/core';
 import type { AppExecutionIssue, ExecutionReply, ExecutionUpdate } from '../spi/runtime/execution-backend.js';
 
 export const MAX_EXECUTION_MESSAGE_BYTES = 16 * 1024 * 1024;

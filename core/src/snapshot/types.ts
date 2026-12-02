@@ -8,8 +8,7 @@ export type MinimalViewType =
     | Readonly<{ name: string; id: string; staticText: string }>
     | Readonly<{ name: string; multiplicity: 'single'; id: string; contextual: boolean; hasClose: boolean; tools: readonly DeclaredTool[] }>
     | Readonly<{ name: string; multiplicity: 'multiple'; contextual: boolean; hasClose: boolean; tools: readonly DeclaredTool[] }>;
-export const ViewMultiplicity = Object.freeze({ Single: 'single', Multiple: 'multiple' } as const);
-export type ViewMultiplicity = typeof ViewMultiplicity[keyof typeof ViewMultiplicity];
+export type ViewMultiplicity = 'single' | 'multiple';
 export type RefScope = 'private' | 'protected' | 'public';
 
 export function isInstanceName(value: unknown): value is string {

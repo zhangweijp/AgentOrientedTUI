@@ -1,6 +1,5 @@
 import { MessagePort, workerData } from 'node:worker_threads';
-import { checkJsonLimits, isInstanceName, type Issue, type JsonObject } from '@aotui/core';
-import { readAppFactory } from '@aotui/core/producer';
+import { checkJsonLimits, isInstanceName, readAppFactory, type Issue, type JsonObject } from '@aotui/core';
 import { externalAppProtocol } from '../adapters/external-app-protocol.js';
 import { type TransportEvent } from '../adapters/execution-transport.js';
 import { WORKER_MESSAGE_LIMITS, invocationObject, text } from '../adapters/worker-message-capture.js';

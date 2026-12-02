@@ -1,5 +1,4 @@
-import { checkJsonLimits, checkWireJson, type JsonObject, type JsonValue } from '@aotui/core';
-import { APP_PROTOCOL, APP_PROTOCOL_MAJOR } from '@aotui/core/producer';
+import { APP_PROTOCOL as protocol, APP_PROTOCOL_MAJOR as major, checkJsonLimits, checkWireJson, type JsonObject, type JsonValue } from '@aotui/core';
 import {
     captureExecutionUpdate, exact, EXECUTION_MESSAGE_LIMITS, invocationObject, readExecutionReply, text, WORKER_MESSAGE_LIMITS,
 } from './worker-message-capture.js';
@@ -7,8 +6,6 @@ import type { TransportEvents } from './execution-transport.js';
 import { runtimeProtocolError } from './initialization-error.js';
 import type { AppExecutionLaunch, AppExecutionRequest } from '../spi/runtime/execution-backend.js';
 
-const protocol = APP_PROTOCOL;
-const major = APP_PROTOCOL_MAJOR;
 const supported = ['attention'] as const;
 const names = (value: JsonValue | undefined): value is readonly string[] =>
     Array.isArray(value) && value.every(text) && new Set(value).size === value.length;

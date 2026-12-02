@@ -5,17 +5,17 @@ import * as host from './host.js';
 
 it('exposes shared validation, producer operations and trusted Host operations on their declared entries', () => {
     expect(Object.keys(core).sort()).toEqual([
-        'AOTUIError', 'SnapshotDataError', 'ViewMultiplicity', 'canonicalJson', 'captureAppMetadata',
+        'AOTUIError', 'APP_PROTOCOL', 'APP_PROTOCOL_MAJOR', 'SnapshotDataError', 'readAppFactory', 'canonicalJson', 'captureAppMetadata',
         'checkJsonLimits', 'checkWireJson', 'compileToolParameters', 'compileValueSchema', 'copyJson', 'copyWireJson',
         'isInstanceName', 'isRefId', 'isToolName', 'isToolResultData', 'isViewTypeName', 'utf8Size',
     ].sort());
     expect(Object.keys(producer).sort()).toEqual([
-        'APP_PROTOCOL', 'APP_PROTOCOL_MAJOR', 'SemanticProjectionCoordinator',
-        'ViewToolContractError', 'captureSnapshotDraftEnvelope', 'captureSnapshotPrepareIssue', 'captureViewTypes', 'commitAppFrame',
-        'createViewOwnedTools', 'readAppFactory', 'validatePreparedSnapshot',
+        'SemanticProjectionCoordinator',
+        'ViewToolContractError', 'captureSnapshotPrepareIssue', 'commitAppFrame',
+        'createViewOwnedTools', 'validatePreparedSnapshot',
     ].sort());
     expect(Object.keys(host).sort()).toEqual([
-        'INVOCATION_INPUT_LIMITS', 'SNAPSHOT_SCHEMA_VERSION', 'captureSnapshotDraftEnvelope', 'captureSnapshotPrepareIssue', 'createAppInteraction',
+        'INVOCATION_INPUT_LIMITS', 'SNAPSHOT_SCHEMA_VERSION', 'captureViewTypes', 'captureSnapshotDraftEnvelope', 'captureSnapshotPrepareIssue', 'createAppInteraction',
         'createHostedAppInteraction', 'createSnapshotCore', 'createTurnCoordinator', 'formatRefPath', 'getTurnObservations', 'parseRefAddress',
         'prepareViewTypeParameters', 'refConsumerAllowed', 'refPath', 'scopeAllows',
     ].sort());
