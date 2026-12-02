@@ -190,7 +190,7 @@ cat file.txt
 
 `JY Chen` 是可读标签。
 
-`contacts[2]` 是页面内的局部标记。根据外层 XML 中实际的 `app_id` 和 `view_id`，调用地址为 `$ref.wechat.contacts.contacts[2]`。普通字符串 `"$HOME"` 原样传入，整个参数或直接数组元素的字面值以 `$ref.` 开头时才用 `$$ref.` 转义。
+`contacts[2]` 是页内标记，与外层 View 的 `app_id`、`view_id` 共同确定地址 `wechat.contacts.contacts[2]`。Native 工具参数用 `"$ref.wechat.contacts.contacts[2]"` 选择它，Console 用 `ref("wechat.contacts.contacts[2]")` 选择它。Console 的普通字符串原样传入。Native 顶层参数或直接数组元素若要传递以一个或多个 `$` 紧跟 `ref.` 开头的字面文本，需要再加一个前导 `$`。
 
 这一步把“看见一个名字”变成了“绑定到一个真实对象”。
 

@@ -198,7 +198,7 @@ The crucial step is not the label by itself, but the typed reference:
 
 `JY Chen` is the readable label.
 
-The declaration on the page identifies the collection as `Contact[]`. The link uses the local marker `contacts[2]`. Combine the actual `app_id` and `view_id` from the surrounding XML to pass `$ref.messaging.contacts.contacts[2]` in a Tool argument. Ordinary text such as `"$HOME"` passes through as written. Use `$$ref.` only when a whole argument or direct array element is literal text starting with `$ref.`.
+The page declares a `Contact[]`. Its local marker `contacts[2]` and the enclosing View’s IDs give the address `messaging.contacts.contacts[2]`. A Native Tool argument selects it with `"$ref.messaging.contacts.contacts[2]"`. Console code selects it with `ref("messaging.contacts.contacts[2]")`. Ordinary Console strings pass through verbatim. In a Native argument or direct array element, add one leading dollar sign to send literal text that starts with one or more dollar signs followed by `ref.`.
 
 That turns "seeing a name" into "binding to a concrete object."
 

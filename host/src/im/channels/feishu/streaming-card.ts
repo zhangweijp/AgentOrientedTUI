@@ -1,8 +1,7 @@
 /**
  * Feishu Streaming Card — Card Kit streaming API for real-time text output.
  *
- * Ported from OpenClaw reference implementation per RFC-IM-INTEGRATION.md:
- *   "streaming-card.ts → 直接复制 — 纯飞书 API 调用，无框架依赖，仅需将 fetchWithSsrFGuard 替换为 fetch"
+ * Adapted from the OpenClaw Feishu streaming card implementation.
  *
  * Card Kit streaming protocol:
  *   1. POST /cardkit/v1/cards              → create card entity (streaming_mode: true)
