@@ -30,13 +30,13 @@
     "test:native-lsp": "node tests/native-lsp.e2e.mjs"
   },
   "dependencies": {
-    "@aotui/sdk": "0.10.0",
+    "@aotui/sdk": "0.11.0-rc.0",
     "glob": "^10.3.10",
     "vscode-jsonrpc": "^8.2.1",
     "vscode-languageserver-types": "^3.17.5"
   },
   "devDependencies": {
-    "@aotui/runtime": "8.0.0",
+    "@aotui/runtime": "9.0.0-rc.0",
     "@jest/globals": "29.7.0",
     "@types/jest": "^29.0.0",
     "@types/node": "^22.19.13",
