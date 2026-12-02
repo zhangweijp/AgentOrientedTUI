@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { compileToolParameters, type AppObservation, type JsonObject, type JsonValue, type ViewSnapshot } from '@aotui/core';
 import { createAppInteraction, createSnapshotCore, createTurnCoordinator } from '@aotui/core/host';
-import type { MinimalViewType, PreparedAppSnapshotDraft } from '@aotui/core/producer';
+import type { MinimalViewType, PreparedAppSnapshotDraft } from '@aotui/core';
 import { createAppId } from '../spi/core/id-factory.js';
 import type { AppDiscoveryInfo } from '../spi/runtime/kernel.interface.js';
 import { DESKTOP_TOOL_NAMES, projectDesktop, type ViewPresentation } from './index.js';
@@ -83,10 +83,10 @@ function bindApp(initial: FixtureApp) {
             return [JSON.stringify([viewId, owner.viewInstanceId, id]), {
                 id, ownerViewId: viewId, ownerViewInstanceId: owner.viewInstanceId, valueSchema, scope,
                 ...(refType === undefined ? {} : { refType }), ...(itemType === undefined ? {} : { itemType }),
-                target: { kind: 'snapshot-value' as const, payload },
+                value: payload,
             }];
         }));
-        const result = core.committer.accept({ ...identity, schemaVersion: 10, sourceEpoch: ++epoch, capturedAt: epoch,
+        const result = core.committer.accept({ ...identity, schemaVersion: 11, sourceEpoch: ++epoch, capturedAt: epoch,
             views, refs, tools: Object.fromEntries(tools.map(tool => [tool.id, tool])),
             ...(context === undefined ? {} : { viewContexts: Object.fromEntries(views.filter(view => !view.static).map(view => [view.id, context])) }),
         } satisfies PreparedAppSnapshotDraft, epoch === 1 ? types : undefined);

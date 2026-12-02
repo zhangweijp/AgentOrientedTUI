@@ -1,15 +1,14 @@
 import type { Issue } from '../errors.js';
 import type { AppID } from '../app/identity.js';
 
-export const SNAPSHOT_SCHEMA_VERSION = 10 as const;
+export const SNAPSHOT_SCHEMA_VERSION = 11 as const;
 
 type DeclaredTool = Readonly<{ name: string; description: string; inputSchema: JsonValue }>;
 export type MinimalViewType =
     | Readonly<{ name: string; id: string; staticText: string }>
     | Readonly<{ name: string; multiplicity: 'single'; id: string; contextual: boolean; hasClose: boolean; tools: readonly DeclaredTool[] }>
     | Readonly<{ name: string; multiplicity: 'multiple'; contextual: boolean; hasClose: boolean; tools: readonly DeclaredTool[] }>;
-export const ViewMultiplicity = Object.freeze({ Single: 'single', Multiple: 'multiple' } as const);
-export type ViewMultiplicity = typeof ViewMultiplicity[keyof typeof ViewMultiplicity];
+export type ViewMultiplicity = 'single' | 'multiple';
 export type RefScope = 'private' | 'protected' | 'public';
 
 export function isInstanceName(value: unknown): value is string {
@@ -42,8 +41,6 @@ export type JsonValue =
 
 export type JsonObject = Readonly<Record<string, JsonValue>>;
 
-export type RefTarget = Readonly<{ kind: 'snapshot-value'; payload: JsonValue }>;
-
 /**
  * Semantic snapshots present the currently active ViewType capabilities alongside
  * data References owned by real View instances. Each View carries only the
@@ -68,7 +65,7 @@ export interface StoredRef {
     readonly itemType?: string;
     readonly scope: RefScope;
     readonly valueSchema: JsonObject;
-    readonly target: RefTarget;
+    readonly value: JsonValue;
 }
 export interface ToolDescriptor {
     readonly id: string;

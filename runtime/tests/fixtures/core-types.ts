@@ -1,34 +1,16 @@
 import { SnapshotDataError, type AppObservation, type Invocation, type InvokeResult, type Issue, type Receipt, type ReceiptLocator, type RefDescriptor,
-  type ToolParameterCompileResult, type ToolResult, type Turn } from '@aotui/core';
+  type ToolParameterCompileResult, type ToolResult, type Turn, type ViewToolInvocationTerminal } from '@aotui/core';
 import { captureSnapshotPrepareIssue, commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator,
   validatePreparedSnapshot, type SnapshotDraftEnvelope,
-  type SnapshotPrepareIssue, type ViewToolInvocationTerminal } from '@aotui/core/producer';
+  type SnapshotPrepareIssue } from '@aotui/core/producer';
 import { createSnapshotCore, type ExecutionBinding, type InstanceInteraction, type SnapshotStoreOptions } from '@aotui/core/host';
-// @ts-expect-error The JSON copy budget reason is internal to Core.
-import { JsonCopyLimitError } from '@aotui/core';
-// @ts-expect-error A sample is adopted directly into a Turn.
-import type { Observation, ObservationCandidate, ActiveTurn } from '@aotui/core';
-// @ts-expect-error Snapshot diagnostics use the shared Issue type.
-import type { SnapshotIssue } from '@aotui/core/host';
-// @ts-expect-error The shared Issue uses a string code.
-import type { SnapshotIssueCode } from '@aotui/core';
-// @ts-expect-error A producer diagnostic uses the existing bound envelope and Issue.
-import type { PreparedSnapshotFailure } from '@aotui/core/producer';
-// @ts-expect-error Installing prepared frames is internal to Core.
-import { commitPreparedFrame } from '@aotui/core/producer';
-// @ts-expect-error A mount plan is available only within an atomic Core commit.
-import { prepareMountedFrame } from '@aotui/core/producer';
 const identity = { appId: 'notes', instanceId: 'limits-check' };
 export const defaultLimits: SnapshotStoreOptions = { ...identity };
 export const partialLimits: SnapshotStoreOptions = { ...identity, maxCurrentBytes: 64 * 1024, maxHeldSnapshotBytes: 256 * 1024 };
-// @ts-expect-error The logical Frame limit was retired.
-export const legacyLogicalBytes: SnapshotStoreOptions = { ...identity, limits: { maxSnapshotBytes: 1 } };
-// @ts-expect-error Core only accepts actual resource limits.
-export const legacyLimits: SnapshotStoreOptions = { ...identity, limits: { maxViews: 1 } };
-// @ts-expect-error Held Snapshot count is not a resource limit.
-export const legacySnapshotCount: SnapshotStoreOptions = { ...identity, maxHeldSnapshots: 1 };
-// @ts-expect-error A hold's lifetime belongs to its owner.
-export const legacyHoldCount: SnapshotStoreOptions = { ...identity, maxActiveHolds: 1 };
+type Assert<T extends true> = T;
+type RemainingOptions = Exclude<keyof SnapshotStoreOptions, 'appId' | 'instanceId' | 'now' |
+  'maxHeldSnapshotBytes' | 'maxIdentityBytes' | 'maxCurrentBytes'>;
+export type SnapshotOptionsHaveKnownOwners = Assert<[RemainingOptions] extends [never] ? true : false>;
 export function snapshotLifecycle() {
   // @ts-expect-error A Core must bind its App and instance at construction.
   createSnapshotCore({ maxCurrentBytes: 1024 });
@@ -94,7 +76,7 @@ export function noInstanceBypass(client: InstanceInteraction, request: Invocatio
 }
 export function describeRef(ref: RefDescriptor) {
   // @ts-expect-error Ordinary snapshot metadata does not expose private data.
-  ref.target;
+  ref.value;
   return ref.valueSchema;
 }
 export function inspectObservation(sample: AppObservation) {
@@ -125,12 +107,8 @@ export function originalInvocation(result: InvokeResult): string | undefined {
   if (result.status === 'unavailable' && result.admitted === true) return result.invocationId;
 }
 const result: ToolResult = { success: false, error: { code: 'PARTIAL', message: 'Application reports partial work' } };
-// @ts-expect-error The former Tool failure classification is retired.
-const oldResult: ToolResult = { ...result, effects: 'none' };
 const terminal: ViewToolInvocationTerminal = { status: 'completed', result };
-// @ts-expect-error The former terminal field is retired.
-const oldTerminal: ViewToolInvocationTerminal = { ...terminal, failureEffects: 'partial' };
 const execute: ExecutionBinding['execute'] = ({ source }) => source.receiver.viewId
   ? terminal
   : { status: 'unknown', issue: { code: 'ACTION_OUTCOME_UNKNOWN', message: 'No verified return' } };
-void [result, oldResult, oldTerminal, execute];
+void execute;

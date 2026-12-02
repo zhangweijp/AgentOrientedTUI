@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { createRuntime } from '../facades/facades.js';
+import { createRuntime } from '../index.js';
 
 describe('Kernel Lifecycle Management', () => {
     describe('runtime shutdown', () => {

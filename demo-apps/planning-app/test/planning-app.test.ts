@@ -27,7 +27,7 @@ describe('planning app factory', () => {
     let PlanningAppFactory: TUIAppFactory;
 
     beforeAll(async () => {
-        PlanningAppFactory = (await import('../src/tui/index.js')).default;
+        PlanningAppFactory = (await import('../src/index.js')).default;
     });
 
     it('exposes canonical app_name metadata', () => {

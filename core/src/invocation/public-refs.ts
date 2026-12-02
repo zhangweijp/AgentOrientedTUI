@@ -32,7 +32,7 @@ function publicValue(original: StoredRef, path: RefPath) {
     if (original.scope !== 'public') return rejected({
         code: 'REF_VALUE_PRIVATE', message: 'Only a visible public Ref can be read directly. Pass a private or protected address to an authorized page.',
     });
-    const value = readRefPath(original.target.payload, path);
+    const value = readRefPath(original.value, path);
     return value.found ? Object.freeze({ status: 'ready' as const, value: value.value }) : rejected(hidden);
 }
 
@@ -84,7 +84,7 @@ export function readTurnPublicRefs(sources: Sources, addresses?: readonly string
                 if (original.scope !== 'public') continue;
                 // Every result row consumes at least one JSON node.
                 if (refs.length >= REF_READ_RESULT_LIMITS.maxNodes) return rejected(capacity);
-                refs.push(Object.freeze({ appId: source.snapshot.appId, viewId: grant.viewId, refId: grant.refId, path: root, value: original.target.payload }));
+                refs.push(Object.freeze({ appId: source.snapshot.appId, viewId: grant.viewId, refId: grant.refId, path: root, value: original.value }));
             }
         }
     } else {

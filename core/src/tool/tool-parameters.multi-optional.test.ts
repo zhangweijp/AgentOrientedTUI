@@ -50,7 +50,7 @@ function fixture(fields: Record<string, any> = { a: ref(), b: ref() }, required 
             views: [{ toolIds: view.toolIds, canClose: view.canClose, id: view.viewId, type: view.viewType, viewInstanceId: view.viewInstanceId, name: 'Notes', body: 'Current notes ' + n }],
             refs: Object.fromEntries(Object.entries(next).map(([id, payload]) => [refKey(view.viewId, view.viewInstanceId, id), { scope: 'protected',
                 id, ownerViewId: view.viewId, ownerViewInstanceId: view.viewInstanceId, valueSchema: Array.isArray(payload) ? { type: 'array', items: {} } : { type: 'object' },
-                refType: kinds[id] ?? fields[id]?.['x-aotui-ref-kind'] ?? 'Note', target: { kind: 'snapshot-value', payload },
+                refType: kinds[id] ?? fields[id]?.['x-aotui-ref-kind'] ?? 'Note', value: payload,
             }])), tools: { [tool.id]: tool } }, n === 1 ? registry.viewTypes() : undefined);
         expect(result.status, JSON.stringify(result)).toBe('published');
         if (result.status !== 'published') throw Error('Publication failed'); return result.snapshot;

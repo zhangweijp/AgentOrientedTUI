@@ -25,10 +25,10 @@
   "devDependencies": {
     "happy-dom": "^21.0.4",
     "vitest": "^4.1.12",
-    "@aotui/core": "0.1.0",
-    "@aotui/agent-driver-adapter": "0.5.0",
-    "@aotui/runtime": "8.0.0",
-    "@aotui/sdk": "0.10.0",
+    "@aotui/core": "0.2.0-rc.1",
+    "@aotui/agent-driver-adapter": "0.6.0-rc.1",
+    "@aotui/runtime": "9.0.0-rc.1",
+    "@aotui/sdk": "0.11.0-rc.1",
     "@aotui/agent-driver-v2": "0.3.2",
     "esbuild": "^0.27.2"
   },

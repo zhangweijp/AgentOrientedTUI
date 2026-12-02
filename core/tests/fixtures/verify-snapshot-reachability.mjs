@@ -89,7 +89,7 @@ function fixture(instanceId) {
             const [ref] = Object.values(source.refs);
             assert.equal(ref.scope, 'private');
             // Observe the actual frozen Receiver value, without retaining it in the fixture.
-            projectedPayload = new WeakRef(ref.target.payload);
+            projectedPayload = new WeakRef(ref.value);
             return { views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
                 refs: [{ viewId: 'File', refId: ref.id }], closeViewIds: ['File'] };
         },

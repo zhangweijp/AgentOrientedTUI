@@ -70,7 +70,7 @@ Use `pnpm -C <folder> …` for individual sibling packages. The root provides `p
 3. **Core**
    Defines the Commit, Snapshot, Turn, Ref, and invocation rules shared across authoring and execution.
 4. **SDK**
-   The app authoring model. It provides `createApp`, `createView`, typed Refs and Tools for building agent-facing apps.
+   The app authoring model. It provides `createApp`, `defineViewType`, typed Refs and Tools for building agent-facing apps.
 5. **Apps**
    Concrete system or demo apps built with the SDK and executed through the runtime/host stack.
 6. **Agent Driver**
@@ -88,7 +88,7 @@ Use `pnpm -C <folder> …` for individual sibling packages. The root provides `p
 ### Key Entry Points
 
 - Agent driver: `agent-driver-v2/src/core/agent-driver-v2.ts`, `agent-driver-v2/src/core/llm-client.ts`
-- Runtime: `runtime/src/facades/facades.ts`, `runtime/src/kernel/index.ts`
+- Runtime: `runtime/src/index.ts`, `runtime/src/kernel/index.ts`
 - SDK: `sdk/src/index.ts`, `sdk/src/app-factory/createApp.ts`
 - Host: `host/src/`
 - Agentina CLI and App distribution: `host/src/app-distribution/`
@@ -103,7 +103,7 @@ Core stack:
 - **Runtime / platform**: Node.js, Electron, Worker Threads
 - **UI**:
   - `host/` uses React 19, Vite, Tailwind CSS 4, and related UI libraries
-  - SDK Apps publish Markdown through TypeScript View handles
+  - SDK Apps commit Markdown pages with `ViewType.frame(...)` and `app.publish(...)`
 - **Agent / model integration**: Vercel AI SDK (`ai`) and provider packages such as `@ai-sdk/openai`, `@ai-sdk/anthropic`, `@ai-sdk/google` and `@ai-sdk/openai-compatible`
 - **App Tool and Ref schemas** use TypeBox and JSON Schema.
 - **Testing**: `vitest` across most packages; `demo-apps/aotui-ide` currently uses `jest`
@@ -169,7 +169,7 @@ chmod +x setup.sh run.sh
 ./run.sh
 ```
 
-Setup installs the sibling packages using their lockfiles, builds them in dependency order, links the Host CLI, and registers the four default apps. The launcher runs setup on a fresh tree. Later launches rebuild source and start Electron.
+Setup installs the sibling packages using their lockfiles, builds them in dependency order, links the Host CLI, and registers the IDE, Planning, and Terminal apps. The launcher runs setup on a fresh tree. Later launches rebuild source and start Electron.
 
 ## Useful Commands
 
@@ -200,7 +200,7 @@ agentina --help
 ### I want to change runtime state, views, or app execution
 
 - `agent-driver-adapter/src/semantic-aotui-driven-source.ts`
-- `runtime/src/facades/facades.ts`
+- `runtime/src/index.ts`
 - `runtime/src/kernel/`
 - `runtime/src/worker-runtime/`
 
@@ -232,7 +232,7 @@ Use **Settings → MCP → Add Server** to configure a server or import its sett
 
 ### I want to add a new app
 
-Use an existing `demo-apps/*` package as the template. Apps outside the default install set can be registered manually.
+Use an existing `demo-apps/*` package as the template. Setup registers its three apps from local directories. The CLI's built-in npm catalog is empty. A configured catalog supplies entries to `agentina search`.
 
 - export a `createApp(...)` app factory from the app entry
 - compile with `tsc`

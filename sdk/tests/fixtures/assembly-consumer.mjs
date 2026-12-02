@@ -4,7 +4,7 @@ import { readFile, realpath, writeFile } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { getTurnObservations } from '@aotui/core/host';
-import { readAppFactory } from '@aotui/core/producer';
+import { readAppFactory } from '@aotui/core';
 import { createDesktopId, createRuntime } from '@aotui/runtime';
 import { DEFAULT_AOTUI_SYSTEM_INSTRUCTION } from '@aotui/runtime/adapters';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';

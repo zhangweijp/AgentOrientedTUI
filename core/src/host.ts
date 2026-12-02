@@ -5,7 +5,8 @@ export { parseRefAddress } from './tool/ref-parameters.js';
 export { formatRefPath, refConsumerAllowed, refPath, scopeAllows } from './tool/ref-path.js';
 export { prepareViewTypeParameters, type RefArgumentSource, type SnapshotValueRefSource } from './tool/snapshot-value-arguments.js';
 export { captureSnapshotPrepareIssue, INVOCATION_INPUT_LIMITS } from './snapshot/snapshot-support.js';
-export { captureSnapshotDraftEnvelope } from './snapshot/validate-snapshot.js';
+export { captureSnapshotDraftEnvelope, captureViewTypes } from './snapshot/validate-snapshot.js';
+export { SNAPSHOT_SCHEMA_VERSION } from './snapshot/types.js';
 export type {
     AppInteractionPolicy, AppInteractionSource, ExecutionBinding, ExecutionFact, ExecutionResolver, InstanceInteraction,
     InvocationContext, ReceiptMetadata, RetainedExecution,

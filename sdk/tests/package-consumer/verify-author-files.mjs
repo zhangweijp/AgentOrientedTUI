@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { createApp } from '@aotui/sdk';
-import { createAppInteraction, createSnapshotCore, createTurnCoordinator } from '@aotui/core/host';
+import { SNAPSHOT_SCHEMA_VERSION, createAppInteraction, createSnapshotCore, createTurnCoordinator } from '@aotui/core/host';
 import { bindAuthor } from './static-tool-cases.mjs';
 import Files from './unpacked-files/package/dist/author-plain.js';
 import FaultFiles from './runtime-files/app.mts';
@@ -42,7 +42,7 @@ async function exercise(factory, launchConfig, run) {
     const sample = local.sample();
     const delivery = sample.failure
       ? core.committer.rejectPrepared(undefined, sample.failure.issue)
-      : core.committer.accept({ schemaVersion: 10, capturedAt: 0, ...sample.draft }, first ? local.viewTypes() : undefined);
+      : core.committer.accept({ schemaVersion: SNAPSHOT_SCHEMA_VERSION, capturedAt: 0, ...sample.draft }, first ? local.viewTypes() : undefined);
     if (delivery.status !== 'rejected') first = false;
     const result = await turn.observe([interaction]);
     return result.status === 'observed' ? result.apps[0] : result;

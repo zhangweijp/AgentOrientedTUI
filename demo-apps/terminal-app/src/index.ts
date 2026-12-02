@@ -1,2 +1,1 @@
-export { default } from './tui/index.js';
-export { default as TerminalApp } from './tui/index.js';
+export { default } from './tui/TerminalApp.js';

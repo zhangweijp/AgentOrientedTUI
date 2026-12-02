@@ -1,6 +1,13 @@
 /** Public Runtime assembly and Host contracts. */
-export { createRuntime, type RuntimeConfig } from './facades/facades.js';
-export { defineRuntimeConfig, type RuntimeConfigInput } from './spi/config/index.js';
+import { Kernel } from './kernel/index.js';
+import { defineRuntimeConfig, type RuntimeConfigInput } from './spi/config/index.js';
+import type { IKernel } from './spi/runtime/kernel.interface.js';
+
+export function createRuntime(input: RuntimeConfigInput = {}): IKernel {
+    return new Kernel(defineRuntimeConfig(input));
+}
+
+export { defineRuntimeConfig, type RuntimeConfig, type RuntimeConfigInput } from './spi/config/index.js';
 export { createDesktopId } from './spi/core/id-factory.js';
 export { readAppManifest, type AppManifest } from './engine/app/manifest.js';
 export { AOTUIError } from '@aotui/core';

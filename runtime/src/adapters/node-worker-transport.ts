@@ -3,7 +3,7 @@ import { checkJsonLimits } from '@aotui/core';
 import {
     captureExecutionReply, captureExecutionUpdate, WORKER_MESSAGE_LIMITS, invocationObject, readExecutionReply,
 } from './worker-message-capture.js';
-import { WORKER_PROTOCOL, type MainToWorkerMessage, type WorkerBoot } from '../spi/worker-protocol/index.js';
+import { WORKER_PROTOCOL, type MainToWorkerMessage, type WorkerBoot } from '../spi/worker-protocol/messages.js';
 import type { AppExecutionBackend, AppExecutionIssue } from '../spi/runtime/execution-backend.js';
 import type { TransportEvents } from './execution-transport.js';
 

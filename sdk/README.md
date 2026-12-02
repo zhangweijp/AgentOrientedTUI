@@ -77,7 +77,7 @@ npm exec -- generate-aoapp .
 npm pack
 ```
 
-`generate-aoapp` 检查入口并生成 `aoapp.json`。它从 `aotui` 读取 `app_name`、可选的 `whatItIs` 和 `whenToUse`，从包顶层读取 `version`、`description`、`main` 和 `types`。工厂和包清单使用相同的 `app_name`。宿主可安装生成的 App 包，用 `edit` 传入 `{"text":"Reviewed"}`，在下一次成功观察中读取新正文。
+`generate-aoapp` 检查入口并生成 `aoapp.json`。它从 `aotui` 读取 `app_name`、可选的 `whatItIs` 和 `whenToUse`，从包顶层读取 `version`、`description`、`main` 和 `types`。`createApp` 的配置只接受 `app_name` 和 `initialize`。工厂和包清单使用相同的 `app_name`。宿主可安装生成的 App 包，用 `edit` 传入 `{"text":"Reviewed"}`，在下一次成功观察中读取新正文。
 
 ## 页面、工具与 Context
 

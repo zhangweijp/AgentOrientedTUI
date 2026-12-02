@@ -326,6 +326,41 @@ describe('SessionManager V3 Integration', () => {
             expect((await session.sources.host.getContext()).messages).toMatchObject([{ role: 'user', content }]);
         });
 
+        it('shows an upstream OpenRouter shared limit as a rate limit to the Topic', async () => {
+            const topicId = 'topic_openrouter_rate_limit';
+            const listener = vi.fn();
+            sessionManager.on('message', listener);
+            vi.mocked(llmConfigService.resolveLLMConfig).mockResolvedValue({
+                model: 'google/gemma-4-31b-it:free',
+                provider: { id: 'openrouter' },
+                apiKey: 'test-key',
+                inputBudget: () => ({ contextWindow: 262_144, maxOutputTokens: 4_096 }),
+            });
+            vi.mocked(LLMClient.prototype.call).mockRestore();
+            const transport = vi.fn(async () => Response.json({
+                error: {
+                    code: 429, message: 'Provider returned error',
+                    metadata: { limit_source: 'upstream_provider_shared_pool', provider_name: 'Google AI Studio' },
+                },
+            }, { status: 429 }));
+            vi.stubGlobal('fetch', transport);
+            try {
+                await sessionManager.ensureSession(topicId);
+                await sessionManager.sendMessage(topicId, 'Reply with a confirmation.');
+                await vi.waitFor(() => expect(listener).toHaveBeenCalledWith(expect.objectContaining({
+                    topicId,
+                    type: 'assistant',
+                    message: expect.objectContaining({
+                        content: expect.stringContaining('Google AI Studio'),
+                        metadata: expect.objectContaining({ isAgentError: true, errorCategory: 'rate_limit' }),
+                    }),
+                })));
+                expect(transport).toHaveBeenCalledOnce();
+            } finally {
+                vi.unstubAllGlobals();
+            }
+        });
+
         it('should emit GUI update event on message send', async () => {
             const topicId = 'topic_test_message_3';
             const content = 'Test message';

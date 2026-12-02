@@ -13,7 +13,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { createRequestToolCheck } from './provider-request-tools.js';
 import { OpenAICompatibleChatLanguageModel } from '@ai-sdk/openai-compatible';
-import { asSchema, streamText, wrapLanguageModel, type LanguageModelUsage, type Tool, type ModelMessage } from 'ai';
+import { APICallError, asSchema, streamText, wrapLanguageModel, type LanguageModelUsage, type Tool, type ModelMessage } from 'ai';
 import type { LLMConfig, LLMResponse, ModelInputLimits, ModelInputMeasurement } from './interfaces.js';
 import { Logger } from '../utils/logger.js';
 import { createLanguageModelWithChatFetch, observeChatStreamEnd, validateModelConfig } from './provider-factory.js';
@@ -89,6 +89,33 @@ type UsageFrameFormat = 'chat' | 'responses' | 'generate-content';
 
 function decodedObject(value: unknown): RawUsage | undefined {
     if (value && typeof value === 'object' && !Array.isArray(value)) return value as RawUsage;
+}
+
+function openRouterRateLimitError(error: unknown): unknown {
+    const httpError = APICallError.isInstance(error) ? error : undefined;
+    const details = decodedObject(httpError ? decodedObject(httpError.data)?.error : error);
+    const status = httpError?.statusCode ?? details?.code;
+    if (status !== 429 && status !== '429') return error;
+
+    const metadata = decodedObject(details?.metadata);
+    const sharedPool = metadata?.limit_source === 'upstream_provider_shared_pool';
+    const providerName = metadata?.provider_name;
+    let message = 'OpenRouter rate limit (HTTP 429).';
+    if (sharedPool) {
+        const provider = typeof providerName === 'string' && /^[\w .()/-]{1,80}$/.test(providerName)
+            ? providerName : 'The upstream provider';
+        message += ` ${provider} has temporarily reached its shared request limit.`;
+    } else if (metadata?.limit_source === 'openrouter_free_tier_per_minute') {
+        message += ' The OpenRouter account has reached its free-model per-minute limit.';
+    }
+
+    if (!httpError) return new Error(message, { cause: error });
+    // A shared provider pool can reject every immediate retry without supplying a reset time.
+    const retryAfter = httpError.responseHeaders?.['retry-after'] || httpError.responseHeaders?.['retry-after-ms'];
+    return new APICallError({
+        ...httpError, message, cause: httpError,
+        isRetryable: httpError.isRetryable && (!sharedPool || Boolean(retryAfter)),
+    });
 }
 
 function readUsageFrame(frame: unknown, format: UsageFrameFormat): RawUsage | undefined {
@@ -235,6 +262,7 @@ export class LLMClient {
         let requestFailure: unknown;
         let admitted: Promise<void> | undefined;
         const signal = callbacks?.signal;
+        const openRouter = this.config.provider.id === 'openrouter';
         try {
             signal?.throwIfAborted();
             const budget = await this.inputLimits();
@@ -302,7 +330,7 @@ export class LLMClient {
             signal?.throwIfAborted();
             const model = wrapLanguageModel({ model: provider, middleware: {
                 specificationVersion: 'v3',
-                wrapStream: ({ params, doStream }) => {
+                wrapStream: async ({ params, doStream }) => {
                     try {
                         signal?.throwIfAborted();
                         if (recordSearchHistory) requestTools = params.tools;
@@ -312,7 +340,9 @@ export class LLMClient {
                         requestFailure ??= error;
                         throw error;
                     }
-                    return doStream();
+                    if (!openRouter) return doStream();
+                    try { return await doStream(); }
+                    catch (error) { throw openRouterRateLimitError(error); }
                 },
             } });
 
@@ -387,10 +417,14 @@ export class LLMClient {
             };
 
         } catch (error) {
-            if (requestFailure !== undefined) throw requestFailure;
-            this.logger.error('LLM call failed', { model: this.config.model, providerId: this.config.provider.id,
-                message: error instanceof Error ? error.message : String(error) });
-            throw error;
+            const failure = requestFailure === undefined ? error : requestFailure;
+            // The OpenRouter adapter emits bare error objects for failures inside an SSE response.
+            const normalized = openRouter && !(failure instanceof Error) ? openRouterRateLimitError(failure) : failure;
+            if (requestFailure === undefined) this.logger.error('LLM call failed', {
+                model: this.config.model, providerId: this.config.provider.id,
+                message: normalized instanceof Error ? normalized.message : String(normalized),
+            });
+            throw normalized;
         } finally {
             // A transport abort cannot settle an already-started Source adoption.
             // The run still owns its contexts until that callback has finished.

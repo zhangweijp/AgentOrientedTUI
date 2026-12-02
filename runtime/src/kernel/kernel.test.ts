@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createRuntime } from '../facades/facades.js';
+import { createRuntime } from '../index.js';
 import { createDesktopId } from '../spi/core/id-factory.js';
 
 describe('Kernel lifecycle entry points', () => {

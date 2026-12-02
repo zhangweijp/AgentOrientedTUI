@@ -396,6 +396,35 @@ function captureOpenRouterRequests(respond: (attempt: number) => Response) {
     return { client, beforeRequest, requests };
 }
 
+const sharedPoolLimit = {
+    message: 'Provider returned error',
+    code: 429,
+    metadata: {
+        provider_name: 'Google AI Studio',
+        limit_source: 'upstream_provider_shared_pool',
+    },
+};
+const sharedPoolMessage = 'OpenRouter rate limit (HTTP 429). Google AI Studio has temporarily reached its shared request limit.';
+
+it('reports an upstream OpenRouter rate limit immediately when there is no retry delay', async () => {
+    const { client, beforeRequest, requests } = captureOpenRouterRequests(attempt => attempt === 1
+        ? Response.json({ error: sharedPoolLimit }, { status: 429 })
+        : chatResponse(routerModel));
+    await expect(client.call(messages, routerTool, { beforeRequest, preserveTools: true }))
+        .rejects.toMatchObject({ statusCode: 429, message: sharedPoolMessage, data: { error: sharedPoolLimit } });
+    expect(requests).toEqual([expect.objectContaining({ model: routerModel, tools: [expect.anything()] })]);
+});
+
+it('uses the OpenRouter retry delay while preserving the adopted request', async () => {
+    const { client, beforeRequest, requests } = captureOpenRouterRequests(attempt => attempt === 1
+        ? Response.json({ error: sharedPoolLimit }, { status: 429, headers: { 'Retry-After': '0' } })
+        : chatResponse(routerModel));
+    const response = await client.call(messages, routerTool, { beforeRequest, preserveTools: true });
+    expect(response.assistantMessage?.content).toBe('ok');
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toEqual(requests[0]);
+});
+
 it.each([
     [400, 'This model does not support tools'],
     [400, 'Function calling is not supported for this model.'],
@@ -434,16 +463,17 @@ it.each([
     expect(requests).toEqual([expect.objectContaining({ model: routerModel, tools: [expect.anything()], max_tokens: 400 })]);
 });
 
-it('propagates an OpenRouter error after output without replaying the request', async () => {
-    const message = 'This model does not support tools';
+it.each([
+    [{ message: 'This model does not support tools', code: 400 }, 'This model does not support tools'],
+    [sharedPoolLimit, sharedPoolMessage],
+])('propagates an OpenRouter error after output without replaying the request (%j)', async (error, message) => {
     const { client, beforeRequest, requests } = captureOpenRouterRequests(() => {
         const frames = [
             { id: 'fixture', object: 'chat.completion.chunk', created: 1, model: routerModel,
                 choices: [{ index: 0, delta: { role: 'assistant', content: 'partial' }, finish_reason: null }] },
-            { error: { message, code: 400 } },
+            { error },
         ];
-        return new Response(frames.map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join('') + 'data: [DONE]\n\n',
-            { headers: { 'content-type': 'text/event-stream' } });
+        return streamFrames(frames);
     });
     const onTextDelta = vi.fn();
     await expect(client.call(messages, routerTool, { beforeRequest, onTextDelta })).rejects.toMatchObject({ message });

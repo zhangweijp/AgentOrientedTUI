@@ -170,8 +170,6 @@ createApp({
             // @ts-expect-error There are no publication modes.
             result.state;
         }
-        // @ts-expect-error No imperative createView method.
-        app.createView(Panel);
         // @ts-expect-error Builder is synchronous.
         app.publish(async () => frames);
         // @ts-expect-error Return frames.

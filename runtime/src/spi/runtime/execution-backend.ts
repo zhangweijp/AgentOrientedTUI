@@ -1,5 +1,4 @@
-import type { AppID, AppLaunchConfig, DesktopID, Issue, JsonObject, JsonValue, RefScope } from '@aotui/core';
-import type { MinimalViewType, ViewToolInvocationTerminal } from '@aotui/core/producer';
+import type { AppID, AppLaunchConfig, DesktopID, Issue, JsonObject, JsonValue, MinimalViewType, RefScope, ViewToolInvocationTerminal } from '@aotui/core';
 
 export type ExecutionViewType = MinimalViewType;
 type Opening = Readonly<{ id: string; type: string; viewInstanceId: string }>;

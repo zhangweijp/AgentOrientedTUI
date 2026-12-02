@@ -178,7 +178,7 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             expect(result.viewId('Tab', key)).toBe(visible.id);
             expect(f.projection.readViewId(f.registry, 'Tab', key)).toBe(visible.id);
             expect(f.projection.readViewId(f.registry, 'Tab', replacement)).toBeUndefined();
-            expect(Object.values(sample.snapshot.refs)[0]?.target.payload).toEqual({ name: 'a' });
+            expect(Object.values(sample.snapshot.refs)[0]?.value).toEqual({ name: 'a' });
             const captured = canClose.mock.calls[0]![0];
             expect(captured).toEqual({ target: { name: 'a' } });
             expect(await f.registry.closeView(visible.type, { viewId: visible.id, viewInstanceId: visible.viewInstanceId }, captured))
@@ -367,7 +367,7 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             if (result.status === 'rejected') throw Error(result.issue.message);
             value.push(3);
             const frozen = Object.values(result.snapshot.refs)[0]!;
-            expect(frozen.target.payload).toEqual([1,2]);
+            expect(frozen.value).toEqual([1,2]);
             expect(frozen.itemType).toBe('Number');
             expect(frozen).not.toHaveProperty('refType');
         } finally { f.dispose(); }

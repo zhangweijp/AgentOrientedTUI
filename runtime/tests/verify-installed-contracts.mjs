@@ -78,8 +78,14 @@ try {
  console.log(JSON.stringify({ protocol: 'aotui-app', major: 5, handlerEntries: result.result.result.data.entered, resourcesReleased: true }));
 } finally { assert.equal((await runtime.beginClose().completion).resourcesReleased, true); }
 `);
-    const baselineOutput = await run([baselineRunner, path.join(baselineApp, 'app.mjs')],
-        'independent SDK-free Node App executes the packaged v5 wire baseline and releases its Worker');
+    const hostImports = path.join(folder, 'host-imports.mjs');
+    await fs.writeFile(hostImports, `import { registerHooks } from 'node:module';
+registerHooks({ resolve(specifier, context, next) {
+    if (specifier === '@aotui/core/producer' || specifier === '@aotui/sdk') throw Error('Unexpected App-side dependency: ' + specifier);
+    return next(specifier, context);
+} });`);
+    const baselineOutput = await run(['--import', hostImports, baselineRunner, path.join(baselineApp, 'app.mjs')],
+        'packaged Host and Worker run an independent v5 App with SDK and Producer imports disabled');
     facts.v5WireBaseline = JSON.parse(baselineOutput.stdout);
     const ideTypeImports = `import ideDefault from '@agentina/aotui-ide';
 // @ts-expect-error The IDE package has one default managed factory, not route-specific entries.
@@ -97,7 +103,7 @@ import { formatRef } from '@aotui/sdk';
 // @ts-expect-error Ref handles are inferred from their scoped declarations.
 import type { PublishedRef } from '@aotui/sdk';
 ${refOnly ? '' : ideTypeImports}
-import type { TUIAppFactory } from '@aotui/core/producer';
+import type { TUIAppFactory } from '@aotui/core';
 const string = { type: 'string' } as const;
 const RecordSchema = { type: 'object', properties: { id: string }, required: ['id'], additionalProperties: false } as const;
 const Counter = defineViewType({ name: 'Counter', multiplicity: 'multiple', idPrefix: 'counter', tools: {

@@ -92,7 +92,7 @@ for (const r of fx.refs) {
         ...(r.refType === undefined ? {} : { refType: r.refType }),
         ...(r.itemType === undefined ? {} : { itemType: r.itemType }),
         valueSchema: r.valueSchema,
-        target: { kind: 'snapshot-value', payload: r.value },
+        value: r.value,
     };
 }
 const committed = core.committer.accept({

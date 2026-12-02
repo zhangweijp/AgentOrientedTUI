@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import type { PreparedAppSnapshotDraft } from '@aotui/core/producer';
+import type { PreparedAppSnapshotDraft } from '@aotui/core';
 import { bindAuthor } from '../../tests/fixtures/static-tool-cases.mjs';
 import { createApp, defineViewType, type AppAuthorContext, type PublishResult } from '../index.js';
 
@@ -61,7 +61,7 @@ it('uses one opening sequence and preserves sampled operations across a recovera
             expect(run.sample()).toMatchObject({ failure: { issue: { code: 'SNAPSHOT_CAPACITY' } } });
             expect(author.readViewId(File, stable)).toBeUndefined();
             expect(author.readViewId(File, overflow)).toBeUndefined();
-            expect(Object.values(before.refs)[0]?.target.payload).toBe(0);
+            expect(Object.values(before.refs)[0]?.value).toBe(0);
             failAfterWrite = false;
             expect(await invoke()).toMatchObject({ status: 'completed', result: { success: true, data: { writes: 2 } } });
             expect(await close()).toMatchObject({ status: 'completed' });

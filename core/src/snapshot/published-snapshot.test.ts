@@ -27,7 +27,7 @@ function draft() {
         schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId, instanceId, sourceEpoch: 1, capturedAt: 1,
         views: [{ toolIds:[typeId,refId], canClose:false, id: viewId, viewInstanceId, type: viewType, name: 'file-a', body: '# Current file' }],
         refs: { [refKey(viewId, viewInstanceId, 'file')]: { valueSchema: { type: 'object' }, scope: 'protected', id: 'file', ownerViewId: viewId,
-            ownerViewInstanceId: viewInstanceId, refType: 'File', target: { kind: 'snapshot-value' as const, payload: { path: 'a.txt' } } } },
+            ownerViewInstanceId: viewInstanceId, refType: 'File', value: { path: 'a.txt' } } },
         tools: {
             [typeId]: { multiplicity: 'multiple', id: typeId, name: 'edit_file', viewType,  description: 'Edit an opened FileView',
                 inputSchema: ordinary.contract.schema },
@@ -125,8 +125,8 @@ describe('Published Snapshot', () => {
         if (result.status === 'rejected') throw new Error(JSON.stringify(result.issue));
         expect(result.status).toBe('published');
         if (result.status !== 'published') return;
-        expect(result.snapshot.schemaVersion).toBe(10);
-        expect(result.snapshot.id).toContain('aotui-app-snapshot:v10:');
+        expect(result.snapshot.schemaVersion).toBe(SNAPSHOT_SCHEMA_VERSION);
+        expect(result.snapshot.id).toContain(`aotui-app-snapshot:v${SNAPSHOT_SCHEMA_VERSION}:`);
         expect(result.snapshot).not.toHaveProperty('healthySince');
         expect(result.snapshot).not.toHaveProperty('producerSeq');
         expect(core.committer.accept({ ...draft(), schemaVersion: 6 })).toMatchObject({ status: 'rejected', issue: { path: '$.schemaVersion' } });
@@ -196,7 +196,7 @@ describe('Published Snapshot', () => {
             input.refs = {
                 [key]: { valueSchema: fixtureJsonSchema,
                     scope: 'protected', id: 'count', ownerViewId: viewId, ownerViewInstanceId: viewInstanceId,
-                    refType: 'Number', target: { kind: 'snapshot-value', payload: payload as any },
+                    refType: 'Number', value: payload as any,
                     ...(valueSchema === undefined ? {} : { valueSchema: valueSchema as any }),
                 },
             };
@@ -206,7 +206,7 @@ describe('Published Snapshot', () => {
         expect(withSchema({ anyOf: [{ type: 'object' }, {}] }, 42)).toMatchObject({
             ok: false, issue: { code: 'SNAPSHOT_INVALID', path: expect.stringMatching(/\.valueSchema\.anyOf\[1\]$/) },
         });
-        expect(withSchema({ type: 'number' }, 'text')).toMatchObject({ ok: false, issue: { path: expect.stringContaining('target.payload') } });
+        expect(withSchema({ type: 'number' }, 'text')).toMatchObject({ ok: false, issue: { path: expect.stringContaining('.value') } });
         expect(withSchema({ anyOf: [{ type: 'string' }, { type: 'null' }] }, null).ok).toBe(true);
         expect(withSchema(undefined, 'anything').ok).toBe(true);
         expect(withSchema({ type: 'number' }, 42).ok).toBe(true);

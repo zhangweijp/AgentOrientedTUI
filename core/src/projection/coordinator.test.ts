@@ -255,7 +255,7 @@ describe('shared complete projection frame', () => {
             expect(publish().status).toBe('published');
             const snapshot = core.store.readLatest('app');
             if (snapshot.status !== 'ready') throw Error('Expected a published value');
-            expect(Object.values(snapshot.snapshot.refs)[0]?.target).toEqual({ kind: 'snapshot-value', payload: value });
+            expect(Object.values(snapshot.snapshot.refs)[0]?.value).toEqual(value);
         }
     });
 
@@ -278,7 +278,7 @@ describe('shared complete projection frame', () => {
     it('revokes access to the prepared payload on close and rejects late submissions', () => {
         const { c, frame, commit } = fixture();
         expect(commit(() => frame([view(aa, 'body', [ref('selected', { value: 1 })])])).ok).toBe(true);
-        expect(c.nextPublication()).toMatchObject({ draft: { refs: { '["aa","m:1","selected"]': { target: { payload: { value: 1 } } } } } });
+        expect(c.nextPublication()).toMatchObject({ draft: { refs: { '["aa","m:1","selected"]': { value: { value: 1 } } } } });
         c.close();
         expect(c.healthy).toBe(false);
         expect(commit(frame)).toMatchObject({ok:false,issue:{code:'APP_STOPPED'}});
@@ -314,11 +314,11 @@ describe('shared complete projection frame', () => {
         a.value = 3;
         expect(publish().status).toBe('unchanged');
         expect(build).toHaveBeenCalledTimes(1);
-        expect(publishedRefs(core).map(ref => ref.target.payload)).toEqual([{ value: 1 }, { value: 2 }]);
+        expect(publishedRefs(core).map(ref => ref.value)).toEqual([{ value: 1 }, { value: 2 }]);
         b.value = 4;
         expect(commit(build).ok).toBe(true);
         expect(publish().status).toBe('published');
-        expect(publishedRefs(core).map(ref => ref.target.payload)).toEqual([{ value: 3 }, { value: 4 }]);
+        expect(publishedRefs(core).map(ref => ref.value)).toEqual([{ value: 3 }, { value: 4 }]);
         expect(Object.isFrozen(a)).toBe(false);
     });
 
@@ -339,7 +339,7 @@ describe('shared complete projection frame', () => {
             expect(nested).not.toHaveBeenCalled();
             expect(registry.getView('aa')?.viewInstanceId).toBe('m:1');
             expect(c.nextPublication()).not.toHaveProperty('draft');
-            expect(Object.values(retained.hold.snapshot.refs)[0]?.target.payload).toEqual({ value: 1 });
+            expect(Object.values(retained.hold.snapshot.refs)[0]?.value).toEqual({ value: 1 });
         } finally { retained.hold.release(); }
     });
 
@@ -353,6 +353,6 @@ describe('shared complete projection frame', () => {
         expect(commit(() => frame([view(aa, 'body', [ref('items', { 'file.path': 'notes/a.txt' })])])))
             .toMatchObject({ ok: true });
         expect(publish().status).toBe('published');
-        expect(publishedRefs(core)).toMatchObject([{ id: 'items', target: { payload: { 'file.path': 'notes/a.txt' } } }]);
+        expect(publishedRefs(core)).toMatchObject([{ id: 'items', value: { 'file.path': 'notes/a.txt' } }]);
     });
 });

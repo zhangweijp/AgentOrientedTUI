@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import type { AppLaunchConfig } from '@aotui/core';
-import { WORKER_PROTOCOL } from '../../spi/worker-protocol/index.js';
+import { WORKER_PROTOCOL } from '../../spi/worker-protocol/messages.js';
 import { createAppId, createDesktopId } from '../../spi/core/id-factory.js';
 import type { AppExecutionBackend, AppExecutionRequest, ExecutionReply } from '../../spi/runtime/execution-backend.js';
 import { authorSdk, executionHostFixture } from './__tests__/execution-host-fixture.js';

@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { createRuntime } from '../facades/facades.js';
+import { createRuntime } from '../index.js';
 import { createAppId, createDesktopId } from '../spi/core/id-factory.js';
 import type { RegisterAppOptions } from '../spi/runtime/kernel.interface.js';
 

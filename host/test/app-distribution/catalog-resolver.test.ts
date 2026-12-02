@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { generateKeyPairSync, sign } from 'crypto';
-import { DEFAULT_APP_CATALOG, type CatalogData } from '../../src/app-distribution/default-catalog.js';
+import type { CatalogData } from '../../src/app-distribution/catalog.js';
 import {
     resolveCatalog,
     stableStringify,
@@ -53,7 +53,7 @@ describe('catalog-resolver', () => {
         const result = await resolveCatalog();
 
         expect(result.source).toBe('builtin');
-        expect(result.catalog).toEqual(DEFAULT_APP_CATALOG);
+        expect(result.catalog.apps).toEqual([]);
         expect(result.signatureVerified).toBe(false);
     });
 
@@ -157,7 +157,7 @@ describe('catalog-resolver', () => {
         });
 
         expect(result.source).toBe('builtin');
-        expect(result.catalog).toEqual(DEFAULT_APP_CATALOG);
+        expect(result.catalog.apps).toEqual([]);
         expect(result.warnings[0]).toContain('Remote catalog unavailable');
     });
 });

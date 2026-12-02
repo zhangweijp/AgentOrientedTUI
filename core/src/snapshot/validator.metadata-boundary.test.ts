@@ -14,16 +14,16 @@ if (!empty.ok) throw new Error('Fixture Tool schema must compile');
 const emptySchema = empty.contract.schema;
 const expected = {
     canonicalContent: canonicalJson({
-        schemaVersion: 10,
+        schemaVersion: 11,
         views: [{ toolIds: [toolId], canClose: false, id: 'view', viewInstanceId: 'm:1', type: 'Type', name: 'View', body: text }],
         refs: { [refId]: { valueSchema: { type: 'object' }, scope: 'protected', id: 'ref', ownerViewId: 'view', ownerViewInstanceId: 'm:1', refType: 'Value',
-            target: { kind: 'snapshot-value', payload: { text } } } },
+            value: { text } } },
         tools: { [toolId]: { multiplicity: 'single', id: toolId, name: 'read', viewType: 'Type',  description: 'Read value',
             inputSchema: emptySchema } },
     } as any),
-    contentDigest: 'fnv1a64:e68c315f1778c9d8',
-    emptyCanonicalContent: '{"refs":{},"schemaVersion":10,"tools":{},"views":[]}',
-    emptyContentDigest: 'fnv1a64:05d5af8388735502',
+    contentDigest: 'fnv1a64:7a84632c50583b53',
+    emptyCanonicalContent: '{"refs":{},"schemaVersion":11,"tools":{},"views":[]}',
+    emptyContentDigest: 'fnv1a64:366f13c0e9bb4953',
 };
 
 function fixture() {
@@ -32,7 +32,7 @@ function fixture() {
         sourceEpoch: 1, capturedAt: 1,
         views: [{ toolIds: [toolId], canClose: false, id: 'view', viewInstanceId: 'm:1', type: 'Type', name: 'View', body: text }],
         refs: { [refId]: { valueSchema: { type: 'object' }, scope: 'protected', id: 'ref', ownerViewId: 'view', ownerViewInstanceId: 'm:1', refType: 'Value',
-            target: { kind: 'snapshot-value', payload: { text } } } },
+            value: { text } } },
         tools: { [toolId]: { multiplicity: 'single', id: toolId, name: 'read', viewType: 'Type',  description: 'Read value',
             inputSchema: emptySchema } },
     };
@@ -40,7 +40,7 @@ function fixture() {
 
 function boundaryFixture() {
     const input = fixture();
-    input.refs[refId]!.target.payload.text = 'x'.repeat(20_000);
+    input.refs[refId]!.value.text = 'x'.repeat(20_000);
     return input;
 }
 function canonicalBytes(value: unknown): number {
@@ -77,7 +77,7 @@ describe('Snapshot metadata boundary', () => {
         frozenData(checked.value.draft);
         expect(Object.isFrozen(input)).toBe(false);
         input.views[0].body = 'changed';
-        input.refs[refId].target.payload.text = 'changed';
+        input.refs[refId].value.text = 'changed';
         expect(checked.value.draft).toEqual(original);
     });
 
@@ -164,7 +164,7 @@ describe('Snapshot metadata boundary', () => {
         input.instanceId = text + '\udc00';
         input.sourceEpoch = Number.MAX_SAFE_INTEGER;
         input.capturedAt = 12_345_678_901;
-        input.refs[refId]!.target.payload.text = text.repeat(600);
+        input.refs[refId]!.value.text = text.repeat(600);
         input.views[0]!.toolIds = [];
         const frame = { ...input, tools: {} };
         const bytes = canonicalBytes(frame);

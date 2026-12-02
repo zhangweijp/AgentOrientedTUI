@@ -8,7 +8,7 @@ import { inspectObservation, observeOne, selection } from './__tests__/hosted-no
 import { localCommandBackend } from '../adapters/local-command-backend.js';
 import { startExecutionBackend, type TransportEvent } from '../adapters/execution-transport.js';
 import { readRuntimeProtocolIssue } from '../adapters/initialization-error.js';
-import { createRuntime } from '../facades/facades.js';
+import { createRuntime } from '../index.js';
 import { createAppId, createDesktopId } from '../spi/core/id-factory.js';
 import type { IDesktop, RunningApp } from '../spi/runtime/kernel.interface.js';
 import type { AppExecutionRequest, ExecutionReply } from '../spi/runtime/execution-backend.js';

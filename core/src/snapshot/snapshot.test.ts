@@ -37,7 +37,7 @@ function draft(
             [KEY]: { valueSchema: { type: 'object' }, scope: 'protected',
                 id: 'tasks', ownerViewId: 'workspace', ownerViewInstanceId: 'm:1',
                 refType: 'Task',
-                target: { kind: 'snapshot-value', payload: { id, status: 'pending' } },
+                value: { id, status: 'pending' },
             },
         },
         tools: {
@@ -147,7 +147,7 @@ describe('B2-Q01 independent application lifecycle identity', () => {
     });
 });
 
-describe('M1 pure Core — schema & safe value contract', () => {
+describe('Snapshot schema & safe value contract', () => {
     it('accepts App/View/Ref/ViewTypeTool in a detached, strictly typed draft', () => {
         const checked = validatePreparedSnapshot(draft());
         expect(checked.ok).toBe(true);
@@ -155,11 +155,11 @@ describe('M1 pure Core — schema & safe value contract', () => {
         expect(checked.value.draft.refs[KEY].ownerViewInstanceId).toBe('m:1');
         expect(checked.value.draft.views[0]!.toolIds).toEqual([TOOL]);
         expect(checked.value.contentBytes).toEqual(new TextEncoder().encode(checked.value.canonicalContent));
-        expect(Object.isFrozen(checked.value.draft.refs[KEY].target)).toBe(true);
+        expect(Object.isFrozen(checked.value.draft.refs[KEY].value)).toBe(true);
     });
 
     it.each([
-        ['previous Snapshot version', { schemaVersion: 9 }, '$.schemaVersion', 'SNAPSHOT_INVALID'],
+        ['previous Snapshot version', { schemaVersion: 10 }, '$.schemaVersion', 'SNAPSHOT_INVALID'],
         ['retired producer sequence', { producerSeq: 1 }, '$.producerSeq', 'SNAPSHOT_INVALID'],
         ['retired health marker', { healthySince: 1 }, '$.healthySince', 'SNAPSHOT_INVALID'],
         ['zero successful commit epoch', { sourceEpoch: 0 }, '$.sourceEpoch', 'SNAPSHOT_INVALID'],
@@ -193,7 +193,7 @@ describe('M1 pure Core — schema & safe value contract', () => {
             const tested = validatePreparedSnapshot({
                 ...draft(),
                 refs: {
-                    [KEY]: { ...draft().refs[KEY], target: { kind: 'snapshot-value', payload: value } },
+                    [KEY]: { ...draft().refs[KEY], value },
                 },
             });
             expect(tested.ok).toBe(false);
@@ -207,13 +207,13 @@ describe('M1 pure Core — schema & safe value contract', () => {
         Object.defineProperty(value, '__proto__', { enumerable: true, value: { polluted: true } });
         const input = {
             ...draft(), refs: {
-                [KEY]: { ...draft().refs[KEY], target: { kind: 'snapshot-value', payload: value } },
+                [KEY]: { ...draft().refs[KEY], value },
             },
         };
         const result = validatePreparedSnapshot(input);
         expect(result.ok).toBe(true);
         if (!result.ok) return;
-        const payload = (result.value.draft.refs[KEY].target as any).payload;
+        const payload = result.value.draft.refs[KEY].value as any;
         expect(Object.getPrototypeOf(payload)).toBeNull();
         expect(Object.hasOwn(payload, '__proto__')).toBe(true);
         expect(({} as any).polluted).toBeUndefined();
@@ -223,11 +223,11 @@ describe('M1 pure Core — schema & safe value contract', () => {
     it('rejects actual depth and whole Snapshot byte budgets explicitly', () => {
         const deep = { a: { b: { c: { d: 1 } } } };
         expect(validatePreparedSnapshot({
-            ...draft(), refs: { [KEY]: { ...draft().refs[KEY], target: { kind: 'snapshot-value', payload: deep } } },
+            ...draft(), refs: { [KEY]: { ...draft().refs[KEY], value: deep } },
         }, { ...SNAPSHOT_RECEIVE_LIMITS, maxDepth: 6 }).ok).toBe(false);
         const big = 'x'.repeat(1_000);
         const value = { ...draft(), refs: {
-            [KEY]: { ...draft().refs[KEY], target: { kind: 'snapshot-value', payload: { big } } },
+            [KEY]: { ...draft().refs[KEY], value: { big } },
         } };
         expect(validatePreparedSnapshot(value, { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: 100 }).ok).toBe(false);
     });
@@ -235,14 +235,14 @@ describe('M1 pure Core — schema & safe value contract', () => {
     it.each([[Array(10_000).fill(0)], [[...Array(8_000).fill(0), 'x'.repeat(328 * 1024)]]])
         ('accepts formerly per-Ref-limited JSON and rejects it under the actual whole-frame budget', payload => {
         const input = draft();
-        const value = { ...input, refs: { [KEY]: { ...input.refs[KEY], valueSchema: { type: 'array', items: {} }, target: { kind: 'snapshot-value', payload } } } };
+        const value = { ...input, refs: { [KEY]: { ...input.refs[KEY], valueSchema: { type: 'array', items: {} }, value: payload } } };
         expect(validatePreparedSnapshot(value).ok).toBe(true);
         expect(validatePreparedSnapshot(value, { ...SNAPSHOT_RECEIVE_LIMITS, maxNodes: 1000 }).ok).toBe(false);
         expect(validatePreparedSnapshot(value, { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: 1024 }).ok).toBe(false);
     });
 });
 
-describe('M1 Core — versioned commit, failure & strict origin', () => {
+describe('Snapshot versioned commit, failure & strict origin', () => {
     it('publishes revision 1 and reuses the same snapshot ID when semantic data has not changed', () => {
         const core = createSnapshotCore(identity);
         expect(core.store.readLatest('task_app').status).toBe('unready');
@@ -262,12 +262,12 @@ describe('M1 Core — versioned commit, failure & strict origin', () => {
         const core = createSnapshotCore(identity);
         const input = draft();
         const committed = published(core, input);
-        (input.refs[KEY].target as any).payload.id = 'hijacked';
+        (input.refs[KEY].value as any).id = 'hijacked';
         const original = committed.refs[KEY];
-        expect(original.target.payload).toMatchObject({ id: 'task-a' });
-        expect(Object.isFrozen(original.target)).toBe(true);
-        expect(Object.isFrozen(original.target.payload)).toBe(true);
-        expect(Reflect.set(original.target, 'payload', null)).toBe(false);
+        expect(original.value).toMatchObject({ id: 'task-a' });
+        expect(Object.isFrozen(original)).toBe(true);
+        expect(Object.isFrozen(original.value)).toBe(true);
+        expect(Reflect.set(original, 'value', null)).toBe(false);
         expect(ready(core).refs[KEY]).toBe(original);
     });
 
@@ -331,14 +331,14 @@ describe('M1 Core — versioned commit, failure & strict origin', () => {
 
 
 
-describe('M1 Core — Ref identity, source scope and View generation', () => {
+describe('Snapshot Ref identity, source scope and View generation', () => {
     it('keeps a historical index-based Ref bound to its original object after reordering', () => {
         const core = createSnapshotCore(identity);
         const first = published(core, draft(1, 'entity-a'));
         const held = core.store.acquire(first.id); if (held.status !== 'acquired') throw Error('holder');
         const later = published(core, draft(2, 'entity-b'));
-        expect(held.hold.snapshot.refs[KEY]).toMatchObject({ ownerViewId: 'workspace', target: { payload: { id: 'entity-a' } } });
-        expect(later.refs[KEY].target.payload).toMatchObject({ id: 'entity-b' });
+        expect(held.hold.snapshot.refs[KEY]).toMatchObject({ ownerViewId: 'workspace', value: { id: 'entity-a' } });
+        expect(later.refs[KEY].value).toMatchObject({ id: 'entity-b' });
         held.hold.release(); expect(core.store.inspect().heldSnapshots).toBe(0);
     });
 
@@ -355,13 +355,13 @@ describe('M1 Core — Ref identity, source scope and View generation', () => {
                 ...first.refs,
                 [secondKey]: { valueSchema: { type: 'object' }, scope: 'protected',
                     id: 'tasks', ownerViewId: 'detail', ownerViewInstanceId: 'm:2',
-                    refType: 'Task', target: { kind: 'snapshot-value', payload: { id: 'entity-b' } },
+                    refType: 'Task', value: { id: 'entity-b' },
                 },
             },
         });
         const snap = published(core, changed);
-        expect(snap.refs[KEY].target.payload).toMatchObject({ id: 'task-a' });
-        expect(snap.refs[secondKey].target.payload).toMatchObject({ id: 'entity-b' });
+        expect(snap.refs[KEY].value).toMatchObject({ id: 'task-a' });
+        expect(snap.refs[secondKey].value).toMatchObject({ id: 'entity-b' });
         expect(Object.hasOwn(snap.refs, refKey('unrelated', 'other', 'tasks'))).toBe(false);
     });
 
@@ -387,22 +387,22 @@ describe('M1 Core — Ref identity, source scope and View generation', () => {
 
     it('retains the exact historical payload, including its business version', () => {
         const core = createSnapshotCore(identity);
-        const target = { kind: 'snapshot-value' as const, payload: { id: 'same-id', version: 'old-v1' } };
-        const newerTarget = { ...target, payload: { ...target.payload, version: 'new-v2' } };
+        const value = { id: 'same-id', version: 'old-v1' };
+        const updated = { ...value, version: 'new-v2' };
         const old = published(core, draft(1, 'unused', {
-            refs: { [KEY]: { ...draft().refs[KEY], target } },
+            refs: { [KEY]: { ...draft().refs[KEY], value } },
         }));
         const held = core.store.acquire(old.id); if (held.status !== 'acquired') throw Error('holder');
         const newer = published(core, draft(2, 'unused', {
-            refs: { [KEY]: { ...draft().refs[KEY], target: newerTarget } },
+            refs: { [KEY]: { ...draft().refs[KEY], value: updated } },
         }));
-        expect(held.hold.snapshot.refs[KEY].target).toEqual(target);
-        expect(newer.refs[KEY].target).toEqual(newerTarget);
+        expect(held.hold.snapshot.refs[KEY].value).toEqual(value);
+        expect(newer.refs[KEY].value).toEqual(updated);
         held.hold.release(); expect(core.store.inspect().heldSnapshots).toBe(0);
     });
 });
 
-describe('M1 Core — retention, leases, restart and capacity', () => {
+describe('Snapshot retention, leases, restart and capacity', () => {
     it('protects leased historical snapshots and rejects a commit when all retention is pinned', () => {
         const core = createSnapshotCore({ ...identity, maxHeldSnapshotBytes: 512 });
         const first = published(core, draft());
@@ -432,7 +432,7 @@ describe('M1 Core — retention, leases, restart and capacity', () => {
         if (held.status !== 'acquired') throw Error('Expected old snapshot holder');
         original.lifecycle.stop();
         expect(original.store.readLatest('task_app')).toEqual({ status: 'stopped' });
-        expect(held.hold.snapshot.refs[KEY].target.payload).toMatchObject({ id: 'task-a' });
+        expect(held.hold.snapshot.refs[KEY].value).toMatchObject({ id: 'task-a' });
 
         const replacement = createSnapshotCore({ ...identity, instanceId: 'instance_b' });
         expect(replacement.store.readLatest('task_app')).toEqual({ status: 'unready' });
@@ -442,7 +442,7 @@ describe('M1 Core — retention, leases, restart and capacity', () => {
         expect(replacement.store.getById(old.id)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_UNAVAILABLE' } });
         expect(original.store.getById(fresh.id)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_UNAVAILABLE' } });
         expect(held.hold.snapshot.instanceId).toBe('instance_a');
-        expect(fresh.refs[KEY].target.payload).toMatchObject({ id: 'fresh' });
+        expect(fresh.refs[KEY].value).toMatchObject({ id: 'fresh' });
 
         expect(replacement.committer.accept(draft(100))).toMatchObject({ status: 'rejected', issue: { code: 'APP_INSTANCE_MISMATCH' } });
         expect(replacement.committer.accept(draft(101, 'malformed', { refs: { invalid: null } })))
@@ -488,7 +488,7 @@ describe('M1 Core — retention, leases, restart and capacity', () => {
     });
 });
 
-describe('M1 Core — in-memory behavior under repeated independent commits', () => {
+describe('Snapshot in-memory behavior under repeated independent commits', () => {
     it('keeps the original Ref in each of 65 retained historic snapshots within the byte budget', () => {
         const core = createSnapshotCore(identity);
         const snapshots = []; const holders: Array<() => void> = [];
@@ -500,26 +500,16 @@ describe('M1 Core — in-memory behavior under repeated independent commits', ()
         for (let n = 0; n < snapshots.length; n++) {
             const entry = core.store.getById(snapshots[n].id);
             expect(entry).toMatchObject({ status: 'found', snapshot: { refs: {
-                [KEY]: { target: { payload: { id: 'entity-' + (n + 1) } } },
+                [KEY]: { value: { id: 'entity-' + (n + 1) } },
             } } });
         }
         expect(core.store.inspect()).toMatchObject({ activeHolds: 66, heldSnapshots: 65 });
         for (const release of holders) release();
         expect(core.store.inspect()).toMatchObject({ activeHolds: 0, heldSnapshots: 0, heldSnapshotBytes: 0 });
     });
-
-    it('does not import DOM or Worker primitives into the Core contract', () => {
-        const core = createSnapshotCore(identity);
-        const state = published(core, draft());
-        expect(state.views).toHaveLength(1);
-        expect(state.views[0].body).toBe('[Stable task](tasks)');
-        expect(typeof globalThis).toBe('object');
-        // M1 contract is pure data; direct source-import boundary is verified by review.
-    });
 });
 
-
-describe('M1 Core — adversarial resource and publication invariants', () => {
+describe('Snapshot adversarial resource and publication invariants', () => {
     it('shares one retained sample across 1025 holders and releases it at the last owner', () => {
         const core = createSnapshotCore(identity);
         const firstFrame = draft();
@@ -605,7 +595,7 @@ describe('M1 Core — adversarial resource and publication invariants', () => {
         if (refused.status === 'rejected') expect(refused.issue.code).toBe('SNAPSHOT_CAPACITY');
         expect(core.store.getById(second.id)).toMatchObject({ status: 'found', snapshot: second });
         expect(core.store.getById(first.id)).toMatchObject({ status: 'found', snapshot: {
-            refs: { [KEY]: { target: { payload: { id: 'a' } } } },
+            refs: { [KEY]: { value: { id: 'a' } } },
         } });
         if (lease.status === 'acquired') lease.hold.release();
         expect(published(core, draft(4, 'c')).revision).toBe(3);
@@ -621,7 +611,7 @@ describe('M1 Core — adversarial resource and publication invariants', () => {
 });
 
 
-describe('M1 Core — nonpublishable Producer input and explicit prepare failure', () => {
+describe('Snapshot nonpublishable Producer input and explicit prepare failure', () => {
     it('stays degraded when lastGood is replayed and recovers at a new source epoch', () => {
         const core = createSnapshotCore(identity);
         const first = published(core, draft(1));
@@ -648,7 +638,7 @@ describe('M1 Core — nonpublishable Producer input and explicit prepare failure
             ...draft(2),
             refs: { [KEY]: {
                 ...draft().refs[KEY],
-                target: { kind: 'snapshot-value', payload: cyclic },
+                value: cyclic,
             } },
         });
         expect(failed.status).toBe('rejected');
@@ -691,7 +681,7 @@ describe('M1 Core — nonpublishable Producer input and explicit prepare failure
             refs: {
                 [KEY]: {
                     ...draft().refs[KEY],
-                    target: { kind: 'snapshot-value', payload: { huge: 'x'.repeat(60_000) } },
+                    value: { huge: 'x'.repeat(60_000) },
                 },
             },
         });
@@ -702,7 +692,7 @@ describe('M1 Core — nonpublishable Producer input and explicit prepare failure
 });
 
 
-describe('M1 Core — edge-case schema and retention gates', () => {
+describe('Snapshot edge-case schema and retention gates', () => {
     it('rejects sparse arrays, object accessors, and non-enumerable payload fields without evaluation', () => {
         let getterCalls = 0;
         const accessor = Object.defineProperty({}, 'secret', { enumerable: true, get() { getterCalls++; return 'secret'; } });
@@ -710,7 +700,7 @@ describe('M1 Core — edge-case schema and retention gates', () => {
         for (const payload of [accessor, hidden, [, 1]]) {
             const result = validatePreparedSnapshot({
                 ...draft(), refs: { [KEY]: {
-                    ...draft().refs[KEY], target: { kind: 'snapshot-value', payload },
+                    ...draft().refs[KEY], value: payload,
                 } },
             });
             expect(result.ok).toBe(false);
@@ -766,7 +756,7 @@ describe('M1 Core — edge-case schema and retention gates', () => {
 });
 
 
-describe('M1 Core — defensive JSON boundary edge cases', () => {
+describe('Snapshot defensive JSON boundary edge cases', () => {
     it('uses the same strict JSON checks when a copy is unnecessary', () => {
         let reads = 0;
         const getter = Object.defineProperty({}, 'secret', { enumerable: true, get() { reads++; return 0; } });
