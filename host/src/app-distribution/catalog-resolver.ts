@@ -2,8 +2,7 @@ import { createPublicKey, verify } from 'crypto';
 import os from 'os';
 import path from 'path';
 import { promises as fs } from 'fs';
-import { DEFAULT_APP_CATALOG, type CatalogData } from './default-catalog.js';
-import { isCatalogData } from './catalog.js';
+import { isCatalogData, type CatalogData } from './catalog.js';
 
 interface CatalogTrustKeyConfig {
     keyId: string;
@@ -134,7 +133,7 @@ export async function resolveCatalog(options: CatalogResolverOptions = {}): Prom
 
     return {
         source: 'builtin',
-        catalog: DEFAULT_APP_CATALOG,
+        catalog: { version: 1, updatedAt: '2026-12-02T00:00:00.000Z', apps: [] },
         signatureVerified: false,
         warnings
     };

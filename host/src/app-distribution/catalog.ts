@@ -1,4 +1,18 @@
-import { DEFAULT_APP_CATALOG, type CatalogAppEntry, type CatalogData } from './default-catalog.js';
+export interface CatalogAppEntry {
+    id: string;
+    name: string;
+    packageName: string;
+    description: string;
+    latestVersion: string;
+    keywords?: string[];
+    homepage?: string;
+}
+
+export interface CatalogData {
+    version: number;
+    updatedAt: string;
+    apps: CatalogAppEntry[];
+}
 
 export interface CatalogSearchResult extends CatalogAppEntry {
     score: number;
@@ -27,7 +41,7 @@ export function isCatalogData(value: unknown): value is CatalogData {
     ));
 }
 
-export function searchCatalog(query: string | undefined, catalog: CatalogData = DEFAULT_APP_CATALOG): CatalogSearchResult[] {
+export function searchCatalog(query: string | undefined, catalog: CatalogData): CatalogSearchResult[] {
     const normalized = (query ?? '').trim().toLowerCase();
     if (!normalized) {
         return catalog.apps.map((app) => ({ ...app, score: 1 }));

@@ -79,10 +79,10 @@ describe('AppsTab', () => {
                 enabled: true,
                 installedAt: '2026-03-05T00:00:00.000Z',
                 autoStart: true,
-                originalSource: 'npm:@aotui/system-terminal',
+                originalSource: 'npm:@example/terminal',
                 distribution: {
                     type: 'npm',
-                    packageName: '@aotui/system-terminal',
+                    packageName: '@example/terminal',
                     resolvedVersion: '0.1.0',
                     installedPath: '/tmp/system-terminal',
                 },
