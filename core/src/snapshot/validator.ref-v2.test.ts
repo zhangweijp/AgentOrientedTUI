@@ -9,7 +9,7 @@ describe('R01 qualified Ref Snapshot admission', () => {
     it.each(['valid', 'unknown-marker', 'malformed-profile', 'mutating'])('checks %s before publication', kind => {
         const core = createSnapshotCore({ appId: 'app', instanceId: 'run' });const id = JSON.stringify(['app', 'File', 'read']);
         const schema: any = JSON.parse(JSON.stringify(c.contract.schema));if (kind === 'unknown-marker') schema['x-aotui-parameter-contract'] = 'UNKNOWN';if (kind === 'malformed-profile') delete schema.additionalProperties;
-        const result = core.committer.accept({ schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId: 'app', instanceId: 'run', sourceEpoch: 1, capturedAt: 1,
+        const result = core.committer.accept({ schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId: 'app', instanceId: 'run', sourceEpoch: 1,
             views: [{ toolIds: [id], canClose: false, id: 'aa', viewInstanceId: 'm:1', type: 'File', name: 'File', body: 'File' }], refs: {},
             tools: { [id]: { multiplicity: 'single', id, name: 'read', viewType: 'File',  description: 'Read', inputSchema: schema } } }, [{ name: 'File', multiplicity: 'single', contextual: false, hasClose: true, id: 'aa', tools: [{ name: 'read', description: 'Read', inputSchema: c.contract.schema }] }]);
         expect(result.status).toBe(kind === 'valid' || kind === 'mutating' ? 'published' : 'rejected');
@@ -20,7 +20,7 @@ describe('R01 qualified Ref Snapshot admission', () => {
         try {
             const key = refKey('aa', 'm:1', id);
             const result = core.committer.accept({ schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId: 'app', instanceId: 'run',
-                sourceEpoch: 1, capturedAt: 1, tools: {},
+                sourceEpoch: 1, tools: {},
                 views: [{ toolIds: [], canClose: false, id: 'aa', viewInstanceId: 'm:1', type: 'File', name: 'File',
                     body: 'File' }],
                 refs: { [key]: { id, ownerViewId: 'aa', ownerViewInstanceId: 'm:1', refType: 'string', scope: 'public',
@@ -71,7 +71,8 @@ describe('complete Ref root addresses at publication', () => {
             const path = '$.refs[' + JSON.stringify(refKey(viewId, 'm:2', refIdAt(4097))) + '].id';
             expect(failed.issue).toMatchObject({ code: 'SNAPSHOT_INVALID', path,
                 message: expect.stringContaining('Ref entry 2 in $.refs') });
-            expect(registry.getView(viewId)?.viewInstanceId).toBe('m:1');
+            expect(registry.readViewId('File', original)).toBe(viewId);
+            expect(registry.readViewId('File', replacement)).toBeUndefined();
             expect(producer.publishTo(core.committer)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
 
             const overview = { type: 'Overview', body: 'No refs', refs: [] };
@@ -96,7 +97,7 @@ describe('complete Ref root addresses at publication', () => {
                 }];
             }));
             return { ...identity, schemaVersion: SNAPSHOT_SCHEMA_VERSION, sourceEpoch,
-                capturedAt: sourceEpoch, refs, tools: {},
+                refs, tools: {},
                 views: [{ id: viewId, viewInstanceId, type: 'File', name: 'File', body: 'File', canClose: false, toolIds: [] }],
             };
         }

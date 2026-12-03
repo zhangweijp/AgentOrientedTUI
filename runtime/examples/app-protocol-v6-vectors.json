@@ -1,11 +1,11 @@
 {
   "hello": {
     "protocol": "aotui-app",
-    "major": 5
+    "major": 6
   },
   "unknownOptional": "example.future-feature",
   "unknownRequired": "example.mandatory-feature",
-  "incompatibleMajor": 4,
+  "incompatibleMajor": 5,
   "text": "Read <文件> & review 🙂\r\nEOF",
   "xmlText": "Read &lt;文件&gt; &amp; review 🙂&#13;\nEOF",
   "viewTypes": [
@@ -62,5 +62,53 @@
     "badFinalInput": "E_INVALID_ARGS",
     "noTerminal": "ACTION_OUTCOME_UNKNOWN",
     "legacyFields": "E_INVALID_ARGS"
+  },
+  "dataDomain": {
+    "maxSafeJsonNumber": 9007199254740991,
+    "negativeZeroNormalized": 0,
+    "rejectOutOfRange": [9007199254740992, -9007199254740992],
+    "rejectLeadingBomUtf8Hex": "efbbbf",
+    "rejectDuplicateDecodedKeysRaw": "{\"\\u0061\":1,\"a\":2}",
+    "preserveWellFormedUnicode": "A\u001bB🙂\uffff"
+  },
+  "firstSealNormalization": {
+    "requiredRootFields": ["type", "properties", "additionalProperties"],
+    "equivalentRequiredOrders": [
+      ["β", "α"],
+      ["α", "β"]
+    ],
+    "reservedTopLevelToolParam": "view_id"
+  },
+  "openingSemantics": {
+    "format": "m:<positive-integer>",
+    "reservedFixedIdExample": {
+      "fixedSingleId": "fd_2",
+      "firstMultipleId": "fd_3"
+    }
+  },
+  "projectionFailed": {
+    "observeReply": {
+      "type": "reply",
+      "id": "obs-2",
+      "appId": "files",
+      "instanceId": "inst-1",
+      "status": "projection_failed",
+      "sourceEpoch": 2,
+      "issue": {
+        "code": "SNAPSHOT_INVALID",
+        "message": "Producer projection failed."
+      }
+    },
+    "update": {
+      "type": "update",
+      "appId": "files",
+      "instanceId": "inst-1",
+      "reason": "projection_failed",
+      "sourceEpoch": 2,
+      "issue": {
+        "code": "SNAPSHOT_INVALID",
+        "message": "Producer projection failed."
+      }
+    }
   }
 }

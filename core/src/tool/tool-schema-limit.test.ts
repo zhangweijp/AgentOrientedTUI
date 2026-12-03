@@ -18,7 +18,7 @@ const declarations = (inputSchema: JsonValue) => [{ name: 'Note', multiplicity: 
 const identity = { appId: 'app', instanceId: 'run' };
 const toolId = JSON.stringify(['app', 'Note', 'read']);
 const draft = (inputSchema: JsonValue, seq: number) => ({
-  schemaVersion: SNAPSHOT_SCHEMA_VERSION, ...identity, sourceEpoch: seq, capturedAt: seq,
+  schemaVersion: SNAPSHOT_SCHEMA_VERSION, ...identity, sourceEpoch: seq,
   views: [{ toolIds: [toolId], canClose: false, id: 'note_1', viewInstanceId: 'm:1', type: 'Note', name: 'Note', body: String(seq) }], refs: {},
   tools: { [toolId]: { multiplicity: 'multiple', id: toolId, name: 'read', viewType: 'Note',  description: 'Read', inputSchema } },
 });

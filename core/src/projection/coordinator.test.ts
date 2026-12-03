@@ -144,7 +144,8 @@ describe('shared complete projection frame', () => {
                 ok: false, issue: { code: 'SNAPSHOT_INVALID', path: '$.refs' },
             });
             expect(publish().status).toBe('rejected');
-            expect(registry.getView('editor_1')?.viewInstanceId).toBe(receiver.viewInstanceId);
+            expect(registry.readViewId('File', key)).toBe(receiver.viewId);
+            expect(registry.readViewId('File', 'discarded')).toBeUndefined();
             // Probe the registry directly to identify which handler it retained while the source is degraded.
             expect(await registry.invokeTypeTool(tool, receiver, {}, { file: 'test.txt' })).toMatchObject({ result: { data: { file: 'test.txt' } } });
 
@@ -175,12 +176,12 @@ describe('shared complete projection frame', () => {
         expect(diagnostic).toMatchObject({ code: 'SNAPSHOT_CAPACITY' });
         expect(publish()).toMatchObject({ status: 'rejected', issue: diagnostic });
         expect(c.token().epoch).toBe(1);
-        expect(registry.getView('aa')?.viewInstanceId).toBe('m:1');
-        expect(registry.getView('bb')).toBeUndefined();
+        expect(registry.readViewId('File', aa)).toBe('aa');
+        expect(registry.readViewId('Other', bb)).toBeUndefined();
         expect(core.store.readLatest('app')).toMatchObject({ status: 'degraded' });
         expect(core.store.readLatest('app')).not.toHaveProperty('lastGood');
         expect(complete([view()])).toMatchObject({ ok: true });
-        expect(publish()).toMatchObject({ status: 'published', snapshot: { revision: 2 } });
+        expect(publish()).toMatchObject({ status: 'published', snapshot: { revision: 2, views: [{ id: 'aa', viewInstanceId: 'm:1' }] } });
         c.close();
         expect(complete([view()])).toMatchObject({ok:false,issue:{code:'APP_STOPPED'}});
     });
@@ -200,8 +201,9 @@ describe('shared complete projection frame', () => {
         const first = replace ? { ...before, key: 'replacement' } : before;
         expect(commit(() => frame([first, view(bb, oversizedBody())])))
             .toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_CAPACITY' } });
-        expect(registry.getView('aa')?.viewInstanceId).toBe('m:1');
-        expect(registry.getView('bb')).toBeUndefined();
+        expect(registry.readViewId('File', aa)).toBe('aa');
+        if (replace) expect(registry.readViewId('File', first.key)).toBeUndefined();
+        expect(registry.readViewId('Other', bb)).toBeUndefined();
         expect(publish().status).toBe('rejected');
         expect(c.token().epoch).toBe(1);
         expect(core.store.readLatest('app')).toMatchObject({ status: 'degraded' });
@@ -214,16 +216,20 @@ describe('shared complete projection frame', () => {
     });
 
     it.each([false, true])('rejects an oversized frame without installing it (prior healthy frame: %s)', hasBaseline => {
-        const { c, frame, commit, registry } = fixture();
+        const { c, frame, commit, registry, publish } = fixture();
         if (hasBaseline) expect(commit(frame).ok).toBe(true);
         const half = LOCAL_JSON_LIMITS.maxApproxBytes / 4;
         const large = [view(aa, 'a'.repeat(half)), view(bb, 'b'.repeat(half))];
         expect(commit(() => frame(large)))
             .toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_CAPACITY' } });
         expect(registry.inspect().views).toBe(hasBaseline ? 2 : 0);
-        expect(registry.getView('aa')?.viewInstanceId).toBe(hasBaseline ? 'm:1' : undefined);
-        expect(registry.getView('bb')?.viewInstanceId).toBe(hasBaseline ? 'm:2' : undefined);
+        expect(registry.readViewId('File', aa)).toBe(hasBaseline ? 'aa' : undefined);
+        expect(registry.readViewId('Other', bb)).toBe(hasBaseline ? 'bb' : undefined);
         expect(c.token().epoch).toBe(hasBaseline ? 1 : 0);
+        expect(commit(frame).ok).toBe(true);
+        expect(publish()).toMatchObject({ status: 'published', snapshot: { views: [
+            { id: 'aa', viewInstanceId: 'm:1' }, { id: 'bb', viewInstanceId: 'm:2' },
+        ] } });
     });
 
     it('fails closed if installation cannot be certified, and rejects close during preparation', () => {
@@ -337,8 +343,10 @@ describe('shared complete projection frame', () => {
             })).toMatchObject({ ok: false });
             expect(publish().status).toBe('rejected');
             expect(nested).not.toHaveBeenCalled();
-            expect(registry.getView('aa')?.viewInstanceId).toBe('m:1');
+            expect(registry.readViewId('File', aa)).toBe('aa');
+            expect(registry.readViewId('File', 'replacement')).toBeUndefined();
             expect(c.nextPublication()).not.toHaveProperty('draft');
+            expect(retained.hold.snapshot.views[0]).toMatchObject({ id: 'aa', viewInstanceId: 'm:1' });
             expect(Object.values(retained.hold.snapshot.refs)[0]?.value).toEqual({ value: 1 });
         } finally { retained.hold.release(); }
     });

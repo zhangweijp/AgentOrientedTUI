@@ -19,7 +19,7 @@ const valueSchema = { type: 'object', properties: { text: { type: 'string' } } }
 function fixture(options: Omit<SnapshotStoreOptions, 'appId' | 'instanceId'> & { viewCount?: number; start?: boolean; instanceId?: string } = {}) {
     const { viewCount = 2, start = true, instanceId = identity.instanceId, ...limits } = options;
     const source = { ...identity, instanceId };
-    const core = createSnapshotCore({ ...source, now: () => 0, ...limits });
+    const core = createSnapshotCore({ ...source, ...limits });
     const producer = new SemanticProjectionCoordinator({ identity: () => source });
     const registry = createViewOwnedTools(source.appId, source.instanceId);
     registry.defineViewTypes([{ name: 'File', multiplicity: 'multiple', contextual: true,
@@ -264,7 +264,8 @@ describe('Sample and underlying data retention', () => {
             expect(previewCommittedApp(f.core.store, identity.appId, identity.instanceId)).toEqual({ status: 'previewed',
                 ...identity, views: source.views.map(({ toolIds: _, canClose: __, ...view }) => view),
             });
-            f.core.lifecycle.invalidatePublication({ code: 'SNAPSHOT_INVALID', message: 'render failed' });
+            f.core.committer.reportPrepareFailure({ ...identity, sourceEpoch: f.producer.token().epoch,
+                issue: { code: 'SNAPSHOT_INVALID', message: 'render failed' } });
             expect(previewCommittedApp(f.core.store, identity.appId, identity.instanceId)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
             expect(f.operations.begin(retain)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
             f.publish('recovered', 0);
@@ -282,7 +283,8 @@ describe('Sample and underlying data retention', () => {
             const prepared = f.begin();
             const originalId = original.snapshot.id;
             f.publish('different');
-            f.core.lifecycle.invalidatePublication({ code: 'SNAPSHOT_INVALID', message: 'render failed' });
+            f.core.committer.reportPrepareFailure({ ...identity, sourceEpoch: f.producer.token().epoch,
+                issue: { code: 'SNAPSHOT_INVALID', message: 'render failed' } });
             const observed = f.operations.complete(prepared.reservation, allSnapshotGrants({ source: prepared.source }));
             if (observed.status !== 'observed') throw Error(observed.issue.code);
             expect(observed.observation.views.map(view => view.body)).toEqual(['before', 'before']);

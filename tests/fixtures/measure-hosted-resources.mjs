@@ -121,7 +121,7 @@ app["run"](connection=MeasuredConnection())
         const view = checkBody(snapshot, 0);
         const descriptor = snapshot.refs.find(ref => ref.viewId === view.id);
         assert.ok(descriptor);
-        return `$ref.${snapshot.appId}.${view.id}.${descriptor.refId}`;
+        return `${snapshot.appId}.${view.id}.${descriptor.refId}`;
     });
     function refBytes(address) {
         const value = turn.inspectRef(address, 'value');
@@ -167,7 +167,8 @@ app["run"](connection=MeasuredConnection())
         try {
             assert.throws(() => desktop.beginTurn(), { code: 'TURN_PREPARING_EXISTS' });
             for (const snapshot of candidate.snapshots) checkBody(snapshot, generation);
-            const planInput = { turn: candidate.turn, apps, catalog, capabilities: [] };
+            const planInput = { turn: candidate.turn, apps: apps.map(({ appId, instanceId }) => ({ appId, instanceId })),
+                catalog, capabilities: [] };
             const compact = projectDesktop({ ...planInput, compact: true });
             const full = projectDesktop(planInput);
             assert.equal(full.status, 'ready');

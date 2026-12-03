@@ -55,7 +55,13 @@ signatures from the selected pages and their original business declarations.
 Both routes use the same Runtime entry for Ref resolution, binding, authorization
 and parameter validation. Apps own business state and permissions.
 
-The Driver checks the Native tools against the selected Provider's schema policy. The Console derives its declarations from the App's business schemas. Each entrance routes calls to the page openings it advertised. The Source adopts their per-page union after the complete request passes the Host's budget check. Layout trials share one observation. A Host calling the Source directly can obtain the policy with `createProviderToolSchemaPolicy(config)`.
+The Driver checks the Native tools against the selected Provider's schema policy.
+The Console derives its declarations from the App's business schemas. When both
+entrances are enabled, a business tool appears only if both can present it.
+The Source adopts one set of per-page tool grants after the complete request
+passes the Host's budget check. Native and Console calls to the same page and
+tool use the same grant. Layout trials share one observation. A Host calling
+the Source directly can obtain the policy with `createProviderToolSchemaPolicy(config)`.
 
 For a pending Runtime call, the Source reports `INVOCATION_PENDING` with the
 `accepted` outcome so the Agent can check the original operation before retrying.
@@ -103,25 +109,16 @@ is called in a new run. Output and pending callbacks are scoped to their own
 run. Use separate local names when saving copies of the Console bindings.
 Window recovery turns contain only their management Tools.
 
-Console input has a required code string, optional imports array (at most 256 complete addresses), and, in scoped mode only, optional reset boolean. Omitted imports and an empty array both select zero values. Supply an array when selecting imports. The standard schema never changes for strict mode; if a Provider cannot represent it, run_code and its bindings are omitted together. This is an explicit Native-only plan, not a removal of ordinary Tool grants.
+Console input has a required JavaScript code string, an optional imports array
+(at most 256 complete addresses), and an optional reset boolean. If a Provider
+cannot represent the standard schema, the Source publishes the Native tools
+and omits `run_code` and its bindings.
 
-### One-shot Console
-
-For a fresh environment on every call, explicitly supply the one-shot executor.
-Its function body supports erasable TypeScript, `await`, `return`, `inspect(...)`
-and `console.log(...)`. The Source still presents the same `run_code` name with
-the one-shot description and its own parameter schema.
-
-```js
-import { SemanticAOTUIDrivenSource, createNodeConsoleExecutor } from '@aotui/agent-driver-adapter';
-
-export function createConsoleSource(desktop, options = {}) {
-    return new SemanticAOTUIDrivenSource(desktop, {
-        onReceiptPending: options.onReceiptPending,
-        consoleExecutor: createNodeConsoleExecutor({ nodePath: options.nodePath, timeoutMs: options.timeoutMs }),
-    });
-}
-```
+A custom `consoleExecutor` implements `ScopedConsoleExecutor` with
+`mode: 'scoped'`, one live session, `reset`, and `dispose()`. The former
+`createNodeConsoleExecutor` and one-shot custom executors are retired, including
+their per-call process startup, erasable TypeScript function bodies, and function
+`return` values. Use top-level `await` and `inspect(value)` in the scoped Console.
 
 Add this Source to the Driver as usual. A custom Host can use the captured
 `tools`, `messages`, `adopt()`, `executeTool()`, and `release()`

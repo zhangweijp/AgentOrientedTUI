@@ -43,8 +43,10 @@ export async function runManagedHost(localPath: string, dataDirectory: string) {
             const view = snapshot.views.find(page => page.type === 'Detail');
             const otherView = second.observation.views.find(page => page.type === 'Detail');
             if (!view || !otherView) throw Error('Detail page unavailable');
-            const plan = projectDesktop({ turn, apps: [app, { ...secondary, nativeViews: [],
-                ptcViews: [{ viewId: otherView.id, toolIds: otherView.toolIds }] }],
+            const plan = projectDesktop({ turn, entrances: ['native', 'ptc'],
+                apps: [{ appId: app.appId, instanceId: app.instanceId },
+                    { appId: secondary.appId, instanceId: secondary.instanceId,
+                        viewGrants: [{ viewId: otherView.id, toolIds: otherView.toolIds }] }],
                 catalog: desktop.listApps().map(entry => ({ app: entry })), capabilities: [] });
             const adopted = adoptPresentation(desktop, turn, plan);
             if (adopted.status === 'rejected') throw Error(adopted.issue.code);
@@ -65,8 +67,6 @@ export async function runManagedHost(localPath: string, dataDirectory: string) {
             }
             const consoleTool = plan.ptcTools.find(tool => tool.appId === secondary.appId && tool.name.endsWith('-ordinary'));
             if (!consoleTool) throw Error('PTC Tool unavailable');
-            const noNative = await adopted.invokeNative(consoleTool.name, { view_id: otherView.id, text: 'forbidden' }, 'example-0');
-            if (noNative.kind !== 'rejected' || noNative.issue.code !== 'TOOL_UNAVAILABLE') throw Error(JSON.stringify(noNative));
             const called = await adopted.invokePtc(consoleTool.name, { view_id: otherView.id, text: '$ref.literal' }, undefined, 'example-0', 1);
             if (called.kind !== 'invocation' || called.result.status !== 'completed' || !called.result.result.success)
                 throw Error(JSON.stringify(called));

@@ -22,7 +22,7 @@ class ProtocolError(RuntimeError):
 
 
 class RuntimeClient:
-    def __init__(self, executable, *, protocol="aotui-stdio", major_version=6, required=(), optional=()):
+    def __init__(self, executable, *, protocol="aotui-stdio", major_version=7, required=(), optional=(), default_timeout=None):
         required = tuple(required)
         self.process = subprocess.Popen([executable], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         text=True, encoding="utf-8")
@@ -31,9 +31,11 @@ class RuntimeClient:
         self.window_notes = {}
         self.layout_revision = 0
         self.layout_lock = Lock()
+        self._default_timeout = default_timeout
         self._lock = Lock()
         self._pending = {}
         self._events = Queue()
+        self._uncorrelated = Queue()
         self._failure = None
         self._closing = False
         self._reader = Thread(target=self._read, daemon=True)
@@ -79,8 +81,18 @@ class RuntimeClient:
             self._reader.join()
             self.process.stdout.close()
 
-    def call(self, method, **params):
-        return self.send(method, **params).result()
+    def call(self, method, *, timeout=None, **params):
+        wait_limit = self._default_timeout if timeout is None else timeout
+        future = self.send(method, **params)
+        try:
+            return future.result(timeout=wait_limit)
+        except TimeoutError as error:
+            with self._lock:
+                removed = self._pending.pop(future.request_id, None)
+            if removed is None:
+                return future.result()
+            error.request_id = future.request_id
+            raise
 
     def send(self, method, **params):
         future = Future()
@@ -92,7 +104,8 @@ class RuntimeClient:
                 raise RuntimeError("Runtime connection is closing")
             self.request_id += 1
             request_id = self.request_id
-            line = json.dumps({"id": request_id, "method": method, "params": params}) + "\n"
+            future.request_id = request_id
+            line = json.dumps({"id": request_id, "method": method, "params": params}, allow_nan=False) + "\n"
             self._pending[request_id] = method, params.get("turnId"), future
             try:
                 self.process.stdin.write(line)
@@ -109,6 +122,13 @@ class RuntimeClient:
             raise event
         return event
 
+    def next_uncorrelated(self, timeout=None):
+        reply = self._uncorrelated.get(timeout=timeout)
+        if isinstance(reply, Exception):
+            self._uncorrelated.put(reply)
+            raise reply
+        return reply
+
     def _read(self):
         failure = RuntimeError("Runtime connection closed")
         try:
@@ -117,10 +137,17 @@ class RuntimeClient:
                 if "event" in reply and "id" not in reply:
                     self._events.put(reply)
                     continue
-                request_id = reply["id"]
+                request_id = reply.get("id")
+                if request_id is None:
+                    # Uncorrelated protocol diagnostics never cancel unrelated in-flight waits.
+                    self._uncorrelated.put(reply)
+                    continue
                 with self._lock:
-                    if type(request_id) is not int or request_id not in self._pending:
-                        raise RuntimeError(f"Unexpected Runtime reply {reply!r}")
+                    if type(request_id) not in (int, str) or request_id not in self._pending:
+                        # Late replies for timed-out calls and unknown IDs are delivered on next_uncorrelated()
+                        # with their original id, without retaining abandoned request IDs.
+                        self._uncorrelated.put(reply)
+                        continue
                     method, requested_turn, future = self._pending[request_id]
                     if "error" not in reply:
                         result = reply["result"]
@@ -143,6 +170,7 @@ class RuntimeClient:
             for _, _, future in pending.values():
                 future.set_exception(failure)
             self._events.put(failure)
+            self._uncorrelated.put(failure)
 
 
 def register_module(client, installation_id, folder, **options):

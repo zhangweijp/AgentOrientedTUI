@@ -11,7 +11,7 @@ import sys
 
 
 PROTOCOL = "aotui-app"
-MAJOR = 5
+MAJOR = 6
 MAX_LINE_BYTES = 16 * 1024 * 1024
 MAX_FILE_READ_BYTES = 16 * 1024 * 1024
 MAX_TERMINAL_BYTES = 520 * 1024
@@ -165,7 +165,8 @@ class FilesApp:
 
     def update(self, reason, issue=None):
         self.connection.send({"type": "update", "appId": self.app_id, "instanceId": self.instance_id,
-                              "reason": reason, **({"issue": issue} if issue is not None else {})})
+                              "reason": reason,
+                              **({"sourceEpoch": self.frame["sourceEpoch"], "issue": issue} if issue is not None else {})})
 
     def request_attention(self):
         if "attention" in self.capabilities:
@@ -212,8 +213,10 @@ class FilesApp:
     def sample(self, request):
         if set(request) != {"type", "id"}:
             return {"status": "failed", "issue": problem("APP_PROTOCOL_INVALID", "Expected an observe request.")}
-        if self.stopping or self.fault is not None or self.frame is None:
+        if self.stopping or self.frame is None:
             return {"status": "failed", "issue": self.fault or problem("SNAPSHOT_UNAVAILABLE", "No healthy Frame.")}
+        if self.fault is not None:
+            return {"status": "projection_failed", "sourceEpoch": self.frame["sourceEpoch"], "issue": self.fault}
         return {"status": "done", "frame": self.frame}
 
     def open_regular_file(self, name, mode):

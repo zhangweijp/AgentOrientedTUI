@@ -64,6 +64,8 @@ export type ReadPublicRefsResult = Readonly<{ status: 'ready'; refs: readonly Pu
 export interface Turn<App = InstanceInteraction> {
     readonly isCurrent: boolean;
     observe(apps: readonly App[]): Promise<ObserveResult>;
+    /** Original observations, available after observe settles and before adoption or release. */
+    readObservations(): readonly AppObserveResult[] | undefined;
     adopt(selection: TurnSelection): AdoptTurnResult;
     invoke(request: Invocation, options?: WaitOptions): Promise<InvokeResult>;
     inspectRef(address: string, mode: InspectRefMode): InspectRefResult;

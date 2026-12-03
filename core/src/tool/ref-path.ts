@@ -27,8 +27,10 @@ export interface LocalRefUse {
 }
 
 export function formatRefPath(path: RefPath): string {
-    return path.map(segment => typeof segment === 'string' && isRefDotProperty(segment)
-        ? '.' + segment : '[' + JSON.stringify(segment) + ']').join('');
+    return path.map(segment => {
+        if (typeof segment === 'number') return '[' + segment + ']';
+        return isRefDotProperty(segment) ? '.' + segment : '[' + JSON.stringify(segment) + ']';
+    }).join('');
 }
 
 /** The caller owns a captured snapshot value. Only its own JSON keys and indices are traversed. */
@@ -55,8 +57,7 @@ export function isArrayElementPath(path: RefPath): boolean {
 }
 
 export function refPath(param: string, index?: number): string {
-    const key = isRefDotProperty(param) ? '.' + param : '[' + JSON.stringify(param) + ']';
-    return ('$' + key + (index === undefined ? '' : '[' + index + ']')).slice(0, 512);
+    return ('$' + formatRefPath(index === undefined ? [param] : [param, index])).slice(0, 512);
 }
 
 export function scopeAllows(scope: RefScope, publisher: string, receiver: string, sameApp = true): boolean {

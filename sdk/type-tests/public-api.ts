@@ -1,6 +1,6 @@
 import {
     createApp, defineViewType,
-    type AppAuthorContext, type AppID, type AppLaunchConfig, type AppLifecycleCallbacks,
+    type AppAuthorContext, type AppExecutionDiagnostic, type AppID, type AppLaunchConfig, type AppLifecycleCallbacks,
     type CreateAppConfig, type DesktopID, type FrameRef, type Issue, type JsonSchemaObject, type PublishResult,
     type StandardJSONSchemaV1, type ToolError, type ToolResult, type TUIAppFactory,
 } from '@aotui/sdk';
@@ -17,14 +17,21 @@ type PublicChecks = [
     Assert<Equal<AppLaunchConfig, JsonObject>>,
     Assert<Equal<AppAuthorContext['launchConfig'], AppLaunchConfig | undefined>>,
     Assert<Equal<AppAuthorContext['signal'], AbortSignal>>,
-    Assert<Equal<keyof AppLifecycleCallbacks, 'close'>>,
+    Assert<Equal<keyof AppLifecycleCallbacks, 'close' | 'onDiagnostic'>>,
+    Assert<Equal<keyof AppExecutionDiagnostic, 'phase' | 'code' | 'message' | 'viewType' | 'viewId' | 'tool' | 'path' | 'cause'>>,
     Assert<Equal<keyof AppAuthorContext, 'appId' | 'desktopId' | 'launchConfig' | 'signal' | 'registerLifecycle' |
         'defineViewTypes' | 'publish' | 'readViewId' | 'requestAttention'>>,
 ];
 void (null as unknown as PublicChecks);
 
 const Note = defineViewType({ name: 'Note', multiplicity: 'single' });
-const cleanup: AppLifecycleCallbacks = { async close() {} };
+const cleanup: AppLifecycleCallbacks = {
+    async close() {},
+    onDiagnostic(diagnostic) {
+        const phase: 'tool' | 'closeView' | 'close' = diagnostic.phase;
+        void [phase, diagnostic.code, diagnostic.message, diagnostic.viewType, diagnostic.viewId, diagnostic.tool, diagnostic.path, diagnostic.cause];
+    },
+};
 const config: CreateAppConfig = {
     app_name: 'public_api_types',
     initialize(context) {
@@ -49,7 +56,7 @@ const config: CreateAppConfig = {
 export const factory: TUIAppFactory = createApp(config);
 const managed: CoreFactory = factory;
 const receive = factory.connect(packet => { const json: JsonObject = packet; void json; });
-receive({ type: 'hello', protocol: 'aotui-app', major: 5 });
+receive({ type: 'hello', protocol: 'aotui-app', major: 6 });
 // @ts-expect-error The App module exports connect rather than a Runtime lifecycle injection.
 factory.initialize;
 void managed;

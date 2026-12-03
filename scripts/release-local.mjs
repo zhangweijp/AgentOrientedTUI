@@ -194,7 +194,7 @@ function build(name) {
                 assert.deepEqual(metadata.bin, { 'aotui-stdio': 'dist/stdio.js' });
                 const files = read(path.join(out, payload.file));
                 for (const file of ['dist/stdio.js', 'dist/examples/files/app.mjs', 'examples/files/aoapp.json',
-                    'examples/python-host.py', 'examples/stdio-v6-vectors.json', 'examples/app-protocol-v5-vectors.json'])
+                    'examples/python-host.py', 'examples/stdio-v7-vectors.json', 'examples/app-protocol-v6-vectors.json'])
                     assert.ok(Object.hasOwn(files, file), 'Missing Runtime package file ' + file);
                 assert.ok(!Object.keys(files).some(file => /^dist\/cli(?:\/|[.-])/.test(file)));
             }
@@ -256,7 +256,7 @@ function consumerInputs(profile, folder) {
     json(path.join(folder, 'package.json'), { private: true, type: 'module',
         packageManager: packageJson(inputs).packageManager,
         dependencies: { ...direct, ...(host && {
-            typebox: sdk.devDependencies.typebox,
+            typebox: packageJson(path.join(inputs, 'core')).dependencies.typebox,
             ai: driver.dependencies.ai, zod: driver.devDependencies.zod,
             '@ai-sdk/provider-utils': driver.dependencies['@ai-sdk/provider-utils'],
         }) },

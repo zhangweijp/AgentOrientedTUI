@@ -1,6 +1,11 @@
-import { createRuntime, type AppExecutionBackend, type IDesktop, type Invocation, type RunningApp, type Turn } from '@aotui/runtime';
+import { createRuntime, type AppExecutionBackend, type IDesktop, type Invocation, type RunningApp,
+    type RuntimeConfigInput, type Turn } from '@aotui/runtime';
 import type { Receipt, ReceiptAccess } from '@aotui/core';
 import { adoptPresentation, projectDesktop, type BoundPresentation, type StandardInvocationResult } from '@aotui/runtime/adapters';
+
+export const supportedConfig: RuntimeConfigInput = { worker: { timeoutMs: 60_000, maxWorkers: 12 } };
+// @ts-expect-error Runtime accepts only its declared configuration domains.
+export const unknownConfig: RuntimeConfigInput = { unexpected: {} };
 
 export function register(desktop: IDesktop, modulePath: string): void {
     desktop.registerApp({ installationId: 'files', name: 'files', modulePath, config: { folder: 'example' } });
@@ -32,7 +37,7 @@ export function configured(backend: AppExecutionBackend) {
 }
 
 export function standard(desktop: IDesktop, turn: Turn<RunningApp>, app: RunningApp): BoundPresentation {
-    const candidate = projectDesktop({ turn, apps: [{ ...app, nativeViews: [], ptcViews: [] }], capabilities: ['open', 'close'],
+    const candidate = projectDesktop({ turn, entrances: ['native', 'ptc'], apps: [{ appId: app.appId, instanceId: app.instanceId, viewGrants: [] }], capabilities: ['open', 'close'],
         catalog: desktop.listApps().map(entry => ({ app: entry })), excludedTools: [] });
     const result = adoptPresentation(desktop, turn, candidate, { allowApp: entry => entry.status === 'running' });
     if (result.status === 'rejected') throw Error(result.issue.message);

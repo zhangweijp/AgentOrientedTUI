@@ -3,7 +3,6 @@ import { createHash } from 'node:crypto';
 import { readFile, realpath, writeFile } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { getTurnObservations } from '@aotui/core/host';
 import { readAppFactory } from '@aotui/core';
 import { createDesktopId, createRuntime } from '@aotui/runtime';
 import { DEFAULT_AOTUI_SYSTEM_INSTRUCTION } from '@aotui/runtime/adapters';
@@ -122,7 +121,7 @@ try {
             if (!run.context) {
                 run.context = context;
                 const [preparing] = run.preparations;
-                run.observations = new Map(getTurnObservations(preparing).map(result => {
+                run.observations = new Map(preparing.readObservations().map(result => {
                     assert.equal(result.status, 'observed', JSON.stringify(result));
                     return [result.observation.appId, result.observation];
                 }));

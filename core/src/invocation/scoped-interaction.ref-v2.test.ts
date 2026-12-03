@@ -202,11 +202,12 @@ it('rejects legacy request fields and malformed slot declarations before authori
         { ...valid, refSlots: null }, { ...valid, refSlots: Array(1) }, { ...valid, refSlots: [{ index: 0 }] },
         { ...valid, refSlots: [{ param: 'body', index: '0' }] },
         { ...valid, refSlots: [{ param: 'body', address: 'writer.file.selected' }] },
+        { ...valid, refSlots: [{ param: 'body', index: 9007199254740992 }] },
     ]) {
         expect(await turn.invoke(malformed as Invocation)).toMatchObject({ ...unavailable, issue: { code: 'INVOCATION_INVALID' } });
     }
-    for (const slots of [[{ param: 'body' }, { param: 'body' }], [{ param: 'body', index: 9007199254740992 }],
-        [{ param: 'absent' }]]) {
+    for (const slots of [[{ param: 'body' }, { param: 'body' }], [{ param: 'body', index: -1 }],
+        [{ param: 'body', index: 1.5 }], [{ param: 'absent' }]]) {
         expect(await turn.invoke({ ...valid, refSlots: slots })).toMatchObject({ ...unavailable, issue: { code: 'TOOL_INVALID_ARGS' } });
     }
     expect(writer.calls.authorized).toEqual([]);

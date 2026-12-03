@@ -61,18 +61,19 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
                 views: forged.views, tools: {} });
             const unchanged = f.sample();
             expect(unchanged).toMatchObject({ status: 'unchanged', snapshot: { views: [original] } });
-            expect(f.registry.getView(original.id)?.viewInstanceId).toBe(original.viewInstanceId);
+            expect(f.registry.readViewId('Single', key)).toBe(original.id);
 
             const invalid = () => ({ views: [page(replacement)], accept: install });
             expect(commitAppFrame(f.projection, f.registry, invalid).ok).toBe(false);
             expect(install).not.toHaveBeenCalled();
-            expect(f.registry.getView(original.id)?.viewInstanceId).toBe(original.viewInstanceId);
+            expect(f.registry.readViewId('Single', key)).toBe(original.id);
+            expect(f.registry.readViewId('Single', replacement)).toBeUndefined();
 
             expect(f.commit(page(replacement)).ok).toBe(true);
             const next = f.sample();
             if (next.status === 'rejected') throw Error(next.issue.message);
             expect(next.snapshot.views[0]).toMatchObject({ id: original.id, viewInstanceId: 'm:2', body: 'body' });
-            expect(f.registry.getView(original.id)?.viewInstanceId).toBe('m:2');
+            expect(f.registry.readViewId('Single', replacement)).toBe(original.id);
         } finally { f.dispose(); }
     });
 
@@ -96,12 +97,15 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             }] });
             expect(Object.isFrozen(f.registry.viewTypes()[0])).toBe(true);
             expect(f.commit(c, b, a).ok).toBe(true);
-            expect(f.registry.getView('tab_2')?.viewInstanceId).toBe('m:2');
-            expect(f.registry.getView('tab_1')?.viewInstanceId).toBe('m:3');
-            expect(f.registry.getView('Guide')?.viewInstanceId).toBe('m:4');
+            expect(f.sample()).toMatchObject({ status: 'published', snapshot: { views: [
+                { id: 'Guide', viewInstanceId: 'm:4' }, { id: 'tab_1', viewInstanceId: 'm:3' }, { id: 'tab_2', viewInstanceId: 'm:2' },
+            ] } });
             expect(f.commit({ ...c, body: '' } as any).ok).toBe(false);
             expect(f.commit(a, b, c, tab()).ok).toBe(true);
-            expect(f.registry.getView('tab_5')?.viewInstanceId).toBe('m:5');
+            expect(f.sample()).toMatchObject({ status: 'published', snapshot: { views: [
+                { id: 'tab_2', viewInstanceId: 'm:2' }, { id: 'tab_1', viewInstanceId: 'm:3' },
+                { id: 'Guide', viewInstanceId: 'm:4' }, { id: 'tab_5', viewInstanceId: 'm:5' },
+            ] } });
         } finally { f.dispose(); }
     });
 
@@ -130,7 +134,7 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             expect(sampled.snapshot).not.toHaveProperty('viewContexts');
             state.target.name = 'b'; state.target.fields.push(3); state.canRun = false;
             expect(f.commit(page(key, state)).ok).toBe(true);
-            expect(f.registry.getView(view.id)?.viewInstanceId).toBe(view.viewInstanceId);
+            expect(f.registry.readViewId(view.type, key)).toBe(view.id);
             expect(await f.registry.invokeTypeTool(tool, receiver, {}, captured)).toMatchObject({ status: 'completed' });
             expect(await f.registry.closeView(view.type, receiver, captured)).toMatchObject({ status: 'completed' });
             expect(read.mock.calls[0]![1]?.target).toEqual({ name: 'a', fields: [1, 2] });
@@ -138,9 +142,10 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             expect(enabled).toHaveBeenCalledTimes(4);
             const later = vi.fn(execute);
             expect(f.commit({ ...page('fresh', state), bindings: [{ name: 'read', execute: later }] } as unknown as AppFrameView).ok).toBe(false);
-            expect(f.registry.getView(view.id)?.viewInstanceId).toBe(view.viewInstanceId);
+            expect(f.registry.readViewId(view.type, key)).toBe(view.id);
+            expect(f.registry.readViewId(view.type, 'fresh')).toBeUndefined();
             expect(f.commit(page('fresh', state)).ok).toBe(true);
-            expect(f.registry.getView(view.id)?.viewInstanceId).toBe('m:2');
+            expect(f.sample()).toMatchObject({ status: 'published', snapshot: { views: [{ id: view.id, viewInstanceId: 'm:2' }] } });
             expect(await f.registry.invokeTypeTool(tool, receiver, {}, captured))
                 .toMatchObject({ status: 'rejected', issue: { code: 'VIEW_INSTANCE_REVOKED' } });
             expect(await f.registry.closeView(view.type, receiver, captured))
@@ -238,7 +243,7 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             expect(read).toHaveBeenCalledOnce();
             reject = false;
             expect(f.commit(page(replacement)).ok).toBe(true);
-            expect(f.registry.getView(view.id)?.viewInstanceId).toBe('m:2');
+            expect(f.sample()).toMatchObject({ status: 'published', snapshot: { views: [{ id: view.id, viewInstanceId: 'm:2' }] } });
         } finally { f.dispose(); }
     });
 
@@ -292,7 +297,7 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             expect(predicate).not.toHaveBeenCalled();
             expect(get).not.toHaveBeenCalled();
             expect(f.commit(page('fresh', {good:1})).ok).toBe(true);
-            expect(f.registry.getView('tab_1')?.viewInstanceId).toBe('m:1');
+            expect(f.sample()).toMatchObject({ status: 'published', snapshot: { views: [{ id: 'tab_1', viewInstanceId: 'm:1' }] } });
         } finally { f.dispose(); }
     });
 
@@ -305,7 +310,7 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             expect(f.registry.inspect().views).toBe(0);
             expect(commitAppFrame(f.projection, f.registry, (async () => ({views: []})) as any).ok).toBe(false);
             expect(f.commit(tab()).ok).toBe(true);
-            expect(f.registry.getView('tab_2')?.viewInstanceId).toBe('m:2');
+            expect(f.sample()).toMatchObject({ status: 'published', snapshot: { views: [{ id: 'tab_2', viewInstanceId: 'm:2' }] } });
         } finally { f.dispose(); }
     });
 
@@ -384,15 +389,14 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             expect(ok).toMatchObject({ ok: true });
             const result = f.sample();
             if (result.status === 'rejected') throw Error(result.issue.message);
-            expect(result.snapshot.views[0]?.body).toBe(body);
-            expect(f.registry.getView(ok.ok ? ok.viewId('Tab', key)! : '')?.viewInstanceId).toBe('m:2');
+            expect(result.snapshot.views[0]).toMatchObject({ id: 'tab_2', viewInstanceId: 'm:2', body });
             expect(f.commit(tab(key), page('fresh', { nodes: Array(1_000_000_000) })).ok).toBe(false);
             for (let i = 0; i <= LOCAL_JSON_LIMITS.maxDepth; i++) deep = { deep };
             expect(f.commit(tab(key), page('fresh', deep)).ok).toBe(false);
             expect(f.registry.inspect().views).toBe(2);
             expect(f.projection.token().epoch).toBe(1);
             expect(f.commit(tab(key)).ok).toBe(true);
-            expect(f.registry.getView('tab_2')?.viewInstanceId).toBe('m:2');
+            expect(f.sample()).toMatchObject({ status: 'published', snapshot: { views: [{ id: 'tab_2', viewInstanceId: 'm:2' }] } });
         } finally { f.dispose(); }
     });
 
@@ -439,9 +443,12 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             const observed = f.sample();
             const latest = f.core.store.readLatest(identity.appId);
             const issue = { path: '$.views[0].context', code: kind === 'malformed' ? 'SNAPSHOT_SERIALIZATION_ERROR' : 'SNAPSHOT_CAPACITY',
-                message: expect.stringMatching(kind === 'malformed' ? /finite JSON/ : /byte budget/) };
+                message: expect.stringMatching(kind === 'malformed' ? /bounded JSON/ : /byte budget/) };
             if (kind === 'malformed') {
                 expect(result).toMatchObject({ ok: false, issue });
+                expect(Object.getOwnPropertyDescriptor(result, 'cause')).toMatchObject({ enumerable: false, value: {
+                    path: expect.stringContaining(secretKey), message: expect.stringMatching(/finite JSON/),
+                } });
                 expect(publication).toMatchObject({ failure: { sourceEpoch: epoch, issue } });
             } else {
                 expect(result.ok).toBe(true);
@@ -476,7 +483,9 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             ]);
             const commit = (pages: readonly AppFrameView[]) => commitAppFrame(projection, registry, () => ({ views: pages }));
             expect(commit([anchor]).ok).toBe(true);
-            const before = registry.getView('Single');
+            const initial = projection.nextPublication();
+            if (!('draft' in initial)) throw new Error(initial.failure.issue.message);
+            const before = initial.draft.views[0]!;
             const failed = commit([anchor, ...views]);
             expect(failed).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_CAPACITY', path: expect.stringContaining('.toolIds') } });
             if (mode === 'fixed') expect(evaluated).toBe(0);
@@ -484,7 +493,7 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
                 expect(evaluated).toBeGreaterThan(0);
                 expect(evaluated).toBeLessThan(views.length * tools.length);
             }
-            expect(registry.getView('Single')).toBe(before);
+            expect(registry.readViewId(anchor.type, anchor.key)).toBe(before.id);
             expect(registry.inspect().views).toBe(1);
             expect(projection.token()).toEqual({ ready: true, epoch: 1 });
             expect(projection.nextPublication()).toMatchObject({ failure: { sourceEpoch: 1, issue: { code: 'SNAPSHOT_CAPACITY' } } });
@@ -495,6 +504,7 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             expect(recovered.viewId('Product', views[0]!.key)).toBe('Product_2');
             const publication = projection.nextPublication();
             if (!('draft' in publication)) throw new Error(publication.failure.issue.message);
+            expect(publication.draft.views[0]).toEqual(before);
             expect(publication.draft.views[1]!.toolIds).toHaveLength(mode === 'conditional' ? 0 : tools.length);
             expect(publication.draft.sourceEpoch).toBe(2);
         } finally { projection.close(); registry.dispose(); }

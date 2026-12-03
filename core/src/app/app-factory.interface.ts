@@ -1,7 +1,7 @@
 import { isInstanceName, type JsonObject } from '../snapshot/types.js';
 
 export const APP_PROTOCOL = 'aotui-app';
-export const APP_PROTOCOL_MAJOR = 5;
+export const APP_PROTOCOL_MAJOR = 6;
 
 type Receive = (packet: JsonObject) => void;
 

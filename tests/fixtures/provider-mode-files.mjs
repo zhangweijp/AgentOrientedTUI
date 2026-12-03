@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { getTurnObservations } from '@aotui/core/host';
 import { jsonSchema } from '@aotui/agent-driver-v2';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import { createRuntime } from '@aotui/runtime';
@@ -370,7 +369,7 @@ export async function claudeBackgroundFiles(folder) {
         const tools = { ...context.tools, [REGEX_SEARCH]: searchTool,
             ...(liveEdit ? { [edit]: { ...liveEdit, providerOptions: { anthropic: { deferLoading: true } } } } : {}) };
         const turn = preparing;
-        const observed = turn && getTurnObservations(turn)?.find(result => result.status === 'observed' &&
+        const observed = turn?.readObservations()?.find(result => result.status === 'observed' &&
             result.observation.instanceId === running.instanceId)?.observation;
         const fit = context.fitModelBudget;
         return { ...context, tools, ...(context.adopt ? { async adopt() {

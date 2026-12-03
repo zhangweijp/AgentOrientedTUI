@@ -130,9 +130,8 @@ it.each([
                 const messages = next.messages.map(message => String(message.content)).join('\n');
                 expect(messages).toContain(code);
                 expect(messages).toContain(path);
-                const diagnostics = messages + JSON.stringify(desktop.getSystemLogs());
-                expect(diagnostics).not.toContain('PRIVATE_CONTEXT_COMMAND_KEY');
-                expect(diagnostics).not.toContain('PRIVATE_CONTEXT_COMMAND_VALUE');
+                expect(messages).not.toContain('PRIVATE_CONTEXT_COMMAND_KEY');
+                expect(messages).not.toContain('PRIVATE_CONTEXT_COMMAND_VALUE');
                 expect(turn.inspectRef('privacy.work.text', 'value')).toEqual({ status: 'ready', value: 'pre-fault-ref' });
             } finally { await next.release?.(); }
         } finally { source.dispose(); }

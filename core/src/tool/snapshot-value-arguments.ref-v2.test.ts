@@ -13,7 +13,7 @@ function fixture(declareName = true, requiredName = 'File') {
     if (!compiled.ok) throw Error('fixture');
     const { contract } = compiled;
     const core = createSnapshotCore({ appId: 'app', instanceId: 'run' });const id = JSON.stringify(['app', 'File', 'read']);let seq = 0;
-    const publish = (label: string) => core.committer.accept({ schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId: 'app', instanceId: 'run', sourceEpoch: ++seq, capturedAt: seq,
+    const publish = (label: string) => core.committer.accept({ schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId: 'app', instanceId: 'run', sourceEpoch: ++seq,
         views: [{ toolIds: [id], canClose: false, id: 'aa', viewInstanceId: 'm:1', type: 'File', name: 'File', body: 'File' }],
         refs: { [refKey('aa', 'm:1', 'id')]: { valueSchema: { type: 'object' }, scope: 'protected', id: 'id', ownerViewId: 'aa', ownerViewInstanceId: 'm:1',
             ...(declareName ? { refType: 'File' } : {}), value: { label } } },

@@ -37,7 +37,6 @@ interface AppManagerOptions {
 interface DesktopOutput {
     readonly id: DesktopID;
     emitSignal(update: Pick<UpdateSignal, 'appId' | 'instanceId' | 'reason'>): void;
-    logSystem(message: string): void;
 }
 
 function invalid(path: string, reason: string): never {
@@ -96,7 +95,6 @@ export class AppManager {
 
         this.assertActive();
         this.registrations.set(installationId, { options: Object.freeze(options), backend: execution });
-        this.desktop.logSystem(`Registered application installation: ${installationId} (${name})`);
     }
 
     private nextAppId(name: string): AppID {
@@ -168,7 +166,6 @@ export class AppManager {
             if (this.runs.get(appId) !== run || owner.isClosing) throw closeError('APP_MANAGER_CLOSED');
             run.opened = true;
             run.opening = undefined;
-            this.desktop.logSystem(`Started app: ${appId}`);
             emit('app_opened');
             return owner;
         } catch (cause) {

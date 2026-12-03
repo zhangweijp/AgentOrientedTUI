@@ -1,9 +1,9 @@
 import { MessageChannel, Worker } from 'node:worker_threads';
 import { checkJsonLimits } from '@aotui/core';
 import {
-    captureExecutionReply, captureExecutionUpdate, WORKER_MESSAGE_LIMITS, invocationObject, readExecutionReply,
+    captureExecutionUpdate, exact, WORKER_MESSAGE_LIMITS, invocationObject, readExecutionReply, text,
 } from './worker-message-capture.js';
-import { WORKER_PROTOCOL, type MainToWorkerMessage, type WorkerBoot } from '../spi/worker-protocol/messages.js';
+import type { MainToWorkerMessage, WorkerBoot } from '../spi/worker-protocol/messages.js';
 import type { AppExecutionBackend, AppExecutionIssue } from '../spi/runtime/execution-backend.js';
 import type { TransportEvents } from './execution-transport.js';
 
@@ -39,23 +39,17 @@ export const nodeWorkerBackend: AppExecutionBackend = {
         }
         port1.on('message', (input: unknown) => {
             if (!invocationObject(input) || input.appId !== appId || input.instanceId !== instanceId) return;
+            if (input.kind === 'waitFailed') {
+                if (exact(input, ['kind', 'appId', 'instanceId', 'id']) && text(input.id))
+                    (emit as TransportEvents)({ kind: 'waitFailed', ...identity, id: input.id });
+                return;
+            }
             if (input.kind === 'update') {
                 const update = captureExecutionUpdate(input);
                 if (update) emit(update);
                 return;
             }
             if (input.kind !== 'reply') return;
-            if (input.status === 'ready') {
-                const { protocol, ...details } = input;
-                const ready = captureExecutionReply(details);
-                if (ready?.status !== 'ready') return;
-                emit(protocol === WORKER_PROTOCOL ? ready : {
-                    ...ready, status: 'failed', issue: {
-                        code: 'WORKER_PROTOCOL_UNSUPPORTED', message: 'The Worker must use ' + WORKER_PROTOCOL,
-                    },
-                });
-                return;
-            }
             const reply = readExecutionReply(input);
             if (reply) (emit as TransportEvents)(reply);
         });
@@ -80,7 +74,7 @@ export const nodeWorkerBackend: AppExecutionBackend = {
                 if (channelEnded) throw new Error('The Worker response channel is closed');
                 const message: MainToWorkerMessage = request.kind === 'initialize'
                     ? { ...request, kind: 'initialize', ...identity, desktopId, modulePath, name, toolsEnabled,
-                        protocol: WORKER_PROTOCOL, ...(config === undefined ? {} : { config }) }
+                        ...(config === undefined ? {} : { config }) }
                     : { ...request, ...identity } as MainToWorkerMessage;
                 try {
                     checkJsonLimits(message, WORKER_MESSAGE_LIMITS);

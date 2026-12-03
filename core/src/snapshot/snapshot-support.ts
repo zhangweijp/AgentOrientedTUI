@@ -1,3 +1,5 @@
+import type { Issue } from '../errors.js';
+import { sanitizeDiagnosticText } from './json.js';
 import { SNAPSHOT_SCHEMA_VERSION, SNAPSHOT_PREPARE_ISSUE_CODES, type SnapshotPrepareIssue } from './types.js';
 
 // Allocation guard for the local JavaScript JSON walker. These are not wire rules.
@@ -33,12 +35,26 @@ export function isSnapshotPrepareIssueCode(code: unknown): code is SnapshotPrepa
     return SNAPSHOT_PREPARE_ISSUE_CODES.some(allowed => allowed === code);
 }
 
+export function publicFrameIssue(issue: Issue): Issue {
+    const path = /^(\$\.(?:frame|(?:frame\.)?views\[\d+\])\.context|\$\.viewContexts)(?:\[|$)/.exec(issue.path ?? '')?.[1];
+    return path === undefined ? issue : {
+        code: isSnapshotPrepareIssueCode(issue.code) ? issue.code : 'SNAPSHOT_INVALID',
+        path, message: 'View Context could not be captured as bounded JSON data',
+    };
+}
+
 export function captureSnapshotPrepareIssue(input: { code?: unknown; message?: unknown; path?: unknown } | null | undefined): SnapshotPrepareIssue {
     const { code, message, path } = input ?? {};
+    const safeCode = isSnapshotPrepareIssueCode(code) ? code : 'SNAPSHOT_INVALID';
+    const safe = publicFrameIssue({
+        code: safeCode,
+        message: typeof message === 'string' ? message : 'Semantic producer failed',
+        ...(typeof path === 'string' ? { path } : {}),
+    });
     return {
-        code: isSnapshotPrepareIssueCode(code) ? code : 'SNAPSHOT_INVALID',
-        message: typeof message === 'string' ? message.slice(0, 160) : 'Semantic producer failed',
-        ...(typeof path === 'string' ? { path: path.slice(0, 512) } : {}),
+        code: safeCode,
+        message: sanitizeDiagnosticText(safe.message, 160),
+        ...(safe.path === undefined ? {} : { path: sanitizeDiagnosticText(safe.path, 512) }),
     };
 }
 

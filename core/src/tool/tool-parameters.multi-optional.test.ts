@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { SNAPSHOT_SCHEMA_VERSION } from '../snapshot/types.js';
 import { canonicalJson, compileToolParameters, utf8Size, type AppObservation, type JsonObject, type RefSlot } from '../index.js';
-import { createAppInteraction, createSnapshotCore, createTurnCoordinator, prepareViewTypeParameters } from '../host.js';
+import { createAppInteraction, createSnapshotCore, createTurnCoordinator } from '../host.js';
 import { createViewOwnedTools } from '../producer.js';
 import { refKey } from '../snapshot/snapshot-support.js';
-import { refSelectionKey } from './snapshot-value-arguments.js';
+import { prepareViewTypeParameters, refSelectionKey } from './snapshot-value-arguments.js';
 import { prepareMountedFrame } from './view-owned-tools.js';
 
 const ref = (kind = 'Note', payload: any = { type: 'object' }) => ({
@@ -46,7 +46,7 @@ function fixture(fields: Record<string, any> = { a: ref(), b: ref() }, required 
     const visible = Object.keys(values).map(id => ({ refId: id, viewId: view.viewId, viewInstanceId: view.viewInstanceId }));
     function publish(next = values) {
         const n = ++seq;
-        const result = core.committer.accept({ schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId: 'app', instanceId: 'run', sourceEpoch: n, capturedAt: n,
+        const result = core.committer.accept({ schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId: 'app', instanceId: 'run', sourceEpoch: n,
             views: [{ toolIds: view.toolIds, canClose: view.canClose, id: view.viewId, type: view.viewType, viewInstanceId: view.viewInstanceId, name: 'Notes', body: 'Current notes ' + n }],
             refs: Object.fromEntries(Object.entries(next).map(([id, payload]) => [refKey(view.viewId, view.viewInstanceId, id), { scope: 'protected',
                 id, ownerViewId: view.viewId, ownerViewInstanceId: view.viewInstanceId, valueSchema: Array.isArray(payload) ? { type: 'array', items: {} } : { type: 'object' },

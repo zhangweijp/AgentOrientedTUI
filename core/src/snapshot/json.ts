@@ -1,6 +1,117 @@
 import type { Issue } from '../errors.js';
 import type { JsonObject, JsonValue } from './types.js';
 
+export const MAX_SAFE_JSON_NUMBER = Number.MAX_SAFE_INTEGER;
+
+/** C1 shared numeric domain: finite binary64 within safe integer magnitude. */
+export function isSafeJsonNumber(value: unknown): value is number {
+    return typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= MAX_SAFE_JSON_NUMBER;
+}
+
+/** Reject lone UTF-16 surrogates while preserving valid pairs, controls and noncharacters. */
+export function isWellFormedUnicode(value: string): boolean {
+    for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdfff) {
+            if (code > 0xdbff) return false;
+            const next = value.charCodeAt(i + 1);
+            if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+            i++;
+        }
+    }
+    return true;
+}
+
+/**
+ * Sanitize diagnostic text to well-formed Unicode (replacing lone surrogates with U+FFFD)
+ * and optionally truncate without splitting surrogate pairs.
+ */
+export function sanitizeDiagnosticText(value: string, maxUnits?: number, suffix = ''): string {
+    if (maxUnits !== undefined && maxUnits <= 0) return '';
+    const safeSuffix = suffix ? (isWellFormedUnicode(suffix) ? suffix : sanitizeDiagnosticText(suffix)) : '';
+    if (maxUnits === undefined) {
+        if (isWellFormedUnicode(value)) return value;
+        let out = '';
+        for (let i = 0; i < value.length; i++) {
+            const code = value.charCodeAt(i);
+            if (code >= 0xd800 && code <= 0xdfff) {
+                const next = value.charCodeAt(i + 1);
+                if (code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+                    out += value.slice(i, i + 2);
+                    i++;
+                } else {
+                    out += '\uFFFD';
+                }
+            } else {
+                out += value[i]!;
+            }
+        }
+        return out;
+    }
+    if (value.length <= maxUnits && isWellFormedUnicode(value)) return value;
+    const budget = maxUnits - safeSuffix.length;
+    if (budget <= 0) return safeSuffix.length <= maxUnits ? safeSuffix : '';
+    let out = '';
+    let prefixForSuffix = '';
+    let truncated = false;
+    for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        let unit: string;
+        if (code >= 0xd800 && code <= 0xdfff) {
+            const next = value.charCodeAt(i + 1);
+            if (code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+                unit = value.slice(i, i + 2);
+                i++;
+            } else {
+                unit = '\uFFFD';
+            }
+        } else {
+            unit = value[i]!;
+        }
+        if (out.length + unit.length > maxUnits) {
+            truncated = true;
+            break;
+        }
+        out += unit;
+        if (out.length <= budget) prefixForSuffix = out;
+    }
+    return truncated ? prefixForSuffix + safeSuffix : out;
+}
+
+/** Sanitize diagnostic text to well-formed Unicode within a UTF-8 byte limit. */
+export function boundedDiagnosticText(value: string, maxBytes: number): string {
+    if (maxBytes <= 0) return '';
+    const budget = maxBytes - 3;
+    let out = '';
+    let bytes = 0;
+    let prefixForEllipsis = '';
+    let truncated = false;
+    for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        let unit: string;
+        if (code >= 0xd800 && code <= 0xdfff) {
+            const next = value.charCodeAt(i + 1);
+            if (code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+                unit = value.slice(i, i + 2);
+                i++;
+            } else {
+                unit = '\uFFFD';
+            }
+        } else {
+            unit = value[i]!;
+        }
+        const size = utf8Size(unit);
+        if (bytes + size > maxBytes) {
+            truncated = true;
+            break;
+        }
+        out += unit;
+        bytes += size;
+        if (budget >= 0 && bytes <= budget) prefixForEllipsis = out;
+    }
+    return truncated ? (budget >= 0 ? prefixForEllipsis + '…' : '') : out;
+}
+
 const snapshotError = Symbol.for('@aotui/core/snapshot-data-error');
 
 /** Parsing/normalization errors, never a business Tool error. */
@@ -62,11 +173,23 @@ export function createJsonCopier(limits: JsonCopyLimits) {
     return createJsonWalker(limits, true);
 }
 
+interface JsonCost { readonly nodes: number; readonly bytes: number; readonly depth: number }
+type CapturedRoots = WeakMap<object, JsonCost | false>;
+
+/** Both passes use the same limits and count each occurrence in their own budget. */
+export function createFrameJsonCopiers(limits: JsonCopyLimits) {
+    const roots: CapturedRoots = new WeakMap();
+    return {
+        capture: createJsonWalker(limits, true, false, undefined, undefined, { roots, record: true }),
+        assemble: createJsonWalker(limits, true, false, undefined, undefined, { roots, record: false }),
+    };
+}
+
 export function createJsonMeasurer(limits: JsonCopyLimits) {
     return createJsonWalker(limits, false);
 }
 
-/** Check a captured value against a narrower budget without building a second tree. */
+/** Check a captured value against a narrower budget and report whether it is frozen and normalized for reuse. */
 export function checkJsonLimits(input: unknown, limits: JsonCopyLimits): boolean {
     const ownership = { frozen: true };
     createJsonWalker(limits, false, false, undefined, ownership)(input);
@@ -79,7 +202,7 @@ export function copyWireJson(input: unknown, limits: WireLimits): JsonValue {
     return createJsonWalker(limits, true, false, limits.maxCanonicalBytes)(input);
 }
 
-/** Validate bounded JSON and report whether the checked tree is frozen. */
+/** Validate bounded JSON and report whether the checked tree is frozen and normalized. */
 export function checkWireJson(input: unknown, limits: WireLimits, freeze = false): boolean {
     const ownership = { frozen: true };
     createJsonWalker(limits, false, freeze, limits.maxCanonicalBytes, ownership)(input);
@@ -99,10 +222,12 @@ export function measureJson(input: unknown, limits: JsonCopyLimits): number {
 }
 
 function createJsonWalker(limits: JsonCopyLimits, clone: boolean, freeze = false, maxWireBytes?: number,
-    ownership?: { frozen: boolean }) {
+    ownership?: { frozen: boolean }, capture?: { roots: CapturedRoots; record: boolean }) {
     const ancestors = new Set<object>();
     let nodes = 0;
     let measuredBytes = 0;
+    let measurement: { depth: number; reentered: boolean } | undefined;
+    const captured = capture?.record === false ? capture.roots : undefined;
     const wire = maxWireBytes !== undefined;
     const byteLimit = maxWireBytes ?? limits.maxApproxBytes ?? Number.MAX_SAFE_INTEGER;
     function reserve(bytes: number, path: string): void {
@@ -118,7 +243,15 @@ function createJsonWalker(limits: JsonCopyLimits, clone: boolean, freeze = false
             throw new JsonCopyLimitError('nodes', path, 'Node budget exceeded');
         }
     }
-    function walk(value: unknown, path: string, depth: number): JsonValue {
+    function walk(value: unknown, path: string, depth: number, cloneValue: boolean): JsonValue {
+        const cost = cloneValue && captured && value !== null && typeof value === 'object' ? captured.get(value) : undefined;
+        if (cost && cost.nodes <= limits.maxNodes - nodes && cost.bytes <= byteLimit - measuredBytes &&
+            depth + cost.depth <= limits.maxDepth) {
+            nodes += cost.nodes;
+            measuredBytes += cost.bytes;
+            return value as JsonValue;
+        }
+        if (measurement && depth > measurement.depth) measurement.depth = depth;
         reserveNodes(1, path);
         if (depth > limits.maxDepth) {
             throw new JsonCopyLimitError('depth', path, 'Depth budget exceeded');
@@ -127,6 +260,9 @@ function createJsonWalker(limits: JsonCopyLimits, clone: boolean, freeze = false
             if (value.length > byteLimit) {
                 throw new JsonCopyLimitError('bytes', path, 'String exceeds input byte budget');
             }
+            if (!isWellFormedUnicode(value)) {
+                throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', path, 'Expected well-formed Unicode string');
+            }
             reserve(wire ? jsonStringBytes(value) : value.length * 2, path);
             return value;
         }
@@ -134,9 +270,14 @@ function createJsonWalker(limits: JsonCopyLimits, clone: boolean, freeze = false
             if (wire) reserve(value === false ? 5 : 4, path);
             return value;
         }
-        if (typeof value === 'number' && Number.isFinite(value)) {
+        if (typeof value === 'number') {
+            if (!isSafeJsonNumber(value)) {
+                throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', path, 'Expected finite JSON number within safe magnitude');
+            }
             reserve(wire ? JSON.stringify(value).length : 24, path);
-            return Object.is(value, -0) ? 0 : value;
+            const negativeZero = Object.is(value, -0);
+            if (ownership && negativeZero) ownership.frozen = false;
+            return negativeZero ? 0 : value;
         }
         if (typeof value !== 'object') {
             throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', path, 'Expected finite JSON data');
@@ -146,6 +287,9 @@ function createJsonWalker(limits: JsonCopyLimits, clone: boolean, freeze = false
         }
         if (ownership?.frozen && !freeze && !Object.isFrozen(value)) ownership.frozen = false;
         const array = Array.isArray(value);
+        // Keep the frozen value on fallback, and traverse for the exact rejection location.
+        const reuse = cost !== undefined;
+        const copyChildren = cloneValue && !reuse;
         const prototype = Object.getPrototypeOf(value);
         if (array ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null) {
             throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', path, 'Expected plain JSON object/array');
@@ -168,32 +312,35 @@ function createJsonWalker(limits: JsonCopyLimits, clone: boolean, freeze = false
                     throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', path, 'Sparse array or extra properties');
                 }
                 if (wire) reserve(2 + Math.max(length - 1, 0), path);
-                const result: JsonValue[] | undefined = clone ? [] : undefined;
+                const result: JsonValue[] | undefined = copyChildren ? [] : undefined;
                 for (let i = 0; i < length; i++) {
                     const descriptor = Object.getOwnPropertyDescriptor(value, String(i));
                     if (!descriptor || !descriptor.enumerable || !('value' in descriptor)) {
                         throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', path + '[' + i + ']', 'Invalid array element');
                     }
-                    const child = walk(descriptor.value, path + '[' + i + ']', depth + 1);
+                    const child = walk(descriptor.value, path + '[' + i + ']', depth + 1, copyChildren);
                     result?.push(child);
                 }
                 if (freeze) Object.freeze(value);
-                return result ? Object.freeze(result) : null;
+                return reuse ? value as JsonValue : result ? Object.freeze(result) : null;
             }
             if (wire) reserve(2 + Math.max(keys.length - 1, 0), path);
-            const result: Record<string, JsonValue> | undefined = clone ? Object.create(null) : undefined;
+            const result: Record<string, JsonValue> | undefined = copyChildren ? Object.create(null) : undefined;
             for (const key of keys as string[]) {
                 if (key.length > byteLimit) {
                     throw new JsonCopyLimitError('bytes', path, 'Object key exceeds byte budget');
                 }
+                if (!isWellFormedUnicode(key)) {
+                    throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', path, 'Expected well-formed Unicode object key');
+                }
                 const descriptor = Object.getOwnPropertyDescriptor(value, key);
                 reserve(wire ? jsonStringBytes(key) + 1 : key.length * 2 + 4, path);
-                const diagnosticKey = key.length > 128 ? key.slice(0, 128) + '…' : key;
+                const diagnosticKey = sanitizeDiagnosticText(key, 129, '…');
                 const fieldPath = path + '[' + JSON.stringify(diagnosticKey) + ']';
                 if (!descriptor || !descriptor.enumerable || !('value' in descriptor)) {
                     throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', fieldPath, 'Accessors/hidden properties are forbidden');
                 }
-                const child = walk(descriptor.value, fieldPath, depth + 1);
+                const child = walk(descriptor.value, fieldPath, depth + 1, copyChildren);
                 if (result) Object.defineProperty(result, key, {
                     enumerable: true,
                     configurable: false,
@@ -202,12 +349,30 @@ function createJsonWalker(limits: JsonCopyLimits, clone: boolean, freeze = false
                 });
             }
             if (freeze) Object.freeze(value);
-            return result ? Object.freeze(result) : null;
+            return reuse ? value as JsonValue : result ? Object.freeze(result) : null;
         } finally {
             ancestors.delete(value);
         }
     }
-    return Object.assign((input: unknown) => walk(input, '$', 0), { bytes: () => measuredBytes, reserveNodes });
+    const copy = (input: unknown) => walk(input, '$', 0, clone);
+    if (!capture?.record) return Object.assign(copy, { bytes: () => measuredBytes, reserveNodes });
+    return Object.assign((input: unknown) => {
+        const enclosing = measurement;
+        if (enclosing) enclosing.reentered = true;
+        const startNodes = nodes, startBytes = measuredBytes;
+        const current = { depth: 0, reentered: false };
+        measurement = current;
+        try {
+            const value = copy(input);
+            if (value !== null && typeof value === 'object') capture.roots.set(value, current.reentered ? false : {
+                nodes: nodes - startNodes, bytes: measuredBytes - startBytes, depth: current.depth,
+            });
+            return value;
+        } finally { measurement = enclosing; }
+    }, { bytes: () => measuredBytes, reserveNodes(count: number, path: string) {
+        if (measurement) measurement.reentered = true;
+        reserveNodes(count, path);
+    } });
 }
 
 /** Lossless canonical encoding of *strict* JSON data (object field order normalized). */
@@ -244,18 +409,4 @@ function stringBytes(value: string, quoted: boolean): number {
         } else bytes += 3;
     }
     return bytes;
-}
-
-/** For diagnostics only. Equality and authorization compare canonical data, not this hash. */
-export function diagnosticDigest(bytes: Uint8Array): string {
-    let hi = 0xcbf29ce4;
-    let lo = 0x84222325;
-    for (let i = 0; i < bytes.length; i++) {
-        lo = (lo ^ bytes[i]!) >>> 0;
-        const t0 = (lo & 0xffff) * 0x1b3;
-        const t1 = (lo >>> 16) * 0x1b3 + (t0 >>> 16);
-        hi = (Math.imul(hi, 0x1b3) + (lo << 8) + (t1 >>> 16)) >>> 0;
-        lo = ((t1 << 16) | (t0 & 0xffff)) >>> 0;
-    }
-    return 'fnv1a64:' + hi.toString(16).padStart(8, '0') + lo.toString(16).padStart(8, '0');
 }

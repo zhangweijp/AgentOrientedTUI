@@ -1,8 +1,7 @@
 
 import { describe, it, expect } from 'vitest';
-import { defineRuntimeConfig, RUNTIME_DEFAULTS } from '../../../src/spi/config/define-config.js';
+import { defineRuntimeConfig, RUNTIME_DEFAULTS } from './define-config.js';
 import { AOTUIError } from '@aotui/core';
-import * as configExports from '../../../src/spi/config/index.js';
 
 function captureError(run: () => unknown): unknown {
     try {
@@ -26,25 +25,10 @@ function expectConfigError(error: unknown, path: string): AOTUIError {
 describe('Configuration Architecture', () => {
 
     describe('defineRuntimeConfig (Builder)', () => {
-        it('exports only config domains that have Runtime consumers', () => {
-            expect(RUNTIME_DEFAULTS).not.toHaveProperty('bridge');
-            expect(RUNTIME_DEFAULTS).not.toHaveProperty('transform');
-            expect(configExports).not.toHaveProperty('BRIDGE_DEFAULTS');
-            expect(configExports).not.toHaveProperty('BridgeConfig');
-            expect(configExports).not.toHaveProperty('TRANSFORM_DEFAULTS');
-            expect(configExports).not.toHaveProperty('TransformConfig');
-            expect(configExports).not.toHaveProperty('validateRuntimeConfig');
-        });
-
         it('should return complete default config when input is empty', () => {
             const config = defineRuntimeConfig();
 
             expect(config.worker.timeoutMs).toBe(30_000);
-            expect(config).not.toHaveProperty('bridge');
-            expect(config).not.toHaveProperty('transform');
-            expect(config).not.toHaveProperty('lock');
-            expect(config).not.toHaveProperty('snapshot');
-
             expect(config.worker.maxWorkers).toBe(Number.POSITIVE_INFINITY);
         });
 
@@ -52,39 +36,23 @@ describe('Configuration Architecture', () => {
             const config = defineRuntimeConfig();
             expect(Object.isFrozen(config)).toBe(true);
             expect(Object.isFrozen(config.worker)).toBe(true);
-            expect(Object.isFrozen(config.logger)).toBe(true);
         });
 
         it('keeps defaults immutable and overridden instances detached from inputs', () => {
             const first = defineRuntimeConfig();
-            const input = { worker: { maxWorkers: 12 }, logger: { maxSystemLogs: 80 } };
+            const input = { worker: { maxWorkers: 12 } };
             const overridden = defineRuntimeConfig(input);
             const later = defineRuntimeConfig();
 
             expect(overridden.worker).not.toBe(input.worker);
-            expect(overridden.logger).not.toBe(input.logger);
             expect(first.worker.maxWorkers).toBe(Number.POSITIVE_INFINITY);
             expect(later.worker.maxWorkers).toBe(Number.POSITIVE_INFINITY);
             expect(overridden.worker.maxWorkers).toBe(12);
             expect(Object.isFrozen(RUNTIME_DEFAULTS.worker)).toBe(true);
-            expect(Object.isFrozen(RUNTIME_DEFAULTS.logger)).toBe(true);
 
             input.worker.maxWorkers = 20;
-            input.logger.maxSystemLogs = 90;
             expect(overridden.worker.maxWorkers).toBe(12);
-            expect(overridden.logger.maxSystemLogs).toBe(80);
             expect(Object.isFrozen(input)).toBe(false);
-            expect(Object.isFrozen(input.logger)).toBe(false);
-        });
-
-        it('should merge top-level overrides correctly', () => {
-            const config = defineRuntimeConfig({
-                worker: { timeoutMs: 60_000 },
-                logger: { maxSystemLogs: 20 },
-            });
-
-            expect(config.worker.timeoutMs).toBe(60_000);
-            expect(config.logger.maxSystemLogs).toBe(20);
         });
 
         it('should merge Worker fields with their defaults', () => {
@@ -143,32 +111,28 @@ describe('Configuration Architecture', () => {
         });
 
         it('accepts ordinary and null-prototype partial data without mutating inputs', () => {
-            const ordinary = { worker: { maxWorkers: 12 }, logger: { maxSystemLogs: 80 } };
+            const ordinary = { worker: { maxWorkers: 12 } };
             const nullWorker = Object.assign(Object.create(null), { maxWorkers: 13 });
-            const nullLogger = Object.assign(Object.create(null), { maxSystemLogs: 140 });
-            const nullInput = Object.assign(Object.create(null), { worker: nullWorker, logger: nullLogger });
+            const nullInput = Object.assign(Object.create(null), { worker: nullWorker });
 
-            for (const [input, maxSize, maxSystemLogs] of [
-                [ordinary, 12, 80],
-                [nullInput, 13, 140],
+            for (const [input, maxSize] of [
+                [ordinary, 12],
+                [nullInput, 13],
             ] as const) {
                 const config = defineRuntimeConfig(input as any);
                 expect(config.worker.maxWorkers).toBe(maxSize);
-                expect(config.logger.maxSystemLogs).toBe(maxSystemLogs);
                 expect(Object.isFrozen(input)).toBe(false);
             }
 
-            expect(ordinary).toEqual({ worker: { maxWorkers: 12 }, logger: { maxSystemLogs: 80 } });
+            expect(ordinary).toEqual({ worker: { maxWorkers: 12 } });
             expect(Object.getPrototypeOf(nullInput)).toBeNull();
             expect(Object.getPrototypeOf(nullWorker)).toBeNull();
-            expect(Object.getPrototypeOf(nullLogger)).toBeNull();
-            expect(Reflect.ownKeys(nullInput)).toEqual(['worker', 'logger']);
+            expect(Reflect.ownKeys(nullInput)).toEqual(['worker']);
         });
 
         it('uses defaults for explicitly undefined partial fields', () => {
-            expect(defineRuntimeConfig({ worker: undefined, logger: { maxSystemLogs: undefined } })).toMatchObject({
+            expect(defineRuntimeConfig({ worker: { timeoutMs: undefined, maxWorkers: undefined } })).toMatchObject({
                 worker: { timeoutMs: 30_000, maxWorkers: Number.POSITIVE_INFINITY },
-                logger: { maxSystemLogs: 100 },
             });
         });
 
@@ -182,8 +146,6 @@ describe('Configuration Architecture', () => {
                 [{ worker: null }, 'worker'],
                 [{ worker: [] }, 'worker'],
                 [{ worker: new WorkerInput() }, 'worker'],
-                [{ logger: null }, 'logger'],
-                [{ logger: [] }, 'logger'],
             ];
 
             for (const [input, path] of cases) {
@@ -222,16 +184,15 @@ describe('Configuration Architecture', () => {
 
         it('should validate multiple rules simultaneously', () => {
             const error = captureError(() => defineRuntimeConfig({
-                worker: { timeoutMs: 0 },
-                logger: { maxSystemLogs: 1 },
+                worker: { timeoutMs: 0, maxWorkers: 0 },
             }));
             expectConfigError(error, 'worker.timeoutMs');
-            expect((error as AOTUIError).message).toContain('[logger.maxSystemLogs]');
+            expect((error as AOTUIError).message).toContain('[worker.maxWorkers]');
         });
 
         it.each([
             ['worker.timeoutMs', (value: number) => ({ worker: { timeoutMs: value } }), 1_000, 300_000],
-            ['logger.maxSystemLogs', (value: number) => ({ logger: { maxSystemLogs: value } }), 10, 10_000],
+            ['worker.commandMaxLineBytes', (value: number) => ({ worker: { commandMaxLineBytes: value } }), 1, 64 * 1024 * 1024],
         ] as const)('rejects NaN at %s and accepts both bounds', (path, createInput, minimum, maximum) => {
             expectConfigError(captureError(() => defineRuntimeConfig(createInput(Number.NaN) as any)), path);
             expect(() => defineRuntimeConfig(createInput(minimum) as any)).not.toThrow();
@@ -249,7 +210,7 @@ describe('Configuration Architecture', () => {
         it.each([
             ['worker.timeoutMs', (value: unknown) => ({ worker: { timeoutMs: value } })],
             ['worker.maxWorkers', (value: unknown) => ({ worker: { maxWorkers: value } })],
-            ['logger.maxSystemLogs', (value: unknown) => ({ logger: { maxSystemLogs: value } })],
+            ['worker.commandMaxLineBytes', (value: unknown) => ({ worker: { commandMaxLineBytes: value } })],
         ] as const)('rejects non-numeric %s values without reading coercion properties', (path, createInput) => {
             let coercionReads = 0;
             const value = Object.defineProperty({}, 'valueOf', {
@@ -263,19 +224,11 @@ describe('Configuration Architecture', () => {
             expect(coercionReads).toBe(0);
         });
 
-        it.each([
-            ['logger.maxAppLogs', { logger: { maxAppLogs: 80 } }],
-            ['bridge', { bridge: { debounceMs: 4321 } }],
-            ['transform', { transform: { domThrottleMs: 900, maxTreeDepth: 10 } }],
-        ] as const)('rejects obsolete %s options with a path-bearing CONFIG_INVALID', (path, input) => {
-            expectConfigError(captureError(() => defineRuntimeConfig(input as any)), path);
-        });
-
-        it('rejects unknown nested worker keys while preserving supported worker/logger settings', () => {
+        it('rejects unknown configuration keys while preserving supported Worker settings', () => {
+            expectConfigError(captureError(() => defineRuntimeConfig({ unknown: true } as any)), 'unknown');
             expectConfigError(captureError(() => defineRuntimeConfig({ worker: { pool: { maxSize: 1 } } } as any)), 'worker.pool');
-            expect(defineRuntimeConfig({ worker: { maxWorkers: 12 }, logger: { maxSystemLogs: 80 } })).toMatchObject({
-                worker: { maxWorkers: 12 },
-                logger: { maxSystemLogs: 80 },
+            expect(defineRuntimeConfig({ worker: { maxWorkers: 12, timeoutMs: 50_000 } })).toMatchObject({
+                worker: { maxWorkers: 12, timeoutMs: 50_000 },
             });
         });
     });

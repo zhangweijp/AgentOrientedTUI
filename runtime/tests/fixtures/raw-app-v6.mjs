@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import examples from './app-protocol-v5-vectors.json' with { type: 'json' };
+import examples from './app-protocol-v6-vectors.json' with { type: 'json' };
 
 export default {
     app_name: 'protocol_baseline',
@@ -35,7 +35,7 @@ export default {
                     break;
                 case 'stop': send({ ...reply, status: 'done' }); break;
                 case 'close': send({ ...reply, status: 'done', cleanup: { status: 'completed' } }); break;
-                default: assert.fail('Unexpected v5 request type ' + request.type);
+                default: assert.fail('Unexpected v6 request type ' + request.type);
             }
         };
     },

@@ -9,7 +9,7 @@ from time import monotonic, sleep
 
 
 mode = sys.argv[1]
-vectors = json.loads((Path(__file__).resolve().parents[3] / "examples" / "app-protocol-v5-vectors.json").read_text())
+vectors = json.loads((Path(__file__).resolve().parents[3] / "examples" / "app-protocol-v6-vectors.json").read_text())
 identity = {}
 original = None
 
@@ -39,6 +39,10 @@ send(type="hello", protocol="aotui-app", major=vectors["incompatibleMajor"] if m
 frame, declarations = deepcopy(vectors["frame"]), vectors["viewTypes"]
 projection_fault = False
 touch_count = 0
+if mode == "c1-round-trip":
+    schema = declarations[1]["tools"][0]["inputSchema"]
+    schema["properties"] = {"value": {}}
+    schema["required"] = ["value"]
 if mode in ("private-malformed", "private-capacity", "tool-pressure"):
     frame["refs"] = [{"viewId": "work", "id": "text", "scope": "public", "valueSchema": {"type": "string"}, "value": "pre-fault-ref"}]
 if mode == "private-capacity":
@@ -75,6 +79,12 @@ for line in sys.stdin:
         else:
             reply(id_, "ready")
     elif kind == "open":
+        if mode == "malformed-open-projection":
+            reply(id_, "projection_failed", issue={"code": "SNAPSHOT_INVALID", "message": "Missing epoch"})
+            continue
+        if mode == "malformed-open-failure":
+            reply(id_, "failed", issue=False)
+            continue
         if mode == "open-held":
             original = id_
             assert folder is not None
@@ -168,6 +178,10 @@ for line in sys.stdin:
             frame["sourceEpoch"] += 1
             frame["views"][1]["context"] = {}
         terminal = {"status": "completed", "result": {"success": True}}
+        if mode == "c1-round-trip":
+            touch_count += 1
+            (folder / "writes").write_text(str(touch_count))
+            terminal["result"]["data"] = {"value": req["input"]["value"], "entered": touch_count}
         if mode == "command-grace":
             (folder / "pid").write_text(str(os.getpid()))
             wait_for(folder / "release-exit")

@@ -41,8 +41,8 @@ async function exercise(factory, launchConfig, run) {
   async function capture(turn) {
     const sample = local.sample();
     const delivery = sample.failure
-      ? core.committer.rejectPrepared(undefined, sample.failure.issue)
-      : core.committer.accept({ schemaVersion: SNAPSHOT_SCHEMA_VERSION, capturedAt: 0, ...sample.draft }, first ? local.viewTypes() : undefined);
+      ? core.committer.reportPrepareFailure(sample.failure)
+      : core.committer.accept({ schemaVersion: SNAPSHOT_SCHEMA_VERSION, ...sample.draft }, first ? local.viewTypes() : undefined);
     if (delivery.status !== 'rejected') first = false;
     const result = await turn.observe([interaction]);
     return result.status === 'observed' ? result.apps[0] : result;
@@ -170,8 +170,10 @@ try {
     const a = named(opened.snapshot, 'A.txt'), b = named(opened.snapshot, 'B.txt');
     assert.notEqual(a.id, b.id);
     const originalA = opened.ref(a.id, 'content');
-    const encoding = completed(await opened.tool('edit', 'malformed-text', { text: '\ud800' }, b.id), false);
-    assert.equal(encoding.error.code, 'FILE_TEXT_ENCODING');
+    const encoding = await opened.tool('edit', 'malformed-text', { text: '\ud800' }, b.id);
+    assert.equal(encoding.status, 'rejected');
+    assert.equal(encoding.admitted, false);
+    assert.equal(encoding.issue.code, 'INVOCATION_INVALID');
     assert.equal(await readFile(pathB, 'utf8'), 'Original B');
     completed(await opened.tool('disable_a', 'disable-a', {}));
     const revoked = completed(await opened.tool('edit', 'read-only', { text: 'Rejected write' }, a.id), false);
@@ -225,7 +227,7 @@ try {
     assert.equal(writes.length, 1);
     assert.equal(writes[0].name, 'B.txt');
     return { refusedBusinessWrite: revoked.error.code, oldOpening: stale.issue.code, conflict: conflict.error.code,
-      encoding: encoding.error.code, shared: shared.error.code, writes: writes.length };
+      encoding: encoding.issue.code, shared: shared.error.code, writes: writes.length };
   });
 
   const failure = await exercise(FaultFiles, { folder: root, traceProjection: true }, async ({ adopt, observe, readReceipt }) => {
@@ -233,8 +235,11 @@ try {
     const b = named(opened.snapshot, 'B.txt');
     const expected = opened.ref(b.id, 'text');
     const expectedSlot = [{ param: 'expected' }];
-    const encoding = completed(await opened.tool('edit', 'malformed-text', { text: '\ud800', expected }, b.id, expectedSlot), false);
-    assert.equal(encoding.error.code, 'FILE_TEXT_ENCODING');
+    const encoding = await opened.tool('edit', 'malformed-text', { text: '\ud800', expected }, b.id, expectedSlot);
+    assert.equal(encoding.status, 'rejected');
+    assert.equal(encoding.admitted, false);
+    assert.equal(encoding.issue.code, 'INVOCATION_INVALID');
+    assert.equal(await readFile(pathB, 'utf8'), 'Original A');
     const aliasPath = join(root, 'alias-of-b.txt');
     await link(pathB, aliasPath);
     const shared = completed(await opened.tool('edit', 'rejected-hard-link', { text: 'Rejected write', expected }, b.id, expectedSlot), false);

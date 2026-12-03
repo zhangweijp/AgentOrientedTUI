@@ -54,11 +54,22 @@ console.log(JSON.stringify({ ...answer, resourcesReleased: close.resourcesReleas
 
 `preview` 供纯查看。正式请求用 `desktop.beginTurn()` 同步取得一个 Preparing Turn，再用 `turn.observe(apps)` 一次结算各原实例的观察结果。成功项提供同源页面、Tool 和 Ref 元数据。`policy.project` 和低级 `turn.adopt(selection)` 都按 `views: [{ viewId, toolIds }]` 逐页收窄工具。`refs` 随正文选择，`closeViewIds` 在采用时可独立选择。选择失败保留旧 Active 和待采用的观察。`observe([])` 和显式空选择也可以完成流程。
 
-标准模型 Host 从 `@aotui/runtime/adapters` 导入 `projectDesktop` 和 `adoptPresentation`。对同一观察可反复呈现和预算试算。每个 App 布局可用 `nativeViews`、`ptcViews` 分别选取接收页与工具。`nativeViews` 缺省时取入选正文的全部原工具，`ptcViews` 缺省时为空。Provider 排除只作用于 Native，TS 使用 `checkTool`，纯数据使用 `excludedTools`。正文 `<view tools="a,b">` 列出该页已交付的业务操作，具体入口的接收页见各 Tool 声明。控制同一候选最终交付的 Messages、Tools 和 `run_code` 绑定，完成 Host 总预算检查后调用 `adoptPresentation(desktop, turn, chosen, { allowApp })`。成功同步绑定该候选的实际路由并替换旧 Active。低级采用单独使用时，程序仍可调用 `turn.invoke`。
+适配器可以在观察结算后、采用或释放前，通过原 `turn.readObservations()` 读回只读观察。原 `desktop.getTurnScope(turn)` 按对象身份为它创建的 Turn 提供不透明 scope。用同版本的标准适配器处理原对象时，两份 Runtime 可以共享或各自安装 Core。
+
+运行中目录的投影诊断以实际接纳的 Frame 和已确认的生产故障为准。恢复通知提示 Host 重取，接纳更高序号的健康 Frame 后才解除真实生产故障。单次传输和等待错误结算对应请求，持有容量恢复后可重取同一健康提交。
+
+### 低级机制入口 vs 可选标准呈现
+
+Runtime 把**低级机制入口**与**可选标准呈现层**严格分离：
+
+- **低级机制入口**（`desktop.beginTurn()` → `turn.observe(apps)` → `turn.adopt(selection)` → `turn.invoke(request)` / `turn.inspectRef(address, mode)` / `turn.readPublicRefs(addresses)` / `desktop.readReceipt(locator)` / `turn.release()`）：不依赖 XML、Markdown、Native `$ref.` 或标准窗口控制，适用于程序化或自定义呈现的 TS / Python / 其他语言 Host。`turn.inspectRef` 在活动轮对形状合法但地址无效的输入返回 `REF_INSPECTION_INVALID`，不可见 Ref 返回 `REF_NOT_VISIBLE`，过期轮统一先返回 `TURN_NOT_ACTIVE`。业务 Tool 声明与开放参数不得占用顶层保留字段 `view_id`（用于 multiple 路由）。
+- **可选标准呈现层**（`@aotui/runtime/adapters` 的 `projectDesktop` / `adoptPresentation` 与 stdio 的 `presentTurn` / `invokeNative`）：建立在低级 Turn 之上，为模型提供 XML+Markdown 页面、Native `$ref.` 编码、标准窗口工具与 `system-inspect_ref`（后者保留模型层 `INVALID_SYSTEM_INPUT` 校验）。
+
+标准模型 Host 从 `@aotui/runtime/adapters` 导入 `projectDesktop` 和 `adoptPresentation`。对同一观察可反复呈现和预算试算。先用原 `RunningApp` 调用 `turn.observe([app])`。呈现时在 `projectDesktop.apps` 逐项指定 `{appId: app.appId, instanceId: app.instanceId, layout?, viewGrants?}`，其中布局使用 `ReadonlyMap`。请求顶层用 `entrances`（`('native' | 'ptc')[]`，缺省 `['native']`）声明本轮启用的业务调用通道，每个 App 布局用统一的 `viewGrants` 选取逐页工具权限（缺省取入选正文的全部原工具）。呈现和采用中的未知选择字段以 `TURN_SELECTION_INVALID` 拒绝。同一原 Turn 内同一页的同一业务工具只认一份授权，Native 与 PTC 同允同拒。双入口轮次下，若某业务工具在 Native（命名、Schema、`checkTool`/`excludedTools`）或 PTC/Console 任一侧无法交付，则从两侧声明、页面 `<view tools="a,b">` 及采用路由同步撤下并保留原诊断；若整个 `run_code` 通道不可用，则退回仅启用 `['native']` 并报告通道诊断。所有 ViewType Tool 的名称、说明与参数格式保持稳定，不再在工具说明中枚举动态 `view_id`；模型通过页面 XML 的 `app_id`、`view_type`、`view_id` 与 `tools` 选择目标。完成 Host 总预算检查后调用 `adoptPresentation(desktop, turn, chosen, { allowApp })`，成功同步绑定该候选的实际路由并替换旧 Active。低级采用单独使用时，程序仍可调用 `turn.invoke`。
 
 在 `finally` 调用 `turn.release()`。释放立即归还 Preparing 槽位，Runtime 负责晚到结果与实际资源归还。已经进入的业务继续按真实执行合同结算。
 
-标准绑定通过 `invokeNative(name, args, callId, options?)` 执行原请求的 Native 调用和系统操作。Native multiple 工具用顶层 `view_id` 选页，业务参数中的 `$ref.app_id.view_id.ref_id` 表达引用。低级 `turn.invoke` 直接接收业务 `args`，multiple 用独立的 `viewId`，有意引用用 `refSlots: [{ param, index? }]` 标记裸地址 `app_id.view_id.ref_id`。`inspectRef` 和 `readPublicRefs` 同样用裸地址。可信外部 PTC 集成从 `ptcTools` 取原业务 Schema，按 `adoption` 限制实际交付的接收者并提交显式槽位。内置 Console 使用绑定的 `invokePtc`。两种入口共用 Core 的接收者并集及 Ref 授权，各自的标准路由按获选接收页判定。
+标准绑定通过 `invokeNative(name, args, callId, options?)` 执行原请求的 Native 调用和系统操作。Native multiple 工具用顶层 `view_id` 选页，业务参数中的 `$ref.app_id.view_id.ref_id` 表达引用（普通无约束字符串参数附带最小引用与字面 `$$ref.` 转义说明，有界字符串保留 `maxLength + 1` 转义余量）。低级 `turn.invoke` 直接接收业务 `args`，multiple 用独立的 `viewId`，有意引用用 `refSlots: [{ param, index? }]` 标记裸地址 `app_id.view_id.ref_id`。`inspectRef` 和 `readPublicRefs` 同样用裸地址。可信外部 PTC 集成从 `ptcTools` 取原业务 Schema，按 `adoption` 中同一份逐页 `toolIds` 限制接收者并提交显式槽位。内置 Console 使用绑定的 `invokePtc`。双入口共享同一份逐页接收集合，单入口轮次拒绝未启用通道的调用。
 
 标准窗口操作返回原 App 或 View opening 的局部 `windowTransition`。Host 保存布局与备注。展开时先用新的 Preparing Turn 获取原实例的新授权页面并试算完整请求。在安装前，用最新布局状态重走原 Active 的窗口路由并复核自己的布局修订。成功安装才反馈成功。独立关页返回真实调用结果，`removal: "unconfirmed"` 表示等待下一次观察确认页面消失。`close_app` 返回真实关闭结算或等待状态。
 
@@ -80,13 +91,13 @@ App、Desktop 和 Runtime 均提供 `beginClose()`。同次关闭共享一个 Ha
 
 ## Command 与自定义后端
 
-用 `registerApp({ installationId, name, command, config })` 启动本地 JSON Lines App。`command` 是固定可执行文件及参数。App 协议 v5 在 `open` 交付声明与首帧，后续按需读取当前 Frame。Node Worker 加载 App 的 `connect(send)` 并与它交换同一纯数据协议。Runtime 负责正式观察的历史持有。Command 单行实传字节由 `worker.commandMaxLineBytes` 约束，默认 16 MiB。Node Worker 检查实际 structured clone 的数据结构和分配估算。Python Files 可以用标准库直接运行。 [aotui-app v5 协议](examples/app-protocol-v5.md) · [Python App](examples/python-files.py)
+用 `registerApp({ installationId, name, command, config })` 启动本地 JSON Lines App。`command` 是固定可执行文件及参数。App 协议 v6 在 `open` 交付声明与首帧，后续按需读取当前 Frame。Node Worker 加载 App 的 `connect(send)` 并与它交换同一纯数据协议。Runtime 负责正式观察的历史持有。Command 单行实传字节由 `worker.commandMaxLineBytes` 约束，默认 16 MiB。Node Worker 检查实际 structured clone 的数据结构和分配估算。Python Files 可以用标准库直接运行。 [aotui-app v6 协议](examples/app-protocol-v6.md) · [Python App](examples/python-files.py)
 
 自定义后端通过 `createRuntime({ executionBackends })` 注册。每次 `start(launch, emit)` 同步交回该实例唯一的执行 Handle。完成回复关联原请求和原实例，接收端按同一数据合同校验 Node Worker、Command 和自定义后端的 Frame。调用携带同一次原 opening、固定操作和原 Context，由后端核对当前 opening。`terminate()` 请求终止，`channelEnded` 确认完整回执已经交付或通道故障，`exited` 报告实际退出并排空通道。宿主据实际退出归还执行资源。
 
-## Python Host 与 stdio v6
+## Python Host 与 stdio v7
 
-安装包提供 `aotui-stdio`。每个进程托管一个 Desktop。以 UTF-8 JSON Lines 写入 `{id, method, params}`，按相同 `id` 匹配 `{id, result}` 或 `{id, error}`。请求行最多 1 MiB。先以 `{protocol: "aotui-stdio", majorVersion: 6}` 初始化，可通过 `capabilities.required` 和 `capabilities.optional` 协商 `command-apps` 与 `output-events`。 [Wire 向量](examples/stdio-v6-vectors.json)
+安装包提供 `aotui-stdio`。每个进程托管一个 Desktop。以严格 UTF-8（禁止行首 BOM）JSON Lines 写入 `{id, method, params}`，任意对象内禁止解码后重名键；共享数字域为有限 binary64 且 `|x| <= 9007199254740991`（`-0` 归零），字符串与对象键要求良构 Unicode（拒绝孤立代理项）。顶层请求 `id` 仅接受字符串或原文精确表示安全整数的数字（如 `1.0`、`1e2` 合法；`1.0000000000000001`、`1e-400`、`9007199254740992` 拒绝且返回 `id: null`），重复在途 `id` 返回 `id: null` 与 `REQUEST_ID_IN_USE` 而不干扰原请求。行长最多 1 MiB，超限与解析容量错误返回 `REQUEST_CAPACITY`，语法/BOM 错误返回 `INVALID_JSON`，值域/孤立代理项/重复键返回 `INVALID_DATA`。先以 `{protocol: "aotui-stdio", majorVersion: 7}` 初始化，可通过 `capabilities.required` 和 `capabilities.optional` 协商 `command-apps` 与 `output-events`。 [Wire 向量](examples/stdio-v7-vectors.json)
 
 **stdio 调用也受单 App 单在途约束。** 不要将同 App 的 `invoke` 请求直接用 `asyncio.gather` 等并发派发；按原实例串行，等待真实执行结束，或在前一调用仍在途时明确停止派发后续同 App 调用。不同 App 的独立调用可以并行；按原调用 ID 收集并反馈批次结果。见上文[观察与调用](#观察与调用)。
 
@@ -98,11 +109,11 @@ App、Desktop 和 Runtime 均提供 `beginClose()`。同次关闭共享一个 Ha
 | `preview` | 传 `app` 实例句柄，返回当次预览页面。 |
 | `beginTurn` | 返回 `{turnId}`。已有 Preparing 时拒绝新建。 |
 | `observe` | 传 `turnId` 和 `apps` 实例句柄数组。整组结算后返回 `status: "observed"` 和 `apps`，每项为 `{status: "observed", observation}` 或带实例身份和 `issue` 的拒绝。 |
-| `presentTurn` | 传 `turnId`、`apps: [{appId, instanceId, views, nativeViews?, ptcViews?}]`、已过滤的 `catalog: [{installationId, collapsed?, note?}]` 和 `capabilities`。布局以 `viewInstanceId` 标识，`kind` 为 `body`、`hint`、`collapsed` 或 `omitted`。可传 `compact` 和 `excludedTools`。返回 `views`、`tools`、`ptcTools`、`refs`、Desktop 文本及带原 `turnId` 的 `adoption`。 |
-| `adoptTurn` | 传 `turnId`，标准入口用获选的 `presentation: adoption`，程序入口用 `selection: {apps: [{appId,instanceId,views,refs,closeViewIds}]}`。成功返回原 `turnId` 及 `cleanupIssues`。 |
+| `presentTurn` | 传 `turnId`、`apps: [{appId, instanceId, views, viewGrants?}]`、已过滤的 `catalog: [{installationId, collapsed?, note?}]`、`capabilities`，以及可选 `entrances`（缺省 `["native"]`）、`compact` 和 `excludedTools`。未知 App 选择字段报 `TURN_SELECTION_INVALID` 并返回字段路径。布局以 `viewInstanceId` 标识，`kind` 为 `body`、`hint`、`collapsed` 或 `omitted`。返回 `views`、`tools`、`ptcTools`、`refs`、Desktop 文本及带原 `turnId`、`entrances` 与单一逐页 `toolIds` 的 `adoption`。 |
+| `adoptTurn` | 传 `turnId`，标准入口用获选的 `presentation: adoption`，低级程序入口用 `selection: {apps: [{appId,instanceId,views,refs,closeViewIds}]}`。成功返回原 `turnId` 及 `cleanupIssues`。 |
 | `invokeNative` | 传 `turnId`、`name`、模型 `args`、`callId`，以及可选 `timeoutMs`。窗口调用带 `windowState: {appCollapsed,viewCollapsed?}`。`kind` 区分调用、Ref 读取、App 开关、窗口转换和拒绝。 |
 | `invoke` | 传 `turnId`、`kind`、`appId`、`invocationId` 及可选 `timeoutMs`。业务工具加 `toolId`、`args`、可选 `refSlots` 和所需的 `viewId`。以 `kind: "closeView"` 及 `viewId` 请求关闭页面。返回原 Core 调用结果。 |
-| `inspectRef`、`readPublicRefs` | 按 `turnId` 读原冻结数据。前者传 `address` 与 `mode`。后者可传 `addresses` 筛选 public 值。 |
+| `inspectRef`、`readPublicRefs` | 按 `turnId` 读原冻结数据。前者仅做信封/形状检查后委派原 Turn（活动轮坏地址报 `REF_INSPECTION_INVALID`，过期轮先报 `TURN_NOT_ACTIVE`），后者可传 `addresses` 筛选 public 值。 |
 | `readReceipt`、`releaseTurn` | 读收据用 `invocationId` 加 `app` 或原 `appId`、`instanceId`，可选 `timeoutMs`。释放仅作用于指定 `turnId`，返回 `cleanupIssues`。 |
 | `subscribeOutput` | 协商后传 `apps` 实例句柄列表，接收独立的 `{event: "output", signal}` 通知。 |
 | `closeApp`、`shutdown` | 关闭 App 时传原 `appId`、`instanceId`。都可传 `timeoutMs`，返回 `{status, report}`。调用方等待结束后仍可请求真实释放结果。 |

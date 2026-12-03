@@ -1,5 +1,5 @@
 export { createApp } from './app-factory/createApp.js';
-export type { AppAuthorContext, AppLifecycleCallbacks, CreateAppConfig, PublishResult } from './app-factory/createApp.js';
+export type { AppAuthorContext, AppExecutionDiagnostic, AppLifecycleCallbacks, CreateAppConfig, PublishResult } from './app-factory/createApp.js';
 export type { BuildFrame, MultipleFrame, SingleFrame, ViewFrame } from './app-factory/frames.js';
 export type { FrameRef } from './app-factory/refs.js';
 export { defineViewType, refParam } from './tools/view-type-tool.js';

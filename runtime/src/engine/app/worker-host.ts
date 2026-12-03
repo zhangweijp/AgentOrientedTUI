@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { checkJsonLimits, checkWireJson, type AppID, type AppLaunchConfig, type CancellationSignal, type DesktopID, type Issue, type JsonObject, type PreviewResult } from '@aotui/core';
+import { checkJsonLimits, checkWireJson, sanitizeDiagnosticText, type AppID, type AppLaunchConfig, type CancellationSignal, type DesktopID, type Issue, type JsonObject, type PreviewResult } from '@aotui/core';
 import type { AppInteractionPolicy, ExecutionFact, InstanceInteraction, InvocationContext, ExecutionResolver, SnapshotHold } from '@aotui/core/host';
 import { startExecutionBackend, type ExecutionConnection, type TransportEvent } from '../../adapters/execution-transport.js';
 import { executionStartupError } from '../../adapters/initialization-error.js';
@@ -14,7 +14,7 @@ import type { AppExecutionBackend, AppExecutionCleanup, AppExecutionRequest, Exe
 import { createCloseHandle, snapshotClose } from '../core/close-handle.js';
 import type { WorkerCapacity } from './worker-capacity.js';
 
-export interface AppWorkerHostConfig {
+interface AppWorkerHostConfig {
     readonly appId: AppID;
     readonly desktopId: DesktopID;
     readonly instanceId: string;
@@ -69,9 +69,9 @@ function failure(error: unknown, fallback: Issue): Issue {
             const code = Object.getOwnPropertyDescriptor(error, 'code')?.value;
             const message = Object.getOwnPropertyDescriptor(error, 'message')?.value;
             const path = Object.getOwnPropertyDescriptor(error, 'path')?.value;
-            return { code: typeof code === 'string' && code.length <= 128 ? code : fallback.code,
-                message: typeof message === 'string' ? message.slice(0, 4096) : fallback.message,
-                ...(typeof path === 'string' && path.length <= 2048 ? { path } : {}) };
+            return { code: typeof code === 'string' && code.length > 0 && code.length <= 128 ? sanitizeDiagnosticText(code) : fallback.code,
+                message: typeof message === 'string' ? sanitizeDiagnosticText(message, 4096) : fallback.message,
+                ...(typeof path === 'string' && path.length <= 2048 ? { path: sanitizeDiagnosticText(path) } : {}) };
         }
     } catch { /* A diagnostic cannot replace the original failure. */ }
     return fallback;
@@ -103,7 +103,7 @@ export class AppWorkerHost {
     private inClose?: UnresolvedInvocation;
     private cleanup: AppExecutionCleanup | { status: 'pending' } = { status: 'not-required' };
     private readonly failures: CloseFailure[] = [];
-    private currentIssue?: { readonly issue: Issue; readonly producer?: true };
+    private runtimeIssue?: Issue;
     private handle?: CloseHandle;
     private settled?: CloseReport;
 
@@ -131,11 +131,17 @@ export class AppWorkerHost {
     get appId(): AppID { return this.identity.appId; }
     get isClosing(): boolean { return this.closing; }
     get resourcesReleased(): boolean { return this.released; }
-    get issue(): Issue | undefined { return this.currentIssue?.issue; }
+    get issue(): Issue | undefined { return this.runtimeIssue ?? (this.running ? this.receiver.issue : undefined); }
     inspectClose(): CloseReport { return this.report(this.settled || this.released ? 'settled' : 'closing'); }
 
     private notify(reason: UpdateSignal['reason']) {
         this.options.emitUpdate?.(Object.freeze({ ...this.identity, timestamp: Date.now(), reason }));
+    }
+
+    private notifyProjectionChange(previous: Issue | undefined) {
+        const issue = this.receiver.issue;
+        if (!this.closing && previous !== issue && (!previous || !issue || !sameIssue(previous, issue)))
+            this.notify(issue ? 'projection_failed' : 'projection_recovered');
     }
 
     async start(): Promise<void> {
@@ -163,7 +169,7 @@ export class AppWorkerHost {
             this.running = true;
         } catch (error) {
             const reason = failure(error, { code: phase === 'INIT' ? 'E_INIT_FAILED' : 'E_OPEN_FAILED', message: 'The App could not open.' });
-            this.currentIssue ??= { issue: reason };
+            this.runtimeIssue ??= reason;
             if (!this.closing) {
                 this.record(reason);
                 this.beginClose();
@@ -256,24 +262,25 @@ export class AppWorkerHost {
                 const reply = readExecutionReply(event);
                 if (reply?.appId !== this.identity.appId || reply.instanceId !== this.identity.instanceId) return;
                 if (reply.kind === 'reply') this.reply(reply);
-                else this.rejectSampleReply(reply.id);
+                else this.complete(reply.id, { ok: false, issue: protocolInvalid });
                 break;
             }
             case 'update': {
                 if (this.closedChannel || this.closing) return;
                 const update = captureExecutionUpdate(event);
                 if (update?.appId !== this.identity.appId || update.instanceId !== this.identity.instanceId) return;
-                if (update.issue && (!this.currentIssue || this.currentIssue.producer))
-                    this.currentIssue = { issue: update.issue, producer: true };
-                else if (update.reason === 'projection_recovered' && this.currentIssue?.producer) this.currentIssue = undefined;
-                this.notify(update.reason);
+                if (update.reason === 'projection_failed') {
+                    const previous = this.receiver.issue;
+                    this.receiver.reportFailure(update.sourceEpoch, update.issue);
+                    this.notifyProjectionChange(previous);
+                } else this.notify(update.reason);
                 break;
             }
             case 'waitFailed': {
                 if (event.kind !== 'waitFailed' || this.closedChannel) return;
                 if (!('error' in event)) {
                     if (event.appId === this.identity.appId && event.instanceId === this.identity.instanceId)
-                        this.rejectSampleReply(event.id);
+                        this.complete(event.id, { ok: false, issue: protocolInvalid });
                     return;
                 }
                 if (this.pending.get(event.id)?.kind !== 'initialize') return;
@@ -295,10 +302,6 @@ export class AppWorkerHost {
         }
     }
 
-    private rejectSampleReply(id: string) {
-        this.complete(id, { ok: false, issue: protocolInvalid });
-    }
-
     private reply(reply: ExecutionReply) {
         const { id, status } = reply;
         if (this.business?.id === id) {
@@ -312,14 +315,22 @@ export class AppWorkerHost {
             return;
         }
         const { kind, observeSignal } = pending;
+        // A late reply releases its pending slot without installing abandoned observations.
+        if (observeSignal?.aborted) {
+            this.complete(id, { ok: false, issue: abandonedObservation });
+            return;
+        }
+        const previous = kind === 'observe' ? this.receiver.issue : undefined;
         let result: ControlResult = { ok: false, issue: protocolInvalid };
-        let supersededSample = false;
         if (status === 'failed' && (!reply.cleanup || kind === 'close')) {
             if (kind === 'close') {
                 this.cleanup = reply.cleanup ?? { status: 'unknown', issue: reply.issue };
                 if (!reply.cleanup || !('issue' in reply.cleanup) || !sameIssue(reply.issue, reply.cleanup.issue))
                     this.record(reply.issue);
             } else if (kind === 'stop') this.record(reply.issue);
+            result = { ok: false, issue: reply.issue };
+        } else if (kind === 'observe' && status === 'projection_failed') {
+            this.receiver.reportFailure(reply.sourceEpoch, reply.issue);
             result = { ok: false, issue: reply.issue };
         } else if (kind === 'initialize' && status === 'ready') {
             result = { ok: true };
@@ -332,15 +343,9 @@ export class AppWorkerHost {
                 result = { ok: true };
             } else if ((kind === 'open' || kind === 'observe') && reply.frame !== undefined && !reply.cleanup &&
                        ((kind === 'open') === (reply.viewTypes !== undefined))) {
-                // Keep the outstanding pull charged until this reply, then discard its abandoned frame.
-                if (observeSignal?.aborted) {
-                    this.complete(id, { ok: false, issue: abandonedObservation });
-                    return;
-                }
                 const accepted = this.receiver.accept(reply.frame, reply.viewTypes);
                 if (accepted.status === 'rejected') {
                     result = { ok: false, issue: accepted.issue };
-                    supersededSample = accepted.issue.code === 'SNAPSHOT_SEQUENCE_STALE';
                 } else if (observeSignal) {
                     const held = this.receiver.hold(accepted.snapshot.id);
                     result = held.status === 'acquired' ? { ok: true, sample: { status: 'sampled', hold: held.hold, execution: this.execution } }
@@ -349,16 +354,7 @@ export class AppWorkerHost {
             }
         }
         this.complete(id, result);
-        if (kind === 'observe' && !observeSignal?.aborted && !supersededSample && !this.closing) {
-            const previous = this.issue;
-            if (result.ok) this.currentIssue = undefined;
-            // A failed reply can also describe a protocol or frame preparation error.
-            else if (!(status === 'failed' && !reply.cleanup && this.currentIssue?.producer &&
-                       sameIssue(this.currentIssue.issue, result.issue))) this.currentIssue = { issue: result.issue };
-            const current = this.issue;
-            if (previous?.code !== current?.code || previous?.path !== current?.path)
-                this.notify(current ? 'projection_failed' : 'projection_recovered');
-        }
+        if (kind === 'observe') this.notifyProjectionChange(previous);
     }
 
     private finishBusiness(fact: ExecutionFact) {
@@ -388,7 +384,7 @@ export class AppWorkerHost {
     }
 
     private record(issue: Issue) {
-        this.currentIssue ??= { issue };
+        this.runtimeIssue ??= issue;
         if (!this.failures.some(value => sameIssue(value, issue)))
             this.failures.push({ ...issue, ...this.identity });
     }

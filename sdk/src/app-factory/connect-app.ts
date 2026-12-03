@@ -1,14 +1,16 @@
 import {
-    APP_PROTOCOL, APP_PROTOCOL_MAJOR, checkJsonLimits, copyJson, isInstanceName, isToolName, isViewTypeName, SnapshotDataError,
+    APP_PROTOCOL, APP_PROTOCOL_MAJOR, checkJsonLimits, copyJson, isInstanceName, isToolName, isViewTypeName, sanitizeDiagnosticText, SnapshotDataError,
     type AppID, type AppLaunchConfig, type DesktopID, type Issue, type JsonObject, type JsonValue,
     type PreparedAppSnapshotDraft, type TUIAppFactory, type ViewToolInvocationTerminal,
 } from '@aotui/core';
 import {
-    captureSnapshotPrepareIssue, createViewOwnedTools, SemanticProjectionCoordinator,
+    captureSnapshotPrepareIssue, createViewOwnedTools, publicFrameIssue, SemanticProjectionCoordinator,
+    type ExecutionDiagnostic,
 } from '@aotui/core/producer';
 import type { AppAuthorContext } from './createApp.js';
 import { SchemaExportError } from '../tools/schema-export.js';
 import { dataFields, invalid } from './data-fields.js';
+import { ignoreNativePromiseRejection } from './frames.js';
 
 type Send = Parameters<TUIAppFactory['connect']>[0];
 type Identity = { appId: string; instanceId: string };
@@ -39,7 +41,7 @@ function handshake(packet: JsonObject): { agreed: readonly string[] } | { issue:
     if (!exact(packet, ['type', 'protocol', 'major'], ['capabilities', 'requires']) ||
         !text(packet.protocol) || !Number.isSafeInteger(packet.major)) return { issue: invalidPacket };
     if (packet.protocol !== APP_PROTOCOL || packet.major !== APP_PROTOCOL_MAJOR)
-        return { issue: { code: 'PROTOCOL_UNSUPPORTED', message: 'The App requires aotui-app major 5.' } };
+        return { issue: { code: 'PROTOCOL_UNSUPPORTED', message: `The App requires ${APP_PROTOCOL} major ${APP_PROTOCOL_MAJOR}.` } };
     const offered = packet.capabilities === undefined ? [] : packet.capabilities;
     const required = packet.requires === undefined ? [] : packet.requires;
     if (!names(offered) || !names(required) || required.some(name => !offered.includes(name)))
@@ -51,17 +53,17 @@ function handshake(packet: JsonObject): { agreed: readonly string[] } | { issue:
 
 function diagnostic(error: unknown): Issue {
     const fallback = { code: 'E_OPEN_FAILED', message: 'App initialization did not complete with a healthy first Frame.' };
-    if (text(error)) return { ...fallback, message: error.slice(0, 4096) };
+    if (text(error)) return { ...fallback, message: sanitizeDiagnosticText(error, 4096) };
     try {
         if (error && typeof error === 'object') {
             const data = (key: string): unknown => Object.getOwnPropertyDescriptor(error, key)?.value;
             const code = error instanceof SnapshotDataError || error instanceof SchemaExportError ? error.code : fallback.code;
             const message = data('message'), path = data('path');
-            return {
-                code: text(code) && code.length <= 128 ? code : fallback.code,
-                message: typeof message === 'string' ? message.slice(0, 4096) : fallback.message,
-                ...(text(path) ? { path: path.slice(0, 2048) } : {}),
-            };
+            return publicFrameIssue({
+                code: text(code) && code.length <= 128 ? sanitizeDiagnosticText(code) : fallback.code,
+                message: typeof message === 'string' ? sanitizeDiagnosticText(message, 4096) : fallback.message,
+                ...(text(path) ? { path: sanitizeDiagnosticText(path, 2048) } : {}),
+            });
         }
     } catch { /* An author exception still needs a bounded diagnostic. */ }
     return fallback;
@@ -123,8 +125,6 @@ export function connectApp(appName: string, send: Send, runAuthor: Author): Send
                 return fail({ code: 'APP_IDENTITY_MISMATCH', message: 'The registered name differs from the App name.', path: 'name' });
             if (config !== undefined && !validConfig(config))
                 return fail({ code: 'CONFIG_INVALID', message: 'Expected bounded JSON launch configuration.', path: 'config' });
-            if (object(config) && Object.hasOwn(config, 'AOTUI_APP_NAME'))
-                return fail({ code: 'APP_CONFIG_UNSUPPORTED', message: 'Launch configuration cannot override the App name.', path: 'config.AOTUI_APP_NAME' });
             instance = createInstance(identity, desktopId as DesktopID, config as AppLaunchConfig | undefined,
                 toolsEnabled, negotiated.includes('attention'), send, runAuthor);
             send({ type: 'reply', id, ...identity, status: 'ready' });
@@ -146,13 +146,37 @@ function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: 
     toolsEnabled: boolean, attention: boolean, send: Send, runAuthor: Author) {
     const controller = new AbortController();
     const { signal } = controller;
-    const registry = createViewOwnedTools(identity.appId, identity.instanceId);
+    let lifecycle: { close?: () => void | Promise<void>; onDiagnostic?: (diagnostic: ExecutionDiagnostic) => void } | undefined;
+    let diagnosticObserver: ((diagnostic: ExecutionDiagnostic) => void) | undefined;
+    const notifyDiagnostic = (
+        observer: ((diagnostic: ExecutionDiagnostic) => void) | undefined,
+        details: Omit<ExecutionDiagnostic, 'cause'>,
+        cause?: { readonly error: unknown },
+    ) => {
+        if (!observer) return;
+        const record: ExecutionDiagnostic = {
+            ...details,
+            code: sanitizeDiagnosticText(details.code, 128) || 'ACTION_OUTCOME_UNKNOWN',
+            message: sanitizeDiagnosticText(details.message, 2048),
+            ...(details.path === undefined ? {} : { path: sanitizeDiagnosticText(details.path, 2048) }),
+        };
+        if (cause) Object.defineProperty(record, 'cause', { value: cause.error });
+        try { ignoreNativePromiseRejection(observer(Object.freeze(record))); }
+        catch { /* Local diagnostic observer errors never alter business outcomes or cleanup. */ }
+    };
+    const registry = createViewOwnedTools(identity.appId, identity.instanceId, {
+        onDiagnostic: diagnostic => {
+            const observer = diagnosticObserver;
+            if (!observer) return;
+            try { ignoreNativePromiseRejection(observer(diagnostic)); }
+            catch { /* Local diagnostic observer errors never alter business outcomes or cleanup. */ }
+        },
+    });
     const projection = new SemanticProjectionCoordinator({ identity: () => identity, isStopped: () => signal.aborted });
     let opening: Promise<void> | undefined;
     let opened = false;
     let closing: Promise<Cleanup> | undefined;
     let activeBusiness: Promise<void> | undefined;
-    let lifecycle: { close?: () => void | Promise<void> } | undefined;
     let cleaning = false;
     let unsubscribe: (() => void) | undefined;
     let updateTimer: ReturnType<typeof setTimeout> | undefined;
@@ -207,12 +231,18 @@ function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: 
                     appId: identity.appId as AppID, desktopId, signal, projection, registry,
                     ...(launchConfig === undefined ? {} : { launchConfig }),
                     registerLifecycle(callbacks) {
-                        const { close } = dataFields(callbacks, ['close'], '$.lifecycle');
+                        const { close, onDiagnostic } = dataFields(callbacks, ['close', 'onDiagnostic'], '$.lifecycle');
                         if (Object.hasOwn(callbacks, 'close') && typeof close !== 'function')
                             invalid('$.lifecycle.close', 'Expected a close callback');
+                        if (Object.hasOwn(callbacks, 'onDiagnostic') && typeof onDiagnostic !== 'function')
+                            invalid('$.lifecycle.onDiagnostic', 'Expected an onDiagnostic callback');
                         if (lifecycle || cleaning)
                             throw new SnapshotDataError('APP_LIFECYCLE_REGISTRATION_CLOSED', '$.lifecycle', 'App cleanup registration is closed.');
-                        lifecycle = close === undefined ? {} : { close: close as NonNullable<typeof lifecycle>['close'] };
+                        lifecycle = {
+                            ...(close === undefined ? {} : { close: close as NonNullable<typeof lifecycle>['close'] }),
+                            ...(onDiagnostic === undefined ? {} : { onDiagnostic: onDiagnostic as NonNullable<typeof lifecycle>['onDiagnostic'] }),
+                        };
+                        diagnosticObserver = lifecycle.onDiagnostic;
                     },
                     requestAttention() {
                         if (opened && attention && !signal.aborted) send({ type: 'attention', ...identity });
@@ -229,7 +259,11 @@ function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: 
 
     function sample(id: string, first = false) {
         const publication = projection.nextPublication();
-        if ('failure' in publication) return fail(id, captureSnapshotPrepareIssue(publication.failure.issue));
+        if ('failure' in publication) {
+            const { sourceEpoch, issue } = publication.failure;
+            const diagnostic = captureSnapshotPrepareIssue(issue);
+            return first ? fail(id, diagnostic) : reply(id, { status: 'projection_failed', sourceEpoch, issue: { ...diagnostic } });
+        }
         const result = { status: 'done', frame: frameOf(publication.draft), ...(first ? { viewTypes: registry.viewTypes() } : {}) };
         try { checkJsonLimits({ type: 'reply', id, ...identity, ...result }, limits); }
         catch (error) {
@@ -246,20 +280,20 @@ function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: 
     function monitor() {
         let issue = projection.failure;
         let epoch = projection.token().epoch;
-        const update = (reason: string, issue?: Issue) => {
-            if (!signal.aborted) send({ type: 'update', ...identity, reason, ...(issue ? { issue: { ...issue } } : {}) });
+        const update = (fields: JsonObject) => {
+            if (!signal.aborted) send({ type: 'update', ...identity, ...fields });
         };
         unsubscribe = projection.subscribe(token => {
             const nextIssue = projection.failure;
             if (nextIssue !== issue) {
                 clearTimeout(updateTimer);
                 updateTimer = undefined;
-                if (nextIssue) update('projection_failed', captureSnapshotPrepareIssue(nextIssue));
-                else update('projection_recovered');
+                if (nextIssue) update({ reason: 'projection_failed', sourceEpoch: token.epoch, issue: { ...captureSnapshotPrepareIssue(nextIssue) } });
+                else update({ reason: 'projection_recovered' });
             } else if (!nextIssue && token.epoch !== epoch && !updateTimer) {
                 updateTimer = setTimeout(() => {
                     updateTimer = undefined;
-                    update('view_updated');
+                    update({ reason: 'view_updated' });
                 }, 16);
             }
             issue = nextIssue;
@@ -273,15 +307,22 @@ function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: 
                 await opening?.catch(() => {});
                 await activeBusiness;
                 cleaning = true;
+                const cleanup = lifecycle?.close;
+                const reportCleanupDiagnostic = diagnosticObserver;
+                lifecycle = undefined;
                 try {
-                    const cleanup = lifecycle?.close;
-                    lifecycle = undefined;
                     if (!cleanup) return { status: 'not-required' };
                     await cleanup();
                     return { status: 'completed' };
-                } catch {
+                } catch (error) {
+                    notifyDiagnostic(reportCleanupDiagnostic, {
+                        phase: 'close',
+                        code: 'APP_CLEANUP_FAILED',
+                        message: 'App close callback threw an error.',
+                    }, { error });
                     return { status: 'failed', issue: { code: 'APP_CLEANUP_FAILED', message: 'The App close callback failed.' } };
                 } finally {
+                    diagnosticObserver = undefined;
                     registry.dispose();
                     projection.close();
                 }
@@ -314,7 +355,19 @@ function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: 
                     ? await registry.invokeTypeTool({ id: JSON.stringify([identity.appId, viewType, tool]), viewType, name: tool },
                         receiver, input, context)
                     : await registry.closeView(viewType, receiver, context);
-            } catch { terminal = unknown; }
+            } catch (error) {
+                const phase = operation === 'tool' && typeof tool === 'string' ? 'tool' : 'closeView';
+                notifyDiagnostic(diagnosticObserver, {
+                    phase,
+                    code: phase === 'tool' ? 'TOOL_EXECUTION_THREW' : 'VIEW_CLOSE_THREW',
+                    message: phase === 'tool'
+                        ? 'Tool handler threw an error; final business outcome is unknown.'
+                        : 'View close handler threw an error; final business outcome is unknown.',
+                    viewType, viewId,
+                    ...(phase === 'tool' && typeof tool === 'string' ? { tool } : {}),
+                }, { error });
+                terminal = unknown;
+            }
             report(id, terminal);
         } finally {
             activeBusiness = undefined;

@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DesktopID } from '@aotui/core';
 import type { AppInteractionPolicy } from '@aotui/core/host';
-import type { AppWorkerHostConfig } from './worker-host.js';
+import type { AppWorkerHost } from './worker-host.js';
 import { createCloseHandle, snapshotClose } from '../core/close-handle.js';
+
+type AppWorkerHostConfig = ConstructorParameters<typeof AppWorkerHost>[0];
 
 const active = vi.hoisted(() => ({
     owners: [] as Array<{
@@ -56,7 +58,7 @@ describe('App registration and owner admission', () => {
     beforeEach(() => {
         active.owners = [];
         emitSignal.mockClear();
-        manager = new AppManager({ id: 'dt_test' as DesktopID, emitSignal, logSystem: vi.fn() });
+        manager = new AppManager({ id: 'dt_test' as DesktopID, emitSignal });
     });
     afterEach(async () => {
         const handles = manager.stopAdmission().map(app => app.beginClose());

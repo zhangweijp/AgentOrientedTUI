@@ -11,6 +11,31 @@ export const Panel = defineViewType({ name: 'Panel', multiplicity: 'single', too
 const ordinaryPanel: typeof Panel = Guide;
 void ordinaryPanel;
 
+interface PageContext {
+    id: string;
+    options?: { labels: readonly string[] };
+}
+const ContextPage = defineViewType<PageContext>()({
+    name: 'ContextPage', multiplicity: 'single', tools: { read: {
+        description: 'Read an original Context value',
+        execute: ({ context }) => ({ success: true, data: { selected: context.options?.labels[0] ?? context.id } }),
+    } },
+});
+ContextPage.frame({ body: 'Text', context: { id: 'a' } });
+ContextPage.frame({ body: 'Text', context: { id: 'a', options: { labels: ['x'] } } });
+// @ts-expect-error Date must be expressed as a JSON value.
+defineViewType<{ created: Date }>();
+// @ts-expect-error Functions belong in the App closure.
+defineViewType<{ nested: { run: () => void } }>();
+// @ts-expect-error JSON has no bigint value.
+defineViewType<{ id: bigint }>();
+// @ts-expect-error Convert Maps to JSON fields.
+defineViewType<{ entries: Map<string, string> }>();
+// @ts-expect-error Convert Sets to JSON items.
+defineViewType<{ items?: Set<string> }>();
+// @ts-expect-error Context has a JSON object root.
+defineViewType<readonly string[]>();
+
 export const app = createApp({ app_name: 'instance_declarations', async initialize(app) {
     const directory = typeof app.launchConfig?.folder === 'string' ? app.launchConfig.folder : '/';
     const Detail = defineDetail(directory);

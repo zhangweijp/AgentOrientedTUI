@@ -49,7 +49,7 @@ class MemoryTaskApp {
         }
         return {
             schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId: this.appId, instanceId: this.instanceId,
-            sourceEpoch: this.sourceEpoch, capturedAt: this.sourceEpoch,
+            sourceEpoch: this.sourceEpoch,
             views: [{
                 toolIds: [toolId], canClose: false, id: 'task_list', viewInstanceId: 'm:1', type: 'TaskList',
                 name: 'Tasks', body: labels.join('\n'),

@@ -39,17 +39,6 @@ const draft = 'https://json-schema.org/draft/2020-12/schema';
 
 type Position = 'schema' | 'schema-map' | 'schema-array' | 'data';
 
-const SCHEMA_MAP_KEYS = new Set([
-    'properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas',
-]);
-const SCHEMA_ARRAY_KEYS = new Set([
-    'allOf', 'anyOf', 'oneOf', 'prefixItems',
-]);
-const SCHEMA_KEYS = new Set([
-    'additionalItems', 'additionalProperties', 'contains', 'contentSchema', 'else', 'if', 'items',
-    'not', 'propertyNames', 'then', 'unevaluatedItems', 'unevaluatedProperties',
-]);
-
 interface Budget {
     nodes: number;
     bytes: number;
@@ -104,10 +93,10 @@ function isPlainObject(value: object): boolean {
 }
 
 function childPosition(position: Position, key: string): Position {
-    if (position === 'schema' && key === 'x-aotui-ref-value') return 'schema';
-    if (position === 'schema' && SCHEMA_MAP_KEYS.has(key)) return 'schema-map';
-    if (position === 'schema' && SCHEMA_ARRAY_KEYS.has(key)) return 'schema-array';
-    if (position === 'schema' && SCHEMA_KEYS.has(key)) return 'schema';
+    if (position !== 'schema') return 'data';
+    if (key === 'properties') return 'schema-map';
+    if (key === 'anyOf' || key === 'prefixItems') return 'schema-array';
+    if (key === 'items' || key === 'x-aotui-ref-value') return 'schema';
     return 'data';
 }
 

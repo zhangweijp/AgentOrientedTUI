@@ -22,11 +22,12 @@ try {
         const observed = await turn.observe([app]);
         assert.equal(observed.status, 'observed');
         assert.equal(observed.apps[0].status, 'observed');
-        const apps = [{ appId: app.appId, instanceId: app.instanceId, nativeViews: layout.nativeViews, ptcViews: layout.ptcViews,
+        const apps = [{ appId: app.appId, instanceId: app.instanceId, viewGrants: layout.viewGrants,
             layout: new Map(layout.views.map(({ viewInstanceId, ...presentation }) => [viewInstanceId, presentation])) }];
         const catalog = [{ app: desktop.listApps()[0], ...(collapsed === undefined ? {} : { expanded: !collapsed }),
             ...(note === undefined ? {} : { note }) }];
-        const projected = projectDesktop({ turn, apps, catalog, capabilities: plan.capabilities, compact: plan.compact === true });
+        const projected = projectDesktop({ turn, apps, catalog, capabilities: plan.capabilities,
+            ...(plan.entrances === undefined ? {} : { entrances: plan.entrances }), compact: plan.compact === true });
         assert.equal(projected.status, 'ready');
         assert.equal(projected.turn, turn);
         const adopted = adoptPresentation(desktop, turn, projected);

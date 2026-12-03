@@ -10,7 +10,7 @@ function sample(appId: string, entries: readonly { id: string; scope: RefScope; 
     const core = createSnapshotCore({ appId, instanceId });
     try {
         const result = core.committer.accept({ schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId, instanceId,
-            sourceEpoch: 1, capturedAt: 0,
+            sourceEpoch: 1,
             views: [{ id: viewId, viewInstanceId, type: 'File', name: 'File', body: '', toolIds: [], canClose: false }],
             tools: {}, refs: Object.fromEntries(entries.map(entry => [refKey(viewId, viewInstanceId, entry.id), {
                 id: entry.id, ownerViewId: viewId, ownerViewInstanceId: viewInstanceId, scope: entry.scope,

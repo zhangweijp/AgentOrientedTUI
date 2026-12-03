@@ -19,7 +19,6 @@ const ERROR_MESSAGES = {
 
     // App
     APP_NOT_FOUND: (c) => `App '${c.appId ?? 'unknown'}' not found${c.desktopId ? ` in Desktop '${c.desktopId}'` : ''}`,
-    APP_INVALID_EXPORT: (c) => `App module '${c.modulePath ?? 'unknown'}' must default-export an App factory with app_name and connect(send)`,
 
     APP_MANIFEST_INVALID: (c) => `Invalid App manifest at '${c.path ?? 'unknown'}': ${c.reason ?? 'expected generated aoapp.json'}`,
     APP_IDENTITY_MISMATCH: (c) => `App identity mismatch: expected '${c.expected ?? 'unknown'}', received '${c.actual ?? 'unknown'}' (${c.path ?? 'registration'})`,
@@ -63,17 +62,11 @@ export class AOTUIError extends Error {
      */
     readonly context: Record<string, unknown>;
 
-    /**
-     * 错误发生时间戳
-     */
-    readonly timestamp: number;
-
     constructor(code: ErrorCode, context: Record<string, unknown> = {}) {
         super(Object.hasOwn(ERROR_MESSAGES, code) ? ERROR_MESSAGES[code](context) : `[${code}]`);
 
         this.name = 'AOTUIError';
         this.code = code;
         this.context = context;
-        this.timestamp = Date.now();
     }
 }

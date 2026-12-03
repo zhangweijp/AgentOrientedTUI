@@ -1,35 +1,34 @@
 import { describe, expect, it } from 'vitest';
 import { createSnapshotCore } from './store.js';
-import { captureViewTypes, validatePreparedSnapshot } from './validate-snapshot.js';
+import { captureViewTypes, prepareSnapshotContent } from './validate-snapshot.js';
 import { canonicalJson, measureJson } from './json.js';
 import { SNAPSHOT_RECEIVE_LIMITS } from './snapshot-support.js';
 import { compileToolParameters } from '../tool/tool-parameters.js';
 import { SNAPSHOT_SCHEMA_VERSION } from './types.js';
 
-const text = '中文😀\n"\\\ud800';
+const text = '中文😀\n"\\\u001b\ufffe';
 const refId = '["view","m:1","ref"]';
 const toolId = '["app","Type","read"]';
 const empty = compileToolParameters({ type: 'object', properties: {} });
 if (!empty.ok) throw new Error('Fixture Tool schema must compile');
 const emptySchema = empty.contract.schema;
+const canonicalContentFixture = canonicalJson({
+    schemaVersion: 11,
+    views: [{ toolIds: [toolId], canClose: false, id: 'view', viewInstanceId: 'm:1', type: 'Type', name: 'View', body: text }],
+    refs: { [refId]: { valueSchema: { type: 'object' }, scope: 'protected', id: 'ref', ownerViewId: 'view', ownerViewInstanceId: 'm:1', refType: 'Value',
+        value: { text } } },
+    tools: { [toolId]: { multiplicity: 'single', id: toolId, name: 'read', viewType: 'Type',  description: 'Read value',
+        inputSchema: emptySchema } },
+} as any);
 const expected = {
-    canonicalContent: canonicalJson({
-        schemaVersion: 11,
-        views: [{ toolIds: [toolId], canClose: false, id: 'view', viewInstanceId: 'm:1', type: 'Type', name: 'View', body: text }],
-        refs: { [refId]: { valueSchema: { type: 'object' }, scope: 'protected', id: 'ref', ownerViewId: 'view', ownerViewInstanceId: 'm:1', refType: 'Value',
-            value: { text } } },
-        tools: { [toolId]: { multiplicity: 'single', id: toolId, name: 'read', viewType: 'Type',  description: 'Read value',
-            inputSchema: emptySchema } },
-    } as any),
-    contentDigest: 'fnv1a64:7a84632c50583b53',
+    canonicalContent: canonicalContentFixture,
     emptyCanonicalContent: '{"refs":{},"schemaVersion":11,"tools":{},"views":[]}',
-    emptyContentDigest: 'fnv1a64:366f13c0e9bb4953',
 };
 
 function fixture() {
     return {
         schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId: 'app', instanceId: 'instance',
-        sourceEpoch: 1, capturedAt: 1,
+        sourceEpoch: 1,
         views: [{ toolIds: [toolId], canClose: false, id: 'view', viewInstanceId: 'm:1', type: 'Type', name: 'View', body: text }],
         refs: { [refId]: { valueSchema: { type: 'object' }, scope: 'protected', id: 'ref', ownerViewId: 'view', ownerViewInstanceId: 'm:1', refType: 'Value',
             value: { text } } },
@@ -63,15 +62,15 @@ describe('Snapshot metadata boundary', () => {
     it('keeps complete metadata, escaped Unicode data, and detached frozen maps', () => {
         const input = fixture();
         const original = structuredClone(input);
-        const checked = validatePreparedSnapshot(input);
+        const checked = prepareSnapshotContent(input);
         expect(checked.ok).toBe(true);
         if (!checked.ok) throw new Error('Expected a valid fixture');
         expect(checked.value).toEqual({
             draft: original, canonicalContent: expected.canonicalContent,
             canonicalBytes: canonicalBytes(JSON.parse(expected.canonicalContent)) * 2,
-            contentBytes: new TextEncoder().encode(expected.canonicalContent), bytes: expect.any(Number),
+            bytes: expect.any(Number),
         });
-        expect(Reflect.ownKeys(checked.value)).toEqual(['draft', 'canonicalContent', 'canonicalBytes', 'contentBytes', 'bytes']);
+        expect(Reflect.ownKeys(checked.value)).toEqual(['draft', 'canonicalContent', 'canonicalBytes', 'bytes']);
         expect(Object.isFrozen(checked)).toBe(true);
         expect(Object.isFrozen(checked.value)).toBe(true);
         frozenData(checked.value.draft);
@@ -87,7 +86,7 @@ describe('Snapshot metadata boundary', () => {
         Object.defineProperty(input.views[0], 'body', {
             enumerable: true, configurable: true, get() { calls++; return text; },
         });
-        const checked = validatePreparedSnapshot(input);
+        const checked = prepareSnapshotContent(input);
         expect(checked.ok).toBe(false);
         if (checked.ok) throw new Error('Expected accessor rejection');
         expect(checked.issue.code).toBe('SNAPSHOT_SERIALIZATION_ERROR');
@@ -98,7 +97,7 @@ describe('Snapshot metadata boundary', () => {
 
     it('uses a safe Context-map root when malformed data names no public page', () => {
         const privateKey = 'PRIVATE_UNMATCHED_CONTEXT_KEY';
-        const checked = validatePreparedSnapshot({ ...fixture(), viewContexts: { [privateKey]: { invalid: undefined } } });
+        const checked = prepareSnapshotContent({ ...fixture(), viewContexts: { [privateKey]: { invalid: undefined } } });
         expect(checked).toMatchObject({ ok: false, issue: {
             code: 'SNAPSHOT_SERIALIZATION_ERROR', path: '$.viewContexts', message: 'Expected finite JSON data',
         } });
@@ -106,7 +105,7 @@ describe('Snapshot metadata boundary', () => {
     });
 
     it('keeps strict field rejection ahead of invalid identity', () => {
-        const checked = validatePreparedSnapshot({ ...fixture(), appId: '', extra: true });
+        const checked = prepareSnapshotContent({ ...fixture(), appId: '', extra: true });
         expect(checked).toEqual({ ok: false, issue: {
             code: 'SNAPSHOT_INVALID', path: '$.extra', message: 'Unknown Snapshot field',
         } });
@@ -118,11 +117,11 @@ describe('Snapshot metadata boundary', () => {
         const base = fixture();
         const view = { ...base.views[0]!, id: '', name: 'Item', toolIds: [] };
         const draft = (id: string) => ({ ...base, views: [{ ...view, id }], refs: {}, tools: {} });
-        expect(validatePreparedSnapshot(draft('file-甲\n')).ok).toBe(false);
-        expect(validatePreparedSnapshot(draft('1_file')).ok).toBe(true);
+        expect(prepareSnapshotContent(draft('file-甲\n')).ok).toBe(false);
+        expect(prepareSnapshotContent(draft('1_file')).ok).toBe(true);
         const long = draft('x'.repeat(20_000));
-        expect(validatePreparedSnapshot(long).ok).toBe(true);
-        expect(validatePreparedSnapshot(long,{...SNAPSHOT_RECEIVE_LIMITS,maxApproxBytes:measureJson(long, SNAPSHOT_RECEIVE_LIMITS) - 1})).toMatchObject({
+        expect(prepareSnapshotContent(long).ok).toBe(true);
+        expect(prepareSnapshotContent(long,{...SNAPSHOT_RECEIVE_LIMITS,maxApproxBytes:measureJson(long, SNAPSHOT_RECEIVE_LIMITS) - 1})).toMatchObject({
             ok:false,issue:{code:'SNAPSHOT_CAPACITY'},
         });
     });
@@ -137,12 +136,12 @@ describe('Snapshot metadata boundary', () => {
         const frame = { ...base, views: [{ ...base.views[0], toolIds: [namedId] }], tools: { [namedId]: named } };
         if (name === '_99') {
             expect(() => captureViewTypes(declaration, SNAPSHOT_RECEIVE_LIMITS)).not.toThrow();
-            expect(validatePreparedSnapshot(frame).ok).toBe(true);
+            expect(prepareSnapshotContent(frame).ok).toBe(true);
         } else {
             expect(() => captureViewTypes(declaration, SNAPSHOT_RECEIVE_LIMITS)).toThrow(expect.objectContaining({
                 code: 'SNAPSHOT_INVALID', path: '$.viewTypes[0].tools[0].name',
             }));
-            expect(validatePreparedSnapshot(frame)).toMatchObject({
+            expect(prepareSnapshotContent(frame)).toMatchObject({
                 ok: false, issue: { code: 'SNAPSHOT_INVALID', path: '$.tools[' + JSON.stringify(namedId) + '].name' },
             });
         }
@@ -150,7 +149,7 @@ describe('Snapshot metadata boundary', () => {
 
     it.each([-1, 0, 1])('checks receiver copy allocation at the configured boundary %+i', delta => {
         const input = boundaryFixture(), bytes = canonicalBytes(input);
-        const checked = validatePreparedSnapshot(input, { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: measureJson(input, SNAPSHOT_RECEIVE_LIMITS) + delta });
+        const checked = prepareSnapshotContent(input, { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: measureJson(input, SNAPSHOT_RECEIVE_LIMITS) + delta });
         expect(checked.ok).toBe(delta >= 0);
         if (!checked.ok) expect(checked).toEqual({ ok: false, issue: {
             code: 'SNAPSHOT_CAPACITY', path: expect.any(String), message: expect.stringContaining('byte'),
@@ -161,27 +160,25 @@ describe('Snapshot metadata boundary', () => {
     it('protects receiver allocation independently of canonical UTF-8 identity', () => {
         const input = boundaryFixture();
         input.appId = '1_app';
-        input.instanceId = text + '\udc00';
+        input.instanceId = text + '\u001b';
         input.sourceEpoch = Number.MAX_SAFE_INTEGER;
-        input.capturedAt = 12_345_678_901;
         input.refs[refId]!.value.text = text.repeat(600);
         input.views[0]!.toolIds = [];
         const frame = { ...input, tools: {} };
         const bytes = canonicalBytes(frame);
-        expect(validatePreparedSnapshot(frame, { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: measureJson(frame, SNAPSHOT_RECEIVE_LIMITS) }))
+        expect(prepareSnapshotContent(frame, { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: measureJson(frame, SNAPSHOT_RECEIVE_LIMITS) }))
             .toMatchObject({ ok: true, value: { bytes: expect.any(Number) } });
-        expect(validatePreparedSnapshot(frame, { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: measureJson(frame, SNAPSHOT_RECEIVE_LIMITS) - 1 }))
+        expect(prepareSnapshotContent(frame, { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: measureJson(frame, SNAPSHOT_RECEIVE_LIMITS) - 1 }))
             .toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_CAPACITY', path: expect.any(String), message: expect.stringContaining('byte') } });
     });
 
     it('preserves unchanged identity, explicit degraded state, and recovery revision', () => {
-        const core = createSnapshotCore({ appId: 'app', instanceId: 'instance', now: () => 7 });
+        const core = createSnapshotCore({ appId: 'app', instanceId: 'instance' });
         try {
             const first = core.committer.accept(fixture(), [{ name: 'Type', multiplicity: 'single', contextual: false, hasClose: true, id:'view',tools:[{name:'read',description:'Read value',inputSchema:emptySchema}] }]);
             if (first.status !== 'published') throw new Error('Expected publication');
-            expect(Object.getOwnPropertyDescriptor(first.snapshot, 'contentDigest')).toEqual({
-                value: expected.contentDigest, writable: false, enumerable: true, configurable: false,
-            });
+            expect(first.snapshot.views[0]?.body).toBe(text);
+            expect(Object.isFrozen(first.snapshot)).toBe(true);
             const same = core.committer.accept({ ...fixture(), sourceEpoch: 2 });
             expect(same.status).toBe('unchanged');
             if (same.status !== 'unchanged') throw new Error('Expected unchanged');
@@ -206,22 +203,86 @@ describe('Snapshot metadata boundary', () => {
 
 it('retains complete metadata for a legal empty Snapshot application', () => {
     const input = { ...fixture(), views: [], refs: {}, tools: {} };
-    const checked = validatePreparedSnapshot(input);
+    const checked = prepareSnapshotContent(input);
     if (!checked.ok) throw new Error('Expected legal empty Snapshot');
     expect(checked.value).toEqual({ draft: input, canonicalContent: expected.emptyCanonicalContent,
         canonicalBytes: expected.emptyCanonicalContent.length * 2,
-        contentBytes: new TextEncoder().encode(expected.emptyCanonicalContent), bytes: expect.any(Number) });
+        bytes: expect.any(Number) });
     frozenData(checked.value.draft);
     const core = createSnapshotCore({ appId: input.appId, instanceId: input.instanceId });
     try {
-        expect(core.committer.accept(input, [])).toMatchObject({ status: 'published', snapshot: { contentDigest: expected.emptyContentDigest } });
+        expect(core.committer.accept(input, [])).toMatchObject({ status: 'published', snapshot: { views: [], refs: {}, tools: {} } });
     } finally { core.lifecycle.dispose(); }
 });
 
 it('enforces a configured limit against the complete receiver copy', () => {
     const input = boundaryFixture();
-    const checked = validatePreparedSnapshot(input, { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: measureJson(input, SNAPSHOT_RECEIVE_LIMITS) - 1 });
+    const checked = prepareSnapshotContent(input, { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: measureJson(input, SNAPSHOT_RECEIVE_LIMITS) - 1 });
     expect(checked).toMatchObject({ ok: false, issue: {
         code: 'SNAPSHOT_CAPACITY', path: expect.any(String), message: expect.stringContaining('byte'),
     } });
+});
+
+describe('LT-02 first-seal ViewType Tool schema normalization', () => {
+    const viewTypeWith = (inputSchema: Record<string, unknown>) => [{
+        name: 'Type', id: 'view', multiplicity: 'single', contextual: false, hasClose: false,
+        tools: [{ name: 'op', description: 'Operate', inputSchema }],
+    }];
+
+    it('normalizes Unicode required order, optional required, and preserves enum/prefixItems/nested rules', () => {
+        // Python Unicode code-point order: U+E000 < U+1F600; JS UTF-16 order: U+D83D < U+E000.
+        const pyOrder = captureViewTypes(viewTypeWith({
+            type: 'object',
+            properties: {
+                '\uE000': { type: 'string', enum: ['z', 'a'] },
+                '😀': { type: 'array', items: false, minItems: 2, prefixItems: [{ type: 'string' }, { type: 'integer' }] },
+                nested: { type: 'object', properties: { b: { type: 'string' }, a: { type: 'number' } }, required: ['b', 'a'] },
+            },
+            required: ['\uE000', '😀'],
+            additionalProperties: true,
+        }), SNAPSHOT_RECEIVE_LIMITS);
+        const jsOrder = captureViewTypes(viewTypeWith({
+            type: 'object',
+            properties: {
+                '😀': { type: 'array', items: false, minItems: 2, prefixItems: [{ type: 'string' }, { type: 'integer' }] },
+                '\uE000': { type: 'string', enum: ['z', 'a'] },
+                nested: { type: 'object', properties: { a: { type: 'number' }, b: { type: 'string' } }, required: ['a', 'b'] },
+            },
+            required: ['😀', '\uE000'],
+            additionalProperties: true,
+        }), SNAPSHOT_RECEIVE_LIMITS);
+        expect(pyOrder).toEqual(jsOrder);
+        const sealedSchema = (pyOrder[0] as { tools: readonly { inputSchema: any }[] }).tools[0]!.inputSchema;
+        expect(sealedSchema.required).toEqual(['😀', '\uE000']);
+        expect(sealedSchema.additionalProperties).toBe(true);
+        expect(sealedSchema.properties['\uE000'].enum).toEqual(['z', 'a']);
+        expect(sealedSchema.properties['😀'].prefixItems).toEqual([{ type: 'string' }, { type: 'integer' }]);
+        expect(sealedSchema.properties.nested.required).toEqual(['a', 'b']);
+        expect(sealedSchema.properties.nested).not.toHaveProperty('additionalProperties');
+
+        // Omitting required defaults to [].
+        const omittedReq = captureViewTypes(viewTypeWith({
+            type: 'object',
+            properties: { text: { type: 'string' } },
+            additionalProperties: false,
+        }), SNAPSHOT_RECEIVE_LIMITS);
+        expect((omittedReq[0] as { tools: readonly { inputSchema: any }[] }).tools[0]!.inputSchema.required).toEqual([]);
+    });
+
+    it('rejects missing explicit wire root additionalProperties, duplicate/unknown required, and reserved view_id', () => {
+        expect(() => captureViewTypes(viewTypeWith({
+            type: 'object', properties: { a: { type: 'string' } }, required: ['a'],
+        }), SNAPSHOT_RECEIVE_LIMITS)).toThrow(expect.objectContaining({
+            code: 'SNAPSHOT_INVALID', path: '$.viewTypes[0].tools[0].inputSchema.additionalProperties',
+        }));
+        expect(() => captureViewTypes(viewTypeWith({
+            type: 'object', properties: { a: { type: 'string' } }, required: ['a', 'a'], additionalProperties: false,
+        }), SNAPSHOT_RECEIVE_LIMITS)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID' }));
+        expect(() => captureViewTypes(viewTypeWith({
+            type: 'object', properties: { a: { type: 'string' } }, required: ['missing'], additionalProperties: false,
+        }), SNAPSHOT_RECEIVE_LIMITS)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID' }));
+        expect(() => captureViewTypes(viewTypeWith({
+            type: 'object', properties: { view_id: { type: 'string' } }, additionalProperties: false,
+        }), SNAPSHOT_RECEIVE_LIMITS)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID' }));
+    });
 });

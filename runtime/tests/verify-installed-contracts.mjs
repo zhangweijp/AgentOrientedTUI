@@ -45,11 +45,11 @@ console.log(JSON.stringify(await runManagedHost(process.argv[2], process.env.AOT
     const managedOutput = await run([managedRunner, hostApp],
         'independent TypeScript Host adopts the published candidate and executes Native values and Ref slots');
     facts.standardHost = JSON.parse(managedOutput.stdout);
-    const baselineApp = path.join(folder, 'independent-v5');
+    const baselineApp = path.join(folder, 'independent-v6');
     await fs.mkdir(baselineApp);
-    await fs.copyFile(new URL('./fixtures/raw-app-v5.mjs', import.meta.url), path.join(baselineApp, 'app.mjs'));
-    const vectors = JSON.parse(await fs.readFile(path.join(consumer, 'node_modules/@aotui/runtime/examples/app-protocol-v5-vectors.json'), 'utf8'));
-    await fs.writeFile(path.join(baselineApp, 'app-protocol-v5-vectors.json'), JSON.stringify(vectors));
+    await fs.copyFile(new URL('./fixtures/raw-app-v6.mjs', import.meta.url), path.join(baselineApp, 'app.mjs'));
+    const vectors = JSON.parse(await fs.readFile(path.join(consumer, 'node_modules/@aotui/runtime/examples/app-protocol-v6-vectors.json'), 'utf8'));
+    await fs.writeFile(path.join(baselineApp, 'app-protocol-v6-vectors.json'), JSON.stringify(vectors));
     const baselineRunner = path.join(folder, 'baseline-runner.mjs');
     await fs.writeFile(baselineRunner, `import assert from 'node:assert/strict';
 import { createRuntime } from '@aotui/runtime';
@@ -57,12 +57,12 @@ import { adoptPresentation, projectDesktop } from '@aotui/runtime/adapters';
 const runtime = createRuntime();
 try {
  const desktop = await runtime.createDesktop();
- desktop.registerApp({ installationId: 'wire-v5', name: 'protocol_baseline', modulePath: process.argv[2] });
- const app = await desktop.openApp('wire-v5');
+ desktop.registerApp({ installationId: 'wire-v6', name: 'protocol_baseline', modulePath: process.argv[2] });
+ const app = await desktop.openApp('wire-v6');
  const turn = desktop.beginTurn();
  const observed = await turn.observe([app]);
  assert.equal(observed.apps[0].observation.views[1].body, 'Ready');
- const candidate = projectDesktop({ turn, apps: [app], catalog: desktop.listApps().map(app => ({ app })), capabilities: [] });
+ const candidate = projectDesktop({ turn, apps: [{ appId: app.appId, instanceId: app.instanceId }], catalog: desktop.listApps().map(app => ({ app })), capabilities: [] });
  const bound = adoptPresentation(desktop, turn, candidate);
  assert.equal(bound.status, 'adopted');
  const name = 'protocol_baseline-Workspace-touch';
@@ -75,7 +75,7 @@ try {
  const closing = await app.beginClose().wait();
  assert.equal(closing.report.resourcesReleased, true);
  assert.equal(closing.report.appCleanup[0].status, 'completed');
- console.log(JSON.stringify({ protocol: 'aotui-app', major: 5, handlerEntries: result.result.result.data.entered, resourcesReleased: true }));
+ console.log(JSON.stringify({ protocol: 'aotui-app', major: 6, handlerEntries: result.result.result.data.entered, resourcesReleased: true }));
 } finally { assert.equal((await runtime.beginClose().completion).resourcesReleased, true); }
 `);
     const hostImports = path.join(folder, 'host-imports.mjs');
@@ -85,8 +85,8 @@ registerHooks({ resolve(specifier, context, next) {
     return next(specifier, context);
 } });`);
     const baselineOutput = await run(['--import', hostImports, baselineRunner, path.join(baselineApp, 'app.mjs')],
-        'packaged Host and Worker run an independent v5 App with SDK and Producer imports disabled');
-    facts.v5WireBaseline = JSON.parse(baselineOutput.stdout);
+        'packaged Host and Worker run an independent v6 App with SDK and Producer imports disabled');
+    facts.v6WireBaseline = JSON.parse(baselineOutput.stdout);
     const ideTypeImports = `import ideDefault from '@agentina/aotui-ide';
 // @ts-expect-error The IDE package has one default managed factory, not route-specific entries.
 import { ideEntryForRoute } from '@agentina/aotui-ide';`;

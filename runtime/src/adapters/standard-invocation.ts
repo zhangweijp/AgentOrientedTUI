@@ -1,12 +1,11 @@
 import { createHash } from 'node:crypto';
 import { canonicalJson, copyJson, copyWireJson, SnapshotDataError, type AppID, type AppObservation, type InspectRefResult,
     type InvokeResult, type Issue, type RefSlot, type Turn, type TurnSelection, type WaitOptions } from '@aotui/core';
-import { getTurnObservations, parseRefAddress } from '@aotui/core/host';
-import { desktopTurnScope } from '../engine/core/desktop.js';
+import { parseRefAddress } from '@aotui/core/host';
 import type { CloseWaitResult } from '../spi/runtime/close.interface.js';
 import type { AppDiscoveryInfo, IDesktop, RunningApp } from '../spi/runtime/kernel.interface.js';
 import { captureSystemInput, PRESENTATION_WIRE_LIMITS, SYSTEM_TOOLS, toolReceivers, type AppTarget,
-    type PresentationAdoption, type PresentationPlan, type SystemRoute, type ViewTarget } from './desktop-presentation.js';
+    type PresentationAdoption, type PresentationPlan, type SystemRoute, type ToolEntrance, type ViewTarget } from './desktop-presentation.js';
 import { routeBusinessInvocation, type BusinessReceivers } from './native-invocation.js';
 import { DESKTOP_TOOL_NAMES, projectToolNames } from './public-tool-name.js';
 
@@ -68,11 +67,18 @@ function isViewTarget(target: AppTarget): target is ViewTarget {
 }
 
 function stageAdoption(desktop: IDesktop, turn: Turn<never>, input: PresentationAdoption, allowApp: AllowApp | undefined) {
-    const outcomes = getTurnObservations(turn);
+    const outcomes = turn.readObservations();
     if (!outcomes) throw new SnapshotDataError(inactive.code, '$.turn', inactive.message);
     const adoption = copyWireJson(input, PRESENTATION_WIRE_LIMITS) as unknown as PresentationAdoption;
-    if (!exactFields(adoption, ['apps', 'systemRoutes']) || !Array.isArray(adoption.apps) || !Array.isArray(adoption.systemRoutes))
-        invalid('$.adoption', 'Provide the original candidate’s apps and systemRoutes arrays.');
+    if (!exactFields(adoption, ['entrances', 'apps', 'systemRoutes']) || !Array.isArray(adoption.entrances) ||
+        !Array.isArray(adoption.apps) || !Array.isArray(adoption.systemRoutes))
+        invalid('$.adoption', 'Provide the original candidate’s entrances, apps and systemRoutes arrays.');
+    const entrances = new Set<ToolEntrance>();
+    for (const [index, entrance] of adoption.entrances.entries()) {
+        if ((entrance !== 'native' && entrance !== 'ptc') || entrances.has(entrance))
+            invalid(`$.adoption.entrances[${index}]`, 'Choose each enabled entrance ("native" or "ptc") at most once.');
+        entrances.add(entrance);
+    }
 
     const observed = new Map(outcomes.flatMap(outcome => outcome.status === 'observed' ?
         [[outcome.observation.appId, outcome.observation] as const] : []));
@@ -90,8 +96,7 @@ function stageAdoption(desktop: IDesktop, turn: Turn<never>, input: Presentation
 
     const appRoutes = new Map<AppID, AppTarget>();
     const closes = new Map<AppID, ReadonlySet<string>>();
-    const native = new Map<string, BusinessReceivers>();
-    const ptc = new Map<string, BusinessReceivers>();
+    const business = new Map<string, BusinessReceivers>();
     const selection: TurnSelection = { turn, apps: adoption.apps.map((app: PresentationAdoption['apps'][number], index: number) => {
         const path = `$.adoption.apps[${index}]`;
         if (!exactFields(app, ['appId', 'instanceId', 'views', 'refs', 'closeViewIds']) ||
@@ -109,26 +114,27 @@ function stageAdoption(desktop: IDesktop, turn: Turn<never>, input: Presentation
         const originalViews = new Map(original.views.map(view => [view.id, new Set(view.toolIds)]));
         const views = app.views.map((view: PresentationAdoption['apps'][number]['views'][number], viewIndex: number) => {
             const viewPath = `${path}.views[${viewIndex}]`;
-            if (!exactFields(view, ['viewId', 'nativeToolIds', 'ptcToolIds']) ||
-                typeof view.viewId !== 'string' || !Array.isArray(view.nativeToolIds) || !Array.isArray(view.ptcToolIds))
-                return invalid(viewPath, 'Provide the original viewId and its Native and PTC Tool arrays.');
+            if (!exactFields(view, ['viewId', 'toolIds']) ||
+                typeof view.viewId !== 'string' || !Array.isArray(view.toolIds))
+                return invalid(viewPath, 'Provide the original viewId and its shared toolIds array.');
             const eligible = originalViews.get(view.viewId);
             if (!eligible) return invalid(viewPath, 'Choose each original authorized View once.');
             originalViews.delete(view.viewId);
-            for (const choices of [view.nativeToolIds, view.ptcToolIds]) {
-                if (new Set(choices).size !== choices.length || choices.some(id => !eligible.has(id)))
-                    return invalid(viewPath, 'Choose each original eligible Tool at most once per entrance.');
-            }
-            return { viewId: view.viewId, toolIds: [...new Set([...view.nativeToolIds, ...view.ptcToolIds])] };
+            if (!entrances.size && view.toolIds.length)
+                return invalid(viewPath, 'Enable at least one entrance to adopt business Tools.');
+            if (new Set(view.toolIds).size !== view.toolIds.length || view.toolIds.some(id => !eligible.has(id)))
+                return invalid(viewPath, 'Choose each original eligible Tool at most once.');
+            return { viewId: view.viewId, toolIds: [...view.toolIds] };
         });
-        for (const [entrance, routes] of [['native', native], ['ptc', ptc]] as const) {
-            const receivers = toolReceivers(app.views, entrance);
+        if (entrances.size) {
+            const receivers = toolReceivers(views);
+            const entrance = entrances.has('native') ? 'native' : 'ptc';
             const named = projectToolNames([{ appId, tools: original.tools.filter(tool => receivers.has(tool.id)) }], entrance)[0]!;
             if (named.status === 'rejected' || named.excluded.length)
                 return invalid(path, 'The original Tool identities cannot be routed through the selected entrance.');
             for (const [name, tool] of named.tools) {
-                if (routes.has(name)) return invalid(path, 'More than one Tool claims the same entrance name.');
-                routes.set(name, { appId, instanceId, toolId: tool.id, multiplicity: tool.multiplicity, views: receivers.get(tool.id)! });
+                if (business.has(name)) return invalid(path, 'More than one Tool claims the same public name.');
+                business.set(name, { appId, instanceId, toolId: tool.id, multiplicity: tool.multiplicity, views: receivers.get(tool.id)! });
             }
         }
         return { appId, instanceId, views, refs: app.refs, closeViewIds: app.closeViewIds };
@@ -202,7 +208,7 @@ function stageAdoption(desktop: IDesktop, turn: Turn<never>, input: Presentation
                 invalid('$.adoption', 'An original App target changed while preparing adoption.');
         }
     }
-    return { selection, appRoutes, closes, native, ptc, systems };
+    return { selection, appRoutes, closes, entrances, business, systems };
 }
 
 function readWindowState(input: unknown, isView: boolean): WindowState | undefined {
@@ -217,7 +223,9 @@ function readWindowState(input: unknown, isView: boolean): WindowState | undefin
 /** Bind the chosen presentation's route and the Core selection to the same currently adopted turn. */
 export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: PresentationPlan,
     options?: Readonly<{ allowApp?: AllowApp }>): BoundPresentation | Readonly<{ status: 'rejected'; issue: Issue }> {
-    const turnScope = desktopTurnScope(desktop, turn);
+    let turnScope: string | undefined;
+    try { turnScope = desktop.getTurnScope(turn); }
+    catch { /* This receiver cannot establish ownership of the Turn. */ }
     if (!turnScope || plan?.turn !== turn || plan.status !== 'ready')
         return { status: 'rejected', issue: { code: 'TURN_SELECTION_INVALID', path: '$.adoption',
             message: 'Choose a ready candidate from this Desktop’s original Preparing Turn.' } };
@@ -230,7 +238,7 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
         } : { code: 'TURN_SELECTION_INVALID', message: 'The chosen presentation could not be validated.' } };
     }
 
-    const { native, ptc, systems, appRoutes, closes } = prepared;
+    const { business, entrances, systems, appRoutes, closes } = prepared;
     const openCalls = new Map<string, { installationId: string; result: Promise<StandardInvocationResult> }>();
     const desktopId = desktop.id;
     const scope = turnScope;
@@ -279,7 +287,8 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
             route?.name === 'system-collapse_view' || route?.name === 'system-expand_view';
         if (options?.windowState !== undefined && !isWindow)
             return reject('INVALID_SYSTEM_INPUT', 'Only a window operation accepts windowState.', '$.windowState');
-        if (!route) return invokeBusiness(native.get(name), input, deriveInvocationId(callId), { kind: 'native' }, wait);
+        if (!route) return invokeBusiness(entrances.has('native') ? business.get(name) : undefined, input,
+            deriveInvocationId(callId), { kind: 'native' }, wait);
 
         const capture = captureSystemInput(SYSTEM_TOOLS[route.name], input);
         if (capture.status === 'rejected') return { kind: 'rejected', issue: capture.issue };
@@ -375,7 +384,8 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
         if (!turn.isCurrent) return inactiveCall();
         if (!nonEmpty(callId) || !Number.isSafeInteger(consoleSlot) || consoleSlot < 1)
             return reject('INVOCATION_INVALID', 'Supply the parent callId and a positive Console child slot.');
-        return invokeBusiness(ptc.get(name), args, deriveInvocationId(callId, consoleSlot), { kind: 'ptc', refSlots }, wait);
+        return invokeBusiness(entrances.has('ptc') ? business.get(name) : undefined, args,
+            deriveInvocationId(callId, consoleSlot), { kind: 'ptc', refSlots }, wait);
     }
 
     const adopted = turn.adopt(prepared.selection);

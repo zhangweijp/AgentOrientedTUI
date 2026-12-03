@@ -36,7 +36,7 @@ export function bindAuthor({
       pending.delete(message.id);
       resolve(message);
     });
-    receive({ type: 'hello', protocol: 'aotui-app', major: 5, capabilities: ['attention'], requires: [] });
+    receive({ type: 'hello', protocol: 'aotui-app', major: 6, capabilities: ['attention'], requires: [] });
     const initialized = requestNow('initialize', { ...identity, desktopId, name: factory.app_name, toolsEnabled: true,
       capabilities: ['attention'], ...(launchConfig === undefined ? {} : { config: launchConfig }) });
     expectStatus(initialized, 'ready');
@@ -59,7 +59,10 @@ export function bindAuthor({
     viewTypes: () => declarations,
     sample() {
       const response = requestNow('observe');
-      if (response.status === 'failed') return { failure: { issue: response.issue } };
+      if (response.status === 'projection_failed') {
+        return { failure: { appId: response.appId, instanceId: response.instanceId,
+          sourceEpoch: response.sourceEpoch, issue: response.issue } };
+      }
       expectStatus(response, 'done');
       const { frame } = response;
       const tools = Object.create(null), refs = Object.create(null), viewContexts = Object.create(null);

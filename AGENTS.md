@@ -49,7 +49,7 @@
 - App 实例内所有新的打开共用一个序号。`multiple` 的公开 ID 为类型名或作者给出的 `idPrefix` 加序号，框架跳过已预留的固定 ID。更新或重排沿用原身份，每次重新打开取得新的 `viewInstanceId`。提交失败保留原打开身份和序号。读取路由 ID 可用本次成功结果的 `viewId(Type, key?)` 或 `app.readViewId(Type, key?)` 查询当前健康提交。
 - Tool 定义按 **App + ViewType** 共享；每个 View 实例拥有自己的 `context`、状态和局部行为。同类型的多个页面共享一组 Tool Schema，不共享同一个执行上下文。
 - 名称、说明、业务参数 Schema 和实现声明在一处，供类型推导、注册、校验与工具目录复用。当前作者入口为 `defineViewType`，页面提供实例 `context`。模型 Tool 固定采用 `appId-viewType-toolName`，名称及标准 Schema 不随挂载数量或 Ref 值变化。
-- 已确认的入口分工是由 Native Tool 与 `run_code` 各自呈现同一份业务契约，Runtime 统一校验本轮目标页、Ref 来源、授权和最终业务参数。入口格式的变化由对应适配器承接。
+- Native Tool 与 `run_code` 各自呈现同一份业务契约。同一原 Turn 内，同一页的同一业务工具在两个入口同允同拒。Runtime 统一校验本轮目标页、Ref 来源、授权和最终业务参数。入口格式的变化由对应适配器承接。
 - 多实例工具由框架向模型 Schema 加入必填的 `view_id`，单实例工具只接收业务参数。Runtime 校验本轮选中的页面，handler 接收业务参数与该页面的上下文。
 - 当次 Commit 冻结页面的 Tool 启用结果。没有合格正文页时，对应工具离开新模型请求。旧 Turn 内的新调用仍以原资格为依据，并检查原接收页是否处于同一次打开。
 - 工具完整说明和参数 Schema 只进入当轮模型请求的 Tools。Root 可以按 ViewType 简列工具名和必要流程，数据页不重复整份工具定义。
@@ -72,7 +72,7 @@
 
 - App 端同步捕获完整 Frame 并原子提交。Context 是复制并深冻结的 JSON，用于同次 `enabled`、`execute` 和 `onClose`。App 通过实例闭包使用活服务，并在执行时复核权限和业务版本。失败提交明确报告投影故障，由下一次完整提交恢复。
 - `desktop.beginTurn()` 同步创建一个 Preparing Turn。一次 `turn.observe(apps)` 结算各原实例的观察结果，提供同源的只读正文、Ref 与工具元数据。Runtime 持有原数据和执行依据。`preview()` 为纯预览。
-- Host 按最终请求和原实例选择 `views: [{viewId, toolIds}]`、`refs`、`closeViewIds`。标准 Host 绑定实际采用的呈现，以 Native、PTC 各自公布的接收页和工具对求并集，各入口按各自路由派发。程序化调用以 `args` 承载 JSON，只有 `refSlots` 标记的业务字段或直接数组元素从原 Turn 解析。标准呈现的选择绑定原 Turn。`turn.adopt` 把同一 Turn 转为 Active，并原子替换上一次 Active。纯选择失败保留原准备和原 Active。`turn.release()` 同步释放逻辑槽位，Runtime 跟随实际结束归还迟到持有。Native、Console 和直接调用共享同一份采用选择。
+- Host 按最终请求和原实例选择 `views: [{viewId, toolIds}]`、`refs`、`closeViewIds`。标准 Host 从这份逐页工具选择生成 Native 与 PTC 的呈现，两条路由按同一份原轮授权派发。按入口为同一工具指定不同接收页的选择须在采用前拒绝。程序化调用以 `args` 承载 JSON，只有 `refSlots` 标记的业务字段或直接数组元素从原 Turn 解析。标准呈现的选择绑定原 Turn。`turn.adopt` 把同一 Turn 转为 Active，并原子替换上一次 Active。纯选择失败保留原准备和原 Active。`turn.release()` 同步释放逻辑槽位，Runtime 跟随实际结束归还迟到持有。Native、Console 和直接调用共享同一份采用选择。
 - Turn 保留当时的实际授权、冻结数据和执行目标。新派发须通过 Host 执行授权、目标 App 当前可执行状态和接收页打开身份检查。`readPublicRefs()` 读取本轮选定且获准直接读取的 public 值，显式空数组选取零项。整批必须符合原选取和大小边界。
 - 单 App 实例同时只受理一个实际业务操作，另一 App 可独立工作。同一有效 Turn 重提相同 `invocationId` 与请求时，按读取授权等待或读取原记录。收据按 App 实例与 `invocationId` 查询。正文过期后，原有效 Turn 仍保留防重事实。
 - Host 负责一批普通模型 Tool Call 的调度与结果收集：同一原 App 实例按调用顺序串行派发，跨 App 独立操作可并行；统一反馈各调用的真实结果。Runtime 不感知模型批次、不提供隐式队列，保留 `INVOCATION_BUSY`。普通调用共享原 Turn，不因上一调用更新页面自动刷新原 Context、Ref 或资格；等待结束不等于实际执行结束。
@@ -123,7 +123,7 @@
 - 按 App 隔离声明、命名和投影错误，保留健康 App 的工作能力；错误不能被静默丢弃或伪装成成功快照。
 - 关闭时停止接纳新工作，给已派发操作和 App 清理有限宽限期。到期后 Runtime 主动请求后端终止，未确认的派发结果记为 `unknown`。调用方的等待超时只结束本次等待。App 报告清理结果，资源所有者根据实际退出确认释放，Desktop 和 Runtime 汇总子级与各自承担的失败。
 - 运行实例、Desktop、Runtime 通过各自的 `beginClose()` 关闭。已结算的关闭若仍持有资源，可从原所有者或仍在关闭的上级重试释放，保留首次错误。冷重启由 Host 关闭后再打开，永久删除业务数据由 App 或 Host 单独处理。
-- 默认 Node Worker 提供可信 App 的线程和生命周期边界，OS 权限隔离由有相应能力的执行后端承担。Node App 的 `connect(send)` 与命令 App 共用 `aotui-app` major 5 纯数据协议，Host 桥接使用 `aotui-stdio` major 6。App 提交当前 Frame，Runtime 按需拉取并持有原观察与私有 Context。目录和通知关联原实例。通道结束、实际退出与资源释放各有独立确认条件。 [Runtime README](runtime/README.md)
+- 默认 Node Worker 提供可信 App 的线程和生命周期边界，OS 权限隔离由有相应能力的执行后端承担。Node App 的 `connect(send)` 与命令 App 共用 `aotui-app` major 6 纯数据协议，Host 桥接使用 `aotui-stdio` major 7。App 提交当前 Frame，Runtime 按需拉取并持有原观察与私有 Context。目录和通知关联原实例。通道结束、实际退出与资源释放各有独立确认条件。 [Runtime README](runtime/README.md)
 - `worker.maxWorkers` 限制实际占用的执行槽位，默认 `Number.POSITIVE_INFINITY`。执行槽位和模型请求预算各由自己的资源边界约束。
 - Worker 限额的完整策略留待讨论。保留真实计数、退出与清理，不新增配额平台、自动回收、队列或后台重试机制；暂停或切换话题不自动等于销毁 App。
 

@@ -3,7 +3,6 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import type { AppLaunchConfig } from '@aotui/core';
-import { WORKER_PROTOCOL } from '../../spi/worker-protocol/messages.js';
 import { createAppId, createDesktopId } from '../../spi/core/id-factory.js';
 import type { AppExecutionBackend, AppExecutionRequest, ExecutionReply } from '../../spi/runtime/execution-backend.js';
 import { authorSdk, executionHostFixture } from './__tests__/execution-host-fixture.js';
@@ -46,7 +45,7 @@ async function raw(source: string, fields: Readonly<Record<string, unknown>>) {
             }, { timeout: 2_000, interval: 5 });
         }
         const initial = await request('initialize', 'initialize', {
-            desktopId: identity.desktopId, protocol: WORKER_PROTOCOL, modulePath: app.modulePath, name: 'factory',
+            desktopId: identity.desktopId, modulePath: app.modulePath, name: 'factory',
             toolsEnabled: true, ...fields,
         });
         const closed = await request('close', 'close');
@@ -58,11 +57,10 @@ async function raw(source: string, fields: Readonly<Record<string, unknown>>) {
 }
 
 it.each([
-    [{ protocol: 'app-worker/v13' }, 'WORKER_PROTOCOL_UNSUPPORTED'],
-    [{ protocol: 'app-worker/future' }, 'WORKER_PROTOCOL_UNSUPPORTED'],
+    [{ appId: 'other_app' }, 'APP_INSTANCE_MISMATCH'],
+    [{ instanceId: 'other-run' }, 'APP_INSTANCE_MISMATCH'],
     [{ toolsEnabled: 'true' }, 'WORKER_REQUEST_INVALID'],
     [{ config: [] }, 'WORKER_REQUEST_INVALID'],
-    [{ config: { AOTUI_APP_NAME: 'other' } }, 'APP_CONFIG_UNSUPPORTED'],
     [{ projectionLimits: {} }, 'WORKER_REQUEST_INVALID'],
 ])('rejects malformed or retired initialization inputs before import %j', async (fields, code) => {
     const { initial, closed, exited } = await raw('throw new Error("must not import this fixture");', fields);

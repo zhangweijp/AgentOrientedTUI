@@ -3,8 +3,9 @@ import { afterAll, expect, it } from 'vitest';
 import { compileToolParameters, type JsonObject, type JsonValue, type RefSlot } from '../index.js';
 import { refKey } from '../snapshot/snapshot-support.js';
 import { SNAPSHOT_SCHEMA_VERSION, type StoredRef } from '../snapshot/types.js';
-import { createSnapshotCore, formatRefPath, parseRefAddress, prepareViewTypeParameters } from '../host.js';
-import { refSelectionKey } from './snapshot-value-arguments.js';
+import { createSnapshotCore, parseRefAddress } from '../host.js';
+import { formatRefPath } from './ref-path.js';
+import { prepareViewTypeParameters, refSelectionKey } from './snapshot-value-arguments.js';
 
 interface ParseVector {
     name: string;
@@ -100,7 +101,7 @@ const committed = core.committer.accept({
     appId: fx.appId,
     instanceId: fx.instanceId,
     sourceEpoch: 1,
-    capturedAt: 0,
+
     views: fx.views.map(v => ({
         id: v.id,
         viewInstanceId: v.viewInstanceId,

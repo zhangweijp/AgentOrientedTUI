@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createRuntime } from '../index.js';
-import { DesktopLogger } from '../engine/core/desktop-logger.js';
+import { SignalBus } from '../engine/core/signal-bus.js';
 import { createDesktopId } from '../spi/core/id-factory.js';
 
 const id = createDesktopId;
@@ -12,9 +12,11 @@ it('joins an accepted closing Desktop while shutting down other Desktops indepen
     const neighbor = await runtime.createDesktop({ id: id('neighbor') });
     held.registerApp({ installationId: 'files', name: 'files', modulePath: '/file.mjs' });
     const gate = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
-    vi.spyOn(DesktopLogger.prototype, 'cleanup').mockImplementationOnce(async () => {
+    const cleanup = SignalBus.prototype.cleanup;
+    vi.spyOn(SignalBus.prototype, 'cleanup').mockImplementationOnce(async function (this: SignalBus) {
         entered.resolve();
         await gate.promise;
+        await cleanup.call(this);
     });
     const child = held.beginClose();
     await entered.promise;
@@ -53,14 +55,16 @@ it('allows more than 128 accepted Desktop creations before any reply is delivere
     } finally { expect(await runtime.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true }); }
 });
 
-it('a deadline leaves a Desktop ID held until its actual logger release finishes', async () => {
+it('a deadline leaves a Desktop ID held until its signal cleanup finishes', async () => {
     vi.useFakeTimers();
     const runtime = createRuntime(), expected = id('held');
     const desktop = await runtime.createDesktop({ id: expected });
     const gate = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
-    vi.spyOn(DesktopLogger.prototype, 'cleanup').mockImplementationOnce(async () => {
+    const cleanup = SignalBus.prototype.cleanup;
+    vi.spyOn(SignalBus.prototype, 'cleanup').mockImplementationOnce(async function (this: SignalBus) {
         entered.resolve();
         await gate.promise;
+        await cleanup.call(this);
     });
     const closing = desktop.beginClose();
     try {

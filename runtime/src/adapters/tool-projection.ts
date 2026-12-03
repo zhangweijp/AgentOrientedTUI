@@ -1,4 +1,4 @@
-import { canonicalJson, checkWireJson, copyWireJson, SnapshotDataError } from '@aotui/core';
+import { canonicalJson, checkWireJson, copyWireJson, MAX_SAFE_JSON_NUMBER, SnapshotDataError } from '@aotui/core';
 import type { AppObservation, Issue, JsonObject, JsonValue, RefDescriptor, ToolDescriptor } from '@aotui/core';
 import { encodeRefLiteral, REF_ADDRESS_PREFIX } from './native-invocation.js';
 
@@ -9,6 +9,7 @@ export interface PresentedRef {
 
 const REF_KIND = 'x-aotui-ref-kind';
 const hint = 'A compatible $ref.app_id.view_id.ref_id address is also accepted.';
+const stringHint = 'A compatible $ref.app_id.view_id.ref_id address is also accepted; escape literal "$ref." prefixes with an extra "$".';
 /** Model input hint. Core resolves addresses against the adopted Turn. */
 export const NATIVE_RESTRICTED_REF_ADDRESS_SCHEMA = Object.freeze({
     type: 'string', description: 'A complete $ref.app_id.view_id.ref_id address.',
@@ -63,7 +64,11 @@ function addressOnly(field: JsonObject): JsonObject {
 }
 
 function addressSlot(field: JsonObject): JsonObject {
-    if (unconstrained(field) || unconstrained(field, 'string')) return field;
+    if (unconstrained(field)) return field;
+    if (unconstrained(field, 'string')) {
+        const description = (typeof field.description === 'string' ? field.description + ' ' : '') + stringHint;
+        return { ...field, description };
+    }
     const description = (typeof field.description === 'string' ? field.description + ' ' : '') + hint;
     const branches = pureUnion(field) ? field.anyOf as readonly JsonObject[] : [field];
     const literals = reduce(branches);
@@ -81,7 +86,7 @@ function wireLiterals(schema: JsonObject, directItems: boolean, path: string): J
     if (Object.hasOwn(schema, 'default')) field.default = literal(schema.default!);
     if (Array.isArray(schema.enum)) field.enum = schema.enum.map(literal);
     if (typeof schema.maxLength === 'number' && schema.maxLength >= REF_ADDRESS_PREFIX.length)
-        field.maxLength = schema.maxLength + 1;
+        field.maxLength = Math.min(schema.maxLength + 1, MAX_SAFE_JSON_NUMBER);
 
     const hasArrayChoice = Array.isArray(schema.const) || Array.isArray(schema.enum) && schema.enum.some(Array.isArray);
     if (Array.isArray(schema.anyOf)) {

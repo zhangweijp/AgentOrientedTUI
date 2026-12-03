@@ -1,14 +1,14 @@
 import { SnapshotDataError, type AppObservation, type Invocation, type InvokeResult, type Issue, type Receipt, type ReceiptLocator, type RefDescriptor,
   type ToolParameterCompileResult, type ToolResult, type Turn, type ViewToolInvocationTerminal } from '@aotui/core';
 import { captureSnapshotPrepareIssue, commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator,
-  validatePreparedSnapshot, type SnapshotDraftEnvelope,
   type SnapshotPrepareIssue } from '@aotui/core/producer';
-import { createSnapshotCore, type ExecutionBinding, type InstanceInteraction, type SnapshotStoreOptions } from '@aotui/core/host';
+import { createSnapshotCore, type CommitResult, type ExecutionBinding, type InstanceInteraction,
+  type SnapshotDraftEnvelope, type SnapshotStoreOptions } from '@aotui/core/host';
 const identity = { appId: 'notes', instanceId: 'limits-check' };
 export const defaultLimits: SnapshotStoreOptions = { ...identity };
 export const partialLimits: SnapshotStoreOptions = { ...identity, maxCurrentBytes: 64 * 1024, maxHeldSnapshotBytes: 256 * 1024 };
 type Assert<T extends true> = T;
-type RemainingOptions = Exclude<keyof SnapshotStoreOptions, 'appId' | 'instanceId' | 'now' |
+type RemainingOptions = Exclude<keyof SnapshotStoreOptions, 'appId' | 'instanceId' |
   'maxHeldSnapshotBytes' | 'maxIdentityBytes' | 'maxCurrentBytes'>;
 export type SnapshotOptionsHaveKnownOwners = Assert<[RemainingOptions] extends [never] ? true : false>;
 export function snapshotLifecycle() {
@@ -39,14 +39,13 @@ export function publishAppFrame() {
 }
 export function publicSnapshotIssues(coordinator: SemanticProjectionCoordinator, envelope: SnapshotDraftEnvelope, diagnostic: Issue) {
   const core = createSnapshotCore(defaultLimits);
-  core.lifecycle.invalidatePublication(diagnostic);
   core.committer.rejectPrepared(envelope, diagnostic);
   core.committer.reportPrepareFailure({ ...envelope, issue: diagnostic });
 
   const coordinatorIssue: NonNullable<SemanticProjectionCoordinator['failure']> = diagnostic;
   type PublicationFailure = Extract<ReturnType<SemanticProjectionCoordinator['nextPublication']>, { failure: unknown }>;
   const publicationIssue: PublicationFailure['failure']['issue'] = diagnostic;
-  type ValidationFailure = Extract<ReturnType<typeof validatePreparedSnapshot>, { ok: false }>;
+  type ValidationFailure = Extract<CommitResult, { status: 'rejected' }>;
   const frameIssue: ValidationFailure['issue'] = diagnostic;
   new SnapshotDataError(diagnostic.code, diagnostic.path ?? '$', diagnostic.message);
   // @ts-expect-error Snapshot routing metadata is not part of the public Issue.

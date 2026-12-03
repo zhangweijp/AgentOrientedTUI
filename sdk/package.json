@@ -18,7 +18,6 @@
     "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && node ./node_modules/@typescript/native/bin/tsc",
     "test": "vitest",
     "test:run": "vitest --run",
-    "lint": "ESLINT_USE_FLAT_CONFIG=false eslint src",
     "prepack": "npm run build 1>&2",
     "typecheck:static": "node ./node_modules/@typescript/native/bin/tsc -p tsconfig.static-tools.json"
   },
@@ -27,21 +26,11 @@
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
-    "@typescript-eslint/eslint-plugin": "8.72.1",
-    "@typescript-eslint/parser": "8.72.1",
-    "eslint": "^9.39.1",
-    "eslint-config-prettier": "^10.1.8",
-    "eslint-plugin-prettier": "^5.5.4",
-    "prettier": "^3.7.4",
     "typescript": "npm:@typescript/typescript6@6.0.2",
     "vitest": "^4.1.12",
     "@typescript/native": "npm:typescript@7.0.2"
   },
   "overrides": {
-    "ajv": "^6.14.0",
-    "flatted": "^3.4.2",
-    "minimatch@3.1.2": "3.1.4",
-    "minimatch@9.0.5": "9.0.7",
     "picomatch@4.0.3": "4.0.4",
     "rollup": "^4.60.1",
     "brace-expansion@1": "^1.1.20",
@@ -50,10 +39,6 @@
   "pnpm": {
     "overrides": {
       "@aotui/core": "link:../core",
-      "ajv": "^6.14.0",
-      "flatted": "^3.4.2",
-      "minimatch@3.1.2": "3.1.4",
-      "minimatch@9.0.5": "9.0.7",
       "picomatch@4.0.3": "4.0.4",
       "rollup": "^4.60.1",
       "brace-expansion@1": "^1.1.20",

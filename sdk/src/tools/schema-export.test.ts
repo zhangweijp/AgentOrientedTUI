@@ -1,4 +1,5 @@
 import { compileToolParameters, compileValueSchema } from '@aotui/core';
+import { createFrameCopier } from '@aotui/core/producer';
 import { describe, expect, it } from 'vitest';
 import schemaContractVectors from '../../../core/src/tool/schema-contract-vectors.json' with { type: 'json' };
 import { exportSchema } from './schema-export.js';
@@ -60,6 +61,13 @@ describe('exportSchema', () => {
       .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_UNSUPPORTED', path: '$.properties.value.pattern' }));
     expect(() => declaration({ type: 'object', properties: { item: refParam('Doc', standard({ type: 'string', format: 'email' })) } }))
       .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_UNSUPPORTED', path: '$.properties.item["x-aotui-ref-value"].format' }));
+    expect(() => declaration({ type: 'object', oneOf: [{ type: 'object' }] }))
+      .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_UNSUPPORTED', path: '$.oneOf' }));
+    let getterCalls = 0;
+    const nested = { get '~standard'() { getterCalls++; return standard({ type: 'object' })['~standard']; } };
+    expect(() => declaration({ type: 'object', oneOf: [nested] }))
+      .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_INVALID', path: '$.oneOf[0].~standard' }));
+    expect(getterCalls).toBe(0);
   });
 
   it('accepts an arbitrary JSON field and requires a declared shape for refParam', () => {
@@ -299,7 +307,7 @@ it('checks Ref IDs and preserves the declared Schema while formatting simple loc
     expect(list.link('小梅', 0)).toBe('[小梅](people[0])');
     expect(list.link('First [note]\nNext', 0)).toBe('[First \\[note\\]&#10;Next](people[0])');
     expect(() => list.link('Missing', 1)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID' }));
-  });
+  }, createFrameCopier());
   expect(targets).toEqual(['draft-2020-12']);
   expect(captured).toMatchObject({
     id: '_person2', scope: 'protected', value: payload,
