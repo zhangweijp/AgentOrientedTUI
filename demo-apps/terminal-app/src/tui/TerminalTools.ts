@@ -16,7 +16,7 @@ const commandInput = { type: 'object', properties: {
 }, required: ['command'], additionalProperties: false } as const;
 
 const loadMoreOutputInput = { type: 'object', properties: {
-    tail_lines: { type: 'number', description: 'Positive number of additional lines' },
+    tail_lines: { type: 'integer', minimum: 1, description: 'Positive integer number of additional lines' },
 }, required: ['tail_lines'], additionalProperties: false } as const;
 
 export function defineTerminalViews({ closeTerminal, sendCommand, sendCommandNewTerminal, setOutputTail }: TerminalActions) {
