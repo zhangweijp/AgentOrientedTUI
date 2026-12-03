@@ -142,7 +142,8 @@
       "path-to-regexp@0.1.12": "0.1.13",
       "path-to-regexp@8.3.0": "8.4.2",
       "rollup": "^4.60.1",
-      "tar": "^7.5.21",
+      "app-builder-lib@26.18.0>tar": "^8.0.2",
+      "node-gyp@12.4.0>tar": "^8.0.2",
       "@aotui/agent-driver-adapter": "link:../agent-driver-adapter",
       "ai@6": "6.0.326",
       "axios@1": "^1.20.0",
@@ -150,7 +151,8 @@
       "@aotui/core": "link:../core"
     },
     "patchedDependencies": {
-      "@ai-sdk/provider-utils@4.0.65": "../agent-driver-v2/patches/provider-utils-4.0.65.patch"
+      "@ai-sdk/provider-utils@4.0.65": "../agent-driver-v2/patches/provider-utils-4.0.65.patch",
+      "node-gyp@12.4.0": "patches/node-gyp-12.4.0.patch"
     }
   }
 }
