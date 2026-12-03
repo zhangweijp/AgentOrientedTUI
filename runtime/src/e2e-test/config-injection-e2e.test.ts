@@ -36,7 +36,7 @@ it.each(['missing', 'empty', 'configured'] as const)(
                 } });
             `);
             const desktop = await runtime.createDesktop();
-            const configured = { paths: { entries: [{ label: 'confirmed' }] } };
+            const configured = { AOTUI_APP_NAME: 'business_value', paths: { entries: [{ label: 'confirmed' }] } };
             const empty = {};
             const config = kind === 'missing' ? undefined : kind === 'empty' ? empty : configured;
             const expected = config === undefined ? 'missing' : JSON.stringify(config);
@@ -47,6 +47,7 @@ it.each(['missing', 'empty', 'configured'] as const)(
             configured.paths.entries[0]!.label = 'late change';
             configured.paths.entries.push({ label: 'late append' });
             const app = await desktop.openApp('configuration');
+            expect(app.appId).toBe('configuration');
             expect(await app.preview()).toMatchObject({ status: 'previewed',
                 views: [{ id: kind === 'missing' ? 'Missing' : 'Provided', body: expected }],
             });

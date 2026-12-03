@@ -1,6 +1,6 @@
 import { closeError } from '../core/close-handle.js';
 
-export interface WorkerCapacityReport {
+interface WorkerCapacityReport {
     readonly state: 'open' | 'closing' | 'closed';
     readonly limit: number;
     readonly total: number;

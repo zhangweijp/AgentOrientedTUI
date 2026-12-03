@@ -263,6 +263,12 @@ it('settles a real Worker invocation only when its valid correlated terminal arr
         for (const candidate of [
             { ...reply, appId: createAppId('other') }, { ...reply, instanceId: 'other-instance' },
             { ...reply, id: 'other-request' }, { kind: 'reply', status: 'done', id: reply.id, appId: reply.appId, instanceId: reply.instanceId },
+            { kind: 'reply', status: 'projection_failed', sourceEpoch: 1, id: reply.id, appId: reply.appId, instanceId: reply.instanceId,
+                issue: { code: 'SNAPSHOT_INVALID', message: 'Wrong kind of reply for this operation.' } },
+            { kind: 'reply', status: 'projection_failed', id: reply.id, appId: reply.appId, instanceId: reply.instanceId,
+                issue: { code: 'SNAPSHOT_INVALID', message: 'Missing epoch for the observe reply.' } } as AppExecutionEvent,
+            { kind: 'reply', status: 'failed', id: reply.id, appId: reply.appId, instanceId: reply.instanceId,
+                issue: { code: '', message: 'Malformed failure for the business request.' } },
             malformed, oversized,
         ] as const) {
             emit(candidate);

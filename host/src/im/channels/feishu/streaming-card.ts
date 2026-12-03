@@ -23,17 +23,9 @@ export interface StreamingCardCredentials {
   apiBaseUrl?: string
 }
 
-export interface StreamingCardHeader {
-  title: string
-  /** Color template: blue, green, red, orange, purple, indigo, wathet, turquoise, yellow, grey, carmine, violet, lime */
-  template?: string
-}
-
 export interface StreamingCardStartOptions {
   replyToMessageId?: string
-  replyInThread?: boolean
   rootId?: string
-  header?: StreamingCardHeader
 }
 
 type CardState = {
@@ -143,12 +135,6 @@ export class FeishuStreamingSession {
           ],
         },
       }
-      if (options?.header) {
-        cardJson.header = {
-          title: { tag: 'plain_text', content: options.header.title },
-          template: options.header.template ?? 'blue',
-        }
-      }
 
       // 2. Create card entity via Card Kit API
       const createRes = await this.fetchFn(
@@ -186,7 +172,6 @@ export class FeishuStreamingSession {
         sendBody = {
           msg_type: 'interactive',
           content: cardContent,
-          ...(options.replyInThread ? { reply_in_thread: true } : {}),
         }
       } else {
         // Create new message (supports rootId for topic-group routing)

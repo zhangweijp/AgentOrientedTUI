@@ -85,12 +85,13 @@ it.each(['no frame', 'no declarations', 'invalid frame', 'wrong identity', 'wron
 it('samples an empty projection explicitly and recovers from a failed observation', async () => {
     const fault = { code: 'SNAPSHOT_INVALID', message: 'The sampled frame was invalid.' };
     let mode: 'good' | 'fault' | 'undeclared' = 'good';
+    let epoch = 2;
     const f = controlled((peer, request) => {
         if (request.kind !== 'observe') return;
         switch (mode) {
-            case 'good': peer.reply(request, { status: 'done', frame: empty(2) }); break;
-            case 'fault': peer.reply(request, { status: 'failed', issue: fault }); break;
-            case 'undeclared': peer.reply(request, { status: 'done', frame: empty(2), viewTypes: [] }); break;
+            case 'good': peer.reply(request, { status: 'done', frame: empty(epoch) }); break;
+            case 'fault': peer.reply(request, { status: 'projection_failed', sourceEpoch: epoch, issue: fault }); break;
+            case 'undeclared': peer.reply(request, { status: 'done', frame: empty(epoch), viewTypes: [] }); break;
         }
         return true;
     });
@@ -106,6 +107,7 @@ it('samples an empty projection explicitly and recovers from a failed observatio
         mode = 'undeclared';
         expect(await app.preview()).toMatchObject({ status: 'rejected', issue: { code: 'APP_PROTOCOL_INVALID' } });
         mode = 'good';
+        epoch++;
         const observation = await inspectObservation(desktop, app);
         expect(observation.status).toBe('observed');
         expect(desktop.listApps()[0]).not.toHaveProperty('issue');
@@ -115,7 +117,7 @@ it('samples an empty projection explicitly and recovers from a failed observatio
     } finally { await f.runtime.beginClose().completion; }
 });
 
-it('rejects a superseded sample and preserves the latest projection diagnostics', async () => {
+it.each(['done', 'projection_failed'] as const)('preserves the latest projection when an older %s reply arrives', async status => {
     const f = controlled((_peer, request) => request.kind === 'observe');
     try {
         const desktop = await f.register(), app = await desktop.openApp('neutral');
@@ -135,8 +137,11 @@ it('rejects a superseded sample and preserves the latest projection diagnostics'
         if (latest.status !== 'observed') throw Error(latest.issue.message);
         expect(candidate.adopt({ apps: [selection(latest.observation)] })).toMatchObject({ status: 'adopted' });
         try {
-            f.peer.reply(oldRequest, { status: 'done', frame: empty(2) });
-            expect(await older).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SEQUENCE_STALE' } });
+            const oldFault = { code: 'SNAPSHOT_INVALID', message: 'A prior publication failed.' };
+            f.peer.reply(oldRequest, status === 'done' ? { status, frame: empty(2) } :
+                { status, sourceEpoch: 2, issue: oldFault });
+            expect(await older).toMatchObject({ status: 'rejected',
+                issue: status === 'done' ? { code: 'SNAPSHOT_SEQUENCE_STALE' } : oldFault });
             expect(f.peer.sent.filter(request => request.kind === 'observe').map(request => request.id))
                 .toEqual([oldRequest.id, newRequest.id]);
             expect(desktop.listApps()[0]).not.toHaveProperty('issue');
@@ -154,7 +159,7 @@ it('rejects a superseded sample and preserves the latest projection diagnostics'
     } finally { await f.runtime.beginClose().completion; }
 });
 
-it('reports an independent backend failure even when it uses the stale sample code', async () => {
+it('reports a request failure without changing accepted health', async () => {
     const issue = { code: 'SNAPSHOT_SEQUENCE_STALE', message: 'The backend reported its own sampling failure.' };
     const f = controlled((peer, request) => {
         if (request.kind === 'observe') {
@@ -167,10 +172,8 @@ it('reports an independent backend failure even when it uses the stale sample co
         const listener = vi.fn();
         desktop.output.subscribe(listener);
         expect(await inspectObservation(desktop, app)).toEqual({ status: 'rejected', appId: app.appId, instanceId: app.instanceId, issue });
-        expect(desktop.listApps()[0]).toMatchObject({ status: 'running', issue });
-        expect(listener).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ appId: app.appId, reason: 'projection_failed' }));
-        f.peer.emit({ kind: 'update', appId: app.appId, instanceId: app.instanceId, reason: 'projection_recovered' });
-        expect(desktop.listApps()[0]?.issue).toEqual(issue);
+        expect(desktop.listApps()[0]).not.toHaveProperty('issue');
+        expect(listener).not.toHaveBeenCalled();
     } finally { await f.runtime.beginClose().completion; }
 });
 
@@ -231,11 +234,13 @@ it('rejects a late invalid frame without replacing the newer healthy projection 
     } finally { await f.runtime.beginClose().completion; }
 });
 
-it.each([false, true])('clears the matching App directory diagnostic on recovery with a failed sample reply: %s', async sampled => {
+it.each([false, true])('requires a newer accepted epoch after a projection failure (also observed: %s)', async sampled => {
     const issue = { code: 'SNAPSHOT_INVALID', message: 'The local projection failed.' };
+    let failed = true, epoch = 1;
     const f = controlled((peer, request) => {
         if (request.kind !== 'observe') return;
-        peer.reply(request, { status: 'failed', issue });
+        peer.reply(request, failed ? { status: 'projection_failed', sourceEpoch: epoch, issue } :
+            { status: 'done', frame: empty(epoch) });
         return true;
     });
     try {
@@ -246,42 +251,40 @@ it.each([false, true])('clears the matching App directory diagnostic on recovery
             if (signal.reason === 'projection_failed' || signal.reason === 'projection_recovered')
                 diagnostics.push(desktop.listApps()[0]?.issue);
         });
-        f.peer.emit({ kind: 'update', appId, instanceId, reason: 'projection_failed', issue });
+        f.peer.emit({ kind: 'update', appId, instanceId, reason: 'projection_failed', sourceEpoch: epoch, issue });
         if (sampled) expect(await app.preview()).toEqual({ status: 'rejected', issue });
         f.peer.emit({ kind: 'update', appId, instanceId: 'another', reason: 'projection_recovered' });
         expect(desktop.listApps()[0]).toMatchObject({ status: 'running', issue });
         f.peer.emit({ kind: 'update', appId, instanceId, reason: 'projection_recovered' });
-        expect(diagnostics).toEqual([issue, undefined]);
+        expect(diagnostics).toMatchObject([issue, issue]);
+        failed = false;
+        expect(await app.preview()).toMatchObject({ status: 'rejected', issue });
+        expect(desktop.listApps()[0]).toMatchObject({ status: 'running', issue });
+        epoch++;
+        expect(await app.preview()).toMatchObject({ status: 'previewed' });
+        expect(diagnostics).toMatchObject([issue, issue, undefined]);
         expect(desktop.listApps()[0]).not.toHaveProperty('issue');
-        expect(f.peer.sent.map(request => request.kind)).toEqual(sampled ? ['initialize', 'open', 'observe'] : ['initialize', 'open']);
     } finally { await f.runtime.beginClose().completion; }
 });
 
-it('keeps the receiver diagnostic through producer failure and recovery notifications', async () => {
-    let invalid = true;
-    const f = controlled((peer, request) => {
-        if (request.kind !== 'observe') return;
-        peer.reply(request, { status: 'done', frame: empty(invalid ? -1 : 2) });
-        return true;
-    });
+it.each(['projection_failed', 'failed'] as const)('rejects a malformed %s reply only for its correlated pending observe', async status => {
+    const f = controlled((_peer, request) => request.kind === 'observe');
     try {
         const desktop = await f.register(), app = await desktop.openApp('neutral');
         const { appId, instanceId } = app;
-        const result = await app.preview();
-        expect(result).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID', path: '$.frame.sourceEpoch' } });
-        if (result.status !== 'rejected') throw Error('Expected the invalid receiver frame to be rejected');
-        const receiverIssue = result.issue;
-        expect(desktop.listApps()[0]?.issue).toEqual(receiverIssue);
-
+        const first = app.preview(), firstRequest = f.peer.sent.at(-1)!;
+        const second = app.preview(), secondRequest = f.peer.sent.at(-1)!;
+        let secondSettled = false;
+        void second.then(() => { secondSettled = true; });
         const issue = { code: 'SNAPSHOT_INVALID', message: 'The local projection failed.' };
-        f.peer.emit({ kind: 'update', appId, instanceId, reason: 'projection_failed', issue });
-        const afterFailure = desktop.listApps()[0]?.issue;
-        f.peer.emit({ kind: 'update', appId, instanceId, reason: 'projection_recovered' });
-        const afterRecovery = desktop.listApps()[0]?.issue;
-        expect([afterFailure, afterRecovery]).toEqual([receiverIssue, receiverIssue]);
-
-        invalid = false;
-        expect(await app.preview()).toMatchObject({ status: 'previewed' });
+        const malformed = { kind: 'reply', appId, instanceId, id: firstRequest.id, status, issue: status === 'failed' ? '' : issue };
+        f.peer.emit({ ...malformed, instanceId: 'another', id: secondRequest.id } as AppExecutionEvent);
+        f.peer.emit(malformed as AppExecutionEvent);
+        expect(await first).toMatchObject({ status: 'rejected', issue: { code: 'APP_PROTOCOL_INVALID' } });
+        expect(secondSettled).toBe(false);
+        expect(desktop.listApps()[0]).not.toHaveProperty('issue');
+        f.peer.reply(secondRequest, { status: 'done', frame: empty() });
+        expect(await second).toMatchObject({ status: 'previewed' });
         expect(desktop.listApps()[0]).not.toHaveProperty('issue');
     } finally { await f.runtime.beginClose().completion; }
 });
@@ -314,22 +317,23 @@ it('discards a late reply without satisfying a later request', async () => {
     } finally { await f.runtime.beginClose().completion; }
 });
 
-it.each([false, true])('preserves the actual startup reply when the transport throws (reply present: %s)', async reply => {
-    const f = controlled((peer, request) => {
-        if (request.kind !== 'initialize') return;
-        if (reply) peer.reply(request, { status: 'ready' });
-        throw Object.assign(new Error('The transport raised a fixture fault'), { code: 'FIXTURE_TRANSPORT_FAILURE' });
+it.each([[false, 'FIXTURE_TRANSPORT_FAILURE'], [true, 'FIXTURE_TRANSPORT_FAILURE'], [false, '']] as const)(
+    'preserves the actual startup reply when the transport throws (reply present: %s, issue code: %s)', async (reply, code) => {
+        const f = controlled((peer, request) => {
+            if (request.kind !== 'initialize') return;
+            if (reply) peer.reply(request, { status: 'ready' });
+            throw Object.assign(new Error('The transport raised a fixture fault'), { code });
+        });
+        try {
+            const desktop = await f.register();
+            const opening = desktop.openApp('neutral');
+            if (reply) {
+                expect(await (await opening).preview()).toMatchObject({ status: 'previewed' });
+            } else {
+                await expect(opening).rejects.toMatchObject({
+                    code: 'INSTALL_FAILED', cause: { code: code || 'APP_REQUEST_SEND_FAILED' }, closeReport: { resourcesReleased: true },
+                });
+                expect(f.peer.sent.map(request => request.kind)).toEqual(['initialize', 'stop', 'close']);
+            }
+        } finally { await f.runtime.beginClose().completion; }
     });
-    try {
-        const desktop = await f.register();
-        const opening = desktop.openApp('neutral');
-        if (reply) {
-            expect(await (await opening).preview()).toMatchObject({ status: 'previewed' });
-        } else {
-            await expect(opening).rejects.toMatchObject({
-                code: 'INSTALL_FAILED', cause: { code: 'FIXTURE_TRANSPORT_FAILURE' }, closeReport: { resourcesReleased: true },
-            });
-            expect(f.peer.sent.map(request => request.kind)).toEqual(['initialize', 'stop', 'close']);
-        }
-    } finally { await f.runtime.beginClose().completion; }
-});

@@ -1,5 +1,9 @@
 # 当软件的用户不止是人类 —— 为 AI Agent 设计软件
 
+## 构建一个 AOTUI App
+
+从 Notes 示例开始，在真实的 Worker 中运行应用。仓库内的 App Builder 技能同样覆盖共享工具与类型化 Ref。[SDK README](sdk/README.md) · [Runtime README](runtime/README.md) · [App Builder skill](.agents/skills/aotui-app-builder/SKILL.md)
+
 > 实验性项目。这个仓库用于研究、原型验证和内部探索，尚未达到生产可用状态，不应直接用于生产环境。
 
 过去几十年，主流的交互式软件大多默认了一件事：用户是人。
@@ -112,7 +116,7 @@ cat file.txt
 </view>
 ```
 
-该视图呈现当前文件状态。原生 `Tools` 提供当前可用的 `ide_demo-edit_file` 等工具及其参数 Schema。
+该视图呈现当前文件状态。原生 `Tools` 提供当前可用的 `ide_demo-FileDetail-edit_file` 等工具及其参数 Schema。
 
 这也意味着，它不需要每次都暴露整份文件快照。按任务不同，一个文件视图可以按行寻址、按片段暴露、带 diff 语义，也可以天然支持 partial edits，而不是默认整文件替换。
 
@@ -170,7 +174,7 @@ cat file.txt
 <view view_id="contacts" view_type="ContactList" app_id="wechat" app_name="wechat">
   ## 联系人
 
-  [联系人列表](protected contacts: Contact[])
+  [联系人列表](contacts)
 
   - [Wills Guo](contacts[0]) — 在线
   - [Emma Chen](contacts[1]) — 离开
@@ -219,15 +223,15 @@ Runtime 从调用绑定的观察中解析联系人 Ref，App 打开对应会话�
 <view view_id="chat_jy" view_type="ChatDetail" app_id="wechat" app_name="wechat">
   ## 与 JY Chen 的对话
 
-  - [当前会话](Chat:current_chat)
+  - [当前会话](current_chat)
 </view>
 ```
 
-这时，`Tools` 提供发送工具，Agent 把会话页面的 XML ID 写进 `view_id`。
+这时，`Tools` 提供发送工具。`ChatDetail` 可以同时打开多个页面，Agent 把目标会话页面的 XML ID 写进 `view_id`：
 
 ```json
 {
-  "tool": "wechat-send_message",
+  "tool": "wechat-ChatDetail-send_message",
   "arguments": {
     "view_id": "chat_jy",
     "message": "你好！"
@@ -281,7 +285,7 @@ Runtime 从调用绑定的观察中解析联系人 Ref，App 打开对应会话�
 
 第一，Agent 的下一步不必只由下一句用户输入触发。文件变化、诊断信息、任务迁移和外部事件，都可以成为有意义的输入。
 
-第二，这个模型并不要求放弃 Web 技术栈。HTML、JS、JSX、组件状态和事件系统仍然可以留在开发者这一侧，而面向 Agent 的视图则成为这层表示的运行时投影。
+第二，App 可以与 GUI 或其他界面共用底层业务服务，而 TypeScript SDK 将面向 Agent 的工作页面表达为 Markdown、Ref 与 Tool。
 
 ## 一个最直接的约束
 

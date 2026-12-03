@@ -15,7 +15,6 @@ import type { AppWorkerHost } from '../app/worker-host.js';
 import type { WorkerCapacity } from '../app/worker-capacity.js';
 import { captureOptions } from '../app/interaction-config.js';
 import { closeError, createCloseHandle, mergeCloseReports } from './close-handle.js';
-import { DesktopLogger, type LogEntry } from './desktop-logger.js';
 import { SignalBus, type SignalListener } from './signal-bus.js';
 
 interface DesktopOptions {
@@ -30,13 +29,6 @@ const receiptUnavailable: ReceiptAccess = Object.freeze({
     issue: Object.freeze({ code: 'RESULT_UNAVAILABLE', message: 'The original receipt is unavailable.' }),
 });
 
-const turnOwners = new WeakMap<Turn<never>, { desktop: IDesktop; scope: string }>();
-
-export function desktopTurnScope(desktop: IDesktop, turn: Turn<never>): string | undefined {
-    const owner = turnOwners.get(turn);
-    return owner?.desktop === desktop ? owner.scope : undefined;
-}
-
 export class Desktop implements IDesktop {
     private closeHandle?: CloseHandle;
     private closeState: CloseReport['state'] = 'closing';
@@ -45,12 +37,11 @@ export class Desktop implements IDesktop {
     private readonly releasedApps: CloseReport[] = [];
     private readonly closeFailures = new Map<string, CloseFailure>();
     private readonly signalBus = new SignalBus();
-    private readonly logger: DesktopLogger;
     private signalsReleased = false;
-    private logsReleased = false;
 
     private readonly appManager: AppManager;
     private readonly runningApps = new WeakMap<AppWorkerHost, RunningApp>();
+    readonly #turnScopes = new WeakMap<Turn<never>, string>();
     private readonly turns = createTurnCoordinator<RunningApp>(app => {
         if (this.isClosing || !app || typeof app !== 'object') return;
         const appId: unknown = Object.getOwnPropertyDescriptor(app, 'appId')?.value;
@@ -64,18 +55,16 @@ export class Desktop implements IDesktop {
     constructor(readonly id: DesktopID, options?: DesktopOptions) {
         const runtimeConfig = options?.runtimeConfig ?? RUNTIME_DEFAULTS;
         this.onResourcesReleased = options?.onResourcesReleased;
-        this.logger = new DesktopLogger(runtimeConfig.logger.maxSystemLogs);
         this.appManager = new AppManager(this, {
             workerCapacity: options?.workerCapacity,
             runtimeConfig, policyForApp: options?.policyForApp, onRelease: () => this.confirmRelease(),
         });
-        this.logSystem('Desktop initialized.');
     }
 
     get isClosing(): boolean { return this.closeHandle !== undefined; }
 
     get resourcesReleased(): boolean {
-        return this.isClosing && this.signalsReleased && this.logsReleased && this.appManager.resourcesReleased;
+        return this.isClosing && this.signalsReleased && this.appManager.resourcesReleased;
     }
 
     readonly output: IDesktop['output'] = Object.freeze({
@@ -139,8 +128,12 @@ export class Desktop implements IDesktop {
     beginTurn() {
         this.assertActive();
         const turn = this.turns.beginTurn();
-        turnOwners.set(turn, { desktop: this, scope: randomUUID() });
+        this.#turnScopes.set(turn, randomUUID());
         return turn;
+    }
+
+    getTurnScope(turn: Turn<never>): string | undefined {
+        return this.#turnScopes.get(turn);
     }
 
     async readReceipt(locator: ReceiptLocator, options?: WaitOptions): Promise<ReceiptAccess> {
@@ -153,14 +146,6 @@ export class Desktop implements IDesktop {
             }
         } catch { /* Invalid or inaccessible locators reveal the same receipt access fact. */ }
         return receiptUnavailable;
-    }
-
-    getSystemLogs(): readonly Readonly<LogEntry>[] {
-        return Object.freeze(this.logger.getSystemLogs().map(entry => Object.freeze({ ...entry })));
-    }
-
-    logSystem(message: string, level?: LogEntry['level']): void {
-        if (!this.isClosing) this.logger.logSystem(message, level);
     }
 
     emitSignal(update: Pick<UpdateSignal, 'appId' | 'instanceId' | 'reason'>): void {
@@ -227,10 +212,6 @@ export class Desktop implements IDesktop {
         if (!this.signalsReleased) {
             try { await this.signalBus.cleanup(); this.signalsReleased = true; }
             catch { this.recordCleanupFailure('signals', 'The Desktop signal subscriptions could not be released.'); }
-        }
-        if (!this.logsReleased) {
-            try { await this.logger.cleanup(); this.logsReleased = true; }
-            catch { this.recordCleanupFailure('logs', 'The Desktop logs could not be released.'); }
         }
         this.closeState = 'settled';
         const report = this.inspectClose();

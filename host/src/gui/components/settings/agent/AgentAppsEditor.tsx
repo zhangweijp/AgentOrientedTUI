@@ -4,10 +4,90 @@
  * UI mirrors ChatArea Apps popover: group toggle + per-item toggles
  */
 import React, { useEffect, useState } from 'react';
-import { AgentEditorModal } from './AgentEditorModal.js';
+import { AgentEditorModal, AgentToggleSwitch } from './AgentEditorModal.js';
 import { useChatBridge } from '../../../ChatBridge.js';
 
 interface AppEntry { name: string; label: string; source?: string; }
+
+export interface AgentAppsEditorPanelProps {
+    active: boolean;
+    value: string[];
+    onChange: (enabledApps: string[]) => void;
+    autoSelectAllOnLoad?: boolean;
+}
+
+export const AgentAppsEditorPanel: React.FC<AgentAppsEditorPanelProps> = ({
+    active, value, onChange, autoSelectAllOnLoad = false,
+}) => {
+    const bridge = useChatBridge();
+    const [apps, setApps] = useState<AppEntry[]>([]);
+    const [loading, setLoading] = useState(true);
+
+    useEffect(() => {
+        if (!active) return;
+        let cancelled = false;
+        (async () => {
+            setLoading(true);
+            try {
+                const config = await bridge.getTrpcClient().apps.getConfig.query();
+                if (cancelled) return;
+                const entries: AppEntry[] = Object.entries(config as Record<string, any>).map(
+                    ([k, v]) => ({ name: k, label: v?.name || k, source: v?.source }),
+                );
+                entries.sort((a, b) => a.name.localeCompare(b.name));
+                setApps(entries);
+                if (autoSelectAllOnLoad) {
+                    onChange(entries.map(a => a.name));
+                }
+            } catch { /* skip */ }
+            finally { if (!cancelled) setLoading(false); }
+        })();
+        return () => { cancelled = true; };
+    }, [active, bridge, autoSelectAllOnLoad]); // eslint-disable-line react-hooks/exhaustive-deps
+
+    const selectedSet = new Set(value);
+    const toggle = (name: string) => {
+        const next = new Set(value);
+        if (next.has(name)) next.delete(name);
+        else next.add(name);
+        onChange(Array.from(next));
+    };
+
+    const anyEnabled = selectedSet.size > 0;
+    const toggleAll = (checked: boolean) => onChange(checked ? apps.map(a => a.name) : []);
+    const unavailable = value.filter(name => !apps.some(app => app.name === name));
+
+    return (
+        <div className="flex flex-col gap-3">
+            <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5 text-[13px] text-[var(--color-text-tertiary)]">
+                    <span aria-hidden="true" className="inline-flex items-center justify-center w-4 h-4 rounded-full border border-[var(--mat-border)] text-[10px] leading-none">i</span>
+                    <span>Enable TUI Apps for this agent.</span>
+                </div>
+                <AgentToggleSwitch checked={anyEnabled} onChange={toggleAll} />
+            </div>
+            {!loading && unavailable.length > 0 && (
+                <p role="status" className="text-[13px] text-[var(--color-text-tertiary)]">
+                    Unavailable app references: {unavailable.join(', ')}. Select the installed apps below to enable them.
+                </p>
+            )}
+            {loading ? (
+                <div className="py-6 text-center text-[14px] text-[var(--color-text-tertiary)]">Loading apps...</div>
+            ) : apps.length === 0 ? (
+                <div className="text-[13px] text-[var(--color-text-tertiary)]">No apps found</div>
+            ) : (
+                <div className="rounded-xl bg-[var(--mat-content-card-hover-bg)] p-2 space-y-1">
+                    {apps.map(app => (
+                        <label key={`app-${app.name}`} className="flex items-center justify-between gap-2 text-[13px] text-[var(--color-text-secondary)]">
+                            <span className="truncate">{app.label}</span>
+                            <AgentToggleSwitch checked={selectedSet.has(app.name)} onChange={() => toggle(app.name)} />
+                        </label>
+                    ))}
+                </div>
+            )}
+        </div>
+    );
+};
 
 export interface AgentAppsEditorProps {
     isOpen: boolean;
@@ -19,45 +99,13 @@ export interface AgentAppsEditorProps {
 export const AgentAppsEditor: React.FC<AgentAppsEditorProps> = ({
     isOpen, onClose, value, onSave,
 }) => {
-    const bridge = useChatBridge();
-    const [draft, setDraft] = useState<Set<string>>(new Set(value));
-    const [apps, setApps] = useState<AppEntry[]>([]);
-    const [loading, setLoading] = useState(true);
+    const [draft, setDraft] = useState<string[]>(value);
 
     useEffect(() => {
-        if (!isOpen) return;
-        setDraft(new Set(value));
-        (async () => {
-            setLoading(true);
-            try {
-                const config = await bridge.getTrpcClient().apps.getConfig.query();
-                const entries: AppEntry[] = Object.entries(config as Record<string, any>).map(
-                    ([k, v]) => ({ name: k, label: v?.name || k, source: v?.source }),
-                );
-                entries.sort((a, b) => a.name.localeCompare(b.name));
-                setApps(entries);
-            } catch { /* skip */ }
-            finally { setLoading(false); }
-        })();
-    }, [isOpen, value, bridge]);
+        if (isOpen) setDraft([...value]);
+    }, [isOpen, value]);
 
-    const toggle = (name: string) =>
-        setDraft(prev => { const n = new Set(prev); n.has(name) ? n.delete(name) : n.add(name); return n; });
-
-    const handleSave = () => { onSave(Array.from(draft)); onClose(); };
-
-    const anyEnabled = draft.size > 0;
-    const toggleAll = (v: boolean) => setDraft(v ? new Set(apps.map(a => a.name)) : new Set());
-
-    const renderToggle = (checked: boolean, onChange: (v: boolean) => void, disabled = false) => (
-        <button type="button" role="switch" aria-checked={checked} disabled={disabled}
-            onClick={e => { e.preventDefault(); e.stopPropagation(); onChange(!checked); }}
-            className={`relative inline-flex items-center shrink-0 rounded-full transition-colors duration-200 w-8 h-[18px]
-                ${checked ? 'bg-[var(--color-accent)]' : 'bg-[var(--mat-border)]'}
-                ${disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'}`}>
-            <span className={`inline-block rounded-full bg-white shadow transition-transform duration-200 w-3.5 h-3.5 translate-x-0.5 ${checked ? 'translate-x-3' : ''}`} />
-        </button>
-    );
+    const handleSave = () => { onSave(draft); onClose(); };
 
     return (
         <AgentEditorModal
@@ -71,32 +119,7 @@ export const AgentAppsEditor: React.FC<AgentAppsEditorProps> = ({
                 </>
             }
         >
-            <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5 text-[13px] text-[var(--color-text-tertiary)]">
-                    <span aria-hidden="true" className="inline-flex items-center justify-center w-4 h-4 rounded-full border border-[var(--mat-border)] text-[10px] leading-none">i</span>
-                    <span>Enable TUI Apps for this agent.</span>
-                </div>
-                {renderToggle(anyEnabled, toggleAll)}
-            </div>
-            {!loading && [...draft].some(name => !apps.some(app => app.name === name)) && (
-                <p role="status" className="text-[13px] text-[var(--color-text-tertiary)]">
-                    Unavailable app references: {[...draft].filter(name => !apps.some(app => app.name === name)).join(', ')}. Select the installed apps below to enable them.
-                </p>
-            )}
-            {loading ? (
-                <div className="py-6 text-center text-[14px] text-[var(--color-text-tertiary)]">Loading apps...</div>
-            ) : apps.length === 0 ? (
-                <div className="text-[13px] text-[var(--color-text-tertiary)]">No apps found</div>
-            ) : (
-                <div className="rounded-xl bg-[var(--mat-content-card-hover-bg)] p-2 space-y-1">
-                    {apps.map(app => (
-                        <label key={`app-${app.name}`} className="flex items-center justify-between gap-2 text-[13px] text-[var(--color-text-secondary)]">
-                            <span className="truncate">{app.label}</span>
-                            {renderToggle(draft.has(app.name), () => toggle(app.name))}
-                        </label>
-                    ))}
-                </div>
-            )}
+            <AgentAppsEditorPanel active={isOpen} value={draft} onChange={setDraft} />
         </AgentEditorModal>
     );
 };

@@ -11,7 +11,6 @@ describe('ChatBridge Host-only', () => {
         title: 'Test',
         createdAt: 1,
         updatedAt: 1,
-        status: 'hot'
     };
 
     beforeEach(() => {
@@ -56,11 +55,57 @@ describe('ChatBridge Host-only', () => {
         bridge.subscribe(notify);
         expect(bridge.getDesktopPreview(topic.id)).toBeUndefined();
         await bridge.requestDesktopPreview(topic.id);
-        expect(create).toHaveBeenCalledWith({ id: topic.id, lazy: true });
+        expect(create).toHaveBeenCalledWith({ id: topic.id });
         expect(query).toHaveBeenCalledWith({ id: topic.id });
         expect(subscribe).toHaveBeenCalledOnce();
         expect(bridge.getDesktopPreview(topic.id)).toBe(preview);
         expect(notify).toHaveBeenCalledWith({ type: 'snapshot', topicId: topic.id });
+    });
+
+    it('creates a session only once per sendMessage while establishing subscriptions and isolating multiple topics', async () => {
+        const bridge = ChatBridge.getInstance();
+        const topicA: Topic = { id: 'topic_a', title: 'A', createdAt: 1, updatedAt: 1 };
+        const topicB: Topic = { id: 'topic_b', title: 'B', createdAt: 1, updatedAt: 2 };
+        const previewA = { applications: [{ installationId: 'app_a', name: 'ide', status: 'running', views: [] }], diagnostics: [] };
+        const previewB = { applications: [{ installationId: 'app_b', name: 'plan', status: 'running', views: [] }], diagnostics: [] };
+        const create = vi.fn().mockResolvedValue({ id: 'ok' });
+        const send = vi.fn().mockResolvedValue(undefined);
+        const query = vi.fn(async ({ id }: { id: string }) => (id === 'topic_a' ? previewA : previewB));
+        const getMessages = vi.fn().mockResolvedValue([]);
+        const subscribe = vi.fn().mockReturnValue({ unsubscribe: vi.fn() });
+
+        (bridge as any).topics.set(topicA.id, topicA);
+        (bridge as any).topics.set(topicB.id, topicB);
+        (bridge as any).getTrpcClient = () => ({
+            db: { getMessages: { query: getMessages } },
+            session: {
+                create: { mutate: create },
+                preview: { query },
+                events: { subscribe },
+            },
+            chat: { send: { mutate: send } },
+        });
+
+        await bridge.setActiveTopic(topicA.id);
+        await bridge.sendMessage(topicA.id, 'Hello A');
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(create).toHaveBeenCalledWith({ id: topicA.id });
+        expect(subscribe).toHaveBeenCalledTimes(1);
+        expect(send).toHaveBeenCalledWith(expect.objectContaining({ id: topicA.id, content: 'Hello A' }));
+
+        await bridge.requestDesktopPreview(topicA.id);
+        expect(bridge.getDesktopPreview(topicA.id)).toBe(previewA);
+
+        await bridge.setActiveTopic(topicB.id);
+        await bridge.sendMessage(topicB.id, 'Hello B');
+        expect(create).toHaveBeenCalledTimes(3);
+        expect(create).toHaveBeenLastCalledWith({ id: topicB.id });
+        expect(subscribe).toHaveBeenCalledTimes(2);
+        await bridge.requestDesktopPreview(topicB.id);
+        expect(bridge.getDesktopPreview(topicB.id)).toBe(previewB);
+        expect(bridge.getDesktopPreview(topicA.id)).toBe(previewA);
+        expect(bridge.getMessages(topicA.id).map(m => m.content)).toEqual(['Hello A']);
+        expect(bridge.getMessages(topicB.id).map(m => m.content)).toEqual(['Hello B']);
     });
 
     it('loads current ModelMessages and merges live updates by id during history retrieval', async () => {
@@ -302,14 +347,12 @@ describe('ChatBridge Host-only', () => {
             title: 'Normal Topic',
             createdAt: 1,
             updatedAt: 2,
-            status: 'hot',
         });
         (bridge as any).topics.set('agent:agent-a:feishu:direct:ou_123', {
             id: 'agent:agent-a:feishu:direct:ou_123',
             title: 'IM Session',
             createdAt: 1,
             updatedAt: 3,
-            status: 'hot',
         });
 
         expect(bridge.getTopics()).toEqual([
@@ -336,7 +379,6 @@ describe('Database topic persistence', () => {
             title: 'Test Topic',
             createdAt: Date.now(),
             updatedAt: Date.now(),
-            status: 'hot' as const,
             projectId: 'project_test'
         };
 
@@ -366,14 +408,12 @@ describe('Database topic persistence', () => {
             title: 'Visible Topic',
             createdAt: Date.now(),
             updatedAt: Date.now(),
-            status: 'hot',
         });
         db.createTopic({
             id: 'agent:agent-a:feishu:direct:ou_hidden',
             title: 'Hidden IM Topic',
             createdAt: Date.now(),
             updatedAt: Date.now() + 1,
-            status: 'hot',
         });
 
         expect(db.getAllTopics()).toEqual([
@@ -386,5 +426,41 @@ describe('Database topic persistence', () => {
         if (fs.existsSync(dbPath)) {
             fs.rmSync(dbPath, { force: true });
         }
+    });
+
+    it('clears cached session state and returns sleeping when session.events delivers agent_state=sleeping', async () => {
+        const topicId = 'topic_sleep_reset';
+        const bridge = ChatBridge.getInstance();
+        let onData: ((event: any) => void) | undefined;
+        const subscribe = vi.fn((_input, handlers) => {
+            onData = handlers.onData;
+            return { unsubscribe: vi.fn() };
+        });
+        (bridge as any).getTrpcClient = () => ({
+            session: {
+                create: { mutate: vi.fn().mockResolvedValue({ id: topicId }) },
+                preview: { query: vi.fn().mockResolvedValue({ applications: [], diagnostics: [] }) },
+                events: { subscribe },
+            },
+        });
+        const events: any[] = [];
+        bridge.subscribe(event => events.push(event));
+
+        await bridge.requestDesktopPreview(topicId);
+        expect(onData).toBeDefined();
+
+        onData!({ topicId, type: 'agent_state', state: 'idle' });
+        onData!({ topicId, type: 'agent_paused' });
+        onData!({ topicId, type: 'text_delta', delta: 'partial' });
+        onData!({ topicId, type: 'reasoning_delta', delta: 'thought' });
+        expect(bridge.getDisplayAgentState(topicId)).toBe('paused');
+        expect(bridge.getAgentThinking(topicId)).toBe('partial');
+        expect(bridge.getAgentReasoning(topicId)).toBe('thought');
+
+        onData!({ topicId, type: 'agent_state', state: 'sleeping' });
+        expect(bridge.getDisplayAgentState(topicId)).toBe('sleeping');
+        expect(bridge.getAgentThinking(topicId)).toBe('');
+        expect(bridge.getAgentReasoning(topicId)).toBe('');
+        expect(events.at(-1)).toEqual({ type: 'agent_state', topicId, data: 'SLEEPING' });
     });
 });

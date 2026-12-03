@@ -15,7 +15,6 @@ interface AgentInfo {
     name: string;
 }
 
-type ChannelKey = 'feishu' | 'lark';
 type ConnectionMode = 'websocket' | 'webhook';
 type FeishuChannelConfig = NonNullable<NonNullable<ImConfig['channels']>['feishu']>;
 type FeishuAccountConfig = Omit<FeishuChannelConfig, 'accounts'>;
@@ -46,11 +45,6 @@ interface ImRuntimeResponse {
     started?: boolean;
     channels?: ImRuntimeChannelState[];
 }
-
-const CHANNEL_OPTIONS: { key: ChannelKey; label: string; description: string }[] = [
-    { key: 'feishu', label: '飞书 (Feishu)', description: '飞书国内版' },
-    { key: 'lark', label: 'Lark', description: 'Lark international' },
-];
 
 const SESSION_SCOPE_OPTIONS: Array<{ value: SessionScope; label: string; description: string }> = [
     { value: 'peer', label: '群/私聊会话', description: '同一个群或私聊共享上下文' },
@@ -150,7 +144,7 @@ function buildWebhookUrl(accountId?: string): string {
 function AccountEditor(props: {
     accountId: string;
     config: FeishuAccountConfig;
-    selectedChannel: ChannelKey;
+    channelDomain: string;
     channelConnectionMode?: ConnectionMode;
     agents: AgentInfo[];
     activeAgentId: string | null;
@@ -163,7 +157,7 @@ function AccountEditor(props: {
     const {
         accountId,
         config,
-        selectedChannel,
+        channelDomain,
         channelConnectionMode,
         agents,
         activeAgentId,
@@ -337,7 +331,6 @@ function AccountEditor(props: {
                     >
                         <option value="open">开放</option>
                         <option value="allowlist">白名单</option>
-                        <option value="pairing">配对审批</option>
                     </select>
                 </div>
                 <div>
@@ -386,7 +379,7 @@ function AccountEditor(props: {
                         type="text"
                         value={config.apiBaseUrl || ''}
                         onChange={(e) => onUpdate('apiBaseUrl', e.target.value || undefined)}
-                        placeholder={`留空使用 ${selectedChannel} 默认地址`}
+                        placeholder={`留空使用 ${channelDomain} 默认地址`}
                         className={inputClass}
                     />
                 </div>
@@ -428,53 +421,53 @@ export const ImTab: React.FC = () => {
 
     const [imConfig, setImConfig] = useState<ImConfig>({});
     const [configIssue, setConfigIssue] = useState<string>();
+    const [configPath, setConfigPath] = useState<string>();
+    const [requiresManualMigration, setRequiresManualMigration] = useState(false);
     const [imRuntime, setImRuntime] = useState<ImRuntimeResponse | null>(null);
     const [agents, setAgents] = useState<AgentInfo[]>([]);
     const [activeAgentId, setActiveAgentId] = useState<string | null>(null);
-    const [selectedChannel, setSelectedChannel] = useState<ChannelKey>('feishu');
+
+    const loadImConfig = useCallback(async () => {
+        setLoading(true);
+        try {
+            const [{ im: config, issue, configPath: loadedPath, requiresManualMigration: manualMigration }, agentData, runtime] = await Promise.all([
+                bridge.getImConfig(),
+                bridge.getAgents(),
+                bridge.getImRuntime(),
+            ]);
+
+            setImConfig(config);
+            setConfigIssue(issue);
+            setConfigPath(loadedPath);
+            setRequiresManualMigration(Boolean(manualMigration));
+            setAgents(agentData.list ?? []);
+            setActiveAgentId(agentData.activeAgentId ?? null);
+            setImRuntime(runtime ?? null);
+        } catch (error) {
+            console.error('[ImTab] Failed to load IM config:', error);
+            setConfigIssue('无法读取 IM 设置，请检查配置文件后重试。');
+            setRequiresManualMigration(true);
+        } finally {
+            setLoading(false);
+        }
+    }, [bridge]);
 
     useEffect(() => {
-        const load = async () => {
-            try {
-                const [{ im: config, issue }, agentData, runtime] = await Promise.all([
-                    bridge.getImConfig(),
-                    bridge.getAgents(),
-                    bridge.getImRuntime(),
-                ]);
-
-                setImConfig(config);
-                setConfigIssue(issue);
-                setAgents(agentData.list ?? []);
-                setActiveAgentId(agentData.activeAgentId ?? null);
-                setImRuntime(runtime ?? null);
-
-                if (config?.channels?.lark && !config?.channels?.feishu) {
-                    setSelectedChannel('lark');
-                }
-            } catch (error) {
-                console.error('[ImTab] Failed to load IM config:', error);
-                setConfigIssue('无法读取 IM 设置，请重新配置并保存。');
-            } finally {
-                setLoading(false);
-            }
-        };
-
-        void load();
-    }, []); // eslint-disable-line react-hooks/exhaustive-deps
+        void loadImConfig();
+    }, [loadImConfig]);
 
     const channelConfig: FeishuChannelConfig = useMemo(() => {
-        const current = imConfig.channels?.[selectedChannel] ?? {};
+        const current = imConfig.channels?.feishu ?? {};
         return {
             ...EMPTY_CHANNEL_CONFIG,
-            domain: selectedChannel === 'lark' ? 'lark' : 'feishu',
             ...current,
             accounts: current.accounts ?? {},
         };
-    }, [imConfig.channels, selectedChannel]);
+    }, [imConfig.channels]);
 
     const runtimeChannel = useMemo(() => {
-        return imRuntime?.channels?.find((channel) => channel.id === selectedChannel) ?? null;
-    }, [imRuntime, selectedChannel]);
+        return imRuntime?.channels?.find((channel) => channel.id === 'feishu') ?? null;
+    }, [imRuntime]);
 
     const runtimeAccounts = useMemo(() => {
         return new Map((runtimeChannel?.runtime?.accounts ?? []).map((account) => [account.accountId, account]));
@@ -484,19 +477,19 @@ export const ImTab: React.FC = () => {
         setImConfig((prev) => {
             const previousChannel = {
                 ...EMPTY_CHANNEL_CONFIG,
-                ...(prev.channels?.[selectedChannel] ?? {}),
-                accounts: prev.channels?.[selectedChannel]?.accounts ?? {},
+                ...(prev.channels?.feishu ?? {}),
+                accounts: prev.channels?.feishu?.accounts ?? {},
             };
 
             return {
                 ...prev,
                 channels: {
                     ...prev.channels,
-                    [selectedChannel]: updater(previousChannel),
+                    feishu: updater(previousChannel),
                 },
             };
         });
-    }, [selectedChannel]);
+    }, []);
 
     const updateChannelField = useCallback(<K extends keyof FeishuChannelConfig>(
         field: K,
@@ -583,23 +576,39 @@ export const ImTab: React.FC = () => {
     }, [channelConfig.accounts, updateCurrentChannel]);
 
     const handleSave = useCallback(async () => {
+        if (requiresManualMigration) {
+            setSaveMessage({
+                type: 'error',
+                text: configPath
+                    ? `请先原位修改 ${configPath} 并点击“重新读取配置”，避免覆盖已有账号`
+                    : '请先原位迁移配置文件并重新读取，避免覆盖已有账号',
+            });
+            return;
+        }
         setSaving(true);
         setSaveMessage(null);
 
         try {
             await bridge.saveImConfig(imConfig);
             setConfigIssue(undefined);
+            setConfigPath(undefined);
+            setRequiresManualMigration(false);
             const runtime = await bridge.getImRuntime();
             setImRuntime(runtime ?? null);
             setSaveMessage({ type: 'success', text: '已保存，新的多 Bot 配置会在 Host 重载后生效' });
             window.setTimeout(() => setSaveMessage(null), 3000);
         } catch (error) {
             console.error('[ImTab] Save failed:', error);
-            setSaveMessage({ type: 'error', text: '保存失败，请检查账号配置是否完整' });
+            setSaveMessage({
+                type: 'error',
+                text: error instanceof Error && error.message
+                    ? error.message
+                    : '保存失败，请检查账号配置是否完整',
+            });
         } finally {
             setSaving(false);
         }
-    }, [bridge, imConfig]);
+    }, [bridge, configPath, imConfig, requiresManualMigration]);
 
     if (loading) {
         return <LoadingState message="Loading IM configuration..." />;
@@ -620,7 +629,30 @@ export const ImTab: React.FC = () => {
                 </p>
             </div>
 
-            {configIssue && <p role="alert" className="text-[12px] text-red-500">{configIssue}</p>}
+            {configIssue && (
+                <div role="alert" className="rounded-xl border border-red-500/40 bg-red-500/10 p-4 space-y-2 text-[12px] text-red-400">
+                    <p>{configIssue}</p>
+                    {configPath && (
+                        <p className="font-mono break-all text-[11px] text-[var(--color-text-primary)]">
+                            配置文件路径：{configPath}
+                        </p>
+                    )}
+                    {requiresManualMigration && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                            <span>
+                                为保护磁盘上已有的 IM 账号不被空表单覆盖，当前已禁用直接保存。请先原位修改上述配置文件，再点击重新读取。
+                            </span>
+                            <button
+                                type="button"
+                                onClick={() => void loadImConfig()}
+                                className="px-3 py-1 rounded-lg border border-red-400/50 text-[12px] font-medium text-[var(--color-text-primary)] hover:bg-red-500/20 cursor-pointer"
+                            >
+                                重新读取配置
+                            </button>
+                        </div>
+                    )}
+                </div>
+            )}
             <label className="flex items-center gap-2 text-[13px]">
                 <input
                     type="checkbox"
@@ -633,30 +665,11 @@ export const ImTab: React.FC = () => {
                 启用 IM 客户端
             </label>
 
-            <div className="flex gap-2">
-                {CHANNEL_OPTIONS.map(({ key, label, description }) => (
-                    <button
-                        key={key}
-                        onClick={() => setSelectedChannel(key)}
-                        className={`
-                            px-4 py-2 rounded-xl text-[13px] font-medium border transition-all duration-200 cursor-pointer
-                            ${selectedChannel === key
-                                ? 'bg-[var(--mat-content-card-hover-bg)] border-[var(--mat-border-highlight)] text-[var(--color-text-primary)] shadow-[inset_0_1px_0_var(--mat-inset-highlight)]'
-                                : 'bg-transparent border-transparent text-[var(--color-text-secondary)] hover:bg-[var(--mat-content-card-hover-bg)] hover:text-[var(--color-text-primary)]'
-                            }
-                        `}
-                        title={description}
-                    >
-                        {label}
-                    </button>
-                ))}
-            </div>
-
             <div className="mat-md-regular rounded-2xl p-5 space-y-5">
                 <div className="flex items-center justify-between">
                     <div>
                         <h3 className="text-[14px] font-semibold text-[var(--color-text-primary)]">
-                            启用 {selectedChannel === 'feishu' ? '飞书' : 'Lark'} 通道
+                            启用 飞书 / Lark 通道
                         </h3>
                         <p className="text-[12px] text-[var(--color-text-muted)] mt-0.5">
                             渠道开启后，下面的默认配置和 Bot 账号会一起参与启动。
@@ -745,7 +758,7 @@ export const ImTab: React.FC = () => {
                         <div>
                             <label className={labelClass}>域名</label>
                             <select
-                                value={channelConfig.domain || selectedChannel}
+                                value={channelConfig.domain || 'feishu'}
                                 onChange={(e) => updateChannelField('domain', e.target.value)}
                                 className={selectClass}
                             >
@@ -762,7 +775,6 @@ export const ImTab: React.FC = () => {
                             >
                                 <option value="open">开放</option>
                                 <option value="allowlist">白名单</option>
-                                <option value="pairing">配对审批</option>
                             </select>
                         </div>
                         <div>
@@ -897,7 +909,7 @@ export const ImTab: React.FC = () => {
                                     key={accountId}
                                     accountId={accountId}
                                     config={{ ...EMPTY_ACCOUNT_CONFIG, ...accountConfig }}
-                                    selectedChannel={selectedChannel}
+                                    channelDomain={channelConfig.domain || 'feishu'}
                                     channelConnectionMode={channelConfig.connectionMode}
                                     agents={agents}
                                     activeAgentId={activeAgentId}
@@ -929,7 +941,7 @@ export const ImTab: React.FC = () => {
             <div className="flex items-center gap-3">
                 <button
                     onClick={handleSave}
-                    disabled={saving}
+                    disabled={saving || requiresManualMigration}
                     className={`
                         px-5 py-2.5 rounded-xl text-[13px] font-semibold transition-all duration-200 cursor-pointer
                         bg-[var(--color-accent)] text-white

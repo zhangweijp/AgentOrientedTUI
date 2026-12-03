@@ -51,13 +51,6 @@ export class ProjectService {
     }
 
     /**
-     * Update project details
-     */
-    updateProject(projectId: string, updates: Partial<Pick<Project, 'name' | 'path'>>): void {
-        db.updateProject(projectId, updates);
-    }
-
-    /**
      * Delete a project
      */
     deleteProject(projectId: string): void {

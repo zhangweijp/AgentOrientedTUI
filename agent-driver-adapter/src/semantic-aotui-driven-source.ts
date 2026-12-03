@@ -1,11 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { jsonSchema, ProviderToolSchemaError, type ProviderToolSchemaPolicy, type Tool } from '@aotui/agent-driver-v2';
 import { collapsedWindowText, escapeXmlText, DESKTOP_TOOL_NAMES as desktopToolNames, DEFAULT_AOTUI_SYSTEM_INSTRUCTION,
     inspectRefSchema as inspectSchema, projectDesktop, adoptPresentation, captureSystemInput, diagnosticXmlText, type DesktopCapability, type NativeTool, type PresentationAdoption,
     type ViewPresentation, type WindowPresentation } from '@aotui/runtime/adapters';
 import { isInstanceName, type Issue } from '@aotui/core';
-import { loadAOTUIInstruction } from './load-aotui-instruction.js';
-import { formatTimestamp } from './presentation.js';
 import type { ContextDrivenSource, DrivenSourceContext, MessageWithTimestamp, ToolExecutionBudget, ToolResult } from '@aotui/agent-driver-v2';
 import type {
     AppID, AppDiscoveryInfo, AppObservation, IDesktop, InvokeResult, ReceiptLocator, RunningApp, Turn, UpdateSignal, ViewSnapshot,
@@ -13,7 +12,7 @@ import type {
 import { BUDGET_TOOL, budgetHint, budgetPage, fitModelWindows, type BudgetNotice, type RenderedWindows,
     type WindowBudgetContent, type WindowBudgetReport, type WindowCost } from './window-budget.js';
 import { createConsoleTool, consoleInputSchema, RUN_CODE, type ConsoleRoutedCall } from './console/console-tool.js';
-import { createNodeScopedConsoleExecutor, type ConsoleExecutor } from './console/node-process.js';
+import { createNodeScopedConsoleExecutor, type ScopedConsoleExecutor } from './console/node-process.js';
 
 export interface PendingAppReceipt extends ReceiptLocator {
     readonly desktopId: IDesktop['id'];
@@ -26,10 +25,20 @@ export interface SemanticAOTUIDrivenSourceOptions {
     /** Delivers the original locator and the execution result it belongs to. */
     onReceiptPending?: (locator: PendingAppReceipt, result: Readonly<ToolResult>, subcallId?: string) => void;
     /** Trusted Host override. The standard executor uses macOS Seatbelt. */
-    consoleExecutor?: ConsoleExecutor;
+    consoleExecutor?: ScopedConsoleExecutor;
     maxApps?: number;
     /** Reports resource cleanup problems discovered during presentation or retirement. */
     onCleanupIssues?: (issues: readonly Issue[]) => void;
+}
+
+function loadInstruction(options: SemanticAOTUIDrivenSourceOptions): string {
+    if (options.instruction?.trim()) return options.instruction.trim();
+    const path = options.instructionPath ?? process.env.AOTUI_SYSTEM_INSTRUCTION_PATH;
+    if (path) {
+        try { return readFileSync(path, 'utf8'); }
+        catch (error) { console.error(`[AOTUIDrivenSource] Failed to load system instruction from path: ${path}`, error); }
+    }
+    return DEFAULT_AOTUI_SYSTEM_INSTRUCTION;
 }
 
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -129,7 +138,6 @@ function releaseAfterFailure(owner: ContextOwner, primary: unknown): never {
  */
 export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
     readonly name = 'AOTUI';
-    private enabled = true;
     private appsEnabled = true;
     private disposed = false;
     private closing?: Promise<void>;
@@ -144,7 +152,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
     private readonly pendingAttention = new Map<string, UpdateSignal>();
     private readonly update = () => { for (const listener of this.listeners) listener(); };
     private readonly requestAttention: Parameters<IDesktop['output']['subscribe']>[0] = signal => {
-        if (this.disposed || !this.enabled || !this.appsEnabled) return;
+        if (this.disposed || !this.appsEnabled) return;
         // Runtime notices are re-read hints for the Host preview, not model triggers.
         if (signal.reason !== 'attention_requested') return;
         const app = this.desktop.listApps().find(item => item.appId === signal.appId && item.instanceId === signal.instanceId);
@@ -154,7 +162,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
     };
     private subscribed = false;
     private readonly maxApps: number;
-    private readonly consoleExecutor: ConsoleExecutor;
+    private readonly consoleExecutor: ScopedConsoleExecutor;
     private readonly instruction: string;
     private presentations = new Map<string, PresentationEntry>();
     private presentationTime = 1;
@@ -162,8 +170,11 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
 
     constructor(private readonly desktop: IDesktop, private readonly options: SemanticAOTUIDrivenSourceOptions = {}) {
         this.maxApps = options.maxApps ?? 128;
-        this.consoleExecutor = options.consoleExecutor ?? createNodeScopedConsoleExecutor();
-        this.instruction = loadAOTUIInstruction(options, DEFAULT_AOTUI_SYSTEM_INSTRUCTION);
+        const executor = options.consoleExecutor;
+        if (executor !== undefined && (typeof executor !== 'function' || executor.mode !== 'scoped' || typeof executor.dispose !== 'function'))
+            throw new TypeError('Provide a scoped Console executor with mode "scoped" and dispose().');
+        this.consoleExecutor = executor ?? createNodeScopedConsoleExecutor();
+        this.instruction = loadInstruction(options);
         if (!Number.isSafeInteger(this.maxApps) || this.maxApps < 1) throw new Error('SEMANTIC_SOURCE_LIMIT_INVALID');
     }
 
@@ -196,7 +207,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
     }
 
     isAppEnabled(installationId: string): boolean {
-        return this.enabled && this.appsEnabled && !this.disposed && !this.disabledApps.has(installationId);
+        return this.appsEnabled && !this.disposed && !this.disabledApps.has(installationId);
     }
 
     private routedResult(name: string, id: string, invoked: InvokeResult): ConsoleRoutedCall {
@@ -229,7 +240,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
 
     private async prepareContext(toolSchema?: ProviderToolSchemaPolicy, expansion?: Expansion, signal?: AbortSignal): Promise<DrivenSourceContext> {
         signal?.throwIfAborted();
-        if (this.disposed || !this.enabled) return { messages: [], tools: {} };
+        if (this.disposed) return { messages: [], tools: {} };
         const generation = this.generation;
         const windowRevision = this.windowRevision;
         const attention = new Map(expansion ? [] : this.pendingAttention);
@@ -307,6 +318,8 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                     }
                 }
             }
+            // Observing may have changed the accepted projection health of these instances.
+            const currentApps = observed.apps.length ? new Map(this.desktop.listApps().map(app => [app.installationId, app])) : undefined;
 
             for (const snapshot of catalog.values()) {
                 const notes = this.windowNotes.get(snapshot.instanceId);
@@ -337,18 +350,14 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                 const error = new ProviderToolSchemaError(toolSchema!.label, name, rejected.path, rejected.reason);
                 return boundedIssue(error.code, error.message, error.path);
             };
-            const consoleIssue = toolCheck(RUN_CODE, consoleInputSchema(this.consoleExecutor.mode === 'scoped'));
+            const consoleIssue = toolCheck(RUN_CODE, consoleInputSchema());
             const projectionFor = ({ hints, managementOnly }: WindowPresentation, capabilities: readonly DesktopCapability[],
-                notice?: BudgetNotice, desktopSuffix?: string, requiredCapabilities: readonly DesktopCapability[] = [], ptcNames?: ReadonlySet<string>) => projectDesktop({
+                notice?: BudgetNotice, desktopSuffix?: string, requiredCapabilities: readonly DesktopCapability[] = [],
+                excludedTools?: Parameters<typeof projectDesktop>[0]['excludedTools']) => projectDesktop({
                 turn,
+                entrances: managementOnly ? [] : consoleIssue ? ['native'] : ['native', 'ptc'],
                 apps: [...catalog.values()].map(snapshot => ({
                     appId: snapshot.appId, instanceId: snapshot.instanceId,
-                    ptcViews: managementOnly || consoleIssue ? [] : snapshot.views.map(view => ({
-                        viewId: view.id, toolIds: ptcNames === undefined ? view.toolIds : view.toolIds.filter(id => {
-                            const tool = snapshot.tools.find(tool => tool.id === id);
-                            return !!tool && ptcNames.has(snapshot.appId + '-' + tool.viewType + '-' + tool.name);
-                        }),
-                    })),
                     layout: new Map(snapshot.views.map(view => {
                         const key = windowKey(snapshot.appId, view.viewInstanceId);
                         const expanding = expansion?.appId === snapshot.appId && expansion.instanceId === snapshot.instanceId &&
@@ -359,7 +368,10 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                         return [view.viewInstanceId, choice];
                     })),
                 })),
-                catalog: apps.map(app => {
+                catalog: apps.map(original => {
+                    const current = currentApps?.get(original.installationId);
+                    const app = original.status === 'running' && current?.status === 'running' &&
+                        current.appId === original.appId && current.instanceId === original.instanceId ? current : original;
                     const expanding = !expansion?.view && expansion?.appId === app.appId && expansion?.instanceId === app.instanceId;
                     const note = !expanding && app.instanceId ? this.windowNotes.get(app.instanceId)?.get('') : undefined;
                     return { app, expanded: note === undefined, note, issue: issues.get(app.installationId) ?? app.issue };
@@ -367,6 +379,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                 capabilities, requiredCapabilities, includeInstruction: false, compact: managementOnly,
                 desktopSuffix, emptyCatalogText: installedApps.length ? '- No applications enabled for this context.' : '- No applications installed.',
                 checkTool: toolCheck,
+                ...(excludedTools?.length ? { excludedTools } : {}),
             });
             const assertPlan = (plan: ReturnType<typeof projectDesktop>) => {
                 const issue = plan.systemIssues.find(item => item.required)?.issue ??
@@ -377,10 +390,6 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
             };
             const displayed = apps.map(app => this.displayed(app));
             const catalogApps = new Map(apps.flatMap(app => app.appId ? [[app.appId, app] as const] : []));
-            let logs: readonly { timestamp: number; message: string }[] = [];
-            if (appsEnabled && !this.disabledApps.size) {
-                try { logs = this.desktop.getSystemLogs?.().slice(-5) ?? []; } catch { /* Optional diagnostic metadata. */ }
-            }
             const scope: BudgetReportScope = displayed.flatMap(app => !app.appId || !app.instanceId ? [] : [{
                 installationId: app.installationId, appId: app.appId, instanceId: app.instanceId,
                 views: catalog.get(app.appId)?.views.map(({ id, viewInstanceId }) => ({ id, viewInstanceId })) ?? [],
@@ -411,16 +420,13 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                     ? (Object.keys(desktopToolNames) as DesktopCapability[]).filter(key =>
                         key !== 'readWindowBudget' || hasReports || !!notice || includeReportTool)
                     : [];
-                const activity = managementOnly ? '' : '\n\n## System Logs\n' + (logs.length
-                    ? logs.map(log => `- [${formatTimestamp(log.timestamp)}] ${log.message}`).join('\n')
-                    : this.disabledApps.size ? '- Desktop-wide logs are hidden while application filtering is active.' : '- No recent activity.');
                 const budgetText = notice ? `\n\nContext budget: ${notice.full.estimated} estimated; ${notice.full.inputLimit} available. ` +
                     `Use the window controls or ${BUDGET_TOOL} with report_id ${notice.reportId}.\n` : '';
                 const requiredCapabilities: DesktopCapability[] = [];
                 if (notice || includeReportTool || hasReports) requiredCapabilities.push('readWindowBudget');
                 if (notice) requiredCapabilities.push('collapse', 'expand', 'collapseView', 'expandView');
-                const present = (ptcNames?: ReadonlySet<string>) =>
-                    projectionFor({ hints, managementOnly }, capabilities, notice, activity + budgetText, requiredCapabilities, ptcNames);
+                const present = (excludedTools?: Parameters<typeof projectDesktop>[0]['excludedTools']) =>
+                    projectionFor({ hints, managementOnly }, capabilities, notice, budgetText, requiredCapabilities, excludedTools);
                 let projected = present();
                 assertPlan(projected);
                 const inspectTool = projected.tools.find(tool => tool.name === INSPECT_REF);
@@ -428,8 +434,22 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                     ...projected.ptcTools,
                     ...(inspectTool ? [{ name: INSPECT_REF, businessSchema: inspectSchema, multiplicity: 'single' as const, system: true as const }] : []),
                 ], projected.refs, this.consoleExecutor, (id, slot) => binding!.deriveInvocationId(id, slot));
-                if (consoleTool && projected.ptcTools.some(tool => !consoleTool.names.has(tool.name))) {
-                    projected = present(consoleTool.names);
+                const consoleOmitted = consoleTool ? projected.ptcTools.filter(tool => !consoleTool.names.has(tool.name)) : [];
+                if (consoleTool && consoleOmitted.length) {
+                    const consoleIssues = new Map(consoleTool.issues.map(item => [item.tool, item]));
+                    projected = present(consoleOmitted.map(tool => {
+                        const detail = consoleIssues.get(tool.name);
+                        return {
+                            name: tool.name,
+                            issue: {
+                                code: 'CONSOLE_TOOL_SCHEMA_UNSUPPORTED',
+                                message: detail
+                                    ? `Console could not generate a program binding for ${tool.name} at ${detail.path}.`
+                                    : `Console could not generate a program binding for ${tool.name}.`,
+                                ...(detail ? { path: detail.path } : {}),
+                            },
+                        };
+                    }));
                     assertPlan(projected);
                 }
                 for (const { issue } of projected.systemIssues) {
@@ -491,7 +511,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                     ...(appsEnabled ? { fitModelBudget: (measure, withFeedback) =>
                         fitModelWindows(full, render, previous, measure, withFeedback, locate, requiredBodies) } : {}),
                     adopt: () => {
-                        if (released || this.disposed || !this.enabled || this.generation !== generation || expansion)
+                        if (released || this.disposed || this.generation !== generation || expansion)
                             releaseAfterFailure(owner, new AppProjectionError('SEMANTIC_CONTEXT_RELEASED', 'This prepared context is no longer available.'));
                         if (adopted === context && turn.isCurrent) return;
                         if (adopted) throw Object.assign(new Error('Sample again to change the presentation.'), { code: 'SEMANTIC_CONTEXT_ADOPTED' });
@@ -524,7 +544,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                         this.reportCleanupIssues(cleanup);
                     },
                     executeTool: async (name, args, callId, budget, signal) => {
-                        if (released || this.disposed || !this.enabled) return name in tools ? unavailable(name, callId, 'SEMANTIC_CONTEXT_RELEASED', 'This context was released. Obtain a new context.') : undefined;
+                        if (released || this.disposed) return name in tools ? unavailable(name, callId, 'SEMANTIC_CONTEXT_RELEASED', 'This context was released. Obtain a new context.') : undefined;
                         if (adopted !== context) return name in tools ? unavailable(name, callId, 'SEMANTIC_CONTEXT_NOT_ADOPTED', 'Adopt this prepared context before invoking its tools.') : undefined;
                         const active = turn;
                         if (!active.isCurrent) return name in tools ? unavailable(name, callId, 'TURN_NOT_ACTIVE', 'Use the currently adopted Desktop turn.') : undefined;
@@ -565,7 +585,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
     }
 
     private budgetScopeCurrent(scope: BudgetReportScope): boolean {
-        if (this.disposed || !this.enabled || !this.appsEnabled) return false;
+        if (this.disposed || !this.appsEnabled) return false;
         try {
             return scope.every(app => {
                 if (!this.isAppEnabled(app.installationId)) return false;
@@ -730,12 +750,6 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
         }
     }
 
-    setEnabled(enabled: boolean): void {
-        if (this.disposed || this.enabled === enabled) return;
-        this.enabled = enabled;
-        if (!enabled) { this.pendingAttention.clear(); this.resetStaticPresentation(); }
-        this.invalidateContexts();
-    }
     /** Enable App presentation and routing while keeping the system Console available. */
     setAppsEnabled(enabled: boolean): void {
         if (this.disposed || this.appsEnabled === enabled) return;
@@ -778,7 +792,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
     }
     dispose(): Promise<void> {
         if (this.closing) return this.closing;
-        this.closing = Promise.resolve().then(() => this.consoleExecutor.dispose?.());
+        this.closing = Promise.resolve().then(() => this.consoleExecutor.dispose());
         this.disposed = true; this.generation++; this.presentations.clear();
         this.resetStaticPresentation();
         const cleanup = [...this.contexts].flatMap(owner => owner.release());

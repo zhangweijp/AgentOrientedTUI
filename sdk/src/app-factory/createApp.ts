@@ -2,16 +2,19 @@ import {
     SnapshotDataError, captureAppMetadata,
     type AppID, type AppLaunchConfig, type DesktopID, type JsonObject, type PublishResult as CorePublishResult, type TUIAppFactory,
 } from '@aotui/core';
-import { commitAppFrame, type AppFrameRef, type AppProjectionFrame } from '@aotui/core/producer';
+import { commitAppFrame, type AppFrameRef, type AppProjectionFrame, type ExecutionDiagnostic } from '@aotui/core/producer';
 import { captureViewTypes, type ViewIdQuery, type ViewType } from '../tools/view-type-tool.js';
 import { connectApp, type AuthorServices } from './connect-app.js';
 import { dataFields, invalid } from './data-fields.js';
-import { checkKey, ignoreNativePromiseRejection, isAsyncFunction, type ViewFrame } from './frames.js';
+import { capturePublication, checkKey, enterFrameCapture, ignoreNativePromiseRejection, isAsyncFunction, type ViewFrame } from './frames.js';
 
 export type PublishResult = Readonly<{ ok: true; viewId: ViewIdQuery }> | Extract<CorePublishResult, { ok: false }>;
 
+export type AppExecutionDiagnostic = ExecutionDiagnostic;
+
 export interface AppLifecycleCallbacks {
     close?(): void | Promise<void>;
+    onDiagnostic?(diagnostic: AppExecutionDiagnostic): void;
 }
 
 export interface AppAuthorContext {
@@ -107,6 +110,7 @@ export function createApp(config: CreateAppConfig): TUIAppFactory {
 
     async function runAuthor({ projection, registry, ...services }: AuthorServices) {
         let registered: RegisteredTypes | undefined;
+        const captureScopes = new Set([enterFrameCapture]);
         let initializing = true;
         let defining = false;
         const app: AppAuthorContext = {
@@ -121,6 +125,7 @@ export function createApp(config: CreateAppConfig): TUIAppFactory {
                 try {
                     const captured = captureViewTypes(declarations);
                     registry.defineViewTypes(captured.map(({ definition }) => definition));
+                    for (const { capture } of captured) captureScopes.add(capture);
                     registered = new WeakMap(captured.map(({ reference, definition }) => [reference, {
                         name: definition.name,
                         mode: 'staticText' in definition ? 'static' : definition.multiplicity,
@@ -132,7 +137,7 @@ export function createApp(config: CreateAppConfig): TUIAppFactory {
                 const committed = commitAppFrame(projection, registry, () => {
                     if (count !== 1) invalid('$.build', 'Pass one synchronous builder to publish');
                     return buildFrame(builder, registered);
-                });
+                }, (build, copy) => capturePublication(captureScopes, build, copy));
                 if (!committed.ok) return committed;
                 return Object.freeze({ ok: true, viewId: lookup(registered, committed.viewId) });
             },

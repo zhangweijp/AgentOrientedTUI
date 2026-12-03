@@ -2,7 +2,7 @@
 const Status = { enum: ['pending', 'completed'], type: 'string' } as const;
 
 // These are application data contracts. Internal IDs stay in the resolved value;
-// the model supplies the published Ref name rather than assembling these objects.
+// the model supplies the published Ref address rather than assembling these objects.
 export const TaskSchema = { type: 'object', properties: {
     id: { type: 'string' },
     title: { type: 'string' },

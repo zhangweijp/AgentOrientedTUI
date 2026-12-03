@@ -8,7 +8,7 @@ import type { ConsoleInputs } from './inputs.js';
 import type { ToolResult } from '@aotui/agent-driver-v2';
 import { clipText, frame, MAX_CALLS, MAX_LOGS, OUTPUT_BYTES, readFrames, record, VERSION, writeFrame } from './program-wire.js';
 
-export interface ConsoleProgram {
+interface ConsoleProgram {
     readonly code: string;
     readonly reset?: true;
     readonly names: readonly string[];
@@ -18,7 +18,7 @@ export interface ConsoleProgram {
     invoke(name: string, args: Record<string, unknown>, slot: number, signal: AbortSignal, refSlots?: readonly RefSlot[]): Promise<ToolResult>;
 }
 
-export interface ConsoleProcessResult {
+interface ConsoleProcessResult {
     readonly output: readonly string[];
     readonly truncated?: true;
     readonly error?: Issue;
@@ -32,12 +32,11 @@ export interface NodeConsoleOptions {
     readonly timeoutMs?: number;
 }
 
-export type ConsoleExecutor = ((program: ConsoleProgram) => Promise<ConsoleProcessResult>) & {
-    readonly mode?: 'scoped';
+export type ScopedConsoleExecutor = ((program: ConsoleProgram) => Promise<ConsoleProcessResult>) & {
+    readonly mode: 'scoped';
     readonly settlesOnAbort?: true;
-    dispose?(): Promise<void>;
+    dispose(): Promise<void>;
 };
-export type ScopedConsoleExecutor = ConsoleExecutor & { readonly mode: 'scoped'; dispose(): Promise<void> };
 
 const environmentIssue = {
     code: 'CONSOLE_ENVIRONMENT_UNAVAILABLE',
@@ -48,8 +47,7 @@ const cancelled = { code: 'CONSOLE_CANCELLED', message: 'Console execution was c
 const literal = (path: string) => '(literal ' + JSON.stringify(path) + ')';
 
 // Kept internal to the package. A trusted bootstrap can exercise the same OS policy in isolation tests.
-export function launchIsolatedNode(options: NodeConsoleOptions, entry = new URL('./program-child.mjs', import.meta.url),
-    mode: 'once' | 'scoped' = 'once') {
+export function launchIsolatedNode(options: NodeConsoleOptions, entry = new URL('./program-child.mjs', import.meta.url)) {
     if (process.platform !== 'darwin') throw new Error(environmentIssue.message);
     const nodePath = options.nodePath ?? (process.versions.electron ? process.env.AOTUI_CONSOLE_NODE : process.execPath);
     if (!nodePath || !isAbsolute(nodePath)) throw new Error(environmentIssue.message);
@@ -71,7 +69,7 @@ export function launchIsolatedNode(options: NodeConsoleOptions, entry = new URL(
     return spawn('/usr/bin/sandbox-exec', ['-p', profile, binary,
         '--no-addons', '--no-global-search-paths', '--permission', '--max-old-space-size=64',
         '--preserve-symlinks', '--preserve-symlinks-main', '--allow-fs-read=' + bootstrap,
-        bootstrap, mode], {
+        bootstrap], {
         cwd: '/', env: {}, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
     });
 }
@@ -92,8 +90,8 @@ function completion<T>() {
     return { promise, resolve };
 }
 
-function openProgramProcess(options: NodeConsoleOptions, mode: 'once' | 'scoped') {
-    const child = launchIsolatedNode(options, undefined, mode);
+function openProgramProcess(options: NodeConsoleOptions) {
+    const child = launchIsolatedNode(options);
     const input = child.stdio[3] as Duplex, output = child.stdio[4] as Duplex;
     const closeEvent = completion<NonNullable<ConsoleProcessResult['process']>>();
     let exit: NonNullable<ConsoleProcessResult['process']> | undefined, sequence = 0;
@@ -114,7 +112,7 @@ function openProgramProcess(options: NodeConsoleOptions, mode: 'once' | 'scoped'
     input.on('error', () => fail(protocolIssue));
     readFrames(output, message => {
         if (!ready) {
-            if (message.type !== 'ready' || message.version !== VERSION || message.mode !== mode) { fail(environmentIssue);return; }
+            if (message.type !== 'ready' || message.version !== VERSION || message.mode !== 'scoped') { fail(environmentIssue);return; }
             ready = true;
             receiver?.prepare();
             return;
@@ -152,15 +150,9 @@ function openProgramProcess(options: NodeConsoleOptions, mode: 'once' | 'scoped'
             const skip = (issue: Issue) => {
                 if (life.stage === 'initialize' || life.stage === 'checking') writeFrame(input, { type: 'skip', run });
                 finish(issue);
-                if (mode === 'once') kill();
             };
             const cancel = () => life.stage === 'running' ? failed(cancelled) : skip(cancelled);
-            const deadline = setTimeout(() => {
-                if (mode === 'once' && life.stage === 'finished' && !exit) {
-                    error ??= timedOut;
-                    kill();
-                } else failed(ready ? timedOut : environmentIssue);
-            }, timeout);
+            const deadline = setTimeout(() => failed(ready ? timedOut : environmentIssue), timeout);
             try {
                 receiver = {
                     fail: failed,
@@ -226,7 +218,6 @@ function openProgramProcess(options: NodeConsoleOptions, mode: 'once' | 'scoped'
                             (record(message.error) && typeof message.error.message === 'string' && message.error.code === 'CONSOLE_PROGRAM_FAILED'))) {
                             truncated ||= message.truncated === true;
                             finish(message.error ? { code: 'CONSOLE_PROGRAM_FAILED', message: clipText(message.error.message as string, 512) } : undefined);
-                            if (mode === 'once') input.end();
                             return;
                         }
                         failed(protocolIssue);
@@ -236,7 +227,7 @@ function openProgramProcess(options: NodeConsoleOptions, mode: 'once' | 'scoped'
                 if (program.signal.aborted) cancel();
                 else if (ready) receiver.prepare();
                 await finished.promise;
-                const exited = mode === 'once' || terminating || exit ? await closeEvent.promise : undefined;
+                const exited = terminating || exit ? await closeEvent.promise : undefined;
                 await tail;
                 if (exited && exited.code !== 0 && !error) error = processExited;
                 return { output: logs, ...(truncated ? { truncated: true } : {}), ...(error ? { error } : {}),
@@ -250,20 +241,6 @@ function openProgramProcess(options: NodeConsoleOptions, mode: 'once' | 'scoped'
     };
 }
 
-/** Execute one program in a fresh, OS-confined process and wait for its exit. */
-export function createNodeConsoleExecutor(options: NodeConsoleOptions = {}): ConsoleExecutor {
-    const timeout = timeoutOf(options), config = { ...options };
-    const execute: ConsoleExecutor = async program => {
-        if (program.signal.aborted) return { output: [], error: cancelled };
-        let process: ReturnType<typeof openProgramProcess>;
-        try { process = openProgramProcess(config, 'once'); }
-        catch { return { output: [], error: environmentIssue }; }
-        try { return await process.run(program, timeout); }
-        finally { await process.close(); }
-    };
-    return Object.assign(execute, { settlesOnAbort: true as const });
-}
-
 /** One lazy process for one live session. Dispose the executor with that session. */
 export function createNodeScopedConsoleExecutor(options: NodeConsoleOptions = {}): ScopedConsoleExecutor {
     const timeout = timeoutOf(options), config = { ...options };
@@ -272,7 +249,7 @@ export function createNodeScopedConsoleExecutor(options: NodeConsoleOptions = {}
     let active: Promise<ConsoleProcessResult> | undefined;
     let disposing: Promise<void> | undefined;
     const lifetime = new AbortController();
-    const execute: ConsoleExecutor = program => {
+    const execute = (program: ConsoleProgram): Promise<ConsoleProcessResult> => {
         if (lifetime.signal.aborted || program.signal.aborted) return Promise.resolve({ output: [], error: cancelled });
         if (active) return Promise.resolve({ output: [], error: { code: 'CONSOLE_BUSY', message: 'Wait for the current Console run to finish.' } });
         if (current?.exit && !program.reset) {
@@ -284,7 +261,7 @@ export function createNodeScopedConsoleExecutor(options: NodeConsoleOptions = {}
             const prior = current;
             let chosen = prior;
             if (!chosen || program.reset) {
-                try { chosen = openProgramProcess(config, 'scoped'); }
+                try { chosen = openProgramProcess(config); }
                 catch { return { output: [], error: environmentIssue }; }
             }
             let retiring: Promise<unknown> | undefined;

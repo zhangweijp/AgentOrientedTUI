@@ -1,5 +1,8 @@
 import { Compile, type XSchema } from 'typebox/schema';
-import { canonicalJson, checkJsonLimits, checkWireJson, copyJson, copyWireJson, JsonCopyLimitError, SnapshotDataError, measureJson } from '../snapshot/json.js';
+import {
+  canonicalJson, checkJsonLimits, checkWireJson, copyJson, copyWireJson, isSafeJsonNumber,
+  JsonCopyLimitError, measureJson, sanitizeDiagnosticText, SnapshotDataError,
+} from '../snapshot/json.js';
 import type { JsonValue } from '../snapshot/types.js';
 import { EXECUTION_ALLOCATION_LIMITS, TOOL_SCHEMA_COMPILATION_BYTES } from '../snapshot/snapshot-support.js';
 
@@ -36,7 +39,13 @@ class DeclarationError extends Error {
   constructor(readonly code: DeclarationCode, message: string, readonly path?: string) { super(message); }
 }
 function diagnosticPath(path: string): string {
-  return path.length <= 512 ? path : path.slice(0, 256) + '…' + path.slice(-255);
+  const safe = sanitizeDiagnosticText(path);
+  if (safe.length <= 512) return safe;
+  let headEnd = 256;
+  if (safe.charCodeAt(headEnd - 1) >= 0xd800 && safe.charCodeAt(headEnd - 1) <= 0xdbff) headEnd--;
+  let tailStart = safe.length - 255;
+  if (safe.charCodeAt(tailStart) >= 0xdc00 && safe.charCodeAt(tailStart) <= 0xdfff) tailStart++;
+  return safe.slice(0, headEnd) + '…' + safe.slice(tailStart);
 }
 function childPath(path: string, key: string): string {
   const segment = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key) ? '.' + key : '[' + JSON.stringify(key) + ']';
@@ -77,7 +86,7 @@ function issue(path: string, message: string): ValueIssue {
 function bounds(field: JsonObject, min: string, max: string, path: string, integral = false) {
   for (const key of [min, max]) {
     const value = field[key];
-    if (has(field, key) && (typeof value !== 'number' || integral && (!Number.isInteger(value) || value < 0))) {
+    if (has(field, key) && (typeof value !== 'number' || !isSafeJsonNumber(value) || integral && (!Number.isSafeInteger(value) || value < 0))) {
       invalid(childPath(path, key));
     }
   }
@@ -289,7 +298,7 @@ function finish(root: JsonValue): ToolParameterCompileResult {
     const add = (failure: ValueIssue, parameter?: string) => {
       if (diagnostics.length < 16) diagnostics.push(Object.freeze({
         ...failure,
-        ...(parameter === undefined ? {} : { parameter: parameter.slice(0, 128).replace(/[\u0000-\u001f\u007f]/g, '?') }),
+        ...(parameter === undefined ? {} : { parameter: sanitizeDiagnosticText(parameter, 128).replace(/[\u0000-\u001f\u007f]/g, '?') }),
       }));
     };
     let value: JsonValue | undefined;
@@ -337,6 +346,27 @@ export function compileToolParameters(schema: unknown): ToolParameterCompileResu
 }
 
 const capturedContracts = new WeakMap<JsonObject, { canonical: string; contract: ToolParameterContract }>();
+
+/**
+ * Seal a wire Tool parameter schema on first capture.
+ * Wire roots must explicitly declare type: 'object', properties, and boolean additionalProperties.
+ * Optional required sets and object keys are normalized once on seal; enum/prefixItems/arrays stay untouched.
+ */
+export function sealWireToolParameters(schema: JsonObject): ToolParameterContract | null {
+  if (!object(schema) || schema.type !== 'object' || !has(schema, 'properties') || !object(schema.properties) ||
+    !has(schema, 'additionalProperties') || typeof schema.additionalProperties !== 'boolean') {
+    return null;
+  }
+  try {
+    checkJsonLimits(schema, DECLARATION);
+    checkWireJson(schema, DECLARATION);
+    const compiled = finish(schema);
+    if (!compiled.ok) return null;
+    const normalized = compiled.contract.schema;
+    capturedContracts.set(normalized, { canonical: canonicalJson(normalized), contract: compiled.contract });
+    return compiled.contract;
+  } catch { return null; }
+}
 
 /** Only accept schemas from the Core's strict, immutable Snapshot capture. */
 export function compileCapturedToolParameters(schema: JsonObject, canonical: string, previous?: JsonValue): ToolParameterContract | null {

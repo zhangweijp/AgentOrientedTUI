@@ -6,9 +6,14 @@
 
 import { describe, it, expect, vi } from 'vitest';
 import { AgentDriverV2, type ContextDrivenSource } from '@aotui/agent-driver-v2';
-import { SystemPromptDrivenSource } from '../../src/adapters/system-prompt-source.js';
+import { DEFAULT_HOST_SYSTEM_PROMPT, SystemPromptDrivenSource } from '../../src/adapters/system-prompt-source.js';
 
 describe('SystemPromptDrivenSource', () => {
+    it('exports a clean default Host system prompt without retired TUI/IDE wording', () => {
+        expect(DEFAULT_HOST_SYSTEM_PROMPT.trim().length).toBeGreaterThan(0);
+        expect(DEFAULT_HOST_SYSTEM_PROMPT).not.toMatch(/TUI \(Text User Interface\) desktop|text-based commands|Use the AOTUI IDE|communicates with you through applications/i);
+    });
+
     describe('Constructor', () => {
         it('should create source with valid config', () => {
             const source = new SystemPromptDrivenSource({

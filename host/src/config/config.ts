@@ -23,8 +23,6 @@ export interface Info {
   skills?: {
     enabled?: boolean
     disabledSkills?: string[]
-    paths?: string[]
-    urls?: string[]
   }
   prompts?: {
     templates?: Array<{
@@ -55,12 +53,6 @@ export interface Info {
       enabledSkills: Record<string, string[]>
       enabledMCPs: string[]
       disabledMcpTools?: string[]
-      skin: {
-        working?: string
-        idle?: string
-        sleeping?: string
-        pause?: string
-      }
     }>
     activeAgentId?: string | null
   }
@@ -307,13 +299,29 @@ export namespace Config {
     return { ...global, im }
   }
 
-  export async function getGlobalIm(): Promise<{ im: ImConfig; issue?: string }> {
+  function hasExistingImChannels(rawIm: unknown): boolean {
+    if (!isConfigObject(rawIm) || !isConfigObject(rawIm.channels)) return false
+    return Object.keys(rawIm.channels).length > 0
+  }
+
+  export async function getGlobalIm(): Promise<{
+    im: ImConfig
+    issue?: string
+    configPath?: string
+    requiresManualMigration?: boolean
+  }> {
+    const filepath = getImConfigPath()
     let file: Info
     try {
-      file = await readConfigFile(getImConfigPath())
+      file = await readConfigFile(filepath)
     } catch (error) {
       console.error("[IM] Cannot read im.json:", error instanceof Error ? error.name : "read error")
-      return { im: { enabled: false }, issue: "~/.agentina/im.json could not be read. Reconfigure IM in Settings and save." }
+      return {
+        im: { enabled: false },
+        configPath: filepath,
+        requiresManualMigration: true,
+        issue: `Could not read ${filepath}. Fix the JSON syntax in place so existing IM accounts are not overwritten.`,
+      }
     }
 
     if (file && !Array.isArray(file) && typeof file === "object" && file.im === undefined) {
@@ -323,10 +331,48 @@ export namespace Config {
     const parsed = ImConfig.safeParse(file?.im)
     if (parsed.success) return { im: parsed.data }
 
-    const location = parsed.error.issues[0]?.path.map(String).join(".")
+    const requiresManualMigration = hasExistingImChannels(file?.im)
+    const firstIssue = parsed.error.issues[0]
+    const rawPath = firstIssue?.path.map(String) ?? []
+    const unrecognizedKeys = firstIssue && "keys" in firstIssue && Array.isArray(firstIssue.keys)
+      ? firstIssue.keys.map(String)
+      : []
+
+    if (rawPath.length === 1 && rawPath[0] === "channels" && unrecognizedKeys.includes("lark")) {
+      return {
+        im: { enabled: false },
+        configPath: filepath,
+        requiresManualMigration,
+        issue: `Invalid ${filepath} configuration at im.channels.lark: separate channels.lark is unsupported; migrate Lark accounts in place under im.channels.feishu with domain: "lark" (or remove im.channels.lark) in ${filepath} so existing Feishu accounts are preserved.`,
+      }
+    }
+
+    const location = rawPath.join(".")
+    if (rawPath[rawPath.length - 1] === "dmPolicy") {
+      let current: unknown = file?.im
+      for (const segment of rawPath) {
+        current = current && typeof current === "object" ? (current as Record<string, unknown>)[segment] : undefined
+      }
+      if (current === "pairing") {
+        return {
+          im: { enabled: false },
+          configPath: filepath,
+          requiresManualMigration,
+          issue: `Invalid ${filepath} configuration at im.${location}: dmPolicy "pairing" is unsupported; edit ${filepath} in place to change it to "allowlist" or "open" so existing IM accounts are preserved.`,
+        }
+      }
+    }
+
+    const detailedLocation = unrecognizedKeys.length > 0
+      ? [...rawPath, unrecognizedKeys[0]].join(".")
+      : location
     return {
       im: { enabled: false },
-      issue: `Invalid ~/.agentina/im.json configuration${location ? ` at im.${location}` : ""}. Reconfigure IM in Settings using enabled and save.`,
+      configPath: filepath,
+      requiresManualMigration,
+      issue: requiresManualMigration
+        ? `Invalid ${filepath} configuration${detailedLocation ? ` at im.${detailedLocation}` : ""}. Edit ${filepath} in place to fix it (or Reconfigure IM after migrating existing channel accounts).`
+        : `Invalid ${filepath} configuration${detailedLocation ? ` at im.${detailedLocation}` : ""}. Reconfigure IM in Settings using enabled and save.`,
     }
   }
 
@@ -336,10 +382,24 @@ export namespace Config {
     await fs.mkdir(path.dirname(filepath), { recursive: true })
 
     let schema: string | undefined
+    let existing: Info | undefined
     try {
-      schema = (await readConfigFile(filepath))?.$schema
+      existing = await readConfigFile(filepath)
+      schema = existing?.$schema
     } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error
+      if (error instanceof SyntaxError) {
+        throw Object.assign(
+          new Error(`Refusing to overwrite unreadable IM config at ${filepath}. Fix ${filepath} in place first so existing accounts are not lost.`),
+          { code: "IM_CONFIG_MIGRATION_REQUIRED", path: filepath },
+        )
+      }
+      throw error
+    }
+    if (existing?.im !== undefined && !ImConfig.safeParse(existing.im).success && hasExistingImChannels(existing.im)) {
+      throw Object.assign(
+        new Error(`Refusing to overwrite invalid IM config at ${filepath} while existing channel accounts remain on disk. Migrate ${filepath} in place first so existing Feishu/Lark accounts are preserved.`),
+        { code: "IM_CONFIG_MIGRATION_REQUIRED", path: filepath },
+      )
     }
     await fs.writeFile(filepath, JSON.stringify({ $schema: schema, im: valid }, null, 2), "utf8")
   }

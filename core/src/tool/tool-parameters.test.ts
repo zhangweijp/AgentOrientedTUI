@@ -146,10 +146,10 @@ describe('W07-B1 ordinary parameter contract', () => {
     invalid(compileToolParameters(schema({ a: { type: 'array' } })));
   });
 
-  it('P05 counts string code points against supported length bounds', () => {
+  it('P05 counts string code points against supported length bounds and rejects lone surrogates', () => {
     const single = compile({ s: { type: 'string', minLength: 1, maxLength: 1 } });
-    for (const s of ['a', '😀', '\ud800']) expect(single.validateResolvedInput({ s }).ok).toBe(true);
-    for (const s of ['', 'ab', 'e\u0301']) expect(single.validateResolvedInput({ s }).ok).toBe(false);
+    for (const s of ['a', '😀']) expect(single.validateResolvedInput({ s }).ok).toBe(true);
+    for (const s of ['', 'ab', 'e\u0301', '\ud800', '\udc00']) expect(single.validateResolvedInput({ s }).ok).toBe(false);
     const c = compile({ s: { type: 'string', minLength: 1, maxLength: 3 } });
     expect(c.validateResolvedInput({ s: 'cat' }).ok).toBe(true);
     expect(c.validateResolvedInput({ s: '😀' }).ok).toBe(true);
@@ -159,6 +159,12 @@ describe('W07-B1 ordinary parameter contract', () => {
     expect(e.validateResolvedInput({ e: 'abc' }).ok).toBe(true);
     expect(e.validateResolvedInput({ e: 'xbc' }).ok).toBe(true);
     expect(e.validateResolvedInput({ e: 'other' }).ok).toBe(false);
+    const nums = compile({ n: { type: 'number' }, i: { type: 'integer' } });
+    expect(nums.validateResolvedInput({ n: 9007199254740991, i: -9007199254740991 })).toMatchObject({ ok: true });
+    expect(nums.validateResolvedInput({ n: 1.0000000000000001, i: 1e-400 })).toMatchObject({ ok: true, value: { n: 1, i: 0 } });
+    expect(nums.validateResolvedInput({ n: 9007199254740992 }).ok).toBe(false);
+    expect(nums.validateResolvedInput({ i: 9007199254740992 }).ok).toBe(false);
+    expect(nums.validateResolvedInput({ i: 1.5 }).ok).toBe(false);
   });
 
   it.each([
@@ -466,4 +472,51 @@ describe('Shared JSON Schema 2020-12 contract vectors', () => {
       }
     },
   );
+
+  it('normalizes -0 inside frozen inputs without mutating originals while preserving reuse for normalized frozen objects and capacity limits', () => {
+    const compiled = contract(compileToolParameters({
+      type: 'object',
+      properties: {
+        reading: { type: 'number' },
+        nested: {
+          type: 'object',
+          properties: { items: { type: 'array', items: { type: 'number' } } },
+          required: ['items'],
+          additionalProperties: false,
+        },
+      },
+      required: ['reading'],
+      additionalProperties: false,
+    }));
+
+    const frozenNeg = Object.freeze({ reading: -0 });
+    const checkedNeg = compiled.validateResolvedInput(frozenNeg);
+    expect(checkedNeg.ok).toBe(true);
+    if (!checkedNeg.ok) throw Error('Expected frozen -0 input to validate');
+    expect(checkedNeg.value).not.toBe(frozenNeg);
+    expect(Object.is(checkedNeg.value.reading, 0)).toBe(true);
+    expect(Object.isFrozen(checkedNeg.value)).toBe(true);
+    expect(Object.is(frozenNeg.reading, -0)).toBe(true);
+
+    // Normalized frozen object is reused without copying
+    const reused = compiled.validateResolvedInput(checkedNeg.value);
+    expect(reused.ok).toBe(true);
+    if (!reused.ok) throw Error('Expected normalized frozen input to validate');
+    expect(reused.value).toBe(checkedNeg.value);
+
+    // Nested frozen -0 is also normalized without mutating the original
+    const frozenNested = Object.freeze({ reading: 1, nested: Object.freeze({ items: Object.freeze([-0, 2]) }) });
+    const checkedNested = compiled.validateResolvedInput(frozenNested);
+    expect(checkedNested.ok).toBe(true);
+    if (!checkedNested.ok) throw Error('Expected nested frozen -0 input to validate');
+    const nestedItems = (checkedNested.value.nested as { items: readonly number[] }).items;
+    expect(Object.is(nestedItems[0], 0)).toBe(true);
+    expect(Object.is(frozenNested.nested.items[0], -0)).toBe(true);
+
+    // Over-budget frozen input with -0 still fails with PARAMETER_INPUT_CAPACITY
+    let deep: unknown = Object.freeze({ reading: -0 });
+    for (let i = 0; i < 170; i++) deep = Object.freeze({ wrap: deep });
+    const overDepth = compiled.validateResolvedInput(deep);
+    expect(overDepth).toMatchObject({ ok: false, code: 'PARAMETER_INPUT_CAPACITY' });
+  });
 });

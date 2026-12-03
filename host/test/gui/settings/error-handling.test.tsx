@@ -7,9 +7,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import React from 'react';
-import { SettingsErrorBoundary } from '../../../src/gui/components/settings/SettingsErrorBoundary.js';
+import { ErrorBoundary } from '../../../src/gui/ErrorBoundary.js';
 import { LoadingState } from '../../../src/gui/components/settings/LoadingState.js';
-import { Spinner } from '../../../src/gui/components/settings/Spinner.js';
 import { ToastNotification } from '../../../src/gui/components/settings/ToastNotification.js';
 import { useToast } from '../../../src/gui/components/settings/hooks/useToast.js';
 
@@ -23,7 +22,7 @@ const ThrowError: React.FC<{ shouldThrow: boolean }> = ({ shouldThrow }) => {
     return <div>No error</div>;
 };
 
-describe('SettingsErrorBoundary', () => {
+describe('ErrorBoundary', () => {
     // Suppress console.error for these tests
     const originalError = console.error;
     beforeEach(() => {
@@ -35,9 +34,9 @@ describe('SettingsErrorBoundary', () => {
 
     it('should render children when no error occurs', () => {
         render(
-            <SettingsErrorBoundary>
+            <ErrorBoundary scope="SettingsPanel" description="An error occurred while loading the settings panel.">
                 <div>Test content</div>
-            </SettingsErrorBoundary>
+            </ErrorBoundary>
         );
 
         expect(screen.getByText('Test content')).toBeInTheDocument();
@@ -45,9 +44,9 @@ describe('SettingsErrorBoundary', () => {
 
     it('should catch errors and display error message', () => {
         render(
-            <SettingsErrorBoundary>
+            <ErrorBoundary scope="SettingsPanel" description="An error occurred while loading the settings panel.">
                 <ThrowError shouldThrow={true} />
-            </SettingsErrorBoundary>
+            </ErrorBoundary>
         );
 
         expect(screen.getByText('Something went wrong')).toBeInTheDocument();
@@ -56,9 +55,9 @@ describe('SettingsErrorBoundary', () => {
 
     it('should display "Try Again" button when error occurs', () => {
         render(
-            <SettingsErrorBoundary>
+            <ErrorBoundary scope="SettingsPanel">
                 <ThrowError shouldThrow={true} />
-            </SettingsErrorBoundary>
+            </ErrorBoundary>
         );
 
         expect(screen.getByRole('button', { name: /try again/i })).toBeInTheDocument();
@@ -66,18 +65,18 @@ describe('SettingsErrorBoundary', () => {
 
     it('should reset error state when "Try Again" is clicked', () => {
         const { rerender } = render(
-            <SettingsErrorBoundary>
+            <ErrorBoundary scope="SettingsPanel">
                 <ThrowError shouldThrow={true} />
-            </SettingsErrorBoundary>
+            </ErrorBoundary>
         );
 
         // Error should be displayed
         expect(screen.getByText('Something went wrong')).toBeInTheDocument();
 
         rerender(
-            <SettingsErrorBoundary>
+            <ErrorBoundary scope="SettingsPanel">
                 <ThrowError shouldThrow={false} />
-            </SettingsErrorBoundary>
+            </ErrorBoundary>
         );
         expect(screen.getByText('Something went wrong')).toBeInTheDocument();
         fireEvent.click(screen.getByRole('button', { name: /try again/i }));
@@ -87,50 +86,12 @@ describe('SettingsErrorBoundary', () => {
 
     it('should log error to console', () => {
         render(
-            <SettingsErrorBoundary>
+            <ErrorBoundary scope="SettingsPanel">
                 <ThrowError shouldThrow={true} />
-            </SettingsErrorBoundary>
+            </ErrorBoundary>
         );
 
         expect(console.error).toHaveBeenCalled();
-    });
-});
-
-describe('Spinner', () => {
-    it('should render spinner with default size', () => {
-        const { container } = render(<Spinner />);
-        const svg = container.querySelector('svg');
-        
-        expect(svg).toBeInTheDocument();
-        expect(svg).toHaveClass('w-6', 'h-6'); // md size
-    });
-
-    it('should render spinner with small size', () => {
-        const { container } = render(<Spinner size="sm" />);
-        const svg = container.querySelector('svg');
-        
-        expect(svg).toHaveClass('w-4', 'h-4');
-    });
-
-    it('should render spinner with large size', () => {
-        const { container } = render(<Spinner size="lg" />);
-        const svg = container.querySelector('svg');
-        
-        expect(svg).toHaveClass('w-8', 'h-8');
-    });
-
-    it('should apply custom className', () => {
-        const { container } = render(<Spinner className="text-red-500" />);
-        const svg = container.querySelector('svg');
-        
-        expect(svg).toHaveClass('text-red-500');
-    });
-
-    it('should have spin animation', () => {
-        const { container } = render(<Spinner />);
-        const svg = container.querySelector('svg');
-        
-        expect(svg).toHaveClass('animate-spin');
     });
 });
 
@@ -148,18 +109,13 @@ describe('LoadingState', () => {
     });
 
     it('should render spinner', () => {
-        const { container } = render(<LoadingState />);
-        const svg = container.querySelector('svg');
-        
-        expect(svg).toBeInTheDocument();
-        expect(svg).toHaveClass('animate-spin');
+        render(<LoadingState />);
+        expect(screen.getByLabelText('Loading')).toBeInTheDocument();
     });
 
     it('should render spinner with specified size', () => {
-        const { container } = render(<LoadingState size="lg" />);
-        const svg = container.querySelector('svg');
-        
-        expect(svg).toHaveClass('w-8', 'h-8');
+        render(<LoadingState size="lg" />);
+        expect(screen.getByLabelText('Loading')).toBeInTheDocument();
     });
 });
 

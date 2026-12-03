@@ -1,20 +1,22 @@
 #!/usr/bin/env node
 import type { AppID, AppLaunchConfig, CloseReport, Invocation, Issue, ReceiptAccess,
     RegisterAppOptions, RunningApp, Turn, TurnSelection, UpdateSignal, ViewGrant } from './index.js';
-import type { BoundPresentation, DesktopCapability, PresentationAdoption, ViewPresentation, WindowState } from './adapters/index.js';
+import type { BoundPresentation, DesktopCapability, PresentationAdoption, ToolEntrance, ViewPresentation, WindowState } from './adapters/index.js';
 
 // Keep protocol frames on stdout while the App and Runtime can log to stderr.
 const protocolWrite = process.stdout.write.bind(process.stdout);
 process.stdout.write = process.stderr.write.bind(process.stderr);
 const { createRuntime } = await import('./index.js');
-const { adoptPresentation, projectDesktop, DESKTOP_TOOL_NAMES, captureSystemInput, inspectRefSchema } = await import('./adapters/index.js');
+const { adoptPresentation, projectDesktop, DESKTOP_TOOL_NAMES } = await import('./adapters/index.js');
 const { readRuntimeProtocolIssue } = await import('./adapters/initialization-error.js');
-const { desktopTurnScope } = await import('./engine/core/desktop.js');
+const { parseStrictJsonLine } = await import('./adapters/strict-jsonl.js');
+const { WORKER_MESSAGE_LIMITS } = await import('./adapters/worker-message-capture.js');
+const { sanitizeDiagnosticText } = await import('@aotui/core');
 
 const runtime = createRuntime();
 const desktop = await runtime.createDesktop();
 const protocol = 'aotui-stdio';
-const majorVersion = 6;
+const majorVersion = 7;
 const maxRequestBytes = 1024 * 1024;
 const outputEvents = 'output-events';
 const commandApps = 'command-apps';
@@ -48,9 +50,9 @@ function record(value: unknown, label: string): RecordValue {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) error('INVALID_REQUEST', `Provide ${label} as a JSON object.`);
     return value as RecordValue;
 }
-function only(params: RecordValue, fields: readonly string[]) {
+function only(params: RecordValue, fields: readonly string[], code = 'INVALID_REQUEST', path = '$') {
     const unknown = Object.keys(params).find(key => !fields.includes(key));
-    if (unknown !== undefined) error('INVALID_REQUEST', 'Unexpected request field.', '$.' + unknown);
+    if (unknown !== undefined) error(code, 'Unexpected request field.', path + '.' + unknown);
 }
 function text(params: RecordValue, key: string): string {
     const value = params[key];
@@ -103,18 +105,17 @@ const own = (value: unknown, key: string): unknown => {
     const field = Object.getOwnPropertyDescriptor(value, key);
     return field && 'value' in field ? field.value : undefined;
 };
-const clip = (value: string, limit: number): string => {
-    if (value.length <= limit) return value;
-    const end = value.charCodeAt(limit - 1);
-    return value.slice(0, end >= 0xd800 && end <= 0xdbff ? limit - 1 : limit);
-};
+const clip = (value: string, limit: number): string => sanitizeDiagnosticText(value, limit);
 function issueFrom(cause: unknown): Issue {
     const verified = readRuntimeProtocolIssue(cause);
-    if (verified) return { ...verified, code: verified.code === 'APP_AUTHORING_PROTOCOL_UNSUPPORTED' ? 'PROTOCOL_UNSUPPORTED' : verified.code };
+    if (verified) return verified;
     const code = own(cause, 'code'), message = own(cause, 'message');
     const path = own(cause, 'path') ?? own(own(cause, 'context'), 'path');
-    if (typeof code === 'string' && code.length <= 128 && typeof message === 'string')
-        return { code, message: clip(message, 2048), ...(typeof path === 'string' && path.length <= 512 ? { path } : {}) };
+    if (typeof code === 'string' && code.length <= 128 && typeof message === 'string') {
+        const safeCode = clip(code, 128);
+        return { code: safeCode || 'REQUEST_FAILED', message: clip(message, 2048),
+            ...(typeof path === 'string' && path.length <= 512 ? { path: clip(path, 512) } : {}) };
+    }
     return { code: 'REQUEST_FAILED', message: 'The Runtime could not complete this request.' };
 }
 
@@ -255,7 +256,7 @@ function observe(params: RecordValue) {
 }
 
 function present(params: RecordValue) {
-    only(params, ['turnId', 'apps', 'catalog', 'capabilities', 'compact', 'excludedTools']);
+    only(params, ['turnId', 'apps', 'catalog', 'capabilities', 'entrances', 'compact', 'excludedTools']);
     const id = text(params, 'turnId');
     const candidate = preparing;
     if (candidate?.id !== id) return { status: 'rejected', issue: inactiveTurn };
@@ -264,9 +265,9 @@ function present(params: RecordValue) {
         if (!Object.hasOwn(DESKTOP_TOOL_NAMES, key)) error('INVALID_REQUEST', 'Unknown Desktop capability.');
         return key as DesktopCapability;
     });
-    const selected = params.apps.map((value: unknown) => {
+    const selected = params.apps.map((value: unknown, index) => {
         const item = record(value, 'an App layout');
-        only(item, ['appId', 'instanceId', 'views', 'nativeViews', 'ptcViews']);
+        only(item, ['appId', 'instanceId', 'views', 'viewGrants'], 'TURN_SELECTION_INVALID', `$.apps[${index}]`);
         const appId = text(item, 'appId') as AppID, instanceId = text(item, 'instanceId');
         const layout = new Map<string, ViewPresentation>();
         if (!Array.isArray(item.views)) error('INVALID_REQUEST', 'Provide a views layout array.');
@@ -294,8 +295,7 @@ function present(params: RecordValue) {
                 default: error('INVALID_REQUEST', 'Choose body, hint, collapsed or omitted.');
             }
         }
-        return { appId, instanceId, layout, nativeViews: item.nativeViews as readonly ViewGrant[] | undefined,
-            ptcViews: item.ptcViews as readonly ViewGrant[] | undefined };
+        return { appId, instanceId, layout, viewGrants: item.viewGrants as readonly ViewGrant[] | undefined };
     });
     const installed = new Map(desktop.listApps().map(app => [app.installationId, app]));
     if (!Array.isArray(params.catalog)) error('INVALID_REQUEST', 'Provide catalog as an array.');
@@ -308,6 +308,7 @@ function present(params: RecordValue) {
         return { app, expanded: collapsed === undefined ? undefined : !collapsed, note: optionalText(item, 'note') };
     });
     const result = projectDesktop({ turn: candidate.turn, apps: selected, catalog, capabilities: caps,
+        entrances: params.entrances as readonly ToolEntrance[] | undefined,
         compact: optionalBoolean(params, 'compact') === true,
         excludedTools: params.excludedTools as Parameters<typeof projectDesktop>[0]['excludedTools'] });
     if (result.status === 'rejected') return { status: 'rejected', issues: result.issues, systemIssues: result.systemIssues };
@@ -385,7 +386,7 @@ async function dispatch(method: string, params: RecordValue): Promise<unknown> {
         case 'beginTurn': {
             only(params, []);
             const turn = desktop.beginTurn();
-            const id = desktopTurnScope(desktop, turn)!;
+            const id = desktop.getTurnScope(turn)!;
             preparing = { id, turn };
             return { turnId: id };
         }
@@ -418,11 +419,12 @@ async function dispatch(method: string, params: RecordValue): Promise<unknown> {
                 { status: 'rejected', issue: inactiveTurn };
         }
         case 'inspectRef': {
-            const { turnId: _turnId, ...input } = params;
-            const checked = captureSystemInput({ inputSchema: inspectRefSchema }, input);
-            if (checked.status === 'rejected') error(checked.issue.code, checked.issue.message, checked.issue.path);
-            const current = currentTurn(params);
-            return current ? current.inspectRef(checked.value.address as string, checked.value.mode as 'schema' | 'value') :
+            only(params, ['turnId', 'address', 'mode']);
+            const turnId = text(params, 'turnId');
+            if (typeof params.address !== 'string') error('INVALID_REQUEST', 'Provide address as a string.', '$.address');
+            if (typeof params.mode !== 'string') error('INVALID_REQUEST', 'Provide mode as a string.', '$.mode');
+            const current = active?.id === turnId && active.turn.isCurrent ? active.turn : undefined;
+            return current ? current.inspectRef(params.address, params.mode as 'schema' | 'value') :
                 { status: 'rejected', issue: inactiveTurn };
         }
         case 'readReceipt': return readReceipt(params);
@@ -485,22 +487,33 @@ function sendFrame(frame: unknown): Promise<void> {
     return lastWrite;
 }
 
-const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const stdioJsonlLimits = { ...WORKER_MESSAGE_LIMITS, maxLineBytes: maxRequestBytes };
 async function respond(line: Buffer) {
     let id: RequestId | null = null;
     let method: string | undefined;
     let nativeName: unknown;
     let payload: { result: unknown } | { error: Issue };
     try {
-        let parsed: unknown;
-        try { parsed = JSON.parse(decoder.decode(line)); } catch { error('INVALID_JSON', 'Supply one UTF-8 JSON request per line.'); }
-        const request = record(parsed, 'request');
+        const scanned = parseStrictJsonLine(line, stdioJsonlLimits, { stdioMode: true });
+        if (!scanned.ok) {
+            if (scanned.id !== null) {
+                if (requests.has(scanned.id)) {
+                    error('REQUEST_ID_IN_USE', 'Provide a different id for each in-flight request.');
+                }
+                id = scanned.id;
+                requests.add(id);
+            }
+            error(scanned.code, scanned.message);
+        }
+        const request = record(scanned.value, 'request');
+        if (scanned.id !== null) {
+            if (requests.has(scanned.id)) error('REQUEST_ID_IN_USE', 'Provide a different id for each in-flight request.');
+            id = scanned.id;
+            requests.add(id);
+        } else {
+            error('INVALID_REQUEST', 'Provide a string or exact safe integer request id.');
+        }
         only(request, ['id', 'method', 'params']);
-        if (typeof request.id !== 'string' && !Number.isSafeInteger(request.id)) error('INVALID_REQUEST', 'Provide a string or integer request id.');
-        const requestId = request.id as RequestId;
-        if (requests.has(requestId)) error('REQUEST_ID_IN_USE', 'Provide a different id for each in-flight request.');
-        id = requestId;
-        requests.add(id);
         method = text(request, 'method');
         if (method === 'invokeNative') nativeName = own(request.params, 'name');
         payload = { result: await dispatch(method, request.params === undefined ? {} : record(request.params, 'params')) };
@@ -535,7 +548,7 @@ function readInput(chunk: Buffer) {
             if (bytes > maxRequestBytes) {
                 oversized = true;
                 parts = [];
-                track(sendFrame({ id: null, error: { code: 'INVALID_REQUEST', message: 'A request may use at most 1 MiB of JSON.' } }));
+                track(sendFrame({ id: null, error: { code: 'REQUEST_CAPACITY', message: 'A request may use at most 1 MiB of JSON.' } }));
             } else if (last > start) parts.push(chunk.subarray(start, last));
         }
         if (newline >= 0) deliver();

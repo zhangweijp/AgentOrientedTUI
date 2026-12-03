@@ -14,7 +14,7 @@ it('selects same-name lists and elements by View through SDK, Worker and Source,
     try {
         const desktop = await runtime.createDesktop();
         desktop.registerApp({ installationId: 'refviews', name: 'refviews',
-            modulePath: new URL('../../sdk/test/fixtures/view-qualified-ref-app.mjs', import.meta.url).href,
+            modulePath: new URL('../../sdk/tests/fixtures/view-qualified-ref-app.mjs', import.meta.url).href,
             config: { AOTUI_DATA_DIR: data } });
         const running = await desktop.openApp('refviews');
         const first = await running.preview();

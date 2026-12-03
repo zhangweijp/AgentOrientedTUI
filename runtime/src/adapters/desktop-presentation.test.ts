@@ -44,8 +44,10 @@ function bindApp(initial: FixtureApp) {
     let epoch = 0;
     const policy = vi.fn(() => ({
         refs: source.refs.map(({ viewId, refId, consumers }) => ({ viewId, refId, ...(consumers ? { consumers } : {}) })),
-        views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds.map(id =>
-            toolId(source.appId, source.tools.find(tool => tool.id === id)!.name)) })),
+        views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds.map(id => {
+            const tool = source.tools.find(entry => entry.id === id)!;
+            return JSON.stringify([source.appId, tool.viewType, tool.name]);
+        }) })),
         closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
     }));
     const interaction = createAppInteraction(core.store, {
@@ -64,14 +66,16 @@ function bindApp(initial: FixtureApp) {
         const tools = source.tools.map(tool => {
             const compiled = compileToolParameters(tool.inputSchema);
             if (!compiled.ok) throw new Error(JSON.stringify(compiled.issue));
-            return { ...tool, id: toolId(source.appId, tool.name), inputSchema: compiled.contract.schema };
+            return { ...tool, id: JSON.stringify([source.appId, tool.viewType, tool.name]), inputSchema: compiled.contract.schema };
         });
         const ids = new Map(source.tools.map((tool, index) => [tool.id, tools[index]!.id]));
         const views = source.views.map(view => ({ ...view, toolIds: view.toolIds.map(id => ids.get(id)!) }));
         const types = [...new Set(views.map(view => view.type))].map((name): MinimalViewType => {
             const view = views.find(page => page.type === name)!;
+            const single = tools.some(tool => tool.viewType === name && tool.multiplicity === 'single');
             return view.static ? { name, id: view.id, staticText: view.body } : {
-                name, multiplicity: 'multiple', contextual: context !== undefined, hasClose: true,
+                name, ...(single ? { multiplicity: 'single' as const, id: view.id } : { multiplicity: 'multiple' as const }),
+                contextual: context !== undefined, hasClose: true,
                 tools: tools.filter(tool => tool.viewType === name).map(({ name: toolName, description, inputSchema }) => ({
                     name: toolName, description, inputSchema,
                 })),
@@ -86,7 +90,7 @@ function bindApp(initial: FixtureApp) {
                 value: payload,
             }];
         }));
-        const result = core.committer.accept({ ...identity, schemaVersion: 11, sourceEpoch: ++epoch, capturedAt: epoch,
+        const result = core.committer.accept({ ...identity, schemaVersion: 11, sourceEpoch: ++epoch,
             views, refs, tools: Object.fromEntries(tools.map(tool => [tool.id, tool])),
             ...(context === undefined ? {} : { viewContexts: Object.fromEntries(views.filter(view => !view.static).map(view => [view.id, context])) }),
         } satisfies PreparedAppSnapshotDraft, epoch === 1 ? types : undefined);
@@ -129,47 +133,79 @@ type Plan = ReturnType<typeof projectDesktop>;
 function nativeInvocation(plan: Plan, name: string, input: unknown, invocationId: string) {
     const route = plan.tools.find(tool => tool.name === name)?.route;
     const views = plan.adoption.apps.find(app => app.appId === route?.appId)?.views ?? [];
-    return routeBusinessInvocation(route && { ...route, views: new Set(views.filter(view => view.nativeToolIds.includes(route.toolId))
+    return routeBusinessInvocation(route && { ...route, views: new Set(views.filter(view => view.toolIds.includes(route.toolId))
         .map(view => view.viewId)) }, input, invocationId, { kind: 'native' });
 }
 
 const selectionFor = (plan: Plan) => ({ turn: plan.turn, apps: plan.adoption.apps.map(app => ({ ...app,
-    views: app.views.map(view => ({ viewId: view.viewId, toolIds: [...new Set([...view.nativeToolIds, ...view.ptcToolIds])] })),
+    views: app.views.map(view => ({ viewId: view.viewId, toolIds: [...view.toolIds] })),
 })) });
 
-it('retains the delivered receivers for each entrance when two candidates grant the same Core union', async () => {
+it('shares one per-page grant across enabled entrances and rejects additional selection fields', async () => {
     const { app, snapshot } = appFixture('notes');
     await usingProjection({ apps: [{ snapshot }], catalog: [{ app }], capabilities: [] }, input => {
-        const candidate = (native: string, ptc: string) => projectDesktop({ ...input, apps: [{ ...input.apps[0]!,
-            nativeViews: [{ viewId: native, toolIds: [toolId('notes')] }],
-            ptcViews: [{ viewId: ptc, toolIds: [toolId('notes')] }],
-        }] });
-        const a = candidate('a_1', 'b_2'), b = candidate('b_2', 'a_1');
-        expect(a.adoption.apps[0]?.views).toEqual([
-            { viewId: 'a_1', nativeToolIds: [toolId('notes')], ptcToolIds: [] },
-            { viewId: 'b_2', nativeToolIds: [], ptcToolIds: [toolId('notes')] },
+        const plan = projectDesktop({
+            ...input,
+            entrances: ['native', 'ptc'],
+            apps: [{ ...input.apps[0]!, viewGrants: [{ viewId: 'b_2', toolIds: [toolId('notes')] }] }],
+        });
+        expect(plan.adoption.entrances).toEqual(['native', 'ptc']);
+        expect(plan.adoption.apps[0]?.views).toEqual([
+            { viewId: 'a_1', toolIds: [] },
+            { viewId: 'b_2', toolIds: [toolId('notes')] },
         ]);
-        expect(b.adoption.apps[0]?.views).toEqual([
-            { viewId: 'a_1', nativeToolIds: [], ptcToolIds: [toolId('notes')] },
-            { viewId: 'b_2', nativeToolIds: [toolId('notes')], ptcToolIds: [] },
-        ]);
-        expect(a.tools[0]?.description).toContain('a_1');
-        expect(a.ptcTools[0]?.description).toContain('b_2');
-        expect(a.views.every(view => view.content.includes('tools="write"'))).toBe(true);
+        expect(plan.tools[0]?.description).toBe(plan.ptcTools[0]?.description);
+        expect(plan.tools[0]?.description).not.toContain('Receiving view_id');
+        expect(plan.views[0]?.content).toContain('tools=""');
+        expect(plan.views[1]?.content).toContain('tools="write"');
+
+        expect(() => projectDesktop({ ...input, apps: [{ ...input.apps[0]!, unexpected: true } as never] }))
+            .toThrow(expect.objectContaining({ code: 'TURN_SELECTION_INVALID', path: '$.apps[0].unexpected' }));
+        expect(() => projectDesktop({ ...input, entrances: ['native', 'native'] as never }))
+            .toThrow(expect.objectContaining({ code: 'TURN_SELECTION_INVALID' }));
+        expect(() => projectDesktop({ ...input, entrances: [], apps: [{ ...input.apps[0]!, viewGrants: [{ viewId: 'b_2', toolIds: [toolId('notes')] }] }] }))
+            .toThrow(expect.objectContaining({ code: 'TURN_SELECTION_INVALID' }));
     });
 });
 
-it('reports a Native provider exclusion without removing the PTC receiver or its original schema', async () => {
+it('withdraws a rejected business tool from both entrances in dual-entrance mode, while pure PTC retains its original schema', async () => {
     const { app, snapshot } = appFixture('notes');
     await usingProjection({ apps: [{ snapshot }], catalog: [{ app }], capabilities: [] }, input => {
-        const plan = projectDesktop({ ...input,
-            apps: [{ ...input.apps[0]!, ptcViews: [{ viewId: 'b_2', toolIds: [toolId('notes')] }] }],
+        const dualExcluded = projectDesktop({ ...input,
+            entrances: ['native', 'ptc'],
+            apps: [{ ...input.apps[0]!, viewGrants: [{ viewId: 'b_2', toolIds: [toolId('notes')] }] }],
             excludedTools: [{ name: 'notes-File-write' }],
         });
-        expect(plan.tools.some(tool => tool.name === 'notes-File-write')).toBe(false);
-        expect(plan.ptcTools[0]?.businessSchema).toEqual(snapshot.tools[0]?.inputSchema);
-        expect(plan.views[0]?.content).toContain('tools=""');
-        expect(plan.views[1]?.content).toContain('tools="write"');
+        expect(dualExcluded.tools.some(tool => tool.name === 'notes-File-write')).toBe(false);
+        expect(dualExcluded.ptcTools).toEqual([]);
+        expect(dualExcluded.views.every(view => view.content.includes('tools=""'))).toBe(true);
+        expect(dualExcluded.adoption.apps[0]?.views).toEqual([
+            { viewId: 'a_1', toolIds: [] },
+            { viewId: 'b_2', toolIds: [] },
+        ]);
+        expect(dualExcluded.issues).toEqual([expect.objectContaining({
+            issue: expect.objectContaining({ code: 'MODEL_TOOL_EXCLUDED', toolId: toolId('notes') }),
+        })]);
+
+        const dualChecked = projectDesktop({ ...input,
+            entrances: ['native', 'ptc'],
+            checkTool: name => name === 'notes-File-write' ? { code: 'PROVIDER_TOOL_SCHEMA_UNSUPPORTED', message: 'provider rejected' } : undefined,
+        });
+        expect(dualChecked.tools.some(tool => tool.route)).toBe(false);
+        expect(dualChecked.ptcTools).toEqual([]);
+        expect(dualChecked.views.every(view => view.content.includes('tools=""'))).toBe(true);
+
+        const purePtc = projectDesktop({ ...input,
+            entrances: ['ptc'],
+            apps: [{ ...input.apps[0]!, viewGrants: [{ viewId: 'b_2', toolIds: [toolId('notes')] }] }],
+            checkTool: name => name === 'notes-File-write' ? { code: 'PROVIDER_TOOL_SCHEMA_UNSUPPORTED', message: 'native only' } : undefined,
+        });
+        expect(purePtc.tools.some(tool => tool.route)).toBe(false);
+        expect(purePtc.ptcTools[0]?.businessSchema).toEqual(snapshot.tools[0]?.inputSchema);
+        expect(purePtc.views[0]?.content).toContain('tools=""');
+        expect(purePtc.views[1]?.content).toContain('tools="write"');
+        expect(purePtc.adoption.entrances).toEqual(['ptc']);
+
         expect(() => projectDesktop({ ...input, excludedTools: [{ name: 'unknown' }] }))
             .toThrow(expect.objectContaining({ code: 'TURN_SELECTION_INVALID' }));
     });
@@ -206,7 +242,7 @@ describe('shared Desktop projection', () => {
             expect(restored.instruction).toContain('[First contact](people[0])');
             expect(restored.instruction).not.toContain('Available references');
             expect(restored.adoption.apps).toEqual([{
-                ...identityOf(snapshot), views: [{ viewId: 'a_1', nativeToolIds: [toolId('notes')], ptcToolIds: [] }],
+                ...identityOf(snapshot), views: [{ viewId: 'a_1', toolIds: [toolId('notes')] }],
                 refs: [{ viewId: 'a_1', refId: 'number', consumers: original[0]?.refs[0]?.consumers }],
                 closeViewIds: ['a_1', 'b_2'],
             }]);
@@ -319,7 +355,7 @@ it('does not offer a Tool when only a folded page of that type enabled it in the
         catalog: [{ app }], capabilities: ['closeView'],
     });
     expect(projection.tools.filter(tool => tool.route)).toEqual([]);
-    expect(projection.adoption.apps[0]).toMatchObject({ views: [{ viewId: 'a_1', nativeToolIds: [], ptcToolIds: [] }], closeViewIds: ['a_1', 'b_2'] });
+    expect(projection.adoption.apps[0]).toMatchObject({ views: [{ viewId: 'a_1', toolIds: [] }], closeViewIds: ['a_1', 'b_2'] });
 });
 
 it('separates native routing from a captured JSON business object', async () => {
@@ -360,7 +396,7 @@ it('preserves both Apps and filters the incompatible original Tool route', async
         code: 'MODEL_TOOL_SCHEMA_UNSUPPORTED', toolId: invalidTool.id, path: '$.properties.choice.anyOf',
         message: expect.stringContaining('bad-File-bad'),
     } }]);
-    expect(projection.adoption.apps.map(({ appId, views }) => [appId, views.map(view => view.nativeToolIds)])).toEqual([
+    expect(projection.adoption.apps.map(({ appId, views }) => [appId, views.map(view => view.toolIds)])).toEqual([
         ['bad', [[toolId('bad')], [toolId('bad')]]], ['good', [[toolId('good')], [toolId('good')]]],
     ]);
     expect(projection.views.map(value => value.appId)).toEqual(['bad', 'bad', 'good', 'good']);
@@ -415,7 +451,7 @@ it('keeps final original close grants in routes, directory and close-only adopti
     expect(broken.views).toHaveLength(2);
     expect(broken.refs).toHaveLength(1);
     expect(broken.adoption.systemRoutes).toContainEqual({ name: 'system-close_view' });
-    expect(broken.adoption.apps[0]).toMatchObject({ views: ['a_1', 'b_2'].map(viewId => ({ viewId, nativeToolIds: [], ptcToolIds: [] })),
+    expect(broken.adoption.apps[0]).toMatchObject({ views: ['a_1', 'b_2'].map(viewId => ({ viewId, toolIds: [] })),
         closeViewIds: ['a_1', 'b_2'] });
 });
 
@@ -515,6 +551,43 @@ it('leaves authored links in place without generating a Ref directory or changin
     }]);
 });
 
+it('rejects invalid layouts and adopts a corrected layout on the same Preparing Turn', async () => {
+    const { snapshot, app } = appFixture('notes');
+    await usingProjection({ apps: [{ snapshot }], catalog: [{ app }], capabilities: [] }, input => {
+        const opening = snapshot.views[0]!.viewInstanceId;
+        const readHint = vi.fn(() => 'Unexpected');
+        const invalidLayouts = [
+            ['plain object', { [opening]: { kind: 'collapsed' } }],
+            ['string', 'bad'],
+            ['null', null],
+            ['object with Map prototype', Object.create(Map.prototype)],
+            ['null entry', new Map([[opening, null]])],
+            ['unknown kind', new Map([[opening, { kind: 'bogus' }]])],
+            ['non-string hint', new Map([[opening, { kind: 'hint', text: 1 }]])],
+            ['non-string note', new Map([[opening, { kind: 'collapsed', note: null }]])],
+            ['unexpected field', new Map([[opening, { kind: 'body', text: 'Unexpected' }]])],
+            ['accessor field', new Map([[opening, { kind: 'hint', get text() { return readHint(); } }]])],
+        ] as const;
+        for (const [label, layout] of invalidLayouts) {
+            expect(() => projectDesktop({ ...input, apps: [{ ...input.apps[0]!, layout: layout as never }] }), label)
+                .toThrow(expect.objectContaining({ code: 'TURN_SELECTION_INVALID', path: '$.apps[0].layout' }));
+        }
+        expect(readHint).not.toHaveBeenCalled();
+
+        const folded: ViewPresentation = { kind: 'collapsed', note: 'Keep this' };
+        const plan = projectDesktop({
+            ...input,
+            apps: [{ ...input.apps[0]!, layout: new Map([[opening, folded]]) }],
+            checkTool: () => { folded.note = 'Changed during tool check'; return undefined; },
+        });
+        expect(plan.views).toMatchObject([
+            { kind: 'collapsed', content: expect.stringContaining('Keep this') }, { kind: 'body' },
+        ]);
+        expect(plan.adoption.apps[0]?.views).toEqual([{ viewId: 'b_2', toolIds: [toolId('notes')] }]);
+        expect(input.turn.adopt(selectionFor(plan))).toMatchObject({ status: 'adopted' });
+    });
+});
+
 it('rejects non-originating layouts and presentations from an unavailable Preparing handle', async () => {
     const { snapshot, app } = appFixture('notes');
     await usingProjection({ apps: [{ snapshot }], catalog: [{ app }], capabilities: [] }, input => {
@@ -582,4 +655,66 @@ it('keeps plans bound to the original Turn when both observations have identical
         expect(source.core.store.inspect().activeHolds).toBe(0);
         await source.close();
     }
+});
+
+describe('LT-10 stable ViewType Tool definitions and shared per-page permissions', () => {
+    it('keeps all ViewType Tool definitions byte-stable without Receiving view_id(s) across page changes and entrances', async () => {
+        const { app, snapshot } = appFixture('notes');
+        const onePage: AppObservation = { ...snapshot, views: [snapshot.views[0]!] };
+        const reordered: AppObservation = { ...snapshot, views: [snapshot.views[1]!, snapshot.views[0]!] };
+        const partialEnabled: AppObservation = { ...snapshot, views: [snapshot.views[0]!, { ...snapshot.views[1]!, toolIds: [] }] };
+        const noneEnabled: AppObservation = { ...snapshot, views: snapshot.views.map(view => ({ ...view, toolIds: [] })), tools: [] };
+        const singleToolId = JSON.stringify(['notes', 'Note', 'write']);
+        const singleType: AppObservation = {
+            ...snapshot,
+            views: [{ ...snapshot.views[0]!, id: 'note', type: 'Note', toolIds: [singleToolId] }],
+            tools: [{ ...snapshot.tools[0]!, id: singleToolId, viewType: 'Note', multiplicity: 'single' }],
+            refs: [],
+        };
+
+        const pOne = await projectFixture({ apps: [{ snapshot: onePage }], catalog: [{ app }], capabilities: [] });
+        const pTwo = await projectFixture({ apps: [{ snapshot }], catalog: [{ app }], capabilities: [] });
+        const pReorder = await projectFixture({ apps: [{ snapshot: reordered }], catalog: [{ app }], capabilities: [] });
+        const pPartial = await projectFixture({ apps: [{ snapshot: partialEnabled }], catalog: [{ app }], capabilities: [] });
+        const pNone = await projectFixture({ apps: [{ snapshot: noneEnabled }], catalog: [{ app }], capabilities: [] });
+        const pSingle = await projectFixture({ apps: [{ snapshot: singleType }], catalog: [{ app }], capabilities: [] });
+
+        expect(pSingle.tools[0]?.description).not.toContain('view_id');
+        expect(pOne.tools[0]?.description).not.toContain('Receiving view_id');
+        expect(pTwo.tools[0]).toEqual(pOne.tools[0]);
+        expect(pReorder.tools[0]).toEqual(pOne.tools[0]);
+        expect(pPartial.tools[0]).toEqual(pOne.tools[0]);
+        expect(pPartial.views[0]?.content).toContain('tools="write"');
+        expect(pPartial.views[1]?.content).toContain('tools=""');
+        expect(pNone.tools.filter(tool => tool.route)).toEqual([]);
+
+        await usingProjection({ apps: [{ snapshot }], catalog: [{ app }], capabilities: [] }, input => {
+            const dualAll = projectDesktop({ ...input, entrances: ['native', 'ptc'] });
+            const dualBOnly = projectDesktop({ ...input, entrances: ['native', 'ptc'],
+                apps: [{ ...input.apps[0]!, viewGrants: [{ viewId: 'b_2', toolIds: [toolId('notes')] }] }] });
+            const ptcOnly = projectDesktop({ ...input, entrances: ['ptc'],
+                apps: [{ ...input.apps[0]!, viewGrants: [{ viewId: 'b_2', toolIds: [toolId('notes')] }] }] });
+            expect(dualAll.tools[0]?.description).toBe(pOne.tools[0]?.description);
+            expect(dualAll.ptcTools[0]?.description).toBe(pOne.tools[0]?.description);
+            expect(dualBOnly.tools[0]).toEqual(dualAll.tools[0]);
+            expect(dualBOnly.ptcTools[0]).toEqual(dualAll.ptcTools[0]);
+            expect(dualBOnly.views[0]?.content).toContain('tools=""');
+            expect(dualBOnly.views[1]?.content).toContain('tools="write"');
+            expect(ptcOnly.tools.filter(tool => tool.route)).toEqual([]);
+            expect(ptcOnly.ptcTools[0]?.description).toBe(pOne.tools[0]?.description);
+        });
+
+        // In dual-entrance mode, a >64-char name rejected by Native withdraws from PTC too; pure PTC keeps it.
+        const longName = 'x'.repeat(70);
+        const longSnap: AppObservation = { ...snapshot, tools: snapshot.tools.map(tool => ({ ...tool, name: longName })) };
+        await usingProjection({ apps: [{ snapshot: longSnap }], catalog: [{ app }], capabilities: [] }, input => {
+            const dual = projectDesktop({ ...input, entrances: ['native', 'ptc'] });
+            expect(dual.tools.filter(tool => tool.route)).toEqual([]);
+            expect(dual.ptcTools).toEqual([]);
+            expect(dual.issues[0]?.issue.code).toBe('AOTUI_TOOL_NAME_INVALID');
+            const ptc = projectDesktop({ ...input, entrances: ['ptc'] });
+            expect(ptc.ptcTools).toHaveLength(1);
+            expect(ptc.ptcTools[0]?.name).toBe('notes-File-' + longName);
+        });
+    });
 });

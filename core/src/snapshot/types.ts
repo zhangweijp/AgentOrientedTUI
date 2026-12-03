@@ -82,7 +82,6 @@ export interface PreparedAppSnapshotDraft {
     readonly appId: AppID;
     readonly instanceId: string;
     readonly sourceEpoch: number;
-    readonly capturedAt: number;
     readonly views: readonly ViewSnapshot[];
     readonly refs: Readonly<Record<string, StoredRef>>;
     readonly tools: Readonly<Record<string, ToolDescriptor>>;
@@ -95,11 +94,9 @@ export interface StoredSnapshot {
     readonly appId: AppID;
     readonly instanceId: string;
     readonly revision: number;
-    readonly createdAt: number;
     readonly views: readonly ViewSnapshot[];
     readonly refs: Readonly<Record<string, StoredRef>>;
     readonly tools: Readonly<Record<string, ToolDescriptor>>;
-    readonly contentDigest: string;
 }
 export type SnapshotDraftEnvelope = Readonly<{
     appId: string;
@@ -144,7 +141,6 @@ export type HoldResult =
 export interface SnapshotStoreOptions {
     readonly appId: string;
     readonly instanceId: string;
-    readonly now?: () => number;
     readonly maxHeldSnapshotBytes?: number;
     readonly maxIdentityBytes?: number;
     readonly maxCurrentBytes?: number;
@@ -178,8 +174,6 @@ export interface SnapshotCommitter {
 
 export interface SnapshotLifecycle {
     dispose(): void;
-    /** Revoke the current projection while preserving the open App identity. */
-    invalidatePublication(issue: Issue): void;
     /** Must be called by the trusted Runtime owner, never from producer payload. */
     stop(): void;
 }

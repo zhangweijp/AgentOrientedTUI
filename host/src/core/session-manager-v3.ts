@@ -17,12 +17,13 @@
 import { AOTUIError, createDesktopId, type CloseHandle, type ReceiptAccess } from '@aotui/runtime';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import { AgentDriverV2, ModelInputError, ProviderToolSchemaError, type LLMConfig, type ToolResult } from '@aotui/agent-driver-v2';
+import { classifyAgentRunError } from './agent-run-error.js';
 import type { ModelMessage } from 'ai';
 import { EventEmitter } from 'events';
 import type { LLMConfigService } from './llm-config-service.js';
 import type { MessageService } from './message-service.js';
 import { HostDrivenSourceV2 } from '../adapters/host-driven-source.js';
-import { SystemPromptDrivenSource } from '../adapters/system-prompt-source.js';
+import { DEFAULT_HOST_SYSTEM_PROMPT, SystemPromptDrivenSource } from '../adapters/system-prompt-source.js';
 import { McpDrivenSource } from '../mcp/source.js';
 import { SkillDrivenSource } from '../skills/skill-driven-source.js';
 import type { Session, SessionManagerConfig, GuiUpdateEvent, ModelUsageEvent } from '../types/session.js';
@@ -111,6 +112,13 @@ export class SessionManagerV3 extends EventEmitter {
         return session;
     }
 
+    /** Read the running Session's effective LLMConfig without creating a Session or extending idle lifetime. */
+    getSessionLLMConfig(topicId: string): LLMConfig | undefined {
+        const session = this.sessions.get(topicId);
+        if (!session || session.closing) return undefined;
+        return session.llmConfig;
+    }
+
     async readAppReceipt(topicId: string, query: AppReceiptMessageQuery, timeoutMs?: number): Promise<ReceiptAccess> {
         const session = this.sessions.get(topicId);
         if (!session || session.closing) return { status: 'unavailable', issue: {
@@ -167,7 +175,7 @@ export class SessionManagerV3 extends EventEmitter {
         const agent = config?.agents?.list.find(item => item.id === topic?.agentId);
         const modelSelection = topic?.modelOverride?.trim() ? topic.modelOverride : agent?.modelId;
         const effectiveLLMConfig = await this.llmConfigService.resolveLLMConfig(modelSelection);
-        const effectiveSystemPrompt = agent?.prompt || topic?.promptOverride?.trim() || this.getSystemPrompt();
+        const effectiveSystemPrompt = agent?.prompt || topic?.promptOverride?.trim() || DEFAULT_HOST_SYSTEM_PROMPT;
 
         const projectPath = topic?.projectId
             ? projectService.getProject(topic.projectId)?.path
@@ -201,13 +209,14 @@ export class SessionManagerV3 extends EventEmitter {
             const controls = applySourceControlsToSources(this.snapshotSourceControls(sourceControls), {
                 aotuiSource, mcpSource: sources.mcp, skillSource: sources.skill,
             });
-            agentDriver = this.createAgentDriver(topicId, sources, effectiveLLMConfig, receipts);
+            const sessionLLMConfig = this.llmConfigService.withModelInputBudget(effectiveLLMConfig);
+            agentDriver = this.createAgentDriver(topicId, sources, sessionLLMConfig, receipts);
             agentDriver.setSourceEnabled(sources.skill.name, controls.skill.enabled);
             agentDriver.setSourceEnabled(sources.mcp.name, controls.mcp.enabled);
             if (desktop.isClosing) throw new AOTUIError('DESKTOP_DISPOSED', { desktopId });
 
             const now = Date.now();
-            session = { topicId, desktop, agentDriver, sources, appReceipts: receipts,
+            session = { topicId, desktop, agentDriver, llmConfig: sessionLLMConfig, sources, appReceipts: receipts,
                 state: 'active', lastAccessTime: now };
             this.sessions.set(topicId, session);
             this.emit('message', { topicId, type: 'agent_state', state: 'idle' } satisfies GuiUpdateEvent);
@@ -238,7 +247,7 @@ export class SessionManagerV3 extends EventEmitter {
         const { model: modelId, provider: { id: providerId } } = config;
         return new AgentDriverV2({
             sources: [sources.systemPrompt, sources.aotui, sources.host, sources.skill, sources.mcp],
-            llm: this.llmConfigService.withModelInputBudget(config),
+            llm: config,
             onAssistantMessage: (message) => {
                 if (isCurrent()) this.handleMessage(topicId, 'assistant', message);
             },
@@ -498,7 +507,7 @@ export class SessionManagerV3 extends EventEmitter {
         }
 
         const topic = db.getTopic(topicId);
-        const effectiveSystemPrompt = topic?.promptOverride?.trim() || this.getSystemPrompt();
+        const effectiveSystemPrompt = topic?.promptOverride?.trim() || DEFAULT_HOST_SYSTEM_PROMPT;
         session.sources.systemPrompt.setSystemPrompt(effectiveSystemPrompt);
 
         this.logger.info('Synced topic prompt override to active session', {
@@ -603,16 +612,6 @@ export class SessionManagerV3 extends EventEmitter {
     }
 
     /**
-     * 切换 Topic
-     * 
-     * @param topicId - Topic ID
-     * @returns Session 实例
-     */
-    async switchTopic(topicId: string): Promise<Session | null> {
-        return this.getSession(topicId) || null;
-    }
-
-    /**
      * 销毁 Session
      * 
      * @param topicId - Topic ID
@@ -666,7 +665,15 @@ export class SessionManagerV3 extends EventEmitter {
                 this.sourceControlsByTopic.delete(session.topicId);
             });
         void completion.catch(() => {});
-        return session.closing = { started, completion };
+        session.closing = { started, completion };
+        if (this.sessions.get(session.topicId) === session) {
+            try {
+                this.emit('message', { topicId: session.topicId, type: 'agent_state', state: 'sleeping' } satisfies GuiUpdateEvent);
+            } catch (error) {
+                this.logger.warn('Failed to emit sleeping agent_state on session close', { topicId: session.topicId, error });
+            }
+        }
+        return session.closing;
     }
 
     private async releaseSessionComponents(
@@ -812,8 +819,8 @@ export class SessionManagerV3 extends EventEmitter {
     }
 
     private handleAgentRunError(topicId: string, error: Error): void {
-        const { category, userFacingMessage } = this.classifyAgentError(error);
-        const inputError = error instanceof ModelInputError || error instanceof ProviderToolSchemaError;
+        const { category, userFacingMessage, isModelInputError } = classifyAgentRunError(error);
+        const inputError = isModelInputError ? error as ModelInputError | ProviderToolSchemaError : undefined;
 
         this.logger.warn('Agent run failed; emitting user-visible error message', {
             topicId,
@@ -828,7 +835,7 @@ export class SessionManagerV3 extends EventEmitter {
                 isAgentError: true,
                 errorCategory: category,
                 rawError: error.message,
-                ...(inputError ? { errorCode: error.code, errorDetails: error.details } : {}),
+                ...(inputError ? { errorCode: inputError.code, errorDetails: inputError.details } : {}),
             },
         } as unknown as ModelMessage;
 
@@ -837,86 +844,6 @@ export class SessionManagerV3 extends EventEmitter {
         } else {
             this.handleMessage(topicId, 'assistant', assistantErrorMessage);
         }
-    }
-
-    private classifyAgentError(error: Error): {
-        category: 'model_input' | 'provider' | 'network' | 'rate_limit' | 'unknown';
-        userFacingMessage: string;
-    } {
-        if (error instanceof ModelInputError || error instanceof ProviderToolSchemaError)
-            return { category: 'model_input', userFacingMessage: error.message };
-        const raw = error.message || 'Unknown error';
-        const normalized = raw.toLowerCase();
-
-        if (
-            normalized.includes('api key') ||
-            normalized.includes('unauthorized') ||
-            normalized.includes('invalid_api_key') ||
-            normalized.includes('authentication') ||
-            normalized.includes('forbidden') ||
-            normalized.includes('401') ||
-            normalized.includes('403')
-        ) {
-            return {
-                category: 'provider',
-                userFacingMessage: `LLM 调用失败：Provider 认证异常（API Key 或模型配置不可用）。\n请打开 Settings 检查 Provider、Model 与 API Key 后重试。\n\n技术详情：${raw}`,
-            };
-        }
-
-        if (
-            normalized.includes('network') ||
-            normalized.includes('fetch failed') ||
-            normalized.includes('enotfound') ||
-            normalized.includes('econnrefused') ||
-            normalized.includes('etimedout') ||
-            normalized.includes('socket hang up') ||
-            normalized.includes('internet')
-        ) {
-            return {
-                category: 'network',
-                userFacingMessage: `LLM 调用失败：网络不可用或请求超时。\n请检查网络连接、代理配置或稍后重试。\n\n技术详情：${raw}`,
-            };
-        }
-
-        if (
-            normalized.includes('rate limit') ||
-            normalized.includes('too many requests') ||
-            normalized.includes('quota') ||
-            normalized.includes('429')
-        ) {
-            return {
-                category: 'rate_limit',
-                userFacingMessage: `LLM 调用失败：请求频率/额度受限。\n请稍后重试，或切换到其他可用模型。\n\n技术详情：${raw}`,
-            };
-        }
-
-        return {
-            category: 'unknown',
-            userFacingMessage: `LLM 调用失败：${raw}\n请检查当前 Provider 配置或稍后重试。`,
-        };
-    }
-
-    /**
-     * 获取系统提示词
-     * 
-     * @returns 系统提示词内容
-     */
-    private getSystemPrompt(): string {
-        return `You are an AI assistant with access to a TUI (Text User Interface) desktop.
-
-Your capabilities:
-- Access and interact with applications through text-based commands
-- Execute tools to read, write, and manage files
-- Use the AOTUI IDE for code editing and project management
-- Maintain conversation context across multiple sessions
-
-Guidelines:
-- Always confirm before destructive actions
-- Provide clear explanations of your actions
-- Use appropriate tools for each task
-- Respect user privacy and data security
-
-Remember: You control the Desktop. The user communicates with you through applications.`;
     }
 
     /**

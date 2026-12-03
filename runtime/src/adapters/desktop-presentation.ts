@@ -1,5 +1,5 @@
 import { copyJson, copyWireJson, isInstanceName, SnapshotDataError } from '@aotui/core';
-import { getTurnObservations, INVOCATION_INPUT_LIMITS, parseRefAddress } from '@aotui/core/host';
+import { INVOCATION_INPUT_LIMITS, parseRefAddress } from '@aotui/core/host';
 import type { AppID, Issue, JsonObject, JsonValue, RefGrant, ToolDescriptor, Turn, ViewGrant, ViewSnapshot } from '@aotui/core';
 import type { AppDiscoveryInfo } from '../spi/runtime/kernel.interface.js';
 import type { BusinessToolRoute } from './native-invocation.js';
@@ -19,10 +19,11 @@ interface CatalogEntry {
     readonly issue?: Issue;
 }
 
+export type ToolEntrance = 'native' | 'ptc';
+
 export interface DeliveredView {
     readonly viewId: string;
-    readonly nativeToolIds: readonly string[];
-    readonly ptcToolIds: readonly string[];
+    readonly toolIds: readonly string[];
 }
 
 export interface DeliveredApp {
@@ -42,6 +43,7 @@ export type SystemRoute =
     | Readonly<{ name: 'system-close_view' | 'system-inspect_ref' }>;
 
 export interface PresentationAdoption {
+    readonly entrances: readonly ToolEntrance[];
     readonly apps: readonly DeliveredApp[];
     readonly systemRoutes: readonly SystemRoute[];
 }
@@ -66,6 +68,12 @@ export interface PtcTool extends BusinessToolRoute {
 }
 
 interface ExcludedTool { readonly name: string; readonly issue?: Issue }
+interface AppPresentationSelection {
+    readonly appId: AppID;
+    readonly instanceId: string;
+    readonly layout?: ReadonlyMap<string, ViewPresentation>;
+    readonly viewGrants?: readonly ViewGrant[];
+}
 
 export const inspectRefSchema = copyJson({
     type: 'object', additionalProperties: false, required: ['address', 'mode'],
@@ -80,6 +88,62 @@ export const PRESENTATION_WIRE_LIMITS = { ...INVOCATION_INPUT_LIMITS, maxCanonic
 
 function invalidSelection(path: string, message: string): never {
     throw new SnapshotDataError('TURN_SELECTION_INVALID', path, message);
+}
+
+function appSelection(item: AppPresentationSelection, path: string) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) invalidSelection(path, 'Provide an App selection object.');
+    let fields: PropertyDescriptorMap;
+    try { fields = Object.getOwnPropertyDescriptors(item); }
+    catch { return invalidSelection(path, 'Read the App selection as data properties.'); }
+    for (const key of Reflect.ownKeys(fields)) {
+        if (typeof key !== 'string') invalidSelection(path, 'App selection fields must have string names.');
+        if (!['appId', 'instanceId', 'layout', 'viewGrants'].includes(key)) invalidSelection(path + '.' + key, 'Unexpected App selection field.');
+        const field = fields[key]!;
+        if (!field.enumerable || !('value' in field)) invalidSelection(path + '.' + key, 'Provide an enumerable data property.');
+    }
+    const appId: unknown = fields.appId?.value, instanceId: unknown = fields.instanceId?.value;
+    if (typeof appId !== 'string' || !appId) invalidSelection(path + '.appId', 'Choose an observed App.');
+    if (typeof instanceId !== 'string' || !instanceId) invalidSelection(path + '.instanceId', 'Choose the original observed instance.');
+    const layout: unknown = fields.layout?.value;
+    return { appId: appId as AppID, instanceId, layout,
+        viewGrants: fields.viewGrants?.value as AppPresentationSelection['viewGrants'] };
+}
+
+function viewPresentation(value: unknown, path: string): ViewPresentation {
+    if (value === null || typeof value !== 'object') invalidSelection(path, 'Provide a View presentation object.');
+    let fields: PropertyDescriptorMap;
+    try { fields = Object.getOwnPropertyDescriptors(value); }
+    catch { return invalidSelection(path, 'Read the View presentation as data properties.'); }
+    const kind: unknown = fields.kind?.value;
+    if (kind !== 'body' && kind !== 'omitted' && kind !== 'hint' && kind !== 'collapsed')
+        invalidSelection(path, 'Choose body, hint, collapsed or omitted.');
+    const detail = kind === 'hint' ? 'text' : kind === 'collapsed' ? 'note' : undefined;
+    for (const key of Reflect.ownKeys(fields)) {
+        if (key !== 'kind' && key !== detail) invalidSelection(path, 'Provide only the fields for the selected View presentation.');
+        const field = fields[key]!;
+        if (!field.enumerable || !('value' in field)) invalidSelection(path, 'Provide enumerable View presentation data properties.');
+    }
+    const text: unknown = detail === undefined ? undefined : fields[detail]?.value;
+    if (text !== undefined && typeof text !== 'string') invalidSelection(path, `Provide ${detail} as a string.`);
+    if (kind === 'hint') return { kind, text };
+    if (kind === 'collapsed') return { kind, note: text };
+    return { kind };
+}
+
+function viewLayout(request: unknown, views: readonly ViewSnapshot[], path: string) {
+    if (request === undefined) return undefined;
+    let entries: IterableIterator<[unknown, unknown]>;
+    // Read actual Map entries without calling methods supplied by the caller.
+    try { entries = Map.prototype.entries.call(request); }
+    catch { return invalidSelection(path, 'Provide a Map of View openings to presentations.'); }
+    const openings = new Set(views.map(view => view.viewInstanceId));
+    const layout = new Map<string, ViewPresentation>();
+    for (const [id, value] of entries) {
+        if (typeof id !== 'string' || !openings.has(id) || layout.has(id))
+            invalidSelection(path, 'Choose each opening from the original App observation at most once.');
+        layout.set(id, viewPresentation(value, path));
+    }
+    return layout;
 }
 
 /** Validate a choice against the complete authorized observation before applying the layout. */
@@ -102,6 +166,19 @@ function viewGrants(request: readonly ViewGrant[] | undefined, views: readonly V
     return grants;
 }
 
+function parseEntrances(request: readonly ToolEntrance[] | undefined): readonly ToolEntrance[] {
+    if (request === undefined) return ['native'];
+    const copied = copyWireJson(request, PRESENTATION_WIRE_LIMITS);
+    if (!Array.isArray(copied)) invalidSelection('$.entrances', 'Provide an array of enabled entrances.');
+    const seen = new Set<ToolEntrance>();
+    for (const [index, entry] of copied.entries()) {
+        if ((entry !== 'native' && entry !== 'ptc') || seen.has(entry))
+            invalidSelection(`$.entrances[${index}]`, 'Choose each entrance ("native" or "ptc") at most once.');
+        seen.add(entry);
+    }
+    return (['native', 'ptc'] as const).filter(item => seen.has(item));
+}
+
 function excludedIssues(request: readonly ExcludedTool[] | undefined) {
     const exclusions = new Map<string, Issue>();
     if (request === undefined) return exclusions;
@@ -109,23 +186,23 @@ function excludedIssues(request: readonly ExcludedTool[] | undefined) {
     if (!Array.isArray(copied)) invalidSelection('$.excludedTools', 'Provide an array of excluded Tools.');
     for (const [index, entry] of copied.entries()) {
         const path = '$.excludedTools[' + index + ']';
-        if (!entry || typeof entry.name !== 'string' || !/^[A-Za-z0-9_-]+$/.test(entry.name) || entry.name.length > 64 ||
+        if (!entry || typeof entry.name !== 'string' || !/^[A-Za-z0-9_-]+$/.test(entry.name) || entry.name.length > 256 ||
             Object.keys(entry).some(key => key !== 'name' && key !== 'issue') || exclusions.has(entry.name))
-            invalidSelection(path, 'Choose each excluded Native or standard system Tool by its name once.');
+            invalidSelection(path, 'Choose each excluded business or standard system Tool by its name once.');
         const issue = entry.issue;
         if (issue !== undefined && (!issue || typeof issue.code !== 'string' || !issue.code || typeof issue.message !== 'string' ||
             (issue.path !== undefined && typeof issue.path !== 'string') ||
             Object.keys(issue).some(key => key !== 'code' && key !== 'message' && key !== 'path')))
             invalidSelection(path + '.issue', 'Provide an Issue with code, message and optional path.');
-        exclusions.set(entry.name, issue ?? { code: 'MODEL_TOOL_EXCLUDED', message: 'The Host excluded this Native Tool.' });
+        exclusions.set(entry.name, issue ?? { code: 'MODEL_TOOL_EXCLUDED', message: 'The Host excluded this Tool.' });
     }
     return exclusions;
 }
 
-export function toolReceivers(views: readonly DeliveredView[], entrance: 'native' | 'ptc') {
+export function toolReceivers(views: readonly DeliveredView[]) {
     const tools = new Map<string, Set<string>>();
     for (const view of views) {
-        for (const toolId of (entrance === 'native' ? view.nativeToolIds : view.ptcToolIds)) {
+        for (const toolId of view.toolIds) {
             const receivers = tools.get(toolId);
             if (receivers) receivers.add(view.viewId);
             else tools.set(toolId, new Set([view.viewId]));
@@ -138,17 +215,16 @@ function routeOf(source: { appId: AppID; instanceId: string }, tool: ToolDescrip
     return { ...source, toolId: tool.id, multiplicity: tool.multiplicity };
 }
 
-function describeTool(appId: AppID, tool: ToolDescriptor, receivers: ReadonlySet<string>) {
-    return tool.description + '\nApp ID ' + appId + ', view_type ' + tool.viewType + ' (' + tool.multiplicity + ').' +
-        ' Receiving view_id' + (receivers.size > 1 ? 's: ' : ': ') + [...receivers].join(', ') + '.';
+function describeTool(appId: AppID, tool: ToolDescriptor) {
+    return tool.description + '\nApp ID ' + appId + ', view_type ' + tool.viewType + ' (' + tool.multiplicity + ').';
 }
 
 export function projectDesktop(input: {
     turn: Turn<never>;
-    apps: readonly { appId: AppID; instanceId: string; layout?: ReadonlyMap<string, ViewPresentation>;
-        nativeViews?: readonly ViewGrant[]; ptcViews?: readonly ViewGrant[] }[];
+    apps: readonly AppPresentationSelection[];
     catalog: readonly CatalogEntry[];
     capabilities: readonly DesktopCapability[];
+    entrances?: readonly ToolEntrance[];
     includeInstruction?: boolean;
     compact?: boolean;
     requiredCapabilities?: readonly DesktopCapability[];
@@ -158,8 +234,11 @@ export function projectDesktop(input: {
     emptyCatalogText?: string;
 }) {
     const turn = input.turn;
-    const outcomes = getTurnObservations(turn);
+    const outcomes = turn?.readObservations?.();
     if (!outcomes) throw new SnapshotDataError('TURN_NOT_ACTIVE', '$.turn', 'Use a Preparing turn with a settled observation.');
+    const entrances = parseEntrances(input.entrances);
+    const hasNative = entrances.includes('native');
+    const hasPtc = entrances.includes('ptc');
     const original = new Map(outcomes.map(outcome => {
         const source = outcome.status === 'observed' ? outcome.observation : outcome;
         return [instanceKey(source.appId, source.instanceId), outcome] as const;
@@ -171,24 +250,20 @@ export function projectDesktop(input: {
     }
     const running = new Map(input.catalog.flatMap(entry => entry.app.status === 'running'
         ? [[instanceKey(entry.app.appId, entry.app.instanceId), entry] as const] : []));
-    const samples = input.apps.flatMap(({ appId, instanceId, layout, nativeViews, ptcViews }, index) => {
+    const samples = input.apps.flatMap((item, index) => {
+        const path = `$.apps[${index}]`;
+        const { appId, instanceId, layout: requestedLayout, viewGrants: requestedGrants } = appSelection(item, path);
         const key = instanceKey(appId, instanceId);
         const outcome = original.get(key);
-        if (!outcome) throw new SnapshotDataError('TURN_SELECTION_INVALID', `$.apps[${index}]`,
-            'Choose each original observed App identity at most once.');
+        if (!outcome) invalidSelection(path, 'Choose each original observed App identity at most once.');
         original.delete(key);
         const observedViews = outcome.status === 'observed' ? outcome.observation.views : [];
-        if (layout?.size) {
-            const openings = new Set(observedViews.map(view => view.viewInstanceId));
-            for (const id of layout.keys()) {
-                if (!openings.has(id)) throw new SnapshotDataError('TURN_SELECTION_INVALID', `$.apps[${index}].layout`,
-                    'Choose an opening from the original App observation.');
-            }
-        }
-        const native = viewGrants(nativeViews, observedViews, `$.apps[${index}].nativeViews`);
-        const ptc = viewGrants(ptcViews, observedViews, `$.apps[${index}].ptcViews`);
+        const layout = viewLayout(requestedLayout, observedViews, path + '.layout');
+        const grants = viewGrants(requestedGrants, observedViews, path + '.viewGrants');
+        if (!entrances.length && grants && [...grants.values()].some(toolIds => toolIds.length > 0))
+            invalidSelection(path + '.viewGrants', 'Enable at least one entrance to grant business Tools.');
         const entry = running.get(key);
-        return entry && outcome.status === 'observed' ? [{ observation: outcome.observation, layout, entry, native, ptc }] : [];
+        return entry && outcome.status === 'observed' ? [{ observation: outcome.observation, layout, entry, grants }] : [];
     });
     const exclusions = excludedIssues(input.excludedTools);
     const remainingExclusions = new Set(exclusions.keys());
@@ -197,7 +272,7 @@ export function projectDesktop(input: {
     const business: NativeTool[] = [];
     const ptcTools: PtcTool[] = [];
     let hasCollision = false;
-    const plans = samples.flatMap(({ observation, layout, entry, native, ptc }) => {
+    const plans = samples.flatMap(({ observation, layout, entry, grants }) => {
         const { appId, instanceId } = observation;
         for (const tool of observation.tools) remainingExclusions.delete(appId + '-' + tool.viewType + '-' + tool.name);
         if (entry.expanded === false) return [];
@@ -209,53 +284,87 @@ export function projectDesktop(input: {
         const refs = observation.refs.filter(ref => bodyIds.has(ref.viewId));
         const source = { appId, instanceId };
         const requested: DeliveredView[] = bodies.map(view => ({ viewId: view.id,
-            nativeToolIds: native === undefined ? view.toolIds : native.get(view.id) ?? [], ptcToolIds: ptc?.get(view.id) ?? [],
+            toolIds: !entrances.length ? [] : grants === undefined ? view.toolIds : grants.get(view.id) ?? [],
         }));
-        const delivered = { native: new Set<string>(), ptc: new Set<string>() };
-        for (const entrance of ['native', 'ptc'] as const) {
-            const receivers = toolReceivers(requested, entrance);
-            const named = projectToolNames([{ appId, tools: observation.tools.filter(tool => receivers.has(tool.id)) }], entrance)[0]!;
+        const receivers = toolReceivers(requested);
+        const candidateTools = observation.tools.filter(tool => receivers.has(tool.id));
+        const pendingNative = new Map<string, { readonly name: string; readonly tool: ToolDescriptor; readonly inputSchema: JsonObject; readonly route: BusinessToolRoute }>();
+        const pendingPtc = new Map<string, { readonly name: string; readonly tool: ToolDescriptor; readonly route: BusinessToolRoute }>();
+        const reportedExcluded = new Set<string>();
+        if (hasNative) {
+            const named = projectToolNames([{ appId, tools: candidateTools }], 'native')[0]!;
             if (named.status === 'rejected') {
                 issues.push({ appId, instanceId, issue: named.issue });
                 hasCollision = true;
-                continue;
-            }
-            for (const issue of named.excluded) issues.push({ appId, instanceId, issue });
-            for (const [name, tool] of named.tools) {
-                const description = describeTool(appId, tool, receivers.get(tool.id)!);
-                const route = routeOf(source, tool);
-                if (entrance === 'ptc') {
-                    ptcTools.push({ name, description, ...route, businessSchema: tool.inputSchema });
-                    delivered.ptc.add(tool.id);
-                    continue;
+            } else {
+                for (const issue of named.excluded) {
+                    reportedExcluded.add(issue.toolId);
+                    issues.push({ appId, instanceId, issue });
                 }
-                let issue = exclusions.get(name);
-                if (!issue) {
+                for (const [name, tool] of named.tools) {
+                    const route = routeOf(source, tool);
+                    const excluded = exclusions.get(name);
+                    if (excluded) {
+                        issues.push({ appId, instanceId, issue: { ...excluded, toolId: tool.id } });
+                        continue;
+                    }
+                    let issue: Issue | undefined;
                     try {
                         const inputSchema = projectNativeToolSchema(tool);
                         issue = input.checkTool?.(name, inputSchema, source);
-                        if (!issue) {
-                            business.push({ name, description, inputSchema, route });
-                            delivered.native.add(tool.id);
-                        }
+                        if (!issue) pendingNative.set(tool.id, { name, tool, inputSchema, route });
                     } catch (error) {
                         if (!(error instanceof ModelToolSchemaError)) throw error;
                         issue = { code: error.code, message: name + ': ' + error.message, path: error.path };
                     }
+                    if (issue) issues.push({ appId, instanceId, issue: { ...issue, toolId: tool.id,
+                        message: 'Native Tool Calling could not present this tool. ' + issue.message } });
                 }
-                if (issue) issues.push({ appId, instanceId, issue: { ...issue, toolId: tool.id,
-                    message: 'Native Tool Calling could not present this tool. ' + issue.message } });
             }
         }
-        const viewChoices = requested.map(view => ({ ...view,
-            nativeToolIds: view.nativeToolIds.filter(id => delivered.native.has(id)),
-            ptcToolIds: view.ptcToolIds.filter(id => delivered.ptc.has(id)),
+        if (hasPtc) {
+            const named = projectToolNames([{ appId, tools: candidateTools }], 'ptc')[0]!;
+            if (named.status === 'rejected') {
+                issues.push({ appId, instanceId, issue: named.issue });
+                hasCollision = true;
+            } else {
+                for (const issue of named.excluded) {
+                    if (!reportedExcluded.has(issue.toolId)) issues.push({ appId, instanceId, issue });
+                }
+                for (const [name, tool] of named.tools) {
+                    if (!hasNative) {
+                        const excluded = exclusions.get(name);
+                        if (excluded) {
+                            issues.push({ appId, instanceId, issue: { ...excluded, toolId: tool.id } });
+                            continue;
+                        }
+                    }
+                    pendingPtc.set(tool.id, { name, tool, route: routeOf(source, tool) });
+                }
+            }
+        }
+        const delivered = new Set<string>();
+        if (entrances.length) {
+            for (const tool of candidateTools) {
+                if ((!hasNative || pendingNative.has(tool.id)) && (!hasPtc || pendingPtc.has(tool.id))) {
+                    delivered.add(tool.id);
+                }
+            }
+        }
+        for (const [toolId, { name, tool, inputSchema, route }] of pendingNative) {
+            if (delivered.has(toolId)) business.push({ name, description: describeTool(appId, tool), inputSchema, route });
+        }
+        for (const [toolId, { name, tool, route }] of pendingPtc) {
+            if (delivered.has(toolId)) ptcTools.push({ name, description: describeTool(appId, tool), ...route, businessSchema: tool.inputSchema });
+        }
+        const viewChoices = requested.map(view => ({ viewId: view.viewId,
+            toolIds: view.toolIds.filter(id => delivered.has(id)),
         }));
         return [{ source, appName: entry.app.name, installationId: entry.app.installationId, pages, viewChoices, refs,
             namesById: new Map(observation.tools.map(tool => [tool.id, tool.name])) }];
     });
     if (remainingExclusions.size) invalidSelection('$.excludedTools',
-        'Unknown Native or standard system Tool ' + JSON.stringify(remainingExclusions.values().next().value) + '.');
+        'Unknown business or standard system Tool ' + JSON.stringify(remainingExclusions.values().next().value) + '.');
 
     const refs: PresentedRef[] = plans.flatMap(plan => plan.refs.map(ref => ({ source: plan.source, ref })));
     const systemIssues: { name: string; issue: Issue; required: boolean }[] = [];
@@ -307,7 +416,7 @@ export function projectDesktop(input: {
             })),
         }];
     });
-    const adoption = copyWireJson({ apps, systemRoutes }, PRESENTATION_WIRE_LIMITS) as unknown as PresentationAdoption;
+    const adoption = copyWireJson({ entrances, apps, systemRoutes }, PRESENTATION_WIRE_LIMITS) as unknown as PresentationAdoption;
 
     const views = input.compact ? [] : plans.flatMap(({ source, appName, pages, namesById, viewChoices }) => {
         const choices = new Map(viewChoices.map(view => [view.viewId, view]));
@@ -318,7 +427,7 @@ export function projectDesktop(input: {
                 : presentation.kind === 'collapsed' ? collapsedWindowText(presentation.note ?? '')
                 : presentation.text ?? 'This View is open. Its body is omitted this turn for the model context budget.';
             const choice = choices.get(viewId);
-            const granted = choice && new Set([...choice.nativeToolIds, ...choice.ptcToolIds]);
+            const granted = choice && new Set(choice.toolIds);
             const tools = !view.static && granted ? view.toolIds.filter(id => granted.has(id)).map(id => namesById.get(id)!) : undefined;
             const content = buildViewMessageMarkup({ appId: source.appId, appName, viewId, viewType: view.type, markup, tools });
             return [{
@@ -371,7 +480,7 @@ export function projectDesktop(input: {
     const desktop = '<desktop>\n\n## Installed TUI Applications\n' +
         (directory.length ? directory.join('\n') : escapeXmlText(input.emptyCatalogText ?? '- No applications installed.')) +
         (input.desktopSuffix === undefined ? '' : escapeXmlText(input.desktopSuffix)) + '\n\n</desktop>';
-    if (!getTurnObservations(turn)) throw new SnapshotDataError('TURN_NOT_ACTIVE', '$.turn', 'The Preparing turn is no longer available.');
+    if (!turn.readObservations()) throw new SnapshotDataError('TURN_NOT_ACTIVE', '$.turn', 'The Preparing turn is no longer available.');
     return Object.freeze({ views, desktop, instruction: input.compact || input.includeInstruction === false ? undefined : DEFAULT_AOTUI_SYSTEM_INSTRUCTION,
         turn, adoption, tools, ptcTools, issues, systemIssues, refs,
         status: hasCollision || systemIssues.some(issue => issue.required) ? 'rejected' as const : 'ready' as const });

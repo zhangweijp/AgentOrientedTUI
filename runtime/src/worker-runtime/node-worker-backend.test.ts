@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { WORKER_MESSAGE_LIMITS } from '../adapters/worker-message-capture.js';
 import { build } from 'esbuild';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { createRuntime } from '../index.js';
 import { createAppId, createDesktopId } from '../spi/core/id-factory.js';
 import type { AppExecutionBackend, AppExecutionEvent, AppExecutionRequest } from '../spi/runtime/execution-backend.js';
 import { captureWorkerRequest } from '../spi/worker-protocol/messages.js';
@@ -182,10 +183,10 @@ it('samples the real Worker only on request and binds old tools to their actual 
             terminal: { status: 'completed', result: { success: true } },
         });
         expect(await run.request({ kind: 'observe', id: 'failed' })).toMatchObject({
-            status: 'failed', issue: { code: 'SNAPSHOT_INVALID' },
+            status: 'projection_failed', sourceEpoch: 2, issue: { code: 'SNAPSHOT_INVALID' },
         });
         await vi.waitFor(() => expect(run.events).toEqual(expect.arrayContaining([expect.objectContaining({
-            kind: 'update', reason: 'projection_failed', issue: expect.objectContaining({ code: 'SNAPSHOT_INVALID' }),
+            kind: 'update', reason: 'projection_failed', sourceEpoch: 2, issue: expect.objectContaining({ code: 'SNAPSHOT_INVALID' }),
         })])));
         expect(await run.invoke('original', 'retained', 'read', { n: 1 })).toMatchObject({
             terminal: { status: 'completed', result: { success: true, data: { version: 1 } } },
@@ -215,6 +216,47 @@ it('samples the real Worker only on request and binds old tools to their actual 
         await run.request({ kind: 'close', id: 'close' });
         await run.received('exited');
     } finally { await run.handle.terminate(); }
+});
+
+it.each([
+    { status: 'projection_failed', issue: { code: 'SNAPSHOT_INVALID', message: 'Missing epoch' } },
+    { status: 'failed', issue: false },
+    { status: 'unrecognized' },
+])('rejects a malformed $status open reply before a later success from the same Worker', async malformed => {
+    const directory = await mkdtemp(join(temp, 'malformed-open-'));
+    const modulePath = join(directory, 'app.mjs');
+    await writeFile(modulePath, `
+        export default { app_name: 'node_files', connect(send) {
+            let identity;
+            return packet => {
+                const { type, id } = packet;
+                if (type === 'hello') return send(packet);
+                if (type === 'initialize') {
+                    identity = { appId: packet.appId, instanceId: packet.instanceId };
+                    return send({ type: 'reply', id, ...identity, status: 'ready' });
+                }
+                if (type === 'open') {
+                    send({ type: 'reply', id, ...identity, ...${JSON.stringify(malformed)} });
+                    return send({ type: 'reply', id, ...identity, status: 'done',
+                        frame: { sourceEpoch: 1, views: [], refs: [] }, viewTypes: [] });
+                }
+                if (type === 'stop') return send({ type: 'reply', id, ...identity, status: 'done' });
+                if (type === 'close') return send({ type: 'reply', id, ...identity, status: 'done',
+                    cleanup: { status: 'not-required' } });
+            };
+        } };
+    `);
+    const runtime = createRuntime({ executionBackends: { fixture: {
+        start(launch, emit) { return backend.start({ ...launch, modulePath: pathToFileURL(modulePath).href }, emit); },
+    } }, worker: { timeoutMs: 3000 } });
+    try {
+        const desktop = await runtime.createDesktop();
+        desktop.registerApp({ installationId: 'fixture', name: 'node_files', backend: 'fixture' });
+        await expect(desktop.openApp('fixture')).rejects.toMatchObject({
+            code: 'INSTALL_FAILED', cause: { code: 'APP_PROTOCOL_INVALID' }, closeReport: { resourcesReleased: true },
+        });
+        expect(desktop.listApps()).toMatchObject([{ status: 'registered' }]);
+    } finally { expect((await runtime.beginClose().completion).resourcesReleased).toBe(true); }
 });
 
 it('applies the fixed toolsEnabled gate to both actual Worker operations', async () => {
@@ -310,6 +352,7 @@ it.each([
     ["{ app_name: 'node_files', connect() {} }", 'APP_INVALID_EXPORT'],
     ["{ app_name: 'different', connect() { throw Error('must not enter'); } }", 'APP_IDENTITY_MISMATCH'],
     ["{ app_name: 'node_files', connect(send) { return () => send({ type:'hello', protocol:'aotui-app', major:4 }); } }", 'PROTOCOL_UNSUPPORTED'],
+    ["{ app_name: 'node_files', connect(send) { return () => send({ type:'hello', protocol:'aotui-app', major:5 }); } }", 'PROTOCOL_UNSUPPORTED'],
 ])('rejects an incompatible factory with %s and releases an uninitialized Worker', async (factory, code) => {
     const run = await launch({ source: 'export default ' + factory });
     try {

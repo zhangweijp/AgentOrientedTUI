@@ -3,7 +3,6 @@ import { Desktop } from './desktop.js';
 import { createRuntime } from '../../index.js';
 import { createDesktopId } from '../../spi/core/id-factory.js';
 import { SignalBus } from './signal-bus.js';
-import { DesktopLogger } from './desktop-logger.js';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -19,7 +18,7 @@ it('default empty close is managed, shared and freezes fresh snapshots', async (
 
 it('stops admission and joins the accepted App before cleaning the Desktop', async () => {
     const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-    const cleanup = vi.spyOn(DesktopLogger.prototype, 'cleanup');
+    const cleanup = vi.spyOn(SignalBus.prototype, 'cleanup');
     const runtime = createRuntime({ executionBackends: { delayed: {
         start(launch, emit) {
             return {
@@ -57,18 +56,16 @@ it('stops admission and joins the accepted App before cleaning the Desktop', asy
     }
 });
 
-it('reports logger failure separately and retries its release without repeating signal cleanup', async () => {
-    const cleanBus = vi.spyOn(SignalBus.prototype, 'cleanup');
-    const cleanLog = vi.spyOn(DesktopLogger.prototype, 'cleanup').mockImplementationOnce(() => { throw Error('private'); });
-    const desktop = new Desktop(createDesktopId('failed-log'));
+it('retries a failed signal release and preserves the first close report', async () => {
+    const cleanBus = vi.spyOn(SignalBus.prototype, 'cleanup').mockImplementationOnce(() => { throw Error('private'); });
+    const desktop = new Desktop(createDesktopId('failed-signals'));
     const first = desktop.beginClose(), report = await first.completion;
     expect(report).toMatchObject({ ok: false, resourcesReleased: false });
-    expect(report.failures).toMatchObject([{ code: 'DESKTOP_CLEANUP_FAILED', desktopId: 'failed-log' }]);
+    expect(report.failures).toMatchObject([{ code: 'DESKTOP_CLEANUP_FAILED', desktopId: 'failed-signals' }]);
     expect(JSON.stringify(report)).not.toContain('private');
     expect(await desktop.beginClose().completion).toMatchObject({ ok: false, resourcesReleased: true, failures: report.failures });
     expect(await first.completion).toBe(report);
     expect(first.inspect()).toBe(report);
     expect(Object.isFrozen(report.failures[0])).toBe(true);
-    expect(cleanBus).toHaveBeenCalledOnce();
-    expect(cleanLog).toHaveBeenCalledTimes(2);
+    expect(cleanBus).toHaveBeenCalledTimes(2);
 });

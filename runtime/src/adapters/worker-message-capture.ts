@@ -28,6 +28,9 @@ export function exact(value: JsonObject, keys: readonly string[], optional: read
 export function text(value: unknown): value is string {
     return typeof value === 'string' && value.length > 0;
 }
+export function isSourceEpoch(value: unknown): value is number {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
 function issue(value: JsonValue | undefined): boolean {
     return invocationObject(value) && exact(value, ['code', 'message'], ['path']) &&
         text(value.code) && value.code.length <= 128 && typeof value.message === 'string' && value.message.length <= 4096 &&
@@ -40,7 +43,7 @@ export function captureExecutionIssue(input: unknown): AppExecutionIssue | undef
     } catch { /* Invalid transport diagnostic. */ }
 }
 
-export function captureExecutionTerminal(input: unknown): ViewToolInvocationTerminal | undefined {
+function captureExecutionTerminal(input: unknown): ViewToolInvocationTerminal | undefined {
     try {
         const value = copyWireJson(input, terminalLimits);
         if (!invocationObject(value)) return;
@@ -67,7 +70,7 @@ export function captureExecutionReply(input: unknown, discriminator: Discriminat
         return input as unknown as ExecutionReply;
     try {
         if (!invocationObject(input) || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) return;
-        const fieldsToRead = new Set([discriminator, 'id', 'appId', 'instanceId', 'status', 'frame', 'viewTypes', 'cleanup', 'issue', 'terminal']);
+        const fieldsToRead = new Set([discriminator, 'id', 'appId', 'instanceId', 'status', 'frame', 'viewTypes', 'cleanup', 'issue', 'sourceEpoch', 'terminal']);
         const envelope: Record<string, unknown> = Object.create(null);
         const projection: Record<string, unknown> = Object.create(null);
         for (const key of Reflect.ownKeys(input)) {
@@ -93,6 +96,9 @@ export function captureExecutionReply(input: unknown, discriminator: Discriminat
             case 'failed':
                 if (!exact(value, [...fields, 'issue'], ['cleanup']) || !issue(value.issue)) return;
                 break;
+            case 'projection_failed':
+                if (!exact(value, [...fields, 'sourceEpoch', 'issue']) || !isSourceEpoch(value.sourceEpoch) || !issue(value.issue)) return;
+                break;
             case 'tool':
                 if (!exact(value, [...fields, 'terminal']) || !captureExecutionTerminal(value.terminal)) return;
                 break;
@@ -110,8 +116,11 @@ export function readExecutionReply(input: unknown, discriminator: Discriminator 
     if (reply || !invocationObject(input)) return reply;
     try {
         // A malformed reply can still be correlated to the original pending request.
-        const field = (key: string): unknown => Object.getOwnPropertyDescriptor(input, key)?.value;
-        if (field(discriminator) !== 'reply' || field('status') !== 'done') return;
+        const field = (key: string): unknown => {
+            const descriptor = Object.getOwnPropertyDescriptor(input, key);
+            return descriptor?.enumerable && 'value' in descriptor ? descriptor.value : undefined;
+        };
+        if (field(discriminator) !== 'reply' || field('status') === 'tool') return;
         const id = field('id'), appId = field('appId'), instanceId = field('instanceId');
         if (!text(id) || !text(appId) || !text(instanceId)) return;
         return { kind: 'waitFailed' as const, id, appId, instanceId };
@@ -123,12 +132,13 @@ export function captureExecutionUpdate(input: unknown, discriminator: Discrimina
         return input as unknown as ExecutionUpdate;
     try {
         const value = copyWireJson(input, diagnosticLimits);
-        if (!invocationObject(value) || value[discriminator] !== 'update' ||
-            !exact(value, [discriminator, 'appId', 'instanceId', 'reason'], ['issue']) ||
-            !text(value.appId) || !text(value.instanceId)) return;
+        if (!invocationObject(value) || value[discriminator] !== 'update' || !text(value.appId) || !text(value.instanceId)) return;
         const { reason } = value;
-        if (reason !== 'view_updated' && reason !== 'projection_failed' && reason !== 'projection_recovered' && reason !== 'attention_requested') return;
-        if (Object.hasOwn(value, 'issue') && (reason !== 'projection_failed' || !issue(value.issue))) return;
+        const fields = [discriminator, 'appId', 'instanceId', 'reason'];
+        if (reason === 'projection_failed') {
+            if (!exact(value, [...fields, 'sourceEpoch', 'issue']) || !isSourceEpoch(value.sourceEpoch) || !issue(value.issue)) return;
+        } else if ((reason !== 'view_updated' && reason !== 'projection_recovered' && reason !== 'attention_requested') ||
+                   !exact(value, fields)) return;
         const event = normalize(value, discriminator);
         captured.add(event);
         return event as unknown as ExecutionUpdate;

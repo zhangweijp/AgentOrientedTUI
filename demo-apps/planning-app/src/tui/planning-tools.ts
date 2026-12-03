@@ -163,11 +163,11 @@ export function definePlanningViews(actions: PlanningActions) {
                 return { success: true, data: { planId: outcome.planId, message: `Plan created with ${phases.length} phases and ${taskCount} tasks.` } };
             },
         },
-        update_plan: { description: 'Update the Plan selected by a View-qualified Plan Ref from the current PlanList. The plan parameter is required.',
+        update_plan: { description: 'Update the Plan selected by a Plan Ref from the current PlanList. The plan parameter is required.',
             inputSchema: updatePlanInput,
             async execute({ input: args }) {
                 const plan = shownPlan(actions, args.plan.id);
-                if (!plan) return { success: false, error: { code: 'PLAN_NOT_FOUND', message: 'Observe PlanList and select a current View-qualified Plan Ref for plan.' } };
+                if (!plan) return { success: false, error: { code: 'PLAN_NOT_FOUND', message: 'Observe PlanList and select a current Plan Ref for plan.' } };
                 let saved: ProjectionFeedback | null;
                 try {
                     saved = await actions.updatePlan(plan.id, { title: args.title, description: args.description });
@@ -182,11 +182,11 @@ export function definePlanningViews(actions: PlanningActions) {
                 return { success: true, data: { message: 'Plan updated.', ...saved } };
             },
         },
-        delete_plan: { description: 'Delete the Plan selected by a View-qualified Plan Ref from the current PlanList. The plan parameter is required.',
+        delete_plan: { description: 'Delete the Plan selected by a Plan Ref from the current PlanList. The plan parameter is required.',
             inputSchema: targetPlanInput,
             async execute({ input: args }): Promise<ToolResult> {
                 const plan = shownPlan(actions, args.plan.id);
-                if (!plan) return { success: false, error: { code: 'PLAN_NOT_FOUND', message: 'Observe PlanList and select a current View-qualified Plan Ref for plan.' } };
+                if (!plan) return { success: false, error: { code: 'PLAN_NOT_FOUND', message: 'Observe PlanList and select a current Plan Ref for plan.' } };
                 let outcome: DeletePlanOutcome;
                 try {
                     outcome = await actions.deletePlan(plan.id);
@@ -214,10 +214,10 @@ export function definePlanningViews(actions: PlanningActions) {
                 return { success: true, data: { message: 'Plan deleted.', ...projection } };
             },
         },
-        open_plan: { description: 'Open a current unfinished Plan using its View-qualified Plan Ref name from PlanList.',
+        open_plan: { description: 'Open a current unfinished Plan using its Plan Ref from PlanList.',
             inputSchema: targetPlanInput,
             async execute({ input: { plan } }) {
-                if (!shownPlan(actions, plan.id)) return { success: false, error: { code: 'PLAN_NOT_FOUND', message: 'Refresh PlanList and select a current View-qualified Plan Ref name for plan.' } };
+                if (!shownPlan(actions, plan.id)) return { success: false, error: { code: 'PLAN_NOT_FOUND', message: 'Refresh PlanList and select a current Plan Ref for plan.' } };
                 try {
                     return await actions.openPlan(plan.id);
                 } catch (error) {
@@ -259,7 +259,7 @@ export function definePlanningViews(actions: PlanningActions) {
     } });
 
     const PlanDetailType = defineViewType<{ planId: string }>()({ name: 'PlanDetail', multiplicity: 'single', id: 'plan_detail', tools: {
-        add_phase: { description: 'Add a phase to the active Plan selected by its View-qualified Plan Ref, optionally with initial tasks.',
+        add_phase: { description: 'Add a phase to the active Plan selected by its Plan Ref, optionally with initial tasks.',
             inputSchema: addPhaseInput,
             async execute({ input: args, context: { planId } }) {
                 if (planId !== args.plan.id || !actions.getActivePlan(planId)) return inactivePlan();
@@ -278,12 +278,12 @@ export function definePlanningViews(actions: PlanningActions) {
                 return { success: true, data: { message: `Phase added with ${tasks.length} tasks.`, ...saved } };
             },
         },
-        delete_phase: { description: 'Delete the Phase selected by a View-qualified Phase Ref in the active PlanDetail.',
+        delete_phase: { description: 'Delete the Phase selected by a Phase Ref in the active PlanDetail.',
             inputSchema: planDetailPhaseInput,
             async execute({ input: args, context: { planId } }) {
                 const { plan, phase } = phaseFor(actions.getActivePlan(planId), args.phase.id);
                 if (!plan) return inactivePlan();
-                if (!phase) return { success: false, error: { code: 'PHASE_NOT_FOUND', message: 'Observe the active PlanDetail and select a current View-qualified Phase Ref from that Plan.' } };
+                if (!phase) return { success: false, error: { code: 'PHASE_NOT_FOUND', message: 'Observe the active PlanDetail and select a current Phase Ref from that Plan.' } };
                 let saved: ProjectionFeedback | null;
                 try {
                     saved = await actions.deletePhase(phase.id);
@@ -301,7 +301,7 @@ export function definePlanningViews(actions: PlanningActions) {
             async execute({ input: args, context: { planId } }) {
                 const { plan, phase } = phaseFor(actions.getActivePlan(planId), args.phase.id);
                 if (!plan) return inactivePlan();
-                if (!phase) return { success: false, error: { code: 'PHASE_NOT_FOUND', message: 'Observe the active PlanDetail and select a current View-qualified Phase Ref from that Plan.' } };
+                if (!phase) return { success: false, error: { code: 'PHASE_NOT_FOUND', message: 'Observe the active PlanDetail and select a current Phase Ref from that Plan.' } };
                 let completed: (PhaseCompletion & ProjectionFeedback) | null | undefined;
                 try {
                     completed = await actions.completePhase(planId, phase.id);
@@ -320,12 +320,12 @@ export function definePlanningViews(actions: PlanningActions) {
                 return { success: true, data: { message: `${phaseResult} ${taskResult}`, tasksCompleted, ...projection } };
             },
         },
-        add_task: { description: 'Add a task to the Phase selected by a View-qualified Phase Ref in the active PlanDetail.',
+        add_task: { description: 'Add a task to the Phase selected by a Phase Ref in the active PlanDetail.',
             inputSchema: addTaskInput,
             async execute({ input: args, context: { planId } }) {
                 const { plan, phase } = phaseFor(actions.getActivePlan(planId), args.phase.id);
                 if (!plan) return inactivePlan();
-                if (!phase) return { success: false, error: { code: 'PHASE_NOT_FOUND', message: 'Observe the active PlanDetail and select a current View-qualified Phase Ref from that Plan.' } };
+                if (!phase) return { success: false, error: { code: 'PHASE_NOT_FOUND', message: 'Observe the active PlanDetail and select a current Phase Ref from that Plan.' } };
                 let saved: ProjectionFeedback | null;
                 try {
                     saved = await actions.addTask(phase.id, args.title, args.description);
@@ -338,12 +338,12 @@ export function definePlanningViews(actions: PlanningActions) {
                 return { success: true, data: { message: 'Task added.', ...saved } };
             },
         },
-        update_task: { description: 'Update the Task selected by a View-qualified Task Ref in the active PlanDetail.',
+        update_task: { description: 'Update the Task selected by a Task Ref in the active PlanDetail.',
             inputSchema: updateTaskInput,
             async execute({ input: args, context: { planId } }) {
                 const { plan, task } = taskFor(actions.getActivePlan(planId), args.task.id);
                 if (!plan) return inactivePlan();
-                if (!task) return { success: false, error: { code: 'TASK_NOT_FOUND', message: 'Observe the active PlanDetail and select a current View-qualified Task Ref from that Plan.' } };
+                if (!task) return { success: false, error: { code: 'TASK_NOT_FOUND', message: 'Observe the active PlanDetail and select a current Task Ref from that Plan.' } };
                 let saved: ProjectionFeedback | null;
                 try {
                     saved = await actions.updateTask(task.id, { title: args.title, description: args.description });
@@ -356,12 +356,12 @@ export function definePlanningViews(actions: PlanningActions) {
                 return { success: true, data: { message: 'Task updated.', ...saved } };
             },
         },
-        delete_task: { description: 'Delete the Task selected by a View-qualified Task Ref in the active PlanDetail.',
+        delete_task: { description: 'Delete the Task selected by a Task Ref in the active PlanDetail.',
             inputSchema: planDetailTaskInput,
             async execute({ input: args, context: { planId } }) {
                 const { plan, task } = taskFor(actions.getActivePlan(planId), args.task.id);
                 if (!plan) return inactivePlan();
-                if (!task) return { success: false, error: { code: 'TASK_NOT_FOUND', message: 'Observe the active PlanDetail and select a current View-qualified Task Ref from that Plan.' } };
+                if (!task) return { success: false, error: { code: 'TASK_NOT_FOUND', message: 'Observe the active PlanDetail and select a current Task Ref from that Plan.' } };
                 let saved: ProjectionFeedback | null;
                 try {
                     saved = await actions.deleteTask(task.id);
@@ -374,12 +374,12 @@ export function definePlanningViews(actions: PlanningActions) {
                 return { success: true, data: { message: 'Task deleted.', ...saved } };
             },
         },
-        complete_task: { description: 'Complete the Task selected by a View-qualified Task Ref in the active PlanDetail.',
+        complete_task: { description: 'Complete the Task selected by a Task Ref in the active PlanDetail.',
             inputSchema: planDetailTaskInput,
             async execute({ input: args, context: { planId } }) {
                 const { plan, task } = taskFor(actions.getActivePlan(planId), args.task.id);
                 if (!plan) return inactivePlan();
-                if (!task) return { success: false, error: { code: 'TASK_NOT_FOUND', message: 'Observe the active PlanDetail and select a current View-qualified Task Ref from that Plan.' } };
+                if (!task) return { success: false, error: { code: 'TASK_NOT_FOUND', message: 'Observe the active PlanDetail and select a current Task Ref from that Plan.' } };
                 let completed: ProjectionFeedback | null;
                 try {
                     completed = await actions.completeTask(task.id);

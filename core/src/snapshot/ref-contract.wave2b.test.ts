@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { canonicalJson, copyJson, utf8Size } from './json.js';
 import { createSnapshotCore } from './store.js';
 import { refKey } from './snapshot-support.js';
-import { validatePreparedSnapshot } from './validate-snapshot.js';
+import { prepareSnapshotContent } from './validate-snapshot.js';
 import { SNAPSHOT_SCHEMA_VERSION, type JsonValue, type PreparedAppSnapshotDraft, type SnapshotCore } from './types.js';
 import { compileToolParameters } from '../tool/tool-parameters.js';
 
@@ -21,7 +21,7 @@ if (!refParameters.ok) throw new Error('Invalid Ref fixture');
 function draft(sourceEpoch = 1, valueA: JsonValue = { value: 'A' }, a = mountA): PreparedAppSnapshotDraft {
     return {
         schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId, instanceId,
-        sourceEpoch, capturedAt: sourceEpoch,
+        sourceEpoch,
         views: [['fd_' + a.slice(2), a], ['fd_2', mountB]].map(([id, viewInstanceId]) => ({
             toolIds: [toolId], canClose: false, id, viewInstanceId, type: 'FileDetail', name: id, body: '[File](file)',
         })),
@@ -137,10 +137,10 @@ describe('Stored Ref ownership and frozen data', () => {
             { ...descriptor, target: { kind: 'snapshot-value', payload: value } },
             { ...input.refs[key], target: value },
             { ...input.refs[key], extraAuthority: true },
-        ]) expect(validatePreparedSnapshot({ ...input, refs: { ...input.refs, [key]: ref } })).toMatchObject({
+        ]) expect(prepareSnapshotContent({ ...input, refs: { ...input.refs, [key]: ref } })).toMatchObject({
             ok: false, issue: { code: 'SNAPSHOT_INVALID' },
         });
-        expect(validatePreparedSnapshot({ ...input, tools: {
+        expect(prepareSnapshotContent({ ...input, tools: {
             [toolId]: { ...input.tools[toolId], refParams: { file: 'File' } },
         } })).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_INVALID' } });
     });
@@ -185,7 +185,7 @@ describe('Wave 2B: current JSON budgets at prospective expansion boundaries (no 
         let value: JsonValue = 'leaf';
         for (let n = 0; n < 24; n++) value = { child: value };
         expect(() => copyJson(value, argsLimits)).not.toThrow();
-        expect(validatePreparedSnapshot(draft(1, value)).ok).toBe(true);
+        expect(prepareSnapshotContent(draft(1, value)).ok).toBe(true);
         expect(() => copyJson({ file: value }, argsLimits)).toThrow('Depth budget');
     });
 

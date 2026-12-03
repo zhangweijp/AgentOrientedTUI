@@ -2,7 +2,7 @@ import { checkJsonLimits, checkWireJson, SnapshotDataError, type AppID, type Iss
 import { performance } from 'node:perf_hooks';
 import { captureSnapshotDraftEnvelope, captureViewTypes, createHostedAppInteraction, createSnapshotCore, SNAPSHOT_SCHEMA_VERSION,
     type AppInteractionPolicy, type CommitResult, type SnapshotDraftEnvelope } from '@aotui/core/host';
-import { exact, invocationObject, text, EXECUTION_MESSAGE_LIMITS, WORKER_MESSAGE_LIMITS } from '../worker-message-capture.js';
+import { exact, invocationObject, isSourceEpoch, text, EXECUTION_MESSAGE_LIMITS, WORKER_MESSAGE_LIMITS } from '../worker-message-capture.js';
 import type { ExecutionViewType } from '../../spi/runtime/execution-backend.js';
 
 type HostOptions = Parameters<typeof createHostedAppInteraction>[1];
@@ -29,7 +29,7 @@ function frameData(raw: unknown, types: ReadonlyMap<string, ExecutionViewType>, 
     checkJsonLimits(raw, WORKER_MESSAGE_LIMITS);
     const frame = record(raw, ['sourceEpoch', 'views', 'refs'], '$.frame');
     const { sourceEpoch } = frame;
-    if (typeof sourceEpoch !== 'number' || !Number.isSafeInteger(sourceEpoch) || sourceEpoch < 1)
+    if (!isSourceEpoch(sourceEpoch))
         invalid('$.frame.sourceEpoch', 'Expected a positive commit epoch');
     const tools: Record<string, ToolDescriptor> = Object.create(null);
     type DeclaredTool = Extract<ExecutionViewType, { tools: unknown }>['tools'][number];
@@ -127,7 +127,7 @@ export class SemanticSnapshotReceiver {
     private attached = false;
 
     constructor(private readonly appId: AppID, private readonly instanceId: string, private readonly now = monotonicNow) {
-        this.core = createSnapshotCore({ appId, instanceId, now });
+        this.core = createSnapshotCore({ appId, instanceId });
     }
 
     interaction(policy: AppInteractionPolicy, sampleProjection: SampleProjection, canExposeTools: boolean,
@@ -142,11 +142,20 @@ export class SemanticSnapshotReceiver {
 
     hold(snapshotId: string) { return this.core.store.acquire(snapshotId); }
 
+    get issue(): Issue | undefined {
+        const current = this.core.store.readLatest(this.appId);
+        return current.status === 'degraded' ? current.issue : undefined;
+    }
+
+    reportFailure(sourceEpoch: number, issue: Issue): void {
+        if (this.types) this.core.committer.reportPrepareFailure({ appId: this.appId, instanceId: this.instanceId, sourceEpoch, issue });
+    }
+
     accept(frame: unknown, declaration?: unknown): CommitResult {
         let envelope: SnapshotDraftEnvelope | undefined;
         try {
             const epoch = invocationObject(frame) ? Object.getOwnPropertyDescriptor(frame, 'sourceEpoch') : undefined;
-            if (epoch?.enumerable && 'value' in epoch)
+            if (epoch?.enumerable && 'value' in epoch && isSourceEpoch(epoch.value))
                 envelope = captureSnapshotDraftEnvelope({ appId: this.appId, instanceId: this.instanceId, sourceEpoch: epoch.value });
             if (this.types && declaration !== undefined) invalid('$.viewTypes', 'Open already sealed ViewTypes');
             const first = this.types ? undefined : captureViewTypes(declaration, EXECUTION_MESSAGE_LIMITS);
@@ -154,7 +163,6 @@ export class SemanticSnapshotReceiver {
             const data = frameData(frame, types, this.appId);
             const draft = {
                 schemaVersion: SNAPSHOT_SCHEMA_VERSION, ...data, appId: this.appId, instanceId: this.instanceId,
-                capturedAt: this.now(),
             };
             const result = this.core.committer.accept(draft, first);
             if (result.status !== 'rejected') this.types = types;

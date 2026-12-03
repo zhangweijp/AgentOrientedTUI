@@ -102,7 +102,7 @@ The IDE uses the App's standard `AbortSignal` to stop accepting new IDE work. It
 | Search | One dedicated Worker/App; pattern/include ≤4096 bytes; 10000 entries/candidates; 64 MiB files; 500 results; actual Worker deadline 5s |
 | Persistence | 256 KiB history/session JSON; 10 recent entries/root; existing managed session limits unchanged |
 
-Input limits intersect Runtime B1 (128 KiB captured input, 512 KiB wire and structural limits). A 4 MiB readable file does not imply a 4 MiB accepted tool write. Timed-out actual requests retain their ownership and concurrency slots until settlement.
+Input limits intersect the Runtime invocation limits (128 KiB captured input, 512 KiB wire and structural limits). A 4 MiB readable file does not imply a 4 MiB accepted tool write. Timed-out actual requests retain their ownership and concurrency slots until settlement.
 
 The Host selects pages and Tools for each model request and checks its context budget. The IDE's local display ranges and limits apply to the complete published frame.
 
@@ -132,7 +132,7 @@ The package's default factory is the only current app entry. Updating installed 
 
 ## Reproduce
 
-Build Core, then Runtime and SDK, then IDE in an isolated checkout; run the existing package suites and `tests/scoped-ide.e2e.mjs`, `scoped-ide-edges.mjs`, `scoped-ide-capacity.mjs`, `scoped-lsp.e2e.mjs`, `scoped-lsp-capacity.mjs`, `scoped-ide-performance.mjs`, each with a new JSON output path. Full workflow/performance accept `AOTUI_IDE_CONSUMER` for a clean installed consumer. Capacity tests distinguish direct business-owner checks, controlled protocol faults and actual processes; the custom LSP capacity server deliberately remains unverified for healthy cleanup. Run performance separately from other heavy tests/installations. Use explicit temporary data; tests never redirect HOME. Performance numbers and exact artifact support are recorded in the delivery's frozen profile and D6 evidence, not inferred from version ranges.
+Build Core, then Runtime and SDK, then IDE in an isolated checkout; run the existing package suites and `tests/scoped-ide.e2e.mjs`, `scoped-ide-edges.mjs`, `scoped-ide-capacity.mjs`, `scoped-lsp.e2e.mjs`, `scoped-lsp-capacity.mjs`, `scoped-ide-performance.mjs`, each with a new JSON output path. Full workflow/performance accept `AOTUI_IDE_CONSUMER` for a clean installed consumer. Capacity tests distinguish direct business-owner checks, controlled protocol faults and actual processes; the custom LSP capacity server deliberately remains unverified for healthy cleanup. Run performance separately from other heavy tests/installations. Use explicit temporary data; tests never redirect HOME. Performance numbers and exact artifact support are recorded in the delivery's verification evidence, not inferred from version ranges.
 
 ## Local terminal from exact installed packages
 

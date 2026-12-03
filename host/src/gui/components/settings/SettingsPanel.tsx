@@ -15,7 +15,7 @@ import { McpTab } from './mcp/McpTab.js';
 import { AppsTab } from './apps/AppsTab.js';
 import { SkillsTab } from './skills/SkillsTab.js';
 import { ImTab } from './im/ImTab.js';
-import { SettingsErrorBoundary } from './SettingsErrorBoundary.js';
+import { ErrorBoundary } from '../../ErrorBoundary.js';
 import { useScreenReaderAnnouncement } from './hooks/useScreenReaderAnnouncement.js';
 import type { SettingsPanelProps, SettingsTabKey } from './types.js';
 
@@ -223,7 +223,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     </h1>
 
                     {/* Tab Content with fade transition - wrapped in error boundary */}
-                    <SettingsErrorBoundary>
+                    <ErrorBoundary
+                        scope="SettingsPanel"
+                        description="An error occurred while loading the settings panel. Please try again or contact support if the problem persists."
+                    >
                         <div
                             key={activeTab}
                             role="tabpanel"
@@ -245,7 +248,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                             {activeTab === 'skills' && <SkillsTab projectPath={currentProjectPath} />}
                             {activeTab === 'im' && <ImTab />}
                         </div>
-                    </SettingsErrorBoundary>
+                    </ErrorBoundary>
 
                 </div>
             </div>

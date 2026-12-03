@@ -113,8 +113,4 @@ export class SkillCatalogService {
         const all = await this.listSkills();
         return all.find((skill) => skill.name === name);
     }
-
-    invalidate(): void {
-        this.cache = null;
-    }
 }

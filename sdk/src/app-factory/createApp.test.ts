@@ -4,6 +4,7 @@ import type { PreparedAppSnapshotDraft } from '@aotui/core';
 import { bindAuthor } from '../../tests/fixtures/static-tool-cases.mjs';
 import * as SDK from '../index.js';
 import { createApp, defineViewType, type AppAuthorContext, type FrameRef, type ViewType } from '../index.js';
+import { capturePublication, type FrameCopier } from './frames.js';
 
 const Guide = defineViewType({ name: 'Guide', id: 'instructions', staticText: '# Fixed guide' });
 const Directory = defineViewType({ name: 'Directory', multiplicity: 'single' });
@@ -421,7 +422,7 @@ describe('TypeScript App factory', () => {
         await new Promise<void>(resolve => setImmediate(resolve));
     });
 
-    it('validates array link indexes against the actual value without reading elements', () => {
+    it('validates array link indexes against captured values without invoking getters', () => {
         const page = Directory;
         let escaped!: (label: string, index?: number) => string;
         page.frame(({ ref }) => {
@@ -435,16 +436,16 @@ describe('TypeScript App factory', () => {
                 expect(() => Reflect.apply(list.link, undefined, ['Invalid', index]))
                     .toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref entries' }));
             }
-            const sparse = ref('sparse', new Array<string>(1), arrayOptions);
-            expect(() => sparse.link('Missing', 0)).toThrow(expect.objectContaining({ path: 'Ref sparse' }));
+            expect(() => ref('sparse', new Array<string>(1), arrayOptions))
+                .toThrow(expect.objectContaining({ code: 'SNAPSHOT_SERIALIZATION_ERROR', path: 'Ref sparse.value' }));
             const scalar = ref('entry', 'not an array', { scope: 'private', schema: { type: 'string' } });
             expect(() => Reflect.apply(scalar.link, undefined, ['Invalid', 0]))
                 .toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref entry' }));
 
             const read = vi.fn(() => 'value');
             const array = Object.defineProperty(['value'], '0', { get: read });
-            const linked = ref('with_accessor', array, arrayOptions);
-            expect(linked.link('First', 0)).toBe('[First](with_accessor[0])');
+            expect(() => ref('with_accessor', array, arrayOptions))
+                .toThrow(expect.objectContaining({ code: 'SNAPSHOT_SERIALIZATION_ERROR', path: 'Ref with_accessor.value[0]' }));
             expect(read).not.toHaveBeenCalled();
             return { body: list.link('First', 0) };
         });
@@ -507,7 +508,7 @@ describe('TypeScript App factory', () => {
         } finally { await run.close(); }
     });
 
-    it('captures nested ArrayRef Schema at declaration and copies the data at publish time', async () => {
+    it('captures nested ArrayRef Schema and its data at registration', async () => {
         const schema = { type: 'array', items: { type: 'string', minLength: 1 } };
         const values = ['initial'];
         const page = Directory;
@@ -531,18 +532,19 @@ describe('TypeScript App factory', () => {
             const [previous] = Object.values(draftOf(run).refs);
             expect(previous).toMatchObject({
                 itemType: 'Entry', valueSchema: { type: 'array', items: { type: 'string', minLength: 1 } },
-                value: ['first'],
+                value: ['initial'],
             });
             expect(publish(stricter)).toMatchObject({
                 ok: false, issue: { code: 'SNAPSHOT_INVALID', path: expect.stringContaining('entries') },
             });
             values[0] = 'second-published';
-            expect(publish(stricter).ok).toBe(true);
+            expect(publish(stricter).ok).toBe(false);
+            expect(publish(makeFrame()).ok).toBe(true);
             expect(Object.values(draftOf(run).refs)[0]).toMatchObject({
                 itemType: 'Entry', valueSchema: { type: 'array', items: { type: 'string', minLength: 10 } },
                 value: ['second-published'],
             });
-            expect(previous!.value).toEqual(['first']);
+            expect(previous!.value).toEqual(['initial']);
 
         } finally { await run.close(); }
     });
@@ -763,7 +765,10 @@ describe('TypeScript App factory', () => {
                     Object.defineProperty({}, 'id', { get: getter, enumerable: true })]) {
                     const result = app.publish(() => [page.frame({ key: 'detail', body: 'invalid context', context: { target } } as never)]);
                     expect(result).toMatchObject({ ok: false, issue: {
-                        code: 'SNAPSHOT_SERIALIZATION_ERROR', path: '$.views[0].context',
+                        code: 'SNAPSHOT_SERIALIZATION_ERROR', path: '$.frame.context',
+                    } });
+                    expect(Object.getOwnPropertyDescriptor(result, 'cause')).toMatchObject({ enumerable: false, value: {
+                        path: expect.stringContaining('$.frame.context["target"]'),
                     } });
                     expect(JSON.stringify(result)).not.toContain('target');
                 }
@@ -778,7 +783,7 @@ describe('TypeScript App factory', () => {
         } finally { await run.close(); }
     });
 
-    it('leaves Ref and Context capture to Core before enabled callbacks, including on recovery', async () => {
+    it('keeps prebuilt Ref and Context values across failed and successful commits', async () => {
         const refValue = { title: 'Original' }, contextValue = { title: 'Original' };
         const enumerateRef = vi.fn(Reflect.ownKeys), enumerateContext = vi.fn(Reflect.ownKeys);
         const value = new Proxy(refValue, { ownKeys: enumerateRef });
@@ -809,8 +814,10 @@ describe('TypeScript App factory', () => {
             context,
         }));
         const detailFrame = buildDetail(value);
-        expect(enumerateRef).not.toHaveBeenCalled();
-        expect(enumerateContext).not.toHaveBeenCalled();
+        expect(enumerateRef).toHaveBeenCalledOnce();
+        expect(enumerateContext).toHaveBeenCalledOnce();
+        refValue.title = 'Mutation after building';
+        contextValue.title = 'Mutation after building';
         const controlFrame = control.frame({ body: 'Control' });
         const run = bind();
         try {
@@ -835,7 +842,7 @@ describe('TypeScript App factory', () => {
             cycle.next = cycle;
             for (const malformed of [getValue, cycle, { title: 'Non-JSON', extra: () => {} }]) {
                 expect(author.publish(() => [controlFrame, buildDetail(malformed)])).toMatchObject({
-                    ok: false, issue: { code: 'SNAPSHOT_SERIALIZATION_ERROR', path: expect.stringContaining('$.views[1].refs[0]["value"]') },
+                    ok: false, issue: { code: 'SNAPSHOT_SERIALIZATION_ERROR', path: expect.stringContaining('Ref entry.value') },
                 });
             }
             expect(getTitle).not.toHaveBeenCalled();
@@ -851,10 +858,198 @@ describe('TypeScript App factory', () => {
             expect(repaired.sourceEpoch).toBe(before.sourceEpoch + 1);
             expect(repaired.views[1]).toMatchObject({ id: originalDetail.id, viewInstanceId: originalDetail.viewInstanceId });
             expect(exportToolSchema).toHaveBeenCalledOnce();
-            expect(enumerateRef).toHaveBeenCalledTimes(3);
-            expect(enumerateContext).toHaveBeenCalledTimes(3);
-            expect(Object.values(repaired.refs)[0]?.value).toEqual({ title: 'Mutation from enabled' });
+            expect(enumerateRef).toHaveBeenCalledOnce();
+            expect(enumerateContext).toHaveBeenCalledOnce();
+            expect(Object.values(repaired.refs)[0]?.value).toEqual({ title: 'Original' });
+            expect(repaired.viewContexts?.[originalDetail.id]).toEqual({ title: 'Original' });
             expect(record?.value).toEqual({ title: 'Original' });
+        } finally { await run.close(); }
+    });
+
+    it('selects array elements from each Ref as registered, even within one builder', async () => {
+        const Detail = defineViewType<{ version: string }>()({
+            name: 'Detail', multiplicity: 'multiple',
+            tools: { read: { description: 'Read the original version', execute: ({ context }) => ({ success: true, data: context }) } },
+        });
+        const rows = ['A', 'B'];
+        const options = { scope: 'public', schema: { type: 'array', items: { type: 'string' } } } as const;
+        const context = { version: 'v1' };
+        const prebuilt = Detail.frame(({ ref }) => {
+            const selected = ref('rows', rows, options);
+            rows.pop();
+            return { key: 'original', body: selected.link('B', 1), context };
+        });
+        rows.unshift('B');
+        context.version = 'v2';
+        const run = bind();
+        try {
+            await run.open(createApp({ app_name: 'files', initialize(app) {
+                app.defineViewTypes([Detail]);
+                const result = app.publish(() => {
+                    const second = Detail.frame(({ ref }) => ({
+                        key: 'second', body: ref('rows', rows, options).link('B', 0), context,
+                    }));
+                    rows.reverse();
+                    context.version = 'v3';
+                    const third = Detail.frame(({ ref }) => ({
+                        key: 'third', body: ref('rows', rows, options).link('A', 0), context,
+                    }));
+                    return [prebuilt, second, third];
+                });
+                expect(result.ok).toBe(true);
+            } }));
+            const draft = draftOf(run);
+            expect(draft.views.map(view => view.body)).toEqual(['[B](rows[1])', '[B](rows[0])', '[A](rows[0])']);
+            expect(Object.values(draft.refs).map(ref => ref.value)).toEqual([['A', 'B'], ['B', 'A'], ['A', 'B']]);
+            const [view] = draft.views;
+            expect(Object.values(draft.viewContexts ?? {})).toEqual([{ version: 'v1' }, { version: 'v2' }, { version: 'v3' }]);
+            expect(await run.invokeTool(draft.tools[view!.toolIds[0]!]!, {
+                viewId: view!.id, viewInstanceId: view!.viewInstanceId,
+            }, {}, draft.viewContexts?.[view!.id])).toMatchObject({ status: 'completed', result: { data: { version: 'v1' } } });
+        } finally { await run.close(); }
+    });
+
+    it.each(['refs', 'pages'] as const)('bounds early copies across all %s in one builder', async mode => {
+        const Page = defineViewType<{ note: string }>()({
+            name: 'Page', multiplicity: 'multiple', onClose: { execute: () => ({ success: true }) },
+        });
+        const value = 'x'.repeat(8 * 1024 * 1024);
+        const options = { scope: 'private', schema: { type: 'string' } } as const;
+        let attempted = 0;
+        const run = bind();
+        try {
+            await run.open(createApp({ app_name: 'files', initialize(app) {
+                app.defineViewTypes([Page]);
+                const small = Page.frame({ key: 'small', body: 'Small page', context: { note: '' } });
+                const result = app.publish(() => Array.from({ length: mode === 'pages' ? 100 : 1 }, (_, index) =>
+                    Page.frame(({ ref }) => {
+                        if (mode === 'refs') {
+                            for (; attempted < 100; attempted++) ref('r' + attempted, value, options);
+                        } else attempted++;
+                        return { key: String(index), body: 'Large page', context: { note: value } };
+                    })));
+                expect(result).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_CAPACITY' } });
+                expect(attempted).toBe(mode === 'refs' ? 5 : 6);
+                const retried = app.publish(() => [small]);
+                expect(retried.ok && retried.viewId(Page, 'small')).toBe('Page_1');
+            } }));
+            expect(draftOf(run).views[0]?.body).toBe('Small page');
+        } finally { await run.close(); }
+    });
+
+    it('shares early Ref and Context capture across registered SDK components', async () => {
+        vi.resetModules();
+        const component = await import('../index.js');
+        expect(component.defineViewType).not.toBe(defineViewType);
+        const Local = defineViewType<{ note: string }>()({
+            name: 'Local', multiplicity: 'single', onClose: { execute: () => ({ success: true }) },
+        });
+        const Foreign = component.defineViewType({ name: 'Foreign', multiplicity: 'multiple' });
+        const prebuilt = Foreign.frame({ key: 'existing', body: 'Existing page' });
+        const note = 'x'.repeat(25 * 1024 * 1024);
+        const madeRef = vi.fn();
+        const run = bind();
+        let author!: AppAuthorContext;
+        try {
+            await run.open(createApp({ app_name: 'files', initialize(app) {
+                author = app;
+                app.defineViewTypes([Local, Foreign]);
+                expect(app.publish(() => [prebuilt]).ok).toBe(true);
+            } }));
+            const original = draftOf(run).views[0];
+            const result = author.publish(() => [
+                Local.frame({ body: 'Large Context', context: { note } }),
+                Foreign.frame(({ ref }) => {
+                    ref('large', note, { scope: 'private', schema: { type: 'string' } });
+                    madeRef();
+                    return { key: 'replacement', body: 'Large Ref' };
+                }),
+            ]);
+            expect(result).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_CAPACITY', path: 'Ref large.value' } });
+            expect(madeRef).not.toHaveBeenCalled();
+            expect(author.publish(() => [prebuilt]).ok).toBe(true);
+            expect(draftOf(run).views).toEqual([original]);
+        } finally { await run.close(); }
+    });
+
+    it('revokes the copy function and restores every scope when a restoration fails', () => {
+        const errors = { build: new Error('build failed'), restore: new Error('restore failed') };
+        const left = vi.fn();
+        let retained!: FrameCopier;
+        const scopes = new Set([
+            (copy: FrameCopier) => { retained = copy; return left; },
+            () => () => { throw errors.restore; },
+        ]);
+        const copier = Object.assign(vi.fn(() => null), { reserveNodes: vi.fn() });
+        expect(() => capturePublication(scopes, () => {
+            expect(retained).not.toHaveProperty('reserveNodes');
+            expect(retained({}, '$.test')).toBeNull();
+            throw errors.build;
+        }, copier)).toThrow(errors.build);
+        expect(left).toHaveBeenCalledOnce();
+        expect(() => retained({}, '$.test')).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID' }));
+        expect(copier).toHaveBeenCalledOnce();
+        expect(() => capturePublication(scopes, () => [], copier)).toThrow(errors.restore);
+        expect(left).toHaveBeenCalledTimes(2);
+    });
+
+    it('isolates nested publications and restores the outer capture budget', async () => {
+        const Page = defineViewType<{ note: string }>()({
+            name: 'Page', multiplicity: 'single', onClose: { execute: () => ({ success: true }) },
+        });
+        const note = 'x'.repeat(25 * 1024 * 1024);
+        const large = () => Page.frame({ body: 'Large', context: { note } });
+        const small = () => Page.frame({ body: 'Small', context: { note: '' } });
+        const inner = bind();
+        const outer = bind();
+        let publishInner!: AppAuthorContext['publish'];
+        let innerResult: ReturnType<AppAuthorContext['publish']> | undefined;
+        try {
+            await inner.open(createApp({ app_name: 'inner', initialize(app) {
+                app.defineViewTypes([Page]);
+                publishInner = app.publish;
+                expect(app.publish(() => [small()]).ok).toBe(true);
+            } }));
+            await outer.open(createApp({ app_name: 'outer', initialize(app) {
+                app.defineViewTypes([Page]);
+                const result = app.publish(() => {
+                    const first = large();
+                    innerResult = publishInner(() => [large()]);
+                    large();
+                    return [first];
+                });
+                expect(result).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_CAPACITY', path: '$.frame.context' } });
+                expect(app.publish(() => [small()]).ok).toBe(true);
+            } }));
+            expect(innerResult).toMatchObject({ ok: true });
+            expect(draftOf(outer).views[0]?.body).toBe('Small');
+        } finally { await Promise.all([inner.close(), outer.close()]); }
+    });
+
+    it('counts a reused value at each occurrence and at its final Frame depth', async () => {
+        const Page = defineViewType<{ data: string }>()({
+            name: 'Page', multiplicity: 'multiple', onClose: { execute: () => ({ success: true }) },
+        });
+        const run = bind();
+        try {
+            await run.open(createApp({ app_name: 'files', initialize(app) {
+                app.defineViewTypes([Page]);
+                const repeated = app.publish(() => {
+                    const frame = Page.frame({ key: 'large', body: 'Large', context: { data: 'x'.repeat(8 * 1024 * 1024) } });
+                    return Array.from({ length: 7 }, (_, index) => ({ ...frame, key: String(index) }));
+                });
+                expect(repeated).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_CAPACITY', path: '$.views[5].context' } });
+                let nested: object = {};
+                for (let i = 0; i < 159; i++) nested = { entry: nested };
+                const tooDeep = app.publish(() => [Page.frame(({ ref }) => {
+                    ref('detail', nested, { scope: 'private', schema: { type: 'object' } });
+                    return { key: 'deep', body: 'Deep', context: { data: '' } };
+                })]);
+                expect(tooDeep).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_SERIALIZATION_ERROR',
+                    path: expect.stringContaining('$.views[0].refs') } });
+                const healthy = app.publish(() => [Page.frame({ key: 'first', body: 'Ready', context: { data: '' } })]);
+                expect(healthy.ok && healthy.viewId(Page, 'first')).toBe('Page_1');
+            } }));
         } finally { await run.close(); }
     });
 

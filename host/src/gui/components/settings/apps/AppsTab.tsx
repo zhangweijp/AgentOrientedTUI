@@ -447,7 +447,7 @@ const AddAgentAppModal: React.FC<{
                             <div>
                                 <div className="text-[14px] font-medium text-[var(--color-text-primary)]">Install From npm</div>
                                 <div className="text-[12px] text-[var(--color-text-tertiary)] mt-1 leading-5">
-                                    Use a published package such as `@agentina/aotui-ide`.
+                                    Use a published npm package name for an AOTUI app.
                                 </div>
                             </div>
                             <SelectionIndicator active={installMode === 'npm'} />
@@ -496,7 +496,7 @@ const AddAgentAppModal: React.FC<{
                             }
                         }}
                         className="mt-3 w-full px-3 py-2 rounded-xl bg-[var(--mat-input-bg)] border border-[var(--mat-border)] text-[13px] focus:outline-none focus:border-[var(--color-accent)]"
-                        placeholder={installMode === 'npm' ? '@agentina/aotui-ide' : '/path/to/local-app'}
+                        placeholder={installMode === 'npm' ? '@scope/my-aotui-app' : '/path/to/local-app'}
                     />
 
                     <div className="mt-3 rounded-xl bg-[var(--mat-content-bg)] border border-[var(--mat-border)] px-3 py-2 text-[11px] text-[var(--color-text-tertiary)] leading-5">

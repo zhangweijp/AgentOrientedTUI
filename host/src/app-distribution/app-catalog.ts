@@ -201,13 +201,7 @@ export class AppCatalog {
     }
 
     async installAll(desktop: IDesktop, options?: AppInstallOptions): Promise<AppInstallResult[]> {
-        const suppliedConfig = options?.dynamicConfig;
-        if (Object.hasOwn(suppliedConfig ?? {}, 'AOTUI_APP_NAME')) {
-            throw new AOTUIError('CONFIG_INVALID', {
-                reason: 'AOTUI_APP_NAME is reserved for Host-assigned App identities and cannot be overridden in launchConfig.',
-            });
-        }
-        const config = { ...suppliedConfig };
+        const config = { ...options?.dynamicConfig };
         if (config.AOTUI_DATA_DIR === undefined) {
             config.AOTUI_DATA_DIR = process.env.AOTUI_DATA_DIR || path.join(os.homedir(), '.aotui', 'data');
         }

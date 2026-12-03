@@ -1,4 +1,4 @@
-import { APP_PROTOCOL as protocol, APP_PROTOCOL_MAJOR as major, checkJsonLimits, checkWireJson, type JsonObject, type JsonValue } from '@aotui/core';
+import { APP_PROTOCOL as protocol, APP_PROTOCOL_MAJOR as major, checkJsonLimits, checkWireJson, sanitizeDiagnosticText, type JsonObject, type JsonValue } from '@aotui/core';
 import {
     captureExecutionUpdate, exact, EXECUTION_MESSAGE_LIMITS, invocationObject, readExecutionReply, text, WORKER_MESSAGE_LIMITS,
 } from './worker-message-capture.js';
@@ -68,7 +68,7 @@ export function externalAppProtocol(
         }
         if (packet.protocol !== protocol || packet.major !== major) {
             fail('PROTOCOL_UNSUPPORTED', `This Runtime supports ${protocol} major ${major}. App offered ${
-                text(packet.protocol) ? packet.protocol.slice(0, 128) : '<invalid identity>'} major ${
+                text(packet.protocol) ? sanitizeDiagnosticText(packet.protocol, 128) : '<invalid identity>'} major ${
                 typeof packet.major === 'number' ? packet.major : '<invalid version>'}.`,
                 packet.protocol === protocol ? '$.major' : '$.protocol');
             return;
@@ -85,7 +85,7 @@ export function externalAppProtocol(
         }
         const missing = required.find(name => !offered.includes(name) || !supported.some(known => known === name));
         if (missing) {
-            fail('CAPABILITY_REQUIRED', 'App requires unsupported capability ' + missing.slice(0, 128) + '.', '$.requires');
+            fail('CAPABILITY_REQUIRED', 'App requires unsupported capability ' + sanitizeDiagnosticText(missing, 128) + '.', '$.requires');
             return;
         }
         capabilities = supported.filter(name => offered.includes(name));
@@ -106,7 +106,7 @@ export function externalAppProtocol(
         if (greeting !== undefined) {
             const id = greeting;
             greeting = undefined;
-            if (!lineLimits) checkJsonLimits(value, WORKER_MESSAGE_LIMITS);
+            checkJsonLimits(value, WORKER_MESSAGE_LIMITS);
             negotiate(id, value);
             return;
         }

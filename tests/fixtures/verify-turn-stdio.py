@@ -52,7 +52,7 @@ def released(outcome):
 
 
 def verify_stream(example, executable, examples):
-    vectors = json.loads((examples / "stdio-v6-vectors.json").read_text(encoding="utf-8"))
+    vectors = json.loads((examples / "stdio-v7-vectors.json").read_text(encoding="utf-8"))
     required = {"id": 2, "method": "initialize", "params": vectors["initialize"]["params"]}
     wire = b'{"id":1,"method":"listApps"}\n' + json.dumps(required).encode() + b"\r\n"
     wire += b'\xff\n' + b'x' * (1024 * 1024 + 1) + b'\n{"id":3,"method":"desktop"}'
@@ -62,7 +62,7 @@ def verify_stream(example, executable, examples):
     assert by_id[1]["error"]["code"] == "PROTOCOL_UNSUPPORTED"
     assert by_id[2]["result"] == vectors["initialize"]["result"]
     assert isinstance(by_id[3]["result"]["id"], str)
-    assert [reply["error"]["code"] for reply in replies if reply["id"] is None] == ["INVALID_JSON", "INVALID_REQUEST"]
+    assert [reply["error"]["code"] for reply in replies if reply["id"] is None] == ["INVALID_JSON", "REQUEST_CAPACITY"]
     for options in ({"major_version": vectors["unsupportedMajor"]}, {"required": ["missing-host-feature"]}):
         try:
             example.RuntimeClient(executable, **options)
@@ -87,6 +87,14 @@ def verify_stream(example, executable, examples):
                 expected["turnId"] = turn
             assert result == expected, result
         assert client.current_turn is None
+    # LT-01: Verify Python RuntimeClient survives uncorrelated id:null diagnostics and timed-out late replies without breaking unrelated pending calls.
+    with example.RuntimeClient(executable) as client:
+        with client._lock:
+            client.process.stdin.write('{"id":1.0000000000000001,"method":"desktop"}\n')
+            client.process.stdin.flush()
+        uncorr = client.next_uncorrelated(timeout=5)
+        assert uncorr["id"] is None and uncorr["error"]["code"] == "INVALID_REQUEST", uncorr
+        assert isinstance(client.call("desktop", timeout=5)["id"], str)
     return len(replies) + 2 + len(vectors["retiredMethods"]) + len(vectors["emptyTurn"])
 
 
@@ -116,13 +124,13 @@ def comparable_presentation(presentation, instance_id, turn_id=None):
     adoption = dict(presentation["adoption"])
     if turn_id is not None:
         assert adoption.pop("turnId") == turn_id
-    assert set(adoption) == {"apps", "systemRoutes"}
+    assert set(adoption) == {"entrances", "apps", "systemRoutes"}
     return normalize({**presentation, "adoption": adoption})
 
 
 def verify_files(example, executable, consumer, fixtures):
-    vectors = json.loads((fixtures / "stdio-v6" / "vectors.json").read_text(encoding="utf-8"))
-    installed, module = fixture_app(consumer, fixtures / "stdio-v6")
+    vectors = json.loads((fixtures / "stdio-v7" / "vectors.json").read_text(encoding="utf-8"))
+    installed, module = fixture_app(consumer, fixtures / "stdio-v7")
     with installed, TemporaryDirectory(prefix="aotui-stdio-data-") as scratch, \
             example.RuntimeClient(executable, required=["output-events"], optional=["future-output"]) as client:
         folder = Path(scratch)
@@ -218,7 +226,8 @@ def verify_files(example, executable, consumer, fixtures):
             assert comparable_presentation(projection["presentation"], projection["instanceId"]) == comparable_presentation(
                 presented, app["instanceId"], folded_turn)
             assert presented["adoption"]["turnId"] == folded_turn
-            assert presented["adoption"]["apps"] == [{**identity, "views": [{"viewId": "Index", "nativeToolIds": [], "ptcToolIds": []}],
+            assert presented["adoption"]["entrances"] == ["native"]
+            assert presented["adoption"]["apps"] == [{**identity, "views": [{"viewId": "Index", "toolIds": []}],
                                                        "refs": [], "closeViewIds": [a["id"], b["id"]]}]
             a_presented = next(view["content"] for view in presented["views"] if view["viewId"] == a["id"])
             assert vectors["foldedNote"] in ElementTree.fromstring(a_presented).text and not "Available references" in a_presented
@@ -289,7 +298,7 @@ def verify_files(example, executable, consumer, fixtures):
 
 
 def verify_chosen_routes(example, executable, consumer, fixtures):
-    installed, module = fixture_app(consumer, fixtures / "stdio-v6")
+    installed, module = fixture_app(consumer, fixtures / "stdio-v7")
     with installed, TemporaryDirectory(prefix="aotui-stdio-route-choice-") as scratch, example.RuntimeClient(executable) as client:
         folders = {name: Path(scratch) / name for name in ("alpha", "beta")}
         for name, folder in folders.items():
@@ -337,18 +346,44 @@ def verify_chosen_routes(example, executable, consumer, fixtures):
             grant = lambda view: {"viewId": view["id"], "toolIds": view["toolIds"]}
             left_name = f"{left['appId']}-File-edit"
             right_name = f"{right['appId']}-File-edit"
-            allowed = present(turn, [app_choice(left, nativeViews=[grant(left_a)], ptcViews=[grant(left_b)]),
-                                     app_choice(right, nativeViews=[], ptcViews=[grant(right_b)])], "alpha", "beta")
-            swapped = present(turn, [app_choice(left, nativeViews=[grant(left_b)], ptcViews=[grant(left_a)]),
-                                     app_choice(right, nativeViews=[], ptcViews=[grant(right_b)])], "alpha", "beta")
-            assert allowed["adoption"]["apps"] != swapped["adoption"]["apps"]
-            assert right_name in [tool["name"] for tool in allowed["ptcTools"]]
-            assert right_name not in [tool["name"] for tool in allowed["tools"]]
+            invalid = [app_choice(left, viewGrants=[grant(left_a)], unexpected=True),
+                       app_choice(right, viewGrants=[grant(right_b)])]
+            error = rejected(example, client, "TURN_SELECTION_INVALID", "presentTurn", turnId=turn, apps=invalid,
+                             capabilities=[], catalog=[{"installationId": "alpha"}, {"installationId": "beta"}], entrances=["native", "ptc"])
+            assert error["path"] == "$.apps[0].unexpected"
+            assert client.current_turn == candidate_a["adoption"]["turnId"]
+            allowed = present(turn, [app_choice(left, viewGrants=[grant(left_a)]),
+                                     app_choice(right, viewGrants=[grant(right_b)])],
+                              "alpha", "beta", entrances=["native", "ptc"])
+            assert allowed["adoption"]["entrances"] == ["native", "ptc"]
+            ptc_names = [tool["name"] for tool in allowed["ptcTools"]]
+            native_names = [tool["name"] for tool in allowed["tools"] if "toolId" in tool]
+            assert ptc_names == native_names and left_name in ptc_names and right_name in ptc_names
+            for tool in allowed["ptcTools"]:
+                matching = next(item for item in allowed["tools"] if item["name"] == tool["name"])
+                assert matching["description"] == tool["description"] and "Receiving view_id" not in tool["description"]
+            choice = allowed["adoption"]["apps"][0]
+            forged = {
+                **allowed["adoption"],
+                "apps": [{**choice, "views": [{**view, "unexpected": True} for view in choice["views"]]},
+                         *allowed["adoption"]["apps"][1:]],
+            }
+            assert client.call("adoptTurn", turnId=turn, presentation=forged)["issue"]["code"] == "TURN_SELECTION_INVALID"
+            assert client.current_turn == candidate_a["adoption"]["turnId"]
+            assert invoke(candidate_a, "system-open_app", "open", installation_id="alpha") == alpha
             wrong_turn = client.call("adoptTurn", turnId=turn, presentation=candidate_a["adoption"])
             assert wrong_turn["status"] == "rejected" and client.current_turn == candidate_a["adoption"]["turnId"]
             activate(allowed)
-            assert invoke(allowed, left_name, "wrong", view_id=left_b["id"], text="bad")["issue"]["code"] == "TOOL_UNAVAILABLE"
-            assert invoke(allowed, right_name, "wrong", view_id=right_b["id"], text="bad")["issue"]["code"] == "TOOL_UNAVAILABLE"
+            # Unauthorized pages (left_b, right_a) are rejected by BOTH Native and PTC, leaving disk untouched.
+            assert invoke(allowed, left_name, "wrong-native-left", view_id=left_b["id"], text="bad")["issue"]["code"] == "TOOL_UNAVAILABLE"
+            assert invoke(allowed, right_name, "wrong-native-right", view_id=right_a["id"], text="bad")["issue"]["code"] == "TOOL_UNAVAILABLE"
+            left_binding = next(tool for tool in allowed["ptcTools"] if tool["name"] == left_name)
+            right_binding = next(tool for tool in allowed["ptcTools"] if tool["name"] == right_name)
+            denied_ptc = client.call("invoke", turnId=turn, kind="tool", appId=left_binding["appId"], toolId=left_binding["toolId"],
+                                     invocationId=example.invocation_id(client.desktop_id, turn, "wrong-ptc-left", 1),
+                                     viewId=left_b["id"], args={"text": "bad"})
+            assert denied_ptc["status"] == "rejected" and not denied_ptc["admitted"]
+            assert (folders["alpha"] / "B.txt").read_text() == "alpha:B" and (folders["beta"] / "A.txt").read_text() == "beta:A"
             old_input = client.call("invoke", turnId=turn, kind="tool", toolId=left_a["toolIds"][0],
                                     appId=left["appId"], viewId=left_a["id"], invocationId="old", input={"text": "bad"})
             assert old_input["issue"]["code"] == "INVOCATION_INVALID"
@@ -358,12 +393,14 @@ def verify_chosen_routes(example, executable, consumer, fixtures):
             assert example.completed(invoke(allowed, left_name, call_id, view_id=left_a["id"], text="$ref." + ref_for(right, right_a))) == native
             assert (folders["alpha"] / "A.txt").read_text() == "beta:A"
 
-            # A custom PTC Host dispatches only a receiver it actually published and submits explicit slot intent.
+            # Both Native and PTC work on authorized right_b under the same shared grant.
             projected = next(app for app in allowed["adoption"]["apps"] if app["appId"] == right["appId"])
-            binding = next(tool for tool in allowed["ptcTools"] if tool["name"] == right_name)
-            receiver = next(view for view in projected["views"] if binding["toolId"] in view["ptcToolIds"])
+            receiver = next(view for view in projected["views"] if right_binding["toolId"] in view["toolIds"])
+            assert receiver["viewId"] == right_b["id"]
+            example.completed(invoke(allowed, right_name, "native-right-b", view_id=right_b["id"], text="native:B"))
+            assert (folders["beta"] / "B.txt").read_text() == "native:B"
             child = example.invocation_id(client.desktop_id, turn, call_id, 1)
-            example.completed(client.call("invoke", turnId=turn, kind="tool", appId=binding["appId"], toolId=binding["toolId"],
+            example.completed(client.call("invoke", turnId=turn, kind="tool", appId=right_binding["appId"], toolId=right_binding["toolId"],
                                           invocationId=child, viewId=receiver["viewId"], args={"text": "$ref.literal"}))
 
         with example.turn_scope(client, keep_active=True) as next_turn:
@@ -373,14 +410,37 @@ def verify_chosen_routes(example, executable, consumer, fixtures):
             next_receipt = example.completed(invoke(second, left_name, call_id, view_id=left_a["id"], text="$$ref.kept"))
             assert next_receipt["invocationId"] != native["invocationId"]
             assert (folders["alpha"] / "A.txt").read_text() == "$ref.kept" and (folders["beta"] / "B.txt").read_text() == "$ref.literal"
-            assert [len((folder / "writes.jsonl").read_text().splitlines()) for folder in folders.values()] == [2, 1]
+            assert [len((folder / "writes.jsonl").read_text().splitlines()) for folder in folders.values()] == [2, 2]
+        # Pure low-level Python Host chain (no presentTurn / invokeNative) + LT-06 inspectRef active vs expired parity.
         with example.turn_scope(client) as low_level:
-            assert client.call("observe", turnId=low_level, apps=[]) == {"status": "observed", "apps": []}
-            assert client.call("adoptTurn", turnId=low_level, selection={"apps": []})["status"] == "adopted"
+            low_obs = client.call("observe", turnId=low_level, apps=[alpha["app"], beta["app"]])
+            assert all(item["status"] == "observed" for item in low_obs["apps"])
+            low_left, low_right = [item["observation"] for item in low_obs["apps"]]
+            low_left_a = next(view for view in low_left["views"] if view["name"] == "A.txt")
+            low_right_a = next(view for view in low_right["views"] if view["name"] == "A.txt")
+            low_selection = {"apps": [
+                {"appId": low_left["appId"], "instanceId": low_left["instanceId"],
+                 "views": [{"viewId": low_left_a["id"], "toolIds": low_left_a["toolIds"]}],
+                 "refs": [], "closeViewIds": []},
+                {"appId": low_right["appId"], "instanceId": low_right["instanceId"],
+                 "views": [{"viewId": low_right_a["id"], "toolIds": []}],
+                 "refs": [{"viewId": low_right_a["id"], "refId": "content"}], "closeViewIds": []},
+            ]}
+            assert client.call("adoptTurn", turnId=low_level, selection=low_selection)["status"] == "adopted"
             unused = client.call("invokeNative", turnId=low_level, name="system-open_app", callId="low", args={"installation_id": "alpha"})
             assert unused["issue"]["code"] == "TOOL_UNAVAILABLE"
+            # LT-06: active Turn bad address -> REF_INSPECTION_INVALID; cross-App low-level refSlots invoke + receipt.
+            assert client.call("inspectRef", turnId=low_level, address="not-valid", mode="value")["issue"]["code"] == "REF_INSPECTION_INVALID"
+            low_receipt = example.completed(client.call(
+                "invoke", turnId=low_level, kind="tool", appId=low_left["appId"], toolId=low_left_a["toolIds"][0],
+                viewId=low_left_a["id"], invocationId="low-cross-app",
+                args={"text": ref_for(low_right, low_right_a)}, refSlots=[{"param": "text"}],
+            ))
+            assert client.call("readReceipt", app=alpha["app"], invocationId="low-cross-app") == low_receipt
+            assert (folders["alpha"] / "A.txt").read_text() == "beta:A"
+        assert client.call("inspectRef", turnId=low_level, address="not-valid", mode="value")["issue"]["code"] == "TURN_NOT_ACTIVE"
         assert released(client.call("shutdown"))["ok"]
-    return {"apps": len(folders), "writes": [2, 1], "recoveredSharedCallIdAcrossTurns": True}
+    return {"apps": len(folders), "writes": [3, 2], "recoveredSharedCallIdAcrossTurns": True, "lowLevelCrossApp": True}
 
 
 def verify_numeric(example, executable, consumer, fixtures):
@@ -425,6 +485,7 @@ def verify_command(example, executable, examples):
                                              ("major-2", "major=2", "PROTOCOL_UNSUPPORTED", "$.major"),
                                              ("major-3", "major=3", "PROTOCOL_UNSUPPORTED", "$.major"),
                                              ("major-4", "major=4", "PROTOCOL_UNSUPPORTED", "$.major"),
+                                             ("major-5", "major=5", "PROTOCOL_UNSUPPORTED", "$.major"),
                                              ("missing-capability", "requires=('fixture-extra',)", "CAPABILITY_REQUIRED", "$.requires")):
             wrapper = folder / (key + ".py")
             wrapper.write_text('import runpy, sys\nrunpy.run_path(sys.argv[1])["run"](' + expression + ')\n')
@@ -517,7 +578,7 @@ def verify_abandoned_reply_isolation(example, executable, fixtures):
     peer = fixtures.parents[1] / "runtime" / "src" / "e2e-test" / "fixtures" / "neutral-raw.py"
     outcomes = {}
     for mode, late_code in (("abandoned-observe-done", "TURN_NOT_ACTIVE"),
-                            ("abandoned-observe-failed", "APP_PROJECTION_FAILED")):
+                            ("abandoned-observe-failed", "TURN_NOT_ACTIVE")):
         with TemporaryDirectory(prefix="aotui-stdio-same-app-") as scratch, \
                 example.RuntimeClient(executable, required=["command-apps"]) as client:
             client.call("registerApp", installationId="files", name="files", config={"folder": scratch},
@@ -543,6 +604,129 @@ def verify_abandoned_reply_isolation(example, executable, fixtures):
             outcomes[mode] = {"lateIssue": late["issue"]["code"], "body": "current original",
                               "shutdown": released(client.call("shutdown"))}
     return outcomes
+
+
+def verify_timeout_recovery(example, executable):
+    with TemporaryDirectory(prefix="aotui-stdio-timeout-") as scratch:
+        folder = Path(scratch)
+        hold_gate = folder / "hold-begin-turn"
+        release_gate = folder / "release-begin-turn"
+        drop_gate = folder / "drop-requests"
+        proxy = folder / "stdio-proxy.py"
+        proxy.write_text(f"""#!{sys.executable}
+import json, subprocess, sys, threading, time
+from pathlib import Path
+
+child = subprocess.Popen([{str(executable)!r}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+hold_gate = Path({str(hold_gate)!r})
+release_gate = Path({str(release_gate)!r})
+drop_gate = Path({str(drop_gate)!r})
+held_ids = set()
+held_once = False
+lock = threading.Lock()
+
+def pump_in():
+    global held_once
+    for line in sys.stdin:
+        if drop_gate.exists():
+            continue
+        msg = json.loads(line)
+        if not held_once and msg.get("method") == "beginTurn" and hold_gate.exists():
+            held_once = True
+            with lock:
+                held_ids.add(msg["id"])
+        child.stdin.write(line)
+        child.stdin.flush()
+    child.stdin.close()
+
+def pump_out():
+    held_lines = []
+    out_lock = threading.Lock()
+    def flush_held():
+        while not release_gate.exists():
+            time.sleep(0.005)
+        with out_lock:
+            for item in held_lines:
+                sys.stdout.write(item)
+            held_lines.clear()
+            sys.stdout.flush()
+    flusher = None
+    for line in child.stdout:
+        msg = json.loads(line)
+        with lock:
+            should_hold = msg.get("id") in held_ids
+            if should_hold:
+                held_ids.discard(msg["id"])
+        if should_hold:
+            with out_lock:
+                held_lines.append(line)
+            if flusher is None:
+                flusher = threading.Thread(target=flush_held, daemon=True)
+                flusher.start()
+            continue
+        with out_lock:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+    if flusher is not None:
+        flusher.join(timeout=5)
+
+t_in = threading.Thread(target=pump_in, daemon=True)
+t_out = threading.Thread(target=pump_out, daemon=True)
+t_in.start()
+t_out.start()
+t_in.join()
+t_out.join()
+sys.exit(child.wait(timeout=10))
+""", encoding="utf-8")
+        os.chmod(proxy, 0o755)
+        with example.RuntimeClient(str(proxy)) as client:
+            hold_gate.touch()
+            timed_out_id = None
+            try:
+                client.call("beginTurn", timeout=0.05)
+            except TimeoutError as error:
+                timed_out_id = getattr(error, "request_id", None)
+            else:
+                raise AssertionError("Expected beginTurn to time out while reply was withheld")
+            assert isinstance(timed_out_id, int), timed_out_id
+            # Concurrent desktop call settles normally while the timed-out beginTurn reply is still held.
+            assert client.call("desktop", timeout=5)["id"] == client.desktop_id
+            # Runtime really created the Preparing Turn for the timed-out request.
+            rejected(example, client, "TURN_PREPARING_EXISTS", "beginTurn")
+            # Release the late reply and recover the original turnId via next_uncorrelated().
+            release_gate.touch()
+            late = client.next_uncorrelated(timeout=5)
+            assert late["id"] == timed_out_id and isinstance(late["result"]["turnId"], str), late
+            recovered_turn = late["result"]["turnId"]
+            assert client.call("releaseTurn", turnId=recovered_turn, timeout=5) == {"cleanupIssues": []}
+            # After releasing the recovered turn, opening a new Preparing Turn succeeds on the same connection.
+            hold_gate.unlink()
+            next_turn = client.call("beginTurn", timeout=5)["turnId"]
+            assert isinstance(next_turn, str) and next_turn != recovered_turn
+            assert client.call("releaseTurn", turnId=next_turn, timeout=5) == {"cleanupIssues": []}
+            # Unanswered timed-out calls must not retain abandoned request IDs.
+            drop_gate.touch()
+            dropped_ids = []
+            for _ in range(32):
+                try:
+                    client.call("desktop", timeout=0.005)
+                except TimeoutError as error:
+                    dropped_ids.append(error.request_id)
+                else:
+                    raise AssertionError("Expected silently dropped request to time out")
+            drop_gate.unlink()
+            assert len(dropped_ids) == 32 and len(set(dropped_ids)) == 32
+            assert len(client._pending) == 0 and not hasattr(client, "_abandoned")
+            assert client.call("desktop", timeout=5)["id"] == client.desktop_id
+            report = released(client.call("shutdown", timeout=5))
+        return {
+            "timedOutRequestId": timed_out_id,
+            "recoveredAndReleased": True,
+            "reopenedTurn": True,
+            "droppedTimeouts": len(dropped_ids),
+            "pendingAfterDrops": 0,
+            "shutdown": report,
+        }
 
 
 def compare(python, product):
@@ -591,7 +775,8 @@ def main():
               "chosenRoutes": verify_chosen_routes(example, executable, consumer, fixtures),
               "numeric": verify_numeric(example, executable, consumer, fixtures), "command": verify_command(example, executable, examples),
               "turnRace": verify_turn_race(example, executable, fixtures),
-              "abandonedReplyIsolation": verify_abandoned_reply_isolation(example, executable, fixtures)}
+              "abandonedReplyIsolation": verify_abandoned_reply_isolation(example, executable, fixtures),
+              "timeoutRecovery": verify_timeout_recovery(example, executable)}
     if args.python_turn is not None:
         report["comparison"] = compare(json.loads(args.python_turn.read_text()), json.loads(args.product_turn.read_text()))
     print(json.dumps(report))

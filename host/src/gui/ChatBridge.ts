@@ -140,12 +140,9 @@ export class ChatBridge {
 
     async sendMessage(topicId: string, content: string, attachments: ImageAttachment[] = []): Promise<DisplayMessage | null> {
         try {
-            // 1. Ensure Desktop is active (Lazy Activation)
-            await this.activateDesktop(topicId);
-
             const messageId = createMessageId();
 
-            await this.ensureSessionReady(topicId, true);
+            await this.ensureSessionReady(topicId);
 
             // Optimistic update: Add message to local state immediately
             // [Fix] Move Optimistic Update BEFORE network call for instant feedback
@@ -186,7 +183,7 @@ export class ChatBridge {
         let owner = this.trpcSubscriptions.get(topicId);
         if (!owner) { owner = {}; this.trpcSubscriptions.set(topicId, owner); }
         const preview = owner.preview ??= {};
-        await this.ensureSessionReady(topicId, true);
+        await this.ensureSessionReady(topicId);
         preview.dirty = true;
         while (preview.dirty && this.trpcSubscriptions.get(topicId)?.preview === preview)
             await this.refreshSnapshot(topicId, preview);
@@ -237,12 +234,12 @@ export class ChatBridge {
     // ============ [RFC-014] Agent Lifecycle Control ============
 
     async pauseAgent(topicId: string): Promise<void> {
-        await this.ensureSessionReady(topicId, true);
+        await this.ensureSessionReady(topicId);
         await this.getTrpcClient().chat.pause.mutate({ id: topicId });
     }
 
     async resumeAgent(topicId: string): Promise<void> {
-        await this.ensureSessionReady(topicId, true);
+        await this.ensureSessionReady(topicId);
         await this.getTrpcClient().chat.resume.mutate({ id: topicId });
     }
 
@@ -275,14 +272,6 @@ export class ChatBridge {
         return await this.getTrpcClient().project.pickFolder.mutate();
     }
 
-    // [RFC-015] Shutdown: 关机但保留数据
-    async shutdownDesktop(topicId: string): Promise<void> {
-        this.releaseSessionSubscription(topicId);
-        this.previews.delete(topicId);
-        this.notify({ type: 'snapshot', topicId });
-        await this.getTrpcClient().session.shutdown.mutate({ id: topicId });
-    }
-
     async deleteTopic(topicId: string): Promise<void> {
         try {
             this.releaseSessionSubscription(topicId);
@@ -312,14 +301,6 @@ export class ChatBridge {
         } catch (error) {
             console.error('[ChatBridge] Failed to rename topic:', error);
         }
-    }
-
-    isAgentPaused(topicId: string): boolean {
-        return this.agentPaused.get(topicId) || false;
-    }
-
-    getAgentState(topicId: string): string {
-        return this.agentStates.get(topicId) || 'IDLE';
     }
 
     /**
@@ -403,13 +384,6 @@ export class ChatBridge {
         }
     }
 
-    /**
-     * Explicitly activate the desktop connection
-     */
-    async activateDesktop(topicId: string): Promise<void> {
-        await this.ensureSessionReady(topicId, true);
-    }
-
     // ============ Subscription ============
 
     subscribe(callback: ChatSubscriber): () => void {
@@ -445,10 +419,10 @@ export class ChatBridge {
         return this.trpcClient;
     }
 
-    private async ensureSessionReady(topicId: string, lazy: boolean): Promise<void> {
+    private async ensureSessionReady(topicId: string): Promise<void> {
         let owner = this.trpcSubscriptions.get(topicId);
         if (!owner) { owner = {}; this.trpcSubscriptions.set(topicId, owner); }
-        await this.getTrpcClient().session.create.mutate({ id: topicId, lazy });
+        await this.getTrpcClient().session.create.mutate({ id: topicId });
         if (this.trpcSubscriptions.get(topicId) === owner) this.ensureSessionSubscription(topicId, owner);
     }
 
@@ -593,8 +567,17 @@ export class ChatBridge {
         if (eventType === 'agent_state' && topicId) {
             const state = event.state;
             if (state) {
-                this.agentStates.set(topicId, state.toUpperCase());
-                this.notify({ type: 'agent_state', topicId, data: state.toUpperCase() });
+                const normalized = state.toUpperCase();
+                if (normalized === 'SLEEPING') {
+                    this.agentStates.delete(topicId);
+                    this.agentPaused.delete(topicId);
+                    this.streamingTexts.delete(topicId);
+                    this.streamingReasonings.delete(topicId);
+                    this.notify({ type: 'agent_state', topicId, data: 'SLEEPING' });
+                    return;
+                }
+                this.agentStates.set(topicId, normalized);
+                this.notify({ type: 'agent_state', topicId, data: normalized });
             }
             return;
         }

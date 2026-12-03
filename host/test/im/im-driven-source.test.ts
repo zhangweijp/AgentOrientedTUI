@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ModelMessage } from 'ai'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import { AgentDriverV2, type MessageWithTimestamp } from '@aotui/agent-driver-v2'
-import { LLMClient } from '@aotui/agent-driver-v2/dist/core/llm-client.js'
+import { startLoopbackLLMProvider } from '../fixtures/loopback-llm-provider.js'
 import { IMDrivenSource } from '../../src/im/im-driven-source.js'
 
 afterEach(() => vi.restoreAllMocks())
@@ -661,22 +661,17 @@ describe('IMDrivenSource history initialization', () => {
     const initial = observe(source.getContext().then(context => context.messages))
     const onAssistantMessage = vi.fn()
     const onRunError = vi.fn()
-    const model = vi.spyOn(LLMClient.prototype, 'call').mockResolvedValue({
-      toolCalls: [],
-      usage: {
-        inputTokens: 2, outputTokens: 1, totalTokens: 3,
-        inputTokenDetails: { noCacheTokens: 2, cacheReadTokens: undefined, cacheWriteTokens: undefined },
-        outputTokenDetails: { textTokens: 1, reasoningTokens: undefined },
-      },
-      assistantMessage: { role: 'assistant', content: 'complete' },
-    })
+    const loopback = await startLoopbackLLMProvider(() => ({
+      text: 'complete',
+      usage: { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 },
+    }))
     let driver: AgentDriverV2 | undefined
     let work: Promise<void> | null = null
     try {
       await entered.promise
       source.addMessage({ role: 'user', content: 'new request while restoring' }, 2_000)
       driver = new AgentDriverV2({
-        sources: [source], llm: { model: 'controlled-im-history', provider: { id: 'openai' }, apiKey: 'unused-no-network' },
+        sources: [source], llm: { model: 'controlled-im-history', provider: { id: 'openai', baseURL: loopback.url }, apiKey: 'unused-no-network' },
         onAssistantMessage, onRunError,
       })
       const requested = driver.trigger()
@@ -684,16 +679,16 @@ describe('IMDrivenSource history initialization', () => {
       expect(work).not.toBeNull()
       await requested
       await nextTurn()
-      expect(model).not.toHaveBeenCalled()
+      expect(loopback.requests).toHaveLength(0)
 
       gate.resolve(history)
       await work
-      expect(model).toHaveBeenCalledTimes(1)
-      expect(model.mock.calls[0][0]).toStrictEqual([
+      expect(loopback.requests).toHaveLength(1)
+      expect(loopback.requests[0].messages).toStrictEqual([
         { role: 'user', content: 'restored request' },
         { role: 'user', content: 'new request while restoring' },
       ])
-      expect(model.mock.calls[0][1]).toHaveProperty('context_compact')
+      expect(loopback.requests[0].toolNames).toContain('context_compact')
       expect(onAssistantMessage).toHaveBeenCalledExactlyOnceWith({ role: 'assistant', content: 'complete' })
       expect(onRunError).not.toHaveBeenCalled()
       expect(loadHistory).toHaveBeenCalledTimes(1)
@@ -704,7 +699,7 @@ describe('IMDrivenSource history initialization', () => {
       await initial.done
       await work
       driver?.dispose()
-      model.mockRestore()
+      await loopback.close()
     }
   })
 })

@@ -17,6 +17,12 @@ describe('Feishu DM policy', () => {
     const result = checkDmPolicy({ dmPolicy: 'allowlist', allowFrom: ['ou_a'] }, 'ou_a')
     expect(result.allowed).toBe(true)
   })
+
+  it('fails closed for unsupported runtime dmPolicy values such as legacy pairing', () => {
+    const result = checkDmPolicy({ dmPolicy: 'pairing' as any }, 'ou_any')
+    expect(result.allowed).toBe(false)
+    expect(result.reason).toMatch(/unsupported dmPolicy/i)
+  })
 })
 
 describe('Feishu group policy', () => {

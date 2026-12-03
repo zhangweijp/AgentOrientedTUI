@@ -94,7 +94,6 @@ const dbRouter = router({
                 title: input.title,
                 createdAt: Date.now(),
                 updatedAt: Date.now(),
-                status: 'hot' as const,
                 projectId: input.projectId,
                 modelOverride: input.modelOverride,
                 promptOverride: input.promptOverride,
@@ -195,7 +194,6 @@ const sessionRouter = router({
     create: publicProcedure
         .input(z.object({
             id: z.string(),
-            lazy: z.boolean().optional()
         }))
         .mutation(async ({ input, ctx }) => {
             // ✅ V2: 确保 Session 已创建
@@ -273,12 +271,6 @@ const sessionRouter = router({
         .query(async ({ input, ctx }) => {
             return ctx.hostManager.getDesktopPreview(input.id);
         }),
-
-    shutdown: publicProcedure
-        .input(z.object({ id: z.string() }))
-        .mutation(async ({ input, ctx }) => {
-            await ctx.hostManager.shutdownSession(input.id);
-        }),
 });
 
 const projectRouter = router({
@@ -321,6 +313,20 @@ const llmConfigRouter = router({
     getActive: publicProcedure
         .query(async ({ ctx }) => {
             return ctx.llmConfigService.getActiveLLMConfigRecord();
+        }),
+    getInputCapabilities: publicProcedure
+        .input(z.object({ topicId: z.string().optional(), model: z.string().optional() }).optional())
+        .query(async ({ ctx, input }) => {
+            const manager = ctx.hostManager?.getSessionManager?.();
+            const runningConfig = input?.topicId
+                ? (typeof manager?.getSessionLLMConfig === 'function'
+                    ? manager.getSessionLLMConfig(input.topicId)
+                    : manager?.getSession?.(input.topicId)?.llmConfig)
+                : undefined;
+            if (runningConfig) {
+                return ctx.llmConfigService.resolveInputCapabilitiesForConfig(runningConfig);
+            }
+            return ctx.llmConfigService.resolveInputCapabilities(input?.model);
         }),
     create: publicProcedure
         .input(z.object({
@@ -440,14 +446,6 @@ const appsRouter = router({
             return { success: true };
         }),
 
-    searchCatalog: publicProcedure
-        .input(z.object({
-            query: z.string().optional(),
-        }).optional())
-        .query(async ({ input, ctx }) => {
-            return ctx.hostManager.searchAppsCatalog(input?.query);
-        }),
-
     install: publicProcedure
         .input(z.object({
             source: z.string(),
@@ -461,14 +459,6 @@ const appsRouter = router({
             });
         }),
 
-    update: publicProcedure
-        .input(z.object({
-            name: z.string(),
-        }))
-        .mutation(async ({ input, ctx }) => {
-            return ctx.hostManager.updateApp(input.name);
-        }),
-
     remove: publicProcedure
         .input(z.object({
             name: z.string(),
@@ -476,14 +466,6 @@ const appsRouter = router({
         .mutation(async ({ input, ctx }) => {
             await ctx.hostManager.removeApp(input.name);
             return { success: true };
-        }),
-
-    getDetail: publicProcedure
-        .input(z.object({
-            name: z.string(),
-        }))
-        .query(async ({ input, ctx }) => {
-            return await ctx.hostManager.getAppDetail(input.name);
         }),
 });
 
@@ -665,43 +647,6 @@ const skillsRouter = router({
                 })),
             };
         }),
-
-    setSkillsEnabled: publicProcedure
-        .input(z.object({ enabled: z.boolean() }))
-        .mutation(async ({ input }) => {
-            const config = await Config.getGlobal();
-            const normalized = normalizeSkillsConfig(config.skills ?? {});
-            await Config.updateGlobal({
-                skills: {
-                    ...normalized,
-                    enabled: input.enabled,
-                },
-            });
-            return { success: true };
-        }),
-
-    setSkillEnabled: publicProcedure
-        .input(z.object({ name: z.string(), enabled: z.boolean() }))
-        .mutation(async ({ input }) => {
-            const config = await Config.getGlobal();
-            const normalized = normalizeSkillsConfig(config.skills ?? {});
-            const disabled = new Set(normalized.disabledSkills);
-
-            if (input.enabled) {
-                disabled.delete(input.name);
-            } else {
-                disabled.add(input.name);
-            }
-
-            await Config.updateGlobal({
-                skills: {
-                    ...normalized,
-                    disabledSkills: Array.from(disabled).sort((a, b) => a.localeCompare(b)),
-                },
-            });
-
-            return { success: true };
-        }),
 });
 
 async function readMcpGroups(controls?: { disabledItems: string[]; allowedServers?: string[] }) {
@@ -844,12 +789,6 @@ const agentConfigSchema = z.object({
     enabledSkills: z.record(z.string(), z.array(z.string())),
     enabledMCPs: z.array(z.string()),
     disabledMcpTools: z.array(z.string().refine(isMcpToolItemKey, MCP_PERMISSION_RECONFIGURE)).optional().default([]),
-    skin: z.object({
-        working: z.string().optional(),
-        idle: z.string().optional(),
-        sleeping: z.string().optional(),
-        pause: z.string().optional(),
-    }),
 });
 
 const agentsRouter = router({
@@ -857,10 +796,13 @@ const agentsRouter = router({
         .query(async () => {
             const config = await Config.getGlobal();
             return {
-                list: (config.agents?.list ?? []).map(agent => ({
-                    ...agent,
-                    mcpPermissionIssue: hasInvalidMcpToolKeys(agent.disabledMcpTools) ? MCP_PERMISSION_RECONFIGURE : undefined,
-                })),
+                list: (config.agents?.list ?? []).map((agent) => {
+                    const { skin: _legacySkin, ...rest } = agent as typeof agent & { skin?: unknown };
+                    return {
+                        ...rest,
+                        mcpPermissionIssue: hasInvalidMcpToolKeys(agent.disabledMcpTools) ? MCP_PERMISSION_RECONFIGURE : undefined,
+                    };
+                }),
                 activeAgentId: config.agents?.activeAgentId ?? null,
             };
         }),
@@ -923,22 +865,18 @@ const imRouter = router({
     updateConfig: publicProcedure
         .input(z.object({ im: ImConfig }).strict())
         .mutation(async ({ input }) => {
-            await Config.replaceGlobalIm(input.im);
-            return { success: true };
-        }),
-    listSessions: publicProcedure
-        .query(async ({ ctx }) => {
-            return ctx.hostManager.getIMSessions();
-        }),
-    getSession: publicProcedure
-        .input(z.object({ sessionKey: z.string() }))
-        .query(async ({ input, ctx }) => {
-            return ctx.hostManager.getIMSession(input.sessionKey);
-        }),
-    getMessages: publicProcedure
-        .input(z.object({ sessionKey: z.string() }))
-        .query(async ({ input, ctx }) => {
-            return ctx.hostManager.getIMMessages(input.sessionKey);
+            try {
+                await Config.replaceGlobalIm(input.im);
+                return { success: true };
+            } catch (error) {
+                if ((error as { code?: string })?.code === 'IM_CONFIG_MIGRATION_REQUIRED') {
+                    throw new TRPCError({
+                        code: 'CONFLICT',
+                        message: error instanceof Error ? error.message : 'IM configuration requires in-place migration before saving.',
+                    });
+                }
+                throw error;
+            }
         }),
 });
 

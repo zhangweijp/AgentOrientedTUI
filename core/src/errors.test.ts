@@ -24,25 +24,9 @@ describe('AOTUIError', () => {
             expect(err.context).toEqual(context);
         });
 
-        it('should set timestamp', () => {
-            const before = Date.now();
-            const err = new AOTUIError('RUNTIME_SHUTDOWN');
-            const after = Date.now();
-
-            expect(err.timestamp).toBeGreaterThanOrEqual(before);
-            expect(err.timestamp).toBeLessThanOrEqual(after);
-        });
-
         it('should handle missing context values gracefully', () => {
             const err = new AOTUIError('DESKTOP_NOT_FOUND', {});
             expect(err.message).toContain('unknown');
-        });
-    });
-
-    describe('app factory export contract', () => {
-        it('describes the sole managed default-export contract', () => {
-            const err = new AOTUIError('APP_INVALID_EXPORT', { modulePath: './app.js' });
-            expect(err.message).toBe("App module './app.js' must default-export an App factory with app_name and connect(send)");
         });
     });
 

@@ -42,7 +42,7 @@ export interface FeishuBotConfig {
   appId?: string
   appSecret?: string
   sessionScope?: FeishuSessionScope
-  dmPolicy?: 'open' | 'allowlist' | 'pairing'
+  dmPolicy?: 'open' | 'allowlist'
   allowFrom?: Array<string | number>
   groupPolicy?: 'open' | 'allowlist' | 'disabled'
   groupAllowFrom?: Array<string | number>

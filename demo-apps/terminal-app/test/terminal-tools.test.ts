@@ -15,6 +15,7 @@ async function terminalApp() {
         const { views, tools, viewContexts } = publication.draft;
         return {
             views,
+            tools,
             call(viewId: string, name: string, input: Readonly<Record<string, unknown>>) {
                 const view = views.find(view => view.id === viewId)!;
                 const tool = Object.values(tools).find(tool => tool.name === name)!;
@@ -95,5 +96,24 @@ describe('Terminal View type tools', () => {
             try { await app.dispose(); }
             finally { await rm(dir, { recursive: true, force: true }); }
         }
+    });
+
+    it('declares load_more_output.tail_lines as a positive integer and rejects 1.25 before handler execution', async () => {
+        const app = await terminalApp();
+        try {
+            await app.open('printf "line1\\nline2\\nline3\\n"');
+            const original = app.capture();
+            const terminal = original.views.find(view => view.type === 'Terminal')!;
+            const loadMoreTool = Object.values(original.tools).find(tool => tool.name === 'load_more_output');
+            expect((loadMoreTool?.inputSchema.properties as Record<string, unknown>)?.tail_lines).toMatchObject({ type: 'integer', minimum: 1 });
+            const nonInt = await original.call(terminal.id, 'load_more_output', { tail_lines: 1.25 });
+            expect(nonInt).toMatchObject({ status: 'rejected', issue: { code: 'E_INVALID_ARGS' } });
+            const zero = await original.call(terminal.id, 'load_more_output', { tail_lines: 0 });
+            expect(zero).toMatchObject({ status: 'rejected', issue: { code: 'E_INVALID_ARGS' } });
+            const roundedOne = await original.call(terminal.id, 'load_more_output', { tail_lines: 1.0000000000000001 });
+            expect(roundedOne).toMatchObject({ status: 'completed', result: { success: true } });
+            const validOne = await original.call(terminal.id, 'load_more_output', { tail_lines: 1 });
+            expect(validOne).toMatchObject({ status: 'completed', result: { success: true } });
+        } finally { await app.dispose(); }
     });
 });

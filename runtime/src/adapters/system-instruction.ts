@@ -12,6 +12,6 @@ The current Desktop and ordinary View messages describe the application state se
 - When \`system-inspect_ref\` is available, supply the bare address with \`mode: "schema"\` to see a visible Ref's declaration, or with \`mode: "value"\` to read a public value. The Console's \`imports\` also take bare addresses.
 - Pass an address to an authorized page even when the value cannot be read directly. Private Refs belong to their publishing page, protected Refs to their App instance, and public Refs can be passed across Apps subject to receiving-page permission.
 - At a Native business argument or its direct array element, send \`"$ref.contacts.list.people[0]"\` to pass that Ref. For literal text starting with dollar signs followed by \`ref.\`, add one leading \`$\`. For example, \`$$ref.x\` gives literal \`$ref.x\` and \`$$$ref.x\` gives literal \`$$ref.x\`.
-- In \`run_code\`, pass \`ref("contacts.list.people[0]")\` at the same positions. Ordinary values, including strings that begin with dollar signs, pass through unchanged. Use the published entry's receiving View when a Tool is available through more than one entrance.
+- In \`run_code\`, pass \`ref("contacts.list.people[0]")\` at the same positions. Ordinary values, including strings that begin with dollar signs, pass through unchanged.
 - Read the tool result for what happened and the current pages for application state. If execution is uncertain, inspect the current state or follow recovery instructions before retrying.
 `;

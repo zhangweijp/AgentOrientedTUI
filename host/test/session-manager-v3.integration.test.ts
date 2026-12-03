@@ -8,15 +8,16 @@
  * - Session 清理和资源管理
  */
 
-import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi, afterEach } from 'vitest';
 import type { ModelMessage } from 'ai';
 import { SessionManagerV3 } from '../src/core/session-manager-v3.js';
 import { MessageService } from '../src/core/message-service.js';
 import { LLMConfigService } from '../src/core/llm-config-service.js';
+import { appRouter } from '../src/trpc/router.js';
 import { createDesktopId, createRuntime } from '@aotui/runtime';
 import type { DesktopManager } from '../src/core/desktop-manager.js';
-import { LLMClient } from '@aotui/agent-driver-v2/dist/core/llm-client.js';
-import { ModelInputError, type DrivenSourceContext, type LLMConfig } from '@aotui/agent-driver-v2';
+import type { DrivenSourceContext, LLMConfig } from '@aotui/agent-driver-v2';
+import { startLoopbackLLMProvider, type LoopbackLLMProvider } from './fixtures/loopback-llm-provider.js';
 import type { ModelRegistry } from '../src/services/model-registry.js';
 import { getTopic } from '../src/db/index.js';
 import * as messageDb from '../src/db/messages.js';
@@ -78,15 +79,26 @@ const createMockKernel = () => {
 };
 
 describe('SessionManager V3 Integration', () => {
+    let loopback: LoopbackLLMProvider;
     let sessionManager: SessionManagerV3;
     let messageService: MessageService;
     let llmConfigService: LLMConfigService;
     let mockKernel: ReturnType<typeof createMockKernel>;
     let mockModelRegistry: ModelRegistry;
 
+    beforeAll(async () => {
+        loopback = await startLoopbackLLMProvider(() => ({ text: 'ok' }));
+    });
+
+    afterAll(async () => {
+        await loopback.close();
+    });
+
     beforeEach(() => {
         vi.clearAllMocks();
         mockMessages.length = 0;
+        loopback.requests.length = 0;
+        loopback.setHandler(() => ({ text: 'ok' }));
 
         // Mock DB calls
         vi.spyOn(messageDb, 'createMessage').mockImplementation((db, topicId, message) => {
@@ -104,11 +116,12 @@ describe('SessionManager V3 Integration', () => {
         mockModelRegistry = createMockModelRegistry();
         llmConfigService = new LLMConfigService(mockModelRegistry);
         
-        // ✅ Mock resolveLLMConfig to return a valid config
+        // ✅ Mock resolveLLMConfig to return a valid loopback config
         vi.spyOn(llmConfigService, 'resolveLLMConfig').mockResolvedValue({
             model: 'gpt-4',
-            provider: { id: 'openai' },
+            provider: { id: 'openai', baseURL: loopback.url },
             apiKey: 'test-key',
+            inputBudget: () => ({ contextWindow: 32_000, maxOutputTokens: 1_000 }),
         });
 
         mockKernel = createMockKernel();
@@ -118,7 +131,6 @@ describe('SessionManager V3 Integration', () => {
             const key = (await mockKernel.createDesktop({ id: createDesktopId(id) })).id;
             return mockKernel.getDesktop(key);
         }) };
-        vi.spyOn(LLMClient.prototype, 'call').mockResolvedValue({ toolCalls: [], });
         sessionManager = new SessionManagerV3(
             desktopManager as unknown as DesktopManager,
             llmConfigService,
@@ -281,14 +293,12 @@ describe('SessionManager V3 Integration', () => {
         it('saves the user message and forwards the completed request usage', async () => {
             const topicId = 'topic_test_message_2';
             const content = 'Hello, AI!';
-            const usage = {
-                inputTokens: 11, outputTokens: 7, totalTokens: 18,
-                inputTokenDetails: { noCacheTokens: 11, cacheReadTokens: undefined, cacheWriteTokens: undefined },
-                outputTokenDetails: { textTokens: 7, reasoningTokens: undefined },
-            };
             const listener = vi.fn();
             sessionManager.on('model-usage', listener);
-            vi.mocked(LLMClient.prototype.call).mockResolvedValueOnce({ toolCalls: [], usage });
+            loopback.replyNext({
+                text: 'Hello back!',
+                usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 },
+            });
 
             // Act
             await sessionManager.ensureSession(topicId);
@@ -304,7 +314,17 @@ describe('SessionManager V3 Integration', () => {
                 })
             );
             await vi.waitFor(() => expect(listener).toHaveBeenCalledExactlyOnceWith({
-                kind: 'topic', sessionId: topicId, providerId: 'openai', modelId: 'gpt-4', usage,
+                kind: 'topic',
+                sessionId: topicId,
+                providerId: 'openai',
+                modelId: 'gpt-4',
+                usage: expect.objectContaining({
+                    inputTokens: 11,
+                    outputTokens: 7,
+                    totalTokens: 18,
+                    inputTokenDetails: expect.objectContaining({ noCacheTokens: 11 }),
+                    outputTokenDetails: expect.objectContaining({ textTokens: 7 }),
+                }),
             }));
         });
 
@@ -312,16 +332,24 @@ describe('SessionManager V3 Integration', () => {
             const topicId = 'topic_budget_error', content = 'This input still needs a response';
             const listener = vi.fn();
             sessionManager.on('message', listener);
-            vi.mocked(LLMClient.prototype.call).mockRejectedValueOnce(
-                new ModelInputError('MODEL_INPUT_BUDGET_EXCEEDED', 'Shrink the open View', { inputLimit: 2000 }));
+            vi.mocked(llmConfigService.resolveLLMConfig).mockResolvedValueOnce({
+                model: 'gpt-4',
+                provider: { id: 'openai', baseURL: loopback.url },
+                apiKey: 'test-key',
+                inputBudget: () => ({ contextWindow: 120, maxOutputTokens: 100 }),
+            });
             const session = await sessionManager.ensureSession(topicId);
             await sessionManager.sendMessage(topicId, content);
             await vi.waitFor(() => expect(listener).toHaveBeenCalledWith(expect.objectContaining({
                 topicId, type: 'assistant', message: expect.objectContaining({
-                    content: 'Shrink the open View',
-                    metadata: expect.objectContaining({ errorCode: 'MODEL_INPUT_BUDGET_EXCEEDED', errorDetails: { inputLimit: 2000 } }),
+                    content: expect.stringContaining('20'),
+                    metadata: expect.objectContaining({
+                        errorCode: 'MODEL_INPUT_BUDGET_EXCEEDED',
+                        errorDetails: expect.objectContaining({ inputLimit: 20, outputReserved: 100 }),
+                    }),
                 }),
             })));
+            expect(loopback.requests).toHaveLength(0);
             expect(messageService.getMessages(topicId)).toMatchObject([{ role: 'user', content }]);
             expect((await session.sources.host.getContext()).messages).toMatchObject([{ role: 'user', content }]);
         });
@@ -336,7 +364,6 @@ describe('SessionManager V3 Integration', () => {
                 apiKey: 'test-key',
                 inputBudget: () => ({ contextWindow: 262_144, maxOutputTokens: 4_096 }),
             });
-            vi.mocked(LLMClient.prototype.call).mockRestore();
             const transport = vi.fn(async () => Response.json({
                 error: {
                     code: 429, message: 'Provider returned error',
@@ -414,21 +441,119 @@ describe('SessionManager V3 Integration', () => {
         });
     });
 
-    describe('Topic Switching', () => {
-        it('should switch to sessions created through the current ensureSession entry', async () => {
-            const topic1 = 'topic_switch_1';
-            const topic2 = 'topic_switch_2';
+    describe('Independent Session Shutdown & Reopen', () => {
+        it('shuts down one session cleanly without affecting another, preserves history on reopen, and blocks closed previews', async () => {
+            const topic1 = 'topic_shutdown_1';
+            const topic2 = 'topic_shutdown_2';
 
-            // Act
             const first = await sessionManager.ensureSession(topic1);
             const second = await sessionManager.ensureSession(topic2);
-            expect(await sessionManager.switchTopic(topic1)).toBe(first);
-            expect(await sessionManager.switchTopic(topic2)).toBe(second);
-
-            // Assert
-            expect(mockKernel.createDesktop).toHaveBeenCalledWith({ id: topic1 });
-            expect(mockKernel.createDesktop).toHaveBeenCalledWith({ id: topic2 });
             expect(mockKernel.createDesktop).toHaveBeenCalledTimes(2);
+            expect(first.desktop.id).toBe(topic1);
+            expect(second.desktop.id).toBe(topic2);
+
+            messageService.addMessage(topic1, { role: 'user', content: 'Persisted before shutdown' });
+            await sessionManager.shutdownSession(topic1);
+
+            // 1 & 2: topic1 is truly released while topic2 stays active and independent
+            expect(first.state).toBe('destroyed');
+            expect(sessionManager.getSession(topic1)).toBeUndefined();
+            expect(() => mockKernel.getDesktop(createDesktopId(topic1))).toThrow(expect.objectContaining({ code: 'DESKTOP_NOT_FOUND' }));
+            expect(sessionManager.getSession(topic2)).toBe(second);
+            expect(second.state).toBe('active');
+            expect(mockKernel.getDesktop(createDesktopId(topic2))).toBe(second.desktop);
+
+            // 3: persisted history survives shutdown and is available after reopening topic1
+            const reopened = await sessionManager.ensureSession(topic1);
+            expect(reopened).not.toBe(first);
+            expect(reopened.state).toBe('active');
+            expect(messageService.getMessages(topic1)).toEqual(
+                expect.arrayContaining([expect.objectContaining({ role: 'user', content: 'Persisted before shutdown' })])
+            );
+        });
+
+        it('emits sleeping agent_state through session.events on idle reap and refreshes capabilities without recreating the session', async () => {
+            const topicId = 'topic_idle_reap_caps';
+            const createDesktop = vi.fn(async (id: string) => {
+                const key = (await mockKernel.createDesktop({ id: createDesktopId(id) })).id;
+                return mockKernel.getDesktop(key);
+            });
+            const localManager = new SessionManagerV3(
+                { createDesktop } as unknown as DesktopManager,
+                llmConfigService,
+                messageService,
+                { idleTimeoutMs: 40, cleanupIntervalMs: 15 },
+            );
+            vi.mocked(llmConfigService.resolveLLMConfig).mockImplementation(async (selection?: string) => {
+                if (selection === 'openai:vision-pdf') {
+                    return {
+                        model: 'vision-pdf',
+                        provider: { id: 'openai', baseURL: loopback.url },
+                        apiKey: 'test-key',
+                        inputBudget: () => ({
+                            contextWindow: 32_000,
+                            maxOutputTokens: 1_000,
+                            capabilities: { input: { image: true, pdf: true } },
+                        }),
+                    };
+                }
+                return {
+                    model: 'text-only',
+                    provider: { id: 'openai', baseURL: loopback.url },
+                    apiKey: 'test-key',
+                    inputBudget: () => ({
+                        contextWindow: 32_000,
+                        maxOutputTokens: 1_000,
+                        capabilities: { input: { image: false, pdf: false } },
+                    }),
+                };
+            });
+
+            const caller = appRouter.createCaller({
+                llmConfigService,
+                hostManager: {
+                    getSessionManager: () => localManager,
+                    onGuiUpdate: (listener: (event: any) => void) => {
+                        localManager.on('message', listener);
+                        return () => localManager.off('message', listener);
+                    },
+                } as any,
+                modelRegistry: mockModelRegistry,
+                messageService,
+            });
+
+            const streamedStates: string[] = [];
+            let off: { unsubscribe(): void } | undefined;
+            try {
+                await localManager.ensureSession(topicId);
+                expect(createDesktop).toHaveBeenCalledTimes(1);
+
+                off = (await caller.session.events({ id: topicId })).subscribe({
+                    next: (event: any) => {
+                        if (event.type === 'agent_state' && event.state) streamedStates.push(event.state);
+                    },
+                });
+
+                // While the text-only Session is alive, querying with a newly saved multimodal model stays bound to the running Driver
+                // and must NOT extend idle lifetime (getSessionLLMConfig is read-only).
+                expect(await caller.llmConfig.getInputCapabilities({ topicId, model: 'openai:vision-pdf' }))
+                    .toEqual({ image: false, pdf: false });
+
+                // Wait for the real idle cleanup task to reap the Session and emit sleeping over session.events.
+                await vi.waitFor(() => {
+                    expect(streamedStates).toContain('sleeping');
+                    expect(localManager.getSession(topicId)).toBeUndefined();
+                }, { timeout: 2_000 });
+
+                // After idle reap, querying capabilities uses the newly selected model and does NOT recreate the Session.
+                expect(await caller.llmConfig.getInputCapabilities({ topicId, model: 'openai:vision-pdf' }))
+                    .toEqual({ image: true, pdf: true });
+                expect(localManager.getSession(topicId)).toBeUndefined();
+                expect(createDesktop).toHaveBeenCalledTimes(1);
+            } finally {
+                off?.unsubscribe();
+                await localManager.cleanup();
+            }
         });
     });
 

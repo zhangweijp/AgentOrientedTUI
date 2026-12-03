@@ -7,7 +7,7 @@
 
 import React, { useEffect } from 'react';
 
-export type ToastType = 'success' | 'error' | 'warning';
+export type ToastType = 'info' | 'success' | 'error' | 'warning';
 
 export interface ToastNotificationProps {
     message: string | null;
@@ -64,22 +64,20 @@ export const ToastNotification: React.FC<ToastNotificationProps> = ({
     if (!message) return null;
 
     // Type-specific styling
-    const typeStyles = {
+    const typeStyles: Record<ToastType, { text: string; icon: React.ReactNode }> = {
+        info: {
+            text: 'text-[var(--color-accent)]',
+            icon: <div className="w-2 h-2 bg-[var(--color-accent)] rounded-full" />,
+        },
         success: {
-            bg: 'bg-green-500/10',
-            border: 'border-green-500/30',
             text: 'text-green-400',
             icon: <IconCheck className="w-5 h-5" />,
         },
         error: {
-            bg: 'bg-red-500/10',
-            border: 'border-red-500/30',
             text: 'text-red-400',
             icon: <IconX className="w-5 h-5" />,
         },
         warning: {
-            bg: 'bg-yellow-500/10',
-            border: 'border-yellow-500/30',
             text: 'text-yellow-400',
             icon: <IconAlertTriangle className="w-5 h-5" />,
         },

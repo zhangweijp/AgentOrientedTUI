@@ -6,6 +6,8 @@ import { expect, it, vi } from 'vitest';
 import { MessageService } from '../src/core/message-service.js';
 import * as db from '../src/db/index.js';
 import { buildSessionKey } from '../src/im/routing.js';
+import { listIMMessages } from '../src/im/message-store.js';
+import { getIMSession } from '../src/im/session-store.js';
 import { MCP } from '../src/mcp/index.js';
 import { createHostV2Core } from '../src/server/host-v2.js';
 import { ModelRegistry } from '../src/services/model-registry.js';
@@ -79,7 +81,7 @@ it('routes persisted and explicit models through Desktop and IM using the select
         await mkdir(configDir, { recursive: true });
         const agent = { id: 'agent', name: 'Fixture Agent', prompt: 'Reply with a confirmation.',
             modelId: 'openrouter:' + agentModel, enabledApps: [], enabledSkills: {},
-            enabledMCPs: ['routing'], disabledMcpTools: [], skin: {} };
+            enabledMCPs: ['routing'], disabledMcpTools: [] };
         const fixture = fileURLToPath(new URL('./fixtures/mcp-same-name.mjs', import.meta.url));
         await writeFile(join(configDir, 'mcp.json'), JSON.stringify({ agents: { list: [agent] },
             mcp: { routing: { type: 'local', command: [process.execPath, fixture, 'routing'], enabled: true } },
@@ -100,13 +102,14 @@ it('routes persisted and explicit models through Desktop and IM using the select
         db.closeDatabase();
         const registry = new ModelRegistry();
         host = await createHostV2Core(registry);
+        const messages = new MessageService();
         const caller = appRouter.createCaller({
             hostManager: host.hostManager, llmConfigService: host.llmConfigService, modelRegistry: registry,
-            messageService: new MessageService(),
+            messageService: messages,
         });
         const legacy = await caller.llmConfig.getActive();
         expect(legacy).toMatchObject({ model: 'gpt-4', isActive: true });
-        expect(host.hostManager.getIMSession(savedIM)).toMatchObject({ sessionKey: savedIM, lastAccessTime: 3 });
+        expect(getIMSession(savedIM)).toMatchObject({ sessionKey: savedIM, lastAccessTime: 3 });
         const invalid = await caller.db.createTopic({ title: 'Needs settings repair' });
         await expect(caller.session.create({ id: invalid.id })).rejects.toThrow('Reselect the model in Settings');
         expect(host.hostManager.getSessionManager()?.getSession(invalid.id)).toBeUndefined();
@@ -127,7 +130,7 @@ it('routes persisted and explicit models through Desktop and IM using the select
             const next = requests.length;
             await caller.session.create({ id: topic.id });
             await caller.chat.send({ id: topic.id, content: 'Confirm the selected model.' });
-            await vi.waitFor(() => expect(host?.hostManager.getMessages(topic.id)).toContainEqual(
+            await vi.waitFor(() => expect(messages.getMessages(topic.id)).toContainEqual(
                 expect.objectContaining({ role: 'assistant', content: 'confirmed' })));
             expect(requests.slice(next)).toHaveLength(1);
             expect(requests[next]).toMatchObject(expected);
@@ -135,7 +138,7 @@ it('routes persisted and explicit models through Desktop and IM using the select
                 .map(tool => tool.function?.name ?? tool.name);
             expect(names).toContain('run_code');
             if (tool) expect(names).toContain(tool);
-            await caller.session.shutdown({ id: topic.id });
+            await host?.hostManager.getSessionManager()?.shutdownSession(topic.id);
         };
         await desktop(await caller.db.createTopic({ title: 'Active config' }),
             { url: openaiURL + '/chat/completions', key: 'Bearer fixture-active', model: activeModel, maxTokens: 301 },
@@ -149,9 +152,9 @@ it('routes persisted and explicit models through Desktop and IM using the select
         expect((await host.llmConfigService.resolveLLMConfig('openrouter:' + agentModel)).apiKey).toBeUndefined();
         const missing = await caller.db.createTopic({ title: 'No cross-Provider key', agentId: agent.id });
         await caller.chat.send({ id: missing.id, content: 'An API key is missing.' });
-        await vi.waitFor(() => expect(JSON.stringify(host?.hostManager.getMessages(missing.id))).toContain('API key not found'));
+        await vi.waitFor(() => expect(JSON.stringify(messages.getMessages(missing.id))).toContain('API key not found'));
         expect(requests).toHaveLength(before);
-        await caller.session.shutdown({ id: missing.id });
+        await host.hostManager.getSessionManager()?.shutdownSession(missing.id);
 
         vi.stubEnv('OPENROUTER_API_KEY', 'fixture-openrouter-env');
         const routerRoute = { url: routerURL + '/chat/completions', key: 'Bearer fixture-openrouter-env', model: agentModel, maxTokens: 411 };
@@ -161,11 +164,11 @@ it('routes persisted and explicit models through Desktop and IM using the select
         await host.hostManager.sendIMMessage({ sessionKey, agentId: agent.id, channel: 'fixture',
             chatType: 'direct', peerId: 'test-peer', body: 'Confirm the IM model.', messageId: 'im-message',
             senderId: 'sender', chatId: 'chat', timestamp: Date.now(), triggerAgent: true });
-        await vi.waitFor(() => expect(host?.hostManager.getIMMessages(sessionKey)).toContainEqual(
+        await vi.waitFor(() => expect(listIMMessages(sessionKey)).toContainEqual(
             expect.objectContaining({ role: 'assistant', content: 'confirmed' })));
         expect(requests.slice(imStart)).toEqual([expect.objectContaining(routerRoute)]);
         expect(requests[imStart]?.tools).toEqual(expect.arrayContaining([expect.objectContaining({ function: expect.objectContaining({ name: 'run_code' }) })]));
-        expect(host.hostManager.getIMSession(sessionKey)?.sourceControls?.mcp.allowedServers).toEqual(['routing']);
+        expect(getIMSession(sessionKey)?.sourceControls?.mcp.allowedServers).toEqual(['routing']);
 
         const proxy = await caller.llmConfig.customProvidersCreate({ id: 'openai', name: 'Local compatible',
             protocol: 'openai', baseUrl: customURL, apiKey: 'fixture-compatible' });

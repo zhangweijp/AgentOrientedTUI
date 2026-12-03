@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import * as producer from '../producer.js';
 import type { JsonObject, ToolResult } from '../index.js';
-import { createViewOwnedTools, prepareMountedFrame, type AppViewTypeDefinition } from './view-owned-tools.js';
+import { createViewOwnedTools, prepareMountedFrame, type AppViewTypeDefinition, type ExecutionDiagnostic } from './view-owned-tools.js';
 
 type Definition = Extract<AppViewTypeDefinition, { multiplicity: 'multiple' }>;
 const schema = { type: 'object', properties: { amount: { type: 'integer' } }, required: ['amount'], additionalProperties: false };
@@ -123,17 +123,29 @@ describe('Fixed ViewType behavior and current opening identity', () => {
         expect(() => prepareMountedFrame(registry, [])).toThrow(/VIEW_REGISTRY_CLOSED/);
     });
 
-    it('keeps the old opening live until a same-ID replacement is accepted', () => {
+    it('keeps the old opening live until a same-ID replacement is accepted', async () => {
         const registry = createViewOwnedTools('app', 'run');
-        registry.defineViewTypes([{ name: 'SingleCounter', multiplicity: 'single', id: 'a', contextual: false, tools: [] }]);
-        const singleView = { type: 'SingleCounter', key: 'original' };
-        const previous = prepareMountedFrame(registry, [singleView]);
-        previous.accept();
-        const next = prepareMountedFrame(registry, [{ ...singleView, key: 'replacement' }]);
-        expect(registry.getView('a')?.viewInstanceId).toBe(previous.instances[0]!.viewInstanceId);
-        next.accept();
-        expect(registry.getView('a')?.viewInstanceId).toBe(next.instances[0]!.viewInstanceId);
-        expect(receiver(next.instances[0]!).viewInstanceId).not.toBe(receiver(previous.instances[0]!).viewInstanceId);
+        registry.defineViewTypes([{ name: 'SingleCounter', multiplicity: 'single', id: 'a', contextual: false, tools: [],
+            onClose: { execute: success } }]);
+        const type = 'SingleCounter';
+        try {
+            const previous = prepareMountedFrame(registry, [{ type, key: 'original' }]);
+            previous.accept();
+            const next = prepareMountedFrame(registry, [{ type, key: 'replacement' }]);
+            const oldOpening = receiver(previous.instances[0]!);
+            const newOpening = receiver(next.instances[0]!);
+            expect(oldOpening).toMatchObject({ viewId: 'a', viewInstanceId: 'm:1' });
+            expect(newOpening).toMatchObject({ viewId: 'a', viewInstanceId: 'm:2' });
+            expect(registry.readViewId(type, 'original')).toBe('a');
+            expect(registry.readViewId(type, 'replacement')).toBeUndefined();
+            expect(await registry.closeView(type, oldOpening)).toMatchObject({ status: 'completed' });
+            expect(await registry.closeView(type, newOpening)).toMatchObject({ status: 'rejected', issue: { code: 'VIEW_INSTANCE_REVOKED' } });
+            next.accept();
+            expect(registry.readViewId(type, 'original')).toBeUndefined();
+            expect(registry.readViewId(type, 'replacement')).toBe('a');
+            expect(await registry.closeView(type, oldOpening)).toMatchObject({ status: 'rejected', issue: { code: 'VIEW_INSTANCE_REVOKED' } });
+            expect(await registry.closeView(type, newOpening)).toMatchObject({ status: 'completed' });
+        } finally { registry.dispose(); }
     });
 
     it('skips occupied fixed identifiers in either frame order and keeps the shared sequence on rejection', () => {
@@ -210,6 +222,128 @@ describe('Fixed ViewType behavior and current opening identity', () => {
             const key = 'p1' + 'x'.repeat(100);
             expect(prepareMountedFrame(registry, [page({ ...a, key })]).instances[0])
                 .toMatchObject({ viewId: 'counter_1001', viewInstanceId: 'm:1001' });
+        } finally { registry.dispose(); }
+    });
+
+    it('normalizes -0 in frozen business args and View Context for tool and close handlers while reusing normalized frozen objects', async () => {
+        const seen: Array<{ kind: 'tool' | 'close'; args?: Record<string, unknown>; context?: Record<string, unknown> }> = [];
+        const registry = createViewOwnedTools('app', 'run');
+        try {
+            registry.defineViewTypes([{
+                name: 'Meter',
+                multiplicity: 'single',
+                contextual: true,
+                tools: [{
+                    name: 'record',
+                    description: 'Record a numeric reading.',
+                    inputSchema: {
+                        type: 'object',
+                        properties: {
+                            reading: { type: 'number' },
+                            nested: { type: 'object', properties: { vals: { type: 'array', items: { type: 'number' } } } },
+                        },
+                        required: ['reading'],
+                        additionalProperties: false,
+                    },
+                    execute(args, context) {
+                        seen.push({ kind: 'tool', args, context });
+                        return { success: true };
+                    },
+                }],
+                onClose: {
+                    execute(context) {
+                        seen.push({ kind: 'close', context });
+                        return { success: true };
+                    },
+                },
+            }]);
+            const mounted = prepareMountedFrame(registry, [{ type: 'Meter', context: Object.freeze({ reading: -0 }) }]);
+            const tool = mounted.tools[0]!, selected = receiver(mounted.instances[0]!);
+            mounted.accept();
+
+            // 1. Frozen -0 (top-level and nested) in both args and context arrives as +0 without mutating originals
+            const frozenArgs = Object.freeze({ reading: -0, nested: Object.freeze({ vals: Object.freeze([-0]) }) });
+            const frozenContext = Object.freeze({ reading: -0, nested: Object.freeze({ vals: Object.freeze([-0]) }) });
+            const res = await registry.invokeTypeTool(tool, selected, frozenArgs, frozenContext);
+            expect(res).toMatchObject({ status: 'completed', result: { success: true } });
+            expect(seen[0]?.args).not.toBe(frozenArgs);
+            expect(seen[0]?.context).not.toBe(frozenContext);
+            expect(Object.is(seen[0]?.args?.reading, 0)).toBe(true);
+            expect(Object.is(((seen[0]?.args?.nested as { vals: readonly number[] }).vals)[0], 0)).toBe(true);
+            expect(Object.is(seen[0]?.context?.reading, 0)).toBe(true);
+            expect(Object.is(((seen[0]?.context?.nested as { vals: readonly number[] }).vals)[0], 0)).toBe(true);
+            expect(Object.is(frozenArgs.reading, -0)).toBe(true);
+            expect(Object.is(frozenContext.reading, -0)).toBe(true);
+
+            // 2. Normalized frozen args and context are reused directly by reference
+            const normalizedArgs = seen[0]!.args!;
+            const normalizedContext = seen[0]!.context!;
+            const resReused = await registry.invokeTypeTool(tool, selected, normalizedArgs, normalizedContext);
+            expect(resReused).toMatchObject({ status: 'completed', result: { success: true } });
+            expect(seen[1]?.args).toBe(normalizedArgs);
+            expect(seen[1]?.context).toBe(normalizedContext);
+
+            // 3. closeView also normalizes frozen -0 context while keeping original untouched
+            const closed = await registry.closeView('Meter', selected, frozenContext);
+            expect(closed).toMatchObject({ status: 'completed', result: { success: true } });
+            expect(seen[2]?.context).not.toBe(frozenContext);
+            expect(Object.is(seen[2]?.context?.reading, 0)).toBe(true);
+            expect(Object.is(frozenContext.reading, -0)).toBe(true);
+        } finally { registry.dispose(); }
+    });
+
+    it('reports bounded execution diagnostics once per throw or invalid ToolResult without firing on legal business failures', async () => {
+        let getterReads = 0;
+        expect(() => createViewOwnedTools('app', 'run', {
+            get onDiagnostic() { getterReads++; return () => {}; },
+        })).toThrow();
+        expect(getterReads).toBe(0);
+        expect(() => createViewOwnedTools('app', 'run', { onDiagnostic: 'bad' as never })).toThrow(/onDiagnostic/);
+
+        const diagnostics: ExecutionDiagnostic[] = [];
+        const thrownToolError = new Error('tool-secret');
+        const thrownCloseError = new Error('close-secret');
+        const registry = createViewOwnedTools('app', 'run', { onDiagnostic: d => diagnostics.push(d) });
+        try {
+            registry.defineViewTypes([{
+                name: 'Notes',
+                multiplicity: 'single',
+                contextual: false,
+                tools: [
+                    { name: 'fail_throw', description: 'Throws', inputSchema: { type: 'object', properties: {} }, execute() { throw thrownToolError; } },
+                    { name: 'fail_shape', description: 'Bad data', inputSchema: { type: 'object', properties: {} },
+                        execute() { return { success: true, data: 'secret-string' } as unknown as ToolResult; } },
+                    { name: 'biz_fail', description: 'Business failure', inputSchema: { type: 'object', properties: {} },
+                        execute() { return { success: false, error: { code: 'CONFLICT', message: 'Already exists' } }; } },
+                ],
+                onClose: { execute() { throw thrownCloseError; } },
+            }]);
+            const mounted = prepareMountedFrame(registry, [{ type: 'Notes' }]);
+            const selected = receiver(mounted.instances[0]!);
+            const byName = new Map(mounted.tools.map(t => [t.name, t]));
+            mounted.accept();
+
+            expect(await registry.invokeTypeTool(byName.get('fail_throw')!, selected, {})).toMatchObject({ status: 'unknown', issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
+            expect(await registry.invokeTypeTool(byName.get('fail_shape')!, selected, {})).toMatchObject({ status: 'unknown', issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
+            expect(await registry.invokeTypeTool(byName.get('biz_fail')!, selected, {})).toMatchObject({ status: 'completed', result: { success: false } });
+            expect(await registry.closeView('Notes', selected)).toMatchObject({ status: 'unknown', issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
+
+            expect(diagnostics).toEqual([
+                { phase: 'tool', code: 'TOOL_EXECUTION_THREW', viewType: 'Notes', viewId: 'Notes', tool: 'fail_throw',
+                    message: 'Tool handler threw an error; final business outcome is unknown.' },
+                { phase: 'tool', code: 'TOOL_RESULT_INVALID', viewType: 'Notes', viewId: 'Notes', tool: 'fail_shape', path: '$.result.data',
+                    message: 'Expected ToolResult.data to be a JSON object.' },
+                { phase: 'closeView', code: 'VIEW_CLOSE_THREW', viewType: 'Notes', viewId: 'Notes',
+                    message: 'View close handler threw an error; final business outcome is unknown.' },
+            ]);
+            expect(JSON.stringify(diagnostics)).not.toContain('tool-secret');
+            expect(JSON.stringify(diagnostics)).not.toContain('secret-string');
+            expect(JSON.stringify(diagnostics)).not.toContain('close-secret');
+            expect(diagnostics[0]!.cause).toBe(thrownToolError);
+            expect(Object.keys(diagnostics[0]!)).not.toContain('cause');
+            expect(diagnostics[1]!.cause).toBeUndefined();
+            expect(diagnostics[2]!.cause).toBe(thrownCloseError);
+            expect(Object.isFrozen(diagnostics[0])).toBe(true);
         } finally { registry.dispose(); }
     });
 });

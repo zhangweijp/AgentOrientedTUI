@@ -15,11 +15,11 @@ import type { AppExecutionRequest, ExecutionReply } from '../spi/runtime/executi
 
 const program = fileURLToPath(new URL('../../examples/python-files.py', import.meta.url));
 const raw = fileURLToPath(new URL('./fixtures/neutral-raw.py', import.meta.url));
-const vectors = JSON.parse(await readFile(new URL('../../examples/app-protocol-v5-vectors.json', import.meta.url), 'utf8'));
+const vectors = JSON.parse(await readFile(new URL('../../examples/app-protocol-v6-vectors.json', import.meta.url), 'utf8'));
 const completed = { status: 'completed', admitted: true, result: { success: true } };
 
 async function fileFolder() {
-    const folder = await mkdtemp(join(tmpdir(), 'aotui-command-v5-'));
+    const folder = await mkdtemp(join(tmpdir(), 'aotui-command-v6-'));
     await writeFile(join(folder, 'A.txt'), 'Original A');
     await writeFile(join(folder, 'B.txt'), 'Original B');
     return folder;
@@ -146,6 +146,39 @@ it('separates a healthy Python Commit from transport admission and keeps the ori
     }
 });
 
+it('preserves the adopted Python observation through real producer failure and recovery', async () => {
+    const folder = await fileFolder();
+    const offline = folder + '-offline';
+    const runtime = createRuntime({ worker: { timeoutMs: 2500 } });
+    try {
+        const desktop = await runtime.createDesktop();
+        desktop.registerApp({ installationId: 'files', name: 'files', command: ['python3', '-u', program], config: { folder } });
+        const app = await desktop.openApp('files');
+        const initial = await adopt(desktop, app);
+        expect(await invoke(initial.turn, initial.snapshots[0]!, 'open_file', 'open-a', { name: 'A.txt' })).toMatchObject(completed);
+        const { turn, snapshots: [observed] } = await adopt(desktop, app);
+        const a = observed!.views.find(view => view.name === 'A.txt')!;
+        const address = app.appId + '.' + a.id + '.content';
+        await rename(folder, offline);
+        const failed = await invoke(turn, observed!, 'disable_a', 'publish-fault', {});
+        expect(failed).toMatchObject({ ...completed, result: { success: true, data: { projection: 'SNAPSHOT_INVALID' } } });
+        expect(await app.preview()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
+        expect(desktop.listApps()[0]).toMatchObject({ status: 'running', issue: { code: 'SNAPSHOT_INVALID' } });
+        expect(turn.inspectRef(address, 'value')).toEqual({ status: 'ready', value: 'Original A' });
+        await rename(offline, folder);
+        expect(await invoke(turn, observed!, 'disable_a', 'publish-recovery', {})).toMatchObject(completed);
+        expect(await app.preview()).toMatchObject({ status: 'previewed' });
+        expect(desktop.listApps()[0]).not.toHaveProperty('issue');
+        expect(await app.readReceipt('publish-fault')).toEqual(failed);
+        expect(turn.release()).toEqual([]);
+        expect(await app.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
+    } finally {
+        expect((await runtime.beginClose().completion).resourcesReleased).toBe(true);
+        await rm(folder, { recursive: true, force: true });
+        await rm(offline, { recursive: true, force: true });
+    }
+});
+
 it('settles an unrepresentable result from a valid large Ref and accepts the next Python operation', async () => {
     const folder = await fileFolder();
     const runtime = createRuntime({ worker: { timeoutMs: 2500 } });
@@ -171,6 +204,36 @@ it('settles an unrepresentable result from a valid large Ref and accepts the nex
         expect(await app.readReceipt('large-result')).toEqual(result);
         expect(await invoke(turn, sample, 'edit', 'write-after', { text: 'still working' }, viewId)).toMatchObject(completed);
         expect(await readFile(join(folder, 'A.txt'), 'utf8')).toBe('still working');
+        expect(turn.release()).toEqual([]);
+    } finally {
+        expect((await runtime.beginClose().completion).resourcesReleased).toBe(true);
+        await rm(folder, { recursive: true, force: true });
+    }
+});
+
+it('preserves bounded business numbers and Unicode through a real Python handler', async () => {
+    const folder = await fileFolder();
+    const runtime = createRuntime();
+    try {
+        const desktop = await runtime.createDesktop();
+        desktop.registerApp({ installationId: 'roundtrip', name: 'roundtrip',
+            command: ['python3', '-u', raw, 'c1-round-trip'], config: { folder } });
+        const app = await desktop.openApp('roundtrip');
+        const { turn, snapshots: [snapshot] } = await adopt(desktop, app);
+        const accepted = [Number.MAX_SAFE_INTEGER, -Number.MAX_SAFE_INTEGER, '9007199254740993', -0,
+            JSON.parse('1.0000000000000001'), JSON.parse('1e-400'), { '数值': '😀\0\ufffe', '非字符': '\ufdd0' }];
+        for (const [index, value] of accepted.entries()) {
+            const result = await invoke(turn, snapshot!, 'touch', 'accepted-' + index, { value });
+            expect(result).toMatchObject({ status: 'completed', result: { success: true,
+                data: { value: Object.is(value, -0) ? 0 : value, entered: index + 1 } } });
+        }
+        for (const value of [Number.MAX_SAFE_INTEGER + 1, -Number.MAX_SAFE_INTEGER - 1, Infinity, '\ud800']) {
+            expect(await invoke(turn, snapshot!, 'touch', 'retry', { value })).toMatchObject({ status: 'rejected', admitted: false });
+        }
+        expect(await readFile(join(folder, 'writes'), 'utf8')).toBe(String(accepted.length));
+        expect(await invoke(turn, snapshot!, 'touch', 'retry', { value: 'valid' })).toMatchObject({
+            status: 'completed', result: { data: { value: 'valid', entered: accepted.length + 1 } },
+        });
         expect(turn.release()).toEqual([]);
     } finally {
         expect((await runtime.beginClose().completion).resourcesReleased).toBe(true);

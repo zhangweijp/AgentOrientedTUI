@@ -4,7 +4,6 @@
  */
 
 import { WORKER_DEFAULTS } from './domains/worker.config.js';
-import { LOGGER_DEFAULTS } from './domains/logger.config.js';
 import { AOTUIError } from '@aotui/core';
 import type { RuntimeConfig, RuntimeConfigInput } from './types.js';
 import type { AppExecutionBackend } from '../runtime/execution-backend.js';
@@ -34,7 +33,6 @@ function readOwnEnumerableConfigValue(source: unknown, key: PropertyKey, parentP
  */
 export const RUNTIME_DEFAULTS: RuntimeConfig = Object.freeze({
     worker: Object.freeze({ ...WORKER_DEFAULTS }),
-    logger: Object.freeze({ ...LOGGER_DEFAULTS }),
 });
 
 function captureBackends(source: unknown): NonNullable<RuntimeConfig['executionBackends']> {
@@ -86,7 +84,7 @@ function mergeConfig<T extends object>(target: T, source: unknown, path = ''): T
 
 function validateRuntimeConfig(config: RuntimeConfig): void {
     const errors: string[] = [];
-    const { worker, logger } = config;
+    const { worker } = config;
     if (!Number.isSafeInteger(worker.timeoutMs) || worker.timeoutMs < 1000 || worker.timeoutMs > 300_000) {
         errors.push('[worker.timeoutMs] worker.timeoutMs must be a safe integer between 1000ms and 300000ms');
     }
@@ -98,11 +96,6 @@ function validateRuntimeConfig(config: RuntimeConfig): void {
         worker.commandMaxLineBytes > 64 * 1024 * 1024) {
         errors.push('[worker.commandMaxLineBytes] must be a positive integer of at most 64 MiB');
     }
-    if (!(typeof logger.maxSystemLogs === 'number' && logger.maxSystemLogs >= 10 && logger.maxSystemLogs <= 10_000)) {
-        errors.push('[logger.maxSystemLogs] logger.maxSystemLogs must be a number between 10 and 10000');
-    }
-
-
     if (errors.length > 0) {
         throw new AOTUIError('CONFIG_INVALID', { reason: errors.join('; ') });
     }
@@ -132,6 +125,5 @@ export function defineRuntimeConfig(input: RuntimeConfigInput = {}): RuntimeConf
     const config = mergeConfig(RUNTIME_DEFAULTS, input);
     validateRuntimeConfig(config);
     Object.freeze(config.worker);
-    Object.freeze(config.logger);
     return Object.freeze(config) as RuntimeConfig;
 }

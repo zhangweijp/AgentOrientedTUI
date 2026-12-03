@@ -1,5 +1,5 @@
 export type FeishuConnectionMode = 'websocket' | 'webhook'
-export type FeishuDmPolicy = 'open' | 'allowlist' | 'pairing'
+export type FeishuDmPolicy = 'open' | 'allowlist'
 export type FeishuGroupPolicy = 'open' | 'allowlist' | 'disabled'
 export type FeishuSessionScope = 'peer' | 'peer_sender' | 'peer_thread' | 'peer_thread_sender'
 
@@ -60,8 +60,11 @@ function normalizeDmPolicy(value: unknown): FeishuDmPolicy {
   if (value === undefined) {
     return 'open'
   }
-  if (value === 'open' || value === 'allowlist' || value === 'pairing') {
+  if (value === 'open' || value === 'allowlist') {
     return value
+  }
+  if (value === 'pairing') {
+    throw new Error('dmPolicy "pairing" is unsupported; use "allowlist" or "open"')
   }
   throw new Error('dmPolicy is invalid')
 }

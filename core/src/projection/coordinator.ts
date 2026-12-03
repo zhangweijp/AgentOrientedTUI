@@ -1,6 +1,7 @@
 import type { Issue } from '../errors.js';
-import { isSnapshotDataError, JsonCopyLimitError, SnapshotDataError, createJsonCopier } from '../snapshot/json.js';
-import { captureSnapshotPrepareIssue, LOCAL_JSON_LIMITS, isSnapshotPrepareIssueCode, refKey } from '../snapshot/snapshot-support.js';
+import { isSnapshotDataError, JsonCopyLimitError, SnapshotDataError, createFrameJsonCopiers, createJsonCopier,
+    sanitizeDiagnosticText } from '../snapshot/json.js';
+import { captureSnapshotPrepareIssue, LOCAL_JSON_LIMITS, isSnapshotPrepareIssueCode, publicFrameIssue, refKey } from '../snapshot/snapshot-support.js';
 import {
     SNAPSHOT_SCHEMA_VERSION,
     type JsonObject, type JsonValue, type MinimalViewType, type PreparedAppSnapshotDraft,
@@ -90,13 +91,35 @@ function failureIssue(error: unknown): Issue {
 
 const closedError = () => Object.assign(new Error('Projection owner closed'), { code: 'PROJECTION_CLOSED' });
 
+/** Bound allocations for a builder's captured author data or for a complete Frame. */
+export function createFrameCopier() {
+    return frameCopier(createJsonCopier(LOCAL_JSON_LIMITS));
+}
+
+function frameCopier(copy: ReturnType<typeof createJsonCopier>) {
+    return Object.assign((input: unknown, path: string): JsonValue => {
+        try { return copy(input); }
+        catch (error) {
+            if (!isSnapshotDataError(error)) {
+                const failure = new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', path, 'Could not capture JSON data');
+                Object.defineProperty(failure, 'cause', { value: error });
+                throw failure;
+            }
+            throw new SnapshotDataError(error instanceof JsonCopyLimitError && error.limit === 'bytes' ? 'SNAPSHOT_CAPACITY' : error.code,
+                path + error.path.slice(1), error.message);
+        }
+    }, { reserveNodes: copy.reserveNodes });
+}
+
 /** Stage live bindings with their View and Ref identities. Only a valid complete frame can install them. */
 export function commitAppFrame(projection: SemanticProjectionCoordinator, registry: ReturnType<typeof createViewOwnedTools>,
-    build: () => AppProjectionFrame): PublishResult {
+    build: () => AppProjectionFrame,
+    capture?: (build: () => AppProjectionFrame, copy: ReturnType<typeof createFrameCopier>) => AppProjectionFrame): PublishResult {
     return commitLocalFrame(projection, () => {
         if (typeof build !== 'function' || Object.getPrototypeOf(build) === asyncFunction)
             throw new SnapshotDataError('SNAPSHOT_INVALID', '$.build', 'Projection builder must be synchronous');
-        const frame = build();
+        const copiers = capture && createFrameJsonCopiers(LOCAL_JSON_LIMITS);
+        const frame = capture && copiers ? capture(build, frameCopier(copiers.capture)) : build();
         const field = frame && Object.getOwnPropertyDescriptor(frame, 'views');
         if (!field?.enumerable || !('value' in field) || ![Object.prototype, null].includes(Object.getPrototypeOf(frame)) ||
             Reflect.ownKeys(frame).length !== 1 || !Array.isArray(field.value)) {
@@ -109,7 +132,7 @@ export function commitAppFrame(projection: SemanticProjectionCoordinator, regist
             views.length > LOCAL_JSON_LIMITS.maxNodes || Reflect.ownKeys(views).length !== views.length + 1)
             throw new SnapshotDataError('SNAPSHOT_INVALID', '$.views', 'Expected a dense View array');
         // Capture all author values before the first enabled callback, under one allocation guard.
-        const copy = createJsonCopier(LOCAL_JSON_LIMITS);
+        const copy = frameCopier(copiers?.assemble ?? createJsonCopier(LOCAL_JSON_LIMITS));
         const data = Array.from({ length: views.length }, (_, index) => {
             const entry = Object.getOwnPropertyDescriptor(views, String(index));
             if (!entry?.enumerable || !('value' in entry) || !entry.value || typeof entry.value !== 'object' ||
@@ -126,14 +149,7 @@ export function commitAppFrame(projection: SemanticProjectionCoordinator, regist
                 fields.set(key, field.value);
             }
             for (const [key, field] of fields) {
-                let value;
-                try { value = copy(field); }
-                catch (error) {
-                    if (error instanceof SnapshotDataError)
-                        throw new SnapshotDataError(error instanceof JsonCopyLimitError && error.limit === 'bytes' ? 'SNAPSHOT_CAPACITY' : error.code,
-                            path + '.' + key + (key === 'context' ? '' : error.path.slice(1)), error.message);
-                    throw error;
-                }
+                const value = copy(field, path + '.' + key);
                 if (key === 'context' ? !value || typeof value !== 'object' || Array.isArray(value) :
                     key !== 'refs' && typeof value !== 'string')
                     throw new SnapshotDataError('SNAPSHOT_INVALID', path + '.' + key,
@@ -261,7 +277,7 @@ export class SemanticProjectionCoordinator {
         }
         const candidate = Object.freeze({
             schemaVersion: SNAPSHOT_SCHEMA_VERSION, ...this.source.identity(),
-            sourceEpoch: this.epoch + 1, capturedAt: Date.now(),
+            sourceEpoch: this.epoch + 1,
             views: Object.freeze(views.map(view => Object.freeze(view))),
             refs: Object.freeze(values), tools: Object.freeze(definitions),
             ...(viewContexts === undefined ? {} : { viewContexts }),
@@ -291,7 +307,9 @@ export class SemanticProjectionCoordinator {
 
     private failureResult(issue: Issue, cause?: { readonly error: unknown }): Extract<PublishResult, {ok: false}> {
         if (this.stopped) return stoppedPublication();
-        const diagnostic = Object.freeze({ ...issue });
+        const { code, message, path } = publicFrameIssue(issue);
+        const diagnostic = Object.freeze({ code: sanitizeDiagnosticText(code, 128) || 'SNAPSHOT_INVALID',
+            message: sanitizeDiagnosticText(message, 4096), ...(path === undefined ? {} : { path: sanitizeDiagnosticText(path) }) });
         const failure = { ok: false as const, issue: diagnostic };
         this.fault = diagnostic;
         if (cause) Object.defineProperty(failure, 'cause', { value: cause.error });
@@ -312,7 +330,6 @@ export class SemanticProjectionCoordinator {
     }
 
     get failure(): Issue | undefined { return this.fault; }
-    get failed(): boolean { return this.fault !== undefined || this.poisoned; }
     get healthy(): boolean { return !this.stopped && !this.committing && !this.fault && !!this.#prepared; }
 
     close(): void {

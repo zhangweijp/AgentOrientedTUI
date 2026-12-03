@@ -224,7 +224,7 @@ it.each([
         else expect(receipt).toHaveProperty('result.data.issue', code);
         const preview = await run.host.preview();
         const observed = await run.observe();
-        const issue = { code, path: '$.views[1].context' };
+        const issue = { code, path: kind === 'private-malformed' ? '$.frame.context' : '$.views[1].context' };
         expect(preview).toMatchObject({ status: 'rejected', issue });
         expect(observed).toMatchObject({ status: 'rejected', issue });
         expect(run.host.issue).toMatchObject(issue);
@@ -312,7 +312,9 @@ it('rejects reentrant, non-JSON and oversized commits before delivering a replac
                 result: { success: true, data: { reads: 0, issue: code } },
             });
             expect(await run.observe()).toMatchObject({ status: 'rejected', issue: { code } });
-            expect(run.events.findLast(event => event.kind === 'reply')).toMatchObject({ status: 'failed', issue: { code } });
+            expect(run.events.findLast(event => event.kind === 'reply')).toMatchObject({
+                status: 'projection_failed', sourceEpoch: expect.any(Number), issue: { code },
+            });
             expect(await invoke(turn, first, 'read', 'read-' + kind)).toMatchObject({ status: 'completed',
                 result: { data: { version: 1 } },
             });

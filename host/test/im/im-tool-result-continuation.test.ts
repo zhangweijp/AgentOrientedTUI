@@ -5,20 +5,21 @@ import { HostManagerV2 } from '../../src/core/host-manager-v2.js';
 import { IMSessionManager } from '../../src/im/im-session-manager.js';
 import { IMDrivenSource } from '../../src/im/im-driven-source.js';
 import { McpDrivenSource } from '../../src/mcp/source.js';
+import type { ModelMessage } from 'ai';
 import { AgentDriverV2, jsonSchema, type DrivenSourceContext, type MessageWithTimestamp, type ModelInputLimits, type ToolResult } from '@aotui/agent-driver-v2';
 import { createRuntime, createDesktopId } from '@aotui/runtime';
-import { LLMClient } from '@aotui/agent-driver-v2/dist/core/llm-client.js';
 import type { ModelRegistry } from '../../src/services/model-registry.js';
 import { fixtureProvider } from '../../../tests/fixtures/batch-two-support.mjs';
+import { startLoopbackLLMProvider } from '../fixtures/loopback-llm-provider.js';
 
-type Message = Parameters<LLMClient['call']>[0][number];
+type Message = ModelMessage;
 const fixture = vi.hoisted(() => ({
   history: new Map<string, MessageWithTimestamp[]>(),
   quietTools: {} as DrivenSourceContext['tools'],
   quietHandlers: new Map<string, (args: unknown, id: string) => Promise<ToolResult>>(),
   mcpTools: {} as Record<string, unknown>,
   events: [] as Array<Record<string, unknown>>,
-  models: [] as Array<{ at: number; messages: Message[]; toolNames: string[] }>,
+  models: [] as Array<{ at: number; messages: any[]; toolNames: string[] }>,
   toolMessages: [] as Message[],
   diagnostics: [] as Array<{ level: string; text: string }>,
   quietExecutions: 0, mcpExecutions: 0, captures: 0,
@@ -158,7 +159,7 @@ describe('IM tool receipts continue through the real Host and Driver', () => {
     const inputLimit = 2_600, userInput = '请读取当前页面。';
     fixture.modelInputLimits['openai:small-im-model@' + provider.url] = { contextWindow: 5_000, maxInputTokens: inputLimit, maxOutputTokens: 100 };
     fixture.view = 'Visible content ' + 'x'.repeat(2_800);
-    const host = new HostManagerV2('unused-desktop-topic', {} as ModelRegistry);
+    const host = new HostManagerV2({} as ModelRegistry);
     const kernel = createRuntime();
     const desktop = await kernel.createDesktop({ id: createDesktopId('probe-desktop') });
     const desktops = { createDesktop: async () => desktop, getAppsConfig: async () => ({}) };
@@ -210,6 +211,7 @@ describe('IM tool receipts continue through the real Host and Driver', () => {
   });
 
   it.each(scenarios)('%s', async scenario => {
+    vi.useRealTimers();
     const gate = deferred(), entered = deferred();
     let driver: AgentDriverV2 | undefined;
     let host: HostManagerV2 | undefined;
@@ -218,8 +220,6 @@ describe('IM tool receipts continue through the real Host and Driver', () => {
     let quietWindowStartedAt: number | undefined;
     let testPassed = false;
     let failure: string | undefined;
-    const noNetwork = vi.fn(async () => { throw new Error('Real network forbidden by IM receipt regression'); });
-    vi.stubGlobal('fetch', noNetwork);
     const compaction = scenario === 'threshold' || scenario === 'compacted';
     const schema = jsonSchema({ type: 'object', properties: {}, additionalProperties: false });
     const quietNames = scenario === 'multi' ? ['quiet_a', 'quiet_b']
@@ -259,19 +259,34 @@ describe('IM tool receipts continue through the real Host and Driver', () => {
       args: name === 'context_compact' ? { summary: 'Continue the task after this receipt.', minMessages: 20, keepRecentMessages: 2,
         ...(scenario === 'compacted' ? { force: true } : {}) } : {},
     }));
-    const assistantCall: Message = { role: 'assistant', content: calls.map(call => ({
-      type: 'tool-call' as const, toolName: call.toolName, toolCallId: call.toolCallId, input: call.args,
-    })) };
     const finalAssistant: Message = { role: 'assistant', content: 'Observed the receipt.' };
-    const callModel = vi.spyOn(LLMClient.prototype, 'call').mockImplementation(async (messages, tools) => {
-      fixture.models.push({ at: Date.now(), messages: structuredClone(messages), toolNames: Object.keys(tools).sort() });
+    const loopback = await startLoopbackLLMProvider(async (req) => {
+      fixture.models.push({ at: Date.now(), messages: structuredClone(req.messages), toolNames: [...req.toolNames] });
       record('model-call', { number: fixture.models.length });
       if (fixture.models.length > 4) throw new Error('Unexpected assistant self-wake');
-      if (fixture.models.length === 1) return { toolCalls: calls, assistantMessage: assistantCall, };
-      return { toolCalls: [], assistantMessage: finalAssistant, };
+      if (fixture.models.length === 1) return { toolCalls: calls };
+      return { text: 'Observed the receipt.' };
     });
+    fixture.endpoint = loopback.url;
+    fixture.modelInputLimits['openai:controlled-im-receipt@' + loopback.url] = {
+      contextWindow: 32_000,
+      maxOutputTokens: 1_000,
+      capabilities: { toolCall: true },
+    };
+    const realFetch = globalThis.fetch;
+    const externalNetwork = vi.fn();
+    vi.stubGlobal('fetch', (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (!url.startsWith(`${loopback.origin}/`)) {
+        externalNetwork(url);
+        return Promise.reject(new Error(`Real network forbidden by IM receipt regression: ${url}`));
+      }
+      return realFetch(input, init);
+    });
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
     try {
-      host = new HostManagerV2('unused-desktop-topic', {} as ModelRegistry);
+      host = new HostManagerV2({} as ModelRegistry);
       const kernel = createRuntime();
       const desktop = await kernel.createDesktop({ id: createDesktopId('probe-desktop') });
       const desktops = { createDesktop: async () => desktop, getAppsConfig: async () => ({ 'probe-app': {} }) };
@@ -351,8 +366,8 @@ describe('IM tool receipts continue through the real Host and Driver', () => {
       await driver['runInFlight'];
       record('quiet-window-end', { models: fixture.models.length });
       expect(fixture.models).toHaveLength(expectedModels);
-      expect(callModel).toHaveBeenCalledTimes(expectedModels);
-      expect(noNetwork).not.toHaveBeenCalled();
+      expect(loopback.requests).toHaveLength(expectedModels);
+      expect(externalNetwork).not.toHaveBeenCalled();
       expect(fixture.toolMessages).toHaveLength(1);
       const receipt = fixture.toolMessages[0];
       if (receipt.role !== 'tool') throw new Error('Expected tool receipt');
@@ -360,12 +375,21 @@ describe('IM tool receipts continue through the real Host and Driver', () => {
       expect(receipt.content.map(part => 'toolCallId' in part ? part.toolCallId : undefined)).toEqual(calls.map(call => call.toolCallId));
       expect(receipt.content.map(part => 'toolName' in part ? part.toolName : undefined)).toEqual(toolNames);
       if (expectedModels === 2) {
-        const modelReceipt = fixture.models[1].messages.find(message => message.role === 'tool' &&
-          message.content.some(part => part.type === 'tool-result' && part.toolCallId === calls[0].toolCallId));
-        expect(modelReceipt?.content).toEqual(receipt.content);
-        const modelCall = fixture.models[1].messages.find(message => message.role === 'assistant' && Array.isArray(message.content) &&
-          message.content.some(part => part.type === 'tool-call' && part.toolCallId === calls[0].toolCallId));
-        expect(modelCall?.content).toEqual(assistantCall.content);
+        const modelReceipts = fixture.models[1].messages.filter(message => message.role === 'tool');
+        expect(modelReceipts).toHaveLength(receipt.content.length);
+        for (const part of receipt.content) {
+          if (part.type !== 'tool-result') continue;
+          const wireReceipt = modelReceipts.find(message => message.tool_call_id === part.toolCallId);
+          expect(wireReceipt).toBeDefined();
+          expect(JSON.parse(wireReceipt.content)).toEqual(part.output.value);
+        }
+        const modelCall = fixture.models[1].messages.find(message => message.role === 'assistant' && Array.isArray(message.tool_calls) &&
+          message.tool_calls.some((call: any) => call.id === calls[0].toolCallId));
+        expect(modelCall?.tool_calls?.map((call: any) => ({
+          toolCallId: call.id,
+          toolName: call.function.name,
+          args: JSON.parse(call.function.arguments),
+        }))).toEqual(calls);
       }
       if (scenario === 'pending-mix') {
         expect(fixture.events.filter(event => event.kind === 'im-source-update')).toHaveLength(0);
@@ -419,12 +443,13 @@ describe('IM tool receipts continue through the real Host and Driver', () => {
         modelCalls: fixture.models.length, quietExecutions: fixture.quietExecutions, mcpExecutions: fixture.mcpExecutions,
         imNotifications: fixture.events.filter(event => event.kind === 'im-source-update').length,
         sourceNotifications: fixture.events.filter(event => event.kind === 'mcp-source-update').length,
-        captures: fixture.captures, released: [...fixture.released], networkCalls: noNetwork.mock.calls.length,
+        captures: fixture.captures, released: [...fixture.released], networkCalls: externalNetwork.mock.calls.length,
         models: structuredClone(fixture.models), toolMessages: structuredClone(fixture.toolMessages),
         history: structuredClone([...fixture.history]), events: structuredClone(fixture.events),
       });
       diagnostics.push({ scenario, failure, console: fixture.diagnostics });
       vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers();
+      await loopback.close();
     }
   });
 });

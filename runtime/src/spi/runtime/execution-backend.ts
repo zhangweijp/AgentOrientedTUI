@@ -48,13 +48,13 @@ export type ExecutionReply = Readonly<{ kind: 'reply'; id: string; appId: AppID;
     | Readonly<{ status: 'ready' }>
     | Readonly<{ status: 'done'; frame?: AppExecutionProjection; viewTypes?: readonly ExecutionViewType[]; cleanup?: AppExecutionCleanup }>
     | Readonly<{ status: 'failed'; issue: AppExecutionIssue; cleanup?: AppExecutionCleanup }>
+    | Readonly<{ status: 'projection_failed'; sourceEpoch: number; issue: AppExecutionIssue }>
     | Readonly<{ status: 'tool'; terminal: ViewToolInvocationTerminal }>
 );
-export type ExecutionUpdate = Readonly<{
-    kind: 'update'; appId: AppID; instanceId: string;
-    reason: 'view_updated' | 'projection_failed' | 'projection_recovered' | 'attention_requested';
-    issue?: AppExecutionIssue;
-}>;
+export type ExecutionUpdate = Readonly<{ kind: 'update'; appId: AppID; instanceId: string }> & (
+    | Readonly<{ reason: 'view_updated' | 'projection_recovered' | 'attention_requested' }>
+    | Readonly<{ reason: 'projection_failed'; sourceEpoch: number; issue: AppExecutionIssue }>
+);
 
 export type AppExecutionEvent = ExecutionReply | ExecutionUpdate
     /** All complete receipts precede channelEnded. The execution may still be live. */

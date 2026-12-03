@@ -8,9 +8,13 @@ vi.mock('../../src/gui/ChatBridge.js', () => {
     const bridge = { getTrpcClient: () => ({ apps: { getConfig: { query } } }) };
     return { useChatBridge: () => bridge };
 });
-vi.mock('../../src/gui/components/settings/agent/AgentEditorModal.js', () => ({
-    AgentEditorModal: ({ children, footer }: any) => <div>{children}{footer}</div>,
-}));
+vi.mock('../../src/gui/components/settings/agent/AgentEditorModal.js', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('../../src/gui/components/settings/agent/AgentEditorModal.js')>();
+    return {
+        ...actual,
+        AgentEditorModal: ({ children, footer }: any) => <div>{children}{footer}</div>,
+    };
+});
 afterEach(cleanup);
 
 describe('Agent application selection identity', () => {

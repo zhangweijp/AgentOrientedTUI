@@ -1,5 +1,6 @@
-import { canonicalJson, compileValueSchema, isRefId, SnapshotDataError, type JsonValue, type RefScope } from '@aotui/core';
+import { canonicalJson, compileValueSchema, isRefId, SnapshotDataError, type RefScope } from '@aotui/core';
 import type { AppFrameRef } from '@aotui/core/producer';
+import type { FrameCopier } from './frames.js';
 import { exportSchema, schemaDeclarationError, SchemaExportError } from '../tools/schema-export.js';
 import type { AuthorSchema, JsonSchemaObject, SchemaInput } from '../tools/schema-types.js';
 import type { DeepReadonly } from '../tools/view-type-tool.js';
@@ -52,7 +53,7 @@ function publicationSchema(frame: { previousSchema?: string }, id: string, schem
     }
 }
 
-export function collectFrameRefs(build: FrameCallback<unknown>) {
+export function collectFrameRefs(build: FrameCallback<unknown>, copy: FrameCopier) {
     let current: { ids: Set<string>; refs: AppFrameRef[]; previousSchema?: string } | undefined = { ids: new Set(), refs: [] };
     try {
         return { output: build({ ref }), refs: Object.freeze(current.refs) };
@@ -92,12 +93,12 @@ export function collectFrameRefs(build: FrameCallback<unknown>) {
                 invalid(path + '.scope', 'Declare Ref scope as private, protected or public.');
             if (itemType !== undefined && !Array.isArray(value))
                 invalid(path + '.itemType', 'An itemType requires an array value.');
+            const captured = copy(value, path + '.value');
             const valueSchema = publicationSchema(frame, id, schema);
             const slot = frame.refs.length;
             frame.refs.push(Object.freeze({
                 id, scope, valueSchema,
-                // Core Producer captures and validates the raw author value at commit.
-                value: value as JsonValue,
+                value: captured,
                 ...(refType === undefined ? {} : { refType }),
                 ...(itemType === undefined ? {} : { itemType }),
             }));

@@ -83,4 +83,28 @@ describe('Feishu config schema', () => {
     expect(parsed.accounts?.corpA?.appId).toBe('cli_a')
     expect(parsed.accounts?.corpB?.connectionMode).toBe('webhook')
   })
+
+  it('rejects unsupported dmPolicy pairing instead of loosening to open', () => {
+    expect(() =>
+      parseFeishuConfig({
+        appId: 'cli_xxx',
+        appSecret: 'sec_xxx',
+        dmPolicy: 'pairing' as any,
+      }),
+    ).toThrow(/pairing/i)
+  })
+
+  it('preserves domain=lark and webhook verificationToken under feishu channel', () => {
+    const parsed = parseFeishuConfig({
+      appId: 'cli_lark',
+      appSecret: 'sec_lark',
+      domain: 'lark',
+      connectionMode: 'webhook',
+      verificationToken: 'tok_verify',
+    })
+
+    expect(parsed.domain).toBe('lark')
+    expect(parsed.connectionMode).toBe('webhook')
+    expect(parsed.verificationToken).toBe('tok_verify')
+  })
 })

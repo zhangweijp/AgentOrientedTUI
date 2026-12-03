@@ -12,6 +12,29 @@ export interface AgentEditorModalProps {
     footer?: React.ReactNode;
 }
 
+export const AgentToggleSwitch: React.FC<{
+    checked: boolean;
+    onChange: (checked: boolean) => void;
+    disabled?: boolean;
+}> = ({ checked, onChange, disabled = false }) => (
+    <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        disabled={disabled}
+        onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onChange(!checked);
+        }}
+        className={`relative inline-flex items-center shrink-0 rounded-full transition-colors duration-200 w-8 h-[18px]
+            ${checked ? 'bg-[var(--color-accent)]' : 'bg-[var(--mat-border)]'}
+            ${disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'}`}
+    >
+        <span className={`inline-block rounded-full bg-white shadow transition-transform duration-200 w-3.5 h-3.5 translate-x-0.5 ${checked ? 'translate-x-3' : ''}`} />
+    </button>
+);
+
 export const AgentEditorModal: React.FC<AgentEditorModalProps> = ({
     isOpen,
     onClose,

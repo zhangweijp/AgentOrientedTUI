@@ -1,4 +1,4 @@
-# App protocol v5
+# App protocol v6
 
 A trusted Host registers a fixed command and gives the Agent an installation ID. Runtime starts the command only when opening that installation. Use UTF-8 JSON Lines for standard input and output and put App logs on standard error. Commands run directly with the registered argument vector.
 
@@ -21,9 +21,9 @@ Node Apps export a plain `{ app_name, connect(send) }` object. `connect` synchro
 
 ## Handshake
 
-Runtime and App exchange `{"type":"hello","protocol":"aotui-app","major":5,"capabilities":["attention"],"requires":[]}`. Both lists are optional lists of distinct nonempty strings. Each required capability must also be advertised. Initialize carries exactly the intersection of both advertised sets. Unknown optional capabilities may be ignored and unsupported required capabilities are rejected. An incompatible identity or major fails with `PROTOCOL_UNSUPPORTED`. The Host connection uses a separate protocol.
+Runtime and App exchange `{"type":"hello","protocol":"aotui-app","major":6,"capabilities":["attention"],"requires":[]}`. Both lists are optional lists of distinct nonempty strings. Each required capability must also be advertised. Initialize carries exactly the intersection of both advertised sets. Unknown optional capabilities may be ignored and unsupported required capabilities are rejected. An incompatible identity or major fails with `PROTOCOL_UNSUPPORTED`. The Host connection uses a separate protocol.
 
-Write and flush one object per line. The Command transport defaults to 16 MiB per encoded line and accepts a complete final object at end of stream. Deployments may set the transport line limit. App and Runtime each protect their own serialization, parsing, and retained data. A successful local Commit can outlive a failed observation. Return a correlated failure when the current Frame cannot safely cross the transport. Neither local Commit nor a Command App depends on Runtime's internal Snapshot representation.
+Write and flush one object per line using strict UTF-8 without a leading BOM. Every JSON object must have unique decoded member names; duplicate keys (including via `\uXXXX` escapes), invalid UTF-8 bytes, and lone UTF-16 surrogates are rejected. The shared JSON number domain is finite IEEE 754 binary64 with `|x| <= 9007199254740991` (`-0` normalizes to `0`); integer schemas require safe integers, and arbitrary-precision identifiers should be sent as strings. Control characters, valid surrogate pairs, and Unicode noncharacters are preserved verbatim in business strings. The Command transport defaults to 16 MiB per encoded line and accepts a complete final object at end of stream. Deployments may set the transport line limit. App and Runtime each protect their own serialization, parsing, and retained data (`APP_PROTOCOL_CAPACITY` for transport/parser resource limits vs `APP_PROTOCOL_INVALID` for syntax/protocol violations). A successful local Commit can outlive a failed observation. Return a correlated failure when the current Frame cannot safely cross the transport. Neither local Commit nor a Command App depends on Runtime's internal Snapshot representation.
 
 ## Requests and replies
 
@@ -32,11 +32,13 @@ Requests after hello carry a string `id`. The following replies echo that ID and
 | Request `type` | Fields and result |
 | --- | --- |
 | `initialize` | `appId`, `instanceId`, `desktopId`, registered `name`, optional JSON `config`, boolean `toolsEnabled`, negotiated `capabilities`. Reply `ready` or `failed` with an `issue`. |
-| `open` | Reply `done` with a healthy `frame` and its one-time sealed `viewTypes`, or `failed` with an `issue`. |
-| `observe` | Reply `done` with the complete current `frame`, or `failed` with an `issue`. The Runtime owns historical observations. |
+| `open` | Reply `done` with a healthy `frame` and its one-time sealed `viewTypes`, or `failed` with an `issue`. Running-only `projection_failed` is not valid for `open`. |
+| `observe` | Reply `done` with the complete current `frame`, `projection_failed` with positive safe integer `sourceEpoch >= 1` and `issue` for a confirmed producer projection failure, or `failed` with an `issue` for non-projection/transport failures (such as `TRANSPORT_MESSAGE_TOO_LARGE`). The Runtime owns historical observations and clears a confirmed fault only after accepting a higher-epoch healthy Frame. |
 | `invoke` | `appId`, `instanceId`, original `viewId`, `viewInstanceId`, `viewType`, and `operation`. Include the original `context` object for a contextual type only. For `tool`, include its name as `tool` and resolved business `input`. For `closeView`, omit `tool` and `input`. Reply `tool` with the terminal fact. |
 | `stop` | Stop admission and notify the App's lifecycle. Reply `done` or `failed` with an `issue`. |
 | `close` | Wait for entered work and finish actual App cleanup. Reply `done` with `cleanup: { status: 'completed' }` or `{ status: 'not-required' }`, or `failed` with its `issue` and any confirmed cleanup status. `failed` and `unknown` cleanup statuses carry their own `issue`. |
+
+Unsolicited `update` packets use `{"type":"update","appId":"…","instanceId":"…","reason":"…"}`: `view_updated` and `projection_recovered` carry no extra fields, while `projection_failed` requires positive safe integer `sourceEpoch >= 1` and `issue`. A `projection_recovered` update only hints the Host to re-observe; Runtime clears degraded health only when a higher-epoch healthy Frame is accepted.
 
 An issue has `code`, `message` and optional `path`. A terminal is one of these shapes.
 
@@ -56,9 +58,11 @@ The `viewTypes` array is sealed on the first successful `open`. It accepts these
 - Ordinary single ViewType `{ name, multiplicity: 'single', id, contextual, hasClose, tools }`
 - Ordinary multiple ViewType `{ name, multiplicity: 'multiple', contextual, hasClose, tools }`
 
-`id` is the fixed View ID. `contextual` and `hasClose` are booleans. Each Tool declares `name`, `description`, and one supported normalized business `inputSchema`.
+`id` is the fixed View ID. `contextual` and `hasClose` are booleans. Each Tool declares `name`, `description`, and a business `inputSchema` whose wire root explicitly declares `type: "object"`, an object `properties`, and boolean `additionalProperties` (`true` or `false`); `required` is optional (omitted means empty), must list unique declared property names, and is set-normalized on first seal so property order in `required` does not alter schema identity. Top-level business parameter `view_id` is reserved for routing and rejected. `Ref.valueSchema` and nested object schemas keep their own `additionalProperties` rules, and business arrays, `enum`, and `prefixItems` preserve order.
 
-A Frame has `sourceEpoch`, `views`, and `refs`. Each successful local Commit advances the epoch. Repeated pulls of that Commit return the same data and epoch.
+A Frame has `sourceEpoch`, `views`, and `refs`. Each successful local Commit advances `sourceEpoch` (`>= 1`). Repeated pulls of that Commit return the same data and epoch; conflicting content or Context at the same `sourceEpoch` is rejected.
+
+Each View opening carries a monotonic `viewInstanceId` of the form `m:<n>` (`n >= 1`). Reordering Views, skipping intermediate sampling epochs, or retrying after a failed Commit preserves active opening identities and the opening high-water mark. Closing and reopening a View mints a strictly higher `m:<n>`; retired openings cannot be resurrected. Fixed single-View IDs (for example `fd_2`) remain reserved even when omitted, so multiple Views allocate past reserved IDs (for example `fd_3`).
 
 A static View contains only `id`, `type`, and `viewInstanceId`. Runtime reads its body from the sealed `staticText` declaration.
 
@@ -66,4 +70,4 @@ Ordinary Views contain `id`, `type`, `viewInstanceId`, `name`, Markdown `body`, 
 
 A Ref contains `viewId`, `id`, `scope`, `valueSchema`, and `value`, with optional `refType` or array `itemType`. It refers to an ordinary page in the same Frame. Runtime derives Tool and Ref indexes, projects safe Host metadata, and resolves Ref input using the original adopted observation.
 
-The [Python reference App](python-files.py) and [wire test vectors](app-protocol-v5-vectors.json) can be used independently of the TypeScript SDK.
+The [Python reference App](python-files.py) and [wire test vectors](app-protocol-v6-vectors.json) can be used independently of the TypeScript SDK.

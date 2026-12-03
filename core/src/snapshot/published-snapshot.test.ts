@@ -1,8 +1,8 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { compileToolParameters } from '../tool/tool-parameters.js';
 import { createSnapshotCore, originalViewContext } from './store.js';
 import { refKey } from './snapshot-support.js';
-import { validatePreparedSnapshot } from './validate-snapshot.js';
+import { prepareSnapshotContent } from './validate-snapshot.js';
 import { SNAPSHOT_SCHEMA_VERSION } from './types.js';
 
 const fixtureJsonSchema = { anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'null' }, { type: 'object' }, { type: 'array', items: {} }] };
@@ -24,7 +24,7 @@ const declarations = [{ name: viewType, multiplicity: 'multiple', contextual: fa
 
 function draft() {
     return {
-        schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId, instanceId, sourceEpoch: 1, capturedAt: 1,
+        schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId, instanceId, sourceEpoch: 1,
         views: [{ toolIds:[typeId,refId], canClose:false, id: viewId, viewInstanceId, type: viewType, name: 'file-a', body: '# Current file' }],
         refs: { [refKey(viewId, viewInstanceId, 'file')]: { valueSchema: { type: 'object' }, scope: 'protected', id: 'file', ownerViewId: viewId,
             ownerViewInstanceId: viewInstanceId, refType: 'File', value: { path: 'a.txt' } } },
@@ -38,7 +38,7 @@ function draft() {
 }
 
 describe('Published Snapshot', () => {
-    it('encodes changed public content once and preserves the original Context and digest across recovery', () => {
+    it('compares public content and private Context while preserving a held observation across recovery', () => {
         const core = createSnapshotCore({ appId, instanceId });
         const contextual = [{ ...declarations[0], contextual: true }];
         const input = (epoch: number, version: number, body = '# Current file') => {
@@ -50,38 +50,33 @@ describe('Published Snapshot', () => {
         if (first.status !== 'published') throw Error('Expected the first Frame to publish');
         const held = core.store.acquire(first.snapshot.id);
         if (held.status !== 'acquired') throw Error('Expected to retain the original observation');
-        const originalEncode = TextEncoder.prototype.encode;
-        const encode = vi.spyOn(TextEncoder.prototype, 'encode');
         try {
-            expect(core.committer.accept(input(2, 1))).toMatchObject({ status: 'unchanged', snapshot: first.snapshot });
+            const same = core.committer.accept(input(2, 1));
+            if (same.status !== 'unchanged') throw Error('Expected the identical Frame to reuse the Snapshot');
+            expect(same.snapshot).toBe(first.snapshot);
             const changed = core.committer.accept(input(3, 2));
             if (changed.status !== 'published') throw Error('The private Context change must advance the revision');
             expect(changed.snapshot.revision).toEqual(first.snapshot.revision + 1);
-            expect(changed.snapshot.contentDigest).toBe(first.snapshot.contentDigest);
+            expect(changed.snapshot.views).toEqual(first.snapshot.views);
             expect(originalViewContext(changed.snapshot, viewId)).toEqual({ version: 2 });
-            expect(encode).not.toHaveBeenCalled();
-
-            encode.mockImplementationOnce(() => { throw Error('encoding failed'); });
-            expect(core.committer.accept(input(4, 3, 'changed body'))).toMatchObject({
-                status: 'rejected', issue: { code: 'SNAPSHOT_SERIALIZATION_ERROR', path: '$' },
+            expect(core.committer.accept(input(3, 3, 'changed body'))).toMatchObject({
+                status: 'rejected', issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' },
             });
             expect(core.store.readLatest(appId).status).toBe('degraded');
             expect(originalViewContext(held.hold.snapshot, viewId)).toEqual({ version: 1 });
-            encode.mockImplementation(originalEncode);
-            const repaired = core.committer.accept(input(5, 3, 'changed body'));
+            const repaired = core.committer.accept(input(4, 3, 'changed body'));
             if (repaired.status !== 'published') throw Error('Expected recovery from a fresh complete Frame');
             expect(repaired.snapshot.revision).toBe(changed.snapshot.revision + 1);
-            expect(repaired.snapshot.contentDigest).not.toBe(changed.snapshot.contentDigest);
-            expect(encode).toHaveBeenCalledTimes(2);
+            expect(repaired.snapshot.views[0]?.body).toBe('changed body');
+            expect(originalViewContext(repaired.snapshot, viewId)).toEqual({ version: 3 });
         } finally {
-            encode.mockRestore();
             held.hold.release();
             core.lifecycle.dispose();
         }
     });
 
     it('accepts a type Tool with opening identity and a Ref parameter with its real View payload owner', () => {
-        const result = validatePreparedSnapshot(draft());
+        const result = prepareSnapshotContent(draft());
         expect(result.ok).toBe(true);
         if (!result.ok) return;
         expect(result.value.draft.views[0]!.toolIds).toHaveLength(2);
@@ -92,21 +87,21 @@ describe('Published Snapshot', () => {
     it('rejects a type Tool while its ViewType is absent and rejects arbitrary ordinary target injection', () => {
         const absent = draft(); absent.views = [];
         delete absent.tools[refId]; absent.refs = {};
-        expect(validatePreparedSnapshot(absent)).toMatchObject({ ok: false, issue: { path: expect.stringContaining('tools') } });
+        expect(prepareSnapshotContent(absent)).toMatchObject({ ok: false, issue: { path: expect.stringContaining('tools') } });
 
         const forged = draft() as any;
         forged.tools[typeId].execution = { kind: 'view-instance', targets: [target] };
-        expect(validatePreparedSnapshot(forged)).toMatchObject({ ok: false, issue: { path: expect.stringContaining('execution') } });
+        expect(prepareSnapshotContent(forged)).toMatchObject({ ok: false, issue: { path: expect.stringContaining('execution') } });
     });
 
     it('rejects stale instance ownership and duplicate Tool bindings', () => {
         const stale = draft();
         stale.refs[refKey(viewId, viewInstanceId, 'file')]!.ownerViewInstanceId = 'closed-mount';
-        expect(validatePreparedSnapshot(stale)).toMatchObject({ ok: false, issue: { path: expect.stringContaining('refs') } });
+        expect(prepareSnapshotContent(stale)).toMatchObject({ ok: false, issue: { path: expect.stringContaining('refs') } });
 
         const duplicate = draft();
         duplicate.views[0]!.toolIds[1] = typeId;
-        expect(validatePreparedSnapshot(duplicate)).toMatchObject({ ok: false, issue: { path: expect.stringContaining('toolIds') } });
+        expect(prepareSnapshotContent(duplicate)).toMatchObject({ ok: false, issue: { path: expect.stringContaining('toolIds') } });
     });
 
     it.each([
@@ -115,7 +110,7 @@ describe('Published Snapshot', () => {
         { body: {text:'invalid'} },
     ])('rejects retired or invalid View fields %j', fields => {
         const input = draft();
-        expect(validatePreparedSnapshot({ ...input, views: [{ ...input.views[0], ...fields }] }))
+        expect(prepareSnapshotContent({ ...input, views: [{ ...input.views[0], ...fields }] }))
             .toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_INVALID' } });
     });
 
@@ -143,17 +138,17 @@ describe('Published Snapshot', () => {
         expect(first.status).toBe('published');
         if (first.status !== 'published') return;
         const held = core.store.acquire(first.snapshot.id); if (held.status !== 'acquired') throw Error('holder');
-        const equal = core.committer.accept({ ...draft(), sourceEpoch: 2, capturedAt: 2 });
+        const equal = core.committer.accept({ ...draft(), sourceEpoch: 2 });
         expect(equal.status).toBe('unchanged');
         const changed = draft();
-        changed.sourceEpoch = 3; changed.capturedAt = 3;
+        changed.sourceEpoch = 3;
         changed.views[0]!.toolIds = [refId];
         delete changed.tools[typeId];
         const next = core.committer.accept(changed);
         expect(next.status).toBe('published');
         if (next.status === 'published') {
             expect(next.snapshot.revision).toBe(2);
-            expect(next.snapshot.contentDigest).not.toBe(first.snapshot.contentDigest);
+            expect(Object.keys(next.snapshot.tools)).toEqual([refId]);
             expect(core.store.getById(first.snapshot.id)).toMatchObject({ status: 'found',
                 snapshot: { tools: { [typeId]: { id: typeId, viewType } } } });
         }
@@ -171,14 +166,14 @@ describe('Published Snapshot', () => {
         const value = draft() as any;
         value.tools[refId].execution = { kind: 'view-instance', targets: [{ ...target }] };
         mutate(value.tools[refId]);
-        expect(validatePreparedSnapshot(value).ok).toBe(false);
+        expect(prepareSnapshotContent(value).ok).toBe(false);
     });
 
     it('rejects noncanonical Tool IDs and unknown Tool fields before publication', () => {
         const wrongId = draft(); wrongId.tools[typeId]!.id = JSON.stringify(['other-app', 'FileDetail', 'edit_file']);
-        expect(validatePreparedSnapshot(wrongId).ok).toBe(false);
+        expect(prepareSnapshotContent(wrongId).ok).toBe(false);
         const unknown = draft() as any; unknown.tools[typeId].target = { filePath: 'a.txt' };
-        expect(validatePreparedSnapshot(unknown).ok).toBe(false);
+        expect(prepareSnapshotContent(unknown).ok).toBe(false);
     });
 
     it('allows two ViewTypes to use the same business action name', () => {
@@ -186,7 +181,7 @@ describe('Published Snapshot', () => {
         input.views.push({ ...input.views[0]!, id: 'result_2', viewInstanceId: 'm:2', type: 'Result',
             toolIds: [secondId] });
         input.tools[secondId] = { ...input.tools[typeId]!, id: secondId, viewType: 'Result' };
-        expect(validatePreparedSnapshot(input).ok).toBe(true);
+        expect(prepareSnapshotContent(input).ok).toBe(true);
     });
 
     it('validates Ref valueSchema declarations and payloads at snapshot acceptance', () => {
@@ -200,7 +195,7 @@ describe('Published Snapshot', () => {
                     ...(valueSchema === undefined ? {} : { valueSchema: valueSchema as any }),
                 },
             };
-            return validatePreparedSnapshot(input);
+            return prepareSnapshotContent(input);
         };
         expect(withSchema({}, 42)).toMatchObject({ ok: false, issue: { path: expect.stringContaining('valueSchema') } });
         expect(withSchema({ anyOf: [{ type: 'object' }, {}] }, 42)).toMatchObject({

@@ -15,7 +15,6 @@ import { AgentModelEditor } from './AgentModelEditor.js';
 import { AgentAppsEditor } from './AgentAppsEditor.js';
 import { AgentSkillsEditor } from './AgentSkillsEditor.js';
 import { AgentMcpEditor } from './AgentMcpEditor.js';
-import { AgentSkinEditor } from './AgentSkinEditor.js';
 import { appSourceControls, hasInvalidMcpToolKeys, MCP_PERMISSION_RECONFIGURE } from '../../../../shared/source-control-keys.js';
 
 export interface AgentConfig {
@@ -28,15 +27,9 @@ export interface AgentConfig {
     enabledMCPs: string[];
     /** Individual tool keys disabled within enabled MCP servers */
     disabledMcpTools?: string[];
-    skin: {
-        working?: string;
-        idle?: string;
-        sleeping?: string;
-        pause?: string;
-    };
 }
 
-type EditorType = 'prompt' | 'model' | 'apps' | 'skills' | 'mcp' | 'skin' | null;
+type EditorType = 'prompt' | 'model' | 'apps' | 'skills' | 'mcp' | null;
 
 export const AgentTab: React.FC<{ projectPath?: string | null; onSwitchTab?: (tab: string) => void }> = ({ projectPath, onSwitchTab }) => {
     const bridge = useChatBridge();
@@ -261,7 +254,6 @@ export const AgentTab: React.FC<{ projectPath?: string | null; onSwitchTab?: (ta
                                 onEditApps={() => openEditor(agent.id, 'apps')}
                                 onEditSkills={() => openEditor(agent.id, 'skills')}
                                 onEditMcp={() => openEditor(agent.id, 'mcp')}
-                                onEditSkin={() => openEditor(agent.id, 'skin')}
                             />
                         ))}
                     </div>
@@ -302,12 +294,6 @@ export const AgentTab: React.FC<{ projectPath?: string | null; onSwitchTab?: (ta
                         value={editingAgent.enabledMCPs}
                         disabledTools={editingAgent.disabledMcpTools || []}
                         onSave={(enabledMCPs, disabledMcpTools) => updateAgent(editingAgent.id, { enabledMCPs, disabledMcpTools })}
-                    />
-                    <AgentSkinEditor
-                        isOpen={editorType === 'skin'}
-                        onClose={closeEditor}
-                        value={editingAgent.skin}
-                        onSave={(skin) => updateAgent(editingAgent.id, { skin })}
                     />
                 </>
             )}

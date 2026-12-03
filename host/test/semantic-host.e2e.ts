@@ -159,7 +159,7 @@ try {
 
     // Unknown keys grant no App capabilities.
     const registeredApps = await manager.getAppsConfig();
-    const oldAgent = { id: 'old-agent', name: 'Old Agent', prompt: '', modelId: '', skin: {},
+    const oldAgent = { id: 'old-agent', name: 'Old Agent', prompt: '', modelId: '',
         enabledApps: ['aotui-ide', 'terminal-app', 'turn-files-example'], enabledSkills: {}, enabledMCPs: [] };
     const broken = createSourceControlsFromAgent(oldAgent, Object.keys(registeredApps));
     applySourceControlsToSources(broken, { aotuiSource: source });

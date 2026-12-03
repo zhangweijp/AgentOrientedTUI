@@ -2,18 +2,9 @@ import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { Logger } from '../utils/logger.js';
+import type { CustomProviderProtocol, CustomProviderRecord } from '../types/custom-provider.js';
 
-export type CustomProviderProtocol = 'openai' | 'anthropic';
-
-export interface CustomProviderRecord {
-    id: string;
-    name: string;
-    baseUrl: string;
-    protocol: CustomProviderProtocol;
-    apiKey?: string;
-    createdAt: number;
-    updatedAt: number;
-}
+export type { CustomProviderProtocol, CustomProviderRecord };
 
 interface StoreSchema {
     version: 1;

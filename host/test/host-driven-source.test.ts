@@ -173,42 +173,39 @@ describe('HostDrivenSourceV2', () => {
 });
 
 describe('Host topic scope proof', () => {
-  function makeHost() {
+  function makeHost(topicId: string) {
     const service = {
       getMessagesForLLM: vi.fn(async (topic: string) => [{ role: 'user' as const, content: topic, timestamp: 1 }]),
       compactContext: vi.fn((topic: string) => ({ compacted: true, trigger: 'agent', summary: topic, compactedMessageCount: 2, cleanedToolResultCount: 1, syntheticMessages: [] })),
     };
-    return { service, source: new HostDrivenSourceV2(service as unknown as MessageService, 'A') };
+    return { service, source: new HostDrivenSourceV2(service as unknown as MessageService, topicId) };
   }
   it('preserves same-topic messages, compaction and notification', async () => {
-    const { source, service } = makeHost(), update = vi.fn();
+    const { source, service } = makeHost('A'), update = vi.fn();
     source.onUpdate(update);
     const context = await source.getContext(), result = await context.executeTool?.('context_compact', { summary: 'Summary', force: true }, 'normal');
     expect(context.messages).toEqual([{ role: 'user', content: 'A', timestamp: 1, region: 'session' }]);
     expect(result).toEqual({ toolName: 'context_compact', toolCallId: 'normal', result: { success: true, trigger: 'agent', summary: 'A', compactedMessageCount: 2, cleanedToolResultCount: 1 } });
     expect(update).toHaveBeenCalledTimes(1);
   });
-  it.each(['Summary', ''] as const)('rejects the old topic before business input: %j', async summary => {
-    const { source, service } = makeHost(), context = await source.getContext(), update = vi.fn();
-    source.switchTopic('B'); source.onUpdate(update);
-    const result = await context.executeTool?.('context_compact', { summary }, 'stale');
-    expect(result).toMatchObject({ outcomeStatus: 'rejected', error: { code: 'E_SOURCE_UNAVAILABLE' } });
-    expect(service.compactContext).not.toHaveBeenCalled(); expect(update).not.toHaveBeenCalled();
-  });
-  it('does not mix A messages with B executor across an awaited read', async () => {
-    const { source, service } = makeHost();
-    let finish!: (messages: Array<{ role: 'user'; content: string; timestamp: number }>) => void;
-    service.getMessagesForLLM.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
-    const pending = source.getContext();
-    expect(service.getMessagesForLLM).toHaveBeenCalledExactlyOnceWith('A');
-    source.switchTopic('B'); finish([{ role: 'user', content: 'A', timestamp: 1 }]);
-    const first = await pending, old = await first.executeTool?.('context_compact', { summary: 'Old' }, 'old');
-    const current = await source.getContext(), result = await current.executeTool?.('context_compact', { summary: 'New' }, 'new');
-    expect(first.messages[0].content).toBe('A');
-    expect(old).toMatchObject({ outcomeStatus: 'rejected', error: { code: 'E_SOURCE_UNAVAILABLE' } });
-    expect(service.compactContext).toHaveBeenCalledTimes(1);
-    expect(service.compactContext.mock.calls[0][0]).toBe('B');
-    expect(current.messages[0].content).toBe('B');
+  it('keeps separate per-topic sources isolated across concurrent awaited reads and compactions', async () => {
+    const service = {
+      getMessagesForLLM: vi.fn(async (topic: string) => [{ role: 'user' as const, content: topic, timestamp: 1 }]),
+      compactContext: vi.fn((topic: string) => ({ compacted: true, trigger: 'agent', summary: topic, compactedMessageCount: 2, cleanedToolResultCount: 1, syntheticMessages: [] })),
+    };
+    const sourceA = new HostDrivenSourceV2(service as unknown as MessageService, 'A');
+    const sourceB = new HostDrivenSourceV2(service as unknown as MessageService, 'B');
+    let finishA!: (messages: Array<{ role: 'user'; content: string; timestamp: number }>) => void;
+    service.getMessagesForLLM.mockImplementationOnce(() => new Promise(resolve => { finishA = resolve; }));
+    const pendingA = sourceA.getContext();
+    const contextB = await sourceB.getContext();
+    finishA([{ role: 'user', content: 'A', timestamp: 1 }]);
+    const contextA = await pendingA;
+    await contextB.executeTool?.('context_compact', { summary: 'Compact B', force: true }, 'b-call');
+    await contextA.executeTool?.('context_compact', { summary: 'Compact A', force: true }, 'a-call');
+    expect(contextA.messages[0].content).toBe('A');
+    expect(contextB.messages[0].content).toBe('B');
+    expect(service.compactContext.mock.calls.map(call => call[0])).toEqual(['B', 'A']);
   });
 });
 

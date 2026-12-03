@@ -6,7 +6,7 @@ export type TransportEvent = AppExecutionEvent
 export type TransportEvents = (event: TransportEvent) => void;
 export const startupControl = Symbol('execution startup control');
 
-export interface StartupControl {
+interface StartupControl {
     readonly cleanupRequired: boolean;
     sealStartup(): 'not-dispatched' | 'cleanup-required';
 }

@@ -1,5 +1,5 @@
 export interface FeishuPolicyConfig {
-  dmPolicy?: 'open' | 'allowlist' | 'pairing'
+  dmPolicy?: 'open' | 'allowlist'
   allowFrom?: Array<string | number>
   groupPolicy?: 'open' | 'allowlist' | 'disabled'
   groupAllowFrom?: Array<string | number>
@@ -33,7 +33,7 @@ export function checkDmPolicy(config: FeishuPolicyConfig, senderId: string): Pol
     return { allowed: false, reason: 'blocked by dm allowlist policy' }
   }
 
-  return { allowed: false, reason: 'dm pairing policy is not enabled in MVP' }
+  return { allowed: false, reason: `unsupported dmPolicy "${String(dmPolicy)}"` }
 }
 
 export function checkGroupPolicy(config: FeishuPolicyConfig, chatId: string): PolicyDecision {

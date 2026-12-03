@@ -16,7 +16,7 @@ afterAll(async () => { await engine?.remove(); });
 async function register(source: string) {
     const app = await engine.app(source);
     const capacity = new WorkerCapacity(1);
-    const manager = new engine.AppManager({ id: desktopId, emitSignal() {}, logSystem() {} }, {
+    const manager = new engine.AppManager({ id: desktopId, emitSignal() {} }, {
         workerCapacity: capacity,
         runtimeConfig: defineRuntimeConfig({
             worker: { timeoutMs: 3_000 },
@@ -71,7 +71,7 @@ it('preserves a completed App write and the original startup failure when cleanu
         const { join } = await import('node:path');
         app.registerLifecycle({ close() { throw Error('cleanup failure'); } });
         await writeFile(join(app.launchConfig.directory, 'draft.txt'), 'written during open', 'utf8');
-        throw Object.assign(new TypeError('original open error'), { code: 'APP_AUTHORING_PROTOCOL_UNSUPPORTED' });
+        throw Object.assign(new TypeError('original open error'), { code: 'PROTOCOL_UNSUPPORTED' });
     `));
     await expect(manager.openApp('fixture')).rejects.toMatchObject({
         code: 'INSTALL_FAILED',

@@ -251,7 +251,7 @@ export class AgentDriverV2 {
             }
 
             // Provider IDs can repeat across requests. Reuse the latest matching
-            // declaration and repair older result-first history when none precedes it.
+            // declaration and repair timestamp-skewed result-first history when none precedes it.
             const matched = new Map<ToolGroup, ToolMessage['content']>();
             for (const part of message.content) {
                 if (part?.type !== 'tool-result' || typeof part.toolCallId !== 'string') continue;
@@ -760,7 +760,7 @@ export class AgentDriverV2 {
                 // 而是回到 idle，等待 Source 发送新信号
                 // 
                 // 原因：
-                // - Tool 执行完成后，Source 需要更新状态 (如 TUI App 更新 Snapshot)
+                // - Tool 执行完成后，Source 需要更新当前状态与投影
                 // - Source 更新后会发送新信号，AgentDriver 再次进入循环
                 // - 这样可以确保 LLM 看到最新的状态
                 this.logger.info('Tool execution finished. Returning to idle, waiting for source signals...');

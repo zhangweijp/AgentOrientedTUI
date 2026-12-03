@@ -1,5 +1,5 @@
-import { isToolResultData, type ToolResult } from '../tool/tool-result.js';
-import { copyWireJson } from '../snapshot/json.js';
+import { diagnoseToolResultData, isToolResultData, type ToolResult } from '../tool/tool-result.js';
+import { copyWireJson, isSnapshotDataError, JsonCopyLimitError, sanitizeDiagnosticText } from '../snapshot/json.js';
 import type { JsonValue } from '../snapshot/types.js';
 import type { Issue } from './app-interaction-types.js';
 
@@ -12,11 +12,77 @@ export function exactFields(value: Readonly<Record<string, JsonValue>>, required
 export type ExecutionMapping = Readonly<{ status: 'completed'; result: ToolResult & JsonValue }> |
     Readonly<{ status: 'rejected' | 'unknown'; issue: Pick<Issue, 'code' | 'message' | 'path'> }>;
 
+export interface ExecutionResultDiagnostic {
+    readonly code: 'TOOL_RESULT_INVALID' | 'TOOL_RESULT_CAPACITY';
+    readonly path: string;
+    readonly message: string;
+    readonly cause?: unknown;
+}
+export type ExecutionResultMapping = Readonly<{
+    terminal: ExecutionMapping;
+    diagnostic?: ExecutionResultDiagnostic;
+}>;
+
 export const unknownOutcome = Object.freeze({ status: 'unknown' as const, issue: Object.freeze({
     code: 'ACTION_OUTCOME_UNKNOWN', message: 'The final business outcome could not be established',
 }) });
 
 const factLimits = Object.freeze({ maxDepth: 52, maxNodes: 32_032, maxCanonicalBytes: 520 * 1024 });
+
+export function mapExecutionResult(result: unknown, limits: Parameters<typeof copyWireJson>[1] = factLimits): ExecutionResultMapping {
+    if (result === undefined) {
+        return {
+            terminal: unknownOutcome,
+            diagnostic: {
+                code: 'TOOL_RESULT_INVALID',
+                path: '$.result',
+                message: 'Expected ToolResult to be a JSON object; handler returned undefined.',
+            },
+        };
+    }
+    try {
+        const fact = copyWireJson({ status: 'completed', result }, limits);
+        if (!jsonObject(fact) || !exactFields(fact, ['status', 'result'])) {
+            return {
+                terminal: unknownOutcome,
+                diagnostic: { code: 'TOOL_RESULT_INVALID', path: '$.result', message: 'Expected ToolResult to be a JSON object.' },
+            };
+        }
+        const issue = diagnoseToolResultData(fact.result);
+        if (!issue) return { terminal: Object.freeze({ status: 'completed', result: fact.result as ToolResult & JsonValue }) };
+        return { terminal: unknownOutcome, diagnostic: issue };
+    } catch (error) {
+        if (error instanceof JsonCopyLimitError) {
+            return {
+                terminal: unknownOutcome,
+                diagnostic: {
+                    code: 'TOOL_RESULT_CAPACITY',
+                    path: sanitizeDiagnosticText(error.path, 2048),
+                    message: sanitizeDiagnosticText(error.message, 2048),
+                },
+            };
+        }
+        if (isSnapshotDataError(error)) {
+            return {
+                terminal: unknownOutcome,
+                diagnostic: {
+                    code: 'TOOL_RESULT_INVALID',
+                    path: sanitizeDiagnosticText(error.path, 2048),
+                    message: sanitizeDiagnosticText(error.message, 2048),
+                },
+            };
+        }
+        return {
+            terminal: unknownOutcome,
+            diagnostic: {
+                code: 'TOOL_RESULT_INVALID',
+                path: '$.result',
+                message: 'ToolResult could not be captured as strict JSON.',
+                cause: error,
+            },
+        };
+    }
+}
 
 export function mapExecutionFact(raw: unknown, limits: Parameters<typeof copyWireJson>[1] = factLimits): ExecutionMapping {
     try {

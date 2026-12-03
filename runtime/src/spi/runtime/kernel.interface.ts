@@ -72,10 +72,11 @@ export interface IDesktop {
     listApps(): readonly AppDiscoveryInfo[];
     getRunningApp(appId: AppID, instanceId: string): RunningAppResult;
     beginTurn(): Turn<RunningApp>;
+    /** The opaque scope of a Turn created by this Desktop. */
+    getTurnScope(turn: Turn<never>): string | undefined;
     readReceipt(locator: ReceiptLocator, options?: WaitOptions): Promise<ReceiptAccess>;
     beginCloseApp(appId: AppID, instanceId: string): CloseHandle;
     beginClose(): CloseHandle;
-    getSystemLogs?(): readonly Readonly<{ timestamp: number; message: string }>[];
     readonly output: Readonly<{
         subscribe(listener: (signal: UpdateSignal) => void): void;
         unsubscribe(listener: (signal: UpdateSignal) => void): void;

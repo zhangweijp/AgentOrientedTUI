@@ -91,7 +91,7 @@ npm pack
 
 固定 ID 和前缀默认取类型名。相邻成功提交里同一类型的同一个 `key` 延续原打开身份，重排页面也如此。成功省略页面后，再提交相同 `key` 会打开新实例。单页切换 `key` 时保留固定公开 ID，同时更换打开身份。常驻单页可省略 `key`。为可重命名且需要保留同一打开页的文件使用稳定的打开槽位作为 `key`。框架按原字符串精确匹配非空 `key`。需要 Agent 区分多个页面中的业务对象时，请在正文显示有意义的文件名或计划名，`name` 用作页面元数据。
 
-需要实例依据时使用 `defineViewType<FileContext>()({...})`，在每个 Frame 中传入 JSON 对象 `context`，例如文件名、版本和可写标志。Core 同步复制并深冻结 Context。工具和关闭的 `enabled({ context })` 以及 `execute` 使用原提交依据。无 Context 的声明使用零参数 `enabled()` 和关闭回调，Tool 回调接收 `{ input }`。业务服务留在 App 实例闭包里，执行时复核当前对象、权限和版本。
+需要实例依据时使用 `defineViewType<FileContext>()({...})`，在每个 Frame 中传入 JSON 对象 `context`，例如文件名、版本和可写标志。`frame()` 返回前同步复制并深冻结 Context。具名 interface 和可选字段可以直接使用。类型检查会提示 Date、函数、bigint、Map、Set 等常见非 JSON 类型，运行时检查实际值。工具和关闭的 `enabled({ context })` 以及 `execute` 使用原提交依据。无 Context 的声明使用零参数 `enabled()` 和关闭回调，Tool 回调接收 `{ input }`。业务服务留在 App 实例闭包里，执行时复核当前对象、权限和版本。
 
 两种普通 ViewType 声明写法（有 Context 时注意中间的 `()`）：
 
@@ -131,13 +131,15 @@ Context 是 App 自有的 JSON 执行依据，不是 Tool Input Schema 或默认
 `app.publish(() => [Type.frame(...), ...])` 同步提交所有打开的页面。成功结果的 `result.viewId(Type, key?)` 查询该次提交，`app.readViewId(Type, key?)` 查询当前健康提交。多页必须传 `key`，单页省略时只匹配默认槽，静态页只传类型。查询未打开的合法页面返回 `undefined`。失败返回 `{ ok: false, issue, cause? }`，保留上次成功的打开身份和序号，故障期间当前查询返回 `undefined`。下一次完整成功提交可恢复。初始化完成时必须具备健康首帧。
 
 
-在 App 初始化时注册一次 ViewType 的工具与关闭行为。每次发布捕获并冻结 Ref 值和页面 Context。后续调用和关闭根据实际采用的观察使用原 Context；业务服务可通过闭包读取当前状态。Host 的普通快照和模型呈现只使用已发布的公开投影。
+在 App 初始化时注册一次 ViewType 的工具与关闭行为。`ref()` 和 `frame()` 固定构帧时的值，已构建的页面可以在失败后裁剪并重新提交。每次完整提交仍整体核对页面、Ref、Context 和预算，全部捕获后才运行 `enabled`。后续调用和关闭根据实际采用的观察使用原 Context。Host 的普通快照和模型呈现只使用已发布的公开投影。
 
-本地发布检查实际 JSON 捕获所需的资源，`PublishResult` 报告本地失败。Runtime 采样另行接纳实际传输和快照持有，可能在本地提交成功后返回容量错误。App 可据业务需要提供导航和正文范围，Host 按最终模型请求计算 token 预算。
+一次同步 `publish()` 中，所有已登记 ViewType 新捕获的 Ref 和 Context 共用本地捕获预算，包括使用独立安装 SDK 的组件。完整提交仍检查所有页面的总量，包括已构建的 Frame。在本地检查 `PublishResult.cause` 可以定位捕获异常的原始字段。对外的诊断只提供安全的错误码、说明和位置，私有 Context 定位止于 Context 根。Runtime 采样另行接纳实际传输和快照持有，可能在本地提交成功后返回容量错误。App 可据业务需要提供导航和正文范围，Host 按最终模型请求计算 token 预算。
 
 需要用开页或关页控制导航时，先计算下一份页面状态，提交后根据结果决定是否更改 App 自己的导航状态。外部写入成功后，即使投影提交失败，ToolResult 仍记录真实写入结果并附上投影故障。Host 在下一次成功观察中取得新投影。
 
 `app.signal` 是真实的 `AbortSignal`，可以传给支持中止的业务 API。使用 `app.registerLifecycle({ close })` 登记实例清理。关闭回调可等待 App 已开始的保存或释放资源。登记后获取资源时，关闭需要能处理部分初始化。后台任务有值得关注的变化时，提交更新后用零参数 `app.requestAttention()` 提醒 Host。
+
+作者可以在同一次登记中传入 `app.registerLifecycle({ close, onDiagnostic })`。工具写入后抛错时，用 `onDiagnostic` 的 `phase`、`tool` 和进程内的 `cause` 定位处理函数。工具返回非法结果时，`path` 会指出具体字段，例如 `$.result.data`。页面关停和应用清理的阶段分别为 `closeView` 和 `close`。这些详情仅交给当前 App 的订阅者。工具或关页操作的原收据仍可为 `unknown`，应用清理失败时报告 `APP_CLEANUP_FAILED`。正常的业务失败 `{ success: false, error }` 会交付给调用方。框架不会等待诊断回调返回的 Promise。
 
 **单 App 实例同时只执行一个业务操作。** 需要在运行期间查询、交互或取消的长任务（如构建、终端命令）不要在 `execute()` 中等待整个任务结束，否则同 App 的取消工具也无法进入。由 App 确认真正启动、发布运行状态并返回启动收据，后台更新 View，值得关注时调用 `app.requestAttention()`；通过普通 Tool 提供独立取消操作。启动成功不等于任务完成，取消请求成功不等于实际停止。后台任务、并发冲突和关闭清理由 App 负责，复用上述生命周期能力。无需中途交互且必须确认完成的操作仍可 await，框架不规定固定时长。
 
@@ -149,7 +151,7 @@ Context 是 App 自有的 JSON 执行依据，不是 Tool Input Schema 或默认
 
 在同一个 `Type.frame(({ ref }) => ...)` 回调中声明 Ref 并构建正文。回调同步执行一次，返回正文和该 ViewType 所需的 `key`、`context` 等参数。`ref(id, value, { scope, schema, refType?, itemType? })` 将只读 JSON 值登记到该 Frame。`link(label)` 生成 `[标签](id)`。数组的 `link(label, index)` 必须在同一回调内调用，生成 `[标签](id[index])`。一项 Ref 可生成多个标记，也可省略标记。同步辅助函数可用 SDK 导出的 `FrameRef` 类型接收 `ref`。
 
-每项 Ref 都声明完整值的 Schema，使用 `type`、`enum`、`const` 或带明确备选形状的 `anyOf`。在回调内登记时捕获 Schema，Core 提交时复制、校验并冻结实际值。同一 Frame 内重复 ID 会报错，回调结束后登记函数失效。Ref 的 scope 为 `private`（发布页）、`protected`（同一 App 实例）或 `public`（可跨 App）。实际可用范围取决于原观察、采用时的选择及接收者授权。
+每项 Ref 都声明完整值的 Schema，使用 `type`、`enum`、`const` 或带明确备选形状的 `anyOf`。`ref()` 返回前捕获 Schema 和冻结后的值，数组下标使用这份值。Core 提交时核对 Schema 和实际值。同一 Frame 内重复 ID 会报错，回调结束后登记函数失效。Ref 的 scope 为 `private`（发布页）、`protected`（同一 App 实例）或 `public`（可跨 App）。实际可用范围取决于原观察、采用时的选择及接收者授权。
 
 ```ts
 import { defineViewType } from '@aotui/sdk';

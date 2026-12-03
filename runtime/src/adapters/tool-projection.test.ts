@@ -19,9 +19,15 @@ it('compiles only declaration and multiplicity, and captures a frozen copy', () 
     const original = business({ text: { type: 'string' }, raw: {}, priority: { type: 'integer' } }, ['text', 'priority']);
     const result = compile(original);
     expect(result).toMatchObject({ required: ['view_id', 'priority', 'text'], properties: {
-        view_id: { type: 'string' }, text: { type: 'string' }, raw: {},
+        view_id: { type: 'string' },
+        text: { type: 'string', description: expect.stringContaining('$ref.') },
+        raw: {},
         priority: { anyOf: [{ type: 'integer' }, address] },
     } });
+    expect((props(result).text as Schema).description).toContain('escape literal "$ref."');
+    const described = props(compile(business({ text: { type: 'string', description: 'Body text.' } }))).text as Schema;
+    expect(described.description).toContain('Body text.');
+    expect(described.description).toContain('$ref.');
     expect(props(compile(original, 'single'))).not.toHaveProperty('view_id');
     expect(props(original)).not.toHaveProperty('view_id');
     expect(Object.isFrozen(result)).toBe(true);
@@ -128,4 +134,15 @@ it('reports exact unsupported schema paths and bounded JSON failures', () => {
     expect(() => compile({ ...base, properties: { wide: { enum: Array(100_001).fill(null) } } })).toThrow(expect.objectContaining({
         code: 'MODEL_TOOL_SCHEMA_UNSUPPORTED', path: '$["properties"]["wide"]["enum"]', message: 'Node budget exceeded',
     }));
+});
+
+it('clamps Native maxLength + 1 escape headroom at MAX_SAFE_JSON_NUMBER without withdrawing the tool', () => {
+    const maxSafe = 9007199254740991;
+    const projected = compile(business({
+        short: { type: 'string', maxLength: 6 },
+        huge: { type: 'string', maxLength: maxSafe },
+    }));
+    const props = projected.properties as Record<string, { anyOf?: Array<{ maxLength?: number }> }>;
+    expect(props.short?.anyOf?.[0]?.maxLength).toBe(7);
+    expect(props.huge?.anyOf?.[0]?.maxLength).toBe(maxSafe);
 });

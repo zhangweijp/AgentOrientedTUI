@@ -21,7 +21,7 @@ export async function createHostV2Core(modelRegistry: ModelRegistry): Promise<{
     // 2. Initialize database
     await db.initDatabase();
 
-    const hostManager = new HostManagerV2('default_topic', modelRegistry);
+    const hostManager = new HostManagerV2(modelRegistry);
     const llmConfigService = hostManager.getLLMConfigService();
 
     await hostManager.initAgentDriver(desktopManager);

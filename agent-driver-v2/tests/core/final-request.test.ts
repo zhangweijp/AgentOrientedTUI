@@ -4,7 +4,8 @@ import { openai } from '@ai-sdk/openai';
 import { google } from '@ai-sdk/google';
 import { AgentDriverV2 } from '../../src/core/agent-driver-v2.js';
 import { LLMClient } from '../../src/core/llm-client.js';
-import type { ContextDrivenSource, DrivenSourceContext, LLMConfig, MessageWithTimestamp } from '../../src/core/interfaces.js';
+import type { ContextDrivenSource, DrivenSourceContext, LLMConfig, MessageWithTimestamp, ModelInputMeasurement, ToolResult } from '../../src/core/interfaces.js';
+import { fixtureProvider, watchUntil } from '../../../tests/fixtures/batch-two-support.mjs';
 
 const messages = [{ role: 'user' as const, content: 'Check the current context.' }];
 const schema = { type: 'object' as const, properties: { value: {type:'string' as const} }, required: ['value'], additionalProperties: false };
@@ -761,4 +762,132 @@ it('C2-T05 refuses native search options that the selected Google encoder cannot
     },{beforeRequest:adopt,preserveTools:true})).rejects.toMatchObject({code:'MODEL_TOOL_SCHEMA_UNSUPPORTED',tool:'google_search',path:'$.tools'});
     expect(fetch).not.toHaveBeenCalled();
     expect(adopt).not.toHaveBeenCalled();
+});
+
+it.each(['budgeted', 'unbudgeted'] as const)('preserves positioned Responses tool revisions, aotui_previous_1 real collision, exact trial bytes, and E_TOOL_NOT_FOUND across 5 turns (%s)', async budgetMode => {
+    const provider = await fixtureProvider();
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = ((request: RequestInfo | URL, options?: RequestInit) => {
+        expect(new URL(request instanceof Request ? request.url : request).href).toBe('https://api.openai.com/v1/responses');
+        return origFetch(new URL('/v1/responses', provider.url), options);
+    }) as typeof globalThis.fetch;
+
+    const path = '/v1/responses';
+    const collisionName = 'aotui_previous_1', oldRegistration = 'aotui_previous_2';
+    const history: MessageWithTimestamp[] = [];
+    const errors: string[] = [];
+    const deliveries: Array<{ phase: string; results: readonly ToolResult[] }> = [];
+    const executed: Array<{ toolName: string; input: unknown; toolCallId: string }> = [];
+    const trials: Array<ModelInputMeasurement & { phase: string }> = [];
+    const adoptions: string[] = [];
+    let timestamp = 0;
+    let phase = '';
+    let pickType: 'string' | 'integer' | null = 'string';
+    const save = (message: ModelMessage) => history.push({ ...message, timestamp: ++timestamp });
+    const functionTool = (description: string, key: string, type: string) => ({
+        description,
+        inputSchema: jsonSchema({ type: 'object', properties: { [key]: { type } }, required: [key], additionalProperties: false }),
+    });
+    const completedFrame = (text: string) => {
+        const item = { type: 'message', id: 'message-1' };
+        return [
+            { type: 'response.output_item.added', output_index: 0, item },
+            { type: 'response.output_text.delta', item_id: item.id, delta: text },
+            { type: 'response.output_item.done', output_index: 0, item },
+            { type: 'response.completed', response: { usage: { input_tokens: 11, output_tokens: 7, total_tokens: 18 } } },
+        ];
+    };
+    const functionCallFrames = (name: string, input: object, callId: string) => {
+        const item = { type: 'function_call', id: 'fc_' + callId, call_id: callId, name, arguments: JSON.stringify(input), status: 'completed' };
+        return [
+            { type: 'response.output_item.added', output_index: 0, item: { ...item, arguments: '' } },
+            { type: 'response.function_call_arguments.delta', item_id: item.id, output_index: 0, delta: item.arguments },
+            { type: 'response.output_item.done', output_index: 0, item },
+            completedFrame('').at(-1)!,
+        ];
+    };
+
+    const revDriver = new AgentDriverV2({
+        llm: {
+            model: 'gpt-5.4',
+            apiKey: 'loopback-only',
+            provider: {
+                id: 'openai',
+                baseURL: 'https://api.openai.com/v1',
+                openaiResponsesTools: { search: 'hosted', additionalTools: ['select_note'] },
+            },
+            ...(budgetMode === 'unbudgeted' ? {} : { inputBudget: () => ({ contextWindow: 65_536, maxOutputTokens: 512 }) }),
+        },
+        sources: [{
+            name: 'notes',
+            onUpdate: () => () => {},
+            async getContext() {
+                const context: DrivenSourceContext = {
+                    messages: history.slice(),
+                    tools: {
+                        [collisionName]: functionTool('The real collision test function.', 'flag', 'boolean'),
+                        ...(pickType ? { select_note: functionTool('Choose a note.', 'pick', pickType) } : {}),
+                    },
+                    adopt: () => { adoptions.push(phase); },
+                    fitModelBudget: async measure => {
+                        const measurement = await measure(context);
+                        trials.push({ phase, ...measurement });
+                        return { measurement };
+                    },
+                    async executeTool(toolName, input, toolCallId) {
+                        executed.push({ toolName, input, toolCallId });
+                        return { toolName, toolCallId, outcomeStatus: 'succeeded', result: { ok: true } };
+                    },
+                };
+                return context;
+            },
+        }],
+        onAssistantMessage: save,
+        onToolResult: (message, results) => { save(message); deliveries.push({ phase, results: results ?? [] }); },
+        onRunError: error => { errors.push(String(error)); },
+    });
+
+    async function step(label: string, type: 'string' | 'integer' | null, wireFrames = completedFrame(label + ' done')) {
+        phase = label;
+        pickType = type;
+        save({ role: 'user', content: label });
+        const count = provider.requests.length;
+        provider.replyNext({ label, path, frames: wireFrames });
+        await revDriver.trigger();
+        await watchUntil(() => revDriver.getState() === 'idle' && (provider.requests.length > count || errors.length || provider.failures.length));
+        expect([...errors, ...provider.failures]).toEqual([]);
+        expect(provider.requests).toHaveLength(count + 1);
+        const request = provider.requests.at(-1)!;
+        if (budgetMode !== 'unbudgeted') expect(trials.find(trial => trial.phase === label)?.inputBytes).toBe(request.inputBytes);
+        expect(request.path).toBe(path);
+        expect(adoptions).toHaveLength(count + 1);
+        expect(JSON.stringify(request.body)).not.toContain(oldRegistration);
+        expect(request.body.tools.find((tool: { name: string }) => tool.name === collisionName)?.parameters.properties)
+            .toEqual({ flag: { type: 'boolean' } });
+        return request.body.input as Array<{ type?: string; role?: string; tools?: Array<{ name: string; parameters: { properties: { pick: { type: string } } } }> }>;
+    }
+
+    const loads = (input: Awaited<ReturnType<typeof step>>) => input.filter(item => item.type === 'additional_tools');
+    try {
+        const first = await step('Original', 'string');
+        const second = await step('Changed', 'integer', functionCallFrames(collisionName, { flag: true }, 'real_collision'));
+        expect(loads(second)[0]).toEqual(loads(first)[0]);
+        expect(loads(second).map(item => item.tools![0]!.parameters.properties.pick.type)).toEqual(['string', 'integer']);
+        expect(loads(second).map(item => item.tools![0]!.name)).toEqual(['select_note', 'select_note']);
+        const assistant = second.findIndex(item => item.role === 'assistant');
+        expect(second.indexOf(loads(second)[0]!)).toBeLessThan(assistant);
+        expect(assistant).toBeLessThan(second.indexOf(loads(second)[1]!));
+        expect(loads(await step('Repeat', 'integer'))).toEqual(loads(second));
+        expect(loads(await step('Closed', null, functionCallFrames('select_note', { pick: 'old' }, 'closed_logical')))).toEqual(loads(second));
+        expect(loads(await step('Unknown', null, functionCallFrames(oldRegistration, { pick: 'old' }, 'guessed_registration')))).toEqual(loads(second));
+        expect(executed).toEqual([{ toolName: collisionName, input: { flag: true }, toolCallId: 'real_collision' }]);
+        expect(deliveries.slice(-2).map(({ results: [result] }) => [result?.toolCallId, result?.error?.code])).toEqual([
+            ['closed_logical', 'E_TOOL_NOT_FOUND'],
+            ['guessed_registration', 'E_TOOL_NOT_FOUND'],
+        ]);
+    } finally {
+        revDriver.dispose();
+        globalThis.fetch = origFetch;
+        await provider.close();
+    }
 });

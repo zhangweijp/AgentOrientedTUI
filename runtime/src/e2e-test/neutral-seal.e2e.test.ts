@@ -9,7 +9,7 @@ import type { AppExecutionBackend, AppExecutionProjection, ExecutionViewType } f
 
 const raw = fileURLToPath(new URL('./fixtures/neutral-raw.py', import.meta.url));
 const vectors: { viewTypes: ExecutionViewType[]; frame: AppExecutionProjection } =
-    JSON.parse(await readFile(new URL('../../examples/app-protocol-v5-vectors.json', import.meta.url), 'utf8'));
+    JSON.parse(await readFile(new URL('../../examples/app-protocol-v6-vectors.json', import.meta.url), 'utf8'));
 
 function custom(frame: AppExecutionProjection, viewTypes: readonly ExecutionViewType[]): AppExecutionBackend {
     return {
@@ -83,6 +83,18 @@ it('rejects repeated declarations even when the first sealed table and body are 
     } finally { expect((await runtime.beginClose().completion).resourcesReleased).toBe(true); }
 });
 
+it.each(['malformed-open-projection', 'malformed-open-failure'] as const)(
+    'rejects a correlated %s reply from a Command App without timing out', async mode => {
+        const runtime = createRuntime({ worker: { timeoutMs: 1500 } });
+        try {
+            const desktop = await runtime.createDesktop();
+            desktop.registerApp({ installationId: 'seal', name: 'seal', command: ['python3', '-u', raw, mode] });
+            await expect(desktop.openApp('seal')).rejects.toMatchObject({
+                code: 'INSTALL_FAILED', cause: { code: 'APP_PROTOCOL_INVALID' }, closeReport: { resourcesReleased: true },
+            });
+        } finally { expect((await runtime.beginClose().completion).resourcesReleased).toBe(true); }
+    });
+
 it.each([
     ['private-malformed', 'SNAPSHOT_SERIALIZATION_ERROR', '$.frame.views[1].context'],
     ['private-capacity', 'SNAPSHOT_CAPACITY', '$.views[1].context'],
@@ -152,7 +164,7 @@ it.each(['parser-depth', 'parser-density'])('rejects real Command %s before JSON
         const desktop = await runtime.createDesktop();
         desktop.registerApp({ installationId: 'seal', name: 'seal', command: ['python3', '-u', raw, mode] });
         await expect(desktop.openApp('seal')).rejects.toMatchObject({ code: 'INSTALL_FAILED', cause: {
-            code: 'APP_PROTOCOL_INVALID', cause: { message: 'Invalid App command JSON-Lines packet.' },
+            code: 'APP_PROTOCOL_CAPACITY',
         }, closeReport: { resourcesReleased: true } });
         expect(parsedProbe).toBe(false);
         expect(desktop.listApps()).toMatchObject([{ status: 'registered' }]);
@@ -186,7 +198,7 @@ it.each([[16 * 1024 * 1024, false], [16 * 1024 * 1024, true], [4096, false], [40
         const opening = desktop.openApp('seal');
         if (over) {
             await expect(opening).rejects.toMatchObject({ code: 'INSTALL_FAILED',
-                cause: { code: 'APP_PROTOCOL_INVALID', message: expect.stringContaining('exceeds ' + limit + ' bytes') },
+                cause: { code: 'APP_PROTOCOL_CAPACITY', message: expect.stringContaining('exceeds ' + limit + ' bytes') },
                 closeReport: { resourcesReleased: true },
             });
             expect(desktop.listApps()).toMatchObject([{ status: 'registered' }]);
@@ -196,3 +208,118 @@ it.each([[16 * 1024 * 1024, false], [16 * 1024 * 1024, true], [4096, false], [40
         }
     } finally { expect((await runtime.beginClose().completion).resourcesReleased).toBe(true); }
 });
+
+it('rejects Command leading UTF-8 BOM and duplicate decoded keys before JSON.parse, and seals LT-02 Python Unicode required & fixed fd_2->fd_3', async () => {
+    const runtime = createRuntime({ worker: { timeoutMs: 5000 } });
+    try {
+        const desktop = await runtime.createDesktop();
+        // 1. Leading UTF-8 BOM rejected at Command JSONL transport
+        desktop.registerApp({
+            installationId: 'bom', name: 'bom',
+            command: ['python3', '-u', '-c',
+                'import sys; sys.stdin.readline(); sys.stdout.buffer.write(b"\\xef\\xbb\\xbf{\\"type\\":\\"hello\\",\\"protocol\\":\\"aotui-app\\",\\"major\\":6}\\n"); sys.stdout.buffer.flush()'],
+        });
+        await expect(desktop.openApp('bom')).rejects.toMatchObject({
+            code: 'INSTALL_FAILED', cause: { code: 'APP_PROTOCOL_INVALID' }, closeReport: { resourcesReleased: true },
+        });
+
+        // 2. Escaped duplicate decoded object key rejected before JSON.parse
+        const parse = JSON.parse;
+        let sawDupProbe = false;
+        const spy = vi.spyOn(JSON, 'parse').mockImplementation((source, reviver) => {
+            if (typeof source === 'string' && source.includes('dup_probe_sentinel')) sawDupProbe = true;
+            return parse(source, reviver);
+        });
+        try {
+            desktop.registerApp({
+                installationId: 'dup', name: 'dup',
+                command: ['python3', '-u', '-c',
+                    'import sys; sys.stdin.readline(); sys.stdout.write(\'{"type":"hello","protocol":"aotui-app","major":6,"dup_probe_sentinel":1,"\\\\u0064up_probe_sentinel":2}\\n\'); sys.stdout.flush()'],
+            });
+            await expect(desktop.openApp('dup')).rejects.toMatchObject({
+                code: 'INSTALL_FAILED', cause: { code: 'APP_PROTOCOL_INVALID' }, closeReport: { resourcesReleased: true },
+            });
+            expect(sawDupProbe).toBe(false);
+        } finally {
+            spy.mockRestore();
+        }
+
+        // 3. LT-02: Python Command App using Python code-point sorted Unicode required (U+E000 < U+1F600),
+        //    explicit additionalProperties:true, omitted required, and unopened fixed single fd_2 -> multiple fd_3!
+        const pyApp = `
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    t = req["type"]
+    if t == "hello":
+        print(json.dumps({"type":"hello","protocol":"aotui-app","major":6,"capabilities":[],"requires":[]}), flush=True)
+    elif t == "initialize":
+        ident = {"appId": req["appId"], "instanceId": req["instanceId"]}
+        print(json.dumps({"type":"reply","id":req["id"],"status":"ready",**ident}), flush=True)
+    elif t == "open":
+        view_types = [
+            {"name":"Guide","id":"guide","staticText":"Guide text"},
+            {"name":"Reserved","id":"fd_2","multiplicity":"single","contextual":False,"hasClose":False,"tools":[]},
+            {"name":"File","multiplicity":"multiple","contextual":False,"hasClose":False,"tools":[
+                {"name":"write","description":"Write Unicode","inputSchema":{
+                    "type":"object",
+                    "properties":{"\\ue000":{"type":"string","enum":["z","a"]},"😀":{"type":"integer"}},
+                    "required":["\\ue000","😀"],
+                    "additionalProperties":True
+                }},
+                {"name":"ping","description":"Ping","inputSchema":{
+                    "type":"object","properties":{"note":{"type":"string"}},"additionalProperties":False
+                }}
+            ]}
+        ]
+        frame = {"sourceEpoch":1,"views":[
+            {"type":"Guide","id":"guide","viewInstanceId":"m:1"},
+            {"type":"File","id":"fd_3","viewInstanceId":"m:3","name":"f.txt","body":"hi","tools":["write","ping"],"canClose":False}
+        ],"refs":[]}
+        print(json.dumps({"type":"reply","id":req["id"],"status":"done","frame":frame,"viewTypes":view_types,**ident}, ensure_ascii=False), flush=True)
+    elif t == "observe":
+        print(json.dumps({"type":"reply","id":req["id"],"status":"done","frame":frame,**ident}, ensure_ascii=False), flush=True)
+    elif t == "invoke":
+        print(json.dumps({"type":"reply","id":req["id"],"status":"tool","terminal":{"status":"completed","result":{"success":True,"data":req["input"]}},**ident}, ensure_ascii=False), flush=True)
+    elif t == "stop":
+        print(json.dumps({"type":"reply","id":req["id"],"status":"done",**ident}), flush=True)
+    elif t == "close":
+        print(json.dumps({"type":"reply","id":req["id"],"status":"done","cleanup":{"status":"not-required"},**ident}), flush=True)
+        break
+`;
+        desktop.registerApp({ installationId: 'lt02-py', name: 'lt02_py', command: ['python3', '-u', '-c', pyApp] });
+        const py = await desktop.openApp('lt02-py');
+        const turn = desktop.beginTurn();
+        try {
+            const obs = await turn.observe([py]);
+            if (obs.status !== 'observed' || obs.apps[0]?.status !== 'observed') throw new Error('expected observed');
+            const snap = obs.apps[0].observation;
+            expect(snap.views.map(v => [v.id, v.viewInstanceId])).toEqual([['guide', 'm:1'], ['fd_3', 'm:3']]);
+            const writeTool = snap.tools.find(t => t.name === 'write')!;
+            const pingTool = snap.tools.find(t => t.name === 'ping')!;
+            // Required normalized to JS UTF-16 order; enum order preserved; additionalProperties preserved.
+            expect(writeTool.inputSchema.required).toEqual(['😀', '\uE000']);
+            expect(writeTool.inputSchema.additionalProperties).toBe(true);
+            expect((writeTool.inputSchema.properties as Record<string, { enum?: string[] }>)['\uE000']?.enum).toEqual(['z', 'a']);
+            expect(pingTool.inputSchema.required).toEqual([]);
+            expect(pingTool.inputSchema.additionalProperties).toBe(false);
+            expect(turn.adopt({ apps: [{
+                appId: py.appId, instanceId: py.instanceId,
+                views: [{ viewId: 'fd_3', toolIds: [writeTool.id, pingTool.id] }], refs: [], closeViewIds: [],
+            }] })).toMatchObject({ status: 'adopted' });
+            // Valid invocation with extra property (additionalProperties:true) succeeds, while reserved view_id in args is rejected.
+            expect(await turn.invoke({
+                kind: 'tool', appId: py.appId, toolId: writeTool.id, viewId: 'fd_3', invocationId: 'ok-extra',
+                args: { '\uE000': 'z', '😀': 7, extra: 'allowed' },
+            })).toMatchObject({ status: 'completed', result: { success: true, data: { '\uE000': 'z', '😀': 7, extra: 'allowed' } } });
+            expect(await turn.invoke({
+                kind: 'tool', appId: py.appId, toolId: writeTool.id, viewId: 'fd_3', invocationId: 'bad-view-id-arg',
+                args: { '\uE000': 'z', '😀': 7, view_id: 'forged' },
+            })).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'TOOL_INVALID_ARGS' } });
+        } finally {
+            turn.release();
+        }
+    } finally {
+        expect((await runtime.beginClose().completion).resourcesReleased).toBe(true);
+    }
+}, 15000);

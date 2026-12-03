@@ -1,7 +1,8 @@
 import { compileToolParameters, isInstanceName, isToolName, isViewTypeName, SnapshotDataError,
     type JsonObject, type JsonValue, type ToolResult, type ViewMultiplicity } from '@aotui/core';
 import type { AppViewTypeDefinition } from '@aotui/core/producer';
-import { buildViewFrame, type BuildFrame, type MultipleFrame, type SingleFrame, type ViewFrame } from '../app-factory/frames.js';
+import { buildViewFrame, enterFrameCapture, frameCaptureKey, type BuildFrame, type MultipleFrame,
+    type SingleFrame, type ViewFrame } from '../app-factory/frames.js';
 import { exportSchema, schemaDeclarationError } from './schema-export.js';
 import type { AuthorSchema, JsonSchemaObject, SchemaInput, StandardJSONSchemaV1 } from './schema-types.js';
 
@@ -80,6 +81,10 @@ export type DeepReadonly<Value> = [JsonValue] extends [Value] ? Value : Value ex
     ? { readonly [Key in keyof Value]: DeepReadonly<Value[Key]> }
     : Value extends object ? { readonly [Key in keyof Value]: DeepReadonly<Value[Key]> } : Value;
 
+type JsonContextShape<Value> = Value extends JsonValue ? Value : Value extends Function ? never :
+    Value extends object ? { [Key in keyof Value]: JsonContextShape<Required<Value>[Key]> } : never;
+type JsonContext<C> = C extends readonly unknown[] ? never : JsonContextShape<C>;
+
 export type ArgsOf<Definition> = Definition extends { readonly execute: (call: infer Call) => ToolReturn }
     ? Call extends { readonly input: infer Input } ? Input : never : never;
 
@@ -123,21 +128,22 @@ interface DefineContextualViewType<C extends object> {
         declaration: ViewTypeDeclaration<M> & ContextBusinessDeclaration<DeepReadonly<C>, S>,
     ): ViewType<S, M, DeepReadonly<C>>;
 }
-export function defineViewType<C extends object>(): DefineContextualViewType<C>;
 export function defineViewType<const M extends ViewMultiplicity, const S extends ToolSchemas = {}>(
     declaration: ViewTypeDeclaration<M> & { readonly tools?: AuthorTools<undefined, S>; readonly onClose?: CloseDeclaration<undefined> },
 ): ViewType<S, M, undefined>;
 export function defineViewType(declaration: StaticViewTypeDeclaration): StaticViewType;
+export function defineViewType<C extends object>(...check: [C] extends [JsonContext<C>] ? [] : [jsonContext: never]): DefineContextualViewType<C>;
 export function defineViewType(declaration?: unknown): unknown {
     return arguments.length === 0 ? (input: unknown) => define(input, true) : define(declaration, false);
 }
 
 function define(input: unknown, contextual: boolean): ViewType {
-    const fields = captureType(input, contextual);
+    const fields = captureType(dataProperties(input, 'ViewType', 'TOOL_DEFINITION_INVALID', authorFields), contextual);
     const viewType = Object.freeze({
         ...fields,
         frame(...args: readonly unknown[]): ViewFrame { return buildViewFrame(viewType, args); },
     });
+    Object.defineProperty(viewType.frame, frameCaptureKey, { value: enterFrameCapture });
     return viewType;
 }
 
@@ -188,10 +194,9 @@ function captureCallbacks(fields: ReadonlyMap<string, unknown>, label: string, c
     return { execute, ...(enabled === undefined ? {} : { enabled: enabled as EnableCallback }) };
 }
 
-function captureType(declaration: unknown, contextual?: boolean): StaticFields | OrdinaryFields {
+function captureType(fields: ReadonlyMap<string, unknown>, contextual?: boolean): StaticFields | OrdinaryFields {
     const registering = contextual === undefined;
     const code = registering ? 'VIEW_TYPE_INVALID' : 'TOOL_DEFINITION_INVALID';
-    const fields = dataProperties(declaration, 'ViewType', code, registering ? registeredFields : authorFields);
     const name = fields.get('name');
     if (!isViewTypeName(name))
         fail(code, 'ViewType.name must use ASCII letters, digits or underscores and contain an ASCII letter', 'ViewType.name');
@@ -267,7 +272,9 @@ function producerDefinition(type: StaticFields | OrdinaryFields): AppViewTypeDef
     }
 }
 
-export function captureViewTypes(viewTypes: unknown): readonly { reference: ViewType; definition: AppViewTypeDefinition }[] {
+export function captureViewTypes(viewTypes: unknown): readonly {
+    reference: ViewType; definition: AppViewTypeDefinition; capture: typeof enterFrameCapture;
+}[] {
     if (!Array.isArray(viewTypes) || Object.getPrototypeOf(viewTypes) !== Array.prototype)
         fail('VIEW_TYPE_INVALID', 'App requires a plain viewTypes array', 'viewTypes');
     const descriptors = Object.getOwnPropertyDescriptors(viewTypes);
@@ -280,9 +287,13 @@ export function captureViewTypes(viewTypes: unknown): readonly { reference: View
         const path = 'viewTypes[' + index + ']';
         if (!field || !field.enumerable || !('value' in field))
             fail('VIEW_TYPE_INVALID', 'Expected a ViewType data element', path);
-        const type = captureType(field.value);
+        const fields = dataProperties(field.value, 'ViewType', 'VIEW_TYPE_INVALID', registeredFields);
+        const type = captureType(fields);
         if (names.has(type.name)) fail('VIEW_TYPE_DUPLICATE', 'Duplicate ViewType ' + type.name, path);
         names.add(type.name);
-        return { reference: field.value as ViewType, definition: producerDefinition(type) };
+        const capture: unknown = Object.getOwnPropertyDescriptor(fields.get('frame'), frameCaptureKey)?.value;
+        if (typeof capture !== 'function')
+            fail('VIEW_TYPE_INVALID', 'Use the frame function from defineViewType in the current SDK', path + '.frame');
+        return { reference: field.value as ViewType, definition: producerDefinition(type), capture: capture as typeof enterFrameCapture };
     });
 }

@@ -7,7 +7,6 @@ import type { AppObservation, RunningApp, Turn } from '@aotui/runtime';
 import { inspectObservation, observationSelection, observeOne } from '../fixtures/batch-two-support.mjs';
 import { localModel, sourceContext, userText, wireTools } from '../fixtures/provider-mode-local.mjs';
 import { compileToolParameters } from '@aotui/core';
-import { getTurnObservations } from '@aotui/core/host';
 import { createRuntime, readAppManifest } from '@aotui/runtime';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 
@@ -530,7 +529,7 @@ export default createApp({app_name:'narrow',initialize(app){
         let sampled: AppObservation | undefined;
         afterObservation = async () => {
             turn = begin.mock.results[0]!.value;
-            const original = getTurnObservations(turn!)!;
+            const original = turn!.readObservations()!;
             expect(original).toHaveLength(1);
             if (original[0]?.status !== 'observed') throw new Error('Expected the original observation');
             sampled = original[0].observation;
@@ -556,18 +555,26 @@ export default createApp({app_name:'narrow',initialize(app){
                 expect(text).toContain('Native Tool Calling');
                 const ref = 'narrow.detail.value';
                 expect(captured.inspectRef(ref, 'value')).toEqual({ status: 'ready', value: 1 });
-                const ptcOnly = 'narrow-Detail-excluded';
-                expect(modelContext!.tools[ptcOnly]).toBeUndefined();
-                expect(text).toContain(ptcOnly);
-                const byConsole = await modelContext!.executeTool!('run_code', {
-                    code: 'inspect((await tools["narrow-Detail-excluded"]({ choice: ["fast"] })).accepted);',
-                }, 'ptc-only');
-                if (mode === 'receiver-closed') {
-                    expect(byConsole).toMatchObject({ result: { subcalls: [{ status: 'rejected', code: 'VIEW_INSTANCE_REVOKED' }] } });
-                } else {
-                    expect(byConsole).toMatchObject({ outcomeStatus: 'succeeded', result: {
-                        subcalls: [{ toolName: ptcOnly, status: 'completed', admitted: true }],
-                    } });
+                const excludedName = 'narrow-Detail-excluded';
+                expect(modelContext!.tools[excludedName]).toBeUndefined();
+                expect(text).toContain(excludedName);
+                // Dual-entrance rule (LT-10): a business tool rejected on Native is also withdrawn from Console.
+                const excludedCheck = await modelContext!.executeTool!('run_code', {
+                    code: 'inspect(typeof tools["narrow-Detail-excluded"]);',
+                }, 'excluded-check');
+                expect(excludedCheck).toMatchObject({ outcomeStatus: 'succeeded', result: { output: ['undefined'], subcalls: [] } });
+                if (mode !== 'all-filtered') {
+                    const byConsole = await modelContext!.executeTool!('run_code', {
+                        code: 'inspect((await tools["narrow-Detail-read"]({ number: ref("narrow.detail.value") })).version);',
+                    }, 'ptc-shared');
+                    if (mode === 'receiver-closed') {
+                        expect(byConsole).toMatchObject({ result: { subcalls: [{ status: 'rejected', code: 'VIEW_INSTANCE_REVOKED' }] } });
+                    } else {
+                        expect(byConsole).toMatchObject({ outcomeStatus: 'succeeded', result: {
+                            output: ['1'],
+                            subcalls: [{ toolName: 'narrow-Detail-read', status: 'completed', admitted: true }],
+                        } });
+                    }
                 }
                 const close = await captured.invoke({ kind: 'closeView', appId: running.appId, viewId: 'detail', invocationId: 'close-original' });
                 expect(close).toMatchObject(mode === 'receiver-closed'
@@ -584,7 +591,7 @@ export default createApp({app_name:'narrow',initialize(app){
                     code: 'inspect(typeof tools["narrow-Detail-excluded"]); inspect((await tools["narrow-Detail-read"]({ number: ref("narrow.detail.value") })).version);',
                 }, 'console-frozen');
                 expect(console, JSON.stringify(console)).toMatchObject({ outcomeStatus: 'succeeded',
-                    result: { output: ['function', '1'], scope: 'retained',
+                    result: { output: ['undefined', '1'], scope: 'retained',
                         subcalls: [{ toolName: 'narrow-Detail-read', status: 'completed', admitted: true }] } });
             });
             expect(begin).toHaveBeenCalledTimes(1);

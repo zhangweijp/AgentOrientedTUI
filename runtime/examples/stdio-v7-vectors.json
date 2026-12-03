@@ -1,9 +1,9 @@
 {
   "initialize": {
-    "params": { "protocol": "aotui-stdio", "majorVersion": 6 },
-    "result": { "protocol": "aotui-stdio", "majorVersion": 6, "capabilities": [] }
+    "params": { "protocol": "aotui-stdio", "majorVersion": 7 },
+    "result": { "protocol": "aotui-stdio", "majorVersion": 7, "capabilities": [] }
   },
-  "unsupportedMajor": 5,
+  "unsupportedMajor": 6,
   "retiredMethods": ["releaseSample"],
   "nativeRefEncoding": [
     {
@@ -50,5 +50,28 @@
       "params": { "turnId": "turn-example" },
       "result": { "cleanupIssues": [] }
     }
-  ]
+  ],
+  "dataDomain": {
+    "maxSafeJsonNumber": 9007199254740991,
+    "exactNumericIdAcceptedRaw": ["1", "1.0", "1e2", "0", "-9007199254740991", "9007199254740991"],
+    "exactNumericIdRejectedRaw": ["1.0000000000000001", "1e-400", "9007199254740992", "1.5"],
+    "capacityErrorCode": "REQUEST_CAPACITY",
+    "syntaxErrorCode": "INVALID_JSON",
+    "dataErrorCode": "INVALID_DATA",
+    "inUseErrorCode": "REQUEST_ID_IN_USE"
+  },
+  "lowLevelInspectRef": {
+    "invalidShapeCode": "INVALID_REQUEST",
+    "activeBadAddressCode": "REF_INSPECTION_INVALID",
+    "activeInvisibleRefCode": "REF_NOT_VISIBLE",
+    "expiredTurnCode": "TURN_NOT_ACTIVE",
+    "standardSystemInvalidInputCode": "INVALID_SYSTEM_INPUT"
+  },
+  "sharedEntrances": {
+    "validEntrances": ["native", "ptc"],
+    "defaultEntrances": ["native"],
+    "invalidAppSelectionField": "unexpected",
+    "invalidAppSelectionPath": "$.apps[0].unexpected",
+    "invalidSelectionErrorCode": "TURN_SELECTION_INVALID"
+  }
 }

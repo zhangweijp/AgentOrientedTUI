@@ -3,7 +3,7 @@ import { isInstanceName, isRefId, isToolName, isViewTypeName, SNAPSHOT_SCHEMA_VE
 import { canonicalJson, sameJson, copyJson, createJsonCopier, JsonCopyLimitError, measureWireJson, SnapshotDataError, type JsonCopyLimits } from './json.js';
 import { SNAPSHOT_RECEIVE_LIMITS, refKey } from './snapshot-support.js';
 import { MAX_REF_ADDRESS_BYTES } from '../tool/ref-path.js';
-import { compileCapturedToolParameters, compileValueSchema, getCapturedToolParameters } from '../tool/tool-parameters.js';
+import { compileCapturedToolParameters, compileValueSchema, getCapturedToolParameters, sealWireToolParameters } from '../tool/tool-parameters.js';
 import type { SnapshotDraftEnvelope, MinimalViewType } from './types.js';
 import type {
     JsonValue, PreparedAppSnapshotDraft, ToolDescriptor,
@@ -122,6 +122,7 @@ export function captureViewTypes(input: unknown, limits: JsonCopyLimits): readon
     }
     const names = new Set<string>();
     const fixedIds = new Set<string>();
+    const sealedTypes: MinimalViewType[] = [];
     for (const [i, raw] of list(captured, '$.viewTypes').entries()) {
         const path = '$.viewTypes[' + i + ']';
         const type = obj(raw, path);
@@ -130,12 +131,16 @@ export function captureViewTypes(input: unknown, limits: JsonCopyLimits): readon
         if (Object.hasOwn(type, 'staticText')) {
             exact(type, ['name', 'id', 'staticText'], path);
             if (typeof type.staticText !== 'string') fail(path + '.staticText', 'Expected static text');
+            if (!isInstanceName(type.id) || fixedIds.has(type.id)) fail(path + '.id', 'Invalid or duplicate fixed View ID');
+            fixedIds.add(type.id);
+            sealedTypes.push(Object.freeze({ name: type.name, id: type.id, staticText: type.staticText }));
         } else {
             if (type.multiplicity !== 'single' && type.multiplicity !== 'multiple') fail(path + '.multiplicity', 'Invalid ViewType multiplicity');
             exact(type, ['name', 'multiplicity', 'contextual', 'hasClose', 'tools', ...(type.multiplicity === 'single' ? ['id'] : [])], path);
             if (typeof type.contextual !== 'boolean' || typeof type.hasClose !== 'boolean')
                 fail(path, 'Expected fixed contextual and hasClose declarations');
             const toolNames = new Set<string>();
+            const sealedTools: { readonly name: string; readonly description: string; readonly inputSchema: Plain }[] = [];
             for (const [j, rawTool] of list(type.tools, path + '.tools').entries()) {
                 const toolPath = path + '.tools[' + j + ']';
                 const tool = obj(rawTool, toolPath);
@@ -144,18 +149,34 @@ export function captureViewTypes(input: unknown, limits: JsonCopyLimits): readon
                 if (!isToolName(name)) fail(toolPath + '.name', 'Tool name must match [A-Za-z0-9_]+.');
                 if (toolNames.has(name)) fail(toolPath + '.name', 'Duplicate Tool name');
                 toolNames.add(name);
-                str(tool.description, toolPath + '.description');
+                const description = str(tool.description, toolPath + '.description');
                 const schema = obj(tool.inputSchema, toolPath + '.inputSchema');
-                const canonical = canonicalJson(schema);
-                if (!compileCapturedToolParameters(schema, canonical)) fail(toolPath + '.inputSchema', 'Expected supported normalized Tool parameter schema');
+                if (schema.type !== 'object')
+                    fail(toolPath + '.inputSchema.type', 'Wire Tool inputSchema root must declare type "object"');
+                if (!Object.hasOwn(schema, 'properties') || !schema.properties || typeof schema.properties !== 'object' || Array.isArray(schema.properties))
+                    fail(toolPath + '.inputSchema.properties', 'Wire Tool inputSchema root must declare a properties object');
+                if (!Object.hasOwn(schema, 'additionalProperties') || typeof schema.additionalProperties !== 'boolean')
+                    fail(toolPath + '.inputSchema.additionalProperties', 'Wire Tool inputSchema root must declare boolean additionalProperties');
+                const sealed = sealWireToolParameters(schema);
+                if (!sealed) fail(toolPath + '.inputSchema', 'Expected supported Tool parameter schema');
+                sealedTools.push(Object.freeze({ name, description, inputSchema: sealed.schema }));
+            }
+            if (type.multiplicity === 'single') {
+                if (!isInstanceName(type.id) || fixedIds.has(type.id)) fail(path + '.id', 'Invalid or duplicate fixed View ID');
+                fixedIds.add(type.id);
+                sealedTypes.push(Object.freeze({
+                    name: type.name, multiplicity: 'single' as const, id: type.id,
+                    contextual: type.contextual, hasClose: type.hasClose, tools: Object.freeze(sealedTools),
+                }));
+            } else {
+                sealedTypes.push(Object.freeze({
+                    name: type.name, multiplicity: 'multiple' as const,
+                    contextual: type.contextual, hasClose: type.hasClose, tools: Object.freeze(sealedTools),
+                }));
             }
         }
-        if (Object.hasOwn(type, 'id')) {
-            if (!isInstanceName(type.id) || fixedIds.has(type.id)) fail(path + '.id', 'Invalid or duplicate fixed View ID');
-            fixedIds.add(type.id);
-        }
     }
-    return captured as unknown as readonly MinimalViewType[];
+    return Object.freeze(sealedTypes);
 }
 
 /** Semantics over JSON already owned by this local capture or the Receiver. */
@@ -165,7 +186,7 @@ export function validateCapturedSnapshot(
 ): CapturedDraft {
     try {
         const root = obj(copied, '$');
-        exact(root, ['schemaVersion', 'appId', 'instanceId', 'sourceEpoch', 'capturedAt', 'views', 'refs', 'tools'], '$', ['viewContexts']);
+        exact(root, ['schemaVersion', 'appId', 'instanceId', 'sourceEpoch', 'views', 'refs', 'tools'], '$', ['viewContexts']);
         const contexts = Object.hasOwn(root, 'viewContexts') ? obj(root.viewContexts!, '$.viewContexts') : undefined;
         if (root.schemaVersion !== SNAPSHOT_SCHEMA_VERSION) fail('$.schemaVersion', 'Unsupported Snapshot schema version');
         const appId = str(root.appId, '$.appId');
@@ -173,7 +194,6 @@ export function validateCapturedSnapshot(
         const instanceId = str(root.instanceId, '$.instanceId');
         const previous = previousTools?.(appId, instanceId);
         int(root.sourceEpoch, '$.sourceEpoch', 1);
-        int(root.capturedAt, '$.capturedAt');
 
         const views = list(root.views, '$.views');
         const mounted = new Map<string, { instanceId: string; type: string; static: boolean }>();
@@ -371,25 +391,6 @@ export function prepareSnapshotContent(
     }
 }
 
-export function rejectPreparedContent(error: unknown, draft: PreparedAppSnapshotDraft): SnapshotValidationFailure {
+function rejectPreparedContent(error: unknown, draft: PreparedAppSnapshotDraft): SnapshotValidationFailure {
     return rejected(error, captureSnapshotDraftEnvelope(draft), draft);
-}
-
-/** The public validator exposes the captured canonical UTF-8 bytes. */
-export function validatePreparedSnapshot(
-    input: unknown,
-    limits: JsonCopyLimits = SNAPSHOT_RECEIVE_LIMITS,
-    previousTools?: (appId: string, instanceId: string) => Readonly<Record<string, ToolDescriptor>> | undefined,
-    types?: readonly MinimalViewType[],
-    retainedBudget = Number.MAX_SAFE_INTEGER,
-): SnapshotValidation<PreparedContent & Readonly<{ contentBytes: Uint8Array }>> {
-    const result = prepareSnapshotContent(input, limits, previousTools, types, retainedBudget);
-    if (!result.ok) return result;
-    const { draft, canonicalContent, canonicalBytes, bytes } = result.value;
-    try {
-        const contentBytes = new TextEncoder().encode(canonicalContent);
-        return Object.freeze({ ok: true, value: Object.freeze({ draft, canonicalContent, canonicalBytes, contentBytes, bytes }) });
-    } catch (error) {
-        return rejectPreparedContent(error, draft);
-    }
 }

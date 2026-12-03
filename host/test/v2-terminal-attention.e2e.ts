@@ -28,7 +28,7 @@ const install = catalog.installAll.bind(catalog);
 mock.method(catalog, 'installAll', (desktop: IDesktop, options?: Parameters<typeof install>[1]) =>
     install(desktop, { ...options, dynamicConfig: { ...options?.dynamicConfig, projectPath: state } }));
 mock.method(Config, 'get', async () => ({ agents: { list: [{ id, prompt: 'Use the terminal.', enabledApps: [installation] }] } }));
-const host = new HostManagerV2(id, {} as ConstructorParameters<typeof HostManagerV2>[1]);
+const host = new HostManagerV2({} as ConstructorParameters<typeof HostManagerV2>[0]);
 mock.method(host.getLLMConfigService(), 'resolveLLMConfig', async () => ({ ...llmConfig(provider.url),
     model: 'deepseek-chat', provider: { id: 'deepseek', baseURL: provider.url } }) as LLMConfig);
 mock.method(host.getLLMConfigService(), 'withModelInputBudget', (value: LLMConfig) => value);
@@ -68,7 +68,7 @@ try {
     await manager.initialize({ appEntries: [{ name: installation, source: `local:${resolve(installed)}`, enabled: true, autoStart: true }] });
     await host.initAgentDriver(manager);
     const now = Date.now();
-    db.createTopic({ id, agentId: id, title: id, status: 'hot', createdAt: now, updatedAt: now });
+    db.createTopic({ id, agentId: id, title: id, createdAt: now, updatedAt: now });
     await host.ensureSessionForTopic(id);
     const desktop = runtime.getDesktop(id as IDesktop['id']);
     desktop.output.subscribe(signal => signals.push(signal));

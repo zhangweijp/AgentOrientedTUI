@@ -96,11 +96,6 @@ interface InstalledTurn extends BoundTurn {
 }
 
 const selectionFields = ['appId', 'instanceId', 'views', 'refs', 'closeViewIds'] as const;
-const settledObservations = new WeakMap<Turn<never>, readonly AppObserveResult[]>();
-
-export function getTurnObservations(turn: Turn<never>): readonly AppObserveResult[] | undefined {
-    return settledObservations.get(turn);
-}
 
 function captureEntries(input: unknown, maxLength = LOCAL_JSON_LIMITS.maxNodes - 1): unknown[] | undefined {
     if (!Array.isArray(input)) return;
@@ -157,6 +152,7 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
         let started = false;
         let capturing = false;
         let partial: AppObserveResult[] | undefined;
+        let observations: readonly AppObserveResult[] | undefined;
 
         function detachSamples() {
             const obsolete = [...samples.values()].map(({ owner }) => owner.detach());
@@ -220,15 +216,14 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
                 }
             }));
             if (preparing !== turn) return reject(lateFailure ?? inactive, lateCleanup);
-            const observations = Object.freeze(partial!);
+            observations = Object.freeze(partial!);
             partial = undefined;
-            settledObservations.set(turn, observations);
             return Object.freeze({ status: 'observed', apps: observations });
         }
 
         function adopt(input: TurnSelection): AdoptTurnResult {
             if (preparing !== turn) return reject(inactive);
-            if (!settledObservations.has(turn)) return reject(incomplete);
+            if (!observations) return reject(incomplete);
             const previous = current;
             const selected = new Map<string, TurnApp>();
             try {
@@ -259,7 +254,7 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
             }
             preparing = undefined;
             current = binding;
-            settledObservations.delete(turn);
+            observations = undefined;
             const obsolete = detachSamples();
             const cleanup = [...(detachActive(previous)?.() ?? []), ...obsolete.flatMap(release => release?.() ?? [])];
             return Object.freeze({ status: 'adopted', cleanupIssues: cleanup.length ? Object.freeze(cleanup) : noCleanupIssues });
@@ -268,6 +263,9 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
         const turn: Turn<App> = Object.freeze({
             get isCurrent() { return binding.isCurrent(); },
             observe, adopt,
+            readObservations() {
+                return this === turn ? observations : undefined;
+            },
             invoke(request: Invocation, options?: WaitOptions): Promise<InvokeResult> {
                 if (!binding.isCurrent()) return Promise.resolve(refuse(inactive));
                 try {
@@ -296,7 +294,7 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
                 }
                 if (preparing !== turn) return noCleanupIssues;
                 preparing = undefined;
-                settledObservations.delete(turn);
+                observations = undefined;
                 partial = undefined;
                 const obsolete = detachSamples();
                 for (const controller of pending) controller.abort();

@@ -60,6 +60,7 @@ describe('Semantic Desktop preview → GUI', () => {
     it('renders the application switcher and each application’s own Root View', async () => {
         const f = fixture(); render(<TuiDesktopViewer preview={await f.preview()} />);
         expect(screen.queryByText('No applications found.')).toBeNull();
+        expect(screen.queryByText('MOUNTED')).toBeNull();
         expect(screen.getByText('IDE instructions')).toBeInTheDocument();
         fireEvent.click(screen.getByRole('button', { name: 'terminal' }));
         expect(screen.getByText('Terminal instructions')).toBeInTheDocument();

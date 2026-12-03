@@ -85,7 +85,7 @@ mock.method(desktops, 'createDesktop', async (...[id, config]: Parameters<typeof
     return desktop;
 });
 const messages = new MessageService();
-const host = new HostManagerV2('unused-topic', {} as ConstructorParameters<typeof HostManagerV2>[1]);
+const host = new HostManagerV2({} as ConstructorParameters<typeof HostManagerV2>[0]);
 const models = host.getLLMConfigService();
 mock.method(models, 'resolveLLMConfig', async () => llm);
 mock.method(models, 'withModelInputBudget', (settings: LLMConfig) => settings);
@@ -207,7 +207,7 @@ try {
     await db.initDatabase();
     await desktops.initialize({ appEntries: [{ name: installationId, source: 'local:' + appDirectory, enabled: true, autoStart: true }] });
     const time = Date.now();
-    db.createTopic({ id: topicId, agentId: 'windows', title: 'Budget fixture', createdAt: time, updatedAt: time, status: 'hot',
+    db.createTopic({ id: topicId, agentId: 'windows', title: 'Budget fixture', createdAt: time, updatedAt: time,
         sourceControls: { apps: { enabled: true, disabledItems: [] }, skill: { enabled: false, disabledItems: [] },
             mcp: { enabled: false, disabledItems: [], allowedServers: [] } } });
     const delivered: SavedMessage[] = [];

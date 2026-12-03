@@ -121,7 +121,7 @@ it('uses layout only for future adoption, preserves independent close and never 
     }
 }, 15_000);
 
-it('surfaces the once-only write and failed View separately, then clears the actual App issue on recovery notification', async () => {
+it('surfaces the once-only write and clears projection health after an accepted recovery frame', async () => {
     const f = await fileDesktop();
     try {
         const running = await f.desktop.openApp('files');
@@ -141,11 +141,16 @@ it('surfaces the once-only write and failed View separately, then clears the act
         expect(await journal(f.folder, 'edits')).toEqual([{ name: 'a.txt', text: 'Once only' }]);
         expect(await readFile(join(f.folder, 'a.txt'), 'utf8')).toBe('Once only');
 
+        let hinted = false;
+        f.desktop.output.subscribe(signal => {
+            if (signal.reason === 'projection_recovered' && signal.instanceId === running.instanceId) hinted = true;
+        });
         await rm(fault);
-        // No observe/preview during this wait. The owner receives the lightweight update.
-        await watchUntil(() => f.desktop.listApps()[0]?.status === 'running' && !f.desktop.listApps()[0].issue);
+        await watchUntil(() => hinted);
+        expect(f.desktop.listApps()[0]).toMatchObject({ status: 'running', issue: { code: 'SNAPSHOT_INVALID' } });
         expect(await running.readReceipt(current.invocationId('original-write'))).toEqual(written);
         const repaired = await f.turn(running);
+        expect(f.desktop.listApps()[0]).not.toHaveProperty('issue');
         expect(repaired.snapshot.views).toContainEqual(expect.objectContaining({
             id: a.id, viewInstanceId: a.viewInstanceId, body: expect.stringContaining('Once only'),
         }));

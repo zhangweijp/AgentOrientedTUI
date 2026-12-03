@@ -7,8 +7,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpDrivenSource } from '../src/mcp/source.js';
 import { MCP } from '../src/mcp/index.js';
 import { AgentDriverV2, jsonSchema, type Tool, type ContextDrivenSource, type DrivenSourceContext, type MessageWithTimestamp } from '@aotui/agent-driver-v2';
-import { LLMClient } from '@aotui/agent-driver-v2/dist/core/llm-client.js';
-import { MockLanguageModelV3, convertArrayToReadableStream } from 'ai/test';
+import { startLoopbackLLMProvider } from './fixtures/loopback-llm-provider.js';
 
 // Mock MCP Manager
 vi.mock('../src/mcp/index.js', async importOriginal => ({
@@ -94,6 +93,9 @@ describe('McpDrivenSource', () => {
 
 describe('McpDrivenSource through the current Driver and model SDK', () => {
     it.each(['success', 'effect-then-throw'] as const)('executes the captured Context tool once: %s', async mode => {
+        const loopback = await startLoopbackLLMProvider(() => ({
+            toolCalls: [{ toolCallId: 'mcp-owner-call', toolName: 'counter', args: { value: 1 } }],
+        }));
         vi.useFakeTimers();
         let effects = 0;
         const execute = vi.fn(async (args: unknown) => {
@@ -123,16 +125,10 @@ describe('McpDrivenSource through the current Driver and model SDK', () => {
                 messages: [{ role: 'user', content: 'Run the MCP counter once.', timestamp: 1 }], tools: {}, release,
             }),
         };
-        const model = new MockLanguageModelV3({ doStream: async () => ({ stream: convertArrayToReadableStream([
-            { type: 'stream-start', warnings: [] },
-            { type: 'tool-call', toolCallId: 'mcp-owner-call', toolName: 'counter', input: '{"value":1}' },
-            { type: 'finish', finishReason: { unified: 'tool-calls', raw: 'tool_calls' },
-                usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } } },
-        ]) }) });
-        const provider = vi.spyOn(LLMClient.prototype as unknown as { createProvider: () => unknown }, 'createProvider').mockReturnValue(model);
         const onAssistantMessage = vi.fn(), onToolResult = vi.fn(), onRunError = vi.fn();
         const driver = new AgentDriverV2({
-            sources: [instructions, source], llm: { model: 'controlled-mcp-owner', provider: { id: 'openai' }, apiKey: 'unused-no-network' },
+            sources: [instructions, source],
+            llm: { model: 'controlled-mcp-owner', provider: { id: 'openai', baseURL: loopback.url }, apiKey: 'unused-no-network' },
             onAssistantMessage, onToolResult, onRunError,
         });
         try {
@@ -162,10 +158,10 @@ describe('McpDrivenSource through the current Driver and model SDK', () => {
             // The real Source emits an update after execution; drain it after stop.
             await vi.runOnlyPendingTimersAsync();
             vi.useRealTimers();
-            provider.mockRestore();
+            await loopback.close();
             getContext.mockRestore();
         }
-        expect(model.doStreamCalls).toHaveLength(1);
+        expect(loopback.requests).toHaveLength(1);
         expect(onToolResult).toHaveBeenCalledTimes(1);
     });
 });
@@ -179,22 +175,33 @@ function barrier() {
 
 describe('MCP capture failure and live controls', () => {
     it('keeps the captured function and receiver while the real Driver awaits its model', async () => {
-        vi.useFakeTimers();
         const calls: string[] = [];
         const original = vi.fn(async function (this: { label: string }) { calls.push(this.label); return this.label; });
         const a = { label: 'A', description: 'A descriptor', inputSchema: schema(), execute: original };
         const b = { label: 'B', description: 'B descriptor', inputSchema: schema(), execute: vi.fn(async function (this: { label: string }) { calls.push(this.label); return this.label; }) };
         vi.mocked(MCP.tools).mockResolvedValueOnce(advertisedTools({ action: a })).mockResolvedValueOnce(advertisedTools({ action: b }));
         const source = new McpDrivenSource();
+        const getContextSpy = vi.spyOn(source, 'getContext');
         let inspector: DrivenSourceContext | undefined;
-        const model = vi.spyOn(LLMClient.prototype, 'call').mockImplementation(async (_messages, tools) => {
-            expect(tools.action).toBe(a);
+        const loopback = await startLoopbackLLMProvider(async (req) => {
+            expect(req.toolNames).toEqual(['action']);
+            expect((await getContextSpy.mock.results[0].value).tools.action).toBe(a);
             inspector = await source.getContext();
             a.execute = vi.fn(async () => 'replacement');
             return { toolCalls: [{ toolName: 'action', toolCallId: 'captured', args: {} }] };
         });
+        vi.useFakeTimers();
+        const promptSource: ContextDrivenSource = {
+            name: 'prompt',
+            onUpdate: () => () => {},
+            getContext: async () => ({ messages: [{ role: 'user', content: 'Invoke action.', timestamp: 1 }], tools: {} }),
+        };
         const result = vi.fn();
-        const driver = new AgentDriverV2({ sources: [source], llm: { model: 'controlled-mcp-identity', provider: { id: 'openai' } }, onToolResult: result });
+        const driver = new AgentDriverV2({
+            sources: [promptSource, source],
+            llm: { model: 'controlled-mcp-identity', provider: { id: 'openai', baseURL: loopback.url }, apiKey: 'unused-no-network' },
+            onToolResult: result,
+        });
         try {
             await driver.trigger(); await driver['runInFlight'];
             expect(calls).toEqual(['A']); expect(original.mock.contexts[0]).toBe(a);
@@ -202,10 +209,10 @@ describe('MCP capture failure and live controls', () => {
                 [{ toolName: 'action', toolCallId: 'captured', result: 'A' }]);
             expect(await inspector?.executeTool?.('action', {}, 'inspector')).toEqual({ toolName: 'action', toolCallId: 'inspector', result: 'B' });
             expect(calls).toEqual(['A', 'B']); expect(a.execute).not.toHaveBeenCalled();
-            expect(model).toHaveBeenCalledTimes(1);
+            expect(loopback.requests).toHaveLength(1);
         } finally {
             driver.stop(); await driver['runInFlight']; driver.dispose();
-            await vi.runOnlyPendingTimersAsync(); vi.useRealTimers(); model.mockRestore();
+            await vi.runOnlyPendingTimersAsync(); vi.useRealTimers(); await loopback.close();
         }
     });
 
@@ -241,7 +248,6 @@ describe('MCP capture failure and live controls', () => {
         ['model', 'source'], ['model', 'tool'], ['model', 'server'],
         ['first-tool', 'source'], ['first-tool', 'tool'], ['first-tool', 'server'],
     ] as const)('rechecks %s / %s through real Driver routing', async (phase, control) => {
-        vi.useFakeTimers();
         const started = barrier(), proceed = barrier();
         const source = new McpDrivenSource();
         const disable = () => {
@@ -255,14 +261,24 @@ describe('MCP capture failure and live controls', () => {
             'mcp-controlled-first': { inputSchema: schema(), execute: first },
             'mcp-controlled-second': { inputSchema: schema(), execute: second },
         }));
-        const model = vi.spyOn(LLMClient.prototype, 'call').mockImplementation(async () => {
+        const loopback = await startLoopbackLLMProvider(async () => {
             started.resolve();
             if (phase === 'model') await proceed.promise;
             const names = phase === 'model' ? ['mcp-controlled-second'] : ['mcp-controlled-first', 'mcp-controlled-second'];
             return { toolCalls: names.map((toolName, i) => ({ toolName, toolCallId: 'gate-' + i, args: {} })) };
         });
+        vi.useFakeTimers();
+        const promptSource: ContextDrivenSource = {
+            name: 'prompt',
+            onUpdate: () => () => {},
+            getContext: async () => ({ messages: [{ role: 'user', content: 'Invoke gated tools.', timestamp: 1 }], tools: {} }),
+        };
         const result = vi.fn(), error = vi.fn();
-        const driver = new AgentDriverV2({ sources: [source], llm: { model: 'controlled-mcp-live', provider: { id: 'openai' } }, onToolResult: result, onRunError: error });
+        const driver = new AgentDriverV2({
+            sources: [promptSource, source],
+            llm: { model: 'controlled-mcp-live', provider: { id: 'openai', baseURL: loopback.url }, apiKey: 'unused-no-network' },
+            onToolResult: result, onRunError: error,
+        });
         try {
             await driver.trigger();
             const work = driver['runInFlight'];
@@ -272,14 +288,14 @@ describe('MCP capture failure and live controls', () => {
             expect(first).toHaveBeenCalledTimes(phase === 'first-tool' ? 1 : 0);
             expect(second).not.toHaveBeenCalled();
             expect(error).not.toHaveBeenCalled();
-            expect(model).toHaveBeenCalledTimes(1);
+            expect(loopback.requests).toHaveLength(1);
             expect(result).toHaveBeenCalledTimes(1);
             expect(result.mock.calls[0][0].content.at(-1).output).toEqual({ type: 'error-json', value: {
                 code: 'E_SOURCE_UNAVAILABLE', message: 'The MCP tool source is no longer active',
             } });
         } finally {
             proceed.resolve(); driver.stop(); await driver['runInFlight']; driver.dispose();
-            await vi.runOnlyPendingTimersAsync(); vi.useRealTimers(); model.mockRestore();
+            await vi.runOnlyPendingTimersAsync(); vi.useRealTimers(); await loopback.close();
         }
     });
 });
@@ -356,15 +372,32 @@ describe('MCP completion subscriber isolation candidate', () => {
         { business: 'success', fault: 'always', position: 'first' },
         { business: 'failure', fault: 'always', position: 'first' },
     ] as const)('$business / subscriber $fault / $position', async ({ business, fault, position }) => {
+        const events: unknown[] = [], raw: unknown[] = [], receipts: unknown[] = [], models: unknown[] = [], diagnostics: unknown[] = [];
+        const loopback = await startLoopbackLLMProvider(async (req) => {
+            models.push({ prompt: structuredClone(req.messages), tools: structuredClone(req.body.tools ?? []), at: Date.now() });
+            events.push({ kind: 'model', call: models.length });
+            if (models.length > 2) throw new Error('Unexpected third model call');
+            return models.length === 1
+                ? { toolCalls: [{ toolCallId: 'completion-call', toolName: 'mcp-controlled-action', args: { value: 1 } }] }
+                : { text: 'Receipt recorded.' };
+        });
         vi.useFakeTimers();
         vi.setSystemTime(10_000);
-        const events: unknown[] = [], raw: unknown[] = [], receipts: unknown[] = [], models: unknown[] = [], diagnostics: unknown[] = [];
         const counts = { before: 0, throwing: 0, after: 0, driver: 0 };
         const failure = new Error('subscriber unavailable'), businessFailure = new Error('business failed');
         const diagnostic = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
             diagnostics.push(args.map(value => value instanceof Error ? { name: value.name, message: value.message } : value));
         });
-        const noNetwork = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected real network'));
+        const realFetch = globalThis.fetch;
+        const externalNetwork = vi.fn();
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+            if (!url.startsWith(`${loopback.origin}/`)) {
+                externalNetwork(url);
+                return Promise.reject(new Error(`Unexpected real network: ${url}`));
+            }
+            return realFetch(input, init);
+        });
         const client = vi.fn(async (args: unknown) => {
             events.push({ kind: 'client', args });
             if (business === 'failure') throw businessFailure;
@@ -416,23 +449,10 @@ describe('MCP completion subscriber isolation candidate', () => {
                 return { messages: [...history], tools: {}, release: () => { releases.push(captureId); events.push({ kind: 'release', captureId }); } };
             },
         };
-        const model = new MockLanguageModelV3({ doStream: async options => {
-            models.push({ prompt: structuredClone(options.prompt), tools: structuredClone(options.tools), at: Date.now() });
-            events.push({ kind: 'model', call: models.length });
-            if (models.length > 2) throw new Error('Unexpected third model call');
-            const first = models.length === 1;
-            return { stream: convertArrayToReadableStream([
-                { type: 'stream-start', warnings: [] },
-                ...(first ? [{ type: 'tool-call' as const, toolCallId: 'completion-call', toolName: 'mcp-controlled-action', input: '{"value":1}' }]
-                    : [{ type: 'text-start' as const, id: 'final' }, { type: 'text-delta' as const, id: 'final', delta: 'Receipt recorded.' }, { type: 'text-end' as const, id: 'final' }]),
-                { type: 'finish', finishReason: { unified: first ? 'tool-calls' : 'stop', raw: first ? 'tool_calls' : 'stop' },
-                    usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } } },
-            ]) };
-        } });
-        const provider = vi.spyOn(LLMClient.prototype as unknown as { createProvider: () => unknown }, 'createProvider').mockReturnValue(model);
         const runErrors = vi.fn();
         const driver = new AgentDriverV2({
-            sources: [conversation, source], llm: { model: 'controlled-completion', provider: { id: 'openai' }, apiKey: 'unused-no-network' },
+            sources: [conversation, source],
+            llm: { model: 'controlled-completion', provider: { id: 'openai', baseURL: loopback.url }, apiKey: 'unused-no-network' },
             onAssistantMessage: message => { history.push({ ...message, timestamp: history.length + 1, region: 'session' }); },
             onToolResult: message => { receipts.push(structuredClone(message)); history.push({ ...message, timestamp: history.length + 1, region: 'session' }); },
             onRunError: runErrors,
@@ -457,17 +477,18 @@ describe('MCP completion subscriber isolation candidate', () => {
             expect(releases).toEqual([1, 2]);
             expect(history.at(-1)).toMatchObject({ role: 'assistant', content: 'Receipt recorded.' });
             expect(runErrors).not.toHaveBeenCalled();
-            expect(noNetwork).not.toHaveBeenCalled();
+            expect(externalNetwork).not.toHaveBeenCalled();
             if (fault !== 'never') expect(diagnostic).toHaveBeenCalledWith('[mcp-driven-source]', 'Failed to notify MCP tool update subscriber', failure);
             passed = true;
         } finally {
             completionTraces.push({ scenario: `${business}-${fault}-${position}`, passed, clientCalls: client.mock.calls,
                 counts: { ...counts }, raw, receipts, models, events, releases, diagnostics,
-                pendingAfterQuiet: driver.hasPendingUpdate(), networkCalls: noNetwork.mock.calls.length });
+                pendingAfterQuiet: driver.hasPendingUpdate(), networkCalls: externalNetwork.mock.calls.length });
             driver.stop(); await driver['runInFlight']; driver.dispose();
             await vi.runOnlyPendingTimersAsync();
-            provider.mockRestore(); diagnostic.mockRestore(); noNetwork.mockRestore();
+            fetchSpy.mockRestore(); diagnostic.mockRestore();
             vi.useRealTimers();
+            await loopback.close();
         }
     });
 

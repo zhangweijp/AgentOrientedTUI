@@ -66,7 +66,7 @@ export class HostDrivenSourceV2 implements ContextDrivenSource {
     ].join('\n');
 
     private eventEmitter = new EventEmitter();
-    private topicId: string;
+    private readonly topicId: string;
 
     constructor(
         private messageService: MessageService,
@@ -75,14 +75,13 @@ export class HostDrivenSourceV2 implements ContextDrivenSource {
         this.topicId = topicId;
     }
 
-    /** Capture messages and the compaction route for the current topic. */
+    /** Capture messages and the compaction route for this topic. */
     async getContext(): Promise<DrivenSourceContext> {
-        const topicId = this.topicId;
-        const messages = await this.messageService.getMessagesForLLM(topicId);
+        const messages = await this.messageService.getMessagesForLLM(this.topicId);
         return {
             messages: messages.map(message => ({ ...message, region: message.region ?? 'session' } as SessionMessageWithTimestamp)),
             tools: this.createTools(),
-            executeTool: (name, args, id) => this.executeCompaction(topicId, name, args, id),
+            executeTool: (name, args, id) => this.executeCompaction(name, args, id),
         };
     }
 
@@ -132,13 +131,9 @@ export class HostDrivenSourceV2 implements ContextDrivenSource {
      * 
      * Execute the captured topic compaction after its identity guard.
      */
-    private async executeCompaction(topicId: string, toolName: string, args: unknown, toolCallId: string): Promise<ToolResult | undefined> {
+    private async executeCompaction(toolName: string, args: unknown, toolCallId: string): Promise<ToolResult | undefined> {
         if (toolName !== COMPACTION_TOOL_NAME) {
             return undefined;
-        }
-        if (this.topicId !== topicId) {
-            return { toolName, toolCallId, outcomeStatus: 'rejected',
-                error: { code: 'E_SOURCE_UNAVAILABLE', message: 'The captured topic is no longer active' } };
         }
 
         const input = (args || {}) as {
@@ -171,7 +166,7 @@ export class HostDrivenSourceV2 implements ContextDrivenSource {
         const keepRecentMessages = Number.isInteger(input.keepRecentMessages) && (input.keepRecentMessages as number) > 0
             ? (input.keepRecentMessages as number)
             : undefined;
-        const result = this.messageService.compactContext(topicId, {
+        const result = this.messageService.compactContext(this.topicId, {
             trigger: 'agent',
             reason,
             summary,
@@ -298,13 +293,5 @@ export class HostDrivenSourceV2 implements ContextDrivenSource {
      */
     notifyNewMessage(): void {
         this.eventEmitter.emit('message');
-    }
-
-    /**
-     * 切换主题
-     */
-    switchTopic(topicId: string): void {
-        this.topicId = topicId;
-        this.notifyNewMessage();
     }
 }

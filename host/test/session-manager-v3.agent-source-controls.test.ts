@@ -36,14 +36,14 @@ describe('SessionManagerV3 persisted source controls', () => {
   it('applies an Agent’s disabled MCP state after reading Topic controls before session creation', async () => {
     const topicId = 'topic_with_legacy_agent';
     vi.spyOn(db, 'getTopic').mockReturnValue({
-      id: topicId, title: 'Topic', agentId: 'agent', status: 'hot', createdAt: 1, updatedAt: 1,
+      id: topicId, title: 'Topic', agentId: 'agent', createdAt: 1, updatedAt: 1,
     });
     const persist = vi.spyOn(db, 'updateTopic').mockImplementation(() => {});
     vi.spyOn(Config, 'get').mockResolvedValue({
       mcp: { tools: { type: 'local', command: ['fixture-never-executed'] } },
       agents: { list: [{
         id: 'agent', name: 'Agent', prompt: '', modelId: '', enabledApps: [], enabledSkills: {},
-        enabledMCPs: ['tools'], disabledMcpTools: ['tools::search'], skin: {},
+        enabledMCPs: ['tools'], disabledMcpTools: ['tools::search'],
       }] },
     });
     const catalog = vi.spyOn(MCP, 'tools').mockRejectedValue(new Error('MCP is closed for this Topic'));

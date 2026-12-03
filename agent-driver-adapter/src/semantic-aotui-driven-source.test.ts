@@ -13,16 +13,6 @@ import { createProviderToolSchemaPolicy, type MeasureModelRequest } from '@aotui
 
 // The Adapter unit fixture injects Desktop outcomes, including intentionally
 // malformed metadata. The Worker E2E uses the real Core Turn and Presenter.
-const settled = vi.hoisted(() => new WeakMap<Turn<never>, readonly AppObserveResult[]>());
-const scopes = vi.hoisted(() => new WeakMap<Turn<never>, string>());
-vi.mock('../../runtime/dist/engine/core/desktop.js', async importOriginal => ({
-    ...await importOriginal<typeof import('../../runtime/dist/engine/core/desktop.js')>(),
-    desktopTurnScope: (_desktop: IDesktop, turn: Turn<never>) => scopes.get(turn),
-}));
-vi.mock('@aotui/core/host', async importOriginal => ({
-    ...await importOriginal<typeof import('@aotui/core/host')>(),
-    getTurnObservations: (turn: Turn<never>) => settled.get(turn),
-}));
 
 const app = (id: string, status: AppDiscoveryInfo['status'] = 'running', instanceId = id + '-instance'): AppDiscoveryInfo =>
     status === 'registered' ? { installationId: id, name: id, status } :
@@ -43,6 +33,8 @@ const receipt = (invocationId: string, result: Extract<Receipt, { status: 'compl
     ({ status: 'completed', admitted: true, appId: 'one' as AppID, instanceId: 'one-instance', invocationId, result });
 
 function harness(installed = [app('one')], options: SemanticAOTUIDrivenSourceOptions = {}) {
+    const settled = new WeakMap<Turn<never>, readonly AppObserveResult[]>();
+    const scopes = new WeakMap<Turn<never>, string>();
     const snapshots = new Map(installed.map(item => [String(item.appId ?? item.installationId), snapshot(String(item.appId ?? item.installationId))]));
     const updates = new Set<(signal: UpdateSignal) => void>();
     type Probe = { appId: string; client: ReturnType<typeof clientFor> };
@@ -101,12 +93,14 @@ function harness(installed = [app('one')], options: SemanticAOTUIDrivenSourceOpt
     });
     const desktop = {
         id: 'desktop' as IDesktop['id'], listApps: vi.fn(() => installed),
+        getTurnScope: (turn: Turn<never>) => scopes.get(turn),
         beginTurn: vi.fn((): Turn<RunningApp> => {
             if (preparing) throw Object.assign(new Error('A Turn is already preparing.'), { code: 'TURN_PREPARING_EXISTS' });
             const releases = new Map<AppID, () => readonly Issue[]>();
             let attempted = false;
             const turn: Turn<RunningApp> = {
                 get isCurrent() { return current === turn; },
+                readObservations() { return settled.get(this); },
                 async observe(apps) {
                     if (preparing !== turn) return inactive;
                     if (attempted) return { status: 'rejected', issue: { code: 'TURN_ALREADY_OBSERVED', message: 'The Turn already observed.' } };
@@ -143,7 +137,6 @@ function harness(installed = [app('one')], options: SemanticAOTUIDrivenSourceOpt
             preparing = turn;
             return turn;
         }),
-        getSystemLogs: vi.fn((): Array<{timestamp: number; message: string}> => []),
         openApp: vi.fn(async (id: string) => {
             installed.splice(installed.findIndex(item => item.installationId === id), 1, app(id));
             return { appId: id as AppID, instanceId: id + '-instance' };
@@ -368,7 +361,7 @@ describe('SemanticAOTUIDrivenSource', () => {
         const turn = h.desktop.beginTurn.mock.results[0]!.value!;
         h.snapshots.set('one', { ...before, id: 'replaced', views: [{ ...before.views[0]!, viewInstanceId: 'new-opening' }] });
         try {
-            expect(settled.get(turn)?.[0]).toMatchObject({
+            expect(turn.readObservations()?.[0]).toMatchObject({
                 status: 'observed', observation: { views: [{ viewInstanceId: 'one-view' }] },
             });
             await prepared.adopt!();
@@ -771,7 +764,9 @@ describe('SemanticAOTUIDrivenSource', () => {
         await invalid.adopt?.();
         const badClient = h.clients.find(entry => entry.appId === 'bad')!.client;
         expect(badClient.release).not.toHaveBeenCalled();
-        expect(h.adopt.mock.calls[0]![0].apps.find(item => item.appId === 'bad')?.views[0]?.toolIds).toEqual(['tool']);
+        expect(h.adopt.mock.calls[0]![0].apps.find(item => item.appId === 'bad')?.views[0]?.toolIds).toEqual([]);
+        expect(String(invalid.messages.find(message => String(message.content).startsWith('## Console bindings'))?.content ?? ''))
+            .not.toContain(oversized);
 
         h.snapshots.set('bad', snapshot('bad', 2, 'read'));
         await invalid.release!();
@@ -1047,41 +1042,43 @@ describe('model-visible presentation contract', () => {
         const changed = await h.source.getContext();
         expect(changed.messages.find(message => String(message.content).startsWith('<view '))?.timestamp).toBeGreaterThanOrEqual(200);
         await changed.release!();
-        h.source.setEnabled(false); h.source.setEnabled(true); clock.mockReturnValue(300);
+        h.source.setAppsEnabled(false); h.source.setAppsEnabled(true); clock.mockReturnValue(300);
         const resumed = await h.source.getContext();
         expect(resumed.messages.find(message => String(message.content).startsWith('<view '))?.timestamp).toBeGreaterThanOrEqual(300);
         await resumed.release!(); h.source.dispose();
     });
 
-    it('restores a bounded Desktop activity list without bypassing application visibility', async () => {
+    it('shows only enabled applications in the Desktop and preserves the base controls', async () => {
         const h = harness();
-        h.desktop.getSystemLogs.mockReturnValue(Array.from({length: 8}, (_, i) => ({timestamp: i, message: `activity-${i}`})));
         const first = await h.source.getContext();
         const desktop = String(first.messages.find(message => String(message.content).startsWith('<desktop>'))?.content);
         expect(desktop).toContain('## Installed TUI Applications');
         expect(desktop).toContain('app_id: one');
-        expect(desktop).toContain('## System Logs');
-        expect(desktop).not.toContain('activity-2');
-        expect(desktop).toContain('activity-3'); expect(desktop).toContain('activity-7');
         await first.release!();
         h.source.setAppEnabled('one', false);
         const hidden = await consume(h.source);
-        expect(JSON.stringify(hidden.messages)).not.toContain('activity-');
         expect(JSON.stringify(hidden.messages)).toContain('No applications enabled for this context.');
         expect(JSON.stringify(hidden.messages)).not.toContain('No applications installed.');
-        expect(JSON.stringify(hidden.messages)).toContain('logs are hidden');
         expect(hidden.messages.filter(message => String(message.content).startsWith('<view '))).toHaveLength(0);
         expect(Object.keys(hidden.tools).sort()).toEqual(['run_code', closeApp, openApp]);
         expect(baseControls(hidden)).toEqual(baseControls(first));
         for (const name of [openApp, closeApp]) {
             expect((await hidden.executeTool!(name, { [name === openApp ? 'installation_id' : 'app_id']: 'one' }, 'disabled-target'))?.error?.code).toBe('INVALID_APP_TARGET');
         }
-        h.source.setEnabled(false);
+        h.source.dispose();
         expect(await h.source.getContext()).toEqual({ messages: [], tools: {} });
-        expect((await hidden.executeTool!(openApp, { installation_id: 'one' }, 'disabled-source'))?.error?.code).toBe('SEMANTIC_CONTEXT_RELEASED');
+        expect((await hidden.executeTool!(openApp, { installation_id: 'one' }, 'closed-source'))?.error?.code).toBe('SEMANTIC_CONTEXT_RELEASED');
         expect(h.desktop.openApp).not.toHaveBeenCalled();
         expect(h.desktop.beginAppClose).not.toHaveBeenCalled();
-        await hidden.release!(); h.source.dispose();
+        await hidden.release!();
+    });
+
+    it('rejects custom executors without the scoped lifecycle contract', () => {
+        const executor = vi.fn(async () => ({ output: [] }));
+        expect(() => harness([], { consoleExecutor: executor as never })).toThrow(/scoped Console executor/);
+        expect(() => harness([], { consoleExecutor: Object.assign(executor, { mode: 'scoped' }) as never }))
+            .toThrow(/dispose/);
+        expect(executor).not.toHaveBeenCalled();
     });
 
     it('reports an uninstalled Desktop separately from a filtered Desktop', async () => {
@@ -1126,9 +1123,12 @@ describe('model-visible presentation contract', () => {
         const two = await consume(h.source);
         expect(Object.keys(two.tools).filter(key => key.endsWith('-multi_open_file'))).toEqual([name]);
         const projected = (one.tools[name].inputSchema as any).jsonSchema;
-        expect(projected).toEqual({ ...schema, properties: { ...schema.properties,
+        expect(projected).toEqual({ ...schema, properties: {
+            filePath: { type: 'string', description: 'A compatible $ref.app_id.view_id.ref_id address is also accepted; escape literal "$ref." prefixes with an extra "$".' },
             view_id: { type: 'string', description: 'Receiving AnyView page XML view_id.' } }, required: ['view_id', 'filePath'] });
         expect((two.tools[name].inputSchema as any).jsonSchema).toEqual(projected);
+        expect(one.tools[name].description).not.toContain('Receiving view_id');
+        expect(two.tools[name].description).toBe(one.tools[name].description);
         const getReceiver = vi.fn(() => 'second');
         const invalid = Object.defineProperty({ filePath: '/b.txt' }, 'view_id', { enumerable: true, get: getReceiver });
         expect(await two.executeTool!(name, invalid, 'getter')).toMatchObject({ outcomeStatus: 'rejected', error: { code: 'TOOL_INVALID_ARGS' } });
@@ -1336,5 +1336,76 @@ it('measures multiple layouts and adopts the selected Tools from a single origin
         expect(client.observe).toHaveBeenCalledTimes(1);
         expect(h.adopt).toHaveBeenCalledTimes(1);
         await prepared.release!();
+    } finally { await h.source.dispose(); }
+});
+
+it('synchronizes dual-entrance business tool withdrawal for Native exclusions and Console 2nd-pass omissions while keeping Native when run_code is rejected', async () => {
+    const h = harness([app('one')], { includeInstruction: false });
+    const base = h.snapshots.get('one')!;
+    const goodTool = { ...base.tools[0]!, id: 'good', name: 'good_op', inputSchema: {
+        type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false,
+    } };
+    const nativeRejectedTool = { ...base.tools[0]!, id: 'native_bad', name: 'native_bad', inputSchema: {
+        type: 'object', properties: { flag: { type: 'string', description: 'REJECT_ME' } }, required: ['flag'], additionalProperties: false,
+    } };
+    // prefixItems with items:false and wrong minItems is accepted by Native schema projection, but rejected by Console declarations!
+    const consoleRejectedTool = { ...base.tools[0]!, id: 'console_bad', name: 'console_bad', inputSchema: {
+        type: 'object', properties: { tuple: { type: 'array', items: false, prefixItems: [{ type: 'string' }], minItems: 0 } },
+        required: ['tuple'], additionalProperties: false,
+    } };
+    h.snapshots.set('one', {
+        ...base,
+        views: [{ ...base.views[0]!, toolIds: ['good', 'native_bad', 'console_bad'] }],
+        tools: [goodTool, nativeRejectedTool, consoleRejectedTool],
+    });
+    const customPolicy = {
+        label: 'fixture-provider',
+        check(schema: Record<string, unknown>) {
+            const props = schema.properties as Record<string, Record<string, unknown>> | undefined;
+            if (props?.flag?.description?.toString().includes('REJECT_ME')) {
+                return { path: '$.properties.flag', reason: 'Rejected by fixture provider.' };
+            }
+            return undefined;
+        },
+    };
+    try {
+        // Dual-entrance: both native_bad (Native rejected) and console_bad (Console 2nd-pass omitted) withdraw from BOTH sides & XML!
+        const dual = await h.source.getContext(customPolicy);
+        expect(dual.tools.run_code).toBeDefined();
+        expect(dual.tools['one-AnyView-good_op']).toBeDefined();
+        expect(dual.tools['one-AnyView-native_bad']).toBeUndefined();
+        expect(dual.tools['one-AnyView-console_bad']).toBeUndefined();
+        const bindings = String(dual.messages.find(message => String(message.content).startsWith('## Console bindings'))?.content ?? '');
+        expect(bindings).toContain('one-AnyView-good_op');
+        expect(bindings).not.toContain('"one-AnyView-native_bad"(');
+        expect(bindings).toContain('Program binding omitted for "one-AnyView-console_bad"');
+        const viewMsg = String(dual.messages.find(message => String(message.content).startsWith('<view '))?.content ?? '');
+        expect(viewMsg).toContain('tools="good_op"');
+        const desktopMsg = String(dual.messages.find(message => String(message.content).startsWith('<desktop>'))?.content ?? '');
+        expect(desktopMsg).toContain('MODEL_TOOL_SCHEMA_UNSUPPORTED');
+        expect(desktopMsg).toContain('CONSOLE_TOOL_SCHEMA_UNSUPPORTED');
+        await dual.adopt!();
+        expect(h.adopt.mock.calls.at(-1)?.[0].apps[0]?.views).toEqual([{ viewId: 'workspace', toolIds: ['good'] }]);
+        await dual.release!();
+
+        // Whole run_code rejected (e.g. OpenAI strict): round falls back to Native-only, keeping Native-valid tools (including console_bad!) alive.
+        const noRunCodePolicy = {
+            label: 'no-console-provider',
+            check(schema: Record<string, unknown>) {
+                const props = schema.properties as Record<string, Record<string, unknown>> | undefined;
+                if (props && 'code' in props && 'imports' in props) return { path: '$.properties.imports', reason: 'Optional imports rejected.' };
+                if (props?.flag?.description?.toString().includes('REJECT_ME')) return { path: '$.properties.flag', reason: 'Rejected by fixture provider.' };
+                return undefined;
+            },
+        };
+        const nativeOnly = await h.source.getContext(noRunCodePolicy);
+        expect(nativeOnly.tools.run_code).toBeUndefined();
+        expect(nativeOnly.tools['one-AnyView-good_op']).toBeDefined();
+        expect(nativeOnly.tools['one-AnyView-console_bad']).toBeDefined();
+        expect(nativeOnly.tools['one-AnyView-native_bad']).toBeUndefined();
+        expect(nativeOnly.messages.some(message => String(message.content).includes('Optional imports rejected.'))).toBe(true);
+        const nativeOnlyView = String(nativeOnly.messages.find(message => String(message.content).startsWith('<view '))?.content ?? '');
+        expect(nativeOnlyView).toContain('tools="good_op,console_bad"');
+        await nativeOnly.release!();
     } finally { await h.source.dispose(); }
 });

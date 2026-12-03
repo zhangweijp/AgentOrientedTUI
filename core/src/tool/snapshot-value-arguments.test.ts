@@ -39,7 +39,7 @@ function fixture() {
             ref('encoded', ['$ref.app.list.secret', '$$ref.keep'], { type: 'array', items: string }),
         ];
         const result = core.committer.accept({ schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId: 'app', instanceId: 'run',
-            sourceEpoch: sequence, capturedAt: 1,
+            sourceEpoch: sequence,
             views: [{ id: 'list', type: 'list', viewInstanceId: 'm:1', name: 'List', body: 'Contacts', canClose: false, toolIds: [tool.id] }],
             refs: Object.fromEntries(values.map(ref => [refKey('list', 'm:1', ref.id), ref])),
             tools: { [tool.id]: tool },
@@ -170,7 +170,7 @@ it('checks exact receiver identities for a private Ref and a Host allowlist', ()
     } finally { f.close(); }
 });
 it('measures Command JSON wire bytes before allocating encoded data', () => {
-    const raw = { '中文': '\\\"汉字\n'.repeat(500) + '\uD800' };
+    const raw = { '中文': '\\\"汉字\n'.repeat(500) + '😀\u001b\ufffe' };
     const bytes = utf8Size(JSON.stringify(raw));
     const captured = copyWireJson(raw, { ...INVOCATION_INPUT_LIMITS, maxCanonicalBytes: bytes });
     expect(captured).toEqual(raw);
@@ -178,4 +178,5 @@ it('measures Command JSON wire bytes before allocating encoded data', () => {
     expect(() => copyWireJson(raw, { ...INVOCATION_INPUT_LIMITS, maxCanonicalBytes: bytes - 1 })).toThrow(/Encoded JSON/);
     expect(() => checkWireJson(captured, { ...EXECUTION_ALLOCATION_LIMITS, maxCanonicalBytes: bytes })).not.toThrow();
     expect(() => checkWireJson(captured, { ...EXECUTION_ALLOCATION_LIMITS, maxCanonicalBytes: bytes - 1 })).toThrow(/Encoded JSON/);
+    expect(() => copyWireJson({ bad: '\uD800' }, { ...INVOCATION_INPUT_LIMITS, maxCanonicalBytes: bytes })).toThrow(/well-formed Unicode/);
 });

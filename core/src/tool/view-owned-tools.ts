@@ -1,6 +1,6 @@
 import type { ToolResult } from './tool-result.js';
-import { mapExecutionFact, unknownOutcome } from '../invocation/invocation-outcome.js';
-import { checkJsonLimits, checkWireJson, copyJson, createJsonMeasurer, JsonCopyLimitError, SnapshotDataError } from '../snapshot/json.js';
+import { mapExecutionResult, unknownOutcome } from '../invocation/invocation-outcome.js';
+import { checkJsonLimits, checkWireJson, copyJson, createJsonMeasurer, JsonCopyLimitError, sanitizeDiagnosticText, SnapshotDataError } from '../snapshot/json.js';
 import { LOCAL_JSON_LIMITS } from '../snapshot/snapshot-support.js';
 import type { JsonObject, MinimalViewType, ToolDescriptor, ToolRoute, ViewToolReceiver } from '../snapshot/types.js';
 import { isInstanceName, isToolName, isViewTypeName } from '../snapshot/types.js';
@@ -23,10 +23,25 @@ type Ordinary = Readonly<{ name: string; contextual: boolean; tools: readonly Ap
 export type AppViewTypeDefinition = Readonly<{ name: string; id?: string; staticText: string }> |
     (Ordinary & (Readonly<{ multiplicity: 'single'; id?: string }> | Readonly<{ multiplicity: 'multiple'; idPrefix?: string }>));
 
-export interface ViewInstance {
+interface ViewInstance {
     readonly viewId: string;
     readonly viewType: string;
     readonly viewInstanceId: string;
+}
+
+export type ExecutionDiagnostic = Readonly<{
+    phase: 'tool' | 'closeView' | 'close';
+    code: string;
+    message: string;
+    viewType?: string;
+    viewId?: string;
+    tool?: string;
+    path?: string;
+    cause?: unknown;
+}>;
+
+export interface ViewOwnedToolsOptions {
+    readonly onDiagnostic?: (diagnostic: ExecutionDiagnostic) => void;
 }
 
 type Tool = Readonly<{
@@ -74,9 +89,65 @@ function rejected(code: string, message: string): ViewToolInvocationTerminal {
     return { status: 'rejected', issue: { code, message } };
 }
 
-async function executeHandler(call: () => ToolResult | Promise<ToolResult>): Promise<ViewToolInvocationTerminal> {
-    try { return mapExecutionFact({ status: 'completed', result: await call() }); }
-    catch { return unknownOutcome; }
+type HandlerDiagnosticMeta = Readonly<{
+    phase: 'tool' | 'closeView';
+    viewType: string;
+    viewId: string;
+    tool?: string;
+}>;
+
+function reportExecutionDiagnostic(
+    onDiagnostic: ((diagnostic: ExecutionDiagnostic) => void) | undefined,
+    details: Omit<ExecutionDiagnostic, 'cause'>,
+    cause?: { readonly error: unknown },
+): void {
+    if (!onDiagnostic) return;
+    const record: ExecutionDiagnostic = {
+        ...details,
+        code: sanitizeDiagnosticText(details.code, 128) || 'ACTION_OUTCOME_UNKNOWN',
+        message: sanitizeDiagnosticText(details.message, 2048),
+        ...(details.path === undefined ? {} : { path: sanitizeDiagnosticText(details.path, 2048) }),
+    };
+    if (cause) Object.defineProperty(record, 'cause', { value: cause.error });
+    try {
+        ignoreNativePromiseRejection(onDiagnostic(Object.freeze(record)));
+    } catch { /* Local diagnostic observer errors never alter business outcomes. */ }
+}
+
+async function executeHandler(
+    call: () => ToolResult | Promise<ToolResult>,
+    meta: HandlerDiagnosticMeta,
+    onDiagnostic?: (diagnostic: ExecutionDiagnostic) => void,
+): Promise<ViewToolInvocationTerminal> {
+    let result: unknown;
+    try {
+        result = await call();
+    } catch (error) {
+        reportExecutionDiagnostic(onDiagnostic, {
+            phase: meta.phase,
+            code: meta.phase === 'tool' ? 'TOOL_EXECUTION_THREW' : 'VIEW_CLOSE_THREW',
+            message: meta.phase === 'tool'
+                ? 'Tool handler threw an error; final business outcome is unknown.'
+                : 'View close handler threw an error; final business outcome is unknown.',
+            viewType: meta.viewType,
+            viewId: meta.viewId,
+            ...(meta.tool === undefined ? {} : { tool: meta.tool }),
+        }, { error });
+        return unknownOutcome;
+    }
+    const mapped = mapExecutionResult(result);
+    if (mapped.diagnostic) {
+        reportExecutionDiagnostic(onDiagnostic, {
+            phase: meta.phase,
+            code: mapped.diagnostic.code,
+            message: mapped.diagnostic.message,
+            viewType: meta.viewType,
+            viewId: meta.viewId,
+            ...(meta.tool === undefined ? {} : { tool: meta.tool }),
+            path: mapped.diagnostic.path,
+        }, 'cause' in mapped.diagnostic ? { error: mapped.diagnostic.cause } : undefined);
+    }
+    return mapped.terminal;
 }
 
 function ownDataRecord(value: unknown, fields: readonly string[], path: string): void {
@@ -137,8 +208,15 @@ function contextFor(declaration: MinimalViewType, supplied: unknown): JsonObject
 }
 
 /** Owns fixed ViewType behavior and only the currently open identities. */
-export function createViewOwnedTools(appId: string, appInstanceId: string) {
+export function createViewOwnedTools(appId: string, appInstanceId: string, options?: ViewOwnedToolsOptions) {
     if (!nonEmpty(appId) || !nonEmpty(appInstanceId)) fail('VIEW_INVALID', 'App and instance IDs are required');
+    let onDiagnostic: ViewOwnedToolsOptions['onDiagnostic'];
+    if (options !== undefined) {
+        ownDataRecord(options, ['onDiagnostic'], '$.options');
+        if (options.onDiagnostic !== undefined && typeof options.onDiagnostic !== 'function')
+            fail('VIEW_INVALID', 'Expected an onDiagnostic callback');
+        onDiagnostic = options.onDiagnostic;
+    }
     let disposed = false;
     let defining = false;
     let declared: ReadonlyMap<string, DeclaredType> | undefined;
@@ -335,7 +413,6 @@ export function createViewOwnedTools(appId: string, appInstanceId: string) {
 
         viewTypes: () => declarations,
         inspect: () => Object.freeze({ state: disposed ? 'disposed' as const : 'active' as const, views: mounted.size }),
-        getView(id: string): ViewInstance | undefined { return mounted.get(id)?.view; },
         readViewId(type: string, key?: string): string | undefined {
             for (const entry of mounted.values()) if (entry.view.viewType === type && entry.key === key) return entry.view.viewId;
         },
@@ -347,7 +424,11 @@ export function createViewOwnedTools(appId: string, appInstanceId: string) {
             catch { return rejected('E_INVALID_ARGS', 'Invalid original View Context.'); }
             if (!isOpening(receiver, viewType)) return rejected('VIEW_INSTANCE_REVOKED', 'The receiving View was closed or replaced.');
             const { execute } = definition.onClose;
-            return executeHandler(() => context === undefined ? execute() : execute(context));
+            return executeHandler(
+                () => context === undefined ? execute() : execute(context),
+                { phase: 'closeView', viewType, viewId: receiver.viewId },
+                onDiagnostic,
+            );
         },
         async invokeTypeTool(tool: ToolRoute, receiver: ViewToolReceiver, args: unknown,
             suppliedContext?: JsonObject): Promise<ViewToolInvocationTerminal> {
@@ -363,11 +444,16 @@ export function createViewOwnedTools(appId: string, appInstanceId: string) {
                 return rejected('E_INVALID_ARGS', 'Expected only valid business arguments.');
             if (!isOpening(receiver, tool.viewType)) return rejected('VIEW_INSTANCE_REVOKED', 'The receiving View was closed or replaced.');
             const { execute } = operation;
-            return executeHandler(() => context === undefined ? execute(validated.value) : execute(validated.value, context));
+            return executeHandler(
+                () => context === undefined ? execute(validated.value) : execute(validated.value, context),
+                { phase: 'tool', viewType: tool.viewType, viewId: receiver.viewId, tool: tool.name },
+                onDiagnostic,
+            );
         },
         dispose(): void {
             if (disposed) return;
             disposed = true;
+            onDiagnostic = undefined;
             mounted.clear();
             declared = undefined;
             declarations = Object.freeze([]);

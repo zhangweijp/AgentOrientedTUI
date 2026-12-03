@@ -96,7 +96,6 @@ function initSchema(db: Database) {
             title TEXT NOT NULL,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL,
-            status TEXT NOT NULL DEFAULT 'hot',
             project_id TEXT REFERENCES projects(id),
             model_override TEXT DEFAULT NULL,
             prompt_override TEXT DEFAULT NULL,
@@ -165,7 +164,6 @@ function rowToTopic(row: any): Topic {
         title: row.title,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
-        status: row.status,
         projectId: row.project_id ?? undefined,
         modelOverride: row.model_override ?? undefined,
         promptOverride: row.prompt_override ?? undefined,
@@ -228,10 +226,10 @@ function queryOne<T>(sql: string, params: any[] = [], mapper: (row: any) => T): 
 export function createTopic(topic: Topic): void {
     const db = getDb();
     db.run(`
-        INSERT INTO topics (id, title, created_at, updated_at, status, project_id, model_override, prompt_override, agent_id, source_controls, context_compaction_controls)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO topics (id, title, created_at, updated_at, project_id, model_override, prompt_override, agent_id, source_controls, context_compaction_controls)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `, [
-        topic.id, topic.title, topic.createdAt, topic.updatedAt, topic.status,
+        topic.id, topic.title, topic.createdAt, topic.updatedAt,
         topic.projectId ?? null,
         topic.modelOverride ?? null, topic.promptOverride ?? null, topic.agentId ?? null, topic.sourceControls ? JSON.stringify(topic.sourceControls) : null,
         topic.contextCompaction ? JSON.stringify(topic.contextCompaction) : null
@@ -255,7 +253,6 @@ export function updateTopic(id: string, updates: Partial<Topic>): void {
 
     if (updates.title !== undefined) { fields.push('title = ?'); values.push(updates.title); }
     if (updates.updatedAt !== undefined) { fields.push('updated_at = ?'); values.push(updates.updatedAt); }
-    if (updates.status !== undefined) { fields.push('status = ?'); values.push(updates.status); }
     if (updates.projectId !== undefined) { fields.push('project_id = ?'); values.push(updates.projectId); }
     if (updates.modelOverride !== undefined) { fields.push('model_override = ?'); values.push(updates.modelOverride); }
     if (updates.promptOverride !== undefined) { fields.push('prompt_override = ?'); values.push(updates.promptOverride); }

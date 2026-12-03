@@ -4,7 +4,7 @@
 import type { Readable, Writable } from 'node:stream';
 
 export const VERSION = 7;
-export const FRAME_BYTES = 192 * 1024;
+const FRAME_BYTES = 192 * 1024;
 export const OUTPUT_BYTES = 8 * 1024;
 export const MAX_CALLS = 24;
 export const MAX_LOGS = 128;

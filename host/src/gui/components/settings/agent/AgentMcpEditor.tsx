@@ -6,106 +6,91 @@
  *   INACTIVE section → greyed-out list with "Open Settings To Activate →"
  */
 import React, { useEffect, useState } from 'react';
-import { AgentEditorModal } from './AgentEditorModal.js';
+import { AgentEditorModal, AgentToggleSwitch } from './AgentEditorModal.js';
 import { useChatBridge } from '../../../ChatBridge.js';
 import { buildMcpToolItemKey, hasInvalidMcpToolKeys, isMcpToolItemKey, MCP_PERMISSION_RECONFIGURE } from '../../../../shared/source-control-keys.js';
 
 interface McpTool { name: string; description: string; enabled: boolean; }
 interface McpServer { name: string; connected: boolean; status?: string; tools: McpTool[]; }
 
-export interface AgentMcpEditorProps {
-    isOpen: boolean;
-    onClose: () => void;
+export interface AgentMcpEditorPanelProps {
+    active: boolean;
     value: string[];
     disabledTools: string[];
-    onSave: (enabledMCPs: string[], disabledMcpTools: string[]) => void;
+    onChange: (enabledMCPs: string[], disabledMcpTools: string[]) => void;
+    needsRepair?: boolean;
     onOpenMcpSettings?: () => void;
+    autoSelectConnectedOnLoad?: boolean;
 }
 
-export const AgentMcpEditor: React.FC<AgentMcpEditorProps> = ({
-    isOpen, onClose, value, disabledTools, onSave, onOpenMcpSettings,
+export const AgentMcpEditorPanel: React.FC<AgentMcpEditorPanelProps> = ({
+    active, value, disabledTools, onChange, needsRepair = false, onOpenMcpSettings, autoSelectConnectedOnLoad = false,
 }) => {
     const bridge = useChatBridge();
     const [servers, setServers] = useState<McpServer[]>([]);
-    const [enabledServers, setEnabledServers] = useState<Set<string>>(new Set(value));
-    const [disabledToolSet, setDisabledToolSet] = useState<Set<string>>(new Set(disabledTools));
     const [loading, setLoading] = useState(true);
 
-    const needsRepair = hasInvalidMcpToolKeys(disabledTools);
-
     useEffect(() => {
-        if (!isOpen) return;
-        setEnabledServers(new Set(needsRepair ? [] : value));
-        setDisabledToolSet(new Set(Array.isArray(disabledTools) ? disabledTools.filter(isMcpToolItemKey) : []));
+        if (!active) return;
+        let cancelled = false;
         (async () => {
             setLoading(true);
             try {
                 const runtime = await bridge.getTrpcClient().mcp.getRuntime.query();
+                if (cancelled) return;
                 const list: McpServer[] = Object.entries(runtime).map(([name, server]) => ({
                     name, connected: server.status === 'connected', status: server.status, tools: server.tools,
                 }));
                 setServers(list);
                 const connected = new Set(list.filter(server => server.connected).map(server => server.name));
-                setEnabledServers(previous => new Set([...previous].filter(name => connected.has(name))));
+                if (autoSelectConnectedOnLoad) {
+                    onChange(Array.from(connected), []);
+                } else {
+                    const filtered = value.filter(name => connected.has(name));
+                    if (filtered.length !== value.length) {
+                        onChange(filtered, disabledTools);
+                    }
+                }
             } catch {
-                setServers([]);
+                if (!cancelled) setServers([]);
             } finally {
-                setLoading(false);
+                if (!cancelled) setLoading(false);
             }
         })();
-    }, [isOpen, value, disabledTools, needsRepair, bridge]);
+        return () => { cancelled = true; };
+    }, [active, bridge, autoSelectConnectedOnLoad]); // eslint-disable-line react-hooks/exhaustive-deps
 
-    const toggleServer = (name: string) =>
-        setEnabledServers(prev => { const n = new Set(prev); n.has(name) ? n.delete(name) : n.add(name); return n; });
+    const enabledServers = new Set(value);
+    const disabledToolSet = new Set(disabledTools);
 
-    const toggleTool = (serverName: string, toolName: string, nextEnabled: boolean) =>
-        setDisabledToolSet(prev => {
-            const next = new Set(prev);
-            const key = buildMcpToolItemKey(serverName, toolName);
-            if (nextEnabled) next.delete(key);
-            else next.add(key);
-            return next;
-        });
+    const toggleServer = (name: string) => {
+        const next = new Set(value);
+        if (next.has(name)) next.delete(name);
+        else next.add(name);
+        onChange(Array.from(next), disabledTools);
+    };
 
-    const handleSave = () => {
-        onSave(Array.from(enabledServers), Array.from(disabledToolSet));
-        onClose();
+    const toggleTool = (serverName: string, toolName: string, nextEnabled: boolean) => {
+        const next = new Set(disabledTools);
+        const key = buildMcpToolItemKey(serverName, toolName);
+        if (nextEnabled) next.delete(key);
+        else next.add(key);
+        onChange(value, Array.from(next));
     };
 
     const activeServers = servers.filter(s => s.connected);
     const inactiveServers = servers.filter(s => !s.connected);
-
     const anyEnabled = enabledServers.size > 0;
-    const toggleAll = (v: boolean) => setEnabledServers(v ? new Set(activeServers.map(s => s.name)) : new Set());
-
-    const renderToggle = (checked: boolean, onChange: (v: boolean) => void, disabled = false) => (
-        <button type="button" role="switch" aria-checked={checked} disabled={disabled}
-            onClick={e => { e.preventDefault(); e.stopPropagation(); onChange(!checked); }}
-            className={`relative inline-flex items-center shrink-0 rounded-full transition-colors duration-200 w-8 h-[18px]
-                ${checked ? 'bg-[var(--color-accent)]' : 'bg-[var(--mat-border)]'}
-                ${disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'}`}>
-            <span className={`inline-block rounded-full bg-white shadow transition-transform duration-200 w-3.5 h-3.5 translate-x-0.5 ${checked ? 'translate-x-3' : ''}`} />
-        </button>
-    );
+    const toggleAll = (checked: boolean) => onChange(checked ? activeServers.map(s => s.name) : [], disabledTools);
 
     return (
-        <AgentEditorModal
-            isOpen={isOpen}
-            onClose={onClose}
-            title="MCP Servers"
-            footer={
-                <>
-                    <button onClick={onClose} className="lg-btn hover:bg-[var(--mat-content-card-hover-bg)] px-4 py-2 rounded-xl text-[13px]">Cancel</button>
-                    <button onClick={handleSave} className="lg-btn rounded-full bg-[var(--color-accent)] text-white border-transparent hover:bg-[var(--color-accent)]/90 px-6 py-2 text-[13px]">Save</button>
-                </>
-            }
-        >
+        <div className="flex flex-col gap-3">
             <div className="flex items-center justify-between">
                 <div className="flex items-center gap-1.5 text-[13px] text-[var(--color-text-tertiary)]">
                     <span aria-hidden="true" className="inline-flex items-center justify-center w-4 h-4 rounded-full border border-[var(--mat-border)] text-[10px] leading-none">i</span>
                     <span>Enable MCP servers and individual tools for this agent.</span>
                 </div>
-                {renderToggle(anyEnabled, toggleAll)}
+                <AgentToggleSwitch checked={anyEnabled} onChange={toggleAll} />
             </div>
             {needsRepair && <p role="alert" className="text-[12px] text-[var(--color-danger)]">{MCP_PERMISSION_RECONFIGURE}</p>}
             {loading ? (
@@ -114,7 +99,6 @@ export const AgentMcpEditor: React.FC<AgentMcpEditorProps> = ({
                 <div className="text-[13px] text-[var(--color-text-tertiary)]">No MCP servers configured</div>
             ) : (
                 <div className="space-y-3 max-h-[380px] overflow-y-auto custom-scrollbar">
-                    {/* ── Active ── */}
                     {activeServers.length > 0 && (
                         <div>
                             <div className="text-[12px] uppercase tracking-wide text-[var(--color-text-tertiary)] mb-1">Active</div>
@@ -128,7 +112,7 @@ export const AgentMcpEditor: React.FC<AgentMcpEditorProps> = ({
                                                     <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-[var(--color-success)]" />
                                                     <span className="text-[12px] font-medium text-[var(--color-text-tertiary)] truncate">{srv.name}</span>
                                                 </div>
-                                                {renderToggle(srvEnabled, () => toggleServer(srv.name))}
+                                                <AgentToggleSwitch checked={srvEnabled} onChange={() => toggleServer(srv.name)} />
                                             </summary>
                                             <div className={`mt-1 space-y-1 ${srvEnabled ? '' : 'opacity-45'}`}>
                                                 {srv.tools.map(tool => {
@@ -136,7 +120,11 @@ export const AgentMcpEditor: React.FC<AgentMcpEditorProps> = ({
                                                     return (
                                                         <label key={`mcp-tool-${srv.name}-${tool.name}`} className="flex items-center justify-between gap-2 text-[13px] text-[var(--color-text-secondary)]">
                                                             <span className="truncate">{tool.name}</span>
-                                                            {renderToggle(toolEnabled, (v) => toggleTool(srv.name, tool.name, v), !srvEnabled || !tool.enabled)}
+                                                            <AgentToggleSwitch
+                                                                checked={toolEnabled}
+                                                                onChange={(v) => toggleTool(srv.name, tool.name, v)}
+                                                                disabled={!srvEnabled || !tool.enabled}
+                                                            />
                                                         </label>
                                                     );
                                                 })}
@@ -150,13 +138,12 @@ export const AgentMcpEditor: React.FC<AgentMcpEditorProps> = ({
                             </div>
                         </div>
                     )}
-                    {/* ── Inactive ── */}
                     {inactiveServers.length > 0 && (
                         <div>
                             <div className="flex items-center justify-between mb-1">
                                 <div className="text-[12px] uppercase tracking-wide text-[var(--color-text-tertiary)]">Inactive</div>
                                 {onOpenMcpSettings && (
-                                    <button type="button" onClick={() => { onClose(); onOpenMcpSettings(); }}
+                                    <button type="button" onClick={onOpenMcpSettings}
                                         className="text-[12px] text-[var(--color-accent)] hover:underline">
                                         Open Settings To Activate →
                                     </button>
@@ -174,6 +161,62 @@ export const AgentMcpEditor: React.FC<AgentMcpEditorProps> = ({
                     )}
                 </div>
             )}
+        </div>
+    );
+};
+
+export interface AgentMcpEditorProps {
+    isOpen: boolean;
+    onClose: () => void;
+    value: string[];
+    disabledTools: string[];
+    onSave: (enabledMCPs: string[], disabledMcpTools: string[]) => void;
+    onOpenMcpSettings?: () => void;
+}
+
+export const AgentMcpEditor: React.FC<AgentMcpEditorProps> = ({
+    isOpen, onClose, value, disabledTools, onSave, onOpenMcpSettings,
+}) => {
+    const needsRepair = hasInvalidMcpToolKeys(disabledTools);
+    const [enabledServers, setEnabledServers] = useState<string[]>(needsRepair ? [] : value);
+    const [disabledToolList, setDisabledToolList] = useState<string[]>(
+        Array.isArray(disabledTools) ? disabledTools.filter(isMcpToolItemKey) : [],
+    );
+
+    useEffect(() => {
+        if (!isOpen) return;
+        setEnabledServers(needsRepair ? [] : [...value]);
+        setDisabledToolList(Array.isArray(disabledTools) ? disabledTools.filter(isMcpToolItemKey) : []);
+    }, [isOpen, value, disabledTools, needsRepair]);
+
+    const handleSave = () => {
+        onSave(enabledServers, disabledToolList);
+        onClose();
+    };
+
+    return (
+        <AgentEditorModal
+            isOpen={isOpen}
+            onClose={onClose}
+            title="MCP Servers"
+            footer={
+                <>
+                    <button onClick={onClose} className="lg-btn hover:bg-[var(--mat-content-card-hover-bg)] px-4 py-2 rounded-xl text-[13px]">Cancel</button>
+                    <button onClick={handleSave} className="lg-btn rounded-full bg-[var(--color-accent)] text-white border-transparent hover:bg-[var(--color-accent)]/90 px-6 py-2 text-[13px]">Save</button>
+                </>
+            }
+        >
+            <AgentMcpEditorPanel
+                active={isOpen}
+                value={enabledServers}
+                disabledTools={disabledToolList}
+                onChange={(nextServers, nextDisabledTools) => {
+                    setEnabledServers(nextServers);
+                    setDisabledToolList(nextDisabledTools);
+                }}
+                needsRepair={needsRepair}
+                onOpenMcpSettings={onOpenMcpSettings ? () => { onClose(); onOpenMcpSettings(); } : undefined}
+            />
         </AgentEditorModal>
     );
 };

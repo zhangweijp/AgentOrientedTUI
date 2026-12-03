@@ -14,21 +14,9 @@ interface ApplicationBlockProps {
     app: DesktopPreviewApp;
 }
 
-function getAppIcon(appName: string): string {
-    const name = appName.toLowerCase();
-    if (name.includes('chat')) return '💬';
-    if (name.includes('todo')) return '📋';
-    if (name.includes('thought') || name.includes('recorder')) return '💭';
-    if (name.includes('log')) return '📜';
-    if (name.includes('file')) return '📁';
-    if (name.includes('setting')) return '⚙️';
-    return '📦';
-}
-
 export function ApplicationBlock({ app }: ApplicationBlockProps) {
     const [activeViewId, setActiveViewId] = useState<string | null>(null);
     const activeView = app.views.find(view => view.id === activeViewId) ?? app.views[0] ?? null;
-    const appIcon = getAppIcon(app.name);
     const status = app.status;
 
     return (
@@ -36,7 +24,7 @@ export function ApplicationBlock({ app }: ApplicationBlockProps) {
             {/* ── Card Header ── */}
             <div className="tui-app-card-header">
                 <div className="tui-app-card-title">
-                    <span className="tui-app-card-icon">{appIcon}</span>
+                    <span className="tui-app-card-icon">📦</span>
                     <div className="tui-app-card-info">
                         <span className="tui-app-card-name">{app.name}</span>
                         <span className="tui-app-card-id">{app.installationId}</span>

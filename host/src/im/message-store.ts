@@ -9,7 +9,7 @@ export function listIMMessages(sessionKey: string): Message[] {
     SELECT id, role, content, timestamp
     FROM im_messages
     WHERE session_key = ?
-    ORDER BY timestamp ASC, id ASC
+    ORDER BY timestamp ASC, rowid ASC
   `)
   try {
     stmt.bind([sessionKey])

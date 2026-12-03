@@ -1,10 +1,9 @@
-/* Async function-body evaluation adapted from DeepSeek Harness async-function.ts.
- * Copyright (c) 2026 DeepSeek. See LICENSE.deepseek-harness. */
+/* Portions adapted from DeepSeek Harness. Copyright (c) 2026 DeepSeek.
+ * See LICENSE.deepseek-harness. */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { inspect as print } from 'node:util';
 import { createContext, runInContext } from 'node:vm';
-import * as nodeModule from 'node:module';
 import type { RefSlot } from '@aotui/core';
 import { parseRefAddress } from '@aotui/core/host';
 import { ScopedReplScopes } from './scoped-repl.js';
@@ -12,8 +11,6 @@ import { clipText, frame, MAX_CALLS, MAX_LOGS, OUTPUT_BYTES, readFrames, record,
 
 const input = createReadStream('', { fd: 3 });
 const output = createWriteStream('', { fd: 4 });
-const usable = (nodeModule as unknown as { stripTypeScriptTypes?: (source: string) => string }).stripTypeScriptTypes;
-const mode = process.argv[2] === 'scoped' ? 'scoped' : 'once';
 const scopes = new ScopedReplScopes();
 const context = createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
 const ProgramError = runInContext('Error', context) as ErrorConstructor;
@@ -46,10 +43,7 @@ function finish(run: Run, error?: { code: string; message: string }): void {
     for (const pending of run.calls.values()) pending.reject('CONSOLE_TOOL_SCOPE_ENDED', stale);
     run.calls.clear();
     const result = { type: 'done', run: run.id, ...(error ? { error } : {}), ...(run.truncated ? { truncated: true } : {}) };
-    if (mode === 'once') {
-        input.destroy();
-        output.end(frame(result), () => process.exit(0));
-    } else writeFrame(output, result);
+    writeFrame(output, result);
 }
 
 function log(...values: unknown[]): void {
@@ -180,11 +174,7 @@ function begin(id: number, program: Record<string, unknown>): void {
     const code = program.code;
     void executing.run(run, async () => {
         try {
-            if (mode === 'scoped') await scopes.compile(code, context)();
-            else {
-                const source = usable!('(async function(refs, tools, inspect, console) {\n"use strict";\n' + code + '\n})');
-                await runInContext(source, context, { filename: 'console-program.ts' })(refs, tools, log, console);
-            }
+            await scopes.compile(code, context)();
             finish(run);
         } catch (error) { finish(run, programFailure(error)); }
     });
@@ -225,5 +215,4 @@ readFrames(input, message => {
     }
     throw new Error('Unexpected Console handoff.');
 }, () => process.exit(1));
-if (mode === 'once' && !usable) process.exit(1);
-writeFrame(output, { type: 'ready', version: VERSION, mode });
+writeFrame(output, { type: 'ready', version: VERSION, mode: 'scoped' });

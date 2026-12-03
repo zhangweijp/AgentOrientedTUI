@@ -4,7 +4,6 @@
  */
 
 import type { WorkerConfig } from './domains/worker.config.js';
-import type { LoggerConfig } from './domains/logger.config.js';
 import type { AppExecutionBackend } from '../runtime/execution-backend.js';
 
 /**
@@ -14,7 +13,6 @@ import type { AppExecutionBackend } from '../runtime/execution-backend.js';
  */
 export interface RuntimeConfig {
     readonly worker: WorkerConfig;
-    readonly logger: LoggerConfig;
     readonly executionBackends?: Readonly<Record<string, AppExecutionBackend>>;
 }
 

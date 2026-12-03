@@ -3,7 +3,7 @@ import type { Receipt, Turn } from '@aotui/runtime';
 import type { PresentedRef } from '@aotui/runtime/adapters';
 import type { PendingAppReceipt } from '../semantic-aotui-driven-source.js';
 import { consoleDeclarations, RUN_CODE, type ConsoleToolDeclaration } from './declarations.js';
-import type { ConsoleExecutor } from './node-process.js';
+import type { ScopedConsoleExecutor } from './node-process.js';
 import { copyWireJson, type RefSlot } from '@aotui/core';
 import { parseRefAddress } from '@aotui/core/host';
 import { record } from './program-wire.js';
@@ -17,23 +17,24 @@ const reject = (id: string, code: string, message: string): ToolResult =>
     ({ toolName: RUN_CODE, toolCallId: id, outcomeStatus: 'rejected', error: { code, message } });
 const maxImports = 256;
 const consoleInputLimits = { maxDepth: 24, maxNodes: 10_000, maxCanonicalBytes: 128 * 1024 };
-export function consoleInputSchema(scoped: boolean) {
+export function consoleInputSchema() {
     return {
         type: 'object' as const, additionalProperties: false, required: ['code'],
         properties: {
             code: { type: 'string' as const, minLength: 1,
-                description: scoped ? 'JavaScript for the current scoped session. Top-level await is available.' : 'The body of an async TypeScript function.' },
+                description: 'JavaScript for the current scoped session. Top-level await is available.' },
             imports: { type: 'array' as const, items: { type: 'string' as const }, maxItems: maxImports,
                 description: 'Bare public Ref addresses to load into refs for this run. Defaults to an empty list.' },
-            ...(scoped ? { reset: { type: 'boolean' as const, description: 'Use false to keep the current scope or true to start an empty scope.' } } : {}),
+            reset: { type: 'boolean' as const, description: 'Use false to keep the current scope or true to start an empty scope.' },
         },
     };
 }
 
-export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs: readonly PresentedRef[], executor: ConsoleExecutor,
+export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs: readonly PresentedRef[], executor: ScopedConsoleExecutor,
     identifyInvocation: (callId: string, slot: number) => string): {
     schema: ReturnType<typeof consoleInputSchema>;
     names: ReadonlySet<string>;
+    issues: readonly Readonly<{ tool: string; path: string }>[];
     tool: Tool;
     bindingsMessage: string;
     execute(args: unknown, id: string, turn: Pick<Turn, 'readPublicRefs'>, signal: AbortSignal, dispatch: Dispatch,
@@ -41,13 +42,11 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
 } {
     const sdk = consoleDeclarations(tools, refs);
     const bindings = new Set(sdk.names);
-    const scoped = executor.mode === 'scoped';
-    const schema = consoleInputSchema(scoped);
+    const schema = consoleInputSchema();
     const description = [
-        scoped ? 'Run JavaScript in this live Agent’s isolated scoped Console. Top-level await, variables and functions are supported. Each call runs only its new code. A declaration shadows an old name while existing closures retain their bindings.'
-            : 'Run a fresh isolated TypeScript async function body. await and return are supported; variables end with this call.',
+        'Run JavaScript in this live Agent’s isolated scoped Console. Top-level await, variables and functions are supported. Each call runs only its new code. A declaration shadows an old name while existing closures retain their bindings.',
         'Read the Console bindings message in this request for its refs and tools.',
-        ...(scoped ? ['Use JavaScript for code. Get tools again each run; saved tool handles expire. Set reset: true to start empty. A lost scope requires recreating local values.'] : []),
+        'Get tools again each run; saved tool handles expire. Set reset: true to start empty. A lost scope requires recreating local values.',
         'Use inspect(value) or console.log(value) for bounded output. Use only the declared App tools through tools[name](args).',
         'Use imports to read selected public values with refs. By default no values are loaded. Pass ref("app.view.refId") to forward an authorized source to a business parameter or a direct array element. Ref markers expire at the end of the run. Plain strings keep every dollar sign.',
         'Only the tools already published in this request are callable. Check child receipts before retrying.',
@@ -97,7 +96,7 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
     }
 
     return {
-        schema, bindingsMessage, names: bindings, tool: { description, inputSchema: jsonSchema(schema) },
+        schema, bindingsMessage, names: bindings, issues: sdk.issues, tool: { description, inputSchema: jsonSchema(schema) },
         execute(args: unknown, id: string, turn: Pick<Turn, 'readPublicRefs'>, signal: AbortSignal, dispatch: Dispatch,
             remember: (locator: PendingAppReceipt, result: ToolResult) => void): Promise<ToolResult> {
             let input: Record<string, unknown>;
@@ -108,13 +107,12 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
             } catch { return Promise.resolve(reject(id, 'CONSOLE_INVALID_INPUT', 'Supply a bounded closed JSON object.')); }
             const { code, imports, reset } = input;
             if (typeof code !== 'string' || !code.trim() || Buffer.byteLength(code) > 24 * 1024 ||
-                Object.keys(input).some(key => key !== 'code' && key !== 'imports' && !(scoped && key === 'reset')) ||
+                Object.keys(input).some(key => key !== 'code' && key !== 'imports' && key !== 'reset') ||
                 (reset !== undefined && typeof reset !== 'boolean') ||
                 (imports !== undefined && (!Array.isArray(imports) || imports.length > maxImports ||
                     imports.some(path => typeof path !== 'string' || !parseRefAddress(path))))) {
-                return Promise.resolve(reject(id, 'CONSOLE_INVALID_INPUT', scoped
-                    ? 'Supply JavaScript up to 24 KiB, an optional bounded imports list, and an optional boolean reset.'
-                    : 'Supply a TypeScript function body up to 24 KiB and optionally a bounded list of Ref addresses.'));
+                return Promise.resolve(reject(id, 'CONSOLE_INVALID_INPUT',
+                    'Supply JavaScript up to 24 KiB, an optional bounded imports list, and an optional boolean reset.'));
             }
             const selected = imports === undefined ? [] : [...imports as string[]];
             const fingerprint = JSON.stringify([code, selected, reset === true]);
