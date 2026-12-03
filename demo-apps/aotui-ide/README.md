@@ -30,7 +30,6 @@ See [SCOPED_IDE.md](./SCOPED_IDE.md) for tool contracts, limits and cleanup. See
 
 - Node.js 22.13 or newer for the built-in SQLite write reservations.
 - Matching SDK and Runtime artifacts from the same delivery. The IDE registers its ViewTypes during `createApp` initialization, uses JSON page context, and registers asynchronous cleanup.
-- TypeBox 1.4.3 for the IDE's single-source Tool parameter declarations.
 - Optional local language servers for advanced code intelligence
 
 The default JavaScript/TypeScript backend is the pinned native 7.0.2 candidate with a same-version shutdown backport, currently qualified on darwin-arm64. Installed App artifacts include the executable; source builds require Go 1.26.2.
