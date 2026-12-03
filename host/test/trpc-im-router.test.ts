@@ -8,9 +8,6 @@ import { join } from 'node:path';
 describe('tRPC im router', () => {
     let caller: ReturnType<typeof appRouter.createCaller>;
     let hostManager: {
-        getIMSessions: ReturnType<typeof vi.fn>;
-        getIMSession: ReturnType<typeof vi.fn>;
-        getIMMessages: ReturnType<typeof vi.fn>;
         getIMRuntime: ReturnType<typeof vi.fn>;
     };
 
@@ -25,9 +22,6 @@ describe('tRPC im router', () => {
         await mkdir(configDir);
 
         hostManager = {
-            getIMSessions: vi.fn(() => []),
-            getIMSession: vi.fn(() => null),
-            getIMMessages: vi.fn(() => []),
             getIMRuntime: vi.fn(() => ({})),
         };
         caller = appRouter.createCaller({
@@ -86,6 +80,79 @@ describe('tRPC im router', () => {
         expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({ im });
     });
 
+    it('rejects legacy channels.lark with a locatable diagnostic without merging or overwriting feishu, and blocks empty-form save', async () => {
+        const file = join(configDir, 'im.json');
+        const legacy = JSON.stringify({
+            im: {
+                enabled: true,
+                channels: {
+                    feishu: { enabled: true, appId: 'cli_feishu', appSecret: 'sec_feishu' },
+                    lark: { enabled: true, appId: 'cli_lark', appSecret: 'sec_lark' },
+                },
+            },
+        });
+        await writeFile(file, legacy);
+
+        const loaded = await caller.im.getConfig();
+        expect(loaded.im).toEqual({ enabled: false });
+        expect(loaded.configPath).toBe(file);
+        expect(loaded.requiresManualMigration).toBe(true);
+        expect(loaded.issue).toContain('im.channels.lark');
+        expect(loaded.issue).toContain('domain: "lark"');
+        expect(loaded.issue).toContain(file);
+        expect((await Config.get()).im).toEqual({ enabled: false });
+        // Attempting to save the fallback empty form must refuse to overwrite existing Feishu accounts on disk
+        await expect(caller.im.updateConfig({ im: loaded.im })).rejects.toMatchObject({ code: 'CONFLICT' });
+        expect(await readFile(file, 'utf8')).toBe(legacy);
+        expect(JSON.parse(await readFile(file, 'utf8')).im.channels.feishu.appId).toBe('cli_feishu');
+    });
+
+    it.each([
+        {
+            label: 'root dmPolicy=pairing',
+            im: { enabled: true, channels: { feishu: { enabled: true, dmPolicy: 'pairing' } } },
+            expectedPath: 'im.channels.feishu.dmPolicy',
+        },
+        {
+            label: 'account dmPolicy=pairing',
+            im: { enabled: true, channels: { feishu: { enabled: true, accounts: { bot1: { enabled: true, dmPolicy: 'pairing' } } } } },
+            expectedPath: 'im.channels.feishu.accounts.bot1.dmPolicy',
+        },
+    ])('rejects unsupported $label with a locatable diagnostic without loosening policy', async ({ im, expectedPath }) => {
+        const file = join(configDir, 'im.json');
+        const legacy = JSON.stringify({ im });
+        await writeFile(file, legacy);
+
+        const loaded = await caller.im.getConfig();
+        expect(loaded.im).toEqual({ enabled: false });
+        expect(loaded.configPath).toBe(file);
+        expect(loaded.requiresManualMigration).toBe(true);
+        expect(loaded.issue).toContain(expectedPath);
+        expect(loaded.issue).toContain('pairing');
+        expect((await Config.get()).im).toEqual({ enabled: false });
+        await expect(caller.im.updateConfig({ im: im as any })).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+        await expect(caller.im.updateConfig({ im: loaded.im })).rejects.toMatchObject({ code: 'CONFLICT' });
+        expect(await readFile(file, 'utf8')).toBe(legacy);
+    });
+
+    it('accepts channels.feishu with domain=lark and webhook verificationToken', async () => {
+        const im = {
+            enabled: true,
+            channels: {
+                feishu: {
+                    enabled: true,
+                    domain: 'lark',
+                    connectionMode: 'webhook' as const,
+                    verificationToken: 'verify_lark_token',
+                    dmPolicy: 'allowlist' as const,
+                    allowFrom: ['ou_allowed'],
+                },
+            },
+        };
+        await expect(caller.im.updateConfig({ im })).resolves.toEqual({ success: true });
+        expect(await caller.im.getConfig()).toEqual({ im });
+    });
+
     it('getRuntime delegates to hostManager runtime surface', async () => {
         hostManager.getIMRuntime.mockReturnValue({
             started: true,
@@ -124,60 +191,5 @@ describe('tRPC im router', () => {
                 },
             ],
         });
-    });
-
-    it('listSessions delegates to hostManager IM query surface', async () => {
-        hostManager.getIMSessions.mockReturnValue([
-            {
-                sessionKey: 'agent:a:feishu:direct:ou_1',
-                agentId: 'agent-a',
-                channel: 'feishu',
-                chatType: 'direct',
-                peerId: 'ou_1',
-                createdAt: 1,
-                updatedAt: 2,
-                lastAccessTime: 2,
-            },
-        ]);
-
-        const result = await caller.im.listSessions();
-
-        expect(hostManager.getIMSessions).toHaveBeenCalledTimes(1);
-        expect(result).toHaveLength(1);
-        expect(result[0].sessionKey).toBe('agent:a:feishu:direct:ou_1');
-    });
-
-    it('getSession delegates to hostManager IM query surface', async () => {
-        hostManager.getIMSession.mockReturnValue({
-            sessionKey: 'agent:a:feishu:group:oc_1',
-            agentId: 'agent-a',
-            channel: 'feishu',
-            chatType: 'group',
-            peerId: 'oc_1',
-            accountId: 'tenant-1',
-            createdAt: 1,
-            updatedAt: 3,
-            lastAccessTime: 3,
-        });
-
-        const result = await caller.im.getSession({ sessionKey: 'agent:a:feishu:group:oc_1' });
-
-        expect(hostManager.getIMSession).toHaveBeenCalledWith('agent:a:feishu:group:oc_1');
-        expect(result?.accountId).toBe('tenant-1');
-    });
-
-    it('getMessages delegates to hostManager IM message query surface', async () => {
-        hostManager.getIMMessages.mockReturnValue([
-            { role: 'user', content: 'hello', timestamp: 1_000 },
-            { role: 'assistant', content: 'world', timestamp: 1_100 },
-        ]);
-
-        const result = await caller.im.getMessages({ sessionKey: 'agent:a:feishu:direct:ou_9' });
-
-        expect(hostManager.getIMMessages).toHaveBeenCalledWith('agent:a:feishu:direct:ou_9');
-        expect(result).toEqual([
-            { role: 'user', content: 'hello', timestamp: 1_000 },
-            { role: 'assistant', content: 'world', timestamp: 1_100 },
-        ]);
     });
 });

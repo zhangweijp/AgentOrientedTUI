@@ -80,12 +80,6 @@
     border-color: color-mix(in srgb, var(--color-success) 30%, transparent);
 }
 
-.status-badge--mounted {
-    background: color-mix(in srgb, var(--color-accent) 12%, transparent);
-    color: var(--color-accent);
-    border-color: color-mix(in srgb, var(--color-accent) 30%, transparent);
-}
-
 .breathing-dot {
     display: inline-block;
     width: 6px;

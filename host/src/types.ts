@@ -65,8 +65,6 @@ export interface Topic {
     createdAt: number;
     /** Last update timestamp */
     updatedAt: number;
-    /** Desktop lifecycle status */
-    status: 'hot' | 'warm' | 'cold';
 
     projectId?: string;
     /** Topic-level model override (e.g. provider:model) */

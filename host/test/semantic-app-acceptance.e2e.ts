@@ -124,7 +124,7 @@ try {
         { name: terminalInstallation, source: `local:${terminalPackage}`, enabled: true, autoStart: false },
     ] });
     const linkedProject = projectService.createProject(project, 'Synthetic acceptance project');
-    db.createTopic({ id: topicId, title: 'Synthetic acceptance', status: 'hot', projectId: linkedProject.id,
+    db.createTopic({ id: topicId, title: 'Synthetic acceptance', projectId: linkedProject.id,
         createdAt: Date.now(), updatedAt: Date.now(), contextCompaction: { enabled: false }, sourceControls: {
             apps: { enabled: true, disabledItems: [terminalInstallation] },
             mcp: { enabled: false, disabledItems: [] }, skill: { enabled: false, disabledItems: [] },

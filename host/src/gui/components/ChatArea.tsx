@@ -1,7 +1,7 @@
 import { parseModelSelection } from '../../types/llm-config.js';
 import React, { useRef, useEffect, useState } from 'react';
 import { Button, Spinner, Card, CardBody } from "@heroui/react";
-import { IconPlay, IconPause, IconAgentSleeping, IconAgentIdle, IconAgentWorking, IconAgentPaused, IconApps, IconSkills, IconPlug, IconBrain, IconPrompt, IconWrench } from './Icons.js';
+import { IconPlay, IconPause, IconAgentSleeping, IconAgentIdle, IconAgentWorking, IconAgentPaused, IconApps, IconSkills, IconPlug, IconBrain, IconPrompt } from './Icons.js';
 import { EmptyState } from './EmptyState.js';
 import { MarkdownRenderer } from './MarkdownRenderer.js';
 import type { DisplayMessage, ImageAttachment } from '../../types.js';
@@ -59,7 +59,7 @@ interface ChatAreaProps {
     topicPrompt?: string | null;
     onChangeTopicPrompt?: (prompt: string) => void;
     onApplyPromptTemplate?: (templateId: string) => void;
-    agents?: Array<{ id: string; name: string; skin?: any }>;
+    agents?: Array<{ id: string; name: string }>;
     selectedAgentId?: string | null;
     onSelectAgent?: (agentId: string | null) => void;
 }
@@ -580,24 +580,7 @@ export function ChatArea({ messages, agentThinking, agentReasoning, onSendMessag
     // Build tool rounds from trace items (pair tool-call with tool-result)
     const buildToolRoundsFromItems = (items: TraceItem[]): TraceItem[] => {
         const result: TraceItem[] = [];
-        const callMap = new Map<string, { args?: unknown; toolName: string; index: number }>();
-        
-        // First pass: collect all tool calls
-        items.forEach((item, index) => {
-            if (item.kind === 'tool') {
-                if (item.step.status === 'called' && item.step.toolCallId) {
-                    callMap.set(item.step.toolCallId, {
-                        args: item.step.args,
-                        toolName: item.step.toolName,
-                        index,
-                    });
-                }
-            }
-        });
-        
-        // Second pass: build rounds
         const processedCalls = new Set<string>();
-        let roundIndex = 0;
         
         items.forEach((item) => {
             if (item.kind === 'reasoning') {
@@ -629,7 +612,6 @@ export function ChatArea({ messages, agentThinking, agentReasoning, onSendMessag
                                 isLatest: false, // Will update later
                             },
                         });
-                        roundIndex++;
                     }
                 }
                 // Skip tool results - they're already paired with calls
@@ -716,7 +698,7 @@ export function ChatArea({ messages, agentThinking, agentReasoning, onSendMessag
                 <div key={`tool-round-${round.toolCallId || index}`}>
                     {/* Tool round header - always visible, single row */}
                     <div className="group flex items-center gap-1.5 px-2 py-1 text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] transition-colors">
-                        <IconWrench className="w-3 h-3 text-current shrink-0" />
+                        <IconSkills className="w-3 h-3 text-current shrink-0" />
                         <button
                             className="inline-flex items-center gap-1.5 text-[10px] text-current transition-colors min-w-0"
                             onClick={() => {

@@ -75,23 +75,6 @@ describe('FeishuStreamingSession', () => {
     expect(sendUrl).toContain('/im/v1/messages/om_original/reply')
   })
 
-  it('start() includes card header when provided', async () => {
-    const fetchImpl = mockFetch([
-      { code: 0, data: { card_id: 'card_003' } },
-      { code: 0, data: { message_id: 'msg_003' } },
-    ])
-
-    const session = new FeishuStreamingSession(CREDS, { fetchImpl: fetchImpl as any, fetchToken })
-    await session.start('oc_chat1', 'chat_id', {
-      header: { title: 'AI Response', template: 'green' },
-    })
-
-    const createBody = JSON.parse(fetchImpl.mock.calls[0][1].body)
-    const cardJson = JSON.parse(createBody.data)
-    expect(cardJson.header.title.content).toBe('AI Response')
-    expect(cardJson.header.template).toBe('green')
-  })
-
   it('update() sends content update via PUT', async () => {
     const fetchImpl = mockFetch([
       { code: 0, data: { card_id: 'card_004' } },

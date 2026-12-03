@@ -111,7 +111,7 @@ describe('HostManagerV2 Integration', () => {
             },
         });
         mockModelRegistry = createMockModelRegistry();
-        hostManager = new HostManagerV2(testTopicId, mockModelRegistry);
+        hostManager = new HostManagerV2(mockModelRegistry);
     });
 
     it('should initialize SessionManager and register message handler', async () => {
@@ -129,7 +129,7 @@ describe('HostManagerV2 Integration', () => {
 
         await hostManager.initAgentDriver(mockDesktopManager);
 
-        await hostManager.sendUserMessage('Hello World');
+        await hostManager.sendUserMessage('Hello World', testTopicId);
 
         expect(sessionManagerMock.sendMessage).toHaveBeenCalledWith(testTopicId, 'Hello World', undefined, undefined);
     });

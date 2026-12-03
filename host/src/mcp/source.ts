@@ -42,13 +42,6 @@ export class McpDrivenSource implements ContextDrivenSource {
         this.triggerUpdate();
     }
 
-    getControlState(): { enabled: boolean; disabledTools: string[] } {
-        return {
-            enabled: this.sourceEnabled,
-            disabledTools: Array.from(this.disabledTools).sort((a, b) => a.localeCompare(b)),
-        };
-    }
-
     private isAvailable(): boolean {
         return this.sourceEnabled && [...this.disabledTools].every(isMcpToolItemKey);
     }

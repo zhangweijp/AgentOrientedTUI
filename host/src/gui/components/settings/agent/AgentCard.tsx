@@ -12,7 +12,7 @@ import type { AgentConfig } from './AgentTab.js';
 
 /* ─── Carousel config ──────────────────────────────────────────────────── */
 
-const STATE_ICONS: { key: keyof AgentConfig['skin']; label: string; Icon: React.FC<{ className?: string }> }[] = [
+const STATE_ICONS: { key: 'idle' | 'working' | 'sleeping' | 'pause'; label: string; Icon: React.FC<{ className?: string }> }[] = [
     { key: 'idle',     label: 'Idle',     Icon: IconAgentIdle },
     { key: 'working',  label: 'Working',  Icon: IconAgentWorking },
     { key: 'sleeping', label: 'Sleeping', Icon: IconAgentSleeping },
@@ -51,13 +51,12 @@ export interface AgentCardProps {
     onEditApps: () => void;
     onEditSkills: () => void;
     onEditMcp: () => void;
-    onEditSkin: () => void;
 }
 
 export const AgentCard: React.FC<AgentCardProps> = ({
     agent, isActive, projectPath,
     onSetActive, onClearActive, onDelete, onEditName,
-    onEditPrompt, onEditModel, onEditApps, onEditSkills, onEditMcp, onEditSkin,
+    onEditPrompt, onEditModel, onEditApps, onEditSkills, onEditMcp,
 }) => {
     /* ── Inline name editing ── */
     const [editing, setEditing] = useState(false);
@@ -104,26 +103,18 @@ export const AgentCard: React.FC<AgentCardProps> = ({
         >
             {/* ── Header: avatar + name + delete ── */}
             <div className="flex items-center gap-2.5 px-3 pt-3 pb-1.5">
-                {/* Avatar 28×28 squircle */}
-                <button
-                    type="button"
-                    onClick={onEditSkin}
+                {/* Built-in animated status avatar */}
+                <div
                     className="relative w-9 h-9 rounded-lg flex-shrink-0 overflow-hidden
-                               bg-[var(--color-bg-highlight)]/50 border border-[var(--mat-border)]
-                               hover:border-[var(--mat-border-highlight)] transition-colors"
-                    title={`Edit skin — ${STATE_ICONS[ci].label}`}
+                               bg-[var(--color-bg-highlight)]/50 border border-[var(--mat-border)]"
+                    title={STATE_ICONS[ci].label}
                 >
-                    {STATE_ICONS.map((s, i) => {
-                        const svg = agent.skin?.[s.key]?.trim();
-                        return (
-                            <div key={s.key} className="absolute inset-0 flex items-center justify-center transition-opacity duration-500" style={{ opacity: i === ci ? 1 : 0 }}>
-                                {svg
-                                    ? <div className="w-5 h-5" dangerouslySetInnerHTML={{ __html: svg }} />
-                                    : <s.Icon className="w-5 h-5 text-[var(--color-text-tertiary)]" />}
-                            </div>
-                        );
-                    })}
-                </button>
+                    {STATE_ICONS.map((s, i) => (
+                        <div key={s.key} className="absolute inset-0 flex items-center justify-center transition-opacity duration-500" style={{ opacity: i === ci ? 1 : 0 }}>
+                            <s.Icon className="w-5 h-5 text-[var(--color-text-tertiary)]" />
+                        </div>
+                    ))}
+                </div>
 
                 {/* Name + active dot + model tag */}
                 <div className="flex-1 min-w-0 flex items-center gap-1">

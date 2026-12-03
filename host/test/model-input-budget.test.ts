@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MockLanguageModelV3, convertArrayToReadableStream } from 'ai/test';
 import { AgentDriverV2, jsonSchema, type ContextDrivenSource, type LLMConfig, type MessageWithTimestamp } from '@aotui/agent-driver-v2';
-import { LLMClient } from '@aotui/agent-driver-v2/dist/core/llm-client.js';
+import { startLoopbackLLMProvider } from './fixtures/loopback-llm-provider.js';
 import { LLMConfigService } from '../src/core/llm-config-service.js';
 import { Config } from '../src/config/config.js';
 import type { ModelRegistry } from '../src/services/model-registry.js';
+import { appRouter } from '../src/trpc/router.js';
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
@@ -20,23 +20,24 @@ function app(name: string) {
     return { source, adopt, release };
 }
 
-function setup(llm: LLMConfig, sources: ContextDrivenSource[]) {
-    const sent: Parameters<MockLanguageModelV3['doStream']>[0][] = [];
-    const model = new MockLanguageModelV3({ doStream: async params => {
-        sent.push(params);
-        return { stream: convertArrayToReadableStream([
-            { type: 'stream-start', warnings: [] },
-            { type: 'text-start', id: 'text' }, { type: 'text-delta', id: 'text', delta: 'ok' }, { type: 'text-end', id: 'text' },
-            { type: 'finish', finishReason: { unified: 'stop', raw: 'stop' },
-                usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
-                    outputTokens: { total: 1, text: 1, reasoning: 0 } } },
-        ]) };
-    } });
-    vi.spyOn(LLMClient.prototype as unknown as { createProvider(): unknown }, 'createProvider').mockReturnValue(model);
+async function setup(llm: LLMConfig, sources: ContextDrivenSource[]) {
+    const sent: Record<string, any>[] = [];
+    const loopback = await startLoopbackLLMProvider((req) => {
+        sent.push(req.body);
+        return { text: 'ok' };
+    });
     const onRunError = vi.fn();
-    const driver = new AgentDriverV2({ llm, sources, onRunError });
-    return { sent, onRunError, async run() { await driver.trigger(); await driver['runInFlight']; },
-        close() { driver.stop(); driver.dispose(); } };
+    const driver = new AgentDriverV2({
+        llm: { ...llm, provider: { ...llm.provider, baseURL: loopback.url } },
+        sources,
+        onRunError,
+    });
+    return {
+        sent,
+        onRunError,
+        async run() { await driver.trigger(); await driver['runInFlight']; },
+        async close() { driver.stop(); driver.dispose(); await loopback.close(); },
+    };
 }
 
 describe('Host model input budget', () => {
@@ -94,21 +95,45 @@ describe('Host model input budget', () => {
     });
 
     it('applies final tool capability filtering and refuses unknown windows without a request', async () => {
-        const source = app('app');
-        const driver = setup({ model: 'manual', provider: { id: 'custom' }, apiKey: 'unused', inputBudget: () => ({
+        const optionalToolSource: ContextDrivenSource = {
+            name: 'optional-tools',
+            onUpdate: () => () => {},
+            getContext: async () => ({
+                messages: [{ role: 'user', content: 'Answer without tools.', timestamp: 1 }],
+                tools: {
+                    'optional-update': {
+                        description: 'Optional tool',
+                        inputSchema: jsonSchema({ type: 'object', properties: {}, additionalProperties: false }),
+                    },
+                },
+            }),
+        };
+        const driver = await setup({ model: 'manual', provider: { id: 'custom' }, apiKey: 'unused', inputBudget: () => ({
             contextWindow: 9000, maxInputTokens: 5000, maxOutputTokens: 1000, capabilities: { toolCall: false },
-        }) }, [source.source]);
+        }) }, [optionalToolSource]);
         try {
             await driver.run();
             expect(driver.sent).toHaveLength(1);
             expect(driver.sent[0]!.tools ?? []).toEqual([]);
-        } finally { driver.close(); }
-        const unknown = setup({ model: 'unknown', provider: { id: 'custom' }, apiKey: 'unused', inputBudget: () => undefined }, [source.source]);
+        } finally { await driver.close(); }
+
+        const source = app('app');
+        const adoptGuarded = await setup({ model: 'manual', provider: { id: 'custom' }, apiKey: 'unused', inputBudget: () => ({
+            contextWindow: 9000, maxInputTokens: 5000, maxOutputTokens: 1000, capabilities: { toolCall: false },
+        }) }, [source.source]);
+        try {
+            await adoptGuarded.run();
+            expect(adoptGuarded.sent).toHaveLength(0);
+            expect(source.adopt).not.toHaveBeenCalled();
+            expect(adoptGuarded.onRunError).toHaveBeenCalledWith(expect.objectContaining({ name: 'ProviderToolSchemaError' }));
+        } finally { await adoptGuarded.close(); }
+
+        const unknown = await setup({ model: 'unknown', provider: { id: 'custom' }, apiKey: 'unused', inputBudget: () => undefined }, [source.source]);
         try {
             await unknown.run();
             expect(unknown.sent).toHaveLength(0);
             expect(unknown.onRunError).toHaveBeenCalledWith(expect.objectContaining({ code: 'MODEL_INPUT_LIMITS_UNAVAILABLE' }));
-        } finally { unknown.close(); }
+        } finally { await unknown.close(); }
     });
 
     it('refuses unmeasurable media nested in retained tool history', async () => {
@@ -120,7 +145,7 @@ describe('Host model input budget', () => {
                     output: { type: 'content', value: [{ type: 'image-data', data: 'AA==', mediaType: 'image/png' }] } }], timestamp: 3 },
             ], tools: {},
         }) };
-        const driver = setup({ model: 'media', provider: { id: 'openai' }, apiKey: 'unused', inputBudget: () => ({
+        const driver = await setup({ model: 'media', provider: { id: 'openai' }, apiKey: 'unused', inputBudget: () => ({
             contextWindow: 30_000, maxOutputTokens: 1_000,
         }) }, [source.source, history]);
         try {
@@ -129,7 +154,7 @@ describe('Host model input budget', () => {
             expect(driver.sent).toHaveLength(0);
             expect(source.adopt).not.toHaveBeenCalled();
             expect(source.release).toHaveBeenCalledOnce();
-        } finally { driver.close(); }
+        } finally { await driver.close(); }
     });
 
     it.each([
@@ -187,6 +212,96 @@ describe('Host model input budget', () => {
         const custom = service.withModelInputBudget({ model: 'actual', provider: { id: 'openai', baseURL: 'https://custom.example/v1/' } });
         expect(await custom.inputBudget?.({ providerId: 'openai', modelId: 'actual' })).toEqual({ contextWindow: 8_000, maxOutputTokens: 500 });
         expect(getModels).toHaveBeenCalledWith({ providerId: 'openai' });
+    });
+
+    it('resolves GUI input capabilities from endpoint-scoped overrides and proxy endpoints without falling back to official catalog restrictions', async () => {
+        vi.stubEnv('OPENAI_BASE_URL', undefined);
+        const registry = {
+            getModels: vi.fn(async () => [
+                { id: 'text-only', limit: { context: 64_000, output: 8_000 }, modalities: { input: ['text'] } },
+                { id: 'vision-pdf', limit: { context: 64_000, output: 8_000 }, modalities: { input: ['text', 'image', 'pdf'] } },
+            ]),
+            getProviderConfig: vi.fn(async () => ({ baseURL: 'https://api.openai.com/v1' })),
+        } as unknown as ModelRegistry;
+        const service = new LLMConfigService(registry);
+        const caller = appRouter.createCaller({ llmConfigService: service } as any);
+
+        // 1. Official catalog restricts text-only when no explicit override exists
+        vi.spyOn(Config, 'getTuiConfig').mockResolvedValue({});
+        vi.spyOn(service, 'getActiveLLMConfigRecord').mockReturnValue({
+            id: 1, name: 'Official OpenAI', model: 'text-only', providerId: 'openai',
+            baseUrl: undefined, apiKey: 'k', temperature: 0.7, isActive: true, createdAt: 1, updatedAt: 1,
+        });
+        vi.spyOn(service, 'getAllConfigs').mockReturnValue([]);
+        expect(await caller.llmConfig.getInputCapabilities({ model: 'openai:text-only' })).toEqual({ image: false, pdf: false });
+        expect(await caller.llmConfig.getInputCapabilities({ model: 'openai:vision-pdf' })).toEqual({ image: true, pdf: true });
+
+        // 2. Explicit default-endpoint override enables image even though official catalog says text-only
+        vi.spyOn(Config, 'getTuiConfig').mockResolvedValue({
+            modelInputLimits: {
+                'openai:text-only': {
+                    contextWindow: 64_000,
+                    maxOutputTokens: 4_096,
+                    capabilities: { input: { image: true, pdf: false } },
+                },
+            },
+        });
+        expect(await caller.llmConfig.getInputCapabilities({ model: 'openai:text-only' })).toEqual({ image: true, pdf: false });
+
+        // 3. Built-in provider ID using a proxy endpoint with explicit multimodal override is not blocked by official catalog
+        vi.spyOn(service, 'getActiveLLMConfigRecord').mockReturnValue({
+            id: 2, name: 'OpenAI Proxy', model: 'text-only', providerId: 'openai',
+            baseUrl: 'https://proxy.example/v1', apiKey: 'k', temperature: 0.7, isActive: true, createdAt: 1, updatedAt: 1,
+        });
+        vi.spyOn(Config, 'getTuiConfig').mockResolvedValue({
+            modelInputLimits: {
+                'openai:text-only@https://proxy.example/v1': {
+                    contextWindow: 128_000,
+                    maxOutputTokens: 4_096,
+                    capabilities: { input: { image: true, pdf: true } },
+                },
+            },
+        });
+        expect(await caller.llmConfig.getInputCapabilities({ model: 'openai:text-only' })).toEqual({ image: true, pdf: true });
+
+        // 4. Built-in provider ID using a proxy endpoint with explicit partial restriction honors that endpoint override
+        vi.spyOn(Config, 'getTuiConfig').mockResolvedValue({
+            modelInputLimits: {
+                'openai:text-only@https://proxy.example/v1': {
+                    contextWindow: 128_000,
+                    maxOutputTokens: 4_096,
+                    capabilities: { input: { image: false, pdf: true } },
+                },
+            },
+        });
+        expect(await caller.llmConfig.getInputCapabilities({ model: 'openai:text-only' })).toEqual({ image: false, pdf: true });
+
+        // 5. Built-in provider ID using a proxy endpoint with NO override is NOT blocked by the official text-only catalog entry
+        vi.spyOn(Config, 'getTuiConfig').mockResolvedValue({});
+        expect(await caller.llmConfig.getInputCapabilities({ model: 'openai:text-only' })).toEqual({ image: true, pdf: true });
+
+        // 6. Active running Session takes precedence over newly saved Topic modelOverride
+        vi.spyOn(service, 'getActiveLLMConfigRecord').mockReturnValue({
+            id: 1, name: 'Official OpenAI', model: 'text-only', providerId: 'openai',
+            baseUrl: undefined, apiKey: 'k', temperature: 0.7, isActive: true, createdAt: 1, updatedAt: 1,
+        });
+        const runningSessionConfig = service.withModelInputBudget({
+            model: 'vision-pdf',
+            provider: { id: 'openai', baseURL: 'https://api.openai.com/v1' },
+            apiKey: 'k',
+        });
+        const sessionAwareCaller = appRouter.createCaller({
+            llmConfigService: service,
+            hostManager: {
+                getSessionManager: () => ({
+                    getSession: (id: string) => id === 'topic-open' ? { llmConfig: runningSessionConfig } : undefined,
+                }),
+            },
+        } as any);
+        expect(await sessionAwareCaller.llmConfig.getInputCapabilities({ topicId: 'topic-open', model: 'openai:text-only' }))
+            .toEqual({ image: true, pdf: true });
+        expect(await sessionAwareCaller.llmConfig.getInputCapabilities({ topicId: 'topic-cold', model: 'openai:text-only' }))
+            .toEqual({ image: false, pdf: false });
     });
 });
 

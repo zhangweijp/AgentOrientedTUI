@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { AgentDriverV2 } from '@aotui/agent-driver-v2';
-import { LLMClient } from '@aotui/agent-driver-v2/dist/core/llm-client.js';
+import { startLoopbackLLMProvider } from './fixtures/loopback-llm-provider.js';
 import { Config } from '../src/config/config.js';
 import type { Mcp } from '../src/config/mcp-schema.js';
 import { MCP } from '../src/mcp/index.js';
@@ -20,21 +20,28 @@ const replacement = buildMcpToolItemKey('replacement', 'search');
 const localServer = (label: string): Mcp => ({ type: 'local', command: [process.execPath, fixture, label], enabled: true });
 
 async function driverToolNames(source: McpDrivenSource): Promise<string[]> {
-    const seen: string[][] = [];
-    const model = vi.spyOn(LLMClient.prototype, 'call').mockImplementation(async (_messages, tools) => {
-        seen.push(Object.keys(tools).sort());
-        return { toolCalls: [], };
+    const loopback = await startLoopbackLLMProvider(() => ({ text: 'ok' }));
+    const promptSource = {
+        name: 'probe-prompt',
+        onUpdate: () => () => {},
+        getContext: async () => ({
+            messages: [{ role: 'user' as const, content: 'Inspect tools.', timestamp: 1 }],
+            tools: {},
+        }),
+    };
+    const driver = new AgentDriverV2({
+        llm: { model: 'local-probe', provider: { id: 'openai', baseURL: loopback.url }, apiKey: 'loopback-only' },
+        sources: [promptSource, source],
     });
-    const driver = new AgentDriverV2({ llm: { model: 'local-probe', provider: { id: 'openai' } }, sources: [source] });
     try {
         await driver.trigger();
         await driver['runInFlight'];
-        expect(seen).toHaveLength(1);
-        return seen[0];
+        expect(loopback.requests).toHaveLength(1);
+        return loopback.requests[0].toolNames;
     } finally {
         driver.stop();
         driver.dispose();
-        model.mockRestore();
+        await loopback.close();
     }
 }
 
@@ -71,7 +78,7 @@ it('validates configuration and exposes exact Agent, Topic and global permission
 
         const agent = {
             id: 'agent', name: 'Agent', prompt: '', modelId: '', enabledMCPs: ['west-archive'],
-            enabledApps: [], enabledSkills: {}, disabledMcpTools: [], skin: {},
+            enabledApps: [], enabledSkills: {}, disabledMcpTools: [],
         };
         const agentControls = createSourceControlsFromAgent(agent, []);
         const agentSource = new McpDrivenSource(new Set(agentControls.mcp.allowedServers));

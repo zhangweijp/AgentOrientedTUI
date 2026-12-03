@@ -501,26 +501,69 @@ describe('IMRuntimeBridge', () => {
       expect(b.mockReplyHandler.onPartialReply).toHaveBeenLastCalledWith('Hello world')
     })
 
-    it('normalizes cumulative text_delta payloads without duplicate concatenation', async () => {
+    it('preserves repeated and prefix-overlapping incremental text deltas, reasoning deltas, and final card output', async () => {
       const b = createStreamingBridge()
       await setupSession(b)
 
+      // 1. Repeated chunks ("a" + "a" -> "aa")
       b.refs.guiHandler!({
         type: 'text_delta',
         topicId: 'agent:bot:feishu:direct:ou_s1',
-        delta: '好，现在看到了',
+        delta: 'a',
       })
-      await new Promise((resolve) => setTimeout(resolve, 0))
-
-      // Simulate upstream sending cumulative snapshot rather than pure delta
       b.refs.guiHandler!({
         type: 'text_delta',
         topicId: 'agent:bot:feishu:direct:ou_s1',
-        delta: '好，现在看到了项目结构',
+        delta: 'a',
       })
       await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(b.mockReplyHandler.onPartialReply).toHaveBeenNthCalledWith(1, 'a')
+      expect(b.mockReplyHandler.onPartialReply).toHaveBeenNthCalledWith(2, 'aa')
 
-      expect(b.mockReplyHandler.onPartialReply).toHaveBeenLastCalledWith('好，现在看到了项目结构')
+      // 2. Prefix-overlapping chunks ("ab" + "abc" -> "ababc")
+      b.refs.guiHandler!({
+        type: 'text_delta',
+        topicId: 'agent:bot:feishu:direct:ou_s1',
+        delta: 'ab',
+      })
+      b.refs.guiHandler!({
+        type: 'text_delta',
+        topicId: 'agent:bot:feishu:direct:ou_s1',
+        delta: 'abc',
+      })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(b.mockReplyHandler.onPartialReply).toHaveBeenNthCalledWith(3, 'aaab')
+      expect(b.mockReplyHandler.onPartialReply).toHaveBeenNthCalledWith(4, 'aaababc')
+
+      // 3. Reasoning text deltas with repeated & prefix-overlapping chunks
+      b.refs.guiHandler!({
+        type: 'reasoning_delta',
+        topicId: 'agent:bot:feishu:direct:ou_s1',
+        delta: 'ab',
+      })
+      b.refs.guiHandler!({
+        type: 'reasoning_delta',
+        topicId: 'agent:bot:feishu:direct:ou_s1',
+        delta: 'ab',
+      })
+      b.refs.guiHandler!({
+        type: 'reasoning_delta',
+        topicId: 'agent:bot:feishu:direct:ou_s1',
+        delta: 'ababx',
+      })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(b.mockReplyHandler.onReasoningDelta).toHaveBeenNthCalledWith(1, 'ab')
+      expect(b.mockReplyHandler.onReasoningDelta).toHaveBeenNthCalledWith(2, 'abab')
+      expect(b.mockReplyHandler.onReasoningDelta).toHaveBeenNthCalledWith(3, 'ababababx')
+
+      // 4. Final card output
+      b.refs.guiHandler!({
+        type: 'assistant',
+        topicId: 'agent:bot:feishu:direct:ou_s1',
+        message: { role: 'assistant', content: 'aaababc' } as any,
+      })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(b.mockReplyHandler.onFinalReply).toHaveBeenCalledExactlyOnceWith('aaababc')
     })
 
     it('calls onFinalReply on assistant event after streaming', async () => {

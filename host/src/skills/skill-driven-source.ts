@@ -44,13 +44,6 @@ export class SkillDrivenSource implements ContextDrivenSource {
         this.triggerUpdate();
     }
 
-    getControlState(): { enabled: boolean; disabledSkills: string[] } {
-        return {
-            enabled: this.sourceEnabled,
-            disabledSkills: Array.from(this.disabledSkills).sort((a, b) => a.localeCompare(b)),
-        };
-    }
-
     async getContext(): Promise<DrivenSourceContext> {
         if (!this.sourceEnabled) return { messages: [], tools: {} };
         const catalog = this.catalog;

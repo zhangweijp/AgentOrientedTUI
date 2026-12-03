@@ -18,6 +18,8 @@ delete process.env.AOTUI_SYSTEM_INSTRUCTION_PATH;
 const db = await import('../src/db/index.js');
 const { Config } = await import('../src/config/config.js');
 const { HostManagerV2 } = await import('../src/core/host-manager-v2.js');
+const { MessageService } = await import('../src/core/message-service.js');
+const { listIMMessages } = await import('../src/im/message-store.js');
 const { PendingAppReceipts } = await import('../src/core/pending-app-receipts.js');
 const provider = await fixtureProvider();
 const runtime = createRuntime({ worker: { timeoutMs: 10000 } });
@@ -29,7 +31,8 @@ const config = mock.method(Config, 'get', async () => ({
     agents: { list: [{ id: 'b2', prompt: 'Use the presented app.', enabledApps: ['b2receipt'], enabledMCPs: [], enabledSkills: [] }] },
     im: { enabled: true }, experimental: { contextCompaction: { enabled: false } },
 }));
-const host = new HostManagerV2(topicId, {} as ConstructorParameters<typeof HostManagerV2>[1]);
+const host = new HostManagerV2({} as ConstructorParameters<typeof HostManagerV2>[0]);
+const messageService = new MessageService();
 const llm: LLMConfig = { model: 'receipt-local', provider: { id: 'receipt-fixture', baseURL: provider.url }, apiKey: 'test-only' };
 mock.method(host.getLLMConfigService(), 'resolveLLMConfig', async () => llm);
 mock.method(host.getLLMConfigService(), 'withModelInputBudget', (settings: LLMConfig) => settings);
@@ -89,7 +92,7 @@ export default createApp({app_name:'b2receipt',initialize(a){
 `);
     await db.initDatabase();
     const now=Date.now();
-    db.createTopic({id:topicId,agentId:'b2',title:'B2 receipt',createdAt:now,updatedAt:now,status:'hot',
+    db.createTopic({id:topicId,agentId:'b2',title:'B2 receipt',createdAt:now,updatedAt:now,
         sourceControls:{apps:{enabled:true,disabledItems:[]},skill:{enabled:false,disabledItems:[]},mcp:{enabled:false,disabledItems:[],allowedServers:[]}}});
     const desktops={
         async createDesktop(id:DesktopID){
@@ -188,7 +191,7 @@ export default createApp({app_name:'b2receipt',initialize(a){
                 allowSave.resolve();await within(closing,'closeToolTurn did not await real save');
                 assert.equal(saved,true);
                 await (driver as unknown as {runInFlight?:Promise<void>}).runInFlight;
-                const messages=sessionId===topicId?host.getMessages(topicId):host.getIMMessages(imId);
+                const messages=sessionId===topicId?messageService.getMessages(topicId):listIMMessages(imId);
                 const message=messages.find(m=>m.role==='tool' && Array.isArray(m.content) && m.content.some(part=>part.type==='tool-result' && part.toolCallId===id));
                 assert.ok(message && 'id' in message && typeof message.id==='string', JSON.stringify(messages));
                 const query={messageId:message.id,toolCallId:id,...(record.subcallId?{subcallId:record.subcallId}:{})};

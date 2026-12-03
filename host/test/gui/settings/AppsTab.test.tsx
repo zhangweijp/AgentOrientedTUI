@@ -109,7 +109,7 @@ describe('AppsTab', () => {
         expect(screen.getByRole('dialog')).toBeInTheDocument();
         expect(screen.getByText('Install From npm')).toBeInTheDocument();
 
-        fireEvent.change(screen.getByPlaceholderText('@agentina/aotui-ide'), {
+        fireEvent.change(screen.getByPlaceholderText('@scope/my-aotui-app'), {
             target: { value: '@agentina/aotui-ide' },
         });
         fireEvent.click(screen.getByRole('button', { name: 'Install' }));

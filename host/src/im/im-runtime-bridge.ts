@@ -17,7 +17,6 @@ type SessionRouteContext = {
   senderId: string
   rootId?: string
   accountId?: string
-  agentId?: string
 }
 
 export interface IMRuntimeBridgeOptions {
@@ -56,34 +55,6 @@ function extractTextContent(message: ModelMessage | undefined): string {
   }
 
   return ''
-}
-
-/**
- * Normalize streaming text payload.
- *
- * Some upstreams emit true delta chunks, while others may emit cumulative
- * partial text. This helper supports both forms to avoid duplicated content.
- */
-function normalizeStreamText(previous: string, incoming: string): string {
-  if (!incoming) {
-    return previous
-  }
-  if (!previous) {
-    return incoming
-  }
-
-  // Incoming is cumulative snapshot (starts with previous): replace with incoming.
-  if (incoming.startsWith(previous)) {
-    return incoming
-  }
-
-  // Exact duplicate chunk: keep as-is.
-  if (incoming === previous) {
-    return previous
-  }
-
-  // Normal incremental delta: append.
-  return previous + incoming
 }
 
 export class IMRuntimeBridge {
@@ -129,7 +100,6 @@ export class IMRuntimeBridge {
         senderId: message.senderId,
         rootId: message.rootId,
         accountId: message.accountId,
-        agentId: message.agentId,
       })
 
       await this.hostManager.sendIMMessage(message)
@@ -275,8 +245,7 @@ export class IMRuntimeBridge {
         return
       }
 
-      const prev = this.accumulatedReasoning.get(event.topicId) ?? ''
-      const accumulated = normalizeStreamText(prev, event.delta)
+      const accumulated = (this.accumulatedReasoning.get(event.topicId) ?? '') + event.delta
       this.accumulatedReasoning.set(event.topicId, accumulated)
 
       let handler = this.replyHandlers.get(event.topicId)
@@ -299,8 +268,7 @@ export class IMRuntimeBridge {
         return
       }
 
-      const prev = this.accumulatedText.get(event.topicId) ?? ''
-      const accumulated = normalizeStreamText(prev, event.delta)
+      const accumulated = (this.accumulatedText.get(event.topicId) ?? '') + event.delta
       this.accumulatedText.set(event.topicId, accumulated)
 
       // Get or create reply handler for this session

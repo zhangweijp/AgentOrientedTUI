@@ -41,10 +41,9 @@ function assembly(topicId: string, instanceId: string) {
     const core = createSnapshotCore(identity);
     const projection = new SemanticProjectionCoordinator({ identity: () => identity });
     const registry = createViewOwnedTools(appId, instanceId);
-    const owner = {};
     const inputSchema = { type: 'object', properties: {}, additionalProperties: false };
     let entries = 0;
-    registry.defineViewTypes([{ name: 'Workspace', multiplicity: 'multiple', contextual: false, tools: [{
+    registry.defineViewTypes([{ name: 'Workspace', multiplicity: 'multiple', idPrefix: 'work', contextual: false, tools: [{
         name: 'inspect', description: 'Inspect current work.', inputSchema, execute: () => {
             entries++;
             return { success: true, data: { completed: true } };
@@ -81,16 +80,15 @@ function assembly(topicId: string, instanceId: string) {
     };
     const getRunningApp = () => ({ status: 'ready' as const, app });
     const turns = createTurnCoordinator<typeof app>(source => source === app ? authority : undefined);
-    const desktop = { id: desktopId, beginTurn: turns.beginTurn, getRunningApp,
+    const desktop = { id: desktopId, beginTurn: turns.beginTurn, getTurnScope: () => 'scope_' + instanceId, getRunningApp,
         output: { subscribe: (fn: (signal: UpdateSignal) => void) => { listeners.add(fn); },
             unsubscribe: (fn: (signal: UpdateSignal) => void) => { listeners.delete(fn); } },
         listApps: () => [{ installationId: 'preview', ...identity, name: 'preview_app', status: 'running' as const }],
         beginClose: () => ({ completion: Promise.resolve({ ok: true }) }),
-        getSystemLogs: () => [],
     };
     function publish(body: string, notify = true) {
         businessValue = body;
-        const committed = commitAppFrame(projection, registry, () => ({ views: [{ owner, type: 'Workspace', idPrefix: 'work',
+        const committed = commitAppFrame(projection, registry, () => ({ views: [{ type: 'Workspace', key: 'work',
             name: 'Current work', body, refs: [],
         }] }));
         expect(committed.ok).toBe(true);
@@ -124,7 +122,7 @@ function fixture() {
         getSession: SessionManagerV3.prototype.getSession.bind({ sessions, logger: { debug() {} } }),
         shutdownSession: async (id: string) => { const session = sessions.get(id); if (session) session.state = 'destroyed'; sessions.delete(id); } };
     const kernel = { getDesktop: (id: string) => sessions.get(id)?.desktop };
-    const host = new HostManagerV2('unused', {} as any);
+    const host = new HostManagerV2({} as any);
     Object.assign(host, { sessionManager: manager, kernel });
     const caller = appRouter.createCaller({ hostManager: host } as any);
     const bridge = ChatBridge.getInstance();
@@ -135,10 +133,11 @@ function fixture() {
     const client = { db: {
         getMessages: { query: async () => [] },
         deleteTopic: { mutate: (input: { id: string }) => caller.db.deleteTopic(input) },
+    }, chat: {
+        resume: { mutate: vi.fn().mockResolvedValue(undefined) },
     }, session: {
         create: { mutate: (value: { id: string }) => caller.session.create(value) },
         preview: { query: (value: { id: string }) => caller.session.preview(value) },
-        shutdown: { mutate: (value: { id: string }) => caller.session.shutdown(value) },
         events: { subscribe: (input: { id: string }, observer: any) => {
             observers.push(observer);
             let inner: { unsubscribe(): void } | undefined, cancelled = false;
@@ -159,7 +158,7 @@ function LivePreview({ bridge, topicId }: { bridge: ChatBridge; topicId: string 
     useEffect(() => bridge.subscribe(() => setPreview(bridge.getDesktopPreview(topicId))), [bridge, topicId]);
     return <TuiDesktopViewer preview={preview} />;
 }
-afterEach(() => { cleanup(); vi.restoreAllMocks(); (ChatBridge as any).instance = null; });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.mocked(deleteStoredTopic).mockClear(); (ChatBridge as any).instance = null; });
 
 describe('current Host preview subscription', () => {
     it('pulls only while preview is open and coalesces a burst into the final page', async () => {
@@ -167,7 +166,7 @@ describe('current Host preview subscription', () => {
         const f = fixture();
         try {
             const query = vi.spyOn(f.client.session.preview, 'query');
-            await f.bridge.activateDesktop('log');
+            await f.bridge.resumeAgent('log');
             await f.subscribed.promise;
             const app = f.sessions.get('log').app;
             app.publish('Chat-only update');
@@ -295,8 +294,8 @@ describe('current Host preview subscription', () => {
             };
             const oldSession = f.sessions.get('one');
             const pending = f.bridge.requestDesktopPreview('one'); await entered.promise;
-            await f.bridge.shutdownDesktop('one');
-            expect(f.bridge.getDesktopPreview('one')).toBeUndefined();
+            f.bridge.stopDesktopPreview('one');
+            await f.manager.shutdownSession('one');
             await f.bridge.requestDesktopPreview('one');
             expect(f.sessions.get('one')).not.toBe(oldSession);
             await vi.waitFor(() => expect(previewBody(f.bridge.getDesktopPreview('one'))).toContain('Initial one'));
@@ -342,7 +341,8 @@ describe('current Host preview subscription', () => {
             f.client.session.create.mutate = async value => { const result = await create(value); created.resolve(); await reply.promise; return result; };
             const query = vi.spyOn(f.client.session.preview, 'query');
             const pending = f.bridge.requestDesktopPreview('starting'); await created.promise;
-            await f.bridge.shutdownDesktop('starting'); reply.resolve(); await pending;
+            await f.bridge.deleteTopic('starting');
+            await f.manager.shutdownSession('starting'); reply.resolve(); await pending;
             expect(query).not.toHaveBeenCalled(); expect(f.sessions.has('starting')).toBe(false);
             expect(f.ensure).toHaveBeenCalledTimes(1);
             expect(f.host['events'].listenerCount('gui-update')).toBe(0);
@@ -373,7 +373,7 @@ describe('current Host preview subscription', () => {
             await refresh;
             expect(f.bridge.getDesktopPreview(topicId)).toBeUndefined();
             expect(f.sessions.has(topicId)).toBe(true);
-            await f.bridge.shutdownDesktop(topicId);
+            await f.manager.shutdownSession(topicId);
             expect(f.sessions.has(topicId)).toBe(false);
         } finally { stop(); await f.dispose(); }
     });
@@ -465,7 +465,7 @@ it('owner: delivers chat after a Session recycled by the backend is recreated', 
         await f.bridge.requestDesktopPreview('evicted'); await f.subscribed.promise;
         const previous = f.sessions.get('evicted');
         await f.manager.shutdownSession('evicted');
-        await f.bridge.activateDesktop('evicted');
+        await f.bridge.resumeAgent('evicted');
         expect(f.sessions.get('evicted')).not.toBe(previous);
         (f.host as any).emitGuiUpdate({ topicId: 'evicted', type: 'assistant',
             message: { role: 'assistant', content: 'Reply after backend recycling' } });
@@ -513,7 +513,7 @@ it('restores the current preview after real Session teardown without accepting t
         try { await backend.destroySession('recycled'); }
         finally { backend.stopCleanupTask(); }
         expect(previous.state).toBe('destroyed'); expect(previous.agentDriver.closeToolTurn).toHaveBeenCalledOnce();
-        await f.bridge.activateDesktop('recycled');
+        await f.bridge.resumeAgent('recycled');
         const current = f.sessions.get('recycled'); expect(current).not.toBe(previous);
         // The old Desktop listener is gone; the pending preview owns only rendered data.
         expect(app.listeners.size).toBe(0); expect(app.observe).not.toHaveBeenCalled();
@@ -563,7 +563,7 @@ it('retries a failed stream on activation and ignores that old streams late data
         expect(events.some(event => event.type === 'snapshot_error' && String(event.data).includes('Desktop closing'))).toBe(true);
         expect(f.host['events'].listenerCount('gui-update')).toBe(0);
         const failed = f.observers[0];
-        await f.bridge.activateDesktop('retry');
+        await f.bridge.resumeAgent('retry');
         await vi.waitFor(() => expect(f.host['events'].listenerCount('gui-update')).toBe(1));
         session.app.publish('Recovered preview');
         await vi.waitFor(() => expect(previewBody(f.bridge.getDesktopPreview('retry'))).toContain('Recovered preview'));
@@ -593,7 +593,7 @@ it('invalidates the held old result even if the replacement Desktop refuses its 
             const session = { topicId: id, desktop: app.desktop, state: 'paused', app };
             f.sessions.set(id, session); return session;
         });
-        await f.bridge.activateDesktop('rebind_closing'); barrier.resume.resolve();
+        await f.bridge.resumeAgent('rebind_closing'); barrier.resume.resolve();
         await vi.waitFor(() => expect(previewBody(f.bridge.getDesktopPreview('rebind_closing'))).toContain('Current closing snapshot'));
         expect(seen.some(value => value.includes('Held old result must not appear'))).toBe(false);
         expect(previous.app.observe).not.toHaveBeenCalled();

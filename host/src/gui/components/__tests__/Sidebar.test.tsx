@@ -17,42 +17,37 @@ describe('Sidebar Component', () => {
     const now = Date.now();
 
     const mockTopics: Topic[] = [
-        { id: 'current', title: 'Current Topic', createdAt: now - 1000, updatedAt: now, status: 'hot' },
-        { id: 'active-1', title: 'Active 1', createdAt: now - 5_000, updatedAt: now - 5_000, status: 'warm' },
-        { id: 'active-2', title: 'Active 2', createdAt: now - 6_000, updatedAt: now - 6_000, status: 'warm' },
-        { id: 'recent-1', title: 'Recent 1', createdAt: now - 1 * 24 * 60 * 60 * 1000, updatedAt: now - 1 * 24 * 60 * 60 * 1000, status: 'warm' },
-        { id: 'recent-2', title: 'Recent 2', createdAt: now - 2 * 24 * 60 * 60 * 1000, updatedAt: now - 2 * 24 * 60 * 60 * 1000, status: 'warm' },
-        { id: 'recent-3', title: 'Recent 3', createdAt: now - 2.5 * 24 * 60 * 60 * 1000, updatedAt: now - 2.5 * 24 * 60 * 60 * 1000, status: 'warm' },
-        { id: 'recent-4', title: 'Recent 4', createdAt: now - 2.7 * 24 * 60 * 60 * 1000, updatedAt: now - 2.7 * 24 * 60 * 60 * 1000, status: 'warm' },
-        { id: 'recent-5', title: 'Recent 5', createdAt: now - 2.8 * 24 * 60 * 60 * 1000, updatedAt: now - 2.8 * 24 * 60 * 60 * 1000, status: 'warm' },
-        { id: 'recent-6', title: 'Recent 6', createdAt: now - 2.9 * 24 * 60 * 60 * 1000, updatedAt: now - 2.9 * 24 * 60 * 60 * 1000, status: 'warm' },
-        { id: 'history-1', title: 'History 1', createdAt: now - 8 * 24 * 60 * 60 * 1000, updatedAt: now - 8 * 24 * 60 * 60 * 1000, status: 'cold' },
-        { id: 'history-2', title: 'History 2', createdAt: now - 9 * 24 * 60 * 60 * 1000, updatedAt: now - 9 * 24 * 60 * 60 * 1000, status: 'cold' },
-        { id: 'history-3', title: 'History 3', createdAt: now - 10 * 24 * 60 * 60 * 1000, updatedAt: now - 10 * 24 * 60 * 60 * 1000, status: 'cold' },
-        { id: 'history-4', title: 'History 4', createdAt: now - 11 * 24 * 60 * 60 * 1000, updatedAt: now - 11 * 24 * 60 * 60 * 1000, status: 'cold' },
-        { id: 'history-5', title: 'History 5', createdAt: now - 12 * 24 * 60 * 60 * 1000, updatedAt: now - 12 * 24 * 60 * 60 * 1000, status: 'cold' },
-        { id: 'history-6', title: 'History 6', createdAt: now - 13 * 24 * 60 * 60 * 1000, updatedAt: now - 13 * 24 * 60 * 60 * 1000, status: 'cold' },
+        { id: 'current', title: 'Current Topic', createdAt: now - 1000, updatedAt: now },
+        { id: 'recent-1', title: 'Recent 1', createdAt: now - 1 * 24 * 60 * 60 * 1000, updatedAt: now - 1 * 24 * 60 * 60 * 1000 },
+        { id: 'recent-2', title: 'Recent 2', createdAt: now - 2 * 24 * 60 * 60 * 1000, updatedAt: now - 2 * 24 * 60 * 60 * 1000 },
+        { id: 'recent-3', title: 'Recent 3', createdAt: now - 2.5 * 24 * 60 * 60 * 1000, updatedAt: now - 2.5 * 24 * 60 * 60 * 1000 },
+        { id: 'recent-4', title: 'Recent 4', createdAt: now - 2.7 * 24 * 60 * 60 * 1000, updatedAt: now - 2.7 * 24 * 60 * 60 * 1000 },
+        { id: 'recent-5', title: 'Recent 5', createdAt: now - 2.8 * 24 * 60 * 60 * 1000, updatedAt: now - 2.8 * 24 * 60 * 60 * 1000 },
+        { id: 'recent-6', title: 'Recent 6', createdAt: now - 2.9 * 24 * 60 * 60 * 1000, updatedAt: now - 2.9 * 24 * 60 * 60 * 1000 },
+        { id: 'history-1', title: 'History 1', createdAt: now - 8 * 24 * 60 * 60 * 1000, updatedAt: now - 8 * 24 * 60 * 60 * 1000 },
+        { id: 'history-2', title: 'History 2', createdAt: now - 9 * 24 * 60 * 60 * 1000, updatedAt: now - 9 * 24 * 60 * 60 * 1000 },
+        { id: 'history-3', title: 'History 3', createdAt: now - 10 * 24 * 60 * 60 * 1000, updatedAt: now - 10 * 24 * 60 * 60 * 1000 },
+        { id: 'history-4', title: 'History 4', createdAt: now - 11 * 24 * 60 * 60 * 1000, updatedAt: now - 11 * 24 * 60 * 60 * 1000 },
+        { id: 'history-5', title: 'History 5', createdAt: now - 12 * 24 * 60 * 60 * 1000, updatedAt: now - 12 * 24 * 60 * 60 * 1000 },
+        { id: 'history-6', title: 'History 6', createdAt: now - 13 * 24 * 60 * 60 * 1000, updatedAt: now - 13 * 24 * 60 * 60 * 1000 },
     ];
 
     const defaultProps = {
         sidebarOpen: true,
         topics: mockTopics,
         activeTopicId: 'current',
-        activeTopicIds: ['active-1', 'active-2'],
         theme: 'dark' as const,
         onNewChat: vi.fn(),
         onSelectTopic: vi.fn(),
         toggleTheme: vi.fn(),
         onSwitchProject: vi.fn(),
-        getTopicState: vi.fn(() => 'IDLE'),
-        getTopicPaused: vi.fn(() => false)
     };
 
     it('renders correctly when open', () => {
         render(<Sidebar {...defaultProps} />);
         expect(screen.getByText('Sessions')).toBeInTheDocument();
         expect(screen.getAllByText('Current').length).toBeGreaterThan(0);
-        expect(screen.getByText('Active')).toBeInTheDocument();
+        expect(screen.queryByText('Active')).not.toBeInTheDocument();
         expect(screen.getByText('Recent')).toBeInTheDocument();
         expect(screen.getByText('Other')).toBeInTheDocument();
         expect(screen.getByText('Current Topic')).toBeInTheDocument();
@@ -102,11 +97,11 @@ describe('Sidebar Component', () => {
     it('groups inactive sessions on either side of the three-day threshold', () => {
         const day = 24 * 60 * 60 * 1000;
         const topics: Topic[] = [
-            { id: 'current', title: 'Current Topic', createdAt: now, updatedAt: now, status: 'hot' },
-            { id: 'recent', title: 'Just recent', createdAt: now - 4 * day, updatedAt: now - 3 * day + 60_000, status: 'warm' },
-            { id: 'other', title: 'Just older', createdAt: now - 3 * day - 60_000, status: 'cold' },
+            { id: 'current', title: 'Current Topic', createdAt: now, updatedAt: now },
+            { id: 'recent', title: 'Just recent', createdAt: now - 4 * day, updatedAt: now - 3 * day + 60_000 },
+            { id: 'other', title: 'Just older', createdAt: now - 3 * day - 60_000, updatedAt: now - 3 * day - 60_000 },
         ];
-        render(<Sidebar {...defaultProps} topics={topics} activeTopicIds={[]} />);
+        render(<Sidebar {...defaultProps} topics={topics} />);
 
         expect(within(screen.getByTestId('recent-list')).getByText('Just recent')).toBeInTheDocument();
         expect(within(screen.getByTestId('other-list')).getByText('Just older')).toBeInTheDocument();

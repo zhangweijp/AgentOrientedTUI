@@ -73,7 +73,7 @@ describe('HostManager V2 Integration', () => {
         mockModelRegistry = createMockModelRegistry();
 
         // Create HostManager
-        hostManager = new HostManagerV2(testTopicId, mockModelRegistry);
+        hostManager = new HostManagerV2(mockModelRegistry);
     });
 
     describe('Message Flow Closure', () => {
@@ -83,7 +83,7 @@ describe('HostManager V2 Integration', () => {
 
             await hostManager.initAgentDriver(mockDesktopManager);
 
-            await hostManager.sendUserMessage('Search for AI news');
+            await hostManager.sendUserMessage('Search for AI news', testTopicId);
 
             expect(sessionManagerMock.sendMessage).toHaveBeenCalledWith(testTopicId, 'Search for AI news', undefined, undefined);
         });
@@ -134,8 +134,8 @@ describe('HostManager V2 Integration', () => {
         });
     });
 
-    describe('Topic Switching', () => {
-        it('should route messages to current topic', async () => {
+    describe('Multi-Topic Routing', () => {
+        it('should route messages to explicit topic ids', async () => {
             const mockKernel = {} as any;
             const mockDesktopManager = {} as any;
 
@@ -144,11 +144,8 @@ describe('HostManager V2 Integration', () => {
             const topic1 = 'topic_1';
             const topic2 = 'topic_2';
 
-            await hostManager.switchTopic(topic1);
-            await hostManager.sendUserMessage('Message in topic 1');
-
-            await hostManager.switchTopic(topic2);
-            await hostManager.sendUserMessage('Message in topic 2');
+            await hostManager.sendUserMessage('Message in topic 1', topic1);
+            await hostManager.sendUserMessage('Message in topic 2', topic2);
 
             expect(sessionManagerMock.sendMessage).toHaveBeenNthCalledWith(1, topic1, 'Message in topic 1', undefined, undefined);
             expect(sessionManagerMock.sendMessage).toHaveBeenNthCalledWith(2, topic2, 'Message in topic 2', undefined, undefined);

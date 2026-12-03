@@ -5,6 +5,12 @@
  */
 
 import type { ModelsDevModel } from '../../../services/index.js';
+import type {
+    CustomProviderProtocol,
+    CustomProviderRecord,
+    NewCustomProviderInput,
+    CustomProviderUpdates,
+} from '../../../types/custom-provider.js';
 
 export type SettingsTabKey = 'model' | 'agent' | 'prompt' | 'theme' | 'apps' | 'mcp' | 'skills' | 'im';
 
@@ -311,32 +317,9 @@ export interface ProviderSearchBarProps {
 // Custom Provider Types (V3)
 // ============================================================================
 
-export type CustomProviderProtocol = 'openai' | 'anthropic';
-
-/**
- * A user-defined custom LLM provider.
- * Stored in ~/.aotui/config/custom-providers.json
- */
-export interface CustomProviderRecord {
-    id: string;           // "custom:<normalized-name>"
-    name: string;
-    baseUrl: string;
-    protocol: CustomProviderProtocol;
-    apiKey?: string;
-    createdAt: number;
-    updatedAt: number;
-}
-
-export interface NewCustomProviderInput {
-    name: string;
-    baseUrl: string;
-    protocol: CustomProviderProtocol;
-    apiKey?: string;
-}
-
-export interface CustomProviderUpdates {
-    name?: string;
-    baseUrl?: string;
-    protocol?: CustomProviderProtocol;
-    apiKey?: string;
-}
+export type {
+    CustomProviderProtocol,
+    CustomProviderRecord,
+    NewCustomProviderInput,
+    CustomProviderUpdates,
+};

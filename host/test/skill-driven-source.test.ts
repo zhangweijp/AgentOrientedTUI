@@ -52,7 +52,6 @@ describe('SkillDrivenSource atomic context', () => {
     });
     expect(update).toHaveBeenCalledTimes(1);
     expect((await source.getContext()).tools.skill.description).toBe('Load a specialized skill. No skills are currently available.');
-    expect(source.getControlState()).toEqual({ enabled: true, disabledSkills: ['alpha'] });
     source.setSkillEnabled('alpha', true);
     expect((await source.getContext()).tools.skill.description).toContain('alpha');
   });

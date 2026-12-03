@@ -15,7 +15,6 @@ function createMockBridge() {
                 title: 'Legacy Topic',
                 createdAt: Date.now(),
                 updatedAt: Date.now(),
-                status: 'hot',
                 projectId: 'p1',
             }],
         ]),
@@ -24,6 +23,11 @@ function createMockBridge() {
     const trpc = {
         prompts: { getTemplates: { query: vi.fn().mockResolvedValue([]) } },
         modelRegistry: { getModels: { query: vi.fn().mockResolvedValue([]) } },
+        llmConfig: {
+            getInputCapabilities: {
+                query: vi.fn().mockResolvedValue({ image: true, pdf: true }),
+            },
+        },
         sourceControl: {
             getDraft: {
                 query: vi.fn().mockResolvedValue({
@@ -73,8 +77,6 @@ function createMockBridge() {
         getDesktopPreview: vi.fn().mockReturnValue(undefined),
         getAgentThinking: vi.fn().mockReturnValue(''),
         getAgentReasoning: vi.fn().mockReturnValue(''),
-        getAgentState: vi.fn().mockReturnValue('IDLE'),
-        isAgentPaused: vi.fn().mockReturnValue(false),
         getDisplayAgentState: vi.fn().mockReturnValue('sleeping'),
         requestDesktopPreview: vi.fn().mockResolvedValue(undefined),
         pauseAgent: vi.fn(),
@@ -95,7 +97,6 @@ function createMockBridge() {
                     enabledSkills: {},
                     enabledMCPs: [],
                     disabledMcpTools: [],
-                    skin: {},
                 },
                 {
                     id: 'agent_2',
@@ -106,7 +107,6 @@ function createMockBridge() {
                     enabledSkills: {},
                     enabledMCPs: [],
                     disabledMcpTools: [],
-                    skin: {},
                 },
             ],
             activeAgentId: 'agent_1',
@@ -117,7 +117,6 @@ function createMockBridge() {
                 title,
                 createdAt: Date.now(),
                 updatedAt: Date.now(),
-                status: 'hot',
                 projectId,
                 agentId: options?.agentId,
             };
@@ -152,13 +151,28 @@ vi.mock('../../src/gui/components/Sidebar.js', () => ({
 }));
 
 vi.mock('../../src/gui/components/ChatArea.js', () => ({
-    ChatArea: ({ agents = [], selectedAgentId = null, onSelectAgent, onSendMessage, topicCapabilities }: any) => {
+    ChatArea: ({
+        agents = [],
+        selectedAgentId = null,
+        selectedModel = null,
+        selectedModelSupportsImage = true,
+        selectedModelSupportsPdf = true,
+        onSelectModel,
+        onSelectAgent,
+        onSendMessage,
+        topicCapabilities,
+    }: any) => {
         const currentName = agents.find((a: any) => a.id === selectedAgentId)?.name || 'No Agent';
         return (
             <div>
                 <div data-testid="agent-pill">{currentName}</div>
+                <div data-testid="selected-model">{selectedModel ?? ''}</div>
+                <div data-testid="model-caps">{JSON.stringify({ image: selectedModelSupportsImage, pdf: selectedModelSupportsPdf })}</div>
                 <div data-testid="app-capabilities">{JSON.stringify(topicCapabilities?.apps)}</div>
                 <button data-testid="select-agent-2" onClick={() => onSelectAgent?.('agent_2')}>Select Agent Two</button>
+                <button data-testid="select-model-text" onClick={() => onSelectModel?.('openai:text-only')}>Select Text Model</button>
+                <button data-testid="select-model-vision" onClick={() => onSelectModel?.('openai:vision-only')}>Select Vision Model</button>
+                <button data-testid="select-model-unknown" onClick={() => onSelectModel?.('custom:local-proxy:my-model')}>Select Custom Model</button>
                 <button data-testid="send-message" onClick={() => onSendMessage?.('hello')}>Send</button>
             </div>
         );
@@ -281,5 +295,74 @@ describe('App agent flow around New Session', () => {
         expect(screen.queryByRole('button', { name: 'Confirm deletion' })).toBeNull();
     });
 
+    it('wires effective model image/pdf capabilities from Host llmConfig.getInputCapabilities across model, topic, and out-of-order responses', async () => {
+        const capabilitiesByModel: Record<string, { image: boolean; pdf: boolean }> = {
+            'openai:gpt-4.1': { image: true, pdf: true },
+            'openai:gpt-4.1-mini': { image: false, pdf: false },
+            'openai:text-only': { image: false, pdf: false },
+            'openai:vision-only': { image: true, pdf: false },
+            'custom:local-proxy:my-model': { image: true, pdf: true },
+        };
+        let releaseStaleTextOnly: ((value: { image: boolean; pdf: boolean }) => void) | undefined;
+        let holdNextTextOnly = false;
+        const getInputCapabilities = mockRef.bridge.getTrpcClient().llmConfig.getInputCapabilities.query;
+        getInputCapabilities.mockImplementation(async (input?: { topicId?: string; model?: string }) => {
+            if (holdNextTextOnly && input?.model === 'openai:text-only') {
+                holdNextTextOnly = false;
+                return new Promise<{ image: boolean; pdf: boolean }>((resolve) => {
+                    releaseStaleTextOnly = resolve;
+                });
+            }
+            return (input?.model && capabilitiesByModel[input.model]) ?? { image: true, pdf: true };
+        });
 
+        render(<App />);
+        fireEvent.click(await screen.findByTestId('select-project'));
+
+        // Default Agent One selects openai:gpt-4.1 (image + pdf)
+        await waitFor(() => expect(screen.getByTestId('selected-model')).toHaveTextContent('openai:gpt-4.1'));
+        await waitFor(() => expect(getInputCapabilities).toHaveBeenCalledWith({ topicId: undefined, model: 'openai:gpt-4.1' }));
+        await waitFor(() => expect(JSON.parse(screen.getByTestId('model-caps').textContent!)).toEqual({ image: true, pdf: true }));
+
+        // Switching to text-only model blocks both image and pdf
+        fireEvent.click(screen.getByTestId('select-model-text'));
+        await waitFor(() => expect(getInputCapabilities).toHaveBeenCalledWith({ topicId: undefined, model: 'openai:text-only' }));
+        await waitFor(() => expect(JSON.parse(screen.getByTestId('model-caps').textContent!)).toEqual({ image: false, pdf: false }));
+
+        // Switching to vision-only model allows image and blocks pdf
+        fireEvent.click(screen.getByTestId('select-model-vision'));
+        await waitFor(() => expect(getInputCapabilities).toHaveBeenCalledWith({ topicId: undefined, model: 'openai:vision-only' }));
+        await waitFor(() => expect(JSON.parse(screen.getByTestId('model-caps').textContent!)).toEqual({ image: true, pdf: false }));
+
+        // Out-of-order response guard: slow text-only response arriving after switching to multimodal must not overwrite current model
+        holdNextTextOnly = true;
+        fireEvent.click(screen.getByTestId('select-model-text'));
+        await waitFor(() => expect(releaseStaleTextOnly).toBeDefined());
+        fireEvent.click(screen.getByTestId('select-model-unknown'));
+        await waitFor(() => expect(getInputCapabilities).toHaveBeenCalledWith({ topicId: undefined, model: 'custom:local-proxy:my-model' }));
+        await waitFor(() => expect(JSON.parse(screen.getByTestId('model-caps').textContent!)).toEqual({ image: true, pdf: true }));
+        act(() => { releaseStaleTextOnly?.({ image: false, pdf: false }); });
+        await Promise.resolve();
+        expect(JSON.parse(screen.getByTestId('model-caps').textContent!)).toEqual({ image: true, pdf: true });
+
+        // Opening an existing Topic passes its topicId so Host resolves capabilities from any running Session
+        let sessionRunning = true;
+        mockRef.bridge.getDisplayAgentState.mockImplementation(() => (sessionRunning ? 'idle' : 'sleeping'));
+        getInputCapabilities.mockImplementation(async (input?: { topicId?: string; model?: string }) => {
+            if (input?.topicId === 'topic_legacy' && sessionRunning) {
+                return { image: false, pdf: false };
+            }
+            return { image: true, pdf: true };
+        });
+
+        fireEvent.click(screen.getByTestId('open-legacy-topic'));
+        await waitFor(() => expect(getInputCapabilities).toHaveBeenCalledWith(expect.objectContaining({ topicId: 'topic_legacy' })));
+        await waitFor(() => expect(JSON.parse(screen.getByTestId('model-caps').textContent!)).toEqual({ image: false, pdf: false }));
+
+        // When the running Session is closed/reaped and ChatBridge emits SLEEPING, App refreshes capabilities from the pending model
+        const listener = mockRef.bridge.subscribe.mock.calls.at(-1)[0];
+        sessionRunning = false;
+        act(() => listener({ type: 'agent_state', topicId: 'topic_legacy', data: 'SLEEPING' }));
+        await waitFor(() => expect(JSON.parse(screen.getByTestId('model-caps').textContent!)).toEqual({ image: true, pdf: true }));
+    });
 });

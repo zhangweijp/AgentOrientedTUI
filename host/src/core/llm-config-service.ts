@@ -116,6 +116,31 @@ export class LLMConfigService {
         } };
     }
 
+    /** Resolve effective image/PDF input capabilities from an already-resolved LLMConfig. */
+    async resolveInputCapabilitiesForConfig(config: LLMConfig): Promise<{ image: boolean; pdf: boolean }> {
+        const budgeted = this.withModelInputBudget(config);
+        const budget = await budgeted.inputBudget?.({
+            providerId: budgeted.provider.id,
+            modelId: budgeted.model,
+        });
+        const capabilities = budget?.capabilities ?? budgeted.modelCapabilities;
+        return {
+            image: capabilities?.input?.image !== false,
+            pdf: capabilities?.input?.pdf !== false,
+        };
+    }
+
+    /** Resolve effective image/PDF input capabilities using the same endpoint and override contract as Driver. */
+    async resolveInputCapabilities(selection?: string): Promise<{ image: boolean; pdf: boolean }> {
+        let config: LLMConfig;
+        try {
+            config = await this.resolveLLMConfig(selection);
+        } catch {
+            return { image: true, pdf: true };
+        }
+        return this.resolveInputCapabilitiesForConfig(config);
+    }
+
     /**
      * 获取当前激活的配置记录
      */

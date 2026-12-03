@@ -10,7 +10,7 @@
  */
 
 import type { CloseHandle, IDesktop } from '@aotui/runtime';
-import type { AgentDriverV2, LanguageModelUsage } from '@aotui/agent-driver-v2';
+import type { AgentDriverV2, LanguageModelUsage, LLMConfig } from '@aotui/agent-driver-v2';
 import type { SystemPromptDrivenSource } from '../adapters/system-prompt-source.js';
 import type { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import type { HostDrivenSourceV2 } from '../adapters/host-driven-source.js';
@@ -51,6 +51,9 @@ export interface Session {
 
     /** AgentDriver 实例 */
     agentDriver: AgentDriverV2;
+
+    /** Session 启动时锁定的有效 LLM 配置 */
+    llmConfig: LLMConfig;
 
     /** DrivenSources */
     sources: {

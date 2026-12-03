@@ -51,7 +51,7 @@ export function createMessage(db: Database, topicId: string, message: Message): 
  * 获取话题的所有消息
  */
 export function getMessages(db: Database, topicId: string): Message[] {
-    const stmt = db.prepare('SELECT * FROM messages_v2 WHERE topic_id = ? ORDER BY timestamp ASC');
+    const stmt = db.prepare('SELECT * FROM messages_v2 WHERE topic_id = ? ORDER BY timestamp ASC, rowid ASC');
     try {
         stmt.bind([topicId]);
         const messages: Message[] = [];

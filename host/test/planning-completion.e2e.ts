@@ -26,7 +26,7 @@ const runtime = createRuntime(), provider = await fixtureProvider();
 const catalog = new AppCatalog({ configPath: join(state, 'apps.json') });
 const manager = new DesktopManager({ kernel: runtime, appCatalog: catalog });
 mock.method(Config, 'get', async () => ({ agents: { list: [{ id: topic, prompt: 'Use Planning.', enabledApps: [installation] }] } }));
-const host = new HostManagerV2(topic, {} as ConstructorParameters<typeof HostManagerV2>[1]);
+const host = new HostManagerV2({} as ConstructorParameters<typeof HostManagerV2>[0]);
 mock.method(host.getLLMConfigService(), 'resolveLLMConfig', async () => ({ ...llmConfig(provider.url),
     model: 'deepseek-chat', provider: { id: 'deepseek', baseURL: provider.url } }));
 
@@ -100,7 +100,7 @@ try {
     await manager.initialize({ appEntries: [{ name: installation, source: 'local:' + app, enabled: true, autoStart: true }] });
     await host.initAgentDriver(manager);
     const now = Date.now();
-    chat.createTopic({ id: topic, agentId: topic, title: topic, createdAt: now, updatedAt: now, status: 'hot' });
+    chat.createTopic({ id: topic, agentId: topic, title: topic, createdAt: now, updatedAt: now });
     await host.ensureSessionForTopic(topic);
     const session = host.getSessionManager()!.getSession(topic)!;
     assert.equal(session.desktop.listApps().find(item => item.installationId === installation)?.status, 'running');

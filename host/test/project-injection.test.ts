@@ -13,7 +13,7 @@ it.each(['/synthetic/project', undefined])('passes the selected project path to 
     const desktopId = projectPath ? 'topic_with_project' : 'topic_without_project';
     const projectId = projectPath ? 'project' : undefined;
     vi.spyOn(db, 'getTopic').mockReturnValue({
-        id: desktopId, title: 'Topic', projectId, createdAt: 1, updatedAt: 1, status: 'hot',
+        id: desktopId, title: 'Topic', projectId, createdAt: 1, updatedAt: 1,
     });
     vi.spyOn(db, 'getProject').mockReturnValue(projectPath
         ? { id: 'project', path: projectPath, name: 'Project', createdAt: 1 } : null);

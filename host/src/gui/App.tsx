@@ -15,7 +15,7 @@ import { Sidebar } from './components/Sidebar.js';
 import { WorkspaceHeader } from './components/WorkspaceHeader.js';
 import { ChatArea } from './components/ChatArea.js';
 import { DeleteConfirmModal } from './components/DeleteConfirmModal.js';
-import { Toast } from './components/Toast.js';
+import { ToastNotification } from './components/settings/ToastNotification.js';
 import { SettingsPanel } from './components/settings/SettingsPanel.js';
 import type { AgentConfig } from './components/settings/agent/AgentTab.js';
 import { appSourceControls, hasInvalidMcpToolKeys, MCP_PERMISSION_RECONFIGURE, parseMcpServerItemKey } from '../shared/source-control-keys.js';
@@ -87,6 +87,13 @@ export function App() {
     const [draftPromptOverride, setDraftPromptOverride] = useState<string>('');
     const [promptTemplates, setPromptTemplates] = useState<Array<{ id: string; name: string; content: string }>>([]);
     const [modelGroups, setModelGroups] = useState<Array<{ providerId: string; models: string[]; displayName?: string }>>([]);
+    const [modelConfigVersion, setModelConfigVersion] = useState(0);
+    const capabilityRequestIdRef = useRef(0);
+    const [resolvedInputCapabilities, setResolvedInputCapabilities] = useState<{
+        key: string;
+        image: boolean;
+        pdf: boolean;
+    } | null>(null);
     const [activeModelId, setActiveModelId] = useState<string | null>(null);
     const [agents, setAgents] = useState<AgentConfig[]>([]);
     const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
@@ -200,7 +207,9 @@ export function App() {
                 if (!isCustom) {
                     try {
                         const models = await bridge.getTrpcClient().modelRegistry.getModels.query({ providerId });
-                        for (const model of models) mergedModels.add(model.id);
+                        for (const model of models) {
+                            mergedModels.add(model.id);
+                        }
                     } catch (error) {
                         console.warn(`[App] Failed to load models from registry for provider: ${providerId}`, error);
                     }
@@ -216,6 +225,7 @@ export function App() {
             groups.sort((a, b) => a.providerId.localeCompare(b.providerId));
 
             setModelGroups(groups);
+            setModelConfigVersion(version => version + 1);
             setActiveModelId(
                 activeConfig?.providerId && activeConfig?.model
                     ? `${activeConfig.providerId}:${activeConfig.model}`
@@ -371,6 +381,9 @@ export function App() {
                 setAgentThinking(bridge.getAgentThinking(active));
                 setAgentReasoning(bridge.getAgentReasoning(active));
                 setDisplayAgentState(bridge.getDisplayAgentState(active));
+                if (event.type === 'agent_state' && event.topicId === active && event.data === 'SLEEPING') {
+                    setModelConfigVersion(version => version + 1);
+                }
             } else {
                 syncedAgentTopicIdRef.current = null;
                 setSelectedAgentId(null);
@@ -427,6 +440,7 @@ export function App() {
         setDesktopPreview(bridge.getDesktopPreview(topicId));
         setAgentThinking(bridge.getAgentThinking(topicId));
         setAgentReasoning(bridge.getAgentReasoning(topicId));
+        setDisplayAgentState(bridge.getDisplayAgentState(topicId));
         setViewMode('chat');
     }, [bridge]);
 
@@ -776,6 +790,48 @@ export function App() {
     }, [handleDeleteTopicById, activeTopicId]);
 
     const activeTopic = (activeTopicId && bridge.getTopic(activeTopicId)) || null;
+    const effectiveAgentId = activeTopicId ? selectedAgentId : draftAgentId;
+    const effectiveAgent = effectiveAgentId ? agents.find((agent) => agent.id === effectiveAgentId) ?? null : null;
+    const effectiveSelectedModel = (activeTopicId
+        ? (topicModelOverride || activeTopic?.modelOverride || effectiveAgent?.modelId)
+        : (draftModelOverride || effectiveAgent?.modelId)) || activeModelId;
+    const sessionWarmth = displayAgentState === 'sleeping' ? 'cold' : 'warm';
+    const capabilityRequestKey = `${activeTopicId ?? 'draft'}::${effectiveSelectedModel ?? ''}::${modelConfigVersion}::${sessionWarmth}`;
+
+    useEffect(() => {
+        if (!connected) return;
+        const requestId = ++capabilityRequestIdRef.current;
+        const query = bridge.getTrpcClient().llmConfig?.getInputCapabilities?.query;
+        if (typeof query !== 'function') {
+            setResolvedInputCapabilities({ key: capabilityRequestKey, image: true, pdf: true });
+            return;
+        }
+        let cancelled = false;
+        void query({
+            topicId: activeTopicId || undefined,
+            model: effectiveSelectedModel || undefined,
+        }).then((caps) => {
+            if (!cancelled && requestId === capabilityRequestIdRef.current && caps) {
+                setResolvedInputCapabilities({
+                    key: capabilityRequestKey,
+                    image: caps.image !== false,
+                    pdf: caps.pdf !== false,
+                });
+            }
+        }).catch(() => {
+            if (!cancelled && requestId === capabilityRequestIdRef.current) {
+                setResolvedInputCapabilities({ key: capabilityRequestKey, image: true, pdf: true });
+            }
+        });
+        return () => { cancelled = true; };
+    }, [bridge, connected, activeTopicId, effectiveSelectedModel, capabilityRequestKey]);
+
+    const effectiveInputCapabilities = resolvedInputCapabilities?.key === capabilityRequestKey
+        ? resolvedInputCapabilities
+        : { image: true, pdf: true };
+    const selectedModelSupportsImage = effectiveInputCapabilities.image;
+    const selectedModelSupportsPdf = effectiveInputCapabilities.pdf;
+
     const currentProject: Project | null = currentProjectId
         ? bridge.getProjects().find((project) => project.id === currentProjectId) ?? null
         : null;
@@ -819,9 +875,9 @@ export function App() {
             {/* Background Layers */}
 
             {/* Window Drag Regions (segmented to avoid pills) */}
-            <div className={`fixed top-0 left-0 h-10 title-drag-region z-10 ${sidebarOpen ? 'w-[280px]' : 'w-[56px]'}`} />
-            <div className={`fixed top-0 h-10 title-drag-region z-10 ${sidebarOpen ? 'left-[700px]' : 'left-[540px]'} right-[140px]`} />
-            <div className="fixed top-0 right-0 w-3 h-10 title-drag-region z-10" />
+            <div className={`fixed top-0 left-0 h-10 drag-region z-10 ${sidebarOpen ? 'w-[280px]' : 'w-[56px]'}`} />
+            <div className={`fixed top-0 h-10 drag-region z-10 ${sidebarOpen ? 'left-[700px]' : 'left-[540px]'} right-[140px]`} />
+            <div className="fixed top-0 right-0 w-3 h-10 drag-region z-10" />
 
             {/* ======== Area 1: Sidebar (Layer 2) ======== */}
             <Sidebar
@@ -845,8 +901,6 @@ export function App() {
                     setViewMode('chat');
                 }}
                 onOpenSettings={openSettings}
-                getTopicState={(topicId) => bridge.getAgentState(topicId)}
-                getTopicPaused={(topicId) => bridge.isAgentPaused(topicId)}
             />
 
             {/* ======== Area 2: Main Workspace (Layer 1) ======== */}
@@ -886,7 +940,9 @@ export function App() {
                                 onToggleCapabilityItem={handleToggleCapabilityItem}
                                 capabilityHint="Temporary overrides for current topic only."
                                 modelGroups={modelGroups}
-                                selectedModel={(activeTopicId ? topicModelOverride : draftModelOverride) || activeModelId}
+                                selectedModel={effectiveSelectedModel}
+                                selectedModelSupportsImage={selectedModelSupportsImage}
+                                selectedModelSupportsPdf={selectedModelSupportsPdf}
                                 onSelectModel={handleSelectTopicModel}
                                 promptTemplates={promptTemplates}
                                 topicPrompt={activeTopicId ? topicPromptOverride : draftPromptOverride}
@@ -909,7 +965,7 @@ export function App() {
                 </main>
             </div>
 
-            <Toast message={toastMessage} />
+            <ToastNotification message={toastMessage} type="info" duration={0} />
 
             <DeleteConfirmModal
                 isOpen={showDeleteConfirm}

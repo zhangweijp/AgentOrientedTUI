@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, it, vi } from 'vitest';
-import { LLMClient } from '@aotui/agent-driver-v2/dist/core/llm-client.js';
+import { startLoopbackLLMProvider } from './fixtures/loopback-llm-provider.js';
 import { LLMConfigService } from '../src/core/llm-config-service.js';
 import { MessageService } from '../src/core/message-service.js';
 import * as db from '../src/db/index.js';
@@ -22,21 +22,26 @@ it('keeps the Topic directory and Driver within the saved MCP server selection',
     const server = (name: string) => ({ type: 'local' as const, command: [process.execPath, fixture, name], enabled: true });
     const west = server('west'), archive = server('archive');
     const agent = { id: 'agent', name: 'Agent', modelId: '', prompt: '', enabledMCPs: ['west'],
-        enabledApps: [], enabledSkills: {}, disabledMcpTools: [], skin: {} };
+        enabledApps: [], enabledSkills: {}, disabledMcpTools: [] };
 
-    vi.spyOn(LLMConfigService.prototype, 'resolveLLMConfig').mockResolvedValue({
-        model: 'synthetic', provider: { id: 'openai' }, apiKey: 'fixture-only',
-        inputBudget: async () => ({ contextWindow: 32_000, maxOutputTokens: 1_000, capabilities: { toolCall: true } }),
-    });
     const requests = new Map<string, string[]>();
-    vi.spyOn(LLMClient.prototype, 'call').mockImplementation(async (messages, tools) => {
-        const prompt = messages.findLast(message => message.role === 'user'
-            && typeof message.content === 'string' && message.content.startsWith('Check permissions '));
-        if (typeof prompt?.content === 'string') {
-            requests.set(prompt.content, Object.keys(tools).filter(key => key.startsWith('mcp-')).sort());
+    const loopback = await startLoopbackLLMProvider((req) => {
+        const userTexts = req.messages
+            .filter(message => message?.role === 'user')
+            .flatMap(message => typeof message.content === 'string'
+                ? [message.content]
+                : Array.isArray(message.content)
+                    ? message.content.filter((p: any) => p?.type === 'text' && typeof p.text === 'string').map((p: any) => p.text)
+                    : []);
+        const prompt = userTexts.findLast(text => text.startsWith('Check permissions '));
+        if (prompt) {
+            requests.set(prompt, req.toolNames.filter(key => key.startsWith('mcp-')).sort());
         }
-        return { toolCalls: [],
-            assistantMessage: { role: 'assistant', content: 'Observed the configured tools' } };
+        return { text: 'Observed the configured tools' };
+    });
+    vi.spyOn(LLMConfigService.prototype, 'resolveLLMConfig').mockResolvedValue({
+        model: 'synthetic', provider: { id: 'openai', baseURL: loopback.url }, apiKey: 'fixture-only',
+        inputBudget: async () => ({ contextWindow: 32_000, maxOutputTokens: 1_000, capabilities: { toolCall: true } }),
     });
 
     let host: Awaited<ReturnType<typeof createHostV2Core>> | undefined;
@@ -60,7 +65,7 @@ it('keeps the Topic directory and Driver within the saved MCP server selection',
             await vi.waitFor(() => expect(requests.get(content)).toEqual(expected));
         };
         const reopen = async (id: string) => {
-            await caller.session.shutdown({ id });
+            await host?.hostManager.getSessionManager()?.shutdownSession(id);
             expect(host?.hostManager.getSessionManager()?.getSession(id)).toBeUndefined();
             db.closeDatabase();
             await db.initDatabase();
@@ -155,6 +160,7 @@ it('keeps the Topic directory and Driver within the saved MCP server selection',
     } finally {
         await host?.imRuntimeBridge.stop();
         await host?.hostManager.dispose();
+        await loopback.close();
         await Promise.all(['west', 'archive'].map(name => MCP.disconnect(name)));
         db.closeDatabase();
         vi.restoreAllMocks();

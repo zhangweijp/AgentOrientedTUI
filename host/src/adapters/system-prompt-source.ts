@@ -26,6 +26,14 @@ interface SystemPromptConfig {
     systemPrompt: string;
 }
 
+export const DEFAULT_HOST_SYSTEM_PROMPT = `You are a helpful AI assistant running in an AOTUI Host workspace.
+
+Guidelines:
+- Use the available applications, MCP tools, and skills directly when they help complete the user's request.
+- Always confirm before destructive or irreversible actions.
+- Provide clear, concise explanations grounded in observed results.
+- Respect user privacy and data security.`;
+
 /**
  * SystemPromptDrivenSource
  * 
@@ -34,21 +42,11 @@ interface SystemPromptConfig {
  * @example
  * ```typescript
  * const source = new SystemPromptDrivenSource({
- *   systemPrompt: `You are an AI assistant with access to a TUI desktop.
- * 
- * Your capabilities:
- * - Access and interact with applications
- * - Execute tools to manage files
- * - Use AOTUI IDE for code editing
- * 
- * Guidelines:
- * - Always confirm before destructive actions
- * - Provide clear explanations
- * - Respect user privacy`,
+ *   systemPrompt: DEFAULT_HOST_SYSTEM_PROMPT,
  * });
  * 
  * const { messages } = await source.getContext();
- * // [{ role: 'system', content: '...', timestamp: 0 }]
+ * // [{ role: 'system', content: '...', timestamp: 0, region: 'static' }]
  * ```
  */
 export class SystemPromptDrivenSource implements ContextDrivenSource {

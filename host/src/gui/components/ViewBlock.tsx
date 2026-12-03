@@ -24,7 +24,6 @@ export function ViewBlock({ view }: ViewBlockProps) {
                 </div>
                 <div className="tui-block__meta">
                     <span className="tui-block__id">{view.id}</span>
-                    <span className="status-badge status-badge--mounted">MOUNTED</span>
                 </div>
             </div>
 

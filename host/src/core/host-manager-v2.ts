@@ -6,6 +6,7 @@
 
 import type { ModelMessage } from 'ai';
 import { AgentDriverV2, ModelInputError, ProviderToolSchemaError, type LLMConfig, type MessageWithTimestamp } from '@aotui/agent-driver-v2';
+import { classifyAgentRunError } from './agent-run-error.js';
 import { createDesktopId, type IDesktop } from '@aotui/runtime';
 import type { AppConfigEntry } from '../app-distribution/app-catalog.js';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
@@ -18,18 +19,17 @@ import { SessionManagerV3 } from './session-manager-v3.js';
 import type { ModelRegistry } from '../services/model-registry.js';
 import type { GuiUpdateEvent, ModelUsageEvent } from '../types/session.js';
 import type {
-    CatalogSearchResponse,
     InstallAppOptions,
     InstallAppResult
 } from './desktop-manager.js';
-import { SystemPromptDrivenSource } from '../adapters/system-prompt-source.js';
+import { DEFAULT_HOST_SYSTEM_PROMPT, SystemPromptDrivenSource } from '../adapters/system-prompt-source.js';
 import { SkillDrivenSource } from '../skills/skill-driven-source.js';
 import { McpDrivenSource } from '../mcp/source.js';
 import { IMSessionManager, type IMCreatedAgentDriver } from '../im/im-session-manager.js';
 import { IMDrivenSource } from '../im/im-driven-source.js';
 import type { IMInboundMessage } from '../im/types.js';
 import { appendIMMessage, listIMMessages, replaceIMMessages } from '../im/message-store.js';
-import { deleteIMSession, getIMSession, listIMSessions, upsertIMSession, type IMPersistedSession } from '../im/session-store.js';
+import { deleteIMSession, upsertIMSession } from '../im/session-store.js';
 import { Config } from '../config/config.js';
 import { checkCloseTasks } from './desktop-close.js';
 import { isCompactionAnchor } from './compaction-receipt.js';
@@ -48,7 +48,6 @@ export class HostManagerV2 {
     private sessionManager: SessionManagerV3 | null = null;
     private imSessionManager: IMSessionManager | null = null;
     private messageService: MessageService;
-    private currentTopicId: string;
     private logger: Logger;
     private events: EventEmitter;
     private llmConfigService: LLMConfigService;
@@ -58,8 +57,7 @@ export class HostManagerV2 {
 
     private desktopManager: import('./desktop-manager.js').DesktopManager | null = null;
 
-    constructor(defaultTopicId: string, modelRegistry: ModelRegistry) {
-        this.currentTopicId = defaultTopicId;
+    constructor(modelRegistry: ModelRegistry) {
         this.messageService = new MessageService();
         this.logger = new Logger('HostManagerV2');
         this.events = new EventEmitter();
@@ -117,22 +115,21 @@ export class HostManagerV2 {
 
     /**
      * 用户发送消息
-     * 
+     *
      * @param content - 消息内容
-     * @param topicId - Topic ID（可选，默认使用 currentTopicId）
+     * @param topicId - Topic ID
      */
     async sendUserMessage(
         content: string,
-        topicId?: string,
+        topicId: string,
         messageId?: string,
         attachments?: Array<{ id: string; mime: string; url: string; filename?: string }>
     ): Promise<void> {
         if (!this.sessionManager) {
             throw new Error('SessionManager not initialized. Call initAgentDriver first.');
         }
-        
-        const targetTopicId = topicId || this.currentTopicId;
-        await this.sessionManager.sendMessage(targetTopicId, content, messageId, attachments);
+
+        await this.sessionManager.sendMessage(topicId, content, messageId, attachments);
     }
 
     async sendIMMessage(message: IMInboundMessage): Promise<void> {
@@ -178,18 +175,6 @@ export class HostManagerV2 {
                 content: message.body,
             } as ModelMessage,
         });
-    }
-
-    /**
-     * 切换主题
-     */
-    async switchTopic(topicId: string): Promise<void> {
-        if (!this.sessionManager) {
-            throw new Error('SessionManager not initialized. Call initAgentDriver first.');
-        }
-        
-        this.currentTopicId = topicId;
-        this.logger.info('Switched topic', { topicId });
     }
 
     /**
@@ -249,25 +234,6 @@ export class HostManagerV2 {
         };
         this.events.on('model-usage', observe);
         return () => this.events.off('model-usage', observe);
-    }
-
-    /**
-     * 获取消息
-     */
-    getMessages(topicId?: string): ModelMessage[] {
-        return this.messageService.getMessages(topicId || this.currentTopicId);
-    }
-
-    getIMSessions(): IMPersistedSession[] {
-        return listIMSessions();
-    }
-
-    getIMSession(sessionKey: string): IMPersistedSession | null {
-        return getIMSession(sessionKey);
-    }
-
-    getIMMessages(sessionKey: string): ReturnType<typeof listIMMessages> {
-        return listIMMessages(sessionKey);
     }
 
     readIMAppReceipt(sessionKey: string, query: AppReceiptMessageQuery, timeoutMs?: number): Promise<ReceiptAccess> {
@@ -350,20 +316,8 @@ export class HostManagerV2 {
         return this.requireDesktopManager().getAppsConfig();
     }
 
-    async getAppDetail(name: string): Promise<AppConfigEntry> {
-        return this.requireDesktopManager().getAppDetail(name);
-    }
-
-    async searchAppsCatalog(query?: string): Promise<CatalogSearchResponse> {
-        return this.requireDesktopManager().searchAppsCatalog(query);
-    }
-
     async installApp(source: string, options?: InstallAppOptions): Promise<InstallAppResult> {
         return this.requireDesktopManager().installApp(source, options);
-    }
-
-    async updateApp(name: string): Promise<InstallAppResult> {
-        return this.requireDesktopManager().updateApp(name);
     }
 
     async removeApp(name: string): Promise<void> {
@@ -509,7 +463,7 @@ export class HostManagerV2 {
         const agent = config.agents?.list.find(item => item.id === agentId);
         return {
             llmConfig: await this.llmConfigService.resolveLLMConfig(agent?.modelId),
-            systemPrompt: agent?.prompt || this.getDefaultSystemPrompt(),
+            systemPrompt: agent?.prompt || DEFAULT_HOST_SYSTEM_PROMPT,
             sourceControls: createSourceControlsFromAgent(agent, Object.keys(await this.getAppsConfig())),
         };
     }
@@ -554,48 +508,17 @@ export class HostManagerV2 {
     }
 
     private handleIMAgentRunError(sessionKey: string, source: IMDrivenSource, error: Error): void {
-        const normalized = (error.message || 'Unknown error').toLowerCase();
-        let userFacingMessage = `LLM 调用失败：${error.message || 'Unknown error'}\n请检查当前 Provider 配置或稍后重试。`;
-        const inputError = error instanceof ModelInputError || error instanceof ProviderToolSchemaError;
-
-        if (inputError) {
-            userFacingMessage = error.message;
-        } else if (
-            normalized.includes('api key') ||
-            normalized.includes('unauthorized') ||
-            normalized.includes('invalid_api_key') ||
-            normalized.includes('authentication') ||
-            normalized.includes('forbidden') ||
-            normalized.includes('401') ||
-            normalized.includes('403')
-        ) {
-            userFacingMessage = `LLM 调用失败：Provider 认证异常（API Key 或模型配置不可用）。\n请打开 Settings 检查 Provider、Model 与 API Key 后重试。\n\n技术详情：${error.message}`;
-        } else if (
-            normalized.includes('network') ||
-            normalized.includes('fetch failed') ||
-            normalized.includes('enotfound') ||
-            normalized.includes('econnrefused') ||
-            normalized.includes('etimedout') ||
-            normalized.includes('socket hang up') ||
-            normalized.includes('internet')
-        ) {
-            userFacingMessage = `LLM 调用失败：网络不可用或请求超时。\n请检查网络连接、代理配置或稍后重试。\n\n技术详情：${error.message}`;
-        } else if (
-            normalized.includes('rate limit') ||
-            normalized.includes('too many requests') ||
-            normalized.includes('quota') ||
-            normalized.includes('429')
-        ) {
-            userFacingMessage = `LLM 调用失败：触发了 Provider 的速率限制或额度限制。\n请稍后重试，或切换模型/Provider。\n\n技术详情：${error.message}`;
-        }
+        const { category, userFacingMessage, isModelInputError } = classifyAgentRunError(error);
+        const inputError = isModelInputError ? error as ModelInputError | ProviderToolSchemaError : undefined;
 
         const assistantErrorMessage = {
             role: 'assistant',
             content: userFacingMessage,
             metadata: {
                 isAgentError: true,
+                errorCategory: category,
                 rawError: error.message,
-                ...(inputError ? { errorCategory: 'model_input', errorCode: error.code, errorDetails: error.details } : {}),
+                ...(inputError ? { errorCode: inputError.code, errorDetails: inputError.details } : {}),
             },
         } as unknown as ModelMessage;
 
@@ -605,24 +528,6 @@ export class HostManagerV2 {
             type: 'assistant',
             message: assistantErrorMessage,
         });
-    }
-
-    private getDefaultSystemPrompt(): string {
-        return `You are an AI assistant with access to a TUI (Text User Interface) desktop.
-
-Your capabilities:
-- Access and interact with applications through text-based commands
-- Execute tools to read, write, and manage files
-- Use the AOTUI IDE for code editing and project management
-- Maintain conversation context across multiple sessions
-
-Guidelines:
-- Always confirm before destructive actions
-- Provide clear explanations of your actions
-- Use appropriate tools for each task
-- Respect user privacy and data security
-
-Remember: You control the Desktop. The user communicates with you through applications.`;
     }
 
     /**
