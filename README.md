@@ -178,7 +178,7 @@ First, the system exposes a view of the current world:
 <view view_id="contacts" view_type="ContactList" app_id="messaging" app_name="messaging">
   ## Contacts
 
-  [Contact list](protected contacts: Contact[])
+  [Contact list](contacts)
 
   - [Wills Guo](contacts[0]) - online
   - [Emma Chen](contacts[1]) - away
@@ -227,7 +227,7 @@ After that transition, the runtime can expose a new current view:
 <view view_id="ChatDetail_2" view_type="ChatDetail" app_id="messaging" app_name="messaging">
   ## Chat with JY Chen
 
-  - [Current conversation](protected current_chat: Chat)
+  - [Current conversation](current_chat)
 </view>
 ```
 

@@ -32,7 +32,7 @@ Dependency direction in the codebase is:
 
 - `runtime` can be consumed independently of `agent-driver-v2`
 - `sdk`, `runtime`, and `agent-driver-adapter` depend on `core`
-- `host` depends on `agent-driver-v2`, `agent-driver-adapter`, `runtime`, and `sdk`
+- `host` depends on `agent-driver-v2`, `agent-driver-adapter`, `runtime`, and `core`
 - App authoring uses `sdk` and the business declaration dependencies it uses
 
 Manual build order:
@@ -49,13 +49,14 @@ agent-driver-adapter + runtime -> host
 | Folder | What it is for |
 | --- | --- |
 | `agent-driver-v2/` | LLM execution layer: provider setup, streaming, message aggregation, and tool-call orchestration. |
+| `agent-driver-adapter/` | Adapter connecting Runtime Desktops, Semantic Source presentation, and Scoped Console to `agent-driver-v2`. |
 | `core/` | Portable Commit, Snapshot, Turn, Ref, and Tool invocation semantics. |
 | `runtime/` | Installed App instances, Workers, Desktop lifecycle, and View exposure. |
 | `sdk/` | Author API for TypeScript, including View types, Refs, and Tools. |
 | `host/` | Electron desktop shell, web UI, local services, App catalog, npm installs, and the `agentina` CLI. |
 | `demo-apps/` | Reference apps that run on the stack. The setup scripts auto-install `aotui-ide`, `planning-app`, and `terminal-app` by default. |
+| `tests/` | Cross-package adapter integration tests, stdio v7 checks, and controlled test fixtures. |
 | `scripts/` | Repo-level helper scripts for builds, verification, and local release. |
-| `resource/` | Static assets used by the project. |
 
 Use `pnpm -C <folder> …` for individual sibling packages. The root provides `pnpm release:local` and `pnpm test:adapter-integration`.
 
@@ -105,7 +106,7 @@ Core stack:
   - `host/` uses React 19, Vite, Tailwind CSS 4, and related UI libraries
   - SDK Apps commit Markdown pages with `ViewType.frame(...)` and `app.publish(...)`
 - **Agent / model integration**: Vercel AI SDK (`ai`) and provider packages such as `@ai-sdk/openai`, `@ai-sdk/anthropic`, `@ai-sdk/google` and `@ai-sdk/openai-compatible`
-- **App Tool and Ref schemas** use TypeBox and JSON Schema.
+- **App Tool and Ref schemas** use plain JSON Schema or Standard JSON Schema v1 libraries (compiled and validated in `core`).
 - **Testing**: `vitest` across most packages; `demo-apps/aotui-ide` currently uses `jest`
 - **Build tooling**: `tsc`, Vite, `electron-builder`
 - **CLI / app distribution helpers**: `agentina`, `npm link`, and generated `aoapp.json` manifests
@@ -117,7 +118,7 @@ Core stack:
 | `host/` | Electron, React 19, Vite, Tailwind CSS 4, TRPC, Express, SQLite-related tooling |
 | `core/` | TypeScript, JSON Schema validation, platform-standard encoding and timers |
 | `runtime/` | Node.js, Worker Threads, and local process execution |
-| `sdk/` | TypeScript and JSON Schema authoring with TypeBox |
+| `sdk/` | TypeScript, plain JSON Schema, and Standard JSON Schema v1 authoring |
 | `agent-driver-v2/` | Vercel AI SDK (`ai`), native and compatible Provider routes, including xAI through the Responses adapter |
 | `demo-apps/` | TypeScript App packages with their own business services |
 
@@ -128,7 +129,7 @@ This stack is opinionated. It is optimized for an agent-facing desktop runtime, 
 - **Electron in `host/`** keeps the product local-first. The host needs desktop integration, local persistence, app installation, and process-level control that a browser-only shell would make harder.
 - **Node.js + Worker Threads in `runtime/`** separate app execution from the host shell. That matters because apps are not just UI fragments here; they are active runtime participants that expose views, refs, and Tools to the agent.
 - **Vercel AI SDK and provider adapters in `agent-driver-v2/`** give the project one abstraction point for multi-model support, streaming, and tool-call execution. That keeps provider churn out of the rest of the runtime.
-- **TypeBox** lets App authors declare typed business parameters and Refs. Runtime validates inputs against that contract and derives the model-facing JSON Schema.
+- **Plain JSON Schema and Standard JSON Schema v1** let App authors declare typed business parameters and Refs without tying the SDK to one schema library. Core validates inputs against that contract and derives the model-facing JSON Schema.
 
 ### Trade-Offs
 

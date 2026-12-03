@@ -1,11 +1,7 @@
 {
   "pnpm": {
     "onlyBuiltDependencies": [
-      "electron",
-      "esbuild",
-      "@heroui/shared-utils",
-      "electron-winstaller",
-      "protobufjs"
+      "esbuild"
     ],
     "overrides": {
       "ajv": "^6.14.0",
