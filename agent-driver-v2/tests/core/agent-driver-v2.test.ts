@@ -293,6 +293,44 @@ describe('AgentDriverV2', () => {
         expect((toolMessages[0].content as any[])[0].toolCallId).toBe('tc_1');
     });
 
+    it('pairs same-timestamp call-before-result and drops unmatched tool results', async () => {
+        source1 = new MockDrivenSource(
+            'Source1',
+            [
+                {
+                    role: 'assistant',
+                    content: [{ type: 'tool-call', toolCallId: 'tc_same_ms', toolName: 'tool1', input: {} }],
+                    timestamp: 100,
+                } as any,
+                {
+                    role: 'tool',
+                    content: [
+                        { type: 'tool-result', toolCallId: 'tc_same_ms', toolName: 'tool1', output: { type: 'json', value: { matched: true } } },
+                        { type: 'tool-result', toolCallId: 'tc_unmatched', toolName: 'tool1', output: { type: 'json', value: { orphan: true } } },
+                    ],
+                    timestamp: 100,
+                } as any,
+            ],
+            { tool1: { type: 'function', description: 'Tool 1', parameters: { type: 'object', properties: {} } } }
+        );
+
+        const localDriver = createDriver({
+            sources: [source1],
+            llm: { model: 'gpt-4', provider: { id: 'openai' } },
+            workLoop: { debounceMs: 10 },
+        });
+
+        await runTurn(localDriver);
+        const messages = model.mock.calls[0][0];
+        localDriver.stop();
+        localDriver.dispose();
+
+        const toolMessages = messages.filter((m) => m.role === 'tool');
+        expect(toolMessages).toHaveLength(1);
+        expect((toolMessages[0].content as any[])).toHaveLength(1);
+        expect((toolMessages[0].content as any[])[0].output).toEqual({ type: 'json', value: { matched: true } });
+    });
+
     it('应该正确聚合工具', async () => {
         await runTurn(driver);
         const tools = model.mock.calls[0][1];

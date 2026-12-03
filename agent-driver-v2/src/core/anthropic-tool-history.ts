@@ -27,13 +27,6 @@ export function captureAnthropicSearchError(frame: unknown, errors: Map<string, 
 function searchError(part: ToolResultPart): AnthropicSearchError | undefined {
     const captured = part.providerOptions?.aotui?.anthropicSearchError;
     if (isSearchError(captured)) return captured;
-    // Older saved messages contain the error in the SDK's normalized form.
-    const { output } = part;
-    if (output.type === 'error-json' && record(output.value) &&
-        output.value.type === 'tool_search_tool_result_error' && typeof output.value.errorCode === 'string') {
-        return { type: output.value.type, error_code: output.value.errorCode,
-            ...(typeof output.value.errorMessage === 'string' ? { error_message: output.value.errorMessage } : {}) };
-    }
 }
 
 /** A tool reference needs the definition even after the original Source stops offering it. */

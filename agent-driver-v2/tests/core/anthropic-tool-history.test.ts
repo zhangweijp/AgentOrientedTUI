@@ -126,7 +126,7 @@ describe('Claude Messages tool search', () => {
         } finally { driver.dispose(); await provider.close(); }
     });
 
-    it('refuses an old error for a missing search alias before adopting or sending the request', async () => {
+    it('refuses a persisted search error for a missing search alias before adopting or sending the request', async () => {
         const provider = await fixtureProvider();
         let adopted = false;
         let failure: Error | undefined;
@@ -137,10 +137,13 @@ describe('Claude Messages tool search', () => {
                     messages: [
                         { role: 'user', timestamp: 1, content: 'Search the notes.' },
                         { role: 'assistant', timestamp: 2, content: [
-                            { type: 'tool-call', toolCallId: 'srvtoolu_legacy', toolName: 'removed_alias',
+                            { type: 'tool-call', toolCallId: 'srvtoolu_missing_alias', toolName: 'removed_alias',
                                 providerExecuted: true, input: { pattern: '(' } },
-                            { type: 'tool-result', toolCallId: 'srvtoolu_legacy', toolName: 'removed_alias',
-                                output: { type: 'error-json', value: { type: 'tool_search_tool_result_error', errorCode: 'invalid_pattern' } } },
+                            { type: 'tool-result', toolCallId: 'srvtoolu_missing_alias', toolName: 'removed_alias',
+                                output: { type: 'error-json', value: { type: 'tool_search_tool_result_error', errorCode: 'invalid_pattern' } },
+                                providerOptions: { aotui: { anthropicSearchError: {
+                                    type: 'tool_search_tool_result_error', error_code: 'invalid_pattern', error_message: 'Unclosed group.',
+                                } } } },
                         ] },
                         { role: 'user', timestamp: 3, content: 'Continue.' },
                     ],
@@ -151,7 +154,7 @@ describe('Claude Messages tool search', () => {
         });
         try {
             await driver.trigger();
-            expect((await watchUntil(() => failure)).message).toContain('srvtoolu_legacy (invalid_pattern)');
+            expect((await watchUntil(() => failure)).message).toContain('srvtoolu_missing_alias (invalid_pattern)');
             expect(adopted).toBe(false);
             expect(provider.requests).toEqual([]);
             expect(provider.failures).toEqual([]);
