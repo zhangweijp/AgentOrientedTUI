@@ -99,7 +99,7 @@ function fixture(appId: string, options: { multiple?: boolean; sharedTools?: boo
             key, type: 'File', body,
             context: { target: target + (options.multiple ? ':' + index : ''), enabled: enabled && (options.sharedTools === true || index === 0) },
             refs: (['public', 'protected', 'private'] as const).map(scope => ({
-                id: scope, scope, value: body, valueSchema: { type: 'string' },
+                id: scope, value: body, valueSchema: { type: 'string' },
             })),
         })) }));
         if (!result.ok) throw Error(result.issue.message);
@@ -123,7 +123,7 @@ function fixture(appId: string, options: { multiple?: boolean; sharedTools?: boo
         holds: () => core.store.inspect().activeHolds,
         invoke,
         invokeRef(snapshot: AppObservation, invocationId: string, address: string) {
-            return { ...invoke(snapshot, invocationId, address), refSlots: [{ param: 'text' }] };
+            return { ...invoke(snapshot, invocationId, address), refSlots: ['text'] };
         },
         async dispose() {
             instance.close();
@@ -247,7 +247,7 @@ describe('Original Turn ownership', () => {
             adopt(managementOnly);
             expect(next.isCurrent).toBe(false);
             expect([a.holds(), b.holds(), c.holds()]).toEqual([0, 0, 0]);
-            expect(managementOnly.readPublicRefs()).toEqual({ status: 'ready', refs: [] });
+            expect(managementOnly.readRefs()).toEqual({ status: 'ready', refs: [] });
         } finally { turns.close(); await Promise.all([a.dispose(), b.dispose(), c.dispose()]); }
     });
 
@@ -703,11 +703,11 @@ describe('Frozen routes and retained data', () => {
             expect(turn.isCurrent).toBe(true);
             for (const scope of ['protected', 'private']) {
                 expect(turn.inspectRef('a.File.' + scope, 'schema')).toEqual({ status: 'ready', schema: { type: 'string' }, path: [] });
-                expect(turn.inspectRef('a.File.' + scope, 'value')).toMatchObject(rejected('REF_VALUE_PRIVATE'));
+                expect(turn.inspectRef('a.File.' + scope, 'value')).toEqual({ status: 'ready', value: 'a' });
             }
-            expect(turn.readPublicRefs()).toMatchObject({ status: 'ready', refs: [
-                { appId: 'a', viewId: 'File', refId: 'public', value: 'a' },
-                { appId: 'b', viewId: 'File', refId: 'public', value: 'b' },
+            expect(turn.readRefs()).toMatchObject({ status: 'ready', refs: [
+                ...['public', 'protected', 'private'].map(refId => ({ appId: 'a', viewId: 'File', refId, value: 'a' })),
+                ...['public', 'protected', 'private'].map(refId => ({ appId: 'b', viewId: 'File', refId, value: 'b' })),
             ] });
             expect(await turn.invoke(b.invokeRef(bb, 'stopped-source', 'a.File.public')))
                 .toMatchObject({ ...completed, result: { data: { text: 'a' } } });
@@ -810,7 +810,7 @@ describe('Frozen routes and retained data', () => {
                 if (key === '0') turn.release();
                 return Reflect.getOwnPropertyDescriptor(target, key);
             } });
-            expect(turn.readPublicRefs(addresses)).toMatchObject(rejected('TURN_NOT_ACTIVE'));
+            expect(turn.readRefs(addresses)).toMatchObject(rejected('TURN_NOT_ACTIVE'));
             proceed.open();
             expect(await original).toMatchObject(refused('TURN_NOT_ACTIVE'));
             expect(a.tool).not.toHaveBeenCalled();

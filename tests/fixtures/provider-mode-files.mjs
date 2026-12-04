@@ -21,7 +21,7 @@ const closed = properties => ({ type: 'object', additionalProperties: false, pro
 const readTool = { description: 'Read a file by name.', inputSchema: jsonSchema(closed({ path: text })) };
 const editTool = { description: 'Replace the named file with exact text.', inputSchema: jsonSchema(closed({ path: text, text })) };
 const dispatchTool = { description: 'Dispatch a current file operation described in this request.',
-    inputSchema: jsonSchema(closed({ operation: { type: 'string', enum: ['open_file', 'edit'] }, target: text, text })) };
+    inputSchema: jsonSchema(closed({ operation: { type: 'string', enum: ['open_file', 'edit'] }, target: text, text, refSlots: { type: 'array', items: text } })) };
 const updates = ['first', 'second', 'third', 'fourth'].map(line => '\n' + line);
 const moduleURL = new URL('./dist/provider-mode-files.js', import.meta.url).href;
 const viewText = body => userText(body).flatMap(message => [...message.matchAll(/<view\b[^>]*>[\s\S]*?<\/view>/g)].map(match => match[0]));
@@ -63,12 +63,12 @@ function restrictContext(context, mode) {
                     : '- edit. target is the current XML view_id and text is the replacement.').join('\n') }];
         presentation.executeTool = async (name, input, id, budget, signal) => {
             if (name !== entry) return context.executeTool(name, input, id, budget, signal);
-            const { operation, target, text } = input;
+            const { operation, target, text, refSlots } = input;
             if (!available.includes(operation))
                 return { toolName: entry, toolCallId: id, outcomeStatus: 'rejected',
                     error: { code: 'TOOL_NOT_AVAILABLE', message: 'Choose an operation in the current request.' } };
             const dispatched = await context.executeTool(actionName(operation),
-                operation === 'edit' ? { view_id: target, args: { text } } : { args: { name: target } }, id, budget, signal);
+                operation === 'edit' ? { view_id: target, args: { text }, refSlots } : { args: { name: target } }, id, budget, signal);
             return { ...dispatched, toolName: entry };
         };
     }
@@ -176,11 +176,11 @@ export async function independentFiles(folder) {
         const a = views.find(view => view.name === 'A.txt');
         const b = views.find(view => view.name === 'B.txt');
         assert.ok(a && b && a.id !== b.id);
-        const from = '$ref.' + appName + '.' + a.id + '.content';
-        const edits = await request('copy A to B', [modelCall('copy', edit, { view_id: b.id, args: { text: from } })]);
+        const from = appName + '.' + a.id + '.content';
+        const edits = await request('copy A to B', [modelCall('copy', edit, { view_id: b.id, args: { text: from }, refSlots: ['text'] })]);
         assert.equal(edits.projected.tools.filter(tool => tool.name === edit).length, 1);
         assert.equal(edits.projected.views.filter(view => view.viewId === a.id || view.viewId === b.id).length, 2);
-        assert.deepEqual(turn.inspectRef(from.slice(5), 'value'), { status: 'ready', value: 'Original A' });
+        assert.deepEqual(turn.inspectRef(from, 'value'), { status: 'ready', value: 'Original A' });
         await request('finish', []);
         const disk = await readDisk(folder), writes = await journal(folder, 'writes');
         assert.deepEqual(disk, { A: 'Original A', B: 'Original A' });
@@ -210,9 +210,9 @@ export async function runtimeFiles(folder, provider, mode, task = 'lifecycle') {
     const wrap = (operation, args) => operation === 'edit'
         ? { view_id: args.view_id, args: { text: args.text } } : { args };
     const statement = (operation, args) => 'await tools[' + JSON.stringify(actionName(operation)) + '](' + JSON.stringify(wrap(operation, args)) + ')';
-    const action = (id, name, args) => mode === 'console' ? program(id, statement(name, args))
-        : mode === 'dispatch' ? modelCall(id, entry, { operation: name, target: args.view_id ?? args.name, text: args.text ?? '' })
-            : modelCall(id, actionName(name), wrap(name, args));
+    const action = (id, name, args, options = {}) => mode === 'console' ? program(id, statement(name, args))
+        : mode === 'dispatch' ? modelCall(id, entry, { operation: name, target: args.view_id ?? args.name, text: args.text ?? '', refSlots: options.refSlots ?? [] })
+            : modelCall(id, actionName(name), { ...wrap(name, args), refSlots: options.refSlots ?? [] });
     const close = (id, view) => modelCall(id, 'system-close_view', { app_id: appName, view_id: view.id });
     const page = async name => (await running.preview()).views.find(view => view.name === name);
     const background = (token, previous) => signalBackgroundB(folder, running, token, previous);
@@ -235,10 +235,10 @@ export async function runtimeFiles(folder, provider, mode, task = 'lifecycle') {
         assert.ok(b && b.id !== a.id);
         let mounts;
         if (task === 'short') {
-            const ref = '$ref.' + appName + '.' + a.id + '.content';
+            const ref = appName + '.' + a.id + '.content';
             const copy = mode === 'console' ? program('copy', 'await tools[' + JSON.stringify(edit) + ']({ view_id: ' +
-                JSON.stringify(b.id) + ', args: { text: refs.' + appName + '.' + a.id + '.content } });', [ref.slice(5)])
-                : action('copy', 'edit', { view_id: b.id, text: ref });
+                JSON.stringify(b.id) + ', args: { text: refs.' + appName + '.' + a.id + '.content } });', [ref])
+                : action('copy', 'edit', { view_id: b.id, text: ref }, { refSlots: ['text'] });
             const request = await run.step('copy A to B', [copy]);
             assert.ok(viewText(request.body).some(body => body.includes('view_id="' + a.id + '"') &&
                 body.includes('[Content](content)')));
@@ -404,7 +404,7 @@ export async function claudeBackgroundFiles(folder) {
         assert.ok(viewText(search.body).some(page => page.includes('view_id="' + firstB.id + '"') && page.includes('Original B')));
         const definition = findEdit(search.body);
         assert.equal(definition?.defer_loading, true);
-        assert.deepEqual(definition.input_schema.required, ['view_id', 'args']);
+        assert.deepEqual(definition.input_schema.required, ['view_id', 'args', 'refSlots']);
         assert.deepEqual(definition.input_schema.properties.args.required, ['text']);
         assert.ok(search.body.tools.some(tool => tool.type === 'tool_search_tool_regex_20251119'));
         assert.equal(run.results.size, 0);

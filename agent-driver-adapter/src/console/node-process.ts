@@ -3,7 +3,7 @@ import { realpathSync } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import type { Issue, RefSlot } from '@aotui/core';
+import type { Issue } from '@aotui/core';
 import type { ConsoleInputs } from './inputs.js';
 import type { ToolResult } from '@aotui/agent-driver-v2';
 import { clipText, frame, MAX_CALLS, MAX_LOGS, OUTPUT_BYTES, readFrames, record, VERSION, writeFrame } from './program-wire.js';
@@ -16,7 +16,7 @@ interface ConsoleProgram {
     readonly inputs: Extract<ConsoleInputs, { status: 'ready' }>;
     readonly signal: AbortSignal;
     recheck(): Issue | undefined | Promise<Issue | undefined>;
-    invoke(name: string, args: Record<string, unknown>, slot: number, signal: AbortSignal, refSlots?: readonly RefSlot[]): Promise<ToolResult>;
+    invoke(name: string, args: Record<string, unknown>, slot: number, signal: AbortSignal, refSlots?: readonly string[]): Promise<ToolResult>;
 }
 
 interface ConsoleProcessResult {
@@ -196,12 +196,11 @@ function openProgramProcess(options: NodeConsoleOptions) {
                         if (life.stage === 'running' && message.type === 'invoke' && received < MAX_CALLS && message.id === received + 1 &&
                             typeof message.name === 'string' && names.has(message.name) && record(message.args) &&
                             Object.keys(message).every(key => ['type', 'run', 'id', 'name', 'args', 'refSlots'].includes(key)) &&
-                            (message.refSlots === undefined || (Array.isArray(message.refSlots) && message.refSlots.every(slot =>
-                                record(slot) && typeof slot.param === 'string' && Object.keys(slot).every(key => key === 'param' || key === 'index') &&
-                                (!Object.hasOwn(slot, 'index') || (typeof slot.index === 'number' && Number.isSafeInteger(slot.index) && slot.index >= 0)))))) {
+                            (message.refSlots === undefined || (Array.isArray(message.refSlots) &&
+                                message.refSlots.every(slot => typeof slot === 'string')))) {
                             const id = ++received;
                             const { name, args } = message;
-                            const refSlots = message.refSlots as readonly RefSlot[] | undefined;
+                            const refSlots = message.refSlots as readonly string[] | undefined;
                             tail = tail.then(async () => {
                                 const result = await program.invoke(name, args, id, controller.signal, refSlots);
                                 if (controller.signal.aborted) return;

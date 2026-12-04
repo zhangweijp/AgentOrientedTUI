@@ -25,10 +25,10 @@ export default createApp({ app_name: 'notes', initialize(app) {
     app.defineViewTypes([Page]);
     const frame = app.publish(() => [Page.frame(({ref}) => {
         const schema = {type: 'string'};
-        ref('text', '$ref.notes.Page.secret', {schema, scope: 'public'});
-        ref('secret', 'Hello', {schema, scope: 'private'});
-        ref('large', 'z'.repeat(140 * 1024), {schema, scope: 'public'});
-        ref('list', ['a', 'b'], {schema: {type:'array', items:schema}, scope:'public'});
+        ref('text', '$ref.notes.Page.secret', {schema});
+        ref('secret', 'Hello', {schema});
+        ref('large', 'z'.repeat(140 * 1024), {schema});
+        ref('list', ['a', 'b'], {schema: {type:'array', items:schema}});
         return {body: 'Choose text, secret, large or list.'};
     })]);
     if (!frame.ok) throw Error(frame.issue.message);
@@ -43,14 +43,14 @@ export default createApp({ app_name: 'notes', initialize(app) {
             const run = (code: string, imports?: string[]) => context.executeTool!('run_code',
                 { code, ...(imports ? { imports } : {}) }, 'console-' + ++next);
             const call = 'notes-Page-receive';
-            expect(await context.executeTool!(call, { args: { value: '$ref.notes.Page.text' } }, 'native'))
+            expect(await context.executeTool!(call, { args: { value: 'notes.Page.text' }, refSlots: ['value'] }, 'native'))
                 .toMatchObject({ outcomeStatus: 'succeeded', result: { value: '$ref.notes.Page.secret' } });
             expect(await run('inspect(Object.keys(refs).length); inspect((await tools["notes-Page-receive"]({args:{value:ref("notes.Page.large")}})).value)'))
                 .toMatchObject({ outcomeStatus: 'succeeded', result: { output: ['0', String(140 * 1024)] } });
             expect(await run('inspect("should not run")', ['notes.Page.large']))
                 .toMatchObject({ error: { code: 'CONSOLE_INPUT_CAPACITY' } });
-            expect(await run('inspect("should not run")', ['notes.Page.secret']))
-                .toMatchObject({ outcomeStatus: 'rejected' });
+            expect(await run('inspect(refs.notes.Page.secret)', ['notes.Page.secret']))
+                .toMatchObject({ outcomeStatus: 'succeeded', result: { output: ['Hello'] } });
             const first = await run(`
 const send = tools["notes-Page-receive"];
 const saved = refs.notes.Page.text;
@@ -60,11 +60,11 @@ for (const value of [saved, ref("notes.Page.text"), marker, array]) {
     const received = await send({args:{value}});
     inspect(JSON.stringify((await send({args:{value:received.value}})).value));
 }
-try { await send({args:{value:{nested:marker}}}); } catch (err) { inspect(err.message); }
+inspect(JSON.stringify((await send({args:{value:{nested:marker,matrix:[[marker],["literal",marker]]}}})).value));
 `, ['notes.Page.text']);
             expect(first).toMatchObject({ outcomeStatus: 'succeeded', result: { output: [
                 '"$ref.notes.Page.secret"', '"$ref.notes.Page.secret"', '"Hello"', '["b","$$ref.example","a"]',
-                expect.stringContaining('direct array element'),
+                '{"nested":"Hello","matrix":[["Hello"],["literal","Hello"]]}',
             ] } });
             const later = await run(`
 try { await send({args:{value:saved}}); } catch (err) { inspect(err.code); }

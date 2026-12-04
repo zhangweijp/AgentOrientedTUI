@@ -80,14 +80,14 @@ describe('planning app factory', () => {
             expect(first).toMatchObject({ status: 'completed', result: { success: true } });
             const previous = run.sample().draft;
             const detail = previous.views.find(view => view.id === 'plan_detail')!;
-            const plan = { id: previous.viewContexts.plan_detail.planId, title: 'First plan', phases: [] };
+            const plan_id = previous.viewContexts.plan_detail.planId;
             const tool = Object.values(previous.tools).find(tool => tool.name === 'add_phase')!;
             expect(await create('Second plan')).toMatchObject({ status: 'completed', result: { success: true } });
             const current = run.sample().draft.views.find(view => view.id === detail.id)!;
             expect(current.body).toContain('Second plan');
             expect(current.viewInstanceId).not.toBe(detail.viewInstanceId);
             expect(await run.invokeTool(tool, { viewId: detail.id, viewInstanceId: detail.viewInstanceId },
-                { plan, title: 'Late phase' }, previous.viewContexts[detail.id])).toMatchObject({
+                { plan_id, title: 'Late phase' }, previous.viewContexts[detail.id])).toMatchObject({
                 status: 'rejected', issue: { code: 'VIEW_INSTANCE_REVOKED' },
             });
         } finally {

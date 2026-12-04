@@ -34,9 +34,9 @@ function draft(
             body: '[Stable task](tasks)',
         }],
         refs: {
-            [KEY]: { valueSchema: { type: 'object' }, scope: 'protected',
+            [KEY]: { valueSchema: { type: 'object' },
                 id: 'tasks', ownerViewId: 'workspace', ownerViewInstanceId: 'm:1',
-                refType: 'Task',
+
                 value: { id, status: 'pending' },
             },
         },
@@ -351,9 +351,9 @@ describe('Snapshot Ref identity, source scope and View generation', () => {
             }],
             refs: {
                 ...first.refs,
-                [secondKey]: { valueSchema: { type: 'object' }, scope: 'protected',
+                [secondKey]: { valueSchema: { type: 'object' },
                     id: 'tasks', ownerViewId: 'detail', ownerViewInstanceId: 'm:2',
-                    refType: 'Task', value: { id: 'entity-b' },
+                    value: { id: 'entity-b' },
                 },
             },
         });

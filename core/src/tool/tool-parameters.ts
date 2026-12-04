@@ -29,8 +29,6 @@ function captureDeclaration(input: unknown): JsonValue {
   measureJson(input, DECLARATION);
   return copyWireJson(input, DECLARATION);
 }
-const REF_VALUE = 'x-aotui-ref-value';
-const REF_KIND = 'x-aotui-ref-kind';
 const object = (value: JsonValue | undefined): value is JsonObject =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 const has = (value: JsonObject, key: string) => Object.hasOwn(value, key);
@@ -49,7 +47,7 @@ function diagnosticPath(path: string): string {
 }
 function childPath(path: string, key: string): string {
   const segment = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key) ? '.' + key : '[' + JSON.stringify(key) + ']';
-  return diagnosticPath(path + segment);
+  return path + segment;
 }
 function invalid(path?: string): never {
   throw new DeclarationError('PARAMETER_DECLARATION_INVALID', 'Expected a valid bounded tool parameter declaration.', path);
@@ -67,7 +65,7 @@ function kind(value: JsonValue | undefined, allowed: readonly string[], path = '
 }
 type ValueIssue = Readonly<{ path: string; message: string }>;
 type Check = (value: JsonValue, path: string) => ValueIssue | undefined;
-type Position = 'root' | 'parameter' | 'ref-item' | 'nested' | 'ref-value';
+type Position = 'root' | 'nested' | 'ref-value';
 
 const TYPE_RULES: Readonly<Record<string, readonly string[]>> = {
   string: ['minLength', 'maxLength'],
@@ -80,7 +78,12 @@ const TYPE_RULES: Readonly<Record<string, readonly string[]>> = {
 };
 
 function issue(path: string, message: string): ValueIssue {
-  return { path: diagnosticPath(path), message };
+  return { path, message };
+}
+
+const fullPaths = new WeakMap<ParameterDiagnostic, string>();
+export function fullParameterPath(diagnostic: ParameterDiagnostic): string | undefined {
+  return fullPaths.get(diagnostic) ?? diagnostic.path;
 }
 
 function bounds(field: JsonObject, min: string, max: string, path: string, integral = false) {
@@ -125,7 +128,7 @@ function valueCheck(schema: JsonObject): Check {
     if (parent) segments.pop();
     for (const part of segments) {
       if (Array.isArray(input)) {
-        location = diagnosticPath(location + '[' + part + ']');
+        location += '[' + part + ']';
         input = input[Number(part)];
       } else {
         location = childPath(location, part);
@@ -156,32 +159,8 @@ function valueCheck(schema: JsonObject): Check {
   };
 }
 
-function resolvedField(field: JsonObject): JsonObject {
-  if (has(field, REF_KIND)) return field[REF_VALUE] as JsonObject;
-  if (field.type === 'array' && object(field.items) && has(field.items, REF_KIND)) {
-    return Object.freeze({ ...field, items: resolvedField(field.items) });
-  }
-  return field;
-}
-
 function compileValue(field: JsonValue, path: string, position: Position): JsonObject {
   if (!object(field)) invalid(path);
-  if (has(field, REF_VALUE) || has(field, REF_KIND)) {
-    if (position !== 'parameter' && position !== 'ref-item') unsupported(childPath(path, REF_VALUE));
-    keys(field, [REF_KIND, REF_VALUE, 'description'], path);
-    if (typeof field[REF_KIND] !== 'string' || field[REF_KIND].trim().length === 0) {
-      invalid(childPath(path, REF_KIND));
-    }
-    if (!has(field, REF_VALUE)) invalid(childPath(path, REF_VALUE));
-    if (has(field, 'description') && typeof field.description !== 'string') invalid(childPath(path, 'description'));
-    const target = compileValue(field[REF_VALUE]!, childPath(path, REF_VALUE), 'ref-value');
-    return Object.freeze({
-      ...(has(field, 'description') ? { description: field.description! } : {}),
-      [REF_KIND]: field[REF_KIND]!,
-      [REF_VALUE]: target,
-    });
-  }
-
   const type = position === 'root'
     ? kind(field.type, ['object'], childPath(path, 'type'))
     : has(field, 'type') ? kind(field.type, Object.keys(TYPE_RULES), childPath(path, 'type')) : undefined;
@@ -199,8 +178,7 @@ function compileValue(field: JsonValue, path: string, position: Position): JsonO
     if ((position === 'root' || has(field, 'properties')) && !object(declared)) invalid(childPath(path, 'properties'));
     const properties: Record<string, JsonValue> = Object.create(null);
     for (const name of Object.keys(declared ?? {}).sort()) {
-      properties[name] = compileValue((declared as JsonObject)[name]!, childPath(childPath(path, 'properties'), name),
-        position === 'root' ? 'parameter' : 'nested');
+      properties[name] = compileValue((declared as JsonObject)[name]!, childPath(childPath(path, 'properties'), name), 'nested');
     }
     if (position === 'root' || declared !== undefined) schema.properties = Object.freeze(properties);
     const required = has(field, 'required') ? field.required : [];
@@ -228,7 +206,7 @@ function compileValue(field: JsonValue, path: string, position: Position): JsonO
     } else {
       if (prefix !== undefined) invalid(prefixPath);
       if (!object(field.items)) invalid(itemPath);
-      schema.items = compileValue(field.items, itemPath, position === 'parameter' ? 'ref-item' : 'nested');
+      schema.items = compileValue(field.items, itemPath, 'nested');
     }
   }
   if (type === 'string') bounds(field, 'minLength', 'maxLength', path, true);
@@ -250,10 +228,7 @@ function compileValue(field: JsonValue, path: string, position: Position): JsonO
 
   const result = Object.freeze(schema);
   if (has(field, 'default')) {
-    const defaultSchema = position === 'root' ? Object.freeze({ ...result, properties: Object.freeze(Object.fromEntries(
-      Object.entries(result.properties as JsonObject).map(([name, property]) => [name, resolvedField(property as JsonObject)]))) })
-      : resolvedField(result);
-    if (!Compile(defaultSchema as XSchema).Check(field.default)) invalid(childPath(path, 'default'));
+    if (!Compile(result as XSchema).Check(field.default)) invalid(childPath(path, 'default'));
   }
   return result;
 }
@@ -275,7 +250,10 @@ export function compileValueSchema(input: unknown): Readonly<
 > {
   try {
     const validate = valueCheck(compileValue(captureDeclaration(input), '$', 'ref-value'));
-    return Object.freeze({ ok: true, validate: (value: JsonValue) => validate(value, '$') });
+    return Object.freeze({ ok: true, validate(value: JsonValue) {
+      const failure = validate(value, '$');
+      return failure && { ...failure, path: diagnosticPath(failure.path) };
+    } });
   } catch (error) { return Object.freeze({ ok: false, issue: declarationIssue(error) }); }
 }
 
@@ -284,18 +262,21 @@ function finish(root: JsonValue): ToolParameterCompileResult {
   // existing limit and the parameter name as well as the nested JSON path.
   const schema = captureDeclaration(compileValue(root, '$', 'root')) as JsonObject;
   const fields = Object.entries(schema.properties as JsonObject).map(([name, declaration]) => {
-    const field = declaration as JsonObject, business = resolvedField(field);
-    const resolved = valueCheck(business);
+    const resolved = valueCheck(declaration as JsonObject);
     return { name, resolved };
   });
   const requiredNames = new Set(schema.required as readonly string[]);
   const check = (input: unknown): ToolParameterValidation => {
     const diagnostics: ParameterDiagnostic[] = [];
     const add = (failure: ValueIssue, parameter?: string) => {
-      if (diagnostics.length < 16) diagnostics.push(Object.freeze({
-        ...failure,
+      if (diagnostics.length >= 16) return;
+      const path = diagnosticPath(failure.path);
+      const diagnostic = Object.freeze({
+        path, message: failure.message,
         ...(parameter === undefined ? {} : { parameter: sanitizeDiagnosticText(parameter, 128).replace(/[\u0000-\u001f\u007f]/g, '?') }),
-      }));
+      });
+      if (path !== failure.path) fullPaths.set(diagnostic, failure.path);
+      diagnostics.push(diagnostic);
     };
     let value: JsonValue | undefined;
     try {

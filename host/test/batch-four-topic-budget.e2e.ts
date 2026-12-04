@@ -133,7 +133,7 @@ async function exercise(label: string, sessionId: string, run: RunTurn) {
     assert.ok(a && b && a.id !== b.id);
     const ref = (viewId: string) => appId + '.' + viewId + '.text';
     const edit = (id: string, viewId: string, text: string) =>
-        modelCall(id, editTool, { view_id: viewId, args: { expected: '$ref.' + ref(viewId), text } });
+        modelCall(id, editTool, { view_id: viewId, args: { expected: ref(viewId), text }, refSlots: ['expected'] });
     function page(request: Request, viewId: string) {
         const found = modelViews(request.body.messages).filter(view => view.appId === appId && view.id === viewId);
         assert.equal(found.length, 1);

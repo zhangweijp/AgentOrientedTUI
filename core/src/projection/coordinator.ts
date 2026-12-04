@@ -5,7 +5,7 @@ import { LOCAL_JSON_LIMITS, publicFrameIssue, refKey } from '../snapshot/snapsho
 import {
     SNAPSHOT_SCHEMA_VERSION,
     type JsonObject, type JsonValue, type MinimalViewType, type PreparedAppSnapshotDraft,
-    type StoredRef, type RefScope, type SnapshotCommitter,
+    type StoredRef, type SnapshotCommitter,
     type ToolDescriptor, type ViewSnapshot,
 } from '../snapshot/types.js';
 import { validateCapturedSnapshot } from '../snapshot/validate-snapshot.js';
@@ -14,9 +14,6 @@ import { ignoreNativePromiseRejection, prepareMountedFrame, ViewToolContractErro
 export interface AppFrameRef {
     readonly id: string;
     readonly value: JsonValue;
-    readonly refType?: string;
-    readonly scope: RefScope;
-    readonly itemType?: string;
     readonly valueSchema: JsonObject;
 }
 
@@ -154,11 +151,12 @@ export function commitAppFrame(projection: SemanticProjectionCoordinator, regist
             const captured = Object.hasOwn(view, 'refs') ? refs : [];
             if (!Array.isArray(captured))
                 throw new SnapshotDataError('SNAPSHOT_INVALID', '$.views[' + index + '].refs', 'Expected Ref array');
+            const refFields = ['id', 'value', 'valueSchema'];
             for (const [offset, ref] of captured.entries()) {
                 const path = '$.views[' + index + '].refs[' + offset + ']';
                 if (!ref || typeof ref !== 'object' || Array.isArray(ref) ||
-                    ['id', 'scope', 'value', 'valueSchema'].some(key => !Object.hasOwn(ref, key)) ||
-                    Object.keys(ref).some(key => !['id', 'scope', 'value', 'valueSchema', 'refType', 'itemType'].includes(key)))
+                    refFields.some(key => !Object.hasOwn(ref, key)) ||
+                    Object.keys(ref).some(key => !refFields.includes(key)))
                     throw new SnapshotDataError('SNAPSHOT_INVALID', path, 'Expected a complete Ref declaration');
             }
             return { view, key, type, name, body, refs: captured as readonly AppFrameRef[] };
@@ -256,12 +254,11 @@ export class SemanticProjectionCoordinator {
 
     #prepare({ views, refs, tools, viewTypes, accept, ids, viewContexts }: MountedFrame): PublishResult {
         const values: Record<string, StoredRef> = Object.create(null);
-        for (const { id, value, viewId, viewInstanceId, refType, scope, itemType, valueSchema } of refs) {
+        for (const { id, value, viewId, viewInstanceId, valueSchema } of refs) {
             const key = refKey(viewId, viewInstanceId, id);
             if (Object.hasOwn(values, key)) throw new SnapshotDataError('SNAPSHOT_INVALID', '$.refs', 'Duplicate Ref in App frame');
             if (valueSchema === undefined) throw new SnapshotDataError('SNAPSHOT_INVALID', 'Ref ' + viewId + '.' + id + '.valueSchema', 'Declare a schema for every published Ref.');
             values[key] = Object.freeze({ id, ownerViewId: viewId, ownerViewInstanceId: viewInstanceId,
-                scope, ...(refType === undefined ? {} : { refType }), ...(itemType === undefined ? {} : { itemType }),
                 valueSchema, value });
         }
         const definitions: Record<string, ToolDescriptor> = Object.create(null);

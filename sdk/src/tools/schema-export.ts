@@ -94,7 +94,7 @@ function childPosition(position: Position, key: string): Position {
     if (position !== 'schema') return 'data';
     if (key === 'properties') return 'schema-map';
     if (key === 'anyOf' || key === 'prefixItems') return 'schema-array';
-    if (key === 'items' || key === 'x-aotui-ref-value') return 'schema';
+    if (key === 'items') return 'schema';
     return 'data';
 }
 
@@ -189,7 +189,6 @@ function copyArray(input: unknown[], position: Position, path: string, depth: nu
 function copyObject(input: object, position: Position, path: string, depth: number, budget: Budget, schemaRoot: boolean,
     standard: boolean): Readonly<Record<string, unknown>> {
     const descriptors = Object.getOwnPropertyDescriptors(input);
-    const nominal = position === 'schema' && descriptors['x-aotui-ref-value'] !== undefined;
     const keys = Reflect.ownKeys(descriptors);
     if (keys.some(key => typeof key === 'symbol')) fail('TOOL_SCHEMA_INVALID', path, 'Symbol properties are not supported');
 
@@ -213,8 +212,7 @@ function copyObject(input: object, position: Position, path: string, depth: numb
         const nextPosition = position === 'schema'
             ? childPosition(position, key)
             : position === 'schema-map' ? 'schema' : 'data';
-        const value = copyValue(descriptor.value, nextPosition, keyPath, depth + 1, budget,
-            nominal && key === 'x-aotui-ref-value');
+        const value = copyValue(descriptor.value, nextPosition, keyPath, depth + 1, budget);
         if (schemaRoot && key === '$schema') {
             if (value !== draft && value !== draft + '#') {
                 fail('TOOL_SCHEMA_UNSUPPORTED', keyPath, 'Use the JSON Schema draft 2020-12 dialect.');

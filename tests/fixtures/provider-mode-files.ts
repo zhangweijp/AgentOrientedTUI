@@ -50,7 +50,7 @@ export default createApp({
                 Directory.frame({ body: 'Files A.txt and B.txt.' }),
                 ...Array.from(pages, ([name, { text, version, opening }]) => File.frame(({ ref }) => {
                     const writable = name !== 'A.txt' || aWritable;
-                    const content = ref('content', text, { scope: writable ? 'public' : 'private', schema: textSchema });
+                    const content = ref('content', text, { schema: textSchema });
                     return { key: opening, name, body: name + '\n' + text + '\n' + content.link('Content'),
                         context: { name, version, writable } };
                 })),

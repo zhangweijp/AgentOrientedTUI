@@ -8,7 +8,7 @@ import type {
 } from './app-interaction-types.js';
 import { selectSnapshot, SnapshotRequestError } from './snapshot-selection.js';
 import { collectCleanup, noCleanupIssues, type SampleResult, type SnapshotOwner } from './snapshot-sampling.js';
-import { inspectTurnRef, readTurnPublicRefs } from './public-refs.js';
+import { inspectTurnRef, readTurnRefs } from './read-refs.js';
 
 export interface SelectedApp extends RefArgumentSource {
     readonly receivers: ReadonlyMap<string, ReadonlyMap<string, ViewToolReceiver>>;
@@ -56,7 +56,7 @@ function rejectOperation(code: string, message: string, path?: string) {
     return reject(Object.freeze({ code, message, ...(path === undefined ? {} : { path }) }));
 }
 
-export function captureOperation(app: SelectedApp, request: Invocation) {
+export function captureOperation(app: SelectedApp, request: Extract<Invocation, { kind: 'closeView' }> | Omit<Extract<Invocation, { kind: 'tool' }>, 'refSlots'>) {
     const { appId, instanceId, views, tools } = app.snapshot;
     if (request.appId !== appId) return rejectOperation('APP_INSTANCE_MISMATCH', 'The request belongs to a different App.');
     const origin = { appId, instanceId, snapshotId: app.snapshotId };
@@ -276,9 +276,9 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
                     return authority.invoke(request, options, binding, app);
                 } catch { return Promise.resolve(refuse(invalidInvocation)); }
             },
-            readPublicRefs(addresses?: readonly string[]) {
+            readRefs(addresses?: readonly string[]) {
                 if (!binding.isCurrent()) return reject(inactive);
-                const result = readTurnPublicRefs(apps, addresses);
+                const result = readTurnRefs(apps, addresses);
                 return binding.isCurrent() ? result : reject(inactive);
             },
             inspectRef(address: string, mode: InspectRefMode) {

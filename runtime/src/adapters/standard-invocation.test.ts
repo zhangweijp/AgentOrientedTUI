@@ -238,7 +238,7 @@ it('binds the chosen candidate, shares per-page permissions across Native and PT
         expect(await readFile(join(folder, 'A.txt'), 'utf8')).toBe('Alpha');
 
         // Both Native and PTC succeed on authorized B.txt in the same Turn.
-        const args = { view_id: viewB.id, args: { text: '$ref.' + address } };
+        const args = { view_id: viewB.id, args: { text: address }, refSlots: ['text'] };
         const locator = { appId: app.appId, instanceId: app.instanceId, invocationId: bound.deriveInvocationId('call_0') };
         const receipt = completed(await bound.invokeNative(edit, args, 'call_0'));
         expect(await desktop.readReceipt(locator)).toEqual(receipt);
@@ -349,14 +349,14 @@ it('returns a local window change for an unsampled App and rejects a replaced op
     });
 });
 
-it('preserves LT-05 Native literal escapes, maxLength+1 boundary, cross-App subpaths, and pure Native required integer Ref', async () => {
+it('resolves explicit Native cross-App nested slots and writes literal text unchanged', async () => {
     const folder = await mkdtemp(join(tmpdir(), 'aotui-lt05-native-'));
     const sdkUrl = new URL('../../../sdk/dist/index.js', import.meta.url).href;
     const sourceModule = join(folder, 'source-app.mjs');
     const receiverModule = join(folder, 'receiver-app.mjs');
     const runApp = (code: string) => `
 import { createInterface } from 'node:readline';
-import { createApp, defineViewType, refParam } from ${JSON.stringify(sdkUrl)};
+import { createApp, defineViewType } from ${JSON.stringify(sdkUrl)};
 const app = ${code};
 const receive = app.connect(packet => process.stdout.write(JSON.stringify(packet) + '\\n'));
 createInterface({ input: process.stdin }).on('line', line => { if (line) receive(JSON.parse(line)); });
@@ -365,13 +365,12 @@ createInterface({ input: process.stdin }).on('line', line => { if (line) receive
     const Page = defineViewType({ name: 'Page', id: 'page', multiplicity: 'single' });
     app.defineViewTypes([Page]);
     const res = app.publish(() => [Page.frame(({ ref }) => {
-        ref('priority', 42, { scope: 'public', schema: { type: 'integer' } });
+        ref('priority', 42, { schema: { type: 'integer' } });
         ref('record', { title: 'Hello', items: ['first', 'second'] }, {
-            scope: 'public',
             schema: { type: 'object', properties: { title: { type: 'string' }, items: { type: 'array', items: { type: 'string' } } }, required: ['title', 'items'], additionalProperties: false },
         });
-        ref('badge', 'ok-badge', { scope: 'public', refType: 'Badge', schema: { type: 'string' } });
-        ref('secret', 'private-val', { scope: 'private', schema: { type: 'string' } });
+        ref('badge', 'ok-badge', { schema: { type: 'string' } });
+        ref('secret', 'private-val', { schema: { type: 'string' } });
         return { body: 'Source ready' };
     })]);
     if (!res.ok) throw new Error(res.issue.message);
@@ -388,7 +387,7 @@ createInterface({ input: process.stdin }).on('line', line => { if (line) receive
                     bounded: { type: 'string', maxLength: 6 },
                     tags: { type: 'array', items: { type: 'string' } },
                     payload: { type: 'object', properties: { note: { type: 'string' } }, required: ['note'], additionalProperties: false },
-                    badge: refParam('Badge', { type: 'string' }),
+                    badge: { type: 'string' },
                 },
                 required: ['priority', 'text'],
                 additionalProperties: false,
@@ -405,7 +404,16 @@ createInterface({ input: process.stdin }).on('line', line => { if (line) receive
         const desktop = await runtime.createDesktop();
         desktop.registerApp({ installationId: 'src', name: 'src_app', command: [process.execPath, sourceModule] });
         desktop.registerApp({ installationId: 'dst', name: 'dst_app', command: [process.execPath, receiverModule] });
-        const src = await desktop.openApp('src');
+        const src = await desktop.openApp('src', { policy: {
+            project({ source }) { return {
+                views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
+                refs: Object.values(source.refs).map(({ id: refId, ownerViewId: viewId }) => ({
+                    viewId, refId, ...(refId === 'secret' ? { consumers: [] } : {}),
+                })),
+                closeViewIds: [],
+            }; },
+            authorize: () => true, canReadReceipt: () => true,
+        } });
         const dst = await desktop.openApp('dst');
         const turn = desktop.beginTurn();
         const observed = await turn.observe([src, dst]);
@@ -415,44 +423,46 @@ createInterface({ input: process.stdin }).on('line', line => { if (line) receive
         const projectedTool = plan.tools.find(tool => tool.name === toolName)!;
         const argsSchema = (projectedTool.inputSchema.properties as JsonObject).args as JsonObject;
         const props = argsSchema.properties as Record<string, Record<string, unknown>>;
-        expect(props.text?.description).toContain('$ref.');
-        expect((props.bounded?.anyOf as Array<{ maxLength?: number }>)?.[0]?.maxLength).toBe(7); // maxLength + 1 escape headroom preserved!
+        expect(props.text).toEqual({ type: 'string' });
+        expect(projectedTool.inputSchema.required).toEqual(['args', 'refSlots']);
+        expect((props.bounded?.anyOf as Array<{ maxLength?: number }>)?.[0]?.maxLength).toBe(6);
         const bound = adopted(desktop, turn, plan);
 
-        // 1. Pure Native required integer via authorized integer Ref + multi-dollar literal + maxLength+1 boundary ($$ref.x -> 6-char $ref.x) + direct array element + nested JSON + cross-App subpath + nominal refParam!
+        // Explicit fields and deeply nested slots use the same adopted source.
         const ok = completed(await bound.invokeNative(toolName, { args: {
-            priority: `$ref.${src.appId}.page.priority`,
+            priority: `${src.appId}.page.priority`,
             text: '$$$ref.literal',
-            bounded: '$$ref.x',
-            tags: ['plain', '$$ref.item', `$ref.${src.appId}.page.record.items[1]`],
-            payload: { note: '$ref.nested-untouched' },
-            badge: `$ref.${src.appId}.page.badge`,
-        } }, 'lt05-ok'));
+            bounded: '$ref.x',
+            tags: ['plain', '$$ref.item', `${src.appId}.page.record.items[1]`],
+            payload: { note: `${src.appId}.page.record.title` },
+            badge: `${src.appId}.page.badge`,
+        }, refSlots: ['priority', 'tags[2]', 'payload.note', 'badge'] }, 'lt05-ok'));
         expect(ok.result.data).toEqual({
             priorityType: 'number',
             input: {
                 priority: 42,
-                text: '$$ref.literal',
+                text: '$$$ref.literal',
                 bounded: '$ref.x',
-                tags: ['plain', '$ref.item', 'second'],
-                payload: { note: '$ref.nested-untouched' },
+                tags: ['plain', '$$ref.item', 'second'],
+                payload: { note: 'Hello' },
                 badge: 'ok-badge',
             },
         });
 
-        // 2. Post-decode business maxLength=6 rejects 7-char decoded literal (7-char "$ref.xy" via 8-char "$$ref.xy", or 7-char "1234567")!
+        // The final business value still has the declared length bound.
         expect(await bound.invokeNative(toolName, { args: {
             priority: 1, text: 'ok', bounded: '1234567',
         } }, 'lt05-too-long')).toMatchObject({
             kind: 'invocation', result: { status: 'rejected', admitted: false, issue: { code: 'TOOL_INVALID_ARGS' } },
         });
 
-        // 3. Cross-App private Ref scope denial!
+        // A selected value remains readable while its explicit transfer is restricted.
         expect(await bound.invokeNative(toolName, { args: {
-            priority: 1, text: `$ref.${src.appId}.page.secret`,
-        } }, 'lt05-private')).toMatchObject({
-            kind: 'invocation', result: { status: 'rejected', admitted: false, issue: { code: 'TOOL_PERMISSION_DENIED' } },
+            priority: 1, text: `${src.appId}.page.secret`,
+        }, refSlots: ['text'] }, 'lt05-private')).toMatchObject({
+            kind: 'invocation', result: { status: 'rejected', admitted: false, issue: { code: 'REF_NOT_VISIBLE' } },
         });
+        expect(turn.inspectRef(`${src.appId}.page.secret`, 'value')).toEqual({ status: 'ready', value: 'private-val' });
         turn.release();
     } finally {
         try { expect((await runtime.beginClose().completion).resourcesReleased).toBe(true); }

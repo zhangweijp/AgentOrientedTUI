@@ -138,7 +138,7 @@ function harness(installed = [app('one')], options: SemanticAOTUIDrivenSourceOpt
                 adopt(selection) { return adopt(selection); },
                 invoke: (request, options) => clients.find(client => client.appId === request.appId)!.client.invoke(request, options),
                 inspectRef: () => ({ status: 'rejected', issue: { code: 'REF_NOT_VISIBLE', message: 'No mock data' } }),
-                readPublicRefs: () => ({ status: 'ready', refs: [] }),
+                readRefs: () => ({ status: 'ready', refs: [] }),
                 release() {
                     if (preparing === turn) preparing = undefined;
                     if (current === turn) current = undefined;
@@ -423,7 +423,7 @@ describe('SemanticAOTUIDrivenSource', () => {
     it('changes layout for the next Turn while preserving the adopted operation and independent close', async () => {
         const h = harness(), source = snapshot('one');
         h.snapshots.set('one', { ...source, views: [{ ...source.views[0]!, canClose: true }],
-            refs: [{ viewId: 'workspace', refId: 'selected', scope: 'public', valueSchema: { type: 'string' } }],
+            refs: [{ viewId: 'workspace', refId: 'selected', valueSchema: { type: 'string' } }],
         });
         const initial = await consume(h.source);
         const edit = findTool(initial, '-multi_open_file');
@@ -1012,8 +1012,8 @@ describe('model-visible presentation contract', () => {
         h.snapshots.set('one', { ...source, views: [
             { ...source.views[0]!, id: 'guide', type: 'Guide', viewInstanceId: 'guide-instance', static: true, toolIds: [], body },
             { ...source.views[0]!, body: body + '\n\n[Items](items)' },
-        ], refs: [{ viewId: 'workspace', refId: 'items', scope: 'protected',
-            itemType: 'Item', valueSchema: { type: 'array', items: { type: 'object' } } }] });
+        ], refs: [{ viewId: 'workspace', refId: 'items',
+            valueSchema: { type: 'array', items: { type: 'object' } } }] });
         const context = await consume(h.source);
         const staticViews = context.messages.filter(message => message.region === 'static' && String(message.content).startsWith('<view '));
         const ordinaryViews = projectionViews(context);
@@ -1034,8 +1034,8 @@ describe('model-visible presentation contract', () => {
         expect(Object.keys(context.tools)).toContain('one-AnyView-multi_open_file');
         expect((context.tools['one-AnyView-multi_open_file'].inputSchema as any).jsonSchema).toEqual({
             type: 'object',
-            properties: { args: source.tools[0].inputSchema },
-            required: ['args'],
+            properties: { args: source.tools[0].inputSchema, refSlots: expect.objectContaining({ type: 'array' }) },
+            required: ['args', 'refSlots'],
             additionalProperties: false,
         });
         await context.release!(); h.source.dispose();
@@ -1153,14 +1153,9 @@ describe('model-visible presentation contract', () => {
             type: 'object',
             properties: {
                 view_id: { type: 'string', description: 'Receiving AnyView page XML view_id.' },
-                args: {
-                    ...schema,
-                    properties: {
-                        filePath: { type: 'string', description: 'A compatible $ref.app_id.view_id.ref_id address is also accepted; escape literal "$ref." prefixes with an extra "$".' },
-                    },
-                },
+                args: schema, refSlots: expect.objectContaining({ type: 'array' }),
             },
-            required: ['view_id', 'args'],
+            required: ['view_id', 'args', 'refSlots'],
             additionalProperties: false,
         });
         expect((two.tools[name].inputSchema as any).jsonSchema).toEqual(projected);
@@ -1673,7 +1668,7 @@ describe('single projection contract (T06-T14, I07)', () => {
         const rootSchema = { type: 'object', properties: { nested: { type: 'string' } }, required: ['nested'], additionalProperties: false };
         h.snapshots.set('one', {
             ...source,
-            refs: [{ viewId: 'workspace', refId: 'doc', scope: 'private', valueSchema: rootSchema }],
+            refs: [{ viewId: 'workspace', refId: 'doc', valueSchema: rootSchema }],
         });
         const origBeginTurn = h.desktop.beginTurn.getMockImplementation()!;
         h.desktop.beginTurn.mockImplementation(() => {

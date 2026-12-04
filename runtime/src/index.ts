@@ -13,8 +13,8 @@ export { readAppManifest, type AppManifest } from './engine/app/manifest.js';
 export { AOTUIError } from '@aotui/core';
 export type {
     AdoptTurnResult, AppID, AppLaunchConfig, AppObservation, AppObserveResult, AppSelection, DesktopID, ErrorCode, InspectRefMode, InspectRefResult,
-    Invocation, InvokeResult, Issue, JsonObject, JsonValue, ObserveResult, PreviewResult, PublicRefValue, ReadPublicRefsResult,
-    Receipt, ReceiptAccess, ReceiptLocator, RefConsumer, RefDescriptor, RefGrant, RefIdentity, RefPath, RefSlot, ToolDescriptor,
+    Invocation, InvokeResult, Issue, JsonObject, JsonValue, ObserveResult, PreviewResult, RefValue, ReadRefsResult,
+    Receipt, ReceiptAccess, ReceiptLocator, RefConsumer, RefDescriptor, RefGrant, RefIdentity, RefPath, ToolDescriptor,
     ToolError, ToolResult, Turn, TurnSelection, ViewGrant, ViewSnapshot, WaitOptions,
 } from '@aotui/core';
 export type { AppInteractionPolicy, InvocationContext, ReceiptMetadata } from '@aotui/core/host';

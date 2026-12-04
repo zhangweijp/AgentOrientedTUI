@@ -10,7 +10,7 @@ import { compileToolParameters } from '@aotui/core';
 import { createRuntime, readAppManifest } from '@aotui/runtime';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 
-describe('Batch 1 refParam business contract and adapter projections', () => {
+describe('Shared business contract and adapter projections', () => {
     it('delivers declared Ref values and arbitrary bounded JSON through Native and run_code in a Worker', async () => {
         const folder = await mkdtemp(join(tmpdir(), 'aotui-ref-param-adapters-'));
         const appName = 'work_board';
@@ -18,7 +18,6 @@ describe('Batch 1 refParam business contract and adapter projections', () => {
         const values = ['$balance', 3.25, false, null, [1, 'mixed', false, null, { leaf: '$raw' }],
             { 'arbitrary-key': { another: [true, null] }, price: '$same' }];
         const originals = ['$ref.x', '$$ref.x', '$$$ref.x', '正文 $ref.x'];
-        const spellings = ['$$ref.x', '$$$ref.x', '$$$$ref.x', '正文 $ref.x'];
         const runtime = createRuntime({});
         let source: SemanticAOTUIDrivenSource | undefined;
         let current: Awaited<ReturnType<SemanticAOTUIDrivenSource['getContext']>> | undefined;
@@ -40,7 +39,7 @@ describe('Batch 1 refParam business contract and adapter projections', () => {
             const entryPath = join(folder, 'entry.mjs');
             await writeFile(entryPath, `import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { createApp, defineViewType, refParam } from '@aotui/sdk';
+import { createApp, defineViewType } from '@aotui/sdk';
 
 export const WorkItemSchema = {
     type: 'object', properties: { id: { type: 'string' }, title: { type: 'string' }, priority: { type: 'integer' } },
@@ -58,7 +57,7 @@ export const BoardType = defineViewType()({
         assign: {
             description: 'Assign the selected WorkItem.',
             inputSchema: { type: 'object', properties: {
-                item: refParam('WorkItem', WorkItemSchema), note: { type: 'string' },
+                item: WorkItemSchema, note: { type: 'string' },
             }, required: ['item'], additionalProperties: false },
             execute({ input }) {
                 return {
@@ -125,13 +124,11 @@ export default createApp({
         const { publish: publishAuthorFrame, readViewId } = app;
         publishAuthorFrame(() => [BoardType.frame(({ ref }) => {
                     ref('work_item', ${JSON.stringify(workItem)}, {
-                        scope: 'public',
-                        refType: 'WorkItem',
                         schema: WorkItemSchema,
                     });
-                    ref('fast', 'fast', { scope: 'public', schema: { type: 'string' } });
-                    ref('turbo', 'turbo', { scope: 'public', schema: { type: 'string' } });
-                    ref('wrong_value', 'text', { scope: 'protected', refType: 'WorkItem', schema: { type: 'string' } });
+                    ref('fast', 'fast', { schema: { type: 'string' } });
+                    ref('turbo', 'turbo', { schema: { type: 'string' } });
+                    ref('wrong_value', 'text', { schema: { type: 'string' } });
                     return { key: 'work', name: 'Work board', body: 'Work item ready for selection.', context: { path: ${JSON.stringify(folder)} } };
                 })]);
         if (readViewId(BoardType, 'work') !== 'board_1') throw new Error('Plain author did not receive the committed View ID');
@@ -143,24 +140,20 @@ export default createApp({
             const exported = BoardType.tools.assign.inputSchema;
             const itemSchema = exported.properties.item;
             expect(itemSchema).toEqual({
-                'x-aotui-ref-kind': 'WorkItem',
-                'x-aotui-ref-value': {
-                    type: 'object',
-                    required: ['id', 'priority', 'title'],
-                    properties: {
-                        id: { type: 'string' },
-                        title: { type: 'string' },
-                        priority: { type: 'integer' },
-                    },
-                    additionalProperties: false,
+                type: 'object',
+                required: ['id', 'priority', 'title'],
+                properties: {
+                    id: { type: 'string' },
+                    title: { type: 'string' },
+                    priority: { type: 'integer' },
                 },
+                additionalProperties: false,
             });
-            expect(itemSchema).not.toHaveProperty('type');
             expect(itemSchema).not.toHaveProperty('minLength');
 
             const compiled = compileToolParameters(exported);
             expect(compiled.ok).toBe(true);
-            if (!compiled.ok) throw new Error('Expected WorkItem refParam schema to compile');
+            if (!compiled.ok) throw new Error('Expected WorkItem business schema to compile');
 
             const { buildAoappManifest, writeAoappManifest } = await import(
                 pathToFileURL(resolve(root, 'sdk/bin/generate-aoapp.mjs')).href
@@ -181,10 +174,10 @@ export default createApp({
             const nativeTool = current.tools[appId + '-Board-assign'];
             expect(nativeTool).toBeDefined();
             const nativeSchema = nativeTool!.inputSchema as { jsonSchema: Record<string, any> };
-            expect(nativeSchema.jsonSchema.properties.args.properties.item).toEqual({
-                type: 'string',
-                description: expect.stringMatching(/WorkItem.*\$ref\.app_id\.view_id\.ref_id/),
+            expect(nativeSchema.jsonSchema.properties.args.properties.item).toMatchObject({
+                anyOf: [{ type: 'object' }, { type: 'string' }],
             });
+            expect(nativeSchema.jsonSchema.required).toContain('refSlots');
 
             expect(current.tools.run_code).toBeDefined();
             const projections = current.messages.filter(message => message.role === 'user' && message.region === 'projection' &&
@@ -193,8 +186,7 @@ export default createApp({
             const bindingsMatch = String(projections[0]!.content).match(/<console_bindings>\n([\s\S]*?)\n<\/console_bindings>/);
             expect(bindingsMatch).not.toBeNull();
             const declaration = bindingsMatch![1]!.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
-            expect(declaration).toContain('readonly item: RefArgument');
-            expect(declaration).toContain('"item" require ref(address) from a published "WorkItem".');
+            expect(declaration).toContain('readonly item: Argument<');
             expect(declaration).toContain('readonly body: BusinessArgument');
             expect(declaration).toContain('work_item');
 
@@ -206,10 +198,9 @@ export default createApp({
                 },
             }, 'native-bad');
             expect(rejectedNative).toMatchObject({ outcomeStatus: 'rejected', error: { code: 'TOOL_INVALID_ARGS', message: expect.stringContaining('$.args.item') } });
-            expect(rejectedNative?.error?.message).toContain('not marked as a Ref');
-            expect(rejectedNative?.error?.message).toContain('literal "$ref." prefix');
+            expect(rejectedNative?.error?.message).toContain('refSlots');
             const wrongRef = await current.executeTool!(appId + '-Board-assign', {
-                view_id: 'board_1', args: { item: '$ref.' + appId + '.board_1.wrong_value' },
+                view_id: 'board_1', args: { item: appId + '.board_1.wrong_value' }, refSlots: ['item'],
             }, 'native-wrong-shape');
             expect(wrongRef).toMatchObject({ outcomeStatus: 'rejected',
                 error: { code: 'REF_VALUE_UNSUPPORTED', message: expect.stringContaining('$.args.item') } });
@@ -217,9 +208,9 @@ export default createApp({
             const nativeResult = await current.executeTool!(appId + '-Board-assign', {
                 view_id: 'board_1',
                 args: {
-                    item: '$ref.' + appId + '.board_1.work_item',
+                    item: appId + '.board_1.work_item',
                     note: 'via-native',
-                },
+                }, refSlots: ['item'],
             }, 'native-ok');
             expect(nativeResult).toMatchObject({
                 outcomeStatus: 'succeeded',
@@ -243,35 +234,31 @@ export default createApp({
             const consoleResult = await current.executeTool!('run_code', {
                 imports: [appId + '.board_1.work_item'],
                 code: `
-let literalError, inlineError;
+let literalError;
 try {
     await tools[${JSON.stringify(appId + '-Board-assign')}]({ view_id: 'board_1', args: { item: 'literal-string-not-a-ref', note: 'bad-console' } });
 } catch (error) {
     literalError = { code: error?.code, message: error?.message };
 }
-try {
-    await tools[${JSON.stringify(appId + '-Board-assign')}]({ view_id: 'board_1', args: { item: refs.${appId}.board_1.work_item, note: 'inline-console' } });
-} catch (error) {
-    inlineError = error?.code ?? String(error);
-}
+const inline = await tools[${JSON.stringify(appId + '-Board-assign')}]({ view_id: 'board_1', args: { item: refs.${appId}.board_1.work_item, note: 'inline-console' } });
 const ok = await tools[${JSON.stringify(appId + '-Board-assign')}]({ view_id: 'board_1', args: { item: ref(${JSON.stringify(appId + '.board_1.work_item')}), note: 'via-console' } });
 const roundTrips = [];
 for (const body of ${JSON.stringify(values)}) {
     roundTrips.push(await tools[${JSON.stringify(toolName)}]({ view_id: 'board_1', args: { body, values: [body, null], nested: { payload: body } } }));
 }
-console.log(JSON.stringify({ literalError, inlineError, ok, roundTrips }));
+console.log(JSON.stringify({ literalError, inline, ok, roundTrips }));
 `,
             }, 'console-ok');
             expect(consoleResult, JSON.stringify(consoleResult)).toMatchObject({ outcomeStatus: 'succeeded' });
             const parsedOutput = JSON.parse(String((consoleResult!.result as { output: string[] }).output[0]));
             expect(parsedOutput.literalError).toMatchObject({ code: 'TOOL_INVALID_ARGS', message: expect.stringContaining('ref("app_id.view_id.ref_id")') });
             expect(parsedOutput.literalError.message).toContain('$.args.item');
-            expect(parsedOutput.inlineError).toBe('TOOL_INVALID_ARGS');
+            expect(parsedOutput.inline).toMatchObject({ received: workItem, calls: 2 });
             expect(parsedOutput.ok).toEqual({
                 received: workItem,
                 frozen: true,
                 note: 'via-console',
-                calls: 2,
+                calls: 3,
             });
             expect(parsedOutput.roundTrips).toEqual(expected.map(result => ({ ...result, calls: result.calls + values.length })));
             const largeLiteral = { ...parameters(null), body: 'x'.repeat(130 * 1024) };
@@ -280,12 +267,12 @@ console.log(JSON.stringify({ literalError, inlineError, ok, roundTrips }));
 
             // D5-A: generation accepts both addresses; only the original business enum authorizes the resolved array.
             const choiceName = appId + '-Board-choices';
-            const fast = '$ref.' + appId + '.board_1.fast';
-            const turbo = '$ref.' + appId + '.board_1.turbo';
-            const choiceInput = (address: string) => ({ view_id: 'board_1', args: { choices: [address] } });
+            const fast = appId + '.board_1.fast';
+            const turbo = appId + '.board_1.turbo';
+            const choiceInput = (address: string) => ({ view_id: 'board_1', args: { choices: [address] }, refSlots: ['choices[0]'] });
             const projected = (current.tools[choiceName]!.inputSchema as { jsonSchema: Record<string, unknown> }).jsonSchema;
             expect(projected).toMatchObject({ properties: { args: { properties: { choices: { anyOf: [
-                { type: 'array', items: { type: 'string' } }, { type: 'string', description: expect.stringContaining('$ref.') },
+                { type: 'array', items: { type: 'string' } }, { type: 'string' },
             ] } } } } });
             expect(BoardType.tools.choices.inputSchema.properties.choices.enum).toEqual([['fast']]);
             const rejectedChoice = await current.executeTool!(choiceName, choiceInput(turbo), 'choice-turbo');
@@ -294,16 +281,17 @@ console.log(JSON.stringify({ literalError, inlineError, ok, roundTrips }));
             } });
             const validChoice = await current.executeTool!(choiceName, {
                 view_id: 'board_1',
-                args: { choices: [fast], literal_const: spellings[0], tuple: spellings.slice(0, 3), escaped: spellings, nested: { literal: '$ref.x' } },
+                args: { choices: [fast], literal_const: originals[0], tuple: originals.slice(0, 3), escaped: originals, nested: { literal: '$ref.x' } },
+                refSlots: ['choices[0]'],
             }, 'choice-fast');
             expect(validChoice).toMatchObject({ outcomeStatus: 'succeeded', result: {
                 calls: 1, hasDefault: false, input: { choices: ['fast'], literal_const: originals[0], tuple: originals.slice(0, 3), escaped: originals, nested: { literal: '$ref.x' } },
             } });
             const consoleChoice = await current.executeTool!('run_code', { code: `
 let rejected;
-try { await tools[${JSON.stringify(choiceName)}]({ view_id: 'board_1', args: { choices: [ref(${JSON.stringify(turbo.slice(5))})] } }); }
+try { await tools[${JSON.stringify(choiceName)}]({ view_id: 'board_1', args: { choices: [ref(${JSON.stringify(turbo)})] } }); }
 catch (error) { rejected = { code: error.code, message: error.message }; }
-const ok = await tools[${JSON.stringify(choiceName)}]({ view_id: 'board_1', args: { ...${JSON.stringify({ literal_const: originals[0], tuple: originals.slice(0, 3), escaped: originals, nested: { literal: '$ref.x' } })}, choices: [ref(${JSON.stringify(fast.slice(5))})] } });
+const ok = await tools[${JSON.stringify(choiceName)}]({ view_id: 'board_1', args: { ...${JSON.stringify({ literal_const: originals[0], tuple: originals.slice(0, 3), escaped: originals, nested: { literal: '$ref.x' } })}, choices: [ref(${JSON.stringify(fast)})] } });
 console.log(JSON.stringify({ rejected, ok }));
 ` }, 'choice-console');
             expect(consoleChoice).toMatchObject({ outcomeStatus: 'succeeded' });
@@ -315,12 +303,12 @@ console.log(JSON.stringify({ rejected, ok }));
             const writeTool = appId + '-Board-write_text';
             const writeSchema = current.tools[writeTool]!.inputSchema as { jsonSchema: Record<string, any> };
             expect(writeSchema.jsonSchema.properties.args.properties.value).toMatchObject({ anyOf: [
-                { enum: spellings }, { type: 'string', description: expect.stringContaining('$ref.') },
+                { enum: originals }, { type: 'string' },
             ] });
             expect(declaration).toContain(JSON.stringify(originals[1]));
             const rejectedText = await current.executeTool!(writeTool, { view_id: 'board_1', args: { value: 'turbo' } }, 'native-bad-text');
             expect(rejectedText).toMatchObject({ outcomeStatus: 'rejected', error: { code: 'TOOL_INVALID_ARGS' } });
-            for (const [index, value] of spellings.entries()) {
+            for (const [index, value] of originals.entries()) {
                 expect(await current.executeTool!(writeTool, { view_id: 'board_1', args: { value } }, 'text-' + index))
                     .toMatchObject({ outcomeStatus: 'succeeded' });
             }
@@ -343,21 +331,21 @@ for (const value of ${JSON.stringify(originals)}) {
             await current.adopt!();
             const assign = appId + '-Board-assign';
             const refusals = [
-                ['malformed', '$ref.incomplete', 'TOOL_INVALID_ARGS'],
-                ['wrong-kind', '$ref.' + appId + '.board_1.fast', 'REF_TYPE_MISMATCH'],
-                ['absent-source', '$ref.absent.board_1.work_item', 'REF_NOT_VISIBLE'],
+                ['malformed', 'incomplete', 'TOOL_INVALID_ARGS'],
+                ['wrong-kind', appId + '.board_1.fast', 'REF_VALUE_UNSUPPORTED'],
+                ['absent-source', 'absent.board_1.work_item', 'REF_NOT_VISIBLE'],
             ] as const;
             for (const [id, item, code] of refusals) {
-                const refused = await current.executeTool!(assign, { view_id: 'board_1', args: { item } }, id);
+                const refused = await current.executeTool!(assign, { view_id: 'board_1', args: { item }, refSlots: ['item'] }, id);
                 expect(refused, JSON.stringify({ id, refused })).toMatchObject({ outcomeStatus: 'rejected', error: { code } });
             }
             const denied = await current.executeTool!('run_code', { code:
-                'const codes = []; for (const item of ' + JSON.stringify(refusals.map(entry => entry[1].slice(5))) + ') {'
+                'const codes = []; for (const item of ' + JSON.stringify(refusals.map(entry => entry[1])) + ') {'
                 + 'try { await tools[' + JSON.stringify(assign) + ']({ view_id: "board_1", args: { item: ref(item) } }); }'
                 + 'catch (error) { codes.push(error.code ?? error.message); }} console.log(JSON.stringify(codes));' }, 'ref-checks');
             expect(denied).toMatchObject({ outcomeStatus: 'succeeded' });
-            expect(JSON.parse(String((denied!.result as { output: string[] }).output[0]))).toEqual(['Supply a bare Ref address.', 'REF_TYPE_MISMATCH', 'REF_NOT_VISIBLE']);
-            expect(await current.executeTool!(assign, { view_id: 'board_1', args: { item: '$ref.' + appId + '.board_1.work_item' } }, 'after-ref-checks'))
+            expect(JSON.parse(String((denied!.result as { output: string[] }).output[0]))).toEqual(['Supply a bare Ref address.', 'REF_VALUE_UNSUPPORTED', 'REF_NOT_VISIBLE']);
+            expect(await current.executeTool!(assign, { view_id: 'board_1', args: { item: appId + '.board_1.work_item' }, refSlots: ['item'] }, 'after-ref-checks'))
                 .toMatchObject({ outcomeStatus: 'succeeded', result: { calls: 1, received: workItem } });
         } finally {
             await current?.release?.();
@@ -397,7 +385,7 @@ export default createApp({ app_name: 'workspace', initialize(app) {
     function publish() {
         const views = [Editor.frame(({ ref }) => {
             if (step > 0) ref('choice', step < 4 ? (step === 1 ? 'fast' : 'accurate') : 7,
-                { scope: step < 4 ? 'public' : step === 4 ? 'protected' : 'private', schema: { type: step < 4 ? 'string' : 'integer' } });
+                { schema: { type: step < 4 ? 'string' : 'integer' } });
             return { key: 'first', body: 'Editor step ' + step };
         })];
         if (step >= 2 && step < 5) views.push(Editor.frame({ key: 'second', body: 'Second Editor' }));
@@ -412,7 +400,7 @@ export default createApp({ app_name: 'workspace', initialize(app) {
 import { createApp, defineViewType } from '@aotui/sdk';
 const Invalid = defineViewType({ name: 'Draft', multiplicity: 'single', tools: {
     revise: { description: 'A Core-valid declaration outside the model profile.', inputSchema: {
-        type: 'object', properties: { choice: { type: 'array', items: { type: 'string' }, anyOf: [{ const: ['fast'] }] } }, required: ['choice'],
+        type: 'object', properties: { choice: { type: 'array', items: { type: 'string' }, description: 'x'.repeat(65300) } }, required: ['choice'],
     }, execute() { throw Error('A compiler-excluded tool must not enter the handler'); } },
 } });
 export default createApp({ app_name: 'compiler_fault', initialize(app) {
@@ -439,7 +427,7 @@ export default createApp({ app_name: 'compiler_fault', initialize(app) {
             const schema = (context.tools[name]!.inputSchema as { jsonSchema: unknown }).jsonSchema;
             schemas.push(schema);
             expect(schema).toEqual(schemas[0]);
-            expect(schema).toMatchObject({ required: ['view_id', 'args'], properties: { view_id: { type: 'string' }, args: { required: ['choice'] } } });
+            expect(schema).toMatchObject({ required: ['view_id', 'args', 'refSlots'], properties: { view_id: { type: 'string' }, args: { required: ['choice'] } } });
             const preview = await running.preview();
             if (preview.status !== 'previewed') throw Error(preview.issue.code);
             expect(preview.views.filter(view => view.type === 'Editor')).toHaveLength(step >= 2 && step < 5 ? 2 : 1);
@@ -462,7 +450,7 @@ export default createApp({ app_name: 'compiler_fault', initialize(app) {
         expect(context.tools[other.appId + '-Editor-save']).toBeDefined();
         expect(Object.keys(context.tools).filter(name => name.startsWith(bad.appId + '-'))).toEqual([]);
         expect(JSON.stringify(context.messages)).toContain('MODEL_TOOL_SCHEMA_UNSUPPORTED');
-        expect(JSON.stringify(context.messages)).toContain('$.properties.choice.anyOf');
+        expect(JSON.stringify(context.messages)).toContain('Encoded JSON exceeds');
         expect(JSON.stringify(context.messages)).toContain('Healthy business data');
         await context.adopt!();
         expect(await bad.preview()).toEqual(before);
@@ -500,7 +488,7 @@ it.each(['ordinary', 'all-filtered', 'receiver-closed'])('adopts one actual Work
         await writeFile(entry, `
 import {createApp,defineViewType} from ${JSON.stringify(sdk)};
 const mode = ${JSON.stringify(mode)};
-const unsupported = {type:'object',properties:{choice:{type:'array',items:{type:'string'},anyOf:[{const:['fast']}]}},required:['choice']};
+const unsupported = {type:'object',properties:{choice:{type:'array',items:{type:'string'},description:'x'.repeat(65300)}},required:['choice']};
 const readInput = {type:'object',properties:{number:{type:'integer'}},required:['number']};
 const empty = {type:'object',properties:{},additionalProperties:false};
 export default createApp({app_name:'narrow',initialize(app){
@@ -517,7 +505,7 @@ export default createApp({app_name:'narrow',initialize(app){
     function show() {
         const result=app.publish(()=>mode==='receiver-closed'&&version===2?[]:[detail.frame(({ ref }) => {
             ref('value',version,{
-                scope:version===1?'public':'private',refType:'Number',schema:{type:'integer'}
+                schema:{type:'integer'}
             });
             return {body:'version-'+version,context:{version}};
         })]);
@@ -591,7 +579,7 @@ export default createApp({app_name:'narrow',initialize(app){
                     ? { status: 'rejected', admitted: true, issue: { code: 'VIEW_INSTANCE_REVOKED' } }
                     : { status: 'completed', admitted: true, result: { success: true, data: { closeCalled: true } } });
                 if (mode === 'all-filtered') return;
-                const result = await modelContext!.executeTool!('narrow-Detail-read', { args: { number: '$ref.' + ref } }, 'native-frozen');
+                const result = await modelContext!.executeTool!('narrow-Detail-read', { args: { number: ref }, refSlots: ['number'] }, 'native-frozen');
                 if (mode === 'receiver-closed') {
                     expect(result).toMatchObject({ error: { code: 'VIEW_INSTANCE_REVOKED' } });
                     return;

@@ -65,9 +65,7 @@ const changes: string[] = [];
 const source = localApp('library', 'library-run', [{ name: 'List', multiplicity: 'single', contextual: false, tools: [] }]);
 const editor = localApp('editor', 'editor-run', [{ name: 'Detail', multiplicity: 'single', contextual: true, tools: [{
     name: 'insert', description: 'Insert the selected document title into this draft.',
-    inputSchema: { type: 'object', properties: { document: {
-        'x-aotui-ref-kind': 'Document', 'x-aotui-ref-value': documentSchema,
-    } }, required: ['document'] },
+    inputSchema: { type: 'object', properties: { document: documentSchema }, required: ['document'] },
     enabled: context => context?.enabled === true,
     execute({ document }, context): ToolResult {
         check(document && typeof document === 'object' && 'title' in document && typeof document.title === 'string',
@@ -92,7 +90,7 @@ function select(snapshot: AppObservation) {
 
 function showLibrary(title: string) {
     source.publish(() => ({ views: [{ type: 'List', body: '[' + title + '](doc)', refs: [{
-        id: 'doc', refType: 'Document', scope: 'public', valueSchema: documentSchema, value: { title },
+        id: 'doc', valueSchema: documentSchema, value: { title },
     }] }] }));
 }
 
@@ -120,7 +118,7 @@ async function observePair(): Promise<{ turn: Turn; draft: AppObservation }> {
 const address = 'library.List.doc';
 function insert(draft: AppObservation, invocationId: string): Invocation {
     return { kind: 'tool', appId: draft.appId, toolId: draft.tools[0].id, viewId: draft.views[0].id, invocationId,
-        args: { document: address }, refSlots: [{ param: 'document' }] };
+        args: { document: address }, refSlots: ['document'] };
 }
 try {
     showLibrary('Guide v1');

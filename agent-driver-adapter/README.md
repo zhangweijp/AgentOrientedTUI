@@ -33,20 +33,18 @@ The Source forwards `attention_requested` from a current, enabled App to the Dri
 
 Each adopted Context emits frozen `static` messages (the AOTUI instruction and any static View whose body was adopted) plus at most one `projection` `user` message (`<aotui_projection>`) containing Desktop metadata, escaped `<console_bindings>`, `<aotui_diagnostic>` items, `<aotui_attention>` notices, and selected ordinary Views ordered by their latest presentation content-change time. Ordinary App/View closes do not remove already-adopted static messages; `resetStaticPresentation()` (used on history compaction) and `setAppsEnabled` / `setAppEnabled` rebuild or revoke static knowledge as authorized. `managementOnly` recovery turns preserve the last normal turn's `staticMessages`, `presentations`, and `presentationTime`.
 
-Use the App or Desktop interaction policy to allow an entire Ref for specific
-receiving mounts when needed. View blocks in the Projection show the selected Ref addresses.
-`system-inspect_ref` can read a visible declaration with `mode: "schema"` (returning
-the root declared `schema` and parsed `path`) and an original public value with
-`mode: "value"`. Its address is the bare `app_id.view_id.ref_id` followed by any
-selected JSON path. Business tools place business arguments under `args` (`{ args }`
-for `single` ViewTypes, `{ view_id, args }` for `multiple` ViewTypes) across both
-Native and Console entrances. Inside `args`, Native Tool arguments encode a
-reference as `"$ref.app_id.view_id.ref_id"`. At a root business field or a direct
-array element inside `args`, add one leading dollar sign to send a literal starting
-with one or more dollar signs followed by `ref.`. In Console code,
-`ref("app_id.view_id.ref_id")` passes a reference inside `args`. Ordinary strings
-and imported values retain their contents. After resolution, Core validates the
-input against the original App declaration.
+Use `system-inspect_ref` with a bare Ref address to read the adopted root
+schema and selected path (`mode: "schema"`) or the frozen value (`mode: "value"`).
+App and Desktop policies can grant explicit transfer to particular receiving
+openings. Business parameters go under `args`. Multiple-instance tools also
+receive the target page's `view_id` on the call envelope.
+
+Native calls put the bare address in the business value and mark its location
+in `refSlots`. For example, pass `{"args":{"invitation":{"person":"contacts.list.people[0]"}},"refSlots":["invitation.person"]}`.
+Use `refSlots: []` for literal arguments. The Console takes
+`ref("contacts.list.people[0]")` at the same position inside `args` and
+collects the paths automatically. Unmarked strings and imported data retain
+their contents. Core validates the expanded result against the App's declaration.
 
 When App access is enabled, the Source advertises `system-open_app` and `system-close_app` with required string `installation_id` and `app_id`, respectively. Choose the applicable ID from the current Context's Desktop list. Open accepts only an installation with no retained owner. Close uses the exact appId and instanceId captured by the Context, even while that owner is closing; it does not open a replacement. A settled close attempt with resourcesReleased=false is not a released installation. An ineligible target is rejected. `setAppsEnabled(false)` removes these App controls. Desktop previews show installation state for inspection. Context tools and their targets are scoped to the conversation.
 
@@ -109,7 +107,7 @@ writes. Recovering conversation history starts with an empty Console scope.
 
 Each run gets a new binding of `refs` and `tools` from the adopted request.
 Omitting `imports` or passing `[]` starts with an empty `refs` object.
-List bare public addresses to load selected values for calculations. A failed Ref grant or batch size check rejects the program before it starts.
+List bare addresses to load selected values for calculations. A failed Ref grant or batch size check rejects the program before it starts.
 A saved copy can outlive its source App. Saved Tool handles and Ref markers expire at the end of their run. A reusable function can look up `tools[name]` when it
 is called in a new run. Output and pending callbacks are scoped to their own
 run. Use separate local names when saving copies of the Console bindings.

@@ -1,4 +1,4 @@
-import { createApp, defineViewType, refParam, type ArgsOf, type JsonValue,
+import { createApp, defineViewType, type ArgsOf, type JsonValue,
     type StandardJSONSchemaV1, type ViewType } from '@aotui/sdk';
 // @ts-expect-error Per-page author bindings have left the root entry.
 import type { ViewBindings } from '@aotui/sdk';
@@ -8,8 +8,8 @@ import type { ToolBinding } from '@aotui/sdk';
 type DetailContext = { record: { id: string } };
 const Detail = defineViewType<DetailContext>()({ multiplicity: 'multiple', name:'Detail', idPrefix: 'one', tools:{
     use: { description:'Use a ref',
-        inputSchema:{ type: 'object', properties: { selected:refParam('Item',{ type: 'object', properties: { id:{ type: 'string' } }, required: ['id'] }),
-            many:{ type: 'array', items: refParam('Item',{ type: 'object', properties: { name:{ type: 'string' } }, required: ['name'] }) } }, required: ['selected'] } as const,
+        inputSchema:{ type: 'object', properties: { selected:{ type: 'object', properties: { id:{ type: 'string' } }, required: ['id'] },
+            many:{ type: 'array', items: { type: 'object', properties: { name:{ type: 'string' } }, required: ['name'] } } }, required: ['selected'] } as const,
         execute({ input: { selected, many }, context }) {
             const id: string = selected.id;
             const name: string | undefined = many?.[0]?.name;
@@ -47,11 +47,11 @@ const Editor = defineViewType<EditorContext>()({ multiplicity: 'multiple', name:
         replace: {
             description: 'Replace selected text',
             inputSchema: { type: 'object', properties: {
-                target: refParam('Item', { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] }),
+                target: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
                 text: { type: 'string' },
                 mode: { type: 'string', const: 'safe' },
                 segments: { type: 'array', items: { type: 'string' } },
-                tags: { type: 'array', items: refParam('Tag', { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] }) },
+                tags: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] } },
             }, required: ['target', 'text', 'segments'] } as const,
             enabled: ({ context }) => context.writable,
             execute({ input, context }) {
@@ -146,7 +146,6 @@ declare const standardObject: StandardJSONSchemaV1<{
     optional?: string;
     pair: [string, number];
 }, { must: number; optional: string; pair: [number, number] }>;
-declare const standardValue: StandardJSONSchemaV1<{ path: string }, { path: number }>;
 const standardUntyped = { '~standard': { version: 1, vendor: 'tests', jsonSchema: {
     input: () => ({ type: 'object', properties: {} }), output: () => ({ type: 'object', properties: {} }),
 } } } as const;
@@ -168,11 +167,11 @@ const Inputs = defineViewType({
             },
         },
         json: {
-            description: 'Compose business JSON and a nominal Ref',
+            description: 'Compose ordinary business JSON',
             inputSchema: {
                 type: 'object', properties: {
                     pattern: { type: 'string' }, $schema: { type: 'boolean' },
-                    optional: { default: 'initial', type: 'string' }, item: refParam('File', standardValue),
+                    optional: { default: 'initial', type: 'string' }, item: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
                     tuple: { type: 'array', prefixItems: [{ type: 'number' }, { const: 'fixed' }], items: false, minItems: 2 },
                 },
                 required: ['pattern', '$schema', 'item', 'tuple'],
@@ -253,8 +252,8 @@ void Unions;
 
 const choice = { anyOf: [{ const: 'fast' }, { const: 'accurate' }] } as const;
 Unions.frame(({ ref }) => {
-    const current = ref('current_choice', 'fast', { scope: 'public', schema: choice });
+    const current = ref('current_choice', 'fast', { schema: choice });
     // @ts-expect-error A pure anyOf publication must match a declared branch.
-    ref('current_choice', 'turbo', { scope: 'public', schema: choice });
+    ref('current_choice', 'turbo', { schema: choice });
     return { body: current.link('Current') };
 });

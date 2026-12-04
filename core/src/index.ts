@@ -5,7 +5,7 @@ export type { ViewToolInvocationTerminal } from './tool/invocation-terminal.js';
 export type { AppLaunchConfig } from './app/app-config.interface.js';
 export type { AppID, DesktopID } from './app/identity.js';
 export { isInstanceName, isRefId, isToolName, isViewTypeName } from './snapshot/types.js';
-export type { JsonObject, JsonValue, MinimalViewType, RefScope, ToolDescriptor, ViewMultiplicity, ViewSnapshot } from './snapshot/types.js';
+export type { JsonObject, JsonValue, MinimalViewType, ToolDescriptor, ViewMultiplicity, ViewSnapshot } from './snapshot/types.js';
 export {
     canonicalJson, checkJsonLimits, checkWireJson, copyJson, copyWireJson,
     isSafeJsonNumber, isSnapshotDataError, MAX_SAFE_JSON_NUMBER, sanitizeDiagnosticText, SnapshotDataError, utf8Size,
@@ -18,6 +18,6 @@ export type { RefPath } from './tool/ref-path.js';
 export type { PublishResult } from './projection/coordinator.js';
 export type {
     AdoptTurnResult, AppObservation, AppObserveResult, AppSelection, CancellationSignal, InspectRefMode, InspectRefResult, Invocation, InvokeResult,
-    ObserveResult, PreviewResult, PublicRefValue, ReadPublicRefsResult, Receipt, ReceiptAccess, ReceiptLocator,
-    RefConsumer, RefDescriptor, RefGrant, RefIdentity, RefSlot, Turn, TurnSelection, ViewGrant, WaitOptions,
+    ObserveResult, PreviewResult, RefValue, ReadRefsResult, Receipt, ReceiptAccess, ReceiptLocator,
+    RefConsumer, RefDescriptor, RefGrant, RefIdentity, Turn, TurnSelection, ViewGrant, WaitOptions,
 } from './invocation/app-interaction-types.js';

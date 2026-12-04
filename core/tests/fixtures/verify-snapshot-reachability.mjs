@@ -87,7 +87,7 @@ function fixture(instanceId) {
     const { interaction } = createHostedAppInteraction(core.store, { ...identity, policy: {
         project({ source }) {
             const [ref] = Object.values(source.refs);
-            assert.equal(ref.scope, 'private');
+            assert.equal(ref.valueSchema.type, 'object');
             // Observe the actual frozen Receiver value, without retaining it in the fixture.
             projectedPayload = new WeakRef(ref.value);
             return { views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
@@ -111,7 +111,7 @@ function fixture(instanceId) {
         turns,
         async sample(label) {
             const committed = commitAppFrame(projection, registry, () => ({ views: [{ type: 'File', body: label,
-                refs: [{ id: 'secret', scope: 'private', value: { label, nested: { data: label } }, valueSchema: { type: 'object' } }],
+                refs: [{ id: 'secret', value: { label, nested: { data: label } }, valueSchema: { type: 'object' } }],
                 context: { label },
             }] }));
             assert.equal(committed.ok, true, committed.issue?.message);
@@ -192,7 +192,7 @@ async function verifyStoppedSource(mode) {
         if (mode === 'active at stop') {
             assert.equal(turn.isCurrent, true);
             assert.equal(turn.inspectRef('probe.File.secret', 'schema').status, 'ready');
-            assert.equal(turn.inspectRef('probe.File.secret', 'value').issue.code, 'REF_VALUE_PRIVATE');
+            assert.equal(turn.inspectRef('probe.File.secret', 'value').status, 'ready');
             await verify('stopped source/active turn', () => reachability(first.weak), { ...absent, payload: true });
             assert.deepEqual(turn.release(), []);
         }

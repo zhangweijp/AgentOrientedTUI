@@ -51,16 +51,16 @@ export async function runManagedHost(localPath: string, dataDirectory: string) {
             const adopted = adoptPresentation(desktop, turn, plan);
             if (adopted.status === 'rejected') throw Error(adopted.issue.code);
             originalId = adopted.deriveInvocationId('example-0');
-            const requests: readonly { name: string; args: JsonObject }[] = [
+            const requests: readonly { name: string; args: JsonObject; refSlots?: readonly string[] }[] = [
                 { name: 'ordinary', args: { text: 'change' } },
-                { name: 'ref', args: { file: '$ref.' + app.appId + '.' + view.id + '.file' } },
+                { name: 'ref', args: { file: app.appId + '.' + view.id + '.file' }, refSlots: ['file'] },
             ];
             for (const [index, request] of requests.entries()) {
                 const tool = snapshot.tools.find(tool => tool.name === request.name);
                 if (!tool) throw Error('Tool unavailable');
                 const offered = plan.tools.find(candidate => candidate.route?.toolId === tool.id);
                 if (!offered) throw Error('Native Tool unavailable');
-                const outcome = await adopted.invokeNative(offered.name, { view_id: view.id, args: request.args }, `example-${index}`);
+                const outcome = await adopted.invokeNative(offered.name, { view_id: view.id, args: request.args, ...(request.refSlots ? { refSlots: request.refSlots } : {}) }, `example-${index}`);
                 if (outcome.kind !== 'invocation' || outcome.result.status !== 'completed' || !outcome.result.result.success)
                     throw Error(JSON.stringify(outcome));
                 outcomes.push(outcome.result);

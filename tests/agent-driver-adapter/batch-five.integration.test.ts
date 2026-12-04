@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { Window } from 'happy-dom';
 import type { InvocationContext } from '@aotui/runtime';
 import { AUTHOR_TABLE, DIAGRAM, FILES, RAW_PARTS } from '../../sdk/tests/fixtures/batch-five-content.js';
-import { completed, fileAddress, fileDesktop, fileRef, filesPreview, operations } from '../fixtures/phase-five-files.js';
+import { completed, fileAddress, fileDesktop, filesPreview, operations } from '../fixtures/phase-five-files.js';
 import { journal, modelCall, observeOne } from '../fixtures/batch-two-support.mjs';
 import { localModel, sourceContext, userText, wireTools } from '../fixtures/provider-mode-local.mjs';
 
@@ -35,7 +35,7 @@ it('preserves authored Markdown and visibly escapes control characters on the ac
                 .find((block: string) => block.includes('view_id="' + selected.id + '"'));
         const literal = String.raw`literal \u{001b}`;
         const invalid = 'raw control ' + String.fromCodePoint(0x1b) + ' and ' + literal;
-        const input = { view_id: selected.id, args: { expected: fileRef(selected), text: invalid } };
+        const input = { view_id: selected.id, args: { expected: fileAddress(selected), text: invalid }, refSlots: ['expected'] };
 
         const candidate = f.desktop.beginTurn();
         let independent;

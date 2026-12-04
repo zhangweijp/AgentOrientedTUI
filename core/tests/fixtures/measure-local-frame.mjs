@@ -224,7 +224,7 @@ async function measureExpansion(){
     try{
         const value='字'.repeat(450000);
         assert.equal(commitAppFrame(projection, registry, () => ({ views: [{
-            type: 'View', body: 'payload', refs: [{ id: 'value', scope: 'public', value, valueSchema: { type: 'string' } }],
+            type: 'View', body: 'payload', refs: [{ id: 'value', value, valueSchema: { type: 'string' } }],
         }] })).ok, true);
         const pub=projection.nextPublication();assert.ok('draft' in pub);
         const received=receiver.committer.accept(pub.draft,registry.viewTypes());assert.equal(received.status,'published');

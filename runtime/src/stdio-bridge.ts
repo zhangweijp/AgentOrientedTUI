@@ -20,7 +20,7 @@ export interface StandardStdio {
 }
 
 const protocol = 'aotui-stdio';
-const majorVersion = 8;
+const majorVersion = 9;
 const outputEvents = 'output-events';
 const commandApps = 'command-apps';
 const standardPresentation = 'standard-presentation';
@@ -315,10 +315,10 @@ export async function runStdioConnection(options: StdioOptions, standard?: Stand
                 if (!current) return { status: 'rejected', admitted: false, issue: inactiveTurn };
                 return current.invoke(invocation as Invocation, waitOptions(params));
             }
-            case 'readPublicRefs': {
+            case 'readRefs': {
                 only(params, ['turnId', 'addresses']);
                 const current = currentTurn(params);
-                return current ? current.readPublicRefs(params.addresses as readonly string[] | undefined) :
+                return current ? current.readRefs(params.addresses as readonly string[] | undefined) :
                     { status: 'rejected', issue: inactiveTurn };
             }
             case 'inspectRef': {

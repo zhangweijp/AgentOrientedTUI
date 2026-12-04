@@ -19,7 +19,7 @@ it('uses one opening sequence and preserves sampled operations across a recovera
     const overflow = 'overflow';
     function frame(key: string, payload = '') {
         return File.frame(({ ref }) => {
-            ref('value', writes, { scope: 'public', schema: { type: 'number' } });
+            ref('value', writes, { schema: { type: 'number' } });
             return { key, body: String(writes), context: { payload } };
         });
     }

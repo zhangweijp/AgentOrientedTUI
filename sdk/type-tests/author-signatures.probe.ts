@@ -1,4 +1,4 @@
-import { createApp, defineViewType, refParam, type ViewFrame, type ViewType, type StandardJSONSchemaV1 } from '@aotui/sdk';
+import { createApp, defineViewType, type ViewFrame, type ViewType, type StandardJSONSchemaV1 } from '@aotui/sdk';
 const Guide = defineViewType({ name: 'Guide', staticText: '# Guide' });
 declare const standard: StandardJSONSchemaV1<{ suffix: string }>;
 
@@ -8,7 +8,7 @@ const Detail = defineViewType<Context>()({
     tools: {
         read: {
             description: 'Read the item',
-            inputSchema: { type: 'object', properties: { suffix: { type: 'string' }, selection: refParam('Item', { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] }) }, required: ['suffix', 'selection'] } as const,
+            inputSchema: { type: 'object', properties: { suffix: { type: 'string' }, selection: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } }, required: ['suffix', 'selection'] } as const,
             enabled({ context }) {
                 // @ts-expect-error Enabled only receives frozen Context.
                 context.tags.push('changed');
@@ -86,7 +86,7 @@ const frames: ViewFrame[] = [
     panel.frame({ body: 'Panel' }),
     detail.frame(({ ref }) => ({
         key: 'slot',
-        body: ref('file', original.file.text, { scope: 'public', schema: { type: 'string' } }).link('File'),
+        body: ref('file', original.file.text, { schema: { type: 'string' } }).link('File'),
         name: 'File detail',
         context: original,
     })),

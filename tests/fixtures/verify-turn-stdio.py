@@ -53,7 +53,7 @@ def released(outcome):
 
 
 def verify_stream(example, executable, examples):
-    vectors = json.loads((examples / "stdio-v8-vectors.json").read_text(encoding="utf-8"))
+    vectors = json.loads((examples / "stdio-v9-vectors.json").read_text(encoding="utf-8"))
     required = {"id": 2, "method": "initialize", "params": vectors["initialize"]["params"]}
     wire = b'{"id":1,"method":"listApps"}\n' + json.dumps(required).encode() + b"\r\n"
     wire += b'\xff\n' + b'x' * (1024 * 1024 + 1) + b'\n{"id":3,"method":"desktop"}'
@@ -135,8 +135,8 @@ def comparable_presentation(presentation, instance_id, turn_id=None):
 
 
 def verify_files(example, executable, consumer, fixtures):
-    vectors = json.loads((fixtures / "stdio-v8" / "vectors.json").read_text(encoding="utf-8"))
-    installed, module = fixture_app(consumer, fixtures / "stdio-v8")
+    vectors = json.loads((fixtures / "stdio-v9" / "vectors.json").read_text(encoding="utf-8"))
+    installed, module = fixture_app(consumer, fixtures / "stdio-v9")
     with installed, TemporaryDirectory(prefix="aotui-stdio-data-") as scratch, \
             example.RuntimeClient(executable, required=["output-events"], optional=["future-output"]) as client:
         folder = Path(scratch)
@@ -168,8 +168,8 @@ def verify_files(example, executable, consumer, fixtures):
         a_address = f"{app['appId']}.{a['id']}.content"
         item = f'{app["appId"]}.{a["id"]}.people[0]["display.name"]'
         assert client.call("inspectRef", turnId=turn, address=item, mode="value") == {"status": "ready", "value": vectors["dataPath"]}
-        assert (client.call("readPublicRefs", turnId=turn, addresses=[item, item])["refs"][0]["value"] == vectors["dataPath"])
-        assert client.call("readPublicRefs", turnId=turn, addresses=[]) == {"status": "ready", "refs": []}
+        assert (client.call("readRefs", turnId=turn, addresses=[item, item])["refs"][0]["value"] == vectors["dataPath"])
+        assert client.call("readRefs", turnId=turn, addresses=[]) == {"status": "ready", "refs": []}
         xml = [row["content"] for row in messages if row["content"].startswith("<view ")]
         assert xml[0] == vectors["staticXml"]
         a_view = ElementTree.fromstring(xml[1])
@@ -179,7 +179,7 @@ def verify_files(example, executable, consumer, fixtures):
         assert a_view.text == "\n" + vectors["source"] + "\n[小梅](people[0])\n"
         assert all("value" not in ref for ref in snapshot["refs"])
         people, = [ref for ref in snapshot["refs"] if ref["viewId"] == a["id"] and ref["refId"] == "people"]
-        assert people["itemType"] == "Person" and "refType" not in people
+        assert people["valueSchema"]["type"] == "array"
         bad = example.invoke(client, original, tool_name, "no-view", args={"text": "wrong"})
         assert bad["status"] == "rejected" and not bad["admitted"] and bad["issue"]["path"] == "$.view_id"
 
@@ -190,7 +190,7 @@ def verify_files(example, executable, consumer, fixtures):
         locator = {"appId": app["appId"], "instanceId": app["instanceId"],
                    "invocationId": example.invocation_id(client.desktop_id, turn, "held")}
         held = {"turnId": turn, "name": tool_name, "callId": "held",
-                "args": {"view_id": a["id"], "args": {"text": "$" + vectors["literal"], "wait": True}}}
+                "args": {"view_id": a["id"], "args": {"text": vectors["literal"], "wait": True}}}
         deferred = client.send("invokeNative", **held, timeoutMs=300)
         timed_value(lambda: (folder / "edit-entered").exists())
         assert client.call("readReceipt", **locator)["status"] == "pending"
@@ -207,7 +207,7 @@ def verify_files(example, executable, consumer, fixtures):
         assert example.native_result(repeat_wait.result(timeout=5)) == written
         assert written["result"]["data"]["saved"] == "A.txt"
         assert a_file.read_text() == vectors["literal"] and b_file.read_text() == "Bravo"
-        assert example.invoke(client, original, tool_name, "held", view_id=a["id"], args={"text": "$" + vectors["literal"], "wait": True}) == written
+        assert example.invoke(client, original, tool_name, "held", view_id=a["id"], args={"text": vectors["literal"], "wait": True}) == written
         assert len((folder / "writes.jsonl").read_text().splitlines()) == 1
 
         projector = module / "project.mjs"
@@ -307,7 +307,7 @@ def verify_files(example, executable, consumer, fixtures):
 
 
 def verify_chosen_routes(example, executable, consumer, fixtures):
-    installed, module = fixture_app(consumer, fixtures / "stdio-v8")
+    installed, module = fixture_app(consumer, fixtures / "stdio-v9")
     with installed, TemporaryDirectory(prefix="aotui-stdio-route-choice-") as scratch, example.RuntimeClient(executable) as client:
         folders = {name: Path(scratch) / name for name in ("alpha", "beta")}
         for name, folder in folders.items():
@@ -397,9 +397,9 @@ def verify_chosen_routes(example, executable, consumer, fixtures):
                                     appId=left["appId"], viewId=left_a["id"], invocationId="old", input={"text": "bad"})
             assert old_input["issue"]["code"] == "INVOCATION_INVALID"
             call_id = "call_0 é🙂"
-            native = example.completed(invoke(allowed, left_name, call_id, view_id=left_a["id"], args={"text": "$ref." + ref_for(right, right_a)}))
+            native = example.completed(invoke(allowed, left_name, call_id, view_id=left_a["id"], args={"text": ref_for(right, right_a)}, refSlots=["text"]))
             assert native["invocationId"] == example.invocation_id(client.desktop_id, turn, call_id)
-            assert example.completed(invoke(allowed, left_name, call_id, view_id=left_a["id"], args={"text": "$ref." + ref_for(right, right_a)})) == native
+            assert example.completed(invoke(allowed, left_name, call_id, view_id=left_a["id"], args={"text": ref_for(right, right_a)}, refSlots=["text"])) == native
             assert (folders["alpha"] / "A.txt").read_text() == "beta:A"
 
             # Both Native and PTC work on authorized right_b under the same shared grant.
@@ -418,7 +418,7 @@ def verify_chosen_routes(example, executable, consumer, fixtures):
             activate(second)
             next_receipt = example.completed(invoke(second, left_name, call_id, view_id=left_a["id"], args={"text": "$$ref.kept"}))
             assert next_receipt["invocationId"] != native["invocationId"]
-            assert (folders["alpha"] / "A.txt").read_text() == "$ref.kept" and (folders["beta"] / "B.txt").read_text() == "$ref.literal"
+            assert (folders["alpha"] / "A.txt").read_text() == "$$ref.kept" and (folders["beta"] / "B.txt").read_text() == "$ref.literal"
             assert [len((folder / "writes.jsonl").read_text().splitlines()) for folder in folders.values()] == [2, 2]
         # Pure low-level Python Host chain (no presentTurn / invokeNative) + LT-06 inspectRef active vs expired parity.
         with example.turn_scope(client) as low_level:
@@ -443,7 +443,7 @@ def verify_chosen_routes(example, executable, consumer, fixtures):
             low_receipt = example.completed(client.call(
                 "invoke", turnId=low_level, kind="tool", appId=low_left["appId"], toolId=low_left_a["toolIds"][0],
                 viewId=low_left_a["id"], invocationId="low-cross-app",
-                args={"text": ref_for(low_right, low_right_a)}, refSlots=[{"param": "text"}],
+                args={"text": ref_for(low_right, low_right_a)}, refSlots=["text"],
             ))
             assert client.call("readReceipt", app=alpha["app"], invocationId="low-cross-app") == low_receipt
             assert (folders["alpha"] / "A.txt").read_text() == "beta:A"
@@ -465,9 +465,9 @@ def verify_numeric(example, executable, consumer, fixtures):
             schema, = [tool["schema"] for tool in prepared[3] if tool["name"] == name]
             param = schema["properties"]["args"]["properties"]["value"]
             assert [choice["type"] for choice in param["anyOf"]] == ["integer", "string"]
-            assert "$ref." in param["description"] and "pattern" not in param["anyOf"][1]
-            addr = f"$ref.{app['appId']}.page.label"
-            result = example.invoke(client, prepared, name, key, args={"value": addr})
+            assert param["anyOf"][-1] == {"type": "string"}
+            addr = f"{app['appId']}.page.label"
+            result = example.invoke(client, prepared, name, key, args={"value": addr}, refSlots=["value"])
             if not compatible:
                 assert result["status"] == "rejected" and not result["admitted"]
                 result = example.invoke(client, prepared, name, "literal", args={"value": 7})
@@ -494,7 +494,7 @@ def verify_command(example, executable, examples):
                                              ("major-2", "major=2", "PROTOCOL_UNSUPPORTED", "$.major"),
                                              ("major-3", "major=3", "PROTOCOL_UNSUPPORTED", "$.major"),
                                              ("major-4", "major=4", "PROTOCOL_UNSUPPORTED", "$.major"),
-                                             ("major-5", "major=5", "PROTOCOL_UNSUPPORTED", "$.major"),
+                                             ("major-7", "major=7", "PROTOCOL_UNSUPPORTED", "$.major"),
                                              ("missing-capability", "requires=('fixture-extra',)", "CAPABILITY_REQUIRED", "$.requires")):
             wrapper = folder / (key + ".py")
             wrapper.write_text('import runpy, sys\nrunpy.run_path(sys.argv[1])["run"](' + expression + ')\n')
@@ -519,7 +519,7 @@ def verify_command(example, executable, examples):
         example.completed(example.apply_window_tool(client, app, plan, "system-close_view", app_id=app["appId"],
                                                     view_id=a["id"], invocation_id="close-a"))
         assert client.call("inspectRef", turnId=plan[0], address=address, mode="value")["value"] == "Alpha"
-        receipt = example.completed(example.invoke(client, plan, f"{app['appId']}-file-edit", "copy", view_id=b["id"], args={"text": "$ref." + address}))
+        receipt = example.completed(example.invoke(client, plan, f"{app['appId']}-file-edit", "copy", view_id=b["id"], args={"text": address}, refSlots=["text"]))
         assert (folder / "A.txt").read_text() == (folder / "B.txt").read_text() == "Alpha"
         assert client.call("readReceipt", appId=app["appId"], instanceId=app["instanceId"],
                            invocationId=example.invocation_id(client.desktop_id, plan[0], "copy")) == receipt
@@ -783,7 +783,7 @@ def verify_assemblies(example, executable, consumer, fixtures):
     with TemporaryDirectory(prefix="aotui-stdio-assemblies-", dir=consumer) as working:
         folder = Path(working)
         module = folder / "app.mjs"
-        copyfile(fixtures / "stdio-v8" / "app.mjs", module)
+        copyfile(fixtures / "stdio-v9" / "app.mjs", module)
         (folder / "A.txt").write_text("Alpha")
         (folder / "B.txt").write_text("Bravo")
         pure = folder / "pure.mjs"
@@ -822,7 +822,7 @@ if (!report.ok) process.exitCode = 1;
                 tool = next(item for item in snapshot["tools"] if item["name"] == "edit")
                 receipt = example.completed(client.call("invoke", turnId=turn, kind="tool", appId=app["appId"],
                     toolId=tool["id"], viewId=b["id"], invocationId="pure-write",
-                    args={"text": address}, refSlots=[{"param": "text"}]))
+                    args={"text": address}, refSlots=["text"]))
                 assert receipt["result"]["data"]["saved"] == "B.txt"
                 assert (folder / "B.txt").read_text() == "小梅 & Team"
             assert released(client.call("closeApp", appId=app["appId"], instanceId=app["instanceId"]))["ok"]
@@ -872,7 +872,7 @@ def main():
     parser.add_argument("consumer", type=Path)
     parser.add_argument("python_turn", type=Path, nargs="?")
     parser.add_argument("product_turn", type=Path, nargs="?")
-    parser.add_argument("--previous-stdio", type=Path, help="Independent stdio v7 package consumer.")
+    parser.add_argument("--previous-stdio", type=Path, help="Independent previous-major stdio package consumer.")
     args = parser.parse_args()
     assert (args.python_turn is None) == (args.product_turn is None), "Provide both actual request artifacts for comparison."
     consumer = args.consumer.resolve()

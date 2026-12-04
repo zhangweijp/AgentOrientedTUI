@@ -1,11 +1,11 @@
 import { afterEach, expect, it } from 'vitest';
-import type { Invocation, JsonObject, RefConsumer, RefSlot } from '../index.js';
+import type { Invocation, JsonObject, RefConsumer } from '../index.js';
 import { createAppInteraction, createSnapshotCore, createTurnCoordinator, type InstanceInteraction, type InvocationContext } from '../host.js';
 import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator, type AppFrameRef } from '../producer.js';
 
 const fileSchema = { type: 'object', properties: { label: { type: 'string' } }, required: ['label'], additionalProperties: false };
 const toolSchema = { type: 'object', properties: {
-    file: { 'x-aotui-ref-kind': 'File', 'x-aotui-ref-value': fileSchema },
+    file: fileSchema,
     choice: { type: 'string', enum: ['ok'] },
 }, required: ['file'] };
 const viewId = 'file';
@@ -19,11 +19,11 @@ function gate() {
     return { started, authorize, wait() { enter(); return decision; } };
 }
 
-function files(label: string, scope: AppFrameRef['scope'] = 'public'): readonly AppFrameRef[] {
+function files(label: string): readonly AppFrameRef[] {
     return [
-        { id: 'selected', value: { label }, valueSchema: fileSchema, scope, refType: 'File' },
-        { id: 'private', value: { label: 'private ' + label }, valueSchema: fileSchema, scope: 'private', refType: 'File' },
-        { id: 'protected', value: { label: 'protected ' + label }, valueSchema: fileSchema, scope: 'protected', refType: 'File' },
+        { id: 'selected', value: { label }, valueSchema: fileSchema },
+        { id: 'private', value: { label: 'private ' + label }, valueSchema: fileSchema },
+        { id: 'protected', value: { label: 'protected ' + label }, valueSchema: fileSchema },
     ];
 }
 
@@ -98,9 +98,9 @@ function app(appId: string, instanceId: string, label: string, consumers?: reado
     function request(invocationId: string, file: string, extra: JsonObject = {}): Invocation {
         const tool = Object.values(original.tools).find(tool => tool.name === 'read')!;
         return { kind: 'tool', appId: original.appId, invocationId, toolId: tool.id, viewId,
-            args: { file, ...extra }, refSlots: [{ param: 'file' }] };
+            args: { file, ...extra }, refSlots: ['file'] };
     }
-    function write(invocationId: string, args: JsonObject, refSlots?: readonly RefSlot[]) {
+    function write(invocationId: string, args: JsonObject, refSlots?: readonly string[]) {
         const tool = Object.values(original.tools).find(tool => tool.name === 'write')!;
         return { kind: 'tool' as const, appId: original.appId, invocationId, toolId: tool.id, viewId, args,
             ...(refSlots === undefined ? {} : { refSlots }) };
@@ -133,7 +133,7 @@ function textRefs(source: ReturnType<typeof app>) {
     const literal = '$ref.' + content;
     source.publish([...files('original'),
         ...([['content', 'Hello'], ['note', literal], ['identical', identical]] as const).map(([id, value]) => ({
-            id, value, scope: 'public' as const, valueSchema: { type: 'string' },
+            id, value, valueSchema: { type: 'string' },
         })),
     ]);
     return { content, note, identical, literal };
@@ -143,14 +143,14 @@ it('distinguishes values copied from public reads, ordinary literals and explici
     const turns = desktop(), source = app('files', 'run', 'original'), writer = app('writer', 'run', 'writer');
     const { content, note, literal } = textRefs(source);
     const { turn } = await adopt(turns, source.client, writer.client);
-    const read = turn.readPublicRefs([note]);
+    const read = turn.readRefs([note]);
     if (read.status !== 'ready') throw Error(read.issue.code);
     expect(read.refs[0]?.value).toBe(literal);
     for (const [id, body, refSlots, expected] of [
         ['copied', read.refs[0]!.value, undefined, literal],
         ['ordinary', literal, undefined, literal],
-        ['reference-to-literal', note, [{ param: 'body' }], literal],
-        ['reference-to-value', content, [{ param: 'body' }], 'Hello'],
+        ['reference-to-literal', note, ['body'], literal],
+        ['reference-to-value', content, ['body'], 'Hello'],
     ] as const) {
         expect(await turn.invoke(writer.write(id, { body }, refSlots))).toMatchObject({
             status: 'completed', admitted: true, result: { data: { body: expected } },
@@ -159,11 +159,11 @@ it('distinguishes values copied from public reads, ordinary literals and explici
         expect(context.rawArgs).toEqual({ body });
         expect(context.effectiveArgs).toEqual({ body: expected });
         expect(context.refSources).toEqual(refSlots ? [expect.objectContaining({
-            param: 'body', address: body, appId: 'files', viewId, snapshotId: source.calls.projected[0], value: expected,
+            targetPath: ['body'], address: body, appId: 'files', viewId, snapshotId: source.calls.projected[0], value: expected,
         })] : []);
     }
     expect(turn.inspectRef(literal, 'value')).toMatchObject({ status: 'rejected', issue: { code: 'REF_INSPECTION_INVALID' } });
-    expect(turn.readPublicRefs([literal])).toMatchObject({ status: 'rejected', issue: { code: 'REF_INSPECTION_INVALID' } });
+    expect(turn.readRefs([literal])).toMatchObject({ status: 'rejected', issue: { code: 'REF_INSPECTION_INVALID' } });
 });
 
 it('normalizes empty and reordered slots while recording a change in reference intent', async () => {
@@ -174,7 +174,7 @@ it('normalizes empty and reordered slots while recording a change in reference i
     const original = await turn.invoke(literal);
     expect(original).toMatchObject({ status: 'completed', result: { data: { body: identical } } });
     expect(await turn.invoke({ ...literal, refSlots: [] })).toEqual(original);
-    const whole = { param: 'body' }, first = { param: 'items', index: 0 }, second = { param: 'items', index: 1 };
+    const whole = 'body', first = 'items[0]', second = 'items[1]';
     expect(await turn.invoke({ ...literal, refSlots: [whole] })).toMatchObject({
         ...unavailable, issue: { code: 'INVOCATION_ID_CONFLICT' },
     });
@@ -185,11 +185,11 @@ it('normalizes empty and reordered slots while recording a change in reference i
     const reordered = writer.write('reordered', args, [second, whole, first]);
     const receipt = await turn.invoke(reordered);
     expect(receipt).toMatchObject({ status: 'completed' });
-    expect(await turn.invoke({ ...reordered, args: { body: args.body, items: args.items }, refSlots: [first, second, whole] })).toEqual(receipt);
+    expect(await turn.invoke({ ...reordered, args: { body: args.body, items: args.items }, refSlots: ['["items"][0]', second, '["body"]'] })).toEqual(receipt);
     expect(writer.calls.authorized).toHaveLength(3);
     expect(writer.calls.entered).toHaveLength(3);
-    expect(writer.calls.authorized[2]!.refSources.map(({ param, index }) => [param, index]))
-        .toEqual([['body', undefined], ['items', 0], ['items', 1]]);
+    expect(writer.calls.authorized[2]!.refSources.map(({ targetPath }) => targetPath))
+        .toEqual([['body'], ['items', 0], ['items', 1]]);
 });
 
 it('rejects legacy request fields and malformed slot declarations before authorization', async () => {
@@ -206,8 +206,8 @@ it('rejects legacy request fields and malformed slot declarations before authori
     ]) {
         expect(await turn.invoke(malformed as Invocation)).toMatchObject({ ...unavailable, issue: { code: 'INVOCATION_INVALID' } });
     }
-    for (const slots of [[{ param: 'body' }, { param: 'body' }], [{ param: 'body', index: -1 }],
-        [{ param: 'body', index: 1.5 }], [{ param: 'absent' }]]) {
+    for (const slots of [['body', 'body'], ['body[-1]'],
+        ['body[1.5]'], ['absent']]) {
         expect(await turn.invoke({ ...valid, refSlots: slots })).toMatchObject({ ...unavailable, issue: { code: 'TOOL_INVALID_ARGS' } });
     }
     expect(writer.calls.authorized).toEqual([]);
@@ -223,17 +223,10 @@ it('uses the adopted source across same-name replacement and disposal, including
     expect(await turn.invoke(reader.request('invalid', publicFile, { choice: 7 }))).toMatchObject({
         ...unavailable, issue: { code: 'TOOL_INVALID_ARGS' },
     });
-    for (const scope of ['private', 'protected']) {
-        const hidden = 'files.file.' + scope;
-        expect(await turn.invoke(reader.request(scope, hidden))).toMatchObject({
-            ...unavailable, issue: { code: 'TOOL_PERMISSION_DENIED' },
-        });
-        expect(turn.inspectRef(hidden, 'value')).toMatchObject({ status: 'rejected', issue: { code: 'REF_VALUE_PRIVATE' } });
-    }
     expect(reader.calls.authorized).toHaveLength(0);
     expect(reader.calls.entered).toHaveLength(0);
 
-    const replacement = source.publish(files('changed ordinary data', 'protected'), 'replacement');
+    const replacement = source.publish(files('changed ordinary data'), 'replacement');
     expect(replacement.views[0]?.viewInstanceId).not.toBe(sampleA.views[0]?.viewInstanceId);
     expect(turn.inspectRef(publicFile, 'value')).toEqual({ status: 'ready', value: { label: 'original' } });
     const authorization = gate();
@@ -256,7 +249,7 @@ it('uses the adopted source across same-name replacement and disposal, including
     candidate.release();
     expect(turn.inspectRef('files.file.private.label', 'schema')).toEqual({ status: 'ready', schema: fileSchema, path: ['label'] });
     expect(turn.inspectRef('files.file.protected', 'schema')).toEqual({ status: 'ready', schema: fileSchema, path: [] });
-    expect(turn.readPublicRefs([publicFile, activeReader])).toEqual({ status: 'ready', refs: [
+    expect(turn.readRefs([publicFile, activeReader])).toEqual({ status: 'ready', refs: [
         { appId: 'files', viewId, refId: 'selected', path: [], value: { label: 'original' } },
         { appId: 'reader', viewId, refId: 'selected', path: [], value: { label: 'reader' } },
     ] });
@@ -274,12 +267,12 @@ it('uses the adopted source across same-name replacement and disposal, including
         expect(context.rawArgs.file).toBe(publicFile);
         expect(context.refSources).toEqual([expect.objectContaining({
             appId: sampleA.appId, instanceId: sampleA.instanceId, snapshotId: source.calls.projected[0],
-            viewInstanceId: sampleA.views[0]?.viewInstanceId, address: publicFile, value: { label: 'original' }, refType: 'File',
+            viewInstanceId: sampleA.views[0]?.viewInstanceId, address: publicFile, value: { label: 'original' },
         })]);
     }
     turn.release();
     expect(turn.inspectRef(publicFile, 'schema')).toMatchObject({ status: 'rejected', issue: { code: 'TURN_NOT_ACTIVE' } });
-    expect(turn.readPublicRefs([])).toMatchObject({ status: 'rejected', issue: { code: 'TURN_NOT_ACTIVE' } });
+    expect(turn.readRefs([])).toMatchObject({ status: 'rejected', issue: { code: 'TURN_NOT_ACTIVE' } });
 });
 
 it('keeps a consumer grant bound to the original opening and rejects dispatch after replacement', async () => {

@@ -1,4 +1,4 @@
-import type { JsonValue, RefScope } from '../snapshot/types.js';
+import type { JsonValue } from '../snapshot/types.js';
 import type { RefConsumer } from '../invocation/app-interaction-types.js';
 
 const dotProperty = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -18,14 +18,6 @@ export interface RefAddress {
     readonly refId: string;
     readonly path: RefPath;
 }
-export interface LocalRefUse {
-    readonly param: string;
-    readonly index?: number;
-    readonly viewId: string;
-    readonly viewInstanceId: string;
-    readonly refId: string;
-}
-
 export function formatRefPath(path: RefPath): string {
     return path.map(segment => {
         if (typeof segment === 'number') return '[' + segment + ']';
@@ -50,18 +42,6 @@ export function readRefPath(root: JsonValue, path: RefPath):
         }
     }
     return { found: true, value };
-}
-
-export function isArrayElementPath(path: RefPath): boolean {
-    return path.length === 1 && typeof path[0] === 'number';
-}
-
-export function refPath(param: string, index?: number): string {
-    return ('$' + formatRefPath(index === undefined ? [param] : [param, index])).slice(0, 512);
-}
-
-export function scopeAllows(scope: RefScope, publisher: string, receiver: string, sameApp = true): boolean {
-    return scope === 'public' || (sameApp && (scope === 'protected' || (scope === 'private' && publisher === receiver)));
 }
 
 export function refConsumerAllowed(consumers: readonly RefConsumer[] | undefined, target: RefConsumer): boolean {

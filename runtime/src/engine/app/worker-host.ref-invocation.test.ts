@@ -14,7 +14,7 @@ const publicValue = { label: 'public value', type: 'File', literal };
 
 const appSource = `
 import { appendFileSync } from 'node:fs';
-import { createApp, defineViewType, refParam } from ${JSON.stringify(authorSdk)};
+import { createApp, defineViewType } from ${JSON.stringify(authorSdk)};
 export default createApp({ app_name: 'reference_fixture', initialize(app) {
     const objectSchema = { type: 'object', properties: {}, additionalProperties: true };
     const fileSchema = { type: 'object', properties: {
@@ -22,7 +22,6 @@ export default createApp({ app_name: 'reference_fixture', initialize(app) {
     }, required: ['label', 'type', 'literal'] };
     const literal = ${JSON.stringify(literal)};
     const publicValue = ${JSON.stringify(publicValue)};
-    const taggedFile = refParam('File', fileSchema);
     const names = ${JSON.stringify(ownNames)};
     function execute({ input, context }) {
         appendFileSync(app.launchConfig.log, JSON.stringify(context.target) + '\\n');
@@ -35,12 +34,12 @@ export default createApp({ app_name: 'reference_fixture', initialize(app) {
     const detail = defineViewType()({ name: 'Detail', multiplicity: 'multiple', tools: {
         named: { description: 'Return exact named Ref slots and ordinary JSON.', inputSchema: {
             type: 'object', additionalProperties: true,
-            properties: Object.fromEntries([...names.map(name => [name, taggedFile]),
+            properties: Object.fromEntries([...names.map(name => [name, fileSchema]),
                 ['literal', objectSchema], ['escaped', { type: 'string' }]]),
             required: [...names, 'literal', 'escaped'],
         }, execute },
         select: { description: 'Return one File from the original Ref grant.', inputSchema: {
-            type: 'object', properties: { file: taggedFile }, required: ['file'],
+            type: 'object', properties: { file: fileSchema }, required: ['file'],
         }, execute },
         count: { description: 'Count the bytes selected from a different App.', inputSchema: {
             type: 'object', properties: { chunks: { type: 'array', items: { type: 'string' } } }, required: ['chunks'],
@@ -52,15 +51,13 @@ export default createApp({ app_name: 'reference_fixture', initialize(app) {
     app.defineViewTypes([detail]);
     const first = app.publish(() => [
         detail.frame(({ ref }) => {
-            ref('public', publicValue, { scope: 'public', refType: 'File', schema: fileSchema });
-            ref('private', { label: 'private value', type: 'File', literal }, { scope: 'private', refType: 'File', schema: fileSchema });
-            ref('protected', { label: 'protected value', type: 'File', literal }, { scope: 'protected', refType: 'File', schema: fileSchema });
-            ref('wrongNominal', publicValue, { scope: 'public', refType: 'Data', schema: fileSchema });
-            ref('excluded', publicValue, { scope: 'public', refType: 'File', schema: fileSchema });
-            ref('unselected', publicValue, { scope: 'public', refType: 'File', schema: fileSchema });
-            ref('files', [publicValue], { scope: 'public', refType: 'Folder', itemType: 'File',
-                schema: { type: 'array', items: fileSchema } });
-            ref('largeText', 'r'.repeat(500 * 1024), { scope: 'public', schema: { type: 'string' } });
+            ref('public', publicValue, { schema: fileSchema });
+            ref('private', { label: 'private value', type: 'File', literal }, { schema: fileSchema });
+            ref('protected', { label: 'protected value', type: 'File', literal }, { schema: fileSchema });
+            ref('excluded', publicValue, { schema: fileSchema });
+            ref('unselected', publicValue, { schema: fileSchema });
+            ref('files', [publicValue], { schema: { type: 'array', items: fileSchema } });
+            ref('largeText', 'r'.repeat(500 * 1024), { schema: { type: 'string' } });
             return { key: 'owner', name: 'owner', body: 'Owner', context: { target: 'owner' } };
         }),
         detail.frame({ key: 'sibling', name: 'sibling', body: 'Sibling', context: { target: 'sibling' } }),
@@ -85,8 +82,13 @@ async function start(route: string, interceptReply?: (reply: ToolReply, emit: (e
     const policy: AppInteractionPolicy = {
         project({ source }) { return {
             views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), closeViewIds: [],
-            refs: Object.values(source.refs).filter(ref => ref.id !== 'excluded')
-                .map(ref => ({ viewId: ref.ownerViewId, refId: ref.id })),
+            refs: Object.values(source.refs).filter(ref => ref.id !== 'excluded').map(ref => ({
+                viewId: ref.ownerViewId, refId: ref.id,
+                ...(ref.id === 'private' || ref.id === 'protected' ? { consumers: source.views
+                    .filter(view => ref.id === 'protected' || view.id === ref.ownerViewId)
+                    .map(view => ({ appId: source.appId, instanceId: source.instanceId,
+                        viewId: view.id, viewInstanceId: view.viewInstanceId })) } : {}),
+            })),
         }; },
         authorize(context) { authorized.push(context); return true; },
         canReadReceipt: () => true,
@@ -111,13 +113,13 @@ async function start(route: string, interceptReply?: (reply: ToolReply, emit: (e
     return { host, authorized, dispatched, log, exited: () => exited };
 }
 
-function invoke(turn: Turn, snapshot: AppObservation, invocationId: string, tool: 'named' | 'select' | 'count', args: JsonObject, view = 'owner', slots?: readonly {param: string; index?: number}[]) {
+function invoke(turn: Turn, snapshot: AppObservation, invocationId: string, tool: 'named' | 'select' | 'count', args: JsonObject, view = 'owner', slots?: readonly string[]) {
     const viewId = snapshot.views.find(candidate => candidate.name === view)!.id;
     const toolId = snapshot.tools.find(candidate => candidate.name === tool)!.id;
     const refSlots = slots ?? (tool === 'count' && Array.isArray(args.chunks)
-        ? args.chunks.map((_, index) => ({ param: 'chunks', index }))
-        : tool === 'select' && typeof args.file === 'string' ? [{ param: 'file' }]
-        : tool === 'named' ? ownNames.map(param => ({ param })) : []);
+        ? args.chunks.map((_, index) => 'chunks[' + index + ']')
+        : tool === 'select' && typeof args.file === 'string' ? ['file']
+        : tool === 'named' ? ownNames.map(param => '[' + JSON.stringify(param) + ']') : []);
     return turn.invoke({ kind: 'tool', appId: snapshot.appId, invocationId, toolId, viewId, args, refSlots });
 }
 
@@ -134,7 +136,7 @@ async function adopt(...hosts: Awaited<ReturnType<typeof start>>[]) {
         const result = turn.adopt({ apps: snapshots.map(snapshot => ({
             appId: snapshot.appId, instanceId: snapshot.instanceId,
             views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
-            refs: snapshot.refs.filter(ref => ref.refId !== 'unselected').map(({ viewId, refId }) => ({ viewId, refId })),
+            refs: snapshot.refs.filter(ref => ref.refId !== 'unselected').map(({ viewId, refId, consumers }) => ({ viewId, refId, ...(consumers ? { consumers } : {}) })),
             closeViewIds: [],
         })) });
         if (result.status !== 'adopted') throw new Error(JSON.stringify(result));
@@ -178,7 +180,7 @@ it('preserves own Ref parameter names, ordinary syntax, and exact data through t
         ['escaped', '$$ref.example.other.text'], ['open', '  $ref.example.other.text  ']]);
     const expected = Object.fromEntries([...ownNames.map(name => [name, publicValue]), ['literal', literal],
         ['escaped', '$$ref.example.other.text'], ['open', '  $ref.example.other.text  ']]);
-    expect(await invoke(turn, snapshot!, 'wrong-shape', 'named', { ...input, literal: 'files.' + owner.id + '.files' }, 'owner', [...ownNames, 'literal'].map(param => ({param}))))
+    expect(await invoke(turn, snapshot!, 'wrong-shape', 'named', { ...input, literal: 'files.' + owner.id + '.files' }, 'owner', [...ownNames, 'literal'].map(param => '[' + JSON.stringify(param) + ']')))
         .toMatchObject(refused('REF_VALUE_UNSUPPORTED'));
     const result = await invoke(turn, snapshot!, 'special-slots', 'named', input);
     if (result.status !== 'completed' || !result.result.success) throw new Error(JSON.stringify(result));
@@ -189,7 +191,7 @@ it('preserves own Ref parameter names, ordinary syntax, and exact data through t
     expect(result.result.data).toMatchObject({ target: 'owner', frozen: true, nestedFrozen: true });
     expect(run.authorized).toHaveLength(1);
     expect(run.authorized[0]).toMatchObject({ rawArgs: input, effectiveArgs: expected });
-    expect(run.authorized[0]!.refSources.map(ref => ref.param)).toEqual([...ownNames].sort());
+    expect(run.authorized[0]!.refSources.map(ref => ref.targetPath[0])).toEqual([...ownNames].sort());
     expect(run.dispatched).toHaveLength(1);
     expect(run.dispatched[0]).toMatchObject({ input: expected });
     expect(run.dispatched[0]).not.toHaveProperty('rawArgs');
@@ -197,7 +199,7 @@ it('preserves own Ref parameter names, ordinary syntax, and exact data through t
     expect(await readFile(run.log, 'utf8')).toBe('"owner"\n');
 });
 
-it('enforces nominal and scope grants before dispatch and uses public data after its source Worker exits', async () => {
+it('enforces receiving-page grants and uses the original Ref after its source Worker exits', async () => {
     const source = await start('files'), reader = await start('reader');
     const { turn, snapshots: [original, target] } = await adopt(source, reader);
     const view = original!.views.find(candidate => candidate.name === 'owner')!;
@@ -218,19 +220,16 @@ it('enforces nominal and scope grants before dispatch and uses public data after
     };
     expect(turn.inspectRef(address('private.label'), 'schema')).toEqual(expectedPrivateSchema);
     for (const scope of ['private', 'protected']) {
-        expect(turn.inspectRef(address(scope), 'value')).toMatchObject({ status: 'rejected', issue: { code: 'REF_VALUE_PRIVATE' } });
-        expect(await invoke(turn, target!, scope, 'select', { file: address(scope) })).toMatchObject(refused('TOOL_PERMISSION_DENIED'));
+        expect(turn.inspectRef(address(scope), 'value')).toMatchObject({ status: 'ready', value: { label: scope + ' value' } });
+        expect(await invoke(turn, target!, scope, 'select', { file: address(scope) })).toMatchObject(refused('REF_NOT_VISIBLE'));
     }
     expect(await invoke(turn, original!, 'wrong-receiver', 'select', { file: address('private') }, 'sibling'))
-        .toMatchObject(refused('TOOL_PERMISSION_DENIED'));
+        .toMatchObject(refused('REF_NOT_VISIBLE'));
     for (const refId of ['excluded', 'unselected']) {
         expect(await invoke(turn, target!, refId, 'select', { file: address(refId) })).toMatchObject(refused('REF_NOT_VISIBLE'));
     }
-    expect(await invoke(turn, target!, 'literal-imitation', 'select', { file: publicValue }))
-        .toMatchObject({ ...refused('TOOL_INVALID_ARGS'), issue: { code: 'TOOL_INVALID_ARGS', path: '$.args.file', message: expect.stringContaining('not marked as a Ref') } });
-    for (const refId of ['wrongNominal', 'files']) {
-        expect(await invoke(turn, target!, refId, 'select', { file: address(refId) })).toMatchObject(refused('REF_TYPE_MISMATCH'));
-    }
+    expect(await invoke(turn, target!, 'wrong-shape', 'select', { file: address('files') }))
+        .toMatchObject(refused('REF_VALUE_UNSUPPORTED'));
     expect(source.authorized).toEqual([]);
     expect(reader.authorized).toEqual([]);
     expect(source.dispatched).toEqual([]);
@@ -253,7 +252,7 @@ it('enforces nominal and scope grants before dispatch and uses public data after
         .toMatchObject(completed('owner', 'public value'));
     expect(reader.authorized[0]!.refSources).toEqual([expect.objectContaining({
         appId: original!.appId, instanceId: original!.instanceId, snapshotId: originalSampleId,
-        viewInstanceId: view.viewInstanceId, refId: 'files', refType: 'File', path: [0], value: publicValue,
+        viewInstanceId: view.viewInstanceId, refId: 'files', path: [0], value: publicValue,
     })]);
     expect(reader.dispatched).toHaveLength(1);
     expect(await readFile(reader.log, 'utf8')).toBe('"owner"\n');

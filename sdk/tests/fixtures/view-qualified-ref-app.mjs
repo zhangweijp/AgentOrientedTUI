@@ -1,4 +1,4 @@
-import { createApp, defineViewType, refParam } from '@aotui/sdk';
+import { createApp, defineViewType } from '@aotui/sdk';
 
 const Phase = {
     type: 'object', properties: { owner: { type: 'string' }, title: { type: 'string' } },
@@ -13,11 +13,11 @@ export default createApp({
         let ownerB = 'B', open = true;
         const Plan = defineViewType({ multiplicity: 'multiple', name: 'Phases', idPrefix: 'plan', tools: {
             read_item: {
-                description: 'Read one phase.', inputSchema: input('phase', refParam('Phase', Phase)),
+                description: 'Read one phase.', inputSchema: input('phase', Phase),
                 execute: ({ input: { phase } }) => ({ success: true, data: { owner: phase.owner, readonly: Object.isFrozen(phase) } }),
             },
             read_list: {
-                description: 'Read displayed phases.', inputSchema: input('phases', refParam('PhaseList', Phases)),
+                description: 'Read displayed phases.', inputSchema: input('phases', Phases),
                 execute: ({ input: { phases } }) => ({ success: true, data: {
                     owners: phases.map(phase => phase.owner), readonly: Object.isFrozen(phases) && phases.every(Object.isFrozen),
                 } }),
@@ -33,7 +33,7 @@ export default createApp({
                 const owner = readOwner();
                 const title = 'Design ' + owner;
                 const phases = ref('completed_phases', [{ owner, title }], {
-                    schema: Phases, scope: 'protected', refType: 'PhaseList', itemType: 'Phase',
+                    schema: Phases,
                 });
                 return { key: name, name, body: phases.link('Completed phases') + '\n' + phases.link(title, 0) };
             });

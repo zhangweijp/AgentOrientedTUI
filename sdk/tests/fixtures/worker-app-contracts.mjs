@@ -62,7 +62,7 @@ try {
   for (const marker of ['(selected)', '(items)', '(items[0])']) {
    assert.ok(selectedView.body.includes(marker), marker);
   }
-  assert.deepEqual(first.refs.filter(ref => ref.refId === 'items').map(ref => [ref.scope, ref.refType, ref.itemType]), [['protected', 'Data', 'Data']]);
+  assert.deepEqual(first.refs.filter(ref => ref.refId === 'items').map(ref => ref.valueSchema.type), ['array']);
   const selections = [
    [otherViewId, appId + '.' + otherViewId + '.selected', false],
    [selectedViewId, appId + '.' + selectedViewId + '.selected', null],
@@ -75,7 +75,7 @@ try {
    const tools = current.tools.filter(tool => tool.name === 'inspect');
    assert.equal(tools.length, 1);
    const result = await turn.invoke({ kind: 'tool', appId, toolId: tools[0].id,
-    invocationId: 'work-' + index, viewId: id, args: { selected }, refSlots: [{ param: 'selected' }] });
+    invocationId: 'work-' + index, viewId: id, args: { selected }, refSlots: ['selected'] });
    assert.equal(result.status, 'completed', JSON.stringify(result));
    assert.equal(result.result.success, true);
    const updated = await observe();
@@ -153,12 +153,12 @@ const sdk = await import('@aotui/sdk');
      assert.match(current.views[0].body, /\[Select\]\(value\)/);
      assert.match(current.views[0].body, /Selected none/);
      assert.ok(current.views[0].body.includes(appId));
-     assert.deepEqual(current.refs.map(ref => [ref.refId, ref.scope, ref.refType]), [['value', 'private', 'CopyValue']]);
+     assert.deepEqual(current.refs.map(ref => [ref.refId, ref.valueSchema.type]), [['value', 'string']]);
      const [tool] = current.tools;
      assert.equal(tool.name, 'choose');
      assert.deepEqual(tool.inputSchema.required, ['value']);
      const request = { kind: 'tool', appId, toolId: tool.id, viewId: 'detail',
-       invocationId: 'select-' + mode, args: { value: appId + '.detail.value' }, refSlots: [{ param: 'value' }] };
+       invocationId: 'select-' + mode, args: { value: appId + '.detail.value' }, refSlots: ['value'] };
      const result = await turn.invoke(request);
      assert.equal(result.status, 'completed', JSON.stringify(result));
      assert.equal(result.result.success, true);
@@ -273,14 +273,14 @@ const sdk = await import('@aotui/sdk');
    context = await observe(c => c.tools['notes_example-NoteDetail-inspect_note'] && c.tools['notes_example-NoteDetail-inspect_notes']);
    for (const ref of ['(current)', '(notes)', '(notes[0])']) assert.ok(text(context).includes(ref), ref);
    assert.doesNotMatch(text(context), /Available references|private current: Note|element type Note/);
-   for (const [tool, args, expected] of [
-    ['inspect_note', { note: '$ref.notes_example.detail_3.current' }, 'First note: First line'],
-    ['inspect_notes', { notes: '$ref.notes_example.detail_3.notes' }, 'Second note: Another note'],
-    ['inspect_note', { note: '$ref.notes_example.detail_3.notes[0]' }, 'First note: First line'],
-    ['inspect_selection', { selected: ['$ref.notes_example.detail_3.notes[1]', '$ref.notes_example.detail_3.notes[0]', '$ref.notes_example.detail_3.notes[1]'], primary: '$ref.notes_example.detail_3.current', whole: '$ref.notes_example.detail_3.notes' }, 'Second note: Another note'],
-    ['inspect_selection', { selected: [] }, 'No notes selected.'],
+   for (const [tool, args, refSlots, expected] of [
+    ['inspect_note', { note: 'notes_example.detail_3.current' }, ['note'], 'First note: First line'],
+    ['inspect_notes', { notes: 'notes_example.detail_3.notes' }, ['notes'], 'Second note: Another note'],
+    ['inspect_note', { note: 'notes_example.detail_3.notes[0]' }, ['note'], 'First note: First line'],
+    ['inspect_selection', { selected: ['notes_example.detail_3.notes[1]', 'notes_example.detail_3.notes[0]', 'notes_example.detail_3.notes[1]'], primary: 'notes_example.detail_3.current', whole: 'notes_example.detail_3.notes' }, ['selected[0]', 'selected[1]', 'selected[2]', 'primary', 'whole'], 'Second note: Another note'],
+    ['inspect_selection', { selected: [] }, [], 'No notes selected.'],
    ]) {
-    const result = await context.executeTool('notes_example-NoteDetail-' + tool, { view_id: 'detail_3', args }, 'ref-' + facts.calls.length);
+    const result = await context.executeTool('notes_example-NoteDetail-' + tool, { view_id: 'detail_3', args, refSlots: refSlots ?? [] }, 'ref-' + facts.calls.length);
     facts.calls.push({ app: 'notes', tool, args, result });
     assert.equal(result.outcomeStatus, 'succeeded');
     assert.ok(!JSON.stringify(result).includes('First line'), 'Business content stays in the View');
@@ -291,20 +291,20 @@ const sdk = await import('@aotui/sdk');
      assert.match(projection, /Second note: Another note[\s\S]*First note: First line[\s\S]*Second note: Another note[\s\S]*First note: First line[\s\S]*First note: First line[\s\S]*Second note: Another note/);
     }
    }
-   for (const [tool, args] of [
-    ['inspect_notes', { notes: '$ref.notes_example.detail_3.current' }],
+   for (const [tool, args, refSlots] of [
+    ['inspect_notes', { notes: 'notes_example.detail_3.current' }, ['notes']],
     ['inspect_note', { note: 'Note:current' }],
     ['inspect_selection', { selected: [], primary: null }],
-    ['inspect_selection', { selected: ['$ref.notes_example.detail_3.missing'] }],
+    ['inspect_selection', { selected: ['notes_example.detail_3.missing'] }, ['selected[0]']],
    ]) {
-    const result = await context.executeTool('notes_example-NoteDetail-' + tool, { view_id: 'detail_3', args }, 'invalid-' + facts.calls.length);
+    const result = await context.executeTool('notes_example-NoteDetail-' + tool, { view_id: 'detail_3', args, refSlots: refSlots ?? [] }, 'invalid-' + facts.calls.length);
     assert.equal(result.outcomeStatus, 'rejected');
     facts.calls.push({ app: 'notes', tool, args, result });
    }
    const old = context;
    assert.equal((await context.executeTool('notes_example-Workspace-close_notes', { view_id: 'workspace_2', args: {} }, 'notes-close')).outcomeStatus, 'succeeded');
    context = await observe(c => !c.tools['notes_example-NoteDetail-inspect_note']);
-   assert.equal((await old.executeTool('notes_example-NoteDetail-inspect_note', { view_id: 'detail_3', args: { note: '$ref.notes_example.detail_3.current' } }, 'closed-note')).outcomeStatus, 'rejected');
+   assert.equal((await old.executeTool('notes_example-NoteDetail-inspect_note', { view_id: 'detail_3', args: { note: 'notes_example.detail_3.current' }, refSlots: ['note'] }, 'closed-note')).outcomeStatus, 'rejected');
    assert.ok(!text(context).includes('(notes[0])'));
    facts.refExample = true;
   } finally {

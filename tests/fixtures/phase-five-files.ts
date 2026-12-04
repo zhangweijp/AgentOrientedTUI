@@ -92,5 +92,4 @@ async function filesTurn({ projectDesktop, adoptPresentation }: Packages['adapte
 }
 
 export const fileAddress = (view: { id: string }) => filesApp + '.' + view.id + '.text';
-export const fileRef = (view: { id: string }) => '$ref.' + fileAddress(view);
 export const completed = { status: 'completed', admitted: true, result: { success: true } };

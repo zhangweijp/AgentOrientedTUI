@@ -1,11 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { afterAll, expect, it } from 'vitest';
-import { compileToolParameters, type JsonObject, type JsonValue, type RefSlot } from '../index.js';
-import { refKey } from '../snapshot/snapshot-support.js';
+import { compileToolParameters, type JsonObject, type JsonValue, type RefConsumer, type RefPath } from '../index.js';
+import { INVOCATION_INPUT_LIMITS, refKey } from '../snapshot/snapshot-support.js';
 import { SNAPSHOT_SCHEMA_VERSION, type StoredRef } from '../snapshot/types.js';
 import { createSnapshotCore, parseRefAddress } from '../host.js';
 import { formatRefPath } from './ref-path.js';
-import { prepareViewTypeParameters, refSelectionKey } from './snapshot-value-arguments.js';
+import { normalizeRefSlots, prepareViewTypeParameters, refSelectionKey } from './snapshot-value-arguments.js';
 
 interface ParseVector {
     name: string;
@@ -26,9 +26,9 @@ interface SlotVector {
     receiverViewId: string;
     receiverViewInstanceId: string;
     args: JsonObject;
-    refSlots?: readonly RefSlot[];
+    refSlots?: readonly string[];
     expected:
-        | { status: 'prepared'; effectiveArgs: JsonObject; refSources: readonly (RefSlot & { address: string })[] }
+        | { status: 'prepared'; effectiveArgs: JsonObject; refSources: readonly { targetPath: RefPath; address: string }[] }
         | { status: 'rejected'; code: string; path?: string };
 }
 
@@ -44,13 +44,10 @@ interface VectorSuite {
                 viewId: string;
                 viewInstanceId: string;
                 id: string;
-                scope: 'private' | 'protected' | 'public';
-                refType?: string;
-                itemType?: string;
                 valueSchema: JsonObject;
                 value: JsonValue;
             }>;
-            visibleRefs: Array<{ viewId: string; viewInstanceId: string; refId: string }>;
+            visibleRefs: Array<{ viewId: string; viewInstanceId: string; refId: string; consumers?: readonly RefConsumer[] }>;
         };
         cases: SlotVector[];
     };
@@ -89,9 +86,6 @@ for (const r of fx.refs) {
         id: r.id,
         ownerViewId: r.viewId,
         ownerViewInstanceId: r.viewInstanceId,
-        scope: r.scope,
-        ...(r.refType === undefined ? {} : { refType: r.refType }),
-        ...(r.itemType === undefined ? {} : { itemType: r.itemType }),
         valueSchema: r.valueSchema,
         value: r.value,
     };
@@ -124,18 +118,18 @@ afterAll(() => core.lifecycle.dispose());
 it.each(suite.slotResolution.cases)('resolves Ref argument slot $name', test => {
     const compiled = compileToolParameters(test.schema);
     if (!compiled.ok) throw new Error(compiled.issue.message);
-    const result = prepareViewTypeParameters(sources, {
+    const normalized = normalizeRefSlots(test.refSlots ?? [], INVOCATION_INPUT_LIMITS.maxApproxBytes);
+    const result = normalized.status === 'rejected' ? normalized : prepareViewTypeParameters(sources, {
         appId: committed.snapshot.appId,
         instanceId: fx.instanceId,
         viewId: test.receiverViewId,
         viewInstanceId: test.receiverViewInstanceId,
-    }, compiled.contract, test.args, test.refSlots);
+    }, compiled.contract, test.args, normalized.slots);
     const expected = test.expected;
     expect(result.status).toBe(expected.status);
     if (result.status === 'prepared' && expected.status === 'prepared') {
         expect(result.effectiveArgs).toEqual(expected.effectiveArgs);
-        expect(result.refSources.map(({ param, index, address }) =>
-            index === undefined ? { param, address } : { param, index, address })).toEqual(expected.refSources);
+        expect(result.refSources.map(({ targetPath, address }) => ({ targetPath, address }))).toEqual(expected.refSources);
     } else if (result.status === 'rejected' && expected.status === 'rejected') {
         expect(result.issue.code).toBe(expected.code);
         if (expected.path !== undefined) expect(result.issue.path).toBe(expected.path);

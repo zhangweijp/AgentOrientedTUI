@@ -1,12 +1,12 @@
-import { defineViewType, refParam, type JsonValue, type ToolResult } from '@aotui/sdk';
+import { defineViewType, type JsonValue, type ToolResult } from '@aotui/sdk';
 
 const jsonList = { type: 'array', items: {}, maxItems: 8 } as const;
 const itemValue = { anyOf: [
     { type: 'string' }, { type: 'integer' }, { type: 'boolean' }, { type: 'null' }, jsonList,
     { type: 'object', properties: { nested: jsonList }, required: ['nested'], additionalProperties: false },
 ] } as const;
-export const itemRefOptions = { scope: 'protected' as const, refType: 'Data', schema: itemValue };
-export const listRefOptions = { scope: 'protected' as const, refType: 'Data', itemType: 'Data', schema: { type: 'array', items: itemValue } as const };
+export const itemRefOptions = { schema: itemValue };
+export const listRefOptions = { schema: { type: 'array', items: itemValue } as const };
 type ItemValue = string | number | boolean | null | readonly JsonValue[] | { readonly nested: readonly JsonValue[] };
 const operation = { type: 'string', enum: ['null', 'reset', 'reverse', 'empty', 'close', 'open', 'invalid', 'oversized', 'wait'] } as const;
 
@@ -57,8 +57,8 @@ export function defineWorkViewTypes(change: Change, options: WorkItemOptions) {
             inspect: {
                 description: 'Record a selection in the Workspace View.',
                 inputSchema: { type: 'object', properties: {
-                    selected: refParam('Data', itemValue),
-                    elements: { type: 'array', items: refParam('Data', itemValue), maxItems: 3 },
+                    selected: itemValue,
+                    elements: { type: 'array', items: itemValue, maxItems: 3 },
                     text: { type: 'string', default: 'example' },
                     'x-aotui-ref-value': { type: 'object', properties: {
                         'x-aotui-parameter-contract': { type: 'string', const: 'business' },
@@ -73,7 +73,7 @@ export function defineWorkViewTypes(change: Change, options: WorkItemOptions) {
             },
             count: {
                 description: 'Confirm the selected value is a non-negative integer.',
-                inputSchema: { type: 'object', properties: { selected: refParam('Data', { type: 'integer', minimum: 0 }) }, required: ['selected'], additionalProperties: false } as const,
+                inputSchema: { type: 'object', properties: { selected: { type: 'integer', minimum: 0 } }, required: ['selected'], additionalProperties: false } as const,
                 execute() { return { success: true }; },
             },
         },

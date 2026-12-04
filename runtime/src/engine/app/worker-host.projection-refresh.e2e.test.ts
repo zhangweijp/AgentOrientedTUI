@@ -104,13 +104,13 @@ export default createApp({ app_name: 'files', initialize(app) {
             return [
                 ...(showRoot ? [Root.frame({ body: 'stable' })] : []),
                 ...(open ? [File.frame(({ ref }) => {
-                    const textOptions = { scope: 'public', schema: { type: 'string' } };
+                    const textOptions = { schema: { type: 'string' } };
                     ref('text', refValue, textOptions);
                     if (fault === 'duplicate') ref('text', refValue, textOptions);
-                    ref('bulk', bulk, { scope: 'public', schema: bulkSchema });
+                    ref('bulk', bulk, { schema: bulkSchema });
                     if (fault === 'ref-getter' || fault === 'ref-oversize') {
                         const payload = fault === 'ref-getter' ? getter() : { value: 'x'.repeat(96 * 1024 * 1024 + 1) };
-                        ref('invalid_payload', payload, { scope: 'public', schema: { type: 'object' } });
+                        ref('invalid_payload', payload, { schema: { type: 'object' } });
                     }
                     return { body, context: data };
                 })] : []),
@@ -361,7 +361,7 @@ it('passes an actual 6000-item Ref through the Node backend without a field-coun
     const run = await openFixture();
     try {
         const original = await run.prepare(), sample = original.snapshot, turn = run.adopt(original);
-        expect(await invoke(turn, sample, 'count', 'count-values', { bulk: 'files.file.bulk' }, [{ param: 'bulk' }])).toMatchObject({
+        expect(await invoke(turn, sample, 'count', 'count-values', { bulk: 'files.file.bulk' }, ['bulk'])).toMatchObject({
             status: 'completed', result: { success: true, data: { count: 6000 } },
         });
     } finally { await run.finish(); }

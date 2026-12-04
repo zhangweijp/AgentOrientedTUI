@@ -3,10 +3,11 @@ import { SNAPSHOT_SCHEMA_VERSION } from '../snapshot/types.js';
 import { prepareSnapshotContent } from '../snapshot/validate-snapshot.js';
 import { compileToolParameters } from './tool-parameters.js';
 import { createViewOwnedTools, prepareMountedFrame } from './view-owned-tools.js';
-const field = (refType = 'File') => ({ 'x-aotui-ref-kind': refType, 'x-aotui-ref-value': { type: 'object' } });
-const input = (refType = 'File') => ({ type: 'object', properties: { file: field(refType) }, required: ['file'], additionalProperties: true });
-function schema(refType = 'File'): any {
-    const c = compileToolParameters(input(refType)); if (!c.ok) throw Error('fixture'); return c.contract.schema;
+const field = (description = 'File') => ({ type: 'object', description });
+const retired = { 'x-aotui-ref-kind': 'File', 'x-aotui-ref-value': { type: 'object' } };
+const input = (description = 'File') => ({ type: 'object', properties: { file: field(description) }, required: ['file'], additionalProperties: true });
+function schema(description = 'File'): any {
+    const c = compileToolParameters(input(description)); if (!c.ok) throw Error('fixture'); return c.contract.schema;
 }
 function draft(inputSchema = schema(), sequence = 1): any {
     const id = JSON.stringify(['app', 'FileDetail', 'inspect']);
@@ -27,21 +28,17 @@ function publish(registry: ReturnType<typeof setup>) {
     return frame;
 }
 describe('shared versioned Ref declaration boundary', () => {
-    it.each(['File', 'Todo', ' File '])('preserves explicit refType %s', refType => {
-        const s = schema(refType); expect(s.properties.file['x-aotui-ref-kind']).toBe(refType);
+    it.each(['File', 'Todo', ' File '])('preserves explicit description %s', description => {
+        const s = schema(description); expect(s.properties.file.description).toBe(description);
         expect(prepareSnapshotContent(draft(s)).ok).toBe(true);
     });
-    it.each(['empty-kind', 'non-string-kind', 'wrong-type', 'missing-value', 'unknown-field'])('rejects malformed declaration %s', kind => {
-        const s: any = input(); const f = s.properties.file;
-        if (kind === 'empty-kind') f['x-aotui-ref-kind'] = '';
-        if (kind === 'non-string-kind') f['x-aotui-ref-kind'] = 2;
-        if (kind === 'wrong-type') f.type = 'object';
-        if (kind === 'missing-value') delete f['x-aotui-ref-value'];
-        if (kind === 'unknown-field') f.extra = true;
-        expect(compileToolParameters(s).ok).toBe(false);
+    it('rejects retired Ref parameter metadata in a business declaration', () => {
+        expect(compileToolParameters({ ...input(), properties: { file: retired } })).toMatchObject({
+            ok: false, issue: { code: 'PARAMETER_DECLARATION_UNSUPPORTED' },
+        });
     });
     it('rejects declaration accessors without executing them', () => {
-        const s = input(); const getter = vi.fn(() => 'File'); Object.defineProperty(s.properties.file, 'x-aotui-ref-kind', { enumerable: true, get: getter });
+        const s = input(); const getter = vi.fn(() => 'File'); Object.defineProperty(s.properties.file, 'description', { enumerable: true, get: getter });
         expect(compileToolParameters(s).ok).toBe(false); expect(getter).not.toHaveBeenCalled();
     });
     it('normalizes equivalent property order and registers one shared Tool for two Views', () => {
@@ -55,7 +52,7 @@ describe('shared versioned Ref declaration boundary', () => {
         expect(frame.instances[0]!.viewInstanceId).not.toBe(frame.instances[1]!.viewInstanceId);
         r.dispose();
     });
-    it('admits Ref name arrays through the same Snapshot and registration contract', () => {
+    it('admits arrays of ordinary objects through the same Snapshot and registration contract', () => {
         const c = compileToolParameters({ type: 'object', properties: { file: { type: 'array', items: field() } }, required: ['file'], additionalProperties: false });
         if (!c.ok) throw Error('fixture');
         expect(prepareSnapshotContent(draft(c.contract.schema)).ok).toBe(true);
@@ -65,8 +62,8 @@ describe('shared versioned Ref declaration boundary', () => {
     it.each(['root', 'nested', 'nested-items', '$defs', 'allOf', 'legacy-marker'])('rejects unsupported profile location %s', kind => {
         const s: any = JSON.parse(JSON.stringify(schema()));
         if (kind === 'root') s['x-aotui-ref'] = { version: 1 };
-        if (kind === 'nested') s.properties.file = { type: 'object', properties: { other: field() } };
-        if (kind === 'nested-items') s.properties.file = { type: 'array', items: { type: 'array', items: field() } };
+        if (kind === 'nested') s.properties.file = { type: 'object', properties: { other: retired } };
+        if (kind === 'nested-items') s.properties.file = { type: 'array', items: { type: 'array', items: retired } };
         if (kind === '$defs') s.$defs = { file: field() };
         if (kind === 'allOf') s.allOf = [];
         if (kind === 'legacy-marker') s['x-aotui-parameter-contract'] = 'snapshot-value-params-v1';
@@ -78,9 +75,9 @@ describe('shared versioned Ref declaration boundary', () => {
         expect(s.ok).toBe(true); if (!s.ok) throw Error('fixture');
         expect(prepareSnapshotContent(draft(s.contract.schema)).ok).toBe(true);
     });
-    it('admits Ref parameters but rejects old Snapshot versions and metadata', () => {
+    it('admits ordinary declarations and rejects old Snapshot versions and metadata', () => {
         expect(prepareSnapshotContent(draft(schema())).ok).toBe(true);
-        expect(prepareSnapshotContent({ ...draft(), schemaVersion: 1 }).ok).toBe(false);
+        expect(prepareSnapshotContent({ ...draft(), schemaVersion: 11 }).ok).toBe(false);
         const bad = JSON.parse(JSON.stringify(schema())); bad.properties.file['x-aotui-ref'] = { version: 1 };
         expect(prepareSnapshotContent(draft(bad)).ok).toBe(false);
     });
@@ -102,7 +99,7 @@ describe('shared versioned Ref declaration boundary', () => {
         Object.defineProperty(s.properties, 'file', { enumerable: true, get: getter });
         expect(() => register(r, s)).toThrow(); expect(getter).not.toHaveBeenCalled(); expect(r.inspect()).toMatchObject({ views: 0 }); r.dispose();
     });
-    it('rejects oversize Ref metadata without truncation', () => {
+    it('rejects oversize tool metadata without truncation', () => {
         const bad = input('x'.repeat(70 * 1024)); expect(compileToolParameters(bad).ok).toBe(false);
         expect(prepareSnapshotContent(draft({ ...bad, 'x-aotui-parameter-contract': 'view-type-parameters-v1' })).ok).toBe(false);
     });

@@ -1,11 +1,10 @@
 import { checkJsonLimits, JsonCopyLimitError, measureJson } from '../snapshot/json.js';
-import { EXECUTION_ALLOCATION_LIMITS, REF_SOURCE_ESTIMATE_BYTES, refKey } from '../snapshot/snapshot-support.js';
-import type { JsonObject, JsonValue, RefScope, StoredSnapshot } from '../snapshot/types.js';
-import type { ToolParameterContract } from './tool-parameters.js';
-import type { RefConsumer, RefGrant, RefSlot } from '../invocation/app-interaction-types.js';
-import { parseRefAddress } from './ref-parameters.js';
-import { isArrayElementPath, readRefPath, refConsumerAllowed, refPath, scopeAllows,
-    type LocalRefUse, type RefAddress } from './ref-path.js';
+import { EXECUTION_ALLOCATION_LIMITS, INVOCATION_INPUT_LIMITS, refKey } from '../snapshot/snapshot-support.js';
+import type { JsonObject, JsonValue, StoredSnapshot } from '../snapshot/types.js';
+import { fullParameterPath, type ToolParameterContract } from './tool-parameters.js';
+import type { RefConsumer, RefGrant } from '../invocation/app-interaction-types.js';
+import { parseRefAddress, parseRefTarget } from './ref-parameters.js';
+import { formatRefPath, readRefPath, refConsumerAllowed, type RefPath, type RefAddress } from './ref-path.js';
 
 export type SelectedRefGrant = Readonly<RefGrant & { viewInstanceId: string }>;
 export interface RefArgumentSource {
@@ -15,13 +14,13 @@ export interface RefArgumentSource {
     /** The adopted grants, keyed by their viewId + '.' + refId. */
     readonly refs: ReadonlyMap<string, SelectedRefGrant>;
 }
-export interface SnapshotValueRefSource extends LocalRefUse, RefAddress {
+export interface SnapshotValueRefSource extends RefAddress {
     readonly appId: StoredSnapshot['appId'];
     readonly address: string;
-    readonly refType?: string;
-    readonly scope: RefScope;
     readonly instanceId: string;
+    readonly viewInstanceId: string;
     readonly snapshotId: string;
+    readonly targetPath: RefPath;
     readonly value: JsonValue;
 }
 
@@ -35,39 +34,47 @@ export function grantedRefDescriptor(source: RefArgumentSource, grant: SelectedR
     return Object.hasOwn(refs, key) ? refs[key] : undefined;
 }
 
-function schemaObject(value: JsonValue | undefined): JsonObject | undefined {
-    return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : undefined;
+function comparePaths(left: RefPath, right: RefPath): number {
+    for (let index = 0; index < Math.min(left.length, right.length); index++) {
+        const a = left[index]!, b = right[index]!;
+        if (a === b) continue;
+        if (typeof a !== typeof b) return typeof a === 'number' ? -1 : 1;
+        return a < b ? -1 : 1;
+    }
+    return left.length - right.length;
 }
 
-export function normalizeRefSlots(slots: readonly RefSlot[]) {
-    for (const slot of slots) {
-        if (slot.index !== undefined && (!Number.isSafeInteger(slot.index) || slot.index < 0))
-            return rejected('TOOL_INVALID_ARGS', 'Ref slot index must be a non-negative safe integer.', refPath(slot.param, slot.index));
+export function normalizeRefSlots(slots: readonly JsonValue[], maxBytes: number) {
+    const paths: RefPath[] = [];
+    let charge = INVOCATION_INPUT_LIMITS.nodeBytes;
+    for (const [index, slot] of slots.entries()) {
+        const field = '$.refSlots[' + index + ']';
+        if (typeof slot !== 'string') return rejected('INVOCATION_INVALID', 'Supply a string path relative to args.', field);
+        const path = parseRefTarget(slot, INVOCATION_INPUT_LIMITS.maxDepth);
+        if (!path) return rejected('TOOL_INVALID_ARGS', 'Supply a valid property path relative to args.', field);
+        charge += measureJson(path, { ...INVOCATION_INPUT_LIMITS, maxApproxBytes: maxBytes - charge });
+        paths.push(path);
     }
-    // String comparison follows the same UTF-16 key order as canonicalJson.
-    const sorted = [...slots].sort((left, right) => {
-        if (left.param !== right.param) return left.param < right.param ? -1 : 1;
-        return (left.index ?? -1) - (right.index ?? -1);
-    });
-    let previous: RefSlot | undefined;
-    for (const slot of sorted) {
-        if (previous?.param === slot.param && (previous.index === undefined || previous.index === slot.index))
-            return rejected('TOOL_INVALID_ARGS', 'Ref slots must be unique and cannot overlap.', refPath(slot.param, slot.index));
-        previous = slot;
+    paths.sort(comparePaths);
+    for (let index = 1; index < paths.length; index++) {
+        const parent = paths[index - 1]!, child = paths[index]!;
+        if (parent.length <= child.length && parent.every((part, position) => part === child[position]))
+            return rejected('TOOL_INVALID_ARGS', 'Ref slots must be unique and cannot overlap.', argumentPath(child));
     }
-    return { status: 'normalized' as const, slots: Object.freeze(sorted) };
+    return { status: 'normalized' as const, slots: Object.freeze(paths), charge };
 }
 
-/** Resolve complete argument slots against the original adopted Snapshot data. */
+/** Resolve captured argument paths against the original adopted Snapshot data. */
 export function prepareViewTypeParameters(
     sources: ReadonlyMap<string, RefArgumentSource>, receiver: RefConsumer, contract: ToolParameterContract, args: JsonObject,
-    refSlots: readonly RefSlot[] = [],
-    admit: (effective: JsonObject) => void = effective => checkJsonLimits(effective, EXECUTION_ALLOCATION_LIMITS),
+    refSlots: readonly RefPath[] = [],
+    admit: (effective: JsonObject, sourceCharge: number) => void = effective => checkJsonLimits(effective, EXECUTION_ALLOCATION_LIMITS),
 ) {
     const refSources: SnapshotValueRefSource[] = [];
     let remainingExpansion = EXECUTION_ALLOCATION_LIMITS.maxApproxBytes;
+    let sourceCharge = 0;
 
-    function resolve(value: JsonValue, slot: RefSlot, expectedType?: JsonValue): JsonValue {
+    function resolve(value: JsonValue, slot: RefPath): JsonValue {
         const address = typeof value === 'string' ? parseRefAddress(value) : undefined;
         if (!address || typeof value !== 'string') fail('TOOL_INVALID_ARGS', 'Supply a bare app_id.view_id.ref_id address for this Ref slot.', slot);
         const { appId, viewId, refId, path } = address;
@@ -78,95 +85,65 @@ export function prepareViewTypeParameters(
             fail('REF_NOT_VISIBLE', 'Choose a Ref granted to the receiving View in this turn.', slot);
         const ref = grantedRefDescriptor(origin, owner);
         if (!ref) fail('REF_NOT_VISIBLE', 'Choose a Ref granted to the receiving View in this turn.', slot);
-        const { scope } = ref;
-        const { instanceId } = origin.snapshot;
-        if (!scopeAllows(scope, owner.viewInstanceId, receiver.viewInstanceId,
-            appId === receiver.appId && instanceId === receiver.instanceId))
-            fail('TOOL_PERMISSION_DENIED', 'This Ref does not grant access to the receiving View.', slot);
-        const refType = !path.length ? ref.refType : isArrayElementPath(path) ? ref.itemType : undefined;
-        if (expectedType !== undefined && refType !== expectedType)
-            fail('REF_TYPE_MISMATCH', 'Choose a published Ref of type ' + expectedType + '.', slot);
         const selected = readRefPath(ref.value, path);
         if (!selected.found) fail('REF_TARGET_UNSUPPORTED', 'Ref path segment ' + (selected.segment + 1) + ' ' + selected.reason + '.', slot);
-        remainingExpansion -= REF_SOURCE_ESTIMATE_BYTES;
+        const metadata = { ...address, appId: origin.snapshot.appId, address: value, instanceId: origin.snapshot.instanceId,
+            snapshotId: origin.snapshotId, viewInstanceId: owner.viewInstanceId, targetPath: slot };
+        const bytes = measureJson(metadata, { ...EXECUTION_ALLOCATION_LIMITS, maxApproxBytes: remainingExpansion });
+        sourceCharge += bytes;
+        remainingExpansion -= bytes;
+        // Charge the selected value at every occurrence, including shared immutable values.
         remainingExpansion -= measureJson(selected.value, { ...EXECUTION_ALLOCATION_LIMITS, maxApproxBytes: remainingExpansion });
-        refSources.push(Object.freeze({ ...address, param: slot.param, ...(slot.index === undefined ? {} : { index: slot.index }),
-            appId: origin.snapshot.appId, address: value, scope, ...(refType === undefined ? {} : { refType }),
-            instanceId, snapshotId: origin.snapshotId,
-            viewInstanceId: owner.viewInstanceId, value: selected.value }));
+        refSources.push(Object.freeze({ ...metadata, value: selected.value }));
         return selected.value;
     }
 
-    try {
-        const normalized = normalizeRefSlots(refSlots);
-        if (normalized.status === 'rejected') return normalized;
-        const byParam = new Map<string, RefSlot[]>();
-        for (const slot of normalized.slots) {
-            const list = byParam.get(slot.param);
-            if (list) list.push(slot);
-            else byParam.set(slot.param, [slot]);
-        }
-        const properties = contract.schema.properties as JsonObject;
-        const resolved = { ...args };
-        for (const [param, slots] of byParam) {
-            const first = slots[0]!;
-            if (!Object.hasOwn(args, param)) fail('TOOL_INVALID_ARGS', 'Ref slot must select a supplied business parameter.', first);
-            const value = args[param]!;
-            const schema = Object.hasOwn(properties, param) ? schemaObject(properties[param]) : undefined;
-            const expectedType = schema?.['x-aotui-ref-kind'];
-            const itemType = schemaObject(schema?.items)?.['x-aotui-ref-kind'];
-            if (first.index === undefined) {
-                if (itemType !== undefined)
-                    fail('TOOL_INVALID_ARGS', 'Mark each array element as a Ref slot.', first);
-                resolved[param] = resolve(value, first, expectedType);
+    // Sorted, non-overlapping paths let each changed ancestor be copied once per
+    // occurrence. A shared JSON object in a different branch keeps its old value.
+    function expand(original: JsonValue, start: number, end: number, depth: number): JsonValue {
+        const target = refSlots[start]!;
+        if (depth === target.length) return resolve(original, target);
+        const list = Array.isArray(original);
+        if (!original || typeof original !== 'object')
+            fail('TOOL_INVALID_ARGS', 'Ref slot must select an existing own property or array element.', target);
+        const result = list ? original.slice() : { ...original };
+        for (let index = start; index < end;) {
+            const slot = refSlots[index]!;
+            const part = slot[depth]!;
+            if ((typeof part === 'number') !== list || !Object.hasOwn(original, part))
+                fail('TOOL_INVALID_ARGS', 'Ref slot must select an existing own property or array element.', slot);
+            let next = index + 1;
+            while (next < end && refSlots[next]![depth] === part) next++;
+            if (typeof part === 'number') {
+                (result as JsonValue[])[part] = expand((original as readonly JsonValue[])[part]!, index, next, depth + 1);
             } else {
-                if (expectedType !== undefined)
-                    fail('TOOL_INVALID_ARGS', 'Mark the whole parameter as a Ref slot.', first);
-                if (!Array.isArray(value)) fail('TOOL_INVALID_ARGS', 'An indexed Ref slot requires a supplied array.', first);
-                const items: JsonValue[] = value.slice();
-                for (const slot of slots) {
-                    const index = slot.index!;
-                    if (!Object.hasOwn(value, index)) fail('TOOL_INVALID_ARGS', 'Ref slot is outside the supplied array.', slot);
-                    items[index] = resolve(value[index], slot, itemType);
-                }
-                resolved[param] = Object.freeze(items);
+                const value = expand((original as JsonObject)[part]!, index, next, depth + 1);
+                Object.defineProperty(result, part, { value, enumerable: true });
             }
+            index = next;
         }
-        for (const [param, declaration] of Object.entries(properties)) {
-            if (!Object.hasOwn(args, param)) continue;
-            const schema = schemaObject(declaration);
-            const slots = byParam.get(param);
-            const expectedType = schema?.['x-aotui-ref-kind'];
-            if (expectedType !== undefined && !slots)
-                fail('TOOL_INVALID_ARGS', 'Expected a Ref of type ' + expectedType + ', but this argument was not marked as a Ref.', { param });
-            const value = args[param];
-            const itemType = schemaObject(schema?.items)?.['x-aotui-ref-kind'];
-            if (itemType !== undefined && Array.isArray(value) && (slots?.length ?? 0) < value.length) {
-                let index = 0;
-                for (const slot of slots ?? []) {
-                    if (slot.index !== index) break;
-                    index++;
-                }
-                fail('TOOL_INVALID_ARGS', 'Expected a Ref of type ' + itemType + ', but this array element was not marked as a Ref.', { param, index });
-            }
-        }
-        const effective = Object.freeze(resolved);
-        admit(effective);
+        return Object.freeze(result);
+    }
+
+    try {
+        const effective = refSlots.length ? expand(args, 0, refSlots.length, 0) as JsonObject : args;
+        admit(effective, sourceCharge);
         const result = contract.validateResolvedInput(effective);
-        if (result.ok) return Object.freeze({ status: 'prepared' as const, effectiveArgs: result.value, refSources: Object.freeze(refSources) });
+        if (result.ok) return Object.freeze({ status: 'prepared' as const, effectiveArgs: result.value, refSources: Object.freeze(refSources), sourceCharge });
         if (result.code === 'PARAMETER_INPUT_CAPACITY')
-            return rejected('REF_ARGUMENT_BUDGET_EXCEEDED', 'Combined business parameters exceed the call limit.', '$');
+            return rejected('REF_ARGUMENT_BUDGET_EXCEEDED', 'Combined business parameters exceed the call limit.', '$.args');
         const diagnostic = result.diagnostics[0];
-        const path = diagnostic?.path;
+        const path = diagnostic && fullParameterPath(diagnostic);
         const selectedRef = refSources.some(ref => {
-            const slot = refPath(ref.param, ref.index);
-            return path === slot || path?.startsWith(slot + '.') || path?.startsWith(slot + '[');
+            const target = '$' + formatRefPath(ref.targetPath);
+            return path === target || path?.startsWith(target + '.') || path?.startsWith(target + '[');
         });
         return rejected(selectedRef ? 'REF_VALUE_UNSUPPORTED' : 'TOOL_INVALID_ARGS',
-            diagnostic?.message ?? 'Effective parameters do not match the contract.', path);
+            diagnostic?.message ?? 'Effective parameters do not match the contract.',
+            diagnostic?.path === undefined ? undefined : ('$.args' + diagnostic.path.slice(1)).slice(0, 512));
     } catch (error) {
         if (error instanceof JsonCopyLimitError)
-            return rejected('REF_ARGUMENT_BUDGET_EXCEEDED', 'Combined business parameters exceed available execution resources.', '$');
+            return rejected('REF_ARGUMENT_BUDGET_EXCEEDED', 'Combined business parameters exceed available execution resources.', '$.args');
         if (!(error instanceof BindingIssue)) throw error;
         return rejected(error.code, error.message, error.path);
     }
@@ -175,8 +152,11 @@ export function prepareViewTypeParameters(
 class BindingIssue extends Error {
     constructor(readonly code: string, message: string, readonly path: string) { super(message); }
 }
-function fail(code: string, message: string, slot: RefSlot): never {
-    throw new BindingIssue(code, message, refPath(slot.param, slot.index));
+function argumentPath(slot: RefPath) {
+    return ('$.args' + formatRefPath(slot)).slice(0, 512);
+}
+function fail(code: string, message: string, slot: RefPath): never {
+    throw new BindingIssue(code, message, argumentPath(slot));
 }
 function rejected(code: string, message: string, path?: string) {
     return Object.freeze({ status: 'rejected' as const, issue: Object.freeze({ code, message, ...(path === undefined ? {} : { path }) }) });

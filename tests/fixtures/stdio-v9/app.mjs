@@ -53,9 +53,9 @@ export default createApp({ app_name: 'stdio_files', initialize(app) {
             if (exists('projection-fault')) throw Error('Test publication fault');
             return [Index.frame(), ...current.map(name => File.frame(({ ref }) => {
                 const data = readFileSync(path(name), 'utf8');
-                ref('content', data, { schema: string, scope: 'public' });
+                ref('content', data, { schema: string });
                 const list = ref('people', [{ 'display.name': '小梅 & Team' }], {
-                    schema: people, scope: 'public', itemType: 'Person',
+                    schema: people,
                 });
                 return { key: name, name, body: data + '\n' + list.link('小梅', 0), context: { name } };
             }))];

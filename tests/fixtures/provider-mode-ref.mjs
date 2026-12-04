@@ -12,10 +12,10 @@ import { localModel, providerConfig, providerIds, sourceContext, wireTools } fro
 const draftName = 'reference_draft';
 const fields = { count: 'set_count', mode: 'set_mode', exact: 'set_exact', to: 'set_recipients', text: 'set_text' };
 const name = field => draftName + '-draft-' + fields[field];
-const address = field => '$ref.contacts.list.' + field;
+const address = field => 'contacts.list.' + field;
 const first = 'first@example.test', second = 'second@example.test', other = 'copy@example.test';
 const emails = [first, second, first];
-const localMode = '$ref.reference_draft.options.mode';
+const localMode = 'reference_draft.options.mode';
 const whole = address('emails');
 const numeric = address('numbers');
 const score = address('score');
@@ -76,7 +76,7 @@ async function setup(folder, { explicit = false, includeConst = true } = {}) {
     const receiver = { appId: draft.appId, instanceId: draft.instanceId, viewId: view.id, viewInstanceId: view.viewInstanceId };
     const contactPolicy = { project: ({ source }) => ({
         refs: Object.values(source.refs).map(view => ({ ...granted(view),
-            ...(explicit && view.scope === 'public' ? { consumers: [receiver] } : {}) })),
+            ...(explicit ? { consumers: [receiver] } : {}) })),
         views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
         closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
     }), authorize: () => true, canReadReceipt: () => true };
@@ -138,14 +138,14 @@ export async function refStrategy(folder, strategy, explicit = false) {
         return replaceFields(context, projection);
     })], { strict: false });
     const schema = field => selected[field].properties.args.properties[field];
-    const grants = withContacts[1].refs.filter(ref => ref.scope === 'public');
+    const grants = withContacts[1].refs;
     assert.ok(grants.every(ref => explicit ? ref.consumers?.length === 1 : ref.consumers === undefined));
     const disk = async () => JSON.parse(await readFile(join(folder, 'ref-draft.json'), 'utf8'));
     const writes = () => journal(folder, 'ref-writes');
-    const expectWrite = async (id, field, input, expected = input, raw = input) => {
+    const expectWrite = async (id, field, input, expected = input, refSlots = []) => {
         const count = (await writes()).length;
         const beforeAuthorization = authorizations.length;
-        await run.step(id, [modelCall(id, name(field), { args: { [field]: input } })]);
+        await run.step(id, [modelCall(id, name(field), { args: { [field]: input }, refSlots })]);
         const result = run.results.get(id);
         assert.equal(result?.outcomeStatus, 'succeeded', id + ': ' + JSON.stringify(result));
         assert.equal(result.toolCallId, id);
@@ -155,7 +155,7 @@ export async function refStrategy(folder, strategy, explicit = false) {
         assert.equal(authorizations.length, beforeAuthorization + 1);
         const { invocationId, source: binding, rawArgs, effectiveArgs } = authorizations[beforeAuthorization];
         assert.equal(binding.tool.name, fields[field]);
-        assert.deepEqual({ ...rawArgs }, { [field]: raw });
+        assert.deepEqual({ ...rawArgs }, { [field]: input });
         assert.deepEqual({ ...effectiveArgs }, { [field]: expected });
         assert.notEqual(invocationId, id);
         assert.ok(!JSON.stringify(result).includes(invocationId));
@@ -167,9 +167,9 @@ export async function refStrategy(folder, strategy, explicit = false) {
         assert.equal(original.result.success, true);
         return { input, value, result, receipt: original };
     };
-    const expectReject = async (id, field, input, code) => {
+    const expectReject = async (id, field, input, code, refSlots = []) => {
         const before = await disk(), count = (await writes()).length;
-        await run.step(id, [modelCall(id, name(field), { args: { [field]: input } })]);
+        await run.step(id, [modelCall(id, name(field), { args: { [field]: input }, refSlots })]);
         const result = run.results.get(id);
         assert.equal(result?.error?.code, code, id + ': ' + JSON.stringify(result));
         assert.deepEqual(await disk(), before);
@@ -195,37 +195,35 @@ export async function refStrategy(folder, strategy, explicit = false) {
         assert.equal(Check(schema('exact'), 'accurate'), true);
 
         const facts = {};
-        facts.whole = { path: 'one native address', extraTools: 0, edit: await expectWrite('send whole address', 'to', whole, emails, whole.slice(5)) };
-        facts.integer = { path: 'one native address', extraTools: 0, edit: await expectWrite('send integer address', 'count', score, 7, score.slice(5)) };
-        facts.mixed = await expectWrite('send mixed single items', 'to', [other, whole + '[1]'], [other, second], [other, whole.slice(5) + '[1]']);
+        facts.whole = { path: 'one native address', extraTools: 0, edit: await expectWrite('send whole address', 'to', whole, emails, ['to']) };
+        facts.integer = { path: 'one native address', extraTools: 0, edit: await expectWrite('send integer address', 'count', score, 7, ['count']) };
+        facts.mixed = await expectWrite('send mixed single items', 'to', [other, whole + '[1]'], [other, second], ['to[1]']);
         assert.equal(Check(schema('to'), numeric), true);
-        facts.wrongArray = await expectReject('wrong array address', 'to', numeric, 'REF_VALUE_UNSUPPORTED');
+        facts.wrongArray = await expectReject('wrong array address', 'to', numeric, 'REF_VALUE_UNSUPPORTED', ['to']);
         facts.mode = {
             literal: await expectWrite('literal accurate', 'mode', 'accurate'),
-            address: await expectWrite('protected mode', 'mode', localMode, 'fast', localMode.slice(5)),
+            address: await expectWrite('protected mode', 'mode', localMode, 'fast', ['mode']),
             rejected: await expectReject('synthetic invalid mode', 'mode', 'turbo', 'TOOL_INVALID_ARGS'),
         };
         facts.exact = {
             literal: await expectWrite('literal fast', 'exact', 'fast'),
-            address: await expectWrite('protected exact', 'exact', localMode, 'fast', localMode.slice(5)),
+            address: await expectWrite('protected exact', 'exact', localMode, 'fast', ['exact']),
             rejected: await expectReject('synthetic invalid exact', 'exact', 'turbo', 'TOOL_INVALID_ARGS'),
         };
 
         if (strategy === 1) {
-            // These are labeled, injected errors; they make no claim about model error frequencies.
-            const wrongItem = await expectWrite('synthetic wrong index', 'text', whole + '[1]', second, whole.slice(5) + '[1]');
-            const unescapedRejected = await expectReject('synthetic unescaped malformed address', 'text', '$ref.example', 'TOOL_INVALID_ARGS');
-            const unescapedSuccess = await expectWrite('synthetic unescaped literal matches an address', 'text', whole + '[0]', first, whole.slice(5) + '[0]');
-            const escaped = await expectWrite('escaped literal uses exact bytes', 'text', '$' + whole + '[0]', whole + '[0]', whole + '[0]');
+            // Injected cases measure disk behavior for selected and literal input.
+            const wrongItem = await expectWrite('synthetic wrong index', 'text', whole + '[1]', second, ['text']);
+            const rejectedAddress = await expectReject('synthetic malformed marked address', 'text', 'incomplete', 'TOOL_INVALID_ARGS', ['text']);
+            const sameAddress = await expectWrite('literal address keeps its spelling', 'text', whole + '[0]');
+            const dollars = await expectWrite('literal dollars use exact bytes', 'text', '$$ref.example');
             facts.scoring = {
                 wrongElement: { expected: first, actual: wrongItem.value.value, miss: wrongItem.value.value !== first },
-                unescapedRejected: { outcome: unescapedRejected.result.error.code, writeSucceeded: false },
-                successButWrongDisk: { expected: whole + '[0]', actual: unescapedSuccess.value.value,
-                    receipt: unescapedSuccess.receipt, miss: unescapedSuccess.value.value !== whole + '[0]' },
-                escaped: escaped.value,
+                rejectedAddress: { outcome: rejectedAddress.result.error.code, writeSucceeded: false },
+                literalAddress: sameAddress.value,
+                literalDollars: dollars.value,
             };
             assert.equal(facts.scoring.wrongElement.miss, true);
-            assert.equal(facts.scoring.successButWrongDisk.miss, true);
         }
 
         await run.step('close the contacts App', [modelCall('close', 'system-close_app', { app_id: 'contacts' })]);
@@ -236,7 +234,7 @@ export async function refStrategy(folder, strategy, explicit = false) {
         assert.deepEqual(wireTools(after.body).find(tool => tool.name === name('count')).schema.properties.args.properties.count, clone(empty.count.properties.args.properties.count));
         assert.equal(Check(empty.count.properties.args.properties.count, score), true);
         assert.deepEqual(selected, empty);
-        facts.closedSource = await expectReject('static permits the unavailable address at the wire', 'count', score, 'REF_NOT_VISIBLE');
+        facts.closedSource = await expectReject('static permits the unavailable address at the wire', 'count', score, 'REF_NOT_VISIBLE', ['count']);
         facts.literalAfterClose = await expectWrite('write literal count after close', 'count', 8);
 
         const preflight = {};
@@ -244,8 +242,8 @@ export async function refStrategy(folder, strategy, explicit = false) {
             const policy = await createProviderToolSchemaPolicy(providerConfig(provider, 'http://127.0.0.1:1/v1'));
             preflight[provider] = Object.fromEntries(Object.entries(selected).map(([field, toolSchema]) => [field, policy.check(toolSchema) ?? null]));
         }
-        assert.equal(preflight.openai.exact.path, '$.properties.args.properties.exact.anyOf[0].const');
-        assert.equal(preflight.deepseek.exact.path, '$.properties.args.properties.exact.anyOf[0].const');
+        assert.equal(preflight.openai.exact, null);
+        assert.equal(preflight.deepseek.exact, null);
         assert.ok(Object.values(preflight.anthropic).every(issue => issue === null));
         const actualWrites = await writes();
         assert.ok(actualWrites.every(record => record.threadId > 0));

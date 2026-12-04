@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createApp, defineViewType, type AppAuthorContext, type AppExecutionDiagnostic, type ToolResult } from '../index.js';
 import type { JsonObject } from '@aotui/core';
 
-const hello = { type: 'hello', protocol: 'aotui-app', major: 7, capabilities: ['attention'], requires: [] };
+const hello = { type: 'hello', protocol: 'aotui-app', major: 8, capabilities: ['attention'], requires: [] };
 const identity = { appId: 'files', instanceId: 'instance' };
 
 function connect(factory: ReturnType<typeof createApp>) {
@@ -29,7 +29,7 @@ describe('SDK author connection', () => {
         const factory = createApp({ app_name: 'files', initialize });
         for (const [offer, negotiated, code] of [
             [{ ...hello, major: 5 }, ['attention'], 'PROTOCOL_UNSUPPORTED'],
-            [{ ...hello, major: 6 }, ['attention'], 'PROTOCOL_UNSUPPORTED'],
+            [{ ...hello, major: 7 }, ['attention'], 'PROTOCOL_UNSUPPORTED'],
             [{ ...hello, capabilities: ['attention', 'attention'] }, ['attention'], 'APP_PROTOCOL_INVALID'],
             [{ ...hello, capabilities: ['future'], requires: ['future'] }, [], 'CAPABILITY_REQUIRED'],
             [hello, [], 'APP_PROTOCOL_INVALID'],

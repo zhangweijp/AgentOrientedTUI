@@ -20,7 +20,7 @@ function draftOf(app: ReturnType<typeof bind>) {
 describe('TypeScript App factory', () => {
     it('exports the SDK author API and captures factory metadata without reading accessors', () => {
         expect(Object.keys(SDK).sort()).toEqual([
-            'createApp', 'defineViewType', 'refParam',
+            'createApp', 'defineViewType',
         ]);
         const initialize = vi.fn();
         const readName = vi.fn(() => 'file_app');
@@ -187,7 +187,7 @@ describe('TypeScript App factory', () => {
         const fileData = { 'file.path': 'src/index.ts' };
         const firstFrame = () => Editor.frame(({ ref }) => ({ key: 'first',
             name: title,
-            body: '<view>Literal</view>\n' + ref('file', fileData, { scope: 'public', schema: { type: 'object' } }).link('File'),
+            body: '<view>Literal</view>\n' + ref('file', fileData, { schema: { type: 'object' } }).link('File'),
         }));
         const secondFrame = () => Editor.frame({ key: 'second', name: 'index.ts', body: 'second' });
         const run = bind();
@@ -264,7 +264,7 @@ describe('TypeScript App factory', () => {
 
     it('registers a Ref once for multiple links and closes the registration scope before returning', async () => {
         const page = Directory;
-        const options = { scope: 'public', schema: { type: 'string' } } as const;
+        const options = { schema: { type: 'string' } } as const;
         let escaped!: FrameRef;
         let link!: (label: string) => string;
         const render = vi.fn(({ ref }: { ref: FrameRef }) => {
@@ -289,15 +289,15 @@ describe('TypeScript App factory', () => {
             const draft = draftOf(run);
             expect(draft.views[0]?.body).toBe('[First \\[label\\]&#10;Line](entry)\n[Second](entry)\n[Handwritten](other)');
             expect(Object.values(draft.refs)).toMatchObject([
-                { id: 'entry', scope: 'public', value: 'selected' },
-                { id: 'unlinked', scope: 'public', value: 'known address' },
+                { id: 'entry', value: 'selected' },
+                { id: 'unlinked', value: 'known address' },
             ]);
             expect(render).toHaveBeenCalledOnce();
         } finally { await run.close(); }
     });
 
     it('rejects a repeated Ref ID before its Schema can reenter and keeps the prior opening and epoch', async () => {
-        const options = { scope: 'public', schema: { type: 'string' } } as const;
+        const options = { schema: { type: 'string' } } as const;
         const firstFrame = () => File.frame(({ ref }) => ({ key: 'first',
             body: ref('entry', 'first', options).link('First'),
         }));
@@ -316,7 +316,7 @@ describe('TypeScript App factory', () => {
             const before = draftOf(run);
             const failed = author.publish(() => [firstFrame(), File.frame(({ ref }) => {
                 ref('entry', 'partial', options);
-                ref('entry', 'duplicate', { scope: 'public', schema: duplicateSchema });
+                ref('entry', 'duplicate', { schema: duplicateSchema });
                 return { key: 'second', body: 'Unreachable' };
             })]);
             expect(failed).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_INVALID', path: 'Ref entry', message: expect.stringContaining('entry') } });
@@ -324,14 +324,14 @@ describe('TypeScript App factory', () => {
             expect(run.sample()).toMatchObject({ failure: { issue: failed.ok ? undefined : failed.issue } });
 
             const reentrantExport = vi.fn(() => {
-                expect(() => register('entry', 'duplicate', { scope: 'public', schema: duplicateSchema }))
+                expect(() => register('entry', 'duplicate', { schema: duplicateSchema }))
                     .toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref entry' }));
                 return { type: 'string' };
             });
             let register!: FrameRef;
             expect(author.publish(() => [firstFrame(), File.frame(({ ref }) => {
                 register = ref;
-                const entry = ref('entry', 'second', { scope: 'public', schema: { '~standard': {
+                const entry = ref('entry', 'second', { schema: { '~standard': {
                     version: 1, vendor: 'test', jsonSchema: { input: reentrantExport, output: reentrantExport },
                 } } });
                 return { key: 'second', body: entry.link('Second') };
@@ -352,7 +352,7 @@ describe('TypeScript App factory', () => {
 
     it('closes registration on callback errors and invalid output before microtasks and output inspection', async () => {
         const page = Directory;
-        const options = { scope: 'public', schema: { type: 'string' } } as const;
+        const options = { schema: { type: 'string' } } as const;
         const boom = Error('frame callback failed');
         const then = vi.fn(() => { throw Error('unexpected then access'); });
         const body = vi.fn(() => 'unexpected body access');
@@ -426,7 +426,7 @@ describe('TypeScript App factory', () => {
         const page = Directory;
         let escaped!: (label: string, index?: number) => string;
         page.frame(({ ref }) => {
-            const arrayOptions = { scope: 'protected', schema: { type: 'array', items: { type: 'string' } } } as const;
+            const arrayOptions = { schema: { type: 'array', items: { type: 'string' } } } as const;
             const list = ref('entries', ['first', 'second'], arrayOptions);
             escaped = list.link;
             expect(list.link('All')).toBe('[All](entries)');
@@ -438,7 +438,7 @@ describe('TypeScript App factory', () => {
             }
             expect(() => ref('sparse', new Array<string>(1), arrayOptions))
                 .toThrow(expect.objectContaining({ code: 'SNAPSHOT_SERIALIZATION_ERROR', path: 'Ref sparse.value' }));
-            const scalar = ref('entry', 'not an array', { scope: 'private', schema: { type: 'string' } });
+            const scalar = ref('entry', 'not an array', { schema: { type: 'string' } });
             expect(() => Reflect.apply(scalar.link, undefined, ['Invalid', 0]))
                 .toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref entry' }));
 
@@ -459,7 +459,7 @@ describe('TypeScript App factory', () => {
         const schema: SDK.StandardJSONSchemaV1 = { '~standard': {
             version: 1, vendor: 'test', jsonSchema: { input, output: input },
         } };
-        const options = { schema, scope: 'public' } as const;
+        const options = { schema } as const;
         Directory.frame(({ ref }) => {
             ref('first', ['one'], options);
             ref('second', ['two'], options);
@@ -477,7 +477,7 @@ describe('TypeScript App factory', () => {
         const schema: { type: string; minLength?: number } = { type: 'string' };
         const page = Directory;
         const makeFrame = (value: string | number) => page.frame(({ ref }) => {
-            ref('entry', value, { scope: 'public', schema });
+            ref('entry', value, { schema });
             return { body: 'Directory' };
         });
         const original = makeFrame('a');
@@ -513,7 +513,7 @@ describe('TypeScript App factory', () => {
         const values = ['initial'];
         const page = Directory;
         const makeFrame = () => page.frame(({ ref }) => {
-            ref('entries', values, { scope: 'public', itemType: 'Entry', schema });
+            ref('entries', values, { schema });
             return { body: 'Directory' };
         });
         const original = makeFrame();
@@ -531,7 +531,7 @@ describe('TypeScript App factory', () => {
             const publish = (frame: SDK.ViewFrame) => author.publish(() => [frame]);
             const [previous] = Object.values(draftOf(run).refs);
             expect(previous).toMatchObject({
-                itemType: 'Entry', valueSchema: { type: 'array', items: { type: 'string', minLength: 1 } },
+                valueSchema: { type: 'array', items: { type: 'string', minLength: 1 } },
                 value: ['initial'],
             });
             expect(publish(stricter)).toMatchObject({
@@ -541,7 +541,7 @@ describe('TypeScript App factory', () => {
             expect(publish(stricter).ok).toBe(false);
             expect(publish(makeFrame()).ok).toBe(true);
             expect(Object.values(draftOf(run).refs)[0]).toMatchObject({
-                itemType: 'Entry', valueSchema: { type: 'array', items: { type: 'string', minLength: 10 } },
+                valueSchema: { type: 'array', items: { type: 'string', minLength: 10 } },
                 value: ['second-published'],
             });
             expect(previous!.value).toEqual(['initial']);
@@ -552,7 +552,7 @@ describe('TypeScript App factory', () => {
     it('rejects a Ref options accessor during registration before formatting a marker', () => {
         const read = vi.fn(() => 'getter ran');
         const options = {
-            scope: 'public' as const, schema: { type: 'string' } as const,
+            schema: { type: 'string' } as const,
             get refType() { return read(); },
         };
         const page = Directory;
@@ -567,7 +567,7 @@ describe('TypeScript App factory', () => {
             const read = vi.fn(() => 'getter ran');
             const close = vi.fn(() => ({ success: true as const }));
             const Detail = defineViewType({ name: 'Detail', multiplicity: 'multiple', onClose: { execute: close } });
-            const options = { scope: 'public', schema: { type: 'string' } } as const;
+            const options = { schema: { type: 'string' } } as const;
             const faults = {
                 'an accessor': () => Object.defineProperty({ ...options }, 'schema', { get: read }),
                 'a hidden field': () => Object.defineProperty({ ...options }, 'refType', { value: 'Entry' }),
@@ -807,7 +807,7 @@ describe('TypeScript App factory', () => {
             name: 'Detail', multiplicity: 'multiple', onClose: { execute: () => ({ success: true }) },
         });
         const control = Control, detail = Detail;
-        const options = { scope: 'private', schema: { type: 'object', properties: { title: { type: 'string' } },
+        const options = { schema: { type: 'object', properties: { title: { type: 'string' } },
             required: ['title'] } } as const;
         const buildDetail = (payload: typeof refValue) => detail.frame(({ ref }) => ({
             key: 'detail', body: ref('entry', payload, options).link('Entry'),
@@ -831,7 +831,7 @@ describe('TypeScript App factory', () => {
             const before = draftOf(run);
             const originalDetail = before.views[1]!;
             const [record] = Object.values(before.refs);
-            expect(record).toMatchObject({ scope: 'private', value: { title: 'Original' } });
+            expect(record).toMatchObject({ value: { title: 'Original' } });
             expect(before.viewContexts?.[originalDetail.id]).toEqual({ title: 'Original' });
             expect(Object.isFrozen(record!.value)).toBe(true);
             expect(Object.isFrozen(refValue)).toBe(false);
@@ -872,7 +872,7 @@ describe('TypeScript App factory', () => {
             tools: { read: { description: 'Read the original version', execute: ({ context }) => ({ success: true, data: context }) } },
         });
         const rows = ['A', 'B'];
-        const options = { scope: 'public', schema: { type: 'array', items: { type: 'string' } } } as const;
+        const options = { schema: { type: 'array', items: { type: 'string' } } } as const;
         const context = { version: 'v1' };
         const prebuilt = Detail.frame(({ ref }) => {
             const selected = ref('rows', rows, options);
@@ -914,7 +914,7 @@ describe('TypeScript App factory', () => {
             name: 'Page', multiplicity: 'multiple', onClose: { execute: () => ({ success: true }) },
         });
         const value = 'x'.repeat(8 * 1024 * 1024);
-        const options = { scope: 'private', schema: { type: 'string' } } as const;
+        const options = { schema: { type: 'string' } } as const;
         let attempted = 0;
         const run = bind();
         try {
@@ -960,7 +960,7 @@ describe('TypeScript App factory', () => {
             const result = author.publish(() => [
                 Local.frame({ body: 'Large Context', context: { note } }),
                 Foreign.frame(({ ref }) => {
-                    ref('large', note, { scope: 'private', schema: { type: 'string' } });
+                    ref('large', note, { schema: { type: 'string' } });
                     madeRef();
                     return { key: 'replacement', body: 'Large Ref' };
                 }),
@@ -1042,7 +1042,7 @@ describe('TypeScript App factory', () => {
                 let nested: object = {};
                 for (let i = 0; i < 159; i++) nested = { entry: nested };
                 const tooDeep = app.publish(() => [Page.frame(({ ref }) => {
-                    ref('detail', nested, { scope: 'private', schema: { type: 'object' } });
+                    ref('detail', nested, { schema: { type: 'object' } });
                     return { key: 'deep', body: 'Deep', context: { data: '' } };
                 })]);
                 expect(tooDeep).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_SERIALIZATION_ERROR',

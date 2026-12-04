@@ -4,7 +4,7 @@ import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator } f
 import { compileToolParameters } from '../tool/tool-parameters.js';
 import { refKey } from './snapshot-support.js';
 import { SNAPSHOT_SCHEMA_VERSION } from './types.js';
-const c = compileToolParameters({ type: 'object', properties: { file: { 'x-aotui-ref-kind': 'File', 'x-aotui-ref-value': { type: 'object' } } }, required: ['file'], additionalProperties: true });if (!c.ok) throw Error('fixture');
+const c = compileToolParameters({ type: 'object', properties: { file: { type: 'object' } }, required: ['file'], additionalProperties: true });if (!c.ok) throw Error('fixture');
 describe('R01 qualified Ref Snapshot admission', () => {
     it.each(['valid', 'unknown-marker', 'malformed-profile'])('checks %s before publication', kind => {
         const core = createSnapshotCore({ appId: 'app', instanceId: 'run' });const id = JSON.stringify(['app', 'File', 'read']);
@@ -23,7 +23,7 @@ describe('R01 qualified Ref Snapshot admission', () => {
                 sourceEpoch: 1, tools: {},
                 views: [{ toolIds: [], canClose: false, id: 'aa', viewInstanceId: 'm:1', type: 'File', name: 'File',
                     body: 'File' }],
-                refs: { [key]: { id, ownerViewId: 'aa', ownerViewInstanceId: 'm:1', refType: 'string', scope: 'public',
+                refs: { [key]: { id, ownerViewId: 'aa', ownerViewInstanceId: 'm:1',
                     value: 'value', valueSchema: { type: 'string' } } },
             }, [{ name: 'File', multiplicity: 'single', contextual: false, hasClose: true, id: 'aa', tools: [] }]);
             expect(result).toMatchObject({ status: 'rejected',
@@ -39,7 +39,7 @@ describe('complete Ref root addresses at publication', () => {
     const prefix = identity.appId + '.' + viewId + '.';
     const refIdAt = (bytes: number) => 'r'.repeat(bytes - prefix.length);
     const value = { name: 'test.txt' };
-    const pageRef = (id: string) => ({ id, scope: 'public' as const, valueSchema: { type: 'object' }, value });
+    const pageRef = (id: string) => ({ id, valueSchema: { type: 'object' }, value });
 
     it('keeps legal roots and rejects an unaddressable Ref before replacing an opening', () => {
         const core = createSnapshotCore(identity);

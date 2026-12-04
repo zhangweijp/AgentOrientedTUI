@@ -78,7 +78,7 @@ beforeAll(async () => {
             let opening = 1;
             function publish() {
                 return app.publish(() => [guide.frame(), detail.frame(({ ref }) => {
-                    ref('entries', [version], { scope: 'protected', refType: 'List', itemType: 'Number',
+                    ref('entries', [version], {
                         schema: { type: 'array', items: { type: 'integer' } },
                     });
                     return { key: String(opening), body: 'detail ' + version, context: { version, enabled } };
@@ -155,7 +155,7 @@ it('samples the real Worker only on request and binds old tools to their actual 
             { name: 'Guide', id: 'guide', staticText: '' },
         ]), frame: {
             sourceEpoch: 1, views: expect.arrayContaining([{ id: 'guide', type: 'Guide', viewInstanceId: expect.any(String) }]),
-            refs: [{ viewId: 'detail', id: 'entries', scope: 'protected', refType: 'List', itemType: 'Number',
+            refs: [{ viewId: 'detail', id: 'entries',
                 valueSchema: { type: 'array', items: { type: 'integer' } }, value: [1] }],
         } });
         if (open.status !== 'done' || !open.frame) throw new Error('Expected the healthy opening frame');

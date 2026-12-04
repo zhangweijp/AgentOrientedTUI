@@ -10,7 +10,7 @@ import { createViewOwnedTools } from '../tool/view-owned-tools.js';
 function draft(appId = 'a', instanceId = 'i', sourceEpoch = 1, value = 'old') {
     return { schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId, instanceId, sourceEpoch,
         views: [{ toolIds: [], canClose: false, id: 'v', viewInstanceId: 'm:1', type: 'Detail', name: value, body: value }],
-        refs: { [refKey('v', 'm:1', 'r')]: { valueSchema: { type: 'object' }, scope: 'protected', id: 'r', ownerViewId: 'v', ownerViewInstanceId: 'm:1', refType: 'Value',
+        refs: { [refKey('v', 'm:1', 'r')]: { valueSchema: { type: 'object' }, id: 'r', ownerViewId: 'v', ownerViewInstanceId: 'm:1',
             value: { value } } }, tools: {} };
 }
 const declarations = [{ name: 'Detail', multiplicity: 'single', contextual: false, hasClose: true, id: 'v', tools: [] }] as const;
@@ -176,7 +176,7 @@ describe('Receiver acceptance failure is explicit and preserves held data', () =
         registry.defineViewTypes([{ name: 'Detail', multiplicity: 'single', id: 'v', contextual: false, tools: [] }]);
         const commit = (value: string) => commitAppFrame(producer, registry, () => ({
             views: [{ type: 'Detail', body: value,
-                refs: [{ id: 'r', scope: 'protected', valueSchema: { type: 'object' }, value: { value } }] }],
+                refs: [{ id: 'r', valueSchema: { type: 'object' }, value: { value } }] }],
         }));
         try {
             expect(commit('old').ok).toBe(true);

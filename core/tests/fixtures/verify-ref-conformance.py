@@ -102,10 +102,16 @@ def parse_ref_address(address: str) -> dict | None:
     if not (is_instance_name(app_id) and is_instance_name(view_id) and is_ref_id(ref_id)):
         return None
 
-    path: list[str | int] = []
+    path = scan_path(tail, pos, [], MAX_REF_PATH_SEGMENTS)
+    if path is None:
+        return None
+    return {"appId": app_id, "viewId": view_id, "refId": ref_id, "path": path}
+
+
+def scan_path(tail: str, pos: int, path: list, max_segments: int) -> list | None:
     n = len(tail)
     while pos < n:
-        if len(path) >= MAX_REF_PATH_SEGMENTS:
+        if len(path) >= max_segments:
             return None
         sep = tail[pos]
         if sep == ".":
@@ -145,7 +151,17 @@ def parse_ref_address(address: str) -> dict | None:
         else:
             return None
 
-    return {"appId": app_id, "viewId": view_id, "refId": ref_id, "path": path}
+    return path
+
+
+def parse_target(slot: str) -> list | None:
+    if slot.startswith('["'):
+        scanned = scan_rfc8259_string(slot, 1)
+        if scanned is None or slot[scanned[1]:scanned[1] + 1] != "]":
+            return None
+        return scan_path(slot, scanned[1] + 1, [scanned[0]], 160)
+    root = re.match(r"[A-Za-z_$][A-Za-z0-9_$]*", slot)
+    return scan_path(slot, root.end(), [root[0]], 160) if root else None
 
 
 SHORT_CONTROLS = {
@@ -191,18 +207,10 @@ def format_ref_path(path: list[str | int]) -> str:
     return "".join(parts)
 
 
-def format_slot_path(param: str, index: int | None = None) -> str:
-    key = f".{param}" if ASCII_DOT_PROP.fullmatch(param) else f"[{canonical_json_string(param)}]"
-    suffix = "" if index is None else f"[{index}]"
-    return (f"${key}{suffix}")[:512]
-
-
 def check_simple_schema(value, schema: dict | None, path: str) -> str | None:
     """Minimal JSON Schema subset validator sufficient for the shared slot conformance vectors."""
     if not schema:
         return None
-    if "x-aotui-ref-value" in schema:
-        return check_simple_schema(value, schema["x-aotui-ref-value"], path)
     if "enum" in schema and value not in schema["enum"]:
         return path
     t = schema.get("type")
@@ -250,119 +258,61 @@ def check_simple_schema(value, schema: dict | None, path: str) -> str | None:
 
 
 def evaluate_slot_case(fixture: dict, case: dict) -> dict:
-    """Independent Python evaluator of AOTUI slot dispatch, nominal refParam, scope, and path rules."""
-    args = case["args"]
+    from copy import deepcopy
 
-    refs_by_key = {(r["viewId"], r["viewInstanceId"], r["id"]): r for r in fixture["refs"]}
-    visible = fixture["visibleRefs"]
-    recv_inst = case["receiverViewInstanceId"]
-    schema = {"additionalProperties": False, **case["schema"]}
-    props = schema.get("properties", {})
-    used_slots: list[str] = []
-    ref_sources: list[dict] = []
+    missing = object()
 
-    def resolve_one(val, param: str, index: int | None, expected_kind: str | None):
-        slot_path = format_slot_path(param, index)
-        parsed = parse_ref_address(val)
-        if parsed is None:
-            return None, {"status": "rejected", "code": "TOOL_INVALID_ARGS", "path": slot_path}
-
-        if parsed["appId"] != fixture["appId"]:
-            return None, {"status": "rejected", "code": "REF_NOT_VISIBLE", "path": slot_path}
-        owner = next((v for v in visible if v["viewId"] == parsed["viewId"] and v["refId"] == parsed["refId"]), None)
-        if owner is None:
-            return None, {"status": "rejected", "code": "REF_NOT_VISIBLE", "path": slot_path}
-        ref_desc = refs_by_key.get((parsed["viewId"], owner["viewInstanceId"], parsed["refId"]))
-        if ref_desc is None:
-            return None, {"status": "rejected", "code": "REF_NOT_VISIBLE", "path": slot_path}
-
-        scope = ref_desc["scope"]
-        allowed = scope == "public" or scope == "protected" or (scope == "private" and owner["viewInstanceId"] == recv_inst)
-        if not allowed:
-            return None, {"status": "rejected", "code": "TOOL_PERMISSION_DENIED", "path": slot_path}
-
-        p = parsed["path"]
-        is_array_elem = len(p) == 1 and isinstance(p[0], int) and not isinstance(p[0], bool)
-        eff_type = ref_desc.get("refType") if not p else ref_desc.get("itemType") if is_array_elem else None
-        if expected_kind is not None and eff_type != expected_kind:
-            return None, {"status": "rejected", "code": "REF_TYPE_MISMATCH", "path": slot_path}
-
-        # Traverse JSON target strictly by own keys / array bounds (no coercion, no prototype):
-        cur = ref_desc["value"]
-        for seg in p:
-            if isinstance(seg, int) and not isinstance(seg, bool):
-                if not isinstance(cur, list) or seg < 0 or seg >= len(cur):
-                    return None, {"status": "rejected", "code": "REF_TARGET_UNSUPPORTED", "path": slot_path}
-                cur = cur[seg]
+    def get_at(value, path):
+        for part in path:
+            if isinstance(part, str) and isinstance(value, dict) and part in value:
+                value = value[part]
+            elif isinstance(part, int) and isinstance(value, list) and part < len(value):
+                value = value[part]
             else:
-                if not isinstance(cur, dict) or seg not in cur:
-                    return None, {"status": "rejected", "code": "REF_TARGET_UNSUPPORTED", "path": slot_path}
-                cur = cur[seg]
+                return missing
+        return value
 
-        used_slots.append(slot_path)
-        ref_sources.append({"param": param, **({} if index is None else {"index": index}), "address": val})
-        return cur, None
+    def reject(code, path):
+        return {"status": "rejected", "code": code, "path": path}
 
-    def item_kind(declaration):
-        items = declaration.get("items")
-        return items.get("x-aotui-ref-kind") if isinstance(items, dict) else None
+    paths = []
+    for index, slot in enumerate(case.get("refSlots", [])):
+        path = parse_target(slot)
+        if path is None:
+            return reject("TOOL_INVALID_ARGS", f"$.refSlots[{index}]")
+        paths.append(path)
+    paths.sort(key=lambda path: [(0, part) if isinstance(part, int) else (1, part.encode("utf-16-be")) for part in path])
+    for parent, child in zip(paths, paths[1:]):
+        if child[:len(parent)] == parent:
+            return reject("TOOL_INVALID_ARGS", "$.args" + format_ref_path(child))
 
-    invalid_slot = lambda param, index: {"status": "rejected", "code": "TOOL_INVALID_ARGS",
-                                         "path": format_slot_path(param, index)}
-    slots = case.get("refSlots", [])
-    for slot in slots:
-        if "index" in slot and (type(slot["index"]) is not int or not 0 <= slot["index"] <= MAX_SAFE_INTEGER):
-            return invalid_slot(slot["param"], slot["index"])
-    canonical = sorted(slots, key=lambda slot: (slot["param"].encode("utf-16-be", errors="surrogatepass"), slot.get("index", -1)))
-    seen: dict[str, set] = {}
-    for slot in canonical:
-        param, index = slot["param"], slot.get("index")
-        indices = seen.setdefault(param, set())
-        if None in indices or index in indices:
-            return invalid_slot(param, index)
-        indices.add(index)
+    original = case["args"]
+    effective = deepcopy(original)
+    ref_sources = []
+    identity = {"appId": fixture["appId"], "instanceId": fixture["instanceId"], "viewId": case["receiverViewId"],
+                "viewInstanceId": case["receiverViewInstanceId"]}
+    for path in paths:
+        diagnostic = "$.args" + format_ref_path(path)
+        value = get_at(original, path)
+        address = parse_ref_address(value) if isinstance(value, str) else None
+        if address is None:
+            return reject("TOOL_INVALID_ARGS", diagnostic)
+        grant = next((r for r in fixture["visibleRefs"] if r["viewId"] == address["viewId"] and r["refId"] == address["refId"]), None)
+        if address["appId"] != fixture["appId"] or grant is None or ("consumers" in grant and identity not in grant["consumers"]):
+            return reject("REF_NOT_VISIBLE", diagnostic)
+        root = next((r["value"] for r in fixture["refs"] if r["id"] == grant["refId"] and
+                     r["viewId"] == grant["viewId"] and r["viewInstanceId"] == grant["viewInstanceId"]), missing)
+        selected = get_at(root, address["path"])
+        if selected is missing:
+            return reject("REF_TARGET_UNSUPPORTED", diagnostic)
+        get_at(effective, path[:-1])[path[-1]] = selected
+        ref_sources.append({"targetPath": path, "address": value})
 
-    effective = dict(args)
-    for slot in canonical:
-        param, index = slot["param"], slot.get("index")
-        if param not in args:
-            return invalid_slot(param, index)
-        value = args[param]
-        declaration = props.get(param, {})
-        kind = declaration.get("x-aotui-ref-kind")
-        item = item_kind(declaration)
-        if index is None:
-            if item is not None:
-                return invalid_slot(param, index)
-            resolved, err = resolve_one(value, param, index, kind)
-            if err:
-                return err
-            effective[param] = resolved
-        else:
-            if kind is not None or not isinstance(value, list) or index >= len(value):
-                return invalid_slot(param, index)
-            resolved, err = resolve_one(value[index], param, index, item)
-            if err:
-                return err
-            if effective[param] is value:
-                effective[param] = list(value)
-            effective[param][index] = resolved
-
-    for param, declaration in props.items():
-        if param not in args:
-            continue
-        indices = seen.get(param, set())
-        if "x-aotui-ref-kind" in declaration and not indices:
-            return {"status": "rejected", "code": "TOOL_INVALID_ARGS", "path": format_slot_path(param)}
-        if item_kind(declaration) is not None and isinstance(args[param], list):
-            for index in range(len(args[param])):
-                if index not in indices:
-                    return {"status": "rejected", "code": "TOOL_INVALID_ARGS", "path": format_slot_path(param, index)}
-
-    err_path = check_simple_schema(effective, schema, "$")
+    err_path = check_simple_schema(effective, {"additionalProperties": False, **case["schema"]}, "$.args")
     if err_path is not None:
-        from_ref = any(err_path == s or err_path.startswith(s + ".") or err_path.startswith(s + "[") for s in used_slots)
-        return {"status": "rejected", "code": "REF_VALUE_UNSUPPORTED" if from_ref else "TOOL_INVALID_ARGS", "path": err_path}
+        slots = ["$.args" + format_ref_path(path) for path in paths]
+        from_ref = any(err_path == slot or err_path.startswith(slot + ".") or err_path.startswith(slot + "[") for slot in slots)
+        return reject("REF_VALUE_UNSUPPORTED" if from_ref else "TOOL_INVALID_ARGS", err_path)
 
     return {"status": "prepared", "effectiveArgs": effective, "refSources": ref_sources}
 

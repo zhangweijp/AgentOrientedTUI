@@ -24,7 +24,7 @@ function appFixture(id: string) {
         tools: [{ id: toolId(appId), name: 'write', description: 'Write a File', viewType: 'File', multiplicity: 'multiple',
             inputSchema: { type: 'object', properties: { value: { type: 'integer' } }, required: ['value'], additionalProperties: false } }],
         refs: [{
-            viewId: 'a_1', refId: 'number', refType: 'Number', scope: 'public', valueSchema: { type: 'integer' },
+            viewId: 'a_1', refId: 'number', valueSchema: { type: 'integer' },
             consumers: [{ appId, instanceId, viewId: 'b_2', viewInstanceId: 'm:2' }],
         }],
     };
@@ -81,16 +81,15 @@ function bindApp(initial: FixtureApp) {
                 })),
             };
         });
-        const refs = Object.fromEntries(source.refs.map(({ refId: id, viewId, valueSchema, scope, refType, itemType }) => {
+        const refs = Object.fromEntries(source.refs.map(({ refId: id, viewId, valueSchema }) => {
             const owner = views.find(view => view.id === viewId)!;
             const payload = refValue ?? (valueSchema.type === 'array' ? [] : valueSchema.type === 'string' ? 'Seven' : 7);
             return [JSON.stringify([viewId, owner.viewInstanceId, id]), {
-                id, ownerViewId: viewId, ownerViewInstanceId: owner.viewInstanceId, valueSchema, scope,
-                ...(refType === undefined ? {} : { refType }), ...(itemType === undefined ? {} : { itemType }),
+                id, ownerViewId: viewId, ownerViewInstanceId: owner.viewInstanceId, valueSchema,
                 value: payload,
             }];
         }));
-        const result = core.committer.accept({ ...identity, schemaVersion: 11, sourceEpoch: ++epoch,
+        const result = core.committer.accept({ ...identity, schemaVersion: 12, sourceEpoch: ++epoch,
             views, refs, tools: Object.fromEntries(tools.map(tool => [tool.id, tool])),
             ...(context === undefined ? {} : { viewContexts: Object.fromEntries(views.filter(view => !view.static).map(view => [view.id, context])) }),
         } satisfies PreparedAppSnapshotDraft, epoch === 1 ? types : undefined);
@@ -268,10 +267,10 @@ describe('shared Desktop projection', () => {
             expect(sources[0]?.policy).toHaveBeenCalledTimes(1);
             expect(sources[0]?.core.store.inspect().activeHolds).toBe(1);
             expect(restored.tools.map(tool => tool.name)).toContain(DESKTOP_TOOL_NAMES.inspectRef);
-            expect(nativeInvocation(restored, 'notes-File-write', { view_id: 'a_1', args: { value: '$ref.notes.a_1.number' } }, 'same'))
+            expect(nativeInvocation(restored, 'notes-File-write', { view_id: 'a_1', args: { value: 'notes.a_1.number' }, refSlots: ['value'] }, 'same'))
                 .toEqual({ status: 'ready', invocation: {
                     kind: 'tool', appId: 'notes', toolId: toolId('notes'), viewId: 'a_1', invocationId: 'same',
-                    args: { value: 'notes.a_1.number' }, refSlots: [{ param: 'value' }],
+                    args: { value: 'notes.a_1.number' }, refSlots: ['value'],
                 } });
             expect(nativeInvocation(restored, 'notes-File-write', { args: { value: 7 } }, 'bad')).toMatchObject({
                 status: 'rejected', issue: { code: 'TOOL_INVALID_ARGS', path: '$.view_id' },
@@ -344,13 +343,13 @@ describe('shared Desktop projection', () => {
     });
 });
 
-it('keeps canonical Schema and original route across Ref shape, scope and receiver changes', async () => {
+it('keeps canonical Schema and original route across Ref shape and receiver changes', async () => {
     const { snapshot, app } = appFixture('notes');
     const variants: AppObservation[] = [
         { ...snapshot, refs: [], views: [snapshot.views[0]!] },
         snapshot,
-        { ...snapshot, refs: snapshot.refs.map(ref => ({ ...ref, scope: 'protected', valueSchema: { type: 'string' } })) },
-        { ...snapshot, refs: snapshot.refs.map(ref => ({ ...ref, scope: 'private', valueSchema: { type: 'array', items: { type: 'integer' } } })) },
+        { ...snapshot, refs: snapshot.refs.map(ref => ({ ...ref, valueSchema: { type: 'string' } })) },
+        { ...snapshot, refs: snapshot.refs.map(ref => ({ ...ref, valueSchema: { type: 'array', items: { type: 'integer' } } })) },
     ];
     const results = await Promise.all(variants.map(value => projectFixture({ apps: [{ snapshot: value }], catalog: [{ app }], capabilities: [] })));
     for (const result of results) {
@@ -393,7 +392,7 @@ it('separates native routing from a captured JSON business object', async () => 
     });
     const badValue = { view_id: 'b_2', args: Object.defineProperty({}, 'value', { enumerable: true, get }) };
     expect(nativeInvocation(plan, 'notes-File-write', badValue, 'call')).toMatchObject({
-        status: 'rejected', issue: { code: 'INVOCATION_INVALID', path: '$["value"]' },
+        status: 'rejected', issue: { code: 'INVOCATION_INVALID', path: '$["args"]["value"]' },
     });
     expect(get).not.toHaveBeenCalled();
 });
@@ -403,7 +402,7 @@ it('preserves both Apps and filters the incompatible original Tool route', async
     const invalidTool = {
         ...bad.snapshot.tools[0]!, id: toolId('bad', 'bad'), name: 'bad',
         inputSchema: { type: 'object', properties: {
-            choice: { type: 'array', items: { type: 'string' }, anyOf: [{ const: ['fast'] }] },
+            choice: { type: 'string', description: 'x'.repeat(65_300) },
         }, required: ['choice'] },
     };
     const invalid = { ...bad.snapshot, tools: [...bad.snapshot.tools, invalidTool],
@@ -411,7 +410,7 @@ it('preserves both Apps and filters the incompatible original Tool route', async
     } satisfies AppObservation;
     const projection = await projectFixture({ apps: [{ snapshot: invalid }, good], catalog: [bad, good], capabilities: ['open', 'close'] });
     expect(projection.issues).toEqual([{ ...identityOf(invalid), issue: {
-        code: 'MODEL_TOOL_SCHEMA_UNSUPPORTED', toolId: invalidTool.id, path: '$.properties.choice.anyOf',
+        code: 'MODEL_TOOL_SCHEMA_UNSUPPORTED', toolId: invalidTool.id, path: expect.stringContaining('$'),
         message: expect.stringContaining('bad-File-bad'),
     } }]);
     expect(projection.adoption.apps.map(({ appId, views }) => [appId, views.map(view => view.toolIds)])).toEqual([
@@ -652,20 +651,20 @@ it('keeps plans bound to the original Turn when both observations have identical
         expect(latest.plan.views).toEqual(first.plan.views);
         expect(latest.turn.adopt(selectionFor(first.plan))).toMatchObject({ status: 'rejected' });
         expect(first.turn.isCurrent).toBe(true);
-        const invoke = ({ plan, turn }: typeof first, invocationId: string, value: string) => {
-            const request = nativeInvocation(plan, 'notes-File-write', { view_id: 'b_2', args: { value } }, invocationId);
+        const invoke = ({ plan, turn }: typeof first, invocationId: string, value: string, refSlots: string[]) => {
+            const request = nativeInvocation(plan, 'notes-File-write', { view_id: 'b_2', args: { value }, refSlots }, invocationId);
             if (request.status !== 'ready') throw new Error(JSON.stringify(request.issue));
             return turn.invoke(request.invocation);
         };
-        const ref = '$ref.notes.a_1.number';
-        expect(await invoke(first, 'first', ref)).toMatchObject({ status: 'completed',
+        const ref = 'notes.a_1.number';
+        expect(await invoke(first, 'first', ref, ['value'])).toMatchObject({ status: 'completed',
             result: { data: { effectiveArgs: { value: originalValue }, original: { version: 1 } } },
         });
         expect(latest.turn.adopt(selectionFor(latest.plan))).toMatchObject({ status: 'adopted' });
-        expect(await invoke(latest, 'latest', ref)).toMatchObject({ status: 'completed',
+        expect(await invoke(latest, 'latest', ref, ['value'])).toMatchObject({ status: 'completed',
             result: { data: { effectiveArgs: { value: latestValue }, original: { version: 2 } } },
         });
-        expect(await invoke(latest, 'literal', literal)).toMatchObject({ status: 'completed',
+        expect(await invoke(latest, 'literal', literal, [])).toMatchObject({ status: 'completed',
             result: { data: { effectiveArgs: { value: literal }, original: { version: 2 } } },
         });
     } finally {

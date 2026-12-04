@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { completed, fileAddress, fileDesktop, fileRef, filesApp, filesPreview, operations } from '../fixtures/phase-five-files.js';
+import { completed, fileAddress, fileDesktop, filesApp, filesPreview, operations } from '../fixtures/phase-five-files.js';
 import { inspectObservation, journal, modelCall } from '../fixtures/batch-two-support.mjs';
 import { INPUT, OUTPUT, wireCost } from '../fixtures/batch-four-support.mjs';
 import { localModel, sourceContext, userText, wireTools } from '../fixtures/provider-mode-local.mjs';
@@ -21,7 +21,7 @@ it('validates the actual budgeted Provider request and permits operations only f
             userText(wire).flatMap((message: string) => [...message.matchAll(/<view\b[^>]*>[\s\S]*?<\/view>/g)].map(match => match[0]))
                 .find((block: string) => block.includes('view_id="' + id + '"'));
         const call = (id: string, viewId: string, text: string) =>
-            modelCall(id, operations.edit, { view_id: viewId, args: { expected: fileRef({ id: viewId }), text } });
+            modelCall(id, operations.edit, { view_id: viewId, args: { expected: fileAddress({ id: viewId }), text }, refSlots: ['expected'] });
         const action = (id: string, name: string, viewId: string, note?: string) =>
             modelCall(id, 'system-' + name, { app_id: filesApp, view_id: viewId, ...(note ? { note } : {}) });
 

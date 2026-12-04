@@ -1,4 +1,4 @@
-import { createApp, defineViewType, refParam } from '@aotui/sdk';
+import { createApp, defineViewType } from '@aotui/sdk';
 
 const File = { type: 'object', properties: { id: { type: 'string' }, text: { type: 'string' } }, required: ['id', 'text'], additionalProperties: false };
 
@@ -26,7 +26,7 @@ export default createApp({
             },
             inspect: {
                 description: 'Inspect a displayed File Ref.',
-                inputSchema: { type: 'object', properties: { file: refParam('File', File) }, required: ['file'], additionalProperties: false },
+                inputSchema: { type: 'object', properties: { file: File }, required: ['file'], additionalProperties: false },
                 execute: ({ input, context }) => ({ success: true, data: { matches: input.file.text === context.text } }),
             },
         }, onClose: { execute() { file = undefined; return publish(); } } });
@@ -37,7 +37,7 @@ export default createApp({
                 const guides = [Guide.frame(), Note.frame(), Status.frame({ body: file ? 'Open' : 'Closed' })];
                 if (!file) return guides;
                 return [...guides, FileDetail.frame(({ ref }) => {
-                    ref('current', { id: 'internal-file', text }, { schema: File, scope: 'protected', refType: 'File' });
+                    ref('current', { id: 'internal-file', text }, { schema: File });
                     let length = 3;
                     for (const run of text.matchAll(/`+/g)) length = Math.max(length, run[0].length + 1);
                     const fence = '`'.repeat(length);

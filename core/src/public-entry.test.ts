@@ -24,7 +24,7 @@ it('distinguishes stored metadata, terminal receipts, admission and waiting in t
     expectTypeOf<keyof host.ExecutionBinding>().toEqualTypeOf<'execute'>();
     expectTypeOf<core.Receipt['status']>().toEqualTypeOf<'completed' | 'rejected' | 'unknown'>();
     expectTypeOf<core.Turn['inspectRef']>().returns.toEqualTypeOf<core.InspectRefResult>();
-    expectTypeOf<core.Turn['readPublicRefs']>().returns.toEqualTypeOf<core.ReadPublicRefsResult>();
+    expectTypeOf<core.Turn['readRefs']>().returns.toEqualTypeOf<core.ReadRefsResult>();
     expectTypeOf<core.AppObservation['refs'][number]>().toEqualTypeOf<core.RefDescriptor>();
     expectTypeOf<keyof core.AppObservation>().toEqualTypeOf<'appId' | 'instanceId' | 'views' | 'tools' | 'refs'>();
     expectTypeOf<keyof core.TurnSelection['apps'][number]>().toEqualTypeOf<
@@ -46,7 +46,7 @@ it('dispatches the original committed binding only through its adopted turn, the
     ] }]);
     const commit = producer.commitAppFrame(projection, registry, () => ({ views: [{
         type: 'Detail', key: 'document', body: 'Read document', context: { version: 19 },
-        refs: [{ id: 'secret', valueSchema: { type: 'string' }, scope: 'private', value: 'private content' }],
+        refs: [{ id: 'secret', valueSchema: { type: 'string' }, value: 'private content' }],
     }] }));
     expect(commit.ok).toBe(true);
     expect(projection.publishTo(snapshots.committer, registry.viewTypes()).status).toBe('published');
@@ -85,7 +85,7 @@ it('dispatches the original committed binding only through its adopted turn, the
         expect(desktop).not.toHaveProperty('adoptTurn');
         expect(desktop).not.toHaveProperty('observe');
         expect(turn.inspectRef('app.doc_1.secret', 'schema')).toMatchObject({ status: 'ready' });
-        expect(turn.inspectRef('app.doc_1.secret', 'value')).toMatchObject({ status: 'rejected' });
+        expect(turn.inspectRef('app.doc_1.secret', 'value')).toMatchObject({ status: 'ready' });
         const request: core.Invocation = { appId: snapshot.appId, kind: 'tool', toolId: snapshot.tools[0].id, viewId: id, invocationId: 'call', args: {} };
         const result = await turn.invoke(request);
         expect(result).toEqual({ appId: 'app', instanceId: 'instance', invocationId: 'call', admitted: true,

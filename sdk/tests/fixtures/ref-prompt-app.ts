@@ -1,12 +1,12 @@
-import { createApp, defineViewType, refParam } from '@aotui/sdk';
+import { createApp, defineViewType, type JsonSchemaObject } from '@aotui/sdk';
 
 const File = { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } as const;
 const Task = { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] } as const;
 const files = [{ path: 'dir/a.txt' }, { path: 'dir/b.txt' }];
-const refOptions = { scope: 'protected' as const, refType: 'File', itemType: 'File', schema: { type: 'array', items: File } as const };
+const refOptions = { schema: { type: 'array', items: File } as const };
 const description = 'Choose the source.';
-const target = <const S extends Parameters<typeof refParam>[1]>(refType: string, schema: S) =>
-  ({ ...refParam(refType, schema), description });
+const target = <const S extends JsonSchemaObject>(schema: S) =>
+  ({ ...schema, description });
 
 const Files = defineViewType({ multiplicity: 'multiple', name: 'Files', idPrefix: 'files' });
 const Tasks = defineViewType({ multiplicity: 'multiple', name: 'Tasks', idPrefix: 'tasks' });
@@ -14,24 +14,24 @@ const defineEditor = (record: (value: string) => void, reverse: () => void) => d
   name: 'Editor', idPrefix: 'editor',
   tools: {
     select_file: {
-      description, inputSchema: { type: 'object', properties: { target: target('File', File) }, required: ['target'] } as const,
+      description, inputSchema: { type: 'object', properties: { target: target(File) }, required: ['target'] } as const,
       enabled: ({ context }) => context.enabled,
       execute({ input }) { record(input.target.path); return { success: true }; },
     },
     select_task: {
-      description, inputSchema: { type: 'object', properties: { target: target('Task', Task) }, required: ['target'] } as const,
+      description, inputSchema: { type: 'object', properties: { target: target(Task) }, required: ['target'] } as const,
       enabled: ({ context }) => context.enabled,
       execute({ input }) { record(input.target.name); return { success: true }; },
     },
     select_all: {
-      description, inputSchema: { type: 'object', properties: { target: target('File', { type: 'array', items: File }) }, required: ['target'] } as const,
+      description, inputSchema: { type: 'object', properties: { target: target({ type: 'array', items: File }) }, required: ['target'] } as const,
       enabled: ({ context }) => context.enabled,
       execute({ input }) { record(input.target.map(file => file.path).join(',')); return { success: true }; },
     },
     select_many: {
       description,
       inputSchema: { type: 'object', properties: {
-        target: { type: 'array', items: target('File', File), description },
+        target: { type: 'array', items: target(File), description },
         path: { type: 'string' },
         text: { type: 'string' },
       }, required: ['path', 'text'] } as const,
@@ -71,7 +71,7 @@ export function refPromptApp(refId = 'items') {
           ].join('\n') + '\n' };
         });
       const tasks = () => Tasks.frame(({ ref }) => {
-          const item = ref('items', { name: 'review task' }, { scope: 'protected', refType: 'Task', schema: Task });
+          const item = ref('items', { name: 'review task' }, { schema: Task });
           return { key: 'tasks', body: item.link('review task') };
         });
       function publish() {

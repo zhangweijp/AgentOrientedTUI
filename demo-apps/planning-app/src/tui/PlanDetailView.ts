@@ -1,24 +1,23 @@
 import type { FrameRef } from '@aotui/sdk';
 import type { Plan, TaskItem } from '../types.js';
-import { PhaseSchema, PlanSchema, TaskSchema } from './ref-schemas.js';
+import { PlanSchema, ProgressSchema, planSummary, progressSummary } from './ref-schemas.js';
 
-const PhaseList = { type: 'array', items: PhaseSchema } as const;
-const TaskList = { type: 'array', items: TaskSchema } as const;
+const ProgressList = { type: 'array', items: ProgressSchema } as const;
 
 export function planDetailContent(ref: FrameRef, plan: Plan): string {
     const completed = plan.phases.filter(phase => phase.status === 'completed');
     const [current, ...upcoming] = plan.phases.filter(phase => phase.status !== 'completed');
-    const planRef = ref('plan_detail_current', plan, { scope: 'private', refType: 'Plan', schema: PlanSchema });
-    const completedRef = ref('completed_phases', completed, { scope: 'private', itemType: 'Phase', schema: PhaseList });
-    const upcomingRef = ref('upcoming_phases', upcoming, { scope: 'private', itemType: 'Phase', schema: PhaseList });
+    const planRef = ref('plan_detail_current', planSummary(plan), { schema: PlanSchema });
+    const completedRef = ref('completed_phases', completed.map(progressSummary), { schema: ProgressList });
+    const upcomingRef = ref('upcoming_phases', upcoming.map(progressSummary), { schema: ProgressList });
     function taskList(id: string, tasks: TaskItem[]): string {
-        const items = ref(id, tasks, { scope: 'private', itemType: 'Task', schema: TaskList });
+        const items = ref(id, tasks.map(progressSummary), { schema: ProgressList });
         return tasks.length ? tasks.map((task, index) => '- ' + items.link(task.title, index)).join('\n') : 'No tasks.';
     }
 
     const currentBody: string[] = [];
     if (current) {
-        const phaseRef = ref('current_phase', current, { scope: 'private', refType: 'Phase', schema: PhaseSchema });
+        const phaseRef = ref('current_phase', progressSummary(current), { schema: ProgressSchema });
         currentBody.push(
             '#### ' + phaseRef.link(current.title),
             ...(current.description ? [current.description] : []),

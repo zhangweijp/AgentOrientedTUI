@@ -1,6 +1,6 @@
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import type { JsonObject, RefSlot } from '@aotui/core';
+import type { JsonObject } from '@aotui/core';
 import { build } from 'esbuild';
 import { expect } from 'vitest';
 import type { AppObservation, IDesktop, RunningApp, Turn, WaitOptions } from '../../index.js';
@@ -59,7 +59,7 @@ export async function adopt(desktop: IDesktop, app: RunningApp) {
     } finally { if (!turn.isCurrent) expect(turn.release()).toEqual([]); }
 }
 
-export function invoke(turn: Turn<never>, snapshot: AppObservation, toolName: string, invocationId: string, args: JsonObject = {}, wait?: WaitOptions, refSlots?: readonly RefSlot[]) {
+export function invoke(turn: Turn<never>, snapshot: AppObservation, toolName: string, invocationId: string, args: JsonObject = {}, wait?: WaitOptions, refSlots?: readonly string[]) {
     const tool = snapshot.tools.find(candidate => candidate.name === toolName);
     if (!tool) throw new Error('Expected sampled Tool ' + toolName);
     const receivers = snapshot.views.filter(view => view.toolIds.includes(tool.id));

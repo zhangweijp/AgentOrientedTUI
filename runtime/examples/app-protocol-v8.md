@@ -1,4 +1,4 @@
-# App protocol v7
+# App protocol v8
 
 A trusted Host registers a fixed command and gives the Agent an installation ID. Runtime starts the command only when opening that installation. Use UTF-8 JSON Lines for standard input and output and put App logs on standard error. Commands run directly with the registered argument vector.
 
@@ -21,7 +21,7 @@ Node Apps export a plain `{ app_name, connect(send) }` object. `connect` synchro
 
 ## Handshake
 
-Runtime and App exchange `{"type":"hello","protocol":"aotui-app","major":7,"capabilities":["attention"],"requires":[]}`. Both lists are optional lists of distinct nonempty strings. Each required capability must also be advertised. Initialize carries exactly the intersection of both advertised sets. Unknown optional capabilities may be ignored and unsupported required capabilities are rejected. An incompatible identity or major (including v6) fails with `PROTOCOL_UNSUPPORTED` with zero business handler entry and full resource cleanup. The Host connection uses a separate protocol (`aotui-stdio`).
+Runtime and App exchange `{"type":"hello","protocol":"aotui-app","major":8,"capabilities":["attention"],"requires":[]}`. Both lists are optional lists of distinct nonempty strings. Each required capability must also be advertised. Initialize carries exactly the intersection of both advertised sets. Unknown optional capabilities may be ignored and unsupported required capabilities are rejected. An incompatible identity or major (including v7) fails with `PROTOCOL_UNSUPPORTED` with zero business handler entry and full resource cleanup. The Host connection uses a separate protocol (`aotui-stdio`).
 
 Write and flush one object per line using strict UTF-8 without a leading BOM. Every JSON object must have unique decoded member names; duplicate keys (including via `\uXXXX` escapes), invalid UTF-8 bytes, and lone UTF-16 surrogates are rejected. The shared JSON number domain is finite IEEE 754 binary64 with `|x| <= 9007199254740991` (`-0` normalizes to `0`); integer schemas require safe integers, and arbitrary-precision identifiers should be sent as strings. Control characters, valid surrogate pairs, and Unicode noncharacters are preserved verbatim in business strings. The Command transport defaults to 16 MiB per encoded line and accepts a complete final object at end of stream. Deployments may set the transport line limit. App and Runtime each protect their own serialization, parsing, and retained data (`APP_PROTOCOL_CAPACITY` for transport/parser resource limits vs `APP_PROTOCOL_INVALID` for syntax/protocol violations). A successful local Commit can outlive a failed observation. Return a correlated failure when the current Frame cannot safely cross the transport. Neither local Commit nor a Command App depends on Runtime's internal Snapshot representation.
 
@@ -68,6 +68,6 @@ A static View contains only `id`, `type`, and `viewInstanceId`. Runtime reads it
 
 Ordinary Views contain `id`, `type`, `viewInstanceId`, `name`, Markdown `body`, names of enabled `tools`, and boolean `canClose`. A contextual View must include a JSON object `context`, including when the object is empty. Other Views omit the field. Keep Context limited to necessary original business evidence such as an object identifier and version. It travels only on the trusted execution connection. Credentials and live resources belong to the App.
 
-A Ref contains `viewId`, `id`, `scope`, `valueSchema`, and `value`, with optional `refType` or array `itemType`. It refers to an ordinary page in the same Frame. Runtime derives Tool and Ref indexes, projects safe Host metadata, and resolves Ref input using the original adopted observation.
+Each Ref record contains `viewId`, `id`, `valueSchema` and `value`. Its complete JSON subtree can be read when the Host’s Turn selects the record. It refers to an ordinary page in the same Frame. Runtime derives Tool and Ref indexes, projects safe Host metadata, and resolves Ref input using the original adopted observation.
 
-The [Python reference App](python-files.py) and [wire test vectors](app-protocol-v7-vectors.json) can be used independently of the TypeScript SDK.
+The [Python reference App](python-files.py) and [wire test vectors](app-protocol-v8-vectors.json) can be used independently of the TypeScript SDK.

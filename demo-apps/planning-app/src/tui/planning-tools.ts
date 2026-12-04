@@ -1,5 +1,4 @@
-import { defineViewType, refParam, type Issue, type JsonValue, type ToolResult } from '@aotui/sdk';
-import { PlanSchema, PhaseSchema, TaskSchema } from './ref-schemas.js';
+import { defineViewType, type Issue, type JsonValue, type ToolResult } from '@aotui/sdk';
 import type { PhaseCompletion, PhaseInput, Plan, TaskInput } from '../types.js';
 import { rootBody } from './RootView.js';
 
@@ -20,41 +19,41 @@ const planInput = { type: 'object', properties: {
 }, required: ['title'], additionalProperties: false } as const;
 
 const updatePlanInput = { type: 'object', properties: {
-    plan: refParam('Plan', PlanSchema),
+    plan_id: { type: 'string', description: 'Plan ID from its published summary.' },
     title: { type: 'string', description: 'New plan title' },
     description: { type: 'string', description: 'New plan description' },
-}, required: ['plan'], additionalProperties: false } as const;
+}, required: ['plan_id'], additionalProperties: false } as const;
 
 const targetPlanInput = { type: 'object', properties: {
-    plan: refParam('Plan', PlanSchema),
-}, required: ['plan'], additionalProperties: false } as const;
+    plan_id: { type: 'string', description: 'Plan ID from its published summary.' },
+}, required: ['plan_id'], additionalProperties: false } as const;
 
 const planDetailPhaseInput = { type: 'object', properties: {
-    phase: refParam('Phase', PhaseSchema),
-}, required: ['phase'], additionalProperties: false } as const;
+    phase_id: { type: 'string', description: 'Phase ID from its published summary.' },
+}, required: ['phase_id'], additionalProperties: false } as const;
 
 const addPhaseInput = { type: 'object', properties: {
-    plan: refParam('Plan', PlanSchema),
+    plan_id: { type: 'string', description: 'Plan ID from its published summary.' },
     title: { type: 'string', description: 'Phase title' },
     description: { type: 'string', description: 'Optional phase description' },
     tasks: tasksInput,
-}, required: ['plan', 'title'], additionalProperties: false } as const;
+}, required: ['plan_id', 'title'], additionalProperties: false } as const;
 
 const addTaskInput = { type: 'object', properties: {
-    phase: refParam('Phase', PhaseSchema),
+    phase_id: { type: 'string', description: 'Phase ID from its published summary.' },
     title: { type: 'string', description: 'Task title' },
     description: { type: 'string', description: 'Optional task description' },
-}, required: ['phase', 'title'], additionalProperties: false } as const;
+}, required: ['phase_id', 'title'], additionalProperties: false } as const;
 
 const planDetailTaskInput = { type: 'object', properties: {
-    task: refParam('Task', TaskSchema),
-}, required: ['task'], additionalProperties: false } as const;
+    task_id: { type: 'string', description: 'Task ID from its published summary.' },
+}, required: ['task_id'], additionalProperties: false } as const;
 
 const updateTaskInput = { type: 'object', properties: {
-    task: refParam('Task', TaskSchema),
+    task_id: { type: 'string', description: 'Task ID from its published summary.' },
     title: { type: 'string', description: 'New task title' },
     description: { type: 'string', description: 'New task description' },
-}, required: ['task'], additionalProperties: false } as const;
+}, required: ['task_id'], additionalProperties: false } as const;
 
 type ProjectionIssue = Pick<Issue, 'code' | 'message' | 'path'>;
 type ProjectionFeedback = { projectionWarning?: string; projectionIssue?: ProjectionIssue };
@@ -109,7 +108,7 @@ function taskFor(plan: Plan | null, taskId: string) {
     return { plan, task };
 }
 
-const inactivePlan = () => ({ success: false as const, error: { code: 'PLAN_NOT_ACTIVE', message: 'Open the intended Plan and select a Ref from its current PlanDetail.' } });
+const inactivePlan = () => ({ success: false as const, error: { code: 'PLAN_NOT_ACTIVE', message: 'Open the intended Plan and select an ID from its current PlanDetail.' } });
 
 function dbToolFailure(error: unknown): ToolResult | null {
     const code = (error as { code?: unknown } | null)?.code;
@@ -163,11 +162,11 @@ export function definePlanningViews(actions: PlanningActions) {
                 return { success: true, data: { planId: outcome.planId, message: `Plan created with ${phases.length} phases and ${taskCount} tasks.` } };
             },
         },
-        update_plan: { description: 'Update the Plan selected by a Plan Ref from the current PlanList. The plan parameter is required.',
+        update_plan: { description: 'Update the Plan identified by plan_id in the current PlanList.',
             inputSchema: updatePlanInput,
             async execute({ input: args }) {
-                const plan = shownPlan(actions, args.plan.id);
-                if (!plan) return { success: false, error: { code: 'PLAN_NOT_FOUND', message: 'Observe PlanList and select a current Plan Ref for plan.' } };
+                const plan = shownPlan(actions, args.plan_id);
+                if (!plan) return { success: false, error: { code: 'PLAN_NOT_FOUND', message: 'Observe PlanList and select a current plan ID.' } };
                 let saved: ProjectionFeedback | null;
                 try {
                     saved = await actions.updatePlan(plan.id, { title: args.title, description: args.description });
@@ -182,11 +181,11 @@ export function definePlanningViews(actions: PlanningActions) {
                 return { success: true, data: { message: 'Plan updated.', ...saved } };
             },
         },
-        delete_plan: { description: 'Delete the Plan selected by a Plan Ref from the current PlanList. The plan parameter is required.',
+        delete_plan: { description: 'Delete the Plan identified by plan_id in the current PlanList.',
             inputSchema: targetPlanInput,
             async execute({ input: args }): Promise<ToolResult> {
-                const plan = shownPlan(actions, args.plan.id);
-                if (!plan) return { success: false, error: { code: 'PLAN_NOT_FOUND', message: 'Observe PlanList and select a current Plan Ref for plan.' } };
+                const plan = shownPlan(actions, args.plan_id);
+                if (!plan) return { success: false, error: { code: 'PLAN_NOT_FOUND', message: 'Observe PlanList and select a current plan ID.' } };
                 let outcome: DeletePlanOutcome;
                 try {
                     outcome = await actions.deletePlan(plan.id);
@@ -214,12 +213,12 @@ export function definePlanningViews(actions: PlanningActions) {
                 return { success: true, data: { message: 'Plan deleted.', ...projection } };
             },
         },
-        open_plan: { description: 'Open a current unfinished Plan using its Plan Ref from PlanList.',
+        open_plan: { description: 'Open a current unfinished Plan using its plan_id from PlanList.',
             inputSchema: targetPlanInput,
-            async execute({ input: { plan } }) {
-                if (!shownPlan(actions, plan.id)) return { success: false, error: { code: 'PLAN_NOT_FOUND', message: 'Refresh PlanList and select a current Plan Ref for plan.' } };
+            async execute({ input: { plan_id } }) {
+                if (!shownPlan(actions, plan_id)) return { success: false, error: { code: 'PLAN_NOT_FOUND', message: 'Refresh PlanList and select a current plan ID.' } };
                 try {
-                    return await actions.openPlan(plan.id);
+                    return await actions.openPlan(plan_id);
                 } catch (error) {
                     const failure = dbToolFailure(error);
                     if (failure) return failure;
@@ -259,10 +258,10 @@ export function definePlanningViews(actions: PlanningActions) {
     } });
 
     const PlanDetailType = defineViewType<{ planId: string }>()({ name: 'PlanDetail', multiplicity: 'single', id: 'plan_detail', tools: {
-        add_phase: { description: 'Add a phase to the active Plan selected by its Plan Ref, optionally with initial tasks.',
+        add_phase: { description: 'Add a phase to the active Plan identified by plan_id, optionally with initial tasks.',
             inputSchema: addPhaseInput,
             async execute({ input: args, context: { planId } }) {
-                if (planId !== args.plan.id || !actions.getActivePlan(planId)) return inactivePlan();
+                if (planId !== args.plan_id || !actions.getActivePlan(planId)) return inactivePlan();
                 const tasks = [...(args.tasks ?? [])];
                 let saved: ProjectionFeedback | null;
                 try {
@@ -278,12 +277,12 @@ export function definePlanningViews(actions: PlanningActions) {
                 return { success: true, data: { message: `Phase added with ${tasks.length} tasks.`, ...saved } };
             },
         },
-        delete_phase: { description: 'Delete the Phase selected by a Phase Ref in the active PlanDetail.',
+        delete_phase: { description: 'Delete the Phase identified by phase_id in the active PlanDetail.',
             inputSchema: planDetailPhaseInput,
             async execute({ input: args, context: { planId } }) {
-                const { plan, phase } = phaseFor(actions.getActivePlan(planId), args.phase.id);
+                const { plan, phase } = phaseFor(actions.getActivePlan(planId), args.phase_id);
                 if (!plan) return inactivePlan();
-                if (!phase) return { success: false, error: { code: 'PHASE_NOT_FOUND', message: 'Observe the active PlanDetail and select a current Phase Ref from that Plan.' } };
+                if (!phase) return { success: false, error: { code: 'PHASE_NOT_FOUND', message: 'Observe the active PlanDetail and select a current phase ID from that Plan.' } };
                 let saved: ProjectionFeedback | null;
                 try {
                     saved = await actions.deletePhase(phase.id);
@@ -296,12 +295,12 @@ export function definePlanningViews(actions: PlanningActions) {
                 return { success: true, data: { message: 'Phase deleted.', ...saved } };
             },
         },
-        complete_phase: { description: 'Complete the selected Phase and all its remaining pending Tasks. Select a Phase Ref from the active PlanDetail.',
+        complete_phase: { description: 'Complete the selected Phase and all its remaining pending Tasks. Use its phase_id from the active PlanDetail.',
             inputSchema: planDetailPhaseInput,
             async execute({ input: args, context: { planId } }) {
-                const { plan, phase } = phaseFor(actions.getActivePlan(planId), args.phase.id);
+                const { plan, phase } = phaseFor(actions.getActivePlan(planId), args.phase_id);
                 if (!plan) return inactivePlan();
-                if (!phase) return { success: false, error: { code: 'PHASE_NOT_FOUND', message: 'Observe the active PlanDetail and select a current Phase Ref from that Plan.' } };
+                if (!phase) return { success: false, error: { code: 'PHASE_NOT_FOUND', message: 'Observe the active PlanDetail and select a current phase ID from that Plan.' } };
                 let completed: (PhaseCompletion & ProjectionFeedback) | null | undefined;
                 try {
                     completed = await actions.completePhase(planId, phase.id);
@@ -320,12 +319,12 @@ export function definePlanningViews(actions: PlanningActions) {
                 return { success: true, data: { message: `${phaseResult} ${taskResult}`, tasksCompleted, ...projection } };
             },
         },
-        add_task: { description: 'Add a task to the Phase selected by a Phase Ref in the active PlanDetail.',
+        add_task: { description: 'Add a task to the Phase identified by phase_id in the active PlanDetail.',
             inputSchema: addTaskInput,
             async execute({ input: args, context: { planId } }) {
-                const { plan, phase } = phaseFor(actions.getActivePlan(planId), args.phase.id);
+                const { plan, phase } = phaseFor(actions.getActivePlan(planId), args.phase_id);
                 if (!plan) return inactivePlan();
-                if (!phase) return { success: false, error: { code: 'PHASE_NOT_FOUND', message: 'Observe the active PlanDetail and select a current Phase Ref from that Plan.' } };
+                if (!phase) return { success: false, error: { code: 'PHASE_NOT_FOUND', message: 'Observe the active PlanDetail and select a current phase ID from that Plan.' } };
                 let saved: ProjectionFeedback | null;
                 try {
                     saved = await actions.addTask(phase.id, args.title, args.description);
@@ -338,12 +337,12 @@ export function definePlanningViews(actions: PlanningActions) {
                 return { success: true, data: { message: 'Task added.', ...saved } };
             },
         },
-        update_task: { description: 'Update the Task selected by a Task Ref in the active PlanDetail.',
+        update_task: { description: 'Update the Task identified by task_id in the active PlanDetail.',
             inputSchema: updateTaskInput,
             async execute({ input: args, context: { planId } }) {
-                const { plan, task } = taskFor(actions.getActivePlan(planId), args.task.id);
+                const { plan, task } = taskFor(actions.getActivePlan(planId), args.task_id);
                 if (!plan) return inactivePlan();
-                if (!task) return { success: false, error: { code: 'TASK_NOT_FOUND', message: 'Observe the active PlanDetail and select a current Task Ref from that Plan.' } };
+                if (!task) return { success: false, error: { code: 'TASK_NOT_FOUND', message: 'Observe the active PlanDetail and select a current task ID from that Plan.' } };
                 let saved: ProjectionFeedback | null;
                 try {
                     saved = await actions.updateTask(task.id, { title: args.title, description: args.description });
@@ -356,12 +355,12 @@ export function definePlanningViews(actions: PlanningActions) {
                 return { success: true, data: { message: 'Task updated.', ...saved } };
             },
         },
-        delete_task: { description: 'Delete the Task selected by a Task Ref in the active PlanDetail.',
+        delete_task: { description: 'Delete the Task identified by task_id in the active PlanDetail.',
             inputSchema: planDetailTaskInput,
             async execute({ input: args, context: { planId } }) {
-                const { plan, task } = taskFor(actions.getActivePlan(planId), args.task.id);
+                const { plan, task } = taskFor(actions.getActivePlan(planId), args.task_id);
                 if (!plan) return inactivePlan();
-                if (!task) return { success: false, error: { code: 'TASK_NOT_FOUND', message: 'Observe the active PlanDetail and select a current Task Ref from that Plan.' } };
+                if (!task) return { success: false, error: { code: 'TASK_NOT_FOUND', message: 'Observe the active PlanDetail and select a current task ID from that Plan.' } };
                 let saved: ProjectionFeedback | null;
                 try {
                     saved = await actions.deleteTask(task.id);
@@ -374,12 +373,12 @@ export function definePlanningViews(actions: PlanningActions) {
                 return { success: true, data: { message: 'Task deleted.', ...saved } };
             },
         },
-        complete_task: { description: 'Complete the Task selected by a Task Ref in the active PlanDetail.',
+        complete_task: { description: 'Complete the Task identified by task_id in the active PlanDetail.',
             inputSchema: planDetailTaskInput,
             async execute({ input: args, context: { planId } }) {
-                const { plan, task } = taskFor(actions.getActivePlan(planId), args.task.id);
+                const { plan, task } = taskFor(actions.getActivePlan(planId), args.task_id);
                 if (!plan) return inactivePlan();
-                if (!task) return { success: false, error: { code: 'TASK_NOT_FOUND', message: 'Observe the active PlanDetail and select a current Task Ref from that Plan.' } };
+                if (!task) return { success: false, error: { code: 'TASK_NOT_FOUND', message: 'Observe the active PlanDetail and select a current task ID from that Plan.' } };
                 let completed: ProjectionFeedback | null;
                 try {
                     completed = await actions.completeTask(task.id);

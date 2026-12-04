@@ -42,13 +42,13 @@ export default createApp({
                 if (!opened) return [teamPage];
                 return [List.frame(({ ref }) => {
                     if (!directory.withdrawn) {
-                        ref('people', directory.people, { scope: 'public', itemType: 'Contact', schema: People });
-                        ref('secret', 'only-on-list', { scope: 'private', schema: Text });
-                        ref('team', 'inside-contacts', { scope: 'protected', schema: Text });
-                        ref('empty', [], { scope: 'protected', itemType: 'Contact', schema: People });
-                        ref('score', directory.score ?? 7, { scope: directory.privateScore ? 'private' : 'public', schema: { type: 'integer' } as const });
-                        if (directory.emails) ref('emails', directory.emails, { scope: 'public', schema: { type: 'array', items: Text } as const });
-                        if (directory.numbers) ref('numbers', directory.numbers, { scope: 'public', schema: { type: 'array', items: { type: 'integer' } } as const });
+                        ref('people', directory.people, { schema: People });
+                        ref('secret', 'only-on-list', { schema: Text });
+                        ref('team', 'inside-contacts', { schema: Text });
+                        ref('empty', [], { schema: People });
+                        ref('score', directory.score ?? 7, { schema: { type: 'integer' } as const });
+                        if (directory.emails) ref('emails', directory.emails, { schema: { type: 'array', items: Text } as const });
+                        if (directory.numbers) ref('numbers', directory.numbers, { schema: { type: 'array', items: { type: 'integer' } } as const });
                     }
                     return { body: '# Contacts\nDirectory version ' + directory.revision };
                 }), teamPage];

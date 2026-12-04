@@ -1,7 +1,7 @@
-import { createApp, defineViewType, refParam } from '@aotui/sdk';
+import { createApp, defineViewType } from '@aotui/sdk';
 import { defineViewType as defineInCopy, type FrameRef as CopiedFrameRef } from '@aotui/sdk-copy';
 
-const valueOptions = { scope: 'private', refType: 'CopyValue', schema: { type: 'string' } as const } as const;
+const valueOptions = { schema: { type: 'string' } as const } as const;
 
 function selectLink(ref: CopiedFrameRef, word: string) {
   return ref('value', word, valueOptions).link('Select');
@@ -13,7 +13,7 @@ function declareFile(define: typeof defineViewType, select: (value: string) => v
     tools: {
       choose: {
         description: 'Choose the value published by the file page.',
-        inputSchema: { type: 'object', properties: { value: refParam('CopyValue', { type: 'string' }) }, required: ['value'], additionalProperties: false } as const,
+        inputSchema: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'], additionalProperties: false } as const,
         execute({ input }) {
           select(input.value);
           return { success: true };

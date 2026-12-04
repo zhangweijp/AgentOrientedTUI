@@ -13,16 +13,16 @@ const empty = compileToolParameters({ type: 'object', properties: {} });
 if (!empty.ok) throw new Error('Fixture Tool schema must compile');
 const emptySchema = empty.contract.schema;
 const canonicalContentFixture = canonicalJson({
-    schemaVersion: 11,
+    schemaVersion: 12,
     views: [{ toolIds: [toolId], canClose: false, id: 'view', viewInstanceId: 'm:1', type: 'Type', name: 'View', body: text }],
-    refs: { [refId]: { valueSchema: { type: 'object' }, scope: 'protected', id: 'ref', ownerViewId: 'view', ownerViewInstanceId: 'm:1', refType: 'Value',
+    refs: { [refId]: { valueSchema: { type: 'object' }, id: 'ref', ownerViewId: 'view', ownerViewInstanceId: 'm:1',
         value: { text } } },
     tools: { [toolId]: { multiplicity: 'single', id: toolId, name: 'read', viewType: 'Type',  description: 'Read value',
         inputSchema: emptySchema } },
 } as any);
 const expected = {
     canonicalContent: canonicalContentFixture,
-    emptyCanonicalContent: '{"refs":{},"schemaVersion":11,"tools":{},"views":[]}',
+    emptyCanonicalContent: '{"refs":{},"schemaVersion":12,"tools":{},"views":[]}',
 };
 
 function fixture() {
@@ -30,7 +30,7 @@ function fixture() {
         schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId: 'app', instanceId: 'instance',
         sourceEpoch: 1,
         views: [{ toolIds: [toolId], canClose: false, id: 'view', viewInstanceId: 'm:1', type: 'Type', name: 'View', body: text }],
-        refs: { [refId]: { valueSchema: { type: 'object' }, scope: 'protected', id: 'ref', ownerViewId: 'view', ownerViewInstanceId: 'm:1', refType: 'Value',
+        refs: { [refId]: { valueSchema: { type: 'object' }, id: 'ref', ownerViewId: 'view', ownerViewInstanceId: 'm:1',
             value: { text } } },
         tools: { [toolId]: { multiplicity: 'single', id: toolId, name: 'read', viewType: 'Type',  description: 'Read value',
             inputSchema: emptySchema } },

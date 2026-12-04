@@ -11,7 +11,7 @@ const bb = 'b';
 const view = (key = aa, body = 'body', refs: readonly AppFrameRef[] = []) => ({
     key, type: key === bb ? 'Other' : 'File', body, refs,
 });
-const ref = (id: string, value: JsonValue): AppFrameRef => ({ id, value, scope: 'protected',
+const ref = (id: string, value: JsonValue): AppFrameRef => ({ id, value,
     valueSchema: { anyOf: [{ type: 'null' }, { type: 'number' }, { type: 'boolean' }, { type: 'string' }, { type: 'object' }] } });
 const oversizedBody = () => 'b'.repeat(LOCAL_JSON_LIMITS.maxApproxBytes / 2);
 
@@ -137,7 +137,7 @@ describe('shared complete projection frame', () => {
             const tool = Object.values(source.snapshot.tools)[0]!;
             const originalView = source.snapshot.views[0]!;
             const receiver = { viewId: originalView.id, viewInstanceId: originalView.viewInstanceId };
-            const selected = { id: 'selected', value: 1, valueSchema: { type: 'number' }, scope: 'private' as const };
+            const selected = { id: 'selected', value: 1, valueSchema: { type: 'number' } };
 
             // A replacement mount is valid in the registry. Its duplicate Ref fails in the coordinator.
             expect(commit('discarded', 'discarded.txt', [selected, selected])).toMatchObject({

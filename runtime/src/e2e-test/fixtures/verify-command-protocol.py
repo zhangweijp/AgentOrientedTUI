@@ -1,4 +1,4 @@
-"""Run the installed-style reference App as a real v7 JSONL peer."""
+"""Run the installed-style reference App as a real v8 JSONL peer."""
 
 from io import BytesIO
 import json
@@ -13,7 +13,7 @@ import unittest
 
 PROGRAM = Path(__file__).resolve().parents[3] / "examples" / "python-files.py"
 IDENTITY = {"appId": "files", "instanceId": "run-1"}
-APP_MAJOR = 7
+APP_MAJOR = 8
 
 
 def request(kind, id_, **detail):
@@ -42,7 +42,7 @@ def observe(id_):
 
 class CommandProtocol(unittest.TestCase):
     def setUp(self):
-        directory = self.enterContext(TemporaryDirectory(prefix="aotui-command-v7-"))
+        directory = self.enterContext(TemporaryDirectory(prefix="aotui-command-v8-"))
         self.folder = Path(directory)
         (self.folder / "A.txt").write_text("Alpha", encoding="utf-8")
         (self.folder / "B.txt").write_text("Beta", encoding="utf-8")
@@ -92,7 +92,7 @@ class CommandProtocol(unittest.TestCase):
             self.assertEqual(error["code"], code)
         return terminal
 
-    def test_major_seven_only_and_single_declaration(self):
+    def test_major_eight_only_and_single_declaration(self):
         for major in range(1, APP_MAJOR):
             rejected, _ = self.talk(major=major)
             self.assertEqual(rejected, {})
@@ -151,8 +151,10 @@ class CommandProtocol(unittest.TestCase):
         self.assertEqual((self.folder / "B.txt").read_text(encoding="utf-8"), "Alpha")
         pages = replies["reopened"]["frame"]["views"]
         self.assertEqual([page["id"] for page in pages], ["directory", "doc_2", "doc_4"])
-        self.assertEqual(replies["both"]["frame"]["refs"][0]["scope"], "public")
-        self.assertEqual(replies["reopened"]["frame"]["refs"][0]["scope"], "private")
+        for sample in ("both", "reopened"):
+            selected = replies[sample]["frame"]["refs"][0]
+            self.assertEqual(set(selected), {"viewId", "id", "valueSchema", "value"})
+            self.assertEqual(selected["value"], "Alpha")
 
     def test_wire_rejection_preserves_commit_and_original_opening(self):
         replies, _ = self.talk(

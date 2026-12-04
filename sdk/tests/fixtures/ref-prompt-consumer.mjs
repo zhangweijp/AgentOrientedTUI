@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { createRuntime, readAppManifest } from '@aotui/runtime';
 import { createViewOwnedTools } from '@aotui/core/producer';
 import { projectNativeToolSchema } from '@aotui/runtime/adapters';
-import { defineViewType, refParam } from '@aotui/sdk';
+import { defineViewType } from '@aotui/sdk';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import { runProviderTurn } from './scripted-provider-turn.mjs';
 
@@ -20,31 +20,36 @@ const expectedActions = ['dir/a.txt', 'review task', 'dir/a.txt,dir/b.txt',
     [null, textArgs.path, textArgs.text], [[], textArgs.path, textArgs.text]].map(value => JSON.stringify(value))];
 const selections = [
   ['reorder', 'reverse', {}],
-  ['wrong-type', 'select_file', { target: '$ref.refs.tasks_2.items' }, 'REF_TYPE_MISMATCH'],
-  ['wrong-shape', 'select_all', { target: '$ref.refs.files_1.items[0]' }, 'REF_VALUE_UNSUPPORTED'],
-  ['file', 'select_file', { target: '$ref.refs.files_1.items[0]' }],
-  ['task', 'select_task', { target: '$ref.refs.tasks_2.items' }],
-  ['all', 'select_all', { target: '$ref.refs.files_1.items' }],
-  ['many', 'select_many', { ...textArgs, target: ['$ref.refs.files_1.items[1]', '$ref.refs.files_1.items[0]', '$ref.refs.files_1.items[1]'] }],
+  ['wrong-type', 'select_file', { target: 'refs.tasks_2.items' }, 'REF_VALUE_UNSUPPORTED'],
+  ['wrong-shape', 'select_all', { target: 'refs.files_1.items[0]' }, 'REF_VALUE_UNSUPPORTED'],
+  ['file', 'select_file', { target: 'refs.files_1.items[0]' }],
+  ['task', 'select_task', { target: 'refs.tasks_2.items' }],
+  ['all', 'select_all', { target: 'refs.files_1.items' }],
+  ['many', 'select_many', { ...textArgs, target: ['refs.files_1.items[1]', 'refs.files_1.items[0]', 'refs.files_1.items[1]'] }],
   ['omitted', 'select_many', textArgs],
   ['empty', 'select_many', { ...textArgs, target: [] }],
 ];
+
+function slotsFor({ target }) {
+  if (typeof target === 'string') return ['target'];
+  return Array.isArray(target) ? target.map((_, index) => 'target[' + index + ']') : [];
+}
 
 function checkSchemaCapacity() {
   const limit = 64 * 1024;
   const size = value => bytes(JSON.stringify(value));
   const modelSchemaFor = inputSchema => projectNativeToolSchema({ multiplicity: 'multiple',
     viewType: 'Capacity', inputSchema });
-  const declaration = (refType, padding) => defineViewType()({ multiplicity: 'multiple',
+  const declaration = padding => defineViewType()({ multiplicity: 'multiple',
     name: 'Capacity',
     tools: { read: {
       description: 'Read the selected value.',
-      inputSchema: { type: 'object', properties: { target: refParam(refType, { type: 'object', properties: {}, additionalProperties: false }) }, required: ['target'], description: padding, additionalProperties: false },
+      inputSchema: { type: 'object', properties: { target: { type: 'object', properties: {}, additionalProperties: false } }, required: ['target'], description: padding, additionalProperties: false },
       execute: () => ({ success: true }),
     } },
   });
-  const registered = (refType, padding) => {
-    const viewType = declaration(refType, padding);
+  const registered = padding => {
+    const viewType = declaration(padding);
     const { inputSchema, description } = viewType.tools.read;
     const registry = createViewOwnedTools('capacity', 'capacity-1');
     try { registry.defineViewTypes([{ name: viewType.name, multiplicity: viewType.multiplicity, contextual: false,
@@ -52,24 +57,15 @@ function checkSchemaCapacity() {
     finally { registry.dispose(); }
     return inputSchema;
   };
-  const empty = modelSchemaFor(declaration('File', '').tools.read.inputSchema);
+  const empty = modelSchemaFor(declaration('').tools.read.inputSchema);
   const pad = n => '"'.repeat(Math.floor(n / 2)) + 'x'.repeat(n % 2);
-  const near = registered('File', pad(limit - size(empty)));
+  const near = registered(pad(limit - size(empty)));
   const reachable = modelSchemaFor(near);
   assert.equal(size(reachable), limit);
-  assert.throws(() => modelSchemaFor(registered('File', pad(limit - size(empty) + 1))),
+  assert.throws(() => modelSchemaFor(registered(pad(limit - size(empty) + 1))),
     { code: 'MODEL_TOOL_SCHEMA_UNSUPPORTED' });
 
-  const longType = '界😀'.repeat(9000);
-  const long = registered(longType, pad(limit - size(declaration(longType, '').tools.read.inputSchema)));
-  const longWire = modelSchemaFor(long);
-  assert.equal(size(long), limit);
-  assert.equal(long.properties.target['x-aotui-ref-kind'], longType);
-  assert.ok(!longWire.properties.args.properties.target.description.includes(longType));
-  assert.match(longWire.properties.args.properties.target.description, /type-matched Ref/);
-  return { limit, declarationBytes: size(near), receiverBytes: size(reachable),
-    longTypeBytes: bytes(longType), longDeclarationBytes: size(long), longReceiverBytes: size(longWire),
-    longHint: longWire.properties.args.properties.target.description, extraReceiverCode: 'MODEL_TOOL_SCHEMA_UNSUPPORTED' };
+  return { limit, declarationBytes: size(near), receiverBytes: size(reachable), extraReceiverCode: 'MODEL_TOOL_SCHEMA_UNSUPPORTED' };
 }
 
 try {
@@ -119,7 +115,7 @@ try {
     const capture = { preparations: [], authorized: [] };
     current = capture;
     runs.push(turn);
-    const replies = calls.map(([id, name, args]) => [id, toolName(name), { view_id: 'editor_3', args }]);
+    const replies = calls.map(([id, name, args]) => [id, toolName(name), { view_id: 'editor_3', args, refSlots: slotsFor(args) }]);
     try {
       await runProviderTurn(source, turn, replies, () => {
         const adopted = capture.preparations.filter(candidate => candidate.isCurrent);
@@ -131,7 +127,7 @@ try {
         assert.equal(origin.kind, 'tool');
         assert.equal(origin.appId, app.appId);
         assert.equal(origin.instanceId, app.instanceId);
-        const refSlots = refSources.map(({ param, index }) => index === undefined ? { param } : { param, index });
+        const refSlots = refSources.map(({ targetPath: [param, index] }) => index === undefined ? param : param + '[' + index + ']');
         const request = { kind: origin.kind, appId: origin.appId, toolId: origin.tool.id, invocationId,
           viewId: origin.receiver.viewId, args: rawArgs, ...(refSlots.length ? { refSlots } : {}) };
         turn.receipts.push({ request, tool: origin.tool.name, result: await app.readReceipt(invocationId) });
@@ -190,8 +186,8 @@ try {
     assert.equal(sampled.status, 'observed', JSON.stringify(sampled));
     const { observation } = sampled;
     assert.deepEqual(observation.refs.filter(ref => ref.viewId === 'files_1')
-      .map(({ refId, scope, refType, itemType }) => ({ refId, scope, refType, itemType })),
-    [{ refId: 'items', scope: 'protected', refType: 'File', itemType: 'File' }]);
+      .map(({ refId }) => ({ refId })),
+    [{ refId: 'items' }]);
     observedSchemas = new Map(observation.tools.map(tool => [toolName(tool.name),
       JSON.parse(JSON.stringify(projectNativeToolSchema(tool))),
     ]));
@@ -202,24 +198,12 @@ try {
       return [tool.name.slice('refs-Editor-select_'.length), tool.parameters];
     }));
   const params = Object.fromEntries(Object.entries(schemas).map(([name, schema]) => [name, schema.properties.args.properties.target]));
-  for (const key of ['all', 'file', 'task']) {
-    assert.equal(params[key].type, 'string');
-    assert.match(params[key].description, /^Choose the source\. /);
-    assert.ok(schemas[key].properties.args.required.includes('target'));
+  for (const key of ['all', 'file', 'task', 'many']) {
+    assert.equal(params[key].description, 'Choose the source.');
+    assert.equal(params[key].anyOf.at(-1).type, 'string');
+    assert.ok(schemas[key].required.includes('refSlots'));
+    assert.equal(schemas[key].properties.args.required.includes('target'), key !== 'many');
   }
-  assert.equal(params.many.type, 'array');
-  assert.equal(params.many.items.type, 'string');
-  assert.equal(params.many.description, 'Choose the source.');
-  assert.ok(!schemas.many.properties.args.required.includes('target'));
-  assert.equal(schemas.many.properties.args.properties.path.type, 'string');
-  assert.equal(schemas.many.properties.args.properties.text.type, 'string');
-  assert.match(params.file.description, /File Ref/);
-  assert.match(params.task.description, /Task Ref/);
-  assert.match(params.all.description, /File Ref/);
-  assert.match(params.many.items.description, /File Ref/);
-  for (const schema of [params.file, params.task, params.all, params.many.items])
-    assert.match(schema.description, /\$ref\.app_id\.view_id\.ref_id/);
-
 
   const successfulCalls = selections.filter(([, , , code]) => !code).length;
   assert.equal(accepted.receipts.length, successfulCalls);
@@ -235,17 +219,8 @@ try {
       assert.notEqual(request.invocationId, id);
       assert.ok(!JSON.stringify(modelResult).includes(request.invocationId));
       assert.equal(request.viewId, 'editor_3');
-      const expectedArgs = { ...args };
-      const expectedSlots = [];
-      if (typeof args.target === 'string') {
-        expectedArgs.target = args.target.slice('$ref.'.length);
-        expectedSlots.push({ param: 'target' });
-      } else if (Array.isArray(args.target)) {
-        expectedArgs.target = args.target.map(value => value.slice('$ref.'.length));
-        for (const index of args.target.keys()) expectedSlots.push({ param: 'target', index });
-      }
-      assert.deepEqual({ ...request.args }, expectedArgs);
-      assert.deepEqual(request.refSlots ?? [], expectedSlots);
+      assert.deepEqual({ ...request.args }, args);
+      assert.deepEqual(request.refSlots ?? [], slotsFor(args));
       assert.equal(result.status, 'completed', name + ': ' + JSON.stringify(result));
       assert.equal(result.admitted, true);
       assert.equal(result.result.success, true);

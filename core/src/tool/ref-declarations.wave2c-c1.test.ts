@@ -24,9 +24,9 @@ describe('annotation boundaries in the shared parameter grammar', () => {
         expect(c.contract.validateResolvedInput({ file: { x: null } }).ok).toBe(true);
         expect(c.contract.validateResolvedInput({ file: {} }).ok).toBe(false);
     });
-    it.each(['file', ...literalNames, 'x-aotui-ref'])('accepts the current annotation under ordinary parameter name %s', name => {
+    it.each(['file', ...literalNames, 'x-aotui-ref'])('accepts the current annotation preserved as business data under parameter %s', name => {
         expect(compile({ type: 'object', properties: { [name]: {
-            'x-aotui-ref-kind': 'File', 'x-aotui-ref-value': { type: 'object' } } }, required: [name] }).ok).toBe(true);
+            type: 'object', default: { 'x-aotui-ref-kind': 'File', 'x-aotui-ref-value': { type: 'object' } } } }, required: [name] }).ok).toBe(true);
     });
     it('keeps a parameter named x-aotui-ref ordinary when no annotation is present', () => {
         const c = compile({ type: 'object', properties: { 'x-aotui-ref': { type: 'string' } } });

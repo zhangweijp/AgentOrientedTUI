@@ -97,7 +97,7 @@ const appSource = `
         function publish() {
             return app.publish(() => [
                 ...(removed ? [] : [Detail.frame(({ ref }) => {
-                    ref('word', 'data', { scope: 'public', schema: { type: 'string' } });
+                    ref('word', 'data', { schema: { type: 'string' } });
                     return { key: firstKey, name: 'first', body: state, context: { enabled, target: 'first' } };
                 })]),
                 Detail.frame({ key: 'second', name: 'second', body: 'Second view', context: { enabled: true, target: 'second' } }),
@@ -445,7 +445,7 @@ it('exposes read-only snapshots while the backend gate denies both direct operat
     const snapshot = await run.sample();
     expect(snapshot.views).toHaveLength(2);
     expect(snapshot.tools).toEqual([]);
-    expect(snapshot.refs).toMatchObject([{ refId: 'word', scope: 'public' }]);
+    expect(snapshot.refs).toMatchObject([{ refId: 'word' }]);
     const view = snapshot.views[0];
     const audit = { kind: 'invoke', viewId: view.id, viewInstanceId: view.viewInstanceId, viewType: 'Detail' } as const;
     run.wire.transport!.send({ ...audit, id: 'tools-off', operation: 'tool', tool: 'find', viewType: 'Detail', input: good });

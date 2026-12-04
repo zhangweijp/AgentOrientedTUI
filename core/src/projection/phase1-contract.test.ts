@@ -162,7 +162,7 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
         const refValue = new Proxy(data.target, { ownKeys: enumerateRefValue });
         const view = {
             key, type: 'Tab', body: 'a', context: data,
-            refs: [{ id: 'target', value: refValue, scope: 'private' as const, valueSchema: { type: 'object' } }],
+            refs: [{ id: 'target', value: refValue, valueSchema: { type: 'object' } }],
         };
         const f = fixture({ tabClose: { enabled: canClose, execute: close }, read: {
             execute, enabled: () => {
@@ -203,7 +203,7 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
         });
         const view = {
             key, type: 'Tab', body: 'original',
-            refs: [{ id: 'target', value, scope: 'private' as const, valueSchema: { type: 'object' } }],
+            refs: [{ id: 'target', value, valueSchema: { type: 'object' } }],
         };
         try {
             const result = f.commit(view);
@@ -358,22 +358,22 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
         } finally { prepare.mockRestore(); f.dispose(); }
     });
 
-    it('rejects stale legacy/unknown Ref fields and itemType on a nonarray before installation', () => {
+    it('rejects retired and unknown Ref fields before installation', () => {
         const f = fixture(), key = 'original';
-        const ref = { id:'data', scope:'public', value:1, valueSchema:{type:'number'} } as const;
+        const ref = { id:'data', value:1, valueSchema:{type:'number'} } as const;
         try {
-            for (const r of [{...ref, continuity:[1,1,1]}, {...ref, itemType:'Number'}, {...ref, refType:''}, {...ref, array:true}]) {
+            for (const r of [{...ref, continuity:[1,1,1]}, {...ref, scope:'public'}, {...ref, itemType:'Number'}, {...ref, refType:''}, {...ref, array:true}]) {
                 expect(f.commit({...tab(key),refs:[r]} as AppFrameView).ok).toBe(false);
                 expect(f.registry.inspect().views).toBe(0);
             }
             const value = [1,2];
-            expect(f.commit({...tab(key),refs:[{...ref,value,valueSchema:{type:'array',items:{type:'number'}},itemType:'Number'}]} as AppFrameView).ok).toBe(true);
+            expect(f.commit({...tab(key),refs:[{...ref,value,valueSchema:{type:'array',items:{type:'number'}}}]} as AppFrameView).ok).toBe(true);
             const result = f.sample();
             if (result.status === 'rejected') throw Error(result.issue.message);
             value.push(3);
             const frozen = Object.values(result.snapshot.refs)[0]!;
             expect(frozen.value).toEqual([1,2]);
-            expect(frozen.itemType).toBe('Number');
+            expect(frozen).not.toHaveProperty('itemType');
             expect(frozen).not.toHaveProperty('refType');
         } finally { f.dispose(); }
     });
