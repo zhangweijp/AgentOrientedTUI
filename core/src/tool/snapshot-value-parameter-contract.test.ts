@@ -47,7 +47,7 @@ describe('Ref parameters in the shared qualified compiler', () => {
         expect(compileToolParameters(s).ok).toBe(false);
     });
     it('keeps an object-list payload as one Ref and validates every business item', () => {
-        const c = compile(schema({ file: ref('Files', { type: 'array', items: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } }, { scope: 'protected' }) }));
+        const c = compile(schema({ file: ref('Files', { type: 'array', items: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } }) }));
         expect(c.validateResolvedInput({ file: [{ path: 'a' }] }).ok).toBe(true);
         expect(c.validateResolvedInput({ file: [{ path: 7 }] }).ok).toBe(false);
     });

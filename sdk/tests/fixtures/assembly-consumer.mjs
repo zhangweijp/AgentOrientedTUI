@@ -172,7 +172,8 @@ try {
             assert.equal(tool.id, originalTool.id);
             assert.equal(instanceId, observed.instanceId);
             assert.notEqual(invocationId, modelCallId);
-            const { view_id, ...expectedArgs } = args;
+            const { view_id, args: businessArgs } = args;
+            const expectedArgs = { ...businessArgs };
             const refSlots = Object.hasOwn(expectedArgs, 'selected') ? [{ param: 'selected' }] : [];
             if (refSlots.length) expectedArgs.selected = expectedArgs.selected.slice('$ref.'.length);
             const originalView = observed.views.find(view => view_id === undefined ? view.type === tool.viewType : view.id === view_id);
@@ -195,8 +196,8 @@ try {
                 assert.equal(modelResult.error.code, result.issue.code);
             }
             receipts.push({ appId, snapshotId, modelCallId,
-                request: { kind: 'tool', appId, toolId: tool.id, invocationId, args: rawArgs,
-                    ...(tool.multiplicity === 'multiple' ? { viewId: receiver.viewId } : {}), ...(refSlots.length ? { refSlots } : {}) },
+                request: { kind: 'tool', appId, toolId: tool.id, invocationId, viewId: receiver.viewId, args: rawArgs,
+                    ...(refSlots.length ? { refSlots } : {}) },
                 result });
         }
         assert.deepEqual(pending, []);
@@ -230,11 +231,11 @@ try {
     }
     assert.deepEqual(prior.release(), []);
     const scripts = name => [
-        [name + '-reverse', name + '-Workspace-update', { operation: 'reverse' }],
-        [name + '-remember', name + '-Item-inspect', { view_id: otherViewId, selected: '$ref.' + name + '.' + list + '.items[0]' }],
-        [name + '-close', name + '-Workspace-update', { operation: 'close' }],
-        [name + '-open', name + '-Workspace-update', { operation: 'open' }],
-        [name + '-stale', name + '-Item-inspect', { view_id: list, selected: '$ref.' + name + '.' + otherViewId + '.selected' }],
+        [name + '-reverse', name + '-Workspace-update', { args: { operation: 'reverse' } }],
+        [name + '-remember', name + '-Item-inspect', { view_id: otherViewId, args: { selected: '$ref.' + name + '.' + list + '.items[0]' } }],
+        [name + '-close', name + '-Workspace-update', { args: { operation: 'close' } }],
+        [name + '-open', name + '-Workspace-update', { args: { operation: 'open' } }],
+        [name + '-stale', name + '-Item-inspect', { view_id: list, args: { selected: '$ref.' + name + '.' + otherViewId + '.selected' } }],
     ];
     const calls = [...scripts(managed.name), ...scripts(local.name)];
     const before = await run('operate', calls);
@@ -254,11 +255,13 @@ try {
             assert.equal(result.result.success, true);
         }
     }
-    const after = await run('observe', [[managed.name + '-close-list', managed.name + '-Workspace-update', { operation: 'close' }]]);
+    const after = await run('observe', [[managed.name + '-close-list', managed.name + '-Workspace-update', { args: { operation: 'close' } }]]);
     assert.ifError(after.error);
+    const viewBlocksOf = messages => messages.flatMap(m => m.role === 'user' && typeof m.content === 'string'
+        ? [...m.content.matchAll(/<view\b[^>]*>[\s\S]*?<\/view>/g)].map(match => match[0]) : []);
     for (const { appId, name } of [managed, local]) {
-        const view = (step, viewId) => step.requests[0].messages.filter(m => m.role === 'user' &&
-            typeof m.content === 'string' && m.content.startsWith('<view view_id="' + viewId + '"') && m.content.includes('app_id="' + appId + '"'));
+        const view = (step, viewId) => viewBlocksOf(step.requests[0].messages).filter(block =>
+            block.startsWith('<view view_id="' + viewId + '"') && block.includes('app_id="' + appId + '"')).map(content => ({ content }));
         assert.equal(view(before, list).length, 1);
         assert.match(view(before, list)[0].content, /items\[4\]/);
         assert.equal(view(after, reopenedList).length, 1);
@@ -267,7 +270,7 @@ try {
         assert.match(view(after, 'workspace_1')[0].content, /Inspections: 1[\s\S]*"selected":0/);
         const tools = after.requests[0].tools.filter(tool => tool.function.name === name + '-Item-inspect');
         assert.equal(tools.length, 1);
-        assert.ok(tools[0].function.parameters.required.includes('view_id'));
+        assert.deepEqual(tools[0].function.parameters.required, ['view_id', 'args']);
     }
     assert.equal(receipts.length, 11);
     assert.equal(receipts.at(-1).result.status, 'completed');
@@ -291,7 +294,7 @@ try {
         assert.equal((await clients.get(appId).readReceipt(modelCallId)).status, 'unavailable');
     }
     const recovery = recovered.requests[0];
-    const listMessages = recovery.messages.filter(m => typeof m.content === 'string' && m.content.startsWith('<view view_id="' + reopenedList + '"'));
+    const listMessages = viewBlocksOf(recovery.messages).filter(block => block.startsWith('<view view_id="' + reopenedList + '"')).map(content => ({ content }));
     assert.equal(listMessages.length, 1);
     assert.ok(listMessages[0].content.includes('app_id="local"'));
     assert.ok(recovery.tools.some(tool => tool.function.name === managed.name + '-Item-inspect'), 'Second Item still receives the shared Tool');
@@ -302,8 +305,7 @@ try {
     const last = remaining.requests[0];
     assert.ok(last.tools.every(tool => !tool.function.name.startsWith(managed.name + '-')));
     assert.ok(last.tools.some(tool => tool.function.name === 'local-Item-inspect'));
-    assert.ok(last.messages.every(m => typeof m.content !== 'string' || !m.content.startsWith('<view ') ||
-        !m.content.includes('app_id="' + managed.appId + '"')));
+    assert.ok(viewBlocksOf(last.messages).every(block => !block.includes('app_id="' + managed.appId + '"')));
 } finally {
     globalThis.fetch = originalFetch;
     driver?.stop();

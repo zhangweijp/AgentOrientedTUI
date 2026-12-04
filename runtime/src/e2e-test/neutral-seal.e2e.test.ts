@@ -9,7 +9,7 @@ import type { AppExecutionBackend, AppExecutionProjection, ExecutionViewType } f
 
 const raw = fileURLToPath(new URL('./fixtures/neutral-raw.py', import.meta.url));
 const vectors: { viewTypes: ExecutionViewType[]; frame: AppExecutionProjection } =
-    JSON.parse(await readFile(new URL('../../examples/app-protocol-v6-vectors.json', import.meta.url), 'utf8'));
+    JSON.parse(await readFile(new URL('../../examples/app-protocol-v7-vectors.json', import.meta.url), 'utf8'));
 
 function custom(frame: AppExecutionProjection, viewTypes: readonly ExecutionViewType[]): AppExecutionBackend {
     return {
@@ -117,7 +117,7 @@ it.each([
         }] });
         if (adopted.status !== 'adopted') throw new Error(adopted.issue.message);
         const touch = (invocationId: string) => turn.invoke({ kind: 'tool', appId: app.appId,
-            toolId: snapshot.tools[0]!.id, invocationId, args: {} });
+            toolId: snapshot.tools[0]!.id, viewId: 'work', invocationId, args: {} });
         const receipt = await touch('write-once');
         expect(receipt).toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
         const preview = await app.preview();
@@ -217,7 +217,7 @@ it('rejects Command leading UTF-8 BOM and duplicate decoded keys before JSON.par
         desktop.registerApp({
             installationId: 'bom', name: 'bom',
             command: ['python3', '-u', '-c',
-                'import sys; sys.stdin.readline(); sys.stdout.buffer.write(b"\\xef\\xbb\\xbf{\\"type\\":\\"hello\\",\\"protocol\\":\\"aotui-app\\",\\"major\\":6}\\n"); sys.stdout.buffer.flush()'],
+                'import sys; sys.stdin.readline(); sys.stdout.buffer.write(b"\\xef\\xbb\\xbf{\\"type\\":\\"hello\\",\\"protocol\\":\\"aotui-app\\",\\"major\\":7}\\n"); sys.stdout.buffer.flush()'],
         });
         await expect(desktop.openApp('bom')).rejects.toMatchObject({
             code: 'INSTALL_FAILED', cause: { code: 'APP_PROTOCOL_INVALID' }, closeReport: { resourcesReleased: true },
@@ -234,7 +234,7 @@ it('rejects Command leading UTF-8 BOM and duplicate decoded keys before JSON.par
             desktop.registerApp({
                 installationId: 'dup', name: 'dup',
                 command: ['python3', '-u', '-c',
-                    'import sys; sys.stdin.readline(); sys.stdout.write(\'{"type":"hello","protocol":"aotui-app","major":6,"dup_probe_sentinel":1,"\\\\u0064up_probe_sentinel":2}\\n\'); sys.stdout.flush()'],
+                    'import sys; sys.stdin.readline(); sys.stdout.write(\'{"type":"hello","protocol":"aotui-app","major":7,"dup_probe_sentinel":1,"\\\\u0064up_probe_sentinel":2}\\n\'); sys.stdout.flush()'],
             });
             await expect(desktop.openApp('dup')).rejects.toMatchObject({
                 code: 'INSTALL_FAILED', cause: { code: 'APP_PROTOCOL_INVALID' }, closeReport: { resourcesReleased: true },
@@ -252,7 +252,7 @@ for line in sys.stdin:
     req = json.loads(line)
     t = req["type"]
     if t == "hello":
-        print(json.dumps({"type":"hello","protocol":"aotui-app","major":6,"capabilities":[],"requires":[]}), flush=True)
+        print(json.dumps({"type":"hello","protocol":"aotui-app","major":7,"capabilities":[],"requires":[]}), flush=True)
     elif t == "initialize":
         ident = {"appId": req["appId"], "instanceId": req["instanceId"]}
         print(json.dumps({"type":"reply","id":req["id"],"status":"ready",**ident}), flush=True)
@@ -307,15 +307,15 @@ for line in sys.stdin:
                 appId: py.appId, instanceId: py.instanceId,
                 views: [{ viewId: 'fd_3', toolIds: [writeTool.id, pingTool.id] }], refs: [], closeViewIds: [],
             }] })).toMatchObject({ status: 'adopted' });
-            // Valid invocation with extra property (additionalProperties:true) succeeds, while reserved view_id in args is rejected.
+            // Valid invocation with extra property (including business view_id when additionalProperties:true) succeeds.
             expect(await turn.invoke({
                 kind: 'tool', appId: py.appId, toolId: writeTool.id, viewId: 'fd_3', invocationId: 'ok-extra',
                 args: { '\uE000': 'z', '😀': 7, extra: 'allowed' },
             })).toMatchObject({ status: 'completed', result: { success: true, data: { '\uE000': 'z', '😀': 7, extra: 'allowed' } } });
             expect(await turn.invoke({
-                kind: 'tool', appId: py.appId, toolId: writeTool.id, viewId: 'fd_3', invocationId: 'bad-view-id-arg',
-                args: { '\uE000': 'z', '😀': 7, view_id: 'forged' },
-            })).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'TOOL_INVALID_ARGS' } });
+                kind: 'tool', appId: py.appId, toolId: writeTool.id, viewId: 'fd_3', invocationId: 'ok-business-view-id',
+                args: { '\uE000': 'z', '😀': 7, view_id: 'remote-17' },
+            })).toMatchObject({ status: 'completed', result: { success: true, data: { '\uE000': 'z', '😀': 7, view_id: 'remote-17' } } });
         } finally {
             turn.release();
         }

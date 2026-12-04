@@ -1,7 +1,7 @@
-import { canonicalJson, compileValueSchema, isRefId, SnapshotDataError, type RefScope } from '@aotui/core';
+import { canonicalJson, compileValueSchema, isRefId, isSnapshotDataError, SnapshotDataError, type RefScope } from '@aotui/core';
 import type { AppFrameRef } from '@aotui/core/producer';
 import type { FrameCopier } from './frames.js';
-import { exportSchema, schemaDeclarationError, SchemaExportError } from '../tools/schema-export.js';
+import { exportSchema, schemaDeclarationError } from '../tools/schema-export.js';
 import type { AuthorSchema, JsonSchemaObject, SchemaInput } from '../tools/schema-types.js';
 import type { DeepReadonly } from '../tools/view-type-tool.js';
 import { dataFields, invalid } from './data-fields.js';
@@ -47,8 +47,16 @@ function publicationSchema(frame: { previousSchema?: string }, id: string, schem
         }
         return valueSchema;
     } catch (error) {
-        if (error instanceof SchemaExportError)
-            throw new SnapshotDataError(error.code, 'Ref ' + id + '.schema' + error.path.slice(1), error.reason);
+        if (isSnapshotDataError(error)) {
+            const reason = Object.getOwnPropertyDescriptor(error, 'reason')?.value;
+            const cause = Object.getOwnPropertyDescriptor(error, 'cause');
+            throw new SnapshotDataError(
+                error.code,
+                'Ref ' + id + '.schema' + error.path.slice(1),
+                typeof reason === 'string' ? reason : error.message,
+                cause && 'value' in cause ? { cause: cause.value } : undefined,
+            );
+        }
         throw error;
     }
 }

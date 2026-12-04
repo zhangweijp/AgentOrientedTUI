@@ -12,6 +12,10 @@ export function escapeXmlText(value: string): string {
     return diagnosticXmlText(value).replace(/[&<>\r]/g, char => xmlEntities[char]!);
 }
 
+export function escapeXmlAttribute(value: string): string {
+    return escapeXmlText(value).replace(/"/g, '&quot;').replace(/[\n\t]/g, char => '&#' + char.charCodeAt(0) + ';');
+}
+
 export function collapsedWindowText(note: string): string {
     return note ? 'Collapsed · Agent note\n\n' + note : 'Collapsed';
 }
@@ -22,6 +26,7 @@ export function buildViewMessageMarkup(view: {
     appName: string;
     viewId: string;
     viewType: string;
+    viewName: string;
     markup: string;
     tools?: readonly string[];
 }): string {
@@ -33,7 +38,8 @@ export function buildViewMessageMarkup(view: {
     }
     if (view.tools?.some(name => !isToolName(name)))
         throw new SnapshotDataError('SNAPSHOT_INVALID', '$.view.attributes.tools', 'Invalid View Tool name.');
-    const appName = escapeXmlText(view.appName).replace(/"/g, '&quot;').replace(/[\n\t]/g, char => `&#${char.charCodeAt(0)};`);
+    const appName = escapeXmlAttribute(view.appName);
+    const viewName = escapeXmlAttribute(view.viewName);
     const tools = view.tools === undefined ? '' : ` tools="${view.tools.join(',')}"`;
-    return `<view view_id="${viewId}" view_type="${viewType}" app_id="${appId}" app_name="${appName}"${tools}>\n${escapeXmlText(view.markup)}\n</view>`;
+    return `<view view_id="${viewId}" view_type="${viewType}" view_name="${viewName}" app_id="${appId}" app_name="${appName}"${tools}>\n${escapeXmlText(view.markup)}\n</view>`;
 }

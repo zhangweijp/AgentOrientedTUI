@@ -203,7 +203,20 @@ it('enforces nominal and scope grants before dispatch and uses public data after
     const view = original!.views.find(candidate => candidate.name === 'owner')!;
     const address = (suffix: string) => 'files.' + view.id + '.' + suffix;
     expect(JSON.stringify(original!.refs)).not.toContain('private value');
-    expect(turn.inspectRef(address('private.label'), 'schema')).toEqual({ status: 'ready', schema: { type: 'string' } });
+    const expectedPrivateSchema = {
+        status: 'ready',
+        schema: {
+            type: 'object',
+            properties: {
+                label: { type: 'string' },
+                type: { type: 'string' },
+                literal: { type: 'object', properties: {}, additionalProperties: true },
+            },
+            required: ['label', 'type', 'literal'],
+        },
+        path: ['label'],
+    };
+    expect(turn.inspectRef(address('private.label'), 'schema')).toEqual(expectedPrivateSchema);
     for (const scope of ['private', 'protected']) {
         expect(turn.inspectRef(address(scope), 'value')).toMatchObject({ status: 'rejected', issue: { code: 'REF_VALUE_PRIVATE' } });
         expect(await invoke(turn, target!, scope, 'select', { file: address(scope) })).toMatchObject(refused('TOOL_PERMISSION_DENIED'));
@@ -214,7 +227,7 @@ it('enforces nominal and scope grants before dispatch and uses public data after
         expect(await invoke(turn, target!, refId, 'select', { file: address(refId) })).toMatchObject(refused('REF_NOT_VISIBLE'));
     }
     expect(await invoke(turn, target!, 'literal-imitation', 'select', { file: publicValue }))
-        .toMatchObject(refused('REF_TYPE_MISMATCH'));
+        .toMatchObject({ ...refused('TOOL_INVALID_ARGS'), issue: { code: 'TOOL_INVALID_ARGS', path: '$.args.file', message: expect.stringContaining('not marked as a Ref') } });
     for (const refId of ['wrongNominal', 'files']) {
         expect(await invoke(turn, target!, refId, 'select', { file: address(refId) })).toMatchObject(refused('REF_TYPE_MISMATCH'));
     }
@@ -234,7 +247,7 @@ it('enforces nominal and scope grants before dispatch and uses public data after
     expect(source.exited()).toBe(true);
     expect(await readFile(source.log, 'utf8')).toBe('"owner"\n"sibling"\n');
 
-    expect(turn.inspectRef(address('private.label'), 'schema')).toEqual({ status: 'ready', schema: { type: 'string' } });
+    expect(turn.inspectRef(address('private.label'), 'schema')).toEqual(expectedPrivateSchema);
     expect(turn.inspectRef(address('public'), 'value')).toEqual({ status: 'ready', value: publicValue });
     expect(await invoke(turn, target!, 'after-exit', 'select', { file: address('files[0]') }))
         .toMatchObject(completed('owner', 'public value'));
@@ -246,10 +259,15 @@ it('enforces nominal and scope grants before dispatch and uses public data after
     expect(await readFile(reader.log, 'utf8')).toBe('"owner"\n');
 });
 
-it('settles a real Worker invocation only when its valid correlated terminal arrives', async () => {
+it('ignores unrelated replies, settles unknown on correlated protocol fault, and releases the slot on late legitimate completion without rewriting unknown', async () => {
+    let intercepted = false;
     let intercept!: NonNullable<Parameters<typeof start>[1]>;
     const terminal = new Promise<{ reply: ToolReply; emit: (event: AppExecutionEvent) => void }>(resolve => {
-        intercept = (reply, emit) => resolve({ reply, emit });
+        intercept = (reply, emit) => {
+            if (intercepted) { emit(reply); return; }
+            intercepted = true;
+            resolve({ reply, emit });
+        };
     });
     const run = await start('files', intercept);
     const { turn, snapshots: [snapshot] } = await adopt(run);
@@ -257,29 +275,28 @@ it('settles a real Worker invocation only when its valid correlated terminal arr
     const file = 'files.' + owner.id + '.public';
     const actual = invoke(turn, snapshot!, 'delayed', 'select', { file });
     const { reply, emit } = await terminal;
-    const malformed = { ...reply, extra: true };
-    const oversized = { ...reply, terminal: { status: 'completed', result: { success: true, data: { padding: 'x'.repeat(1024 * 1024) } } } } as const;
     try {
-        for (const candidate of [
-            { ...reply, appId: createAppId('other') }, { ...reply, instanceId: 'other-instance' },
-            { ...reply, id: 'other-request' }, { kind: 'reply', status: 'done', id: reply.id, appId: reply.appId, instanceId: reply.instanceId },
-            { kind: 'reply', status: 'projection_failed', sourceEpoch: 1, id: reply.id, appId: reply.appId, instanceId: reply.instanceId,
-                issue: { code: 'SNAPSHOT_INVALID', message: 'Wrong kind of reply for this operation.' } },
-            { kind: 'reply', status: 'projection_failed', id: reply.id, appId: reply.appId, instanceId: reply.instanceId,
-                issue: { code: 'SNAPSHOT_INVALID', message: 'Missing epoch for the observe reply.' } } as AppExecutionEvent,
-            { kind: 'reply', status: 'failed', id: reply.id, appId: reply.appId, instanceId: reply.instanceId,
-                issue: { code: '', message: 'Malformed failure for the business request.' } },
-            malformed, oversized,
+        for (const unrelated of [
+            { ...reply, appId: createAppId('other') },
+            { ...reply, instanceId: 'other-instance' },
+            { ...reply, id: 'other-request' },
         ] as const) {
-            emit(candidate);
+            emit(unrelated);
             expect(await run.host.interaction.readReceipt('delayed')).toMatchObject({ status: 'pending', admitted: true });
         }
         expect(await invoke(turn, snapshot!, 'while-pending', 'select', { file })).toMatchObject(refused('INVOCATION_BUSY'));
+
+        const malformed = { ...reply, extra: true };
+        emit(malformed);
+        const receipt = await actual;
+        expect(receipt).toMatchObject({ status: 'unknown', admitted: true, issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
+        expect(await run.host.interaction.readReceipt('delayed')).toEqual(receipt);
+        expect(await invoke(turn, snapshot!, 'while-unknown-held', 'select', { file })).toMatchObject(refused('INVOCATION_BUSY'));
     } finally { emit(reply); }
-    const receipt = await actual;
-    expect(receipt).toMatchObject(completed('owner', 'public value'));
-    emit(reply);
-    expect(await invoke(turn, snapshot!, 'delayed', 'select', { file })).toEqual(receipt);
+    expect(await run.host.interaction.readReceipt('delayed')).toMatchObject({ status: 'unknown', admitted: true, issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
+    expect(await invoke(turn, snapshot!, 'delayed', 'select', { file })).toMatchObject({ status: 'unknown', admitted: true, issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
     expect(run.dispatched).toHaveLength(1);
     expect(await readFile(run.log, 'utf8')).toBe('"owner"\n');
+    expect(await invoke(turn, snapshot!, 'after-release', 'select', { file })).toMatchObject(completed('owner', 'public value'));
+    expect(run.dispatched).toHaveLength(2);
 });

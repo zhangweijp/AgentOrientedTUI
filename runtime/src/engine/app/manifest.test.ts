@@ -61,7 +61,7 @@ it('discovery requires a manifest and explicit bare entry registration does not 
     try {
         const desktop = await runtime.createDesktop();
         expect(desktop.registerApp({ installationId: 'bare', name: 'bare', modulePath: bare })).toBeUndefined();
-        expect(desktop.listApps()[0]).toEqual({ installationId: 'bare', name: 'bare', status: 'registered' });
+        expect(desktop.listApps()[0]).toEqual({ installationId: 'bare', registrationId: expect.any(String), name: 'bare', status: 'registered' });
     } finally { await runtime.beginClose().completion; }
 });
 

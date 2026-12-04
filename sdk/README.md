@@ -77,7 +77,7 @@ npm exec -- generate-aoapp .
 npm pack
 ```
 
-`generate-aoapp` 检查入口并生成 `aoapp.json`。它从 `aotui` 读取 `app_name`、可选的 `whatItIs` 和 `whenToUse`，从包顶层读取 `version`、`description`、`main` 和 `types`。`createApp` 的配置只接受 `app_name` 和 `initialize`。工厂和包清单使用相同的 `app_name`。宿主可安装生成的 App 包，用 `edit` 传入 `{"text":"Reviewed"}`，在下一次成功观察中读取新正文。
+`generate-aoapp` 检查入口并生成 `aoapp.json`。它从 `aotui` 读取 `app_name`、可选的 `whatItIs` 和 `whenToUse`，从包顶层读取 `version`、`description`、`main` 和 `types`。`createApp` 的配置只接受 `app_name` 和 `initialize`。工厂和包清单使用相同的 `app_name`。宿主可安装生成的 App 包，按标准入口传入 `{"args":{"text":"Reviewed"}}`（低级 Core/stdio 显式传 `viewId: "note"` 和 `args: {"text":"Reviewed"}`），在下一次成功观察中读取新正文。
 
 ## 页面、工具与 Context
 
@@ -85,8 +85,8 @@ npm pack
 
 | 页面声明 | 创建与发布 | 调用 |
 | --- | --- | --- |
-| `{ name, multiplicity: 'single', id?, tools?, onClose? }` | `Type.frame({ body, name?, key? })`，使用固定公开 ID。 | 传业务参数 |
-| `{ name, multiplicity: 'multiple', idPrefix?, tools?, onClose? }` | `Type.frame({ key, body, name? })`，框架为新打开的页面分配 `<前缀>_<序号>`。 | 选择接收页面的 `view_id` 并传业务参数 |
+| `{ name, multiplicity: 'single', id?, tools?, onClose? }` | `Type.frame({ body, name?, key? })`，使用固定公开 ID。 | 标准入口传 `{ args }`（低级入口仍显式传 `viewId`） |
+| `{ name, multiplicity: 'multiple', idPrefix?, tools?, onClose? }` | `Type.frame({ key, body, name? })`，框架为新打开的页面分配 `<前缀>_<序号>`。 | 标准入口传 `{ view_id, args }` 选择接收页并隔离业务参数 |
 | `{ name, id?, staticText }` | `Type.frame()`，使用固定公开 ID。 | 纯文本页面 |
 
 固定 ID 和前缀默认取类型名。相邻成功提交里同一类型的同一个 `key` 延续原打开身份，重排页面也如此。成功省略页面后，再提交相同 `key` 会打开新实例。单页切换 `key` 时保留固定公开 ID，同时更换打开身份。常驻单页可省略 `key`。为可重命名且需要保留同一打开页的文件使用稳定的打开槽位作为 `key`。框架按原字符串精确匹配非空 `key`。需要 Agent 区分多个页面中的业务对象时，请在正文显示有意义的文件名或计划名，`name` 用作页面元数据。
@@ -122,7 +122,7 @@ File.frame({ key: 'slot-1', body: 'File', context: { path: 'test.txt', version: 
 
 Context 是 App 自有的 JSON 执行依据，不是 Tool Input Schema 或默认值。声明有 Context 的页面漏传时报告 `Supply the instance context object for this ViewType`；无 Context 页面多传时报 `This ViewType does not accept context`。不要用类型断言或默认空对象掩盖错误。
 
-同类型页面共用 Tool Schema。多页调用时，框架把 `view_id` 解析为接收页面，工具收到的 `input` 是校验后的业务参数。一个文件页关闭后，其他文件页仍可使用同一工具。用打开时的身份、冻结 Context 和业务版本区分可见目标与当前外部数据。[双文件 App](examples/files/author-plain.ts)
+同类型页面共用 Tool Schema。标准入口把外层路由（`multiple` 的 `view_id`）与内层业务 `args` 隔离，工具收到的 `input` 是校验后的业务参数，`view_id`、`args`、`refSlots` 等名字均可作为普通业务字段声明。一个文件页关闭后，其他文件页仍可使用同一工具。用打开时的身份、冻结 Context 和业务版本区分可见目标与当前外部数据。[双文件 App](examples/files/author-plain.ts)
 
 可关闭页面在 ViewType 中声明 `onClose` 及可选 `enabled`。回调根据被冻结的原页面依据处理关闭，并提交移除该页的完整投影。Host 折叠页面时，页面仍由 App 持有。
 
@@ -145,7 +145,7 @@ Context 是 App 自有的 JSON 执行依据，不是 Tool Input Schema 或默认
 
 ## 声明业务参数和 Ref 值
 
-默认使用普通 JSON Schema，可用 `as const` 保留字面类型。第三方库可使用 Standard JSON Schema v1 导出 draft-2020-12。缺少公开输入类型信息时，SDK 的输入类型是 `JsonValue`。已有 TypeBox 声明可以改写成普通 JSON Schema，或使用库提供的公开标准导出。工具输入根是带 `properties` 的对象，省略 `inputSchema` 时接受空对象。根字段 `additionalProperties` 缺省为 `false`，显式 `true` 允许附加属性。嵌套声明保持自身规则。普通字段可用 `{}` 接受有界 JSON。`ArgsOf<typeof Type.tools.operation>` 可获取实际回调的只读输入类型。
+默认使用普通 JSON Schema，可用 `as const` 保留字面类型。完整公开规则、线协议要求及跨语言向量由 `@aotui/core` 的 Schema 小节维护（`core/README.md`、`@aotui/core/schema-contract-vectors.json`、`@aotui/core/ref-conformance-vectors.json`），TypeBox 仅为 Core 私有校验实现，作者无需安装。第三方库可使用 Standard JSON Schema v1 导出 draft-2020-12。缺少公开输入类型信息时，SDK 的输入类型是 `JsonValue`。工具输入根是带 `properties` 的对象，省略 `inputSchema` 时接受空对象。根字段 `additionalProperties` 缺省为 `false`（SDK 导出并规范化为显式布尔值），显式 `true` 允许附加属性。嵌套声明与 Ref 根保持自身规则。普通字段可用 `{}` 接受有界 JSON。`ArgsOf<typeof Type.tools.operation>` 可获取实际回调的只读输入类型。
 
 框架支持对象、数组、固定元组、`enum`、`const`、`anyOf` 和常见范围约束。Standard Schema 可放在 Tool 输入根、Ref 值或 `refParam` 值的位置，作为普通子属性时先导出 JSON Schema。Schema 声明中使用 `pattern` 关键字会报错。App 可以使用同名普通业务字段，并自行校验格式。
 

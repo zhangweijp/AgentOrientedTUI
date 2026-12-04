@@ -20,7 +20,7 @@ import type { LanguageModelUsage, ModelMessage, Tool, ToolModelMessage } from 'a
  * - **executing**: LLM 返回 ToolCalls，正在执行工具
  */
 export type AgentState = 'idle' | 'thinking' | 'executing';
-export type ContextRegion = 'static' | 'session' | 'dynamic' | 'request';
+export type ContextRegion = 'static' | 'session' | 'projection';
 
 /**
  * MessageWithTimestamp - 带时间戳的消息
@@ -37,7 +37,7 @@ export type ContextRegion = 'static' | 'session' | 'dynamic' | 'request';
 export type MessageWithTimestamp = ModelMessage & {
     /** Unix timestamp (ms) */
     timestamp: number;
-    /** Request messages are appended after the conversation and its active tail. */
+    /** Logical region for Driver assembly: frozen static prefix, session history/tail, or current text projection. */
     region?: ContextRegion;
 };
 

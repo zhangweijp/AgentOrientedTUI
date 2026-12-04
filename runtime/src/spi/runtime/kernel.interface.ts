@@ -36,6 +36,7 @@ export interface CreateDesktopOptions {
 
 export interface OpenAppOptions {
     readonly policy?: AppInteractionPolicy;
+    readonly registrationId?: string;
 }
 
 interface AppIdentity {
@@ -54,6 +55,7 @@ export type RunningAppResult = Readonly<{ status: 'ready'; app: RunningApp }> |
 
 export type AppDiscoveryInfo = Readonly<{
     installationId: string;
+    registrationId: string;
     name: string;
     description?: string;
     whatItIs?: string;
@@ -68,6 +70,8 @@ export interface IDesktop {
     readonly id: DesktopID;
     readonly isClosing: boolean;
     registerApp(options: RegisterAppOptions): void;
+    /** Remove a registration whose Run has fully released. */
+    unregisterApp(installationId: string): void;
     openApp(installationId: string, options?: OpenAppOptions): Promise<RunningApp>;
     listApps(): readonly AppDiscoveryInfo[];
     getRunningApp(appId: AppID, instanceId: string): RunningAppResult;

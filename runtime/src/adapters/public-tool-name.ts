@@ -14,11 +14,6 @@ export const DESKTOP_TOOL_NAMES = Object.freeze({
 
 const reservedNames = new Set<string>(Object.values(DESKTOP_TOOL_NAMES));
 
-/** Validate and join the fields used in a native Tool alias. */
-export function buildPublicToolName(appName: string, viewType: string, toolName: string): string {
-    return toolNameFor(appName, viewType, toolName, true);
-}
-
 function toolNameFor(appName: string, viewType: string, toolName: string, native: boolean): string {
     const invalid = (path: string, message: string): never => {
         throw Object.assign(new TypeError(`AOTUI_TOOL_NAME_INVALID: ${message}`), { code: 'AOTUI_TOOL_NAME_INVALID', path });

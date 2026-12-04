@@ -451,21 +451,27 @@ const appsRouter = router({
             source: z.string(),
             force: z.boolean().optional(),
             autoStart: z.boolean().optional(),
+            desktopId: z.string().min(1).optional(),
         }))
         .mutation(async ({ input, ctx }) => {
-            return ctx.hostManager.installApp(input.source, {
-                force: input.force,
-                autoStart: input.autoStart,
-            });
+            const options = { force: input.force, autoStart: input.autoStart };
+            return input.desktopId === undefined ? ctx.hostManager.installApp(input.source, options) :
+                ctx.hostManager.installAppOnDesktop(input.desktopId, input.source, options);
         }),
 
     remove: publicProcedure
         .input(z.object({
             name: z.string(),
-        }))
+            desktopId: z.string().min(1).optional(),
+            registrationId: z.string().min(1).optional(),
+        }).refine(input => (input.desktopId === undefined) === (input.registrationId === undefined),
+            'Provide both desktopId and registrationId to uninstall from a Desktop.'))
         .mutation(async ({ input, ctx }) => {
-            await ctx.hostManager.removeApp(input.name);
-            return { success: true };
+            if (input.desktopId !== undefined && input.registrationId !== undefined) {
+                const result = await ctx.hostManager.uninstallAppFromDesktop(input.desktopId, input.name, input.registrationId);
+                return { success: result.status === 'uninstalled', ...result };
+            }
+            return { success: true, ...await ctx.hostManager.removeApp(input.name) };
         }),
 });
 

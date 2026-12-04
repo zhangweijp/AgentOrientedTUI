@@ -51,8 +51,13 @@ async function adopt(app, check) {
             request(name, args, viewId, refSlots) {
                 const tool = snapshot.tools.find(value => value.name === name);
                 assert.ok(tool, 'Expected tool ' + name);
+                if (!viewId) {
+                    const receivers = snapshot.views.filter(view => view.toolIds.includes(tool.id));
+                    assert.equal(receivers.length, 1, 'Expected one receiving page for ' + name);
+                    viewId = receivers[0].id;
+                }
                 return { kind: 'tool', appId: app.appId, invocationId: 'call-' + ++lastId,
-                    toolId: tool.id, args, ...(viewId ? { viewId } : {}), ...(refSlots ? { refSlots } : {}) };
+                    toolId: tool.id, viewId, args, ...(refSlots ? { refSlots } : {}) };
             },
             close(viewId) { return turn.invoke({ kind: 'closeView', appId: app.appId, viewId, invocationId: 'close-' + ++lastId }); },
         };

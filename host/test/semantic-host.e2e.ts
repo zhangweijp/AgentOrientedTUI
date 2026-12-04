@@ -10,6 +10,7 @@ import { readDesktopPreview } from '../src/core/desktop-preview.js';
 import { modelViews } from './fixtures/model-views.js';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const runtimePackage = path.resolve(path.dirname(fileURLToPath(import.meta.resolve('@aotui/runtime'))), '..');
 const work = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'aotui-semantic-host-')));
 const project = path.join(work, 'project');
 await fs.mkdir(project);
@@ -52,11 +53,11 @@ function instruction(context: any, appId: string): string {
     const root = modelViews(context.messages as Array<{ role: string; content: unknown; region: string }>)
         .find(view => view.id === 'root' && view.type === 'Root' && view.appId === appId);
     assert.ok(root, `Application Instruction for ${appId}`);
-    assert.equal(root.message.region, appId === 'terminal' ? 'static' : 'dynamic');
+    assert.equal(root.message.region, appId === 'terminal' ? 'static' : 'projection');
     return root.markup;
 }
 function tool(context: any, name: string): string {
-    const apps = context.messages.find((message: any) => String(message.content).startsWith('<desktop>'));
+    const apps = context.messages.find((message: any) => typeof message.content === 'string' && message.content.includes('<desktop>'));
     assert.ok(context.tools[name], `Expected ${name}. ${apps?.content ?? ''}`);
     return name;
 }
@@ -114,10 +115,10 @@ try {
     await manager.initialize({ appEntries: [
         { name: 'system_ide', source: `local:${path.join(repo, 'demo-apps/aotui-ide')}`, enabled: true, autoStart: true },
         { name: 'terminal', source: `local:${path.join(repo, 'demo-apps/terminal-app')}`, enabled: true, autoStart: true },
-        { name: filesInstallation, source: `local:${path.join(repo, 'runtime/examples/files')}`, enabled: true, autoStart: false },
+        { name: filesInstallation, source: `local:${path.join(runtimePackage, 'examples/files')}`, enabled: true, autoStart: false },
     ] });
     const desktop = await manager.createDesktop('semantic-default-e2e' as any, { projectPath: project, folder: documents });
-    assert.equal(desktop.listApps().length, 3);
+    assert.deepEqual(desktop.listApps().map(app => app.installationId), ['system_ide', 'terminal', filesInstallation]);
     source = new SemanticAOTUIDrivenSource(desktop, { includeInstruction: true });
     const preview = async () => {
         const { applications, diagnostics } = await readDesktopPreview(desktop);
@@ -144,7 +145,6 @@ try {
     assert.ok(!Object.keys(initial.tools).some(name => name.startsWith('system_ide-') && name.endsWith('-close_search_view')));
     const terminalInstruction = instruction(initial, 'terminal');
     assert.match(terminalInstruction, /Select a live Terminal/);
-    assert.ok(content(initial).includes('## System Logs'));
     facts.initialProjection = { messages: initial.messages, tools: Object.keys(initial.tools) };
     const initialPreview = await preview();
     assert.deepEqual(initialPreview.map(app => app.name), ['system_ide', 'terminal', 'turn_files']);
@@ -164,7 +164,7 @@ try {
     const broken = createSourceControlsFromAgent(oldAgent, Object.keys(registeredApps));
     applySourceControlsToSources(broken, { aotuiSource: source });
     const filtered = await observe();
-    assert.equal(filtered.messages.filter((message: any) => String(message.content).startsWith('<view ')).length, 0);
+    assert.equal(modelViews(filtered.messages).length, 0);
     assert.deepEqual(Object.keys(filtered.tools).sort(), ['run_code', 'system-close_app', 'system-open_app']);
     assert.ok(content(filtered).includes('No applications enabled for this context.'));
     assert.equal((await preview()).length, 3, 'Inspection still sees installed apps');
@@ -190,12 +190,12 @@ try {
     pass('canonical App keys enable matching Messages and Tools and preserve explicit Topic disables');
 
 
-    await call(ideTool('multi_open_dirs'), { dirPaths: [path.join(project, 'src')] });
+    await call(ideTool('multi_open_dirs'), { args: { dirPaths: [path.join(project, 'src')] } });
     const expanded = await observe();
     assert.ok(content(expanded).includes('│   └── nested.ts'), 'Expanded directories retain tree guides');
     release(expanded);
 
-    await call(ideTool('multi_open_file'), { filePaths: [file] });
+    await call(ideTool('multi_open_file'), { args: { filePaths: [file] } });
     const opened = await observe();
     assert.ok(content(opened).includes('export const answer = 42;'), 'The next context sees the completed open');
     const firstDetail = fileDetail(opened, file).id;
@@ -207,11 +207,11 @@ try {
 
     await switchContext(opened);
     await sleep(31_000);
-    await invoke(opened, ideTool('read_loaded_diagnostics'), { view_id: firstDetail });
+    await invoke(opened, ideTool('read_loaded_diagnostics'), { view_id: firstDetail, args: {} });
     release(opened);
     pass('an adopted Turn remains callable after 31 seconds and targets the original FileDetail');
 
-    await call(ideTool('edit_file'), { view_id: firstDetail, oldString: 'answer = 42', newString: 'answer = 43' });
+    await call(ideTool('edit_file'), { view_id: firstDetail, args: { oldString: 'answer = 42', newString: 'answer = 43' } });
     const edited = await observe();
     assert.equal(await fs.readFile(file, 'utf8'), 'export const answer = 43;\n');
     assert.ok(content(edited).includes('export const answer = 43;'));
@@ -221,23 +221,23 @@ try {
     const editedPreview = (await preview())[0].views;
     assert.equal(editedPreview.filter(view => view.content.includes('export const answer = 43;')).length, 1);
     assert.ok(!editedPreview.some(view => view.content.includes('export const answer = 42;')));
-    await invoke(edited, ideTool('read_loaded_diagnostics'), { view_id: firstDetail });
+    await invoke(edited, ideTool('read_loaded_diagnostics'), { view_id: firstDetail, args: {} });
     pass('editing replaces the current file projection with exactly one latest View');
 
-    await call(ideTool('multi_open_file'), { filePaths: [otherFile] });
+    await call(ideTool('multi_open_file'), { args: { filePaths: [otherFile] } });
     const twoFiles = await observe();
     assert.ok(twoFiles.tools['system_ide-FileDetail-edit_file']);
     assert.equal(instruction(twoFiles, 'system_ide'), ideInstruction);
     assert.equal(Object.keys(twoFiles.tools).filter(name => name.endsWith('-edit_file')).length, 1);
     assert.deepEqual(twoFiles.tools['system_ide-FileDetail-edit_file'].inputSchema.jsonSchema, edited.tools['system_ide-FileDetail-edit_file'].inputSchema.jsonSchema, 'Opening another file does not change the Tool schema');
-    const noTarget = await invoke(twoFiles, ideTool('edit_file'), { oldString: 'other = 100', newString: 'bad' }, 'rejected');
+    const noTarget = await invoke(twoFiles, ideTool('edit_file'), { args: { oldString: 'other = 100', newString: 'bad' } }, 'rejected');
     assert.equal(noTarget.error?.code, 'TOOL_INVALID_ARGS');
     const otherViewId = fileDetail(twoFiles, otherFile).id;
     assert.notEqual(firstDetail, otherViewId);
-    await invoke(twoFiles, ideTool('edit_file'), { view_id: otherViewId, oldString: 'other = 100', newString: 'other = 200' });
+    await invoke(twoFiles, ideTool('edit_file'), { view_id: otherViewId, args: { oldString: 'other = 100', newString: 'other = 200' } });
     assert.equal(await fs.readFile(file, 'utf8'), 'export const answer = 43;\n', 'First file is untouched');
     assert.equal(await fs.readFile(otherFile, 'utf8'), 'export const other = 200;\n');
-    const stale = await invoke(edited, ideTool('read_loaded_diagnostics'), { view_id: firstDetail }, 'rejected');
+    const stale = await invoke(edited, ideTool('read_loaded_diagnostics'), { view_id: firstDetail, args: {} }, 'rejected');
     assert.equal(stale.error?.code, 'SEMANTIC_CONTEXT_RELEASED');
     release(edited);
     const afterOtherEdit = await observe();
@@ -245,30 +245,30 @@ try {
         'The unrelated FileDetail XML-decoded Markdown is byte-for-byte unchanged');
     assert.ok(fileDetail(afterOtherEdit, otherFile).markup.includes('export const other = 200;'));
     release(afterOtherEdit);
-    await invoke(twoFiles, ideTool('multi_close_file'), { filePaths: [otherFile] });
+    await invoke(twoFiles, ideTool('multi_close_file'), { args: { filePaths: [otherFile] } });
     const closedFile = await invoke(twoFiles, ideTool('edit_file'),
-        { view_id: otherViewId, oldString: 'other = 200', newString: 'other = 300' }, 'rejected');
+        { view_id: otherViewId, args: { oldString: 'other = 200', newString: 'other = 300' } }, 'rejected');
     assert.equal(closedFile.error?.code, 'VIEW_INSTANCE_REVOKED');
     assert.equal(await fs.readFile(otherFile, 'utf8'), 'export const other = 200;\n');
     release(twoFiles);
     pass('one readable Tool routes two FileDetails correctly and rejects a closed target without retargeting');
 
     const lastOpen = await observe();
-    await invoke(lastOpen, ideTool('multi_close_file'), { filePaths: [file] });
+    await invoke(lastOpen, ideTool('multi_close_file'), { args: { filePaths: [file] } });
     const closed = await observe();
     assert.ok(!content(closed).includes('export const answer = 43;'));
     assert.ok(!closed.tools[ideTool('edit_file')]);
     assert.equal(instruction(closed, 'system_ide'), ideInstruction);
     assert.ok(!(await preview())[0].views.some(view => view.content.includes('export const answer = 43;')));
     release(closed);
-    await invoke(lastOpen, ideTool('read_loaded_diagnostics'), { view_id: firstDetail }, 'rejected');
-    await call(ideTool('multi_open_file'), { filePaths: [file] });
-    const staleAfterReopen = await invoke(lastOpen, ideTool('read_loaded_diagnostics'), { view_id: firstDetail }, 'rejected');
+    await invoke(lastOpen, ideTool('read_loaded_diagnostics'), { view_id: firstDetail, args: {} }, 'rejected');
+    await call(ideTool('multi_open_file'), { args: { filePaths: [file] } });
+    const staleAfterReopen = await invoke(lastOpen, ideTool('read_loaded_diagnostics'), { view_id: firstDetail, args: {} }, 'rejected');
     assert.equal(staleAfterReopen.error?.code, 'SEMANTIC_CONTEXT_RELEASED');
     release(lastOpen);
     pass('closing/reopening a file revokes its old binding without rebinding it to the new View');
 
-    const createdTerminal = await call(terminalTool('new_terminal_and_send_command'), { command: "printf 'SEMANTIC_TERMINAL_OK\\n'" });
+    const createdTerminal = await call(terminalTool('new_terminal_and_send_command'), { args: { command: "printf 'SEMANTIC_TERMINAL_OK\\n'" } });
     const terminal = await eventually(context => content(context).includes('SEMANTIC_TERMINAL_OK') &&
         !!context.tools[terminalTool('send_command_to_exist_terminal')], 'terminal completion');
     const terminalId = (createdTerminal.result as any).view_id;
@@ -276,7 +276,7 @@ try {
     assert.equal(typeof terminalId, 'string');
     const currentTerminal = modelViews(terminal.messages).find(page => page.appId === 'terminal' && page.type === 'Terminal' && page.id === terminalId);
     assert.ok(currentTerminal?.markup.includes(project), 'Terminal starts in the selected project');
-    const createdSecond = await invoke(terminal, terminalTool('new_terminal_and_send_command'), { command: "printf 'SECOND_TERMINAL_OK\\n'" });
+    const createdSecond = await invoke(terminal, terminalTool('new_terminal_and_send_command'), { args: { command: "printf 'SECOND_TERMINAL_OK\\n'" } });
     const secondId = (createdSecond.result as any).view_id;
     const twoTerminals = await eventually(context => content(context).includes('SECOND_TERMINAL_OK') &&
         !!context.tools[terminalTool('send_command_to_exist_terminal')], 'second terminal completion');
@@ -284,15 +284,15 @@ try {
     const loadMore = terminalTool('load_more_output');
     assert.deepEqual(twoTerminals.tools[loadMore].inputSchema.jsonSchema, terminal.tools[loadMore].inputSchema.jsonSchema);
     assert.ok(modelViews(twoTerminals.messages).some(page => page.appId === 'terminal' && page.type === 'Terminal' && page.id === secondId));
-    await invoke(twoTerminals, loadMore, { view_id: secondId, tail_lines: 10 });
+    await invoke(twoTerminals, loadMore, { view_id: secondId, args: { tail_lines: 10 } });
     await invoke(twoTerminals, 'system-close_view', { app_id: 'terminal', view_id: secondId });
-    const closedTerminal = await invoke(twoTerminals, loadMore, { view_id: secondId, tail_lines: 10 }, 'rejected');
+    const closedTerminal = await invoke(twoTerminals, loadMore, { view_id: secondId, args: { tail_lines: 10 } }, 'rejected');
     assert.equal(closedTerminal.error?.code, 'VIEW_INSTANCE_REVOKED');
     release(twoTerminals);
     const remainingTerminal = await eventually(context =>
         !modelViews(context.messages).some(page => page.appId === 'terminal' && page.type === 'Terminal' && page.id === secondId),
         'second Terminal View removed');
-    await invoke(remainingTerminal, loadMore, { view_id: terminalId, tail_lines: 10 });
+    await invoke(remainingTerminal, loadMore, { view_id: terminalId, args: { tail_lines: 10 } });
     await invoke(remainingTerminal, 'system-close_view', { app_id: 'terminal', view_id: terminalId });
     release(remainingTerminal);
     release(terminal);
@@ -316,7 +316,7 @@ try {
     assert.deepEqual(pages(filesReady), []);
     release(filesReady);
 
-    await call(openFile, { name: 'short.txt' });
+    await call(openFile, { args: { name: 'short.txt' } });
     const page = await observe();
     const [pageView] = pages(page);
     assert.ok(pageView?.markup.includes('Current document fixture.'));
@@ -331,9 +331,9 @@ try {
     const pageClosed = await eventually(context => pages(context).length === 0, 'File View closed');
     release(pageClosed);
 
-    const missing = await call(openFile, { name: 'missing.txt' }, 'failed');
+    const missing = await call(openFile, { args: { name: 'missing.txt' } }, 'failed');
     assert.equal(missing.error?.code, 'FILE_UNAVAILABLE');
-    await call(openFile, { name: 'whole-document.txt' });
+    await call(openFile, { args: { name: 'whole-document.txt' } });
     const recovered = await observe();
     const [longPage] = pages(recovered);
     const escapedDocument = documentBody.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');

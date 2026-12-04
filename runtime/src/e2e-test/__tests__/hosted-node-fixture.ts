@@ -62,5 +62,10 @@ export async function adopt(desktop: IDesktop, app: RunningApp) {
 export function invoke(turn: Turn<never>, snapshot: AppObservation, toolName: string, invocationId: string, args: JsonObject = {}, wait?: WaitOptions, refSlots?: readonly RefSlot[]) {
     const tool = snapshot.tools.find(candidate => candidate.name === toolName);
     if (!tool) throw new Error('Expected sampled Tool ' + toolName);
-    return turn.invoke({ kind: 'tool', appId: snapshot.appId, invocationId, toolId: tool.id, args, ...(refSlots && { refSlots }) }, wait);
+    const receivers = snapshot.views.filter(view => view.toolIds.includes(tool.id));
+    if (receivers.length !== 1) throw new Error('Expected one receiving View for ' + toolName);
+    return turn.invoke({
+        kind: 'tool', appId: snapshot.appId, invocationId, toolId: tool.id, viewId: receivers[0]!.id, args,
+        ...(refSlots && { refSlots }),
+    }, wait);
 }

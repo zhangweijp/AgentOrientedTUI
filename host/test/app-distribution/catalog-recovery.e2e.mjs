@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createRuntime, readAppManifest } from '@aotui/runtime';
@@ -303,11 +303,35 @@ export default createApp({ app_name: ${JSON.stringify(appName)},
         assert.ok(facts.requests.some(item => item.path === '/1.0.0.tgz'));
         assert.ok(facts.requests.some(item => item.path === '/1.1.0.tgz'));
         assert.ok(facts.requests.some(item => item.path === '/1.2.0.tgz'));
-        assert.equal((await remove(appName)).code, 0);
-        await assert.rejects(fs.stat(confirmed.apps[appName].distribution.installRoot), { code: 'ENOENT' });
+        const child = spawn(process.execPath, ['--import', preload, fileURLToPath(cliEntry), 'run', appName], {
+            cwd: root, env: { ...env, CATALOG_RECOVERY_HOME: home, AOTUI_DATA_DIR: join(home, 'runtime') },
+            stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        const finished = once(child, 'close');
+        let output = '';
+        child.stdout.on('data', chunk => { output += chunk; });
+        child.stderr.on('data', chunk => { output += chunk; });
+        try {
+            await watchUntil(() => output.includes('Runtime ready.'));
+            const removal = await remove(appName);
+            assert.equal(removal.code, 0, JSON.stringify(removal));
+            assert.equal(JSON.parse(removal.stdout).files, 'shared-cache-retained');
+            child.stdin.write('snapshot\n');
+            await watchUntil(() => output.includes('New working edition'));
+            child.stdin.end('exit\n');
+            assert.deepEqual(await finished, [0, null]);
+            facts.independentCliAfterRemoval = { pid: child.pid, previewed: true, cacheRetained: true };
+        } finally {
+            if (child.exitCode === null && child.signalCode === null) child.kill();
+            await finished;
+        }
+        assert.ok((await fs.stat(confirmed.apps[appName].distribution.installRoot)).isDirectory());
+        facts.freshLoaderAfterRemoval = await confirmPages({ [appName]: confirmed.apps[appName] }, { [appName]: 'New working edition' });
         facts.aliasAfterRemoval = await confirmPages({ [aliasName]: confirmed.apps[aliasName] }, { [aliasName]: older });
         assert.equal((await remove(aliasName)).code, 0);
-        assert.deepEqual(await fs.readdir(cache), []);
+        assert.deepEqual((await fs.readdir(cache)).sort(),
+            Object.values(confirmed.apps).map(entry => basename(entry.distribution.installRoot)).sort());
+        assert.deepEqual((await readConfig(home)).apps, {});
     } finally {
         paused?.finish.resolve();
         await new Promise((done, fail) => server.close(error => error ? fail(error) : done()));

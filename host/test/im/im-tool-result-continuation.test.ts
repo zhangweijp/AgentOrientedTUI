@@ -97,7 +97,7 @@ vi.mock('@aotui/agent-driver-adapter', () => ({
       const capture = ++fixture.captures;
       record('context-capture', { capture });
       return {
-        messages: fixture.view ? [{ role: 'user', content: fixture.view, timestamp: 2, region: 'dynamic' }] : [],
+        messages: fixture.view ? [{ role: 'user', content: fixture.view, timestamp: 2, region: 'projection' }] : [],
         tools: this.enabled ? { ...fixture.quietTools } : {},
         executeTool: async (name: string, args: unknown, id: string) => {
           const handler = fixture.quietHandlers.get(name);

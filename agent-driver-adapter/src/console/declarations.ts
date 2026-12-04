@@ -66,7 +66,7 @@ function schemaType(schema: unknown, path: string, untyped: string, position: 'r
             const required = new Set(Array.isArray(schema.required) ? schema.required : []);
             const entries = Object.entries(object(schema.properties) ? schema.properties : {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
             const fields = entries.map(([name, prop]) =>
-                'readonly ' + key(name) + (required.has(name) ? ': ' : '?: ') + (position === 'root' && name !== 'view_id' ? slotType(prop, field(path + '.properties', name), true) : schemaType(prop, field(path + '.properties', name), untyped)));
+                'readonly ' + key(name) + (required.has(name) ? ': ' : '?: ') + (position === 'root' ? slotType(prop, field(path + '.properties', name), true) : schemaType(prop, field(path + '.properties', name), untyped)));
             const extra = 'Readonly<Record<string, ' + (schema.additionalProperties === false ? 'never' : position === 'root' ? 'BusinessArgument' : untyped) + '>>';
             base = fields.length ? '{ ' + fields.join('; ') + ' }' : extra;
             if (fields.length && schema.additionalProperties !== false) base += ' & ' + extra;
@@ -89,9 +89,9 @@ function slotType(schema: unknown, path: string, whole: boolean): string {
 function inputType(tool: ConsoleToolDeclaration): string {
     const schema = tool.businessSchema;
     if (tool.system) return schemaType(schema, '$', 'JsonValue');
-    if (tool.multiplicity === 'single') return schemaType(schema, '$', 'JsonValue', 'root');
-    return schemaType({ ...schema, properties: { ...schema.properties as JsonObject, view_id: { type: 'string' } },
-        required: [...(Array.isArray(schema.required) ? schema.required : []), 'view_id'] }, '$', 'JsonValue', 'root');
+    const business = schemaType(schema, '$', 'JsonValue', 'root');
+    if (tool.multiplicity === 'single') return '{ readonly args: ' + business + ' }';
+    return '{ readonly view_id: string; readonly args: ' + business + ' }';
 }
 
 type Branch = { children: Map<string, Branch>; schema?: unknown; leaf?: true };

@@ -23,7 +23,7 @@ export async function executionHostFixture() {
             entryPoints: {
                 'engine/app/manager': join(runtime, 'src/engine/app/manager.ts'),
                 'engine/app/worker-host': join(runtime, 'src/engine/app/worker-host.ts'),
-                'adapters/node-worker-transport': join(runtime, 'src/adapters/node-worker-transport.ts'),
+                'transport/node-worker-transport': join(runtime, 'src/transport/node-worker-transport.ts'),
                 'worker-runtime/index': join(runtime, 'src/worker-runtime/index.ts'),
             },
             outdir: directory, bundle: true, platform: 'node', format: 'esm', packages: 'external',
@@ -32,7 +32,7 @@ export async function executionHostFixture() {
         await writeFile(modulePath, `
             export { AppManager } from './engine/app/manager.js';
             export { AppWorkerHost } from './engine/app/worker-host.js';
-            export { nodeWorkerBackend } from './adapters/node-worker-transport.js';
+            export { nodeWorkerBackend } from './transport/node-worker-transport.js';
             export { createTurnCoordinator } from '@aotui/core/host';
         `);
         const api: {

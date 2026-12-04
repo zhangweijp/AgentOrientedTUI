@@ -29,7 +29,7 @@ const factory = createApp({ app_name: appName, initialize(app) {
     assert.equal(app.publish(() => []).ok, true);
 } });
 let hello;
-factory.connect(packet => { hello = packet; })({ type: 'hello', protocol: 'aotui-app', major: 5 });
+factory.connect(packet => { hello = packet; })({ type: 'hello', protocol: 'aotui-app', major: 7 });
 const receive = factory.connect(packet => deliver?.(packet));
 receive({ type: 'hello', protocol: hello.protocol, major: hello.major });
 async function request(type, fields) {

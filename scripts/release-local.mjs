@@ -192,9 +192,10 @@ function build(name) {
             }
             if (pkg === 'runtime') {
                 assert.deepEqual(metadata.bin, { 'aotui-stdio': 'dist/stdio.js' });
+                assert.deepEqual(metadata.exports['./stdio'], { types: './dist/stdio-api.d.ts', import: './dist/stdio-api.js' });
                 const files = read(path.join(out, payload.file));
-                for (const file of ['dist/stdio.js', 'dist/examples/files/app.mjs', 'examples/files/aoapp.json',
-                    'examples/python-host.py', 'examples/stdio-v7-vectors.json', 'examples/app-protocol-v6-vectors.json'])
+                for (const file of ['dist/stdio.js', 'dist/stdio-api.js', 'dist/stdio-api.d.ts', 'dist/examples/files/app.mjs', 'examples/files/aoapp.json',
+                    'examples/python-host.py', 'examples/stdio-v8-vectors.json', 'examples/app-protocol-v7-vectors.json'])
                     assert.ok(Object.hasOwn(files, file), 'Missing Runtime package file ' + file);
                 assert.ok(!Object.keys(files).some(file => /^dist\/cli(?:\/|[.-])/.test(file)));
             }

@@ -62,11 +62,11 @@ export function modelCall(id, name, input) {
 }
 
 export function consoleBindings(body) {
-    const text = (body.messages ?? body.input).filter(message => message.role === 'user').flatMap(({ content }) =>
-        typeof content === 'string' ? [content] : (content ?? []).map(part => part.text))
-        .find(part => part?.startsWith('## Console bindings for this request'));
-    assert.ok(text, 'The request must include the current Console bindings');
-    return text;
+    const parts = (body.messages ?? body.input).filter(message => message.role === 'user').flatMap(({ content }) =>
+        typeof content === 'string' ? [content] : (content ?? []).map(part => part.text));
+    const block = parts.map(part => part?.match(/<console_bindings>\n([\s\S]*?)\n<\/console_bindings>/)?.[1]).find(Boolean);
+    assert.ok(block, 'The request must include the current Console bindings');
+    return block.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
 }
 
 // Same deterministic HTTP Provider for both consumers. Hosts assemble and route their respective requests.

@@ -37,7 +37,7 @@ it('drives the packaged Files App through an independent Host and the actual Pro
     expect(Object.keys(localCases)).toHaveLength(24);
     const proof = await readJson(join(evidence, 'independent-host/evidence.json'));
     expect(proof).toMatchObject({ disk: { A: 'Original A', B: 'Original A' }, writes: [{ name: 'B.txt' }],
-        finalSchema: { required: ['view_id', 'text'] } });
+        finalSchema: { required: ['view_id', 'args'], properties: { args: { required: ['text'] } } } });
     expect(proof.requests.map(({ label }: { label: string }) => label)).toEqual(['open both', 'copy A to B', 'finish']);
     for (const provider of ['openai', 'anthropic', 'deepseek']) {
         for (const prefix of ['group-A-', 'group-C-dispatch-', 'group-C-console-']) {

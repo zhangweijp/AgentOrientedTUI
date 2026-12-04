@@ -22,7 +22,7 @@ class ProtocolError(RuntimeError):
 
 
 class RuntimeClient:
-    def __init__(self, executable, *, protocol="aotui-stdio", major_version=7, required=(), optional=(), default_timeout=None):
+    def __init__(self, executable, *, protocol="aotui-stdio", major_version=8, required=(), optional=(), default_timeout=None):
         required = tuple(required)
         self.process = subprocess.Popen([executable], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         text=True, encoding="utf-8")
@@ -238,7 +238,7 @@ def present_app(client, turn, snapshot, folded, budget_hints=()):
         elif not view.get("static") and view["id"] in budget_hints:
             views.append({"viewInstanceId": key[1], "kind": "hint"})
     app = next(entry for entry in client.call("listApps") if entry.get("instanceId") == snapshot["instanceId"])
-    catalog = {"installationId": app["installationId"]}
+    catalog = {key: app[key] for key in ("installationId", "registrationId")}
     if None in folded:
         catalog.update(collapsed=True, note=folded[None])
     return client.call("presentTurn", turnId=turn, capabilities=CAPABILITIES, catalog=[catalog], apps=[{
@@ -393,8 +393,8 @@ def main():
         try:
             first = prepare_turn(client, app)
             assert all(tool["name"] != edit for tool in first[3])
-            completed(invoke(client, first, open_file, "open-a", name="a.txt"))
-            completed(invoke(client, first, open_file, "open-b", name="b.txt"))
+            completed(invoke(client, first, open_file, "open-a", args={"name": "a.txt"}))
+            completed(invoke(client, first, open_file, "open-b", args={"name": "b.txt"}))
             prepared = prepare_turn(client, app)
             assert sum(tool["name"] == edit for tool in prepared[3]) == 1
             target = next(view for view in prepared[1]["views"] if view["name"] == "b.txt")
@@ -405,7 +405,7 @@ def main():
             batch = client.call("readPublicRefs", turnId=prepared[0], addresses=[address])
             assert batch["status"] == "ready" and [item["value"] for item in batch["refs"]] == ["Bravo"]
             receipt_id = invocation_id(client.desktop_id, prepared[0], "edit-b")
-            receipt = completed(invoke(client, prepared, edit, "edit-b", view_id=target["id"], expected="$ref." + address, text="Bravo updated"))
+            receipt = completed(invoke(client, prepared, edit, "edit-b", view_id=target["id"], args={"expected": "$ref." + address, "text": "Bravo updated"}))
             shown = prepare_turn(client, app)
             assert client.call("readReceipt", app=app["app"], invocationId=receipt_id) == receipt
             disk = {name: (folder / name).read_text(encoding="utf-8") for name in ("a.txt", "b.txt")}

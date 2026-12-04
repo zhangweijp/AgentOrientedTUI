@@ -75,7 +75,7 @@ try {
     const terminal = desktop.listApps().find(app => app.installationId === installation);
     if (terminal?.status !== 'running') throw new Error('The installed Terminal App did not start.');
     provider.replyNext({ label: 'start', calls: [modelCall('start-task', 'terminal-TerminalConsole-new_terminal_and_send_command',
-        { command: `${JSON.stringify(process.execPath)} ${JSON.stringify(command)}` })],
+        { args: { command: `${JSON.stringify(process.execPath)} ${JSON.stringify(command)}` } })],
         beforeReply: () => provider.replyNext({ label: 'waiting-for-attention', text: waiting }) });
     await host.sendUserMessage(userTask, id);
     const followUp = await watchUntil(() => provider.requests.find(request => request.label === 'waiting-for-attention'));
@@ -107,18 +107,21 @@ try {
     const receipt = messages.findIndex(message => message.role === 'tool' && message.tool_call_id === 'start-task');
     const previousReply = messages.findIndex(message => message.role === 'assistant' && message.content === waiting);
     const notice = messages.findIndex(isAttention);
-    const terminalPage = messages.findIndex(({ content }) => content?.startsWith('<view ') && content.includes(lastLineMarker));
-    const page = messages[terminalPage]?.content;
-    facts.order = { original, start, receipt, previousReply, terminalPage, notice };
+    const projection = messages[notice]?.content ?? '';
+    const viewBlocks = [...projection.matchAll(/<view\b[^>]*>[\s\S]*?<\/view>/g)].map(match => match[0]);
+    const page = viewBlocks.find(block => block.includes(lastLineMarker));
+    facts.order = { original, start, receipt, previousReply, notice };
     facts.final = page;
     assert.ok(original >= 0 && original < start && start < receipt && receipt < previousReply);
     assert.ok(page?.includes('Task log 1000 ' + lastLineMarker));
     assert.match(page, /Exit Code:[*\s]*1\b/);
-    assert.deepEqual(messages.filter(message => message.content?.includes(lastLineMarker)), [messages[terminalPage]]);
-    assert.equal(messages.filter(isAttention).length, 1, 'The attention request carries one explicit Host notice.');
-    assert.ok(previousReply < notice && terminalPage < notice);
+    assert.deepEqual(messages.filter(message => message.content?.includes(lastLineMarker)), [messages[notice]]);
+    assert.equal(messages.filter(isAttention).length, 1, 'The attention request carries one explicit Host notice inside Projection.');
+    assert.ok(previousReply < notice);
     assert.equal(notice, messages.length - 1);
-    assert.match(messages[notice]?.content ?? '', /^<aotui_attention app_id="terminal" source="host">[\s\S]+Read its latest View messages\./);
+    assert.ok(projection.startsWith('<aotui_projection>\n') && projection.endsWith('\n</aotui_projection>'));
+    assert.match(projection, /<aotui_attention app_id="terminal" source="host">\nThis App requests your attention now\. Read its latest View\.\n<\/aotui_attention>/);
+    assert.ok(projection.indexOf('<aotui_attention ') < projection.indexOf(page!));
     if (mode === 'preview') assert.match(await previewTerminal(), /Exit Code:[*\s]*1\b/);
     await watchUntil(() => session.agentDriver.getState() === 'idle');
     await delay(450);

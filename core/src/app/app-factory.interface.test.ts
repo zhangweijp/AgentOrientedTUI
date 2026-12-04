@@ -3,7 +3,7 @@ import { APP_PROTOCOL, APP_PROTOCOL_MAJOR, readAppFactory, type TUIAppFactory } 
 
 it('accepts a Node App export before entering the App connection', () => {
     const factory: TUIAppFactory = { app_name: 'test', connect: vi.fn(() => () => {}) };
-    expect([APP_PROTOCOL, APP_PROTOCOL_MAJOR]).toEqual(['aotui-app', 6]);
+    expect([APP_PROTOCOL, APP_PROTOCOL_MAJOR]).toEqual(['aotui-app', 7]);
     expect(readAppFactory(factory)).toBe(factory);
     expect(factory.connect).not.toHaveBeenCalled();
     const read = vi.fn(() => 'test');

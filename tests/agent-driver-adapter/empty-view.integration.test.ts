@@ -57,10 +57,15 @@ async function preview(app: RunningApp) {
     return result;
 }
 
+function viewBlocks(context: Awaited<ReturnType<SemanticAOTUIDrivenSource['getContext']>>): string[] {
+    return context.messages.flatMap(item =>
+        typeof item.content === 'string' ? [...item.content.matchAll(/<view\b[^>]*>[\s\S]*?<\/view>/g)].map(match => match[0]) : []);
+}
+
 function viewMessage(context: Awaited<ReturnType<SemanticAOTUIDrivenSource['getContext']>>, id: string): string {
-    const message = context.messages.find(item => String(item.content).startsWith(`<view view_id="${id}"`));
+    const message = viewBlocks(context).find(block => block.startsWith(`<view view_id="${id}"`));
     if (!message) throw new Error(`Missing View message ${id}`);
-    return String(message.content);
+    return message;
 }
 
 function viewBodyFromMessage(markup: string): string {
@@ -99,7 +104,7 @@ describe('empty View projection in a real Worker and Semantic Source', () => {
             expect(Object.keys(current.tools)).toEqual(expect.arrayContaining([
                 'empty_app-EmptyType-ping', 'empty_app-EmptyType-set_body',
             ]));
-            expect(current.messages.filter(message => String(message.content).startsWith('<view '))).toHaveLength(4);
+            expect(viewBlocks(current)).toHaveLength(4);
             expect(viewMessage(current, 'healthy_view')).toContain('HEALTHY_SIBLING_BODY');
             const initialViews = (await preview(app)).views;
             expect(initialViews.find(view => view.id === 'healthy_view')?.body).toContain('HEALTHY_SIBLING_BODY');
@@ -110,12 +115,12 @@ describe('empty View projection in a real Worker and Semantic Source', () => {
             }
             const initialPage = initialViews.find(view => view.name === 'no_children')!;
 
-            await result('empty_app-EmptyType-ping', { view_id: initialPage.id }, 'empty-ping');
+            await result('empty_app-EmptyType-ping', { view_id: initialPage.id, args: {} }, 'empty-ping');
             for (const [index, body] of ['EMPTY_VIEW_BODY_ONE', '', 'EMPTY_VIEW_BODY_TWO'].entries()) {
                 current = await observe();
                 expect(current.tools['empty_app-EmptyType-ping']).toBeDefined();
                 expect(current.tools['empty_app-EmptyType-set_body']).toBeDefined();
-                await result('empty_app-EmptyType-set_body', { view_id: initialPage.id, body }, `set-body-${index}`);
+                await result('empty_app-EmptyType-set_body', { view_id: initialPage.id, args: { body } }, `set-body-${index}`);
                 current = await observe();
                 const snapshot = await preview(app);
                 expect(snapshot.views.find(view => view.id === initialPage.id)).toMatchObject({

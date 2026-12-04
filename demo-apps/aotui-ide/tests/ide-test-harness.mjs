@@ -35,7 +35,7 @@ async function setup() {
     const runtime = pathToFileURL(path.join(modules, '@aotui/runtime/package.json'));
     const { exports } = JSON.parse(await fs.readFile(runtime, 'utf8'));
     ({ createRuntime } = await import(new URL(exports['.'].import, runtime).href));
-    ({ nodeWorkerBackend } = await import(new URL('./dist/adapters/node-worker-transport.js', runtime).href));
+    ({ nodeWorkerBackend } = await import(new URL('./dist/transport/node-worker-transport.js', runtime).href));
     const idePackage = path.join(modules, '@agentina/aotui-ide');
     const ideManifest = JSON.parse(await fs.readFile(path.join(idePackage, 'package.json'), 'utf8'));
     const packageMain = ideManifest.main;
@@ -153,7 +153,7 @@ async function invoke(x, name, args, { view = 'workspace', status = 'succeeded',
         const before = x.updates, started = performance.now();
         const identity = { appId: observation.appId, invocationId: 'ide-' + ++sequence };
         const reply = await turn.invoke(name === 'closeView' ? { ...identity, kind: 'closeView', viewId: view } :
-            { ...identity, kind: 'tool', toolId: tool.id, ...(tool.multiplicity === 'multiple' ? { viewId: view } : {}), args });
+            { ...identity, kind: 'tool', toolId: tool.id, viewId: view, args });
         const outcome = reply.status === 'completed' ? reply.result.success ? 'succeeded' : 'failed' : reply.status;
         facts.calls.push({ name, view, status: outcome, elapsedMs: performance.now() - started, reply });
         assert.equal(outcome, status, name + ': ' + JSON.stringify(reply));

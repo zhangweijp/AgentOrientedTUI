@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { checkJsonLimits, checkWireJson, sanitizeDiagnosticText, type AppID, type AppLaunchConfig, type CancellationSignal, type DesktopID, type Issue, type JsonObject, type PreviewResult } from '@aotui/core';
 import type { AppInteractionPolicy, ExecutionFact, InstanceInteraction, InvocationContext, ExecutionResolver, SnapshotHold } from '@aotui/core/host';
-import { startExecutionBackend, type ExecutionConnection, type TransportEvent } from '../../adapters/execution-transport.js';
-import { executionStartupError } from '../../adapters/initialization-error.js';
-import { localCommandBackend } from '../../adapters/local-command-backend.js';
-import { nodeWorkerBackend } from '../../adapters/node-worker-transport.js';
-import { SemanticSnapshotReceiver } from '../../adapters/snapshot/receiver.js';
-import { captureExecutionIssue, captureExecutionUpdate, EXECUTION_MESSAGE_LIMITS, readExecutionReply, WORKER_MESSAGE_LIMITS } from '../../adapters/worker-message-capture.js';
+import { startExecutionBackend, type ExecutionConnection, type TransportEvent } from '../../transport/execution-transport.js';
+import { executionStartupError } from '../../transport/initialization-error.js';
+import { localCommandBackend } from '../../transport/local-command-backend.js';
+import { nodeWorkerBackend } from '../../transport/node-worker-transport.js';
+import { SemanticSnapshotReceiver } from '../../transport/snapshot/receiver.js';
+import { captureExecutionIssue, captureExecutionUpdate, EXECUTION_MESSAGE_LIMITS, readExecutionReply, WORKER_MESSAGE_LIMITS } from '../../transport/worker-message-capture.js';
 import { WORKER_DEFAULTS, type WorkerConfig } from '../../spi/config/index.js';
 import type { UpdateSignal } from '../../spi/core/signals.js';
 import type { AppCleanup, CloseFailure, CloseHandle, CloseReport, UnresolvedInvocation } from '../../spi/runtime/close.interface.js';
@@ -262,7 +262,7 @@ export class AppWorkerHost {
                 const reply = readExecutionReply(event);
                 if (reply?.appId !== this.identity.appId || reply.instanceId !== this.identity.instanceId) return;
                 if (reply.kind === 'reply') this.reply(reply);
-                else this.complete(reply.id, { ok: false, issue: protocolInvalid });
+                else if (!this.failBusinessProtocol(reply.id)) this.complete(reply.id, { ok: false, issue: protocolInvalid });
                 break;
             }
             case 'update': {
@@ -277,15 +277,24 @@ export class AppWorkerHost {
                 break;
             }
             case 'waitFailed': {
-                if (event.kind !== 'waitFailed' || this.closedChannel) return;
-                if (!('error' in event)) {
-                    if (event.appId === this.identity.appId && event.instanceId === this.identity.instanceId)
-                        this.complete(event.id, { ok: false, issue: protocolInvalid });
+                if (this.closedChannel) return;
+                const own = (key: string) => {
+                    const desc = Object.getOwnPropertyDescriptor(event, key);
+                    return desc && 'value' in desc ? desc.value : undefined;
+                };
+                const id = own('id');
+                if (typeof id !== 'string' || id.length === 0 || id.length > 256) return;
+                const errorDesc = Object.getOwnPropertyDescriptor(event, 'error');
+                if (!errorDesc) {
+                    if (own('appId') === this.identity.appId && own('instanceId') === this.identity.instanceId) {
+                        if (!this.failBusinessProtocol(id)) this.complete(id, { ok: false, issue: protocolInvalid });
+                    }
                     return;
                 }
-                if (this.pending.get(event.id)?.kind !== 'initialize') return;
-                this.complete(event.id, { ok: false, error: event.error,
-                    issue: failure(event.error, { code: 'APP_REQUEST_SEND_FAILED', message: 'Could not initialize the App.' }) });
+                if (!('value' in errorDesc) || this.pending.get(id)?.kind !== 'initialize') return;
+                const error = errorDesc.value instanceof Error ? errorDesc.value : undefined;
+                this.complete(id, { ok: false, ...(error ? { error } : {}),
+                    issue: failure(errorDesc.value, { code: 'APP_REQUEST_SEND_FAILED', message: 'Could not initialize the App.' }) });
                 break;
             }
             case 'channelEnded':
@@ -302,10 +311,20 @@ export class AppWorkerHost {
         }
     }
 
+    private failBusinessProtocol(id: string): boolean {
+        if (this.business?.id !== id) return false;
+        this.record(protocolInvalid);
+        this.control.reportUnknown();
+        if (this.inClose?.invocationId === this.business.invocationId && this.inClose.status === 'pending')
+            this.inClose = { ...this.inClose, status: 'unknown' };
+        return true;
+    }
+
     private reply(reply: ExecutionReply) {
         const { id, status } = reply;
         if (this.business?.id === id) {
             if (status === 'tool') this.finishBusiness(reply.terminal);
+            else this.failBusinessProtocol(id);
             return;
         }
         const pending = this.pending.get(id);

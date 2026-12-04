@@ -3,7 +3,7 @@ import { defineViewType, type ToolResult } from '@aotui/sdk';
 export const RootType = defineViewType({ name: 'Root', id: 'root_1', staticText: [
     '# File Demo Application Instruction',
     'This in-memory demo opens a.txt and b.txt. Closing discards edits; reopening restores the initial demo text.',
-    'Pass the Workspace XML view_id to open_file or close_file with a filePath. To edit a file, pass its FileDetail XML id to edit_file and read the updated page.',
+    'Pass the Workspace XML view_id to open_file or close_file with a filePath. To edit a file, pass its FileDetail XML view_id to edit_file and read the updated page.',
 ].join('\n\n') });
 
 export function defineFileViewTypes(services: {

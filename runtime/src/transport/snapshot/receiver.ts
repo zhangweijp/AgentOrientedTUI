@@ -1,5 +1,4 @@
-import { checkJsonLimits, checkWireJson, SnapshotDataError, type AppID, type Issue, type JsonObject, type JsonValue, type ToolDescriptor, type ViewSnapshot } from '@aotui/core';
-import { performance } from 'node:perf_hooks';
+import { checkJsonLimits, checkWireJson, isSnapshotDataError, SnapshotDataError, type AppID, type Issue, type JsonObject, type JsonValue, type ToolDescriptor, type ViewSnapshot } from '@aotui/core';
 import { captureSnapshotDraftEnvelope, captureViewTypes, createHostedAppInteraction, createSnapshotCore, SNAPSHOT_SCHEMA_VERSION,
     type AppInteractionPolicy, type CommitResult, type SnapshotDraftEnvelope } from '@aotui/core/host';
 import { exact, invocationObject, isSourceEpoch, text, EXECUTION_MESSAGE_LIMITS, WORKER_MESSAGE_LIMITS } from '../worker-message-capture.js';
@@ -7,7 +6,6 @@ import type { ExecutionViewType } from '../../spi/runtime/execution-backend.js';
 
 type HostOptions = Parameters<typeof createHostedAppInteraction>[1];
 type SampleProjection = NonNullable<HostOptions['sampleProjection']>;
-const monotonicNow = () => Math.floor(performance.timeOrigin + performance.now());
 
 function invalid(path: string, message: string): never {
     throw new SnapshotDataError('SNAPSHOT_INVALID', path, message);
@@ -88,7 +86,7 @@ function frameData(raw: unknown, types: ReadonlyMap<string, ExecutionViewType>, 
             try {
                 checkWireJson(route, { ...EXECUTION_MESSAGE_LIMITS, maxCanonicalBytes: Math.floor(remaining / 2) });
             } catch (error) {
-                if (error instanceof SnapshotDataError) toolCapacity(toolPath);
+                if (isSnapshotDataError(error)) toolCapacity(toolPath);
                 throw error;
             }
             const id = JSON.stringify(route);
@@ -126,7 +124,7 @@ export class SemanticSnapshotReceiver {
     private types?: ReadonlyMap<string, ExecutionViewType>;
     private attached = false;
 
-    constructor(private readonly appId: AppID, private readonly instanceId: string, private readonly now = monotonicNow) {
+    constructor(private readonly appId: AppID, private readonly instanceId: string, private readonly now?: () => number) {
         this.core = createSnapshotCore({ appId, instanceId });
     }
 
@@ -134,7 +132,8 @@ export class SemanticSnapshotReceiver {
         checkDispatch: NonNullable<HostOptions['checkDispatch']>) {
         if (this.attached) throw new Error('The App already owns an interaction source.');
         const hosted = createHostedAppInteraction(this.core.store, {
-            appId: this.appId, instanceId: this.instanceId, now: this.now, policy, sampleProjection, checkDispatch, canExposeTools: () => canExposeTools,
+            appId: this.appId, instanceId: this.instanceId, ...(this.now === undefined ? {} : { now: this.now }),
+            policy, sampleProjection, checkDispatch, canExposeTools: () => canExposeTools,
         });
         this.attached = true;
         return hosted;
@@ -168,9 +167,9 @@ export class SemanticSnapshotReceiver {
             if (result.status !== 'rejected') this.types = types;
             return result;
         } catch (error) {
-            const contextIndex = error instanceof SnapshotDataError
+            const contextIndex = isSnapshotDataError(error)
                 ? /^\$\["views"\]\[(\d+)\]\["context"\](?:\[|$)/.exec(error.path)?.[1] : undefined;
-            const issue: Issue = error instanceof SnapshotDataError
+            const issue: Issue = isSnapshotDataError(error)
                 ? { code: error.code, path: contextIndex === undefined ? error.path : '$.frame.views[' + contextIndex + '].context',
                     message: error.message }
                 : { code: 'SNAPSHOT_INVALID', message: 'Invalid App execution frame' };

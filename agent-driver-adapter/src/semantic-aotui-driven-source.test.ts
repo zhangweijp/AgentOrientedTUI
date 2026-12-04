@@ -14,9 +14,25 @@ import { createProviderToolSchemaPolicy, type MeasureModelRequest } from '@aotui
 // The Adapter unit fixture injects Desktop outcomes, including intentionally
 // malformed metadata. The Worker E2E uses the real Core Turn and Presenter.
 
+const projectionMessage = (context: { messages: readonly { role: string; region?: string; content: unknown; timestamp: number }[] }) => {
+    const found = context.messages.filter(message => message.region === 'projection');
+    expect(found.length).toBeLessThanOrEqual(1);
+    return found[0];
+};
+const projectionText = (context: { messages: readonly { role: string; region?: string; content: unknown; timestamp: number }[] }) =>
+    String(projectionMessage(context)?.content ?? '');
+const extractBlocks = (text: string, tag: string) =>
+    [...text.matchAll(new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}>`, 'g'))].map(match => match[0]);
+const projectionViews = (context: { messages: readonly { role: string; region?: string; content: unknown; timestamp: number }[] }) =>
+    extractBlocks(projectionText(context), 'view');
+const desktopBlock = (context: { messages: readonly { role: string; region?: string; content: unknown; timestamp: number }[] }) =>
+    extractBlocks(projectionText(context), 'desktop')[0];
+const consoleBindingsBlock = (context: { messages: readonly { role: string; region?: string; content: unknown; timestamp: number }[] }) =>
+    extractBlocks(projectionText(context), 'console_bindings')[0];
+
 const app = (id: string, status: AppDiscoveryInfo['status'] = 'running', instanceId = id + '-instance'): AppDiscoveryInfo =>
-    status === 'registered' ? { installationId: id, name: id, status } :
-        { installationId: id, name: id, status, appId: id as AppID, instanceId };
+    status === 'registered' ? { installationId: id, registrationId: id + '-registration', name: id, status } :
+        { installationId: id, registrationId: id + '-registration', name: id, status, appId: id as AppID, instanceId };
 
 type FixtureSnapshot = AppObservation & Readonly<{ id: string }>;
 function snapshot(appId: string, revision = 1, name = 'multi_open_file'): FixtureSnapshot {
@@ -181,7 +197,7 @@ async function executeMappedResult(result: InvokeResult) {
     const h = harness(), context = await consume(h.source), name = findTool(context, 'one-');
     h.clients[0]!.client.invoke.mockResolvedValueOnce(result);
     try {
-        const mapped = await context.executeTool!(name, {}, 'call');
+        const mapped = await context.executeTool!(name, { args: {} }, 'call');
         expect(mapped).toBeDefined();
         return mapped!;
     } finally {
@@ -198,16 +214,16 @@ describe('SemanticAOTUIDrivenSource', () => {
         const preview = await h.source.getContext();
         expect(JSON.stringify(first.messages)).toContain('current one revision 1');
         expect(JSON.stringify(preview.messages)).toContain('current one revision 2');
-        expect((await preview.executeTool!(name, {}, 'preview'))?.error?.code).toBe('SEMANTIC_CONTEXT_NOT_ADOPTED');
+        expect((await preview.executeTool!(name, { args: {} }, 'preview'))?.error?.code).toBe('SEMANTIC_CONTEXT_NOT_ADOPTED');
         expect((await preview.executeTool!('system-close_app', { app_id: 'one' }, 'preview-close'))?.error?.code).toBe('SEMANTIC_CONTEXT_NOT_ADOPTED');
         expect(h.desktop.beginAppClose).not.toHaveBeenCalled();
-        await first.executeTool!(name, {}, 'before');
+        await first.executeTool!(name, { args: {} }, 'before');
         expect(h.clients[0].client.invoke).toHaveBeenCalledTimes(1);
         await preview.adopt!(); await preview.adopt!();
         expect(h.adopt).toHaveBeenCalledTimes(2);
-        expect((await first.executeTool!(name, {}, 'old'))?.error?.code).toBe('SEMANTIC_CONTEXT_RELEASED');
+        expect((await first.executeTool!(name, { args: {} }, 'old'))?.error?.code).toBe('SEMANTIC_CONTEXT_RELEASED');
         expect((await first.executeTool!('system-close_app', { app_id: 'one' }, 'old-close'))?.error?.code).toBe('SEMANTIC_CONTEXT_RELEASED');
-        await preview.executeTool!(name, {}, 'after');
+        await preview.executeTool!(name, { args: {} }, 'after');
         const selections = h.adopt.mock.calls.map(([selection]) => selection);
         expect(selections.map(({ apps }) => apps[0])).toMatchObject([
             { appId: 'one', instanceId: 'one-instance' }, { appId: 'one', instanceId: 'one-instance' },
@@ -223,8 +239,8 @@ describe('SemanticAOTUIDrivenSource', () => {
         h.adopt.mockReturnValueOnce({ status: 'rejected', issue: { code: 'OBSERVATION_UNAVAILABLE', message: 'gone' } } as never);
         expect(() => next.adopt!()).toThrow(expect.objectContaining({ code: 'SEMANTIC_ADOPTION_FAILED' }));
 
-        expect((await first.executeTool!(name, {}, 'still-current'))?.outcomeStatus).toBe('succeeded');
-        expect((await next.executeTool!(name, {}, 'failed'))?.error?.code).toBe('SEMANTIC_CONTEXT_RELEASED');
+        expect((await first.executeTool!(name, { args: {} }, 'still-current'))?.outcomeStatus).toBe('succeeded');
+        expect((await next.executeTool!(name, { args: {} }, 'failed'))?.error?.code).toBe('SEMANTIC_CONTEXT_RELEASED');
         await first.release!(); h.source.dispose();
     });
 
@@ -236,7 +252,7 @@ describe('SemanticAOTUIDrivenSource', () => {
         h.adopt.mockImplementationOnce(selection => ({ ...adopt(selection), cleanupIssues: [cleanup] }));
         const context = await consume(h.source);
         expect(onCleanupIssues).toHaveBeenCalledExactlyOnceWith([cleanup]);
-        expect(await context.executeTool!('one-AnyView-multi_open_file', {}, 'after-cleanup')).toMatchObject({ outcomeStatus: 'succeeded' });
+        expect(await context.executeTool!('one-AnyView-multi_open_file', { args: {} }, 'after-cleanup')).toMatchObject({ outcomeStatus: 'succeeded' });
         await context.release!();
         await h.source.dispose();
     });
@@ -292,7 +308,7 @@ describe('SemanticAOTUIDrivenSource', () => {
         expect(() => next.adopt!()).toThrow(expect.objectContaining({ code: 'SEMANTIC_ADOPTION_FAILED',
             cause: { code: 'OBSERVATION_UNAVAILABLE', message: 'gone' } }));
         expect(h.adopt.mock.calls[1]?.[0].apps).toHaveLength(2);
-        expect((await first.executeTool!('one-AnyView-multi_open_file', {}, 'old'))?.outcomeStatus).toBe('succeeded');
+        expect((await first.executeTool!('one-AnyView-multi_open_file', { args: {} }, 'old'))?.outcomeStatus).toBe('succeeded');
         for (const item of h.clients) expect(item.client.release).toHaveBeenCalled();
         await next.release!(); await h.source.dispose();
     });
@@ -302,15 +318,15 @@ describe('SemanticAOTUIDrivenSource', () => {
         const one = findTool(context, 'one-'), two = findTool(context, 'two-');
         expect(one).not.toBe(two);
         expect(context.tools.aotui_read_receipt).toBeUndefined();
-        expect(context.messages.filter(message => String(message.content).startsWith('<view '))).toHaveLength(2);
+        expect(projectionViews(context)).toHaveLength(2);
         expect(context.messages.some(message => String(message.content).includes('installation_id: pending'))).toBe(true);
         for (const entry of h.clients) expect(entry.client.observe).toHaveBeenCalledWith();
-        await context.executeTool!(one, {}, 'one-call');
-        await context.executeTool!(two, {}, 'two-call');
+        await context.executeTool!(one, { args: {} }, 'one-call');
+        await context.executeTool!(two, { args: {} }, 'two-call');
         expect(h.clients[0].client.invoke).toHaveBeenCalledWith(expect.objectContaining({ appId: 'one', toolId: 'tool' }), { signal: undefined });
         expect(h.clients[1].client.invoke).toHaveBeenCalledWith(expect.objectContaining({ appId: 'two', toolId: 'tool' }), { signal: undefined });
         expect((await context.executeTool!('system-open_app', { installation_id: 'pending' }, 'open'))?.outcomeStatus).toBe('succeeded');
-        expect(h.desktop.openApp).toHaveBeenCalledWith('pending');
+        expect(h.desktop.openApp).toHaveBeenCalledWith('pending', { registrationId: 'pending-registration' });
         await context.release!();
         const next = await h.source.getContext();
         expect(Object.keys(next.tools).some(name => name.includes('pending-'))).toBe(true);
@@ -416,12 +432,15 @@ describe('SemanticAOTUIDrivenSource', () => {
             expect(h.adopt.mock.calls[0]?.[0].apps[0]).toMatchObject({
                 views: [{viewId: 'workspace', toolIds: ['tool']}], refs: [{ viewId: 'workspace', refId: 'selected' }], closeViewIds: ['workspace'],
             });
+            expect(initial.tools['system-inspect_ref']).toBeDefined();
+            expect(consoleBindingsBlock(initial)).toContain('selected');
             expect(await initial.executeTool!('system-collapse_view', { ...target, note: 'Keep selection' }, 'fold')).toMatchObject({ outcomeStatus: 'succeeded' });
-            expect(await initial.executeTool!(edit, {}, 'after-fold')).toMatchObject({ outcomeStatus: 'succeeded' });
+            expect(await initial.executeTool!(edit, { args: {} }, 'after-fold')).toMatchObject({ outcomeStatus: 'succeeded' });
             const folded = await consume(h.source);
             expect(folded.tools[edit]).toBeUndefined();
+            expect(folded.tools['system-inspect_ref']).toBeUndefined();
             expect(JSON.stringify(folded.messages)).toContain('Keep selection');
-            expect(JSON.stringify(folded.messages)).not.toContain('$ref.one.workspace.selected');
+            expect(consoleBindingsBlock(folded)).not.toContain('selected');
             expect(h.adopt.mock.calls.at(-1)?.[0].apps[0]).toMatchObject({
                 views: [], refs: [], closeViewIds: ['workspace'],
             });
@@ -573,13 +592,13 @@ describe('SemanticAOTUIDrivenSource', () => {
         const first = await consume(h.source), tool = findTool(first, '-multi_open_file');
         h.snapshots.set('one', snapshot('one', 2));
         const second = await h.source.getContext();
-        await first.executeTool!(tool, {}, 'old');
+        await first.executeTool!(tool, { args: {} }, 'old');
         await second.adopt!();
-        await second.executeTool!(tool, {}, 'new');
+        await second.executeTool!(tool, { args: {} }, 'new');
         expect(h.clients[0].client.invoke.mock.calls.map(([request]) => request.kind === 'tool' && request.toolId)).toEqual(['tool', 'tool']);
         await first.release!();
 
-        expect((await first.executeTool!(tool, {}, 'late'))?.error?.code).toBe('SEMANTIC_CONTEXT_RELEASED');
+        expect((await first.executeTool!(tool, { args: {} }, 'late'))?.error?.code).toBe('SEMANTIC_CONTEXT_RELEASED');
         expect(h.clients[0].client.invoke).toHaveBeenCalledTimes(2);
         await second.release!();
 
@@ -590,7 +609,7 @@ describe('SemanticAOTUIDrivenSource', () => {
         const h = harness(), empty = snapshot('one');
         h.snapshots.set('one', { ...empty, views: [], refs: [], tools: [] });
         const context = await consume(h.source);
-        expect(context.messages.some(message => String(message.content).startsWith('<view '))).toBe(false);
+        expect(projectionViews(context)).toHaveLength(0);
         expect(Object.keys(context.tools).some(name => name.includes('-multi_open_file'))).toBe(false);
         expect(context.tools['system-close_app']).toBeDefined();
         await context.release!(); h.source.dispose();
@@ -614,7 +633,7 @@ describe('SemanticAOTUIDrivenSource', () => {
         const h = harness();
         for (let round = 0; round < 300; round++) {
             const context = await consume(h.source);
-            const result = await context.executeTool!(findTool(context, '-multi_open_file'), {}, `call-${round}`);
+            const result = await context.executeTool!(findTool(context, '-multi_open_file'), { args: {} }, `call-${round}`);
             expect(result?.outcomeStatus).toBe('succeeded');
             await context.release!();
         }
@@ -670,7 +689,7 @@ describe('SemanticAOTUIDrivenSource', () => {
     it('does not retarget or retry a call whose result is unknown', async () => {
         const h = harness(), context = await consume(h.source);
         h.clients[0].client.invoke.mockRejectedValueOnce(new Error('reply lost'));
-        const result = await context.executeTool!(findTool(context, '-multi_open_file'), {}, 'uncertain');
+        const result = await context.executeTool!(findTool(context, '-multi_open_file'), { args: {} }, 'uncertain');
         expect(result?.outcomeStatus).toBe('unknown');
         expect(h.clients[0].client.invoke).toHaveBeenCalledOnce();
         await context.release!(); h.source.dispose();
@@ -684,9 +703,9 @@ describe('SemanticAOTUIDrivenSource', () => {
         expect(context.toolsSettlingOnAbort?.has('run_code')).toBe(true);
         h.clients[0].client.invoke.mockImplementationOnce(async ({ appId, invocationId }) =>
             ({ status: 'pending', admitted: true, appId, instanceId: 'one-instance', invocationId }));
-        const result = await context.executeTool!(name, {}, 'original-native', undefined, signal);
+        const result = await context.executeTool!(name, { args: {} }, 'original-native', undefined, signal);
         const [request, options] = h.clients[0].client.invoke.mock.calls[0]!;
-        expect(request).toEqual({ kind: 'tool', appId: 'one', invocationId: expect.any(String), args: {}, toolId: 'tool' });
+        expect(request).toEqual({ kind: 'tool', appId: 'one', invocationId: expect.any(String), viewId: 'workspace', args: {}, toolId: 'tool' });
         expect(request.invocationId).not.toBe('original-native');
         expect(options?.signal).toBe(signal);
         expect(result).toMatchObject({ outcomeStatus: 'accepted', toolCallId: 'original-native' });
@@ -700,9 +719,9 @@ describe('SemanticAOTUIDrivenSource', () => {
         try {
             const name = findTool(first, '-multi_open_file'), raw = 'request-local-1';
             for (let attempt = 0; attempt < 2; attempt++)
-                expect(await first.executeTool!(name, {}, raw)).toMatchObject({ toolCallId: raw, outcomeStatus: 'succeeded' });
+                expect(await first.executeTool!(name, { args: {} }, raw)).toMatchObject({ toolCallId: raw, outcomeStatus: 'succeeded' });
             const next = await consume(h.source);
-            expect(await next.executeTool!(name, {}, raw)).toMatchObject({ toolCallId: raw, outcomeStatus: 'succeeded' });
+            expect(await next.executeTool!(name, { args: {} }, raw)).toMatchObject({ toolCallId: raw, outcomeStatus: 'succeeded' });
             const ids = h.clients[0]!.client.invoke.mock.calls.map(([request]) => request.invocationId);
             expect(ids).toHaveLength(3);
             expect(ids[0]).toBe(ids[1]);
@@ -714,7 +733,7 @@ describe('SemanticAOTUIDrivenSource', () => {
     it('revokes a disabled app even for a previously captured context', async () => {
         const h = harness(), context = await consume(h.source);
         h.source.setAppEnabled('one', false);
-        const result = await context.executeTool!(findTool(context, '-multi_open_file'), {}, 'after-disable');
+        const result = await context.executeTool!(findTool(context, '-multi_open_file'), { args: {} }, 'after-disable');
         expect(result?.outcomeStatus).toBe('rejected');
         expect(h.clients[0].client.invoke).not.toHaveBeenCalled();
         expect((await context.executeTool!(closeApp, { app_id: 'one' }, 'after-disable-close'))?.error?.code).toBe('SEMANTIC_CONTEXT_RELEASED');
@@ -765,8 +784,8 @@ describe('SemanticAOTUIDrivenSource', () => {
         const badClient = h.clients.find(entry => entry.appId === 'bad')!.client;
         expect(badClient.release).not.toHaveBeenCalled();
         expect(h.adopt.mock.calls[0]![0].apps.find(item => item.appId === 'bad')?.views[0]?.toolIds).toEqual([]);
-        expect(String(invalid.messages.find(message => String(message.content).startsWith('## Console bindings'))?.content ?? ''))
-            .not.toContain(oversized);
+        expect(consoleBindingsBlock(invalid)).toContain('good-AnyView-multi_open_file');
+        expect(consoleBindingsBlock(invalid)).not.toContain(oversized);
 
         h.snapshots.set('bad', snapshot('bad', 2, 'read'));
         await invalid.release!();
@@ -852,7 +871,7 @@ it('withdraws hinted business routes and fixed optional Console according to the
     const strictContext = await h.source.getContext(strictPolicy);
     expect(strictContext.tools.run_code).toBeUndefined();
     expect(strictContext.tools['system-collapse_view']).toBeUndefined();
-    expect(strictContext.messages.some(message => String(message.content).startsWith('## Console bindings'))).toBe(false);
+    expect(consoleBindingsBlock(strictContext)).toBeUndefined();
     await strictContext.release!();
     const policy = await createProviderToolSchemaPolicy({ model: 'fixture', provider: { id: 'openai', toolSchemaMode: 'non-strict' } });
     const fit = (messagesBudget: boolean) => h.source.getContext(policy).then(async candidate => {
@@ -864,15 +883,14 @@ it('withdraws hinted business routes and fixed optional Console according to the
     });
     try {
         const complete = await h.source.getContext(policy);
-        const bindings = (context: typeof complete) => context.messages.find(message =>
-            String(message.content).startsWith('## Console bindings for this request'));
-        expect(bindings(complete)).toMatchObject({ role: 'user', region: 'dynamic', content: expect.stringContaining('one-AnyView-multi_open_file') });
+        expect(projectionMessage(complete)).toMatchObject({ role: 'user', region: 'projection' });
+        expect(consoleBindingsBlock(complete)).toContain('one-AnyView-multi_open_file');
         await complete.release?.();
         const hinted = await fit(true);
         expect(hinted.context.messages.some(message => String(message.content).includes('This View is open.'))).toBe(true);
         expect(hinted.context.tools['one-AnyView-multi_open_file']).toBeUndefined();
-        expect(bindings(hinted.context)).toBeDefined();
-        expect(String(bindings(hinted.context)!.content)).not.toContain('one-AnyView-multi_open_file');
+        expect(consoleBindingsBlock(hinted.context)).toBeDefined();
+        expect(consoleBindingsBlock(hinted.context)).not.toContain('one-AnyView-multi_open_file');
         expect(hinted.context.tools.run_code?.description).toBe(complete.tools.run_code?.description);
         expect(hinted.context.tools.run_code?.inputSchema).toEqual(complete.tools.run_code?.inputSchema);
         expect(hinted.context.messages.some(message => String(message.content).includes('input tokens'))).toBe(false);
@@ -895,7 +913,7 @@ it('withdraws hinted business routes and fixed optional Console according to the
         expect(Object.keys(management.context.tools)).toContain('system-open_app');
         expect(management.context.tools.run_code).toBeUndefined();
         expect(management.context.tools['one-AnyView-multi_open_file']).toBeUndefined();
-        expect(bindings(management.context)).toBeUndefined();
+        expect(consoleBindingsBlock(management.context)).toBeUndefined();
         management.candidate.release?.();
     } finally { await h.source.dispose(); }
 });
@@ -970,11 +988,11 @@ describe('model-visible presentation contract', () => {
         const first = await consume(h.source);
         for (const name of names) expect(first.tools['system-AnyView-' + name]).toBeDefined();
         expect(first.tools['system-expand_app']).toBeUndefined();
-        expect((await first.executeTool!('system-AnyView-open_app', { view_id: 'workspace' }, 'app-open'))?.outcomeStatus).toBe('succeeded');
+        expect((await first.executeTool!('system-AnyView-open_app', { view_id: 'workspace', args: {} }, 'app-open'))?.outcomeStatus).toBe('succeeded');
         expect(h.clients[0]!.client.invoke.mock.calls[0]?.[0]).toEqual(expect.objectContaining({ toolId: 'open_app' }));
         expect(h.desktop.openApp).not.toHaveBeenCalled();
         expect((await first.executeTool!(openApp, { installation_id: 'pending' }, 'desktop-open'))?.outcomeStatus).toBe('succeeded');
-        expect(h.desktop.openApp).toHaveBeenCalledWith('pending');
+        expect(h.desktop.openApp).toHaveBeenCalledWith('pending', { registrationId: 'pending-registration' });
         await first.release!();
 
         h.installed.push(app('hidden'));
@@ -982,7 +1000,7 @@ describe('model-visible presentation contract', () => {
         const beforeFold = await consume(h.source);
         expect((await beforeFold.executeTool!('system-collapse_app', { app_id: 'hidden' }, 'fold'))?.outcomeStatus).toBe('succeeded');
         const second = await consume(h.source);
-        expect((await second.executeTool!('system-AnyView-expand_app', { view_id: 'workspace' }, 'app-show'))?.outcomeStatus).toBe('succeeded');
+        expect((await second.executeTool!('system-AnyView-expand_app', { view_id: 'workspace', args: {} }, 'app-show'))?.outcomeStatus).toBe('succeeded');
         expect(h.clients[0]!.client.invoke.mock.calls.at(-1)?.[0]).toEqual(expect.objectContaining({ toolId: 'expand_app' }));
         expect((await second.executeTool!('system-expand_app', { app_id: 'hidden' }, 'desktop-show'))?.outcomeStatus).toBe('succeeded');
         await second.release!(); h.source.dispose();
@@ -997,21 +1015,29 @@ describe('model-visible presentation contract', () => {
         ], refs: [{ viewId: 'workspace', refId: 'items', scope: 'protected',
             itemType: 'Item', valueSchema: { type: 'array', items: { type: 'object' } } }] });
         const context = await consume(h.source);
-        const views = context.messages.filter(message => String(message.content).startsWith('<view '));
-        expect(views).toHaveLength(2);
-        for (const message of views) {
-            expect(String(message.content).match(/<view\b/g)).toHaveLength(1);
-            expect(String(message.content).match(/<\/view>/g)).toHaveLength(1);
-            expect(message.content).toContain('# Content\n\n```xml\n&lt;record id="business"&gt;keep&lt;/record&gt;\n```');
-            expect(message.content).not.toMatch(/ instance=| revision=/);
-            expect(message.content).toContain('app_id="one" app_name="one"');
+        const staticViews = context.messages.filter(message => message.region === 'static' && String(message.content).startsWith('<view '));
+        const ordinaryViews = projectionViews(context);
+        expect(staticViews).toHaveLength(1);
+        expect(ordinaryViews).toHaveLength(1);
+        for (const content of [String(staticViews[0]!.content), ordinaryViews[0]!]) {
+            expect(content.match(/<view\b/g)).toHaveLength(1);
+            expect(content.match(/<\/view>/g)).toHaveLength(1);
+            expect(content).toContain('# Content\n\n```xml\n&lt;record id="business"&gt;keep&lt;/record&gt;\n```');
+            expect(content).not.toMatch(/ instance=| revision=/);
+            expect(content).toContain('app_id="one" app_name="one"');
         }
-        expect(views.map(view => view.region)).toEqual(['static', 'dynamic']);
-        expect(views[1].content).toContain('[Items](items)');
-        expect(views[1].content).not.toContain('Available references');
+        expect(projectionMessage(context)?.region).toBe('projection');
+        expect(ordinaryViews[0]).toContain('[Items](items)');
+        expect(ordinaryViews[0]).not.toContain('Available references');
+        expect(projectionText(context)).not.toContain('view_id="guide"');
         expect(context.tools['system-inspect_ref']).toBeDefined();
         expect(Object.keys(context.tools)).toContain('one-AnyView-multi_open_file');
-        expect((context.tools['one-AnyView-multi_open_file'].inputSchema as any).jsonSchema).toEqual(source.tools[0].inputSchema);
+        expect((context.tools['one-AnyView-multi_open_file'].inputSchema as any).jsonSchema).toEqual({
+            type: 'object',
+            properties: { args: source.tools[0].inputSchema },
+            required: ['args'],
+            additionalProperties: false,
+        });
         await context.release!(); h.source.dispose();
     });
 
@@ -1021,8 +1047,8 @@ describe('model-visible presentation contract', () => {
         h.snapshots.set('one', { ...source, views: [{ ...source.views[0]!, name: 'foo>bar',
             body }] });
         const context = await consume(h.source);
-        const message = String(context.messages.find(item => String(item.content).startsWith('<view '))?.content);
-        expect(message.split('\n')[0]).toBe('<view view_id="workspace" view_type="AnyView" app_id="one" app_name="one" tools="multi_open_file">');
+        const message = projectionViews(context)[0]!;
+        expect(message.split('\n')[0]).toBe('<view view_id="workspace" view_type="AnyView" view_name="foo&gt;bar" app_id="one" app_name="one" tools="multi_open_file">');
         expect(message).toContain('\n&lt;view id="literal"&gt;body from file&lt;/view&gt;\n</view>');
         expect(message.match(/<view\b/g)).toHaveLength(1);
         await context.release!(); h.source.dispose();
@@ -1040,18 +1066,18 @@ describe('model-visible presentation contract', () => {
         await second.release!();
         h.snapshots.set('one', snapshot('one', 3));
         const changed = await h.source.getContext();
-        expect(changed.messages.find(message => String(message.content).startsWith('<view '))?.timestamp).toBeGreaterThanOrEqual(200);
+        expect(projectionMessage(changed)?.timestamp).toBeGreaterThanOrEqual(200);
         await changed.release!();
         h.source.setAppsEnabled(false); h.source.setAppsEnabled(true); clock.mockReturnValue(300);
         const resumed = await h.source.getContext();
-        expect(resumed.messages.find(message => String(message.content).startsWith('<view '))?.timestamp).toBeGreaterThanOrEqual(300);
+        expect(projectionMessage(resumed)?.timestamp).toBeGreaterThanOrEqual(300);
         await resumed.release!(); h.source.dispose();
     });
 
     it('shows only enabled applications in the Desktop and preserves the base controls', async () => {
         const h = harness();
         const first = await h.source.getContext();
-        const desktop = String(first.messages.find(message => String(message.content).startsWith('<desktop>'))?.content);
+        const desktop = desktopBlock(first)!;
         expect(desktop).toContain('## Installed TUI Applications');
         expect(desktop).toContain('app_id: one');
         await first.release!();
@@ -1059,7 +1085,7 @@ describe('model-visible presentation contract', () => {
         const hidden = await consume(h.source);
         expect(JSON.stringify(hidden.messages)).toContain('No applications enabled for this context.');
         expect(JSON.stringify(hidden.messages)).not.toContain('No applications installed.');
-        expect(hidden.messages.filter(message => String(message.content).startsWith('<view '))).toHaveLength(0);
+        expect(projectionViews(hidden)).toHaveLength(0);
         expect(Object.keys(hidden.tools).sort()).toEqual(['run_code', closeApp, openApp]);
         expect(baseControls(hidden)).toEqual(baseControls(first));
         for (const name of [openApp, closeApp]) {
@@ -1123,17 +1149,28 @@ describe('model-visible presentation contract', () => {
         const two = await consume(h.source);
         expect(Object.keys(two.tools).filter(key => key.endsWith('-multi_open_file'))).toEqual([name]);
         const projected = (one.tools[name].inputSchema as any).jsonSchema;
-        expect(projected).toEqual({ ...schema, properties: {
-            filePath: { type: 'string', description: 'A compatible $ref.app_id.view_id.ref_id address is also accepted; escape literal "$ref." prefixes with an extra "$".' },
-            view_id: { type: 'string', description: 'Receiving AnyView page XML view_id.' } }, required: ['view_id', 'filePath'] });
+        expect(projected).toEqual({
+            type: 'object',
+            properties: {
+                view_id: { type: 'string', description: 'Receiving AnyView page XML view_id.' },
+                args: {
+                    ...schema,
+                    properties: {
+                        filePath: { type: 'string', description: 'A compatible $ref.app_id.view_id.ref_id address is also accepted; escape literal "$ref." prefixes with an extra "$".' },
+                    },
+                },
+            },
+            required: ['view_id', 'args'],
+            additionalProperties: false,
+        });
         expect((two.tools[name].inputSchema as any).jsonSchema).toEqual(projected);
         expect(one.tools[name].description).not.toContain('Receiving view_id');
         expect(two.tools[name].description).toBe(one.tools[name].description);
         const getReceiver = vi.fn(() => 'second');
-        const invalid = Object.defineProperty({ filePath: '/b.txt' }, 'view_id', { enumerable: true, get: getReceiver });
+        const invalid = Object.defineProperty({ args: { filePath: '/b.txt' } }, 'view_id', { enumerable: true, get: getReceiver });
         expect(await two.executeTool!(name, invalid, 'getter')).toMatchObject({ outcomeStatus: 'rejected', error: { code: 'TOOL_INVALID_ARGS' } });
         expect(getReceiver).not.toHaveBeenCalled();
-        await two.executeTool!(name, { view_id: 'second', filePath: '/b.txt' }, 'business-id');
+        await two.executeTool!(name, { view_id: 'second', args: { filePath: '/b.txt' } }, 'business-id');
         expect(h.clients[0].client.invoke.mock.calls[0]?.[0]).toEqual(expect.objectContaining({
             toolId: 'tool', viewId: 'second', args: {  filePath: '/b.txt' },
         }));
@@ -1149,8 +1186,8 @@ describe('model-visible presentation contract', () => {
         const context = await consume(h.source), name = 'one-AnyView-multi_open_file';
         expect((context.tools[name].inputSchema as any).jsonSchema.properties.view_id).toMatchObject({ type: 'string' });
         expect((context.tools[name].inputSchema as any).jsonSchema.properties.view_id).not.toHaveProperty('enum');
-        expect(context.messages.filter(message => String(message.content).startsWith('<view '))).toHaveLength(2);
-        await context.executeTool!(name, { view_id: 'second' }, 'receiver');
+        expect(projectionViews(context)).toHaveLength(2);
+        await context.executeTool!(name, { view_id: 'second', args: {} }, 'receiver');
         expect(h.clients[0].client.invoke.mock.calls[0]?.[0]).toEqual(expect.objectContaining({
             toolId: 'tool', viewId: 'second', args: {  },
         }));
@@ -1166,9 +1203,9 @@ describe('model-visible presentation contract', () => {
         expect(context.messages.some(message => String(message.content).includes('current one revision 1'))).toBe(true);
         expect(context.messages.some(message => String(message.content).includes('current two revision 1'))).toBe(true);
         expect(context.messages.some(message => String(message.content).includes('current healthy revision 1'))).toBe(true);
-        await context.executeTool!('one-AnyView-multi_open_file', {}, 'first');
-        await context.executeTool!('two-AnyView-multi_open_file', {}, 'second');
-        await context.executeTool!('healthy-AnyView-multi_open_file', {}, 'healthy');
+        await context.executeTool!('one-AnyView-multi_open_file', { args: {} }, 'first');
+        await context.executeTool!('two-AnyView-multi_open_file', { args: {} }, 'second');
+        await context.executeTool!('healthy-AnyView-multi_open_file', { args: {} }, 'healthy');
         expect(h.clients.find(entry => entry.appId === 'one')!.client.invoke).toHaveBeenCalledOnce();
         expect(h.clients.find(entry => entry.appId === 'healthy')!.client.invoke).toHaveBeenCalledOnce();
         expect(h.clients.find(entry => entry.appId === 'two')!.client.invoke).toHaveBeenCalledOnce();
@@ -1185,7 +1222,7 @@ describe('model-visible presentation contract', () => {
         const context = await consume(h.source);
         expect(context.tools['healthy-AnyView-multi_open_file']).toBeDefined();
         expect(context.tools['bad-A-B-read']).toBeUndefined();
-        const desktop = String(context.messages.find(message => String(message.content).startsWith('<desktop>'))?.content);
+        const desktop = desktopBlock(context)!;
         expect(desktop).toContain('AOTUI_TOOL_NAME_INVALID: viewType');
         expect(desktop).toContain('Replace hyphens or other separators with underscores.');
         await context.release!();
@@ -1203,7 +1240,7 @@ describe('model-visible presentation contract', () => {
         const context = await consume(h.source);
         expect(context.tools['healthy-AnyView-multi_open_file']).toBeDefined();
         expect(context.tools['bad-AnyView-read-file']).toBeUndefined();
-        const desktop = String(context.messages.find(message => String(message.content).startsWith('<desktop>'))?.content);
+        const desktop = desktopBlock(context)!;
         expect(desktop).toContain('AOTUI_TOOL_NAME_INVALID: toolName');
         expect(desktop).toContain('Replace hyphens or other separators with underscores.');
         await context.release!(); h.source.dispose();
@@ -1214,7 +1251,7 @@ describe('model-visible presentation contract', () => {
         const context = await consume(h.source);
         expect(context.tools['healthy-AnyView-multi_open_file']).toBeDefined();
         expect(Object.keys(context.tools).some(tool => tool.startsWith('bad-'))).toBe(false);
-        const desktop = String(context.messages.find(message => String(message.content).startsWith('<desktop>'))?.content);
+        const desktop = desktopBlock(context)!;
         expect(desktop).toContain('AOTUI_APP_IDENTITY_INVALID:');
         await context.release!();
         h.source.dispose();
@@ -1249,7 +1286,7 @@ describe('model-visible presentation contract', () => {
         expect(current.tools['bad-AnyView-bad-tool']).toBeUndefined();
         expect(badClient.release).not.toHaveBeenCalledWith('bad-snapshot-2');
 
-        await previous.executeTool!('bad-AnyView-multi_open_file', {}, 'prior-binding');
+        await previous.executeTool!('bad-AnyView-multi_open_file', { args: {} }, 'prior-binding');
         expect(badClient.invoke).toHaveBeenCalledOnce();
         await previous.release!();
 
@@ -1275,7 +1312,7 @@ describe('model-visible presentation contract', () => {
         h.source.dispose();
     });
 
-    it('uses the Legacy Desktop instruction verbatim by default', async () => {
+    it('uses the standard Desktop instruction verbatim by default', async () => {
         vi.stubEnv('AOTUI_SYSTEM_INSTRUCTION_PATH', undefined);
         const h = harness(), context = await consume(h.source);
         expect(context.messages[0].content).toBe(DEFAULT_AOTUI_SYSTEM_INSTRUCTION);
@@ -1298,7 +1335,8 @@ it('B4-T04 rejects a required system schema before adopting, and validates actua
             {}, { code: ' ' }, { code: 'x'.repeat(24 * 1024 + 1) },
             { code: 'console.log(1)', imports: null },
             { code: 'console.log(1)', imports: ['not-an-address'] },
-            { code: 'console.log(1)', imports: Array(257).fill('$ref.one.workspace.valid') },
+            { code: 'console.log(1)', imports: ['$ref.one.workspace.valid'] },
+            { code: 'console.log(1)', imports: Array(257).fill('one.workspace.valid') },
             { code: 'console.log(1)', reset: null },
             { code: 'console.log(1)', extra: false },
             Object.defineProperty({}, 'code', { get: getter, enumerable: true }),
@@ -1362,8 +1400,9 @@ it('synchronizes dual-entrance business tool withdrawal for Native exclusions an
         label: 'fixture-provider',
         check(schema: Record<string, unknown>) {
             const props = schema.properties as Record<string, Record<string, unknown>> | undefined;
-            if (props?.flag?.description?.toString().includes('REJECT_ME')) {
-                return { path: '$.properties.flag', reason: 'Rejected by fixture provider.' };
+            const argsProps = props?.args?.properties as Record<string, Record<string, unknown>> | undefined;
+            if (argsProps?.flag?.description?.toString().includes('REJECT_ME')) {
+                return { path: '$.properties.args.properties.flag', reason: 'Rejected by fixture provider.' };
             }
             return undefined;
         },
@@ -1375,13 +1414,13 @@ it('synchronizes dual-entrance business tool withdrawal for Native exclusions an
         expect(dual.tools['one-AnyView-good_op']).toBeDefined();
         expect(dual.tools['one-AnyView-native_bad']).toBeUndefined();
         expect(dual.tools['one-AnyView-console_bad']).toBeUndefined();
-        const bindings = String(dual.messages.find(message => String(message.content).startsWith('## Console bindings'))?.content ?? '');
+        const bindings = consoleBindingsBlock(dual) ?? '';
         expect(bindings).toContain('one-AnyView-good_op');
         expect(bindings).not.toContain('"one-AnyView-native_bad"(');
         expect(bindings).toContain('Program binding omitted for "one-AnyView-console_bad"');
-        const viewMsg = String(dual.messages.find(message => String(message.content).startsWith('<view '))?.content ?? '');
+        const viewMsg = projectionViews(dual)[0] ?? '';
         expect(viewMsg).toContain('tools="good_op"');
-        const desktopMsg = String(dual.messages.find(message => String(message.content).startsWith('<desktop>'))?.content ?? '');
+        const desktopMsg = desktopBlock(dual) ?? '';
         expect(desktopMsg).toContain('MODEL_TOOL_SCHEMA_UNSUPPORTED');
         expect(desktopMsg).toContain('CONSOLE_TOOL_SCHEMA_UNSUPPORTED');
         await dual.adopt!();
@@ -1394,7 +1433,8 @@ it('synchronizes dual-entrance business tool withdrawal for Native exclusions an
             check(schema: Record<string, unknown>) {
                 const props = schema.properties as Record<string, Record<string, unknown>> | undefined;
                 if (props && 'code' in props && 'imports' in props) return { path: '$.properties.imports', reason: 'Optional imports rejected.' };
-                if (props?.flag?.description?.toString().includes('REJECT_ME')) return { path: '$.properties.flag', reason: 'Rejected by fixture provider.' };
+                const argsProps = props?.args?.properties as Record<string, Record<string, unknown>> | undefined;
+                if (argsProps?.flag?.description?.toString().includes('REJECT_ME')) return { path: '$.properties.args.properties.flag', reason: 'Rejected by fixture provider.' };
                 return undefined;
             },
         };
@@ -1403,9 +1443,282 @@ it('synchronizes dual-entrance business tool withdrawal for Native exclusions an
         expect(nativeOnly.tools['one-AnyView-good_op']).toBeDefined();
         expect(nativeOnly.tools['one-AnyView-console_bad']).toBeDefined();
         expect(nativeOnly.tools['one-AnyView-native_bad']).toBeUndefined();
-        expect(nativeOnly.messages.some(message => String(message.content).includes('Optional imports rejected.'))).toBe(true);
-        const nativeOnlyView = String(nativeOnly.messages.find(message => String(message.content).startsWith('<view '))?.content ?? '');
+        expect(extractBlocks(projectionText(nativeOnly), 'aotui_diagnostic').join('\n')).toContain('Optional imports rejected.');
+        const nativeOnlyView = projectionViews(nativeOnly)[0] ?? '';
         expect(nativeOnlyView).toContain('tools="good_op,console_bad"');
         await nativeOnly.release!();
     } finally { await h.source.dispose(); }
+});
+
+describe('single projection contract (T06-T14, I07)', () => {
+    it('orders ordinary Views by last content-change time after metadata, keeps desktop changes from reordering, and handles reopen as a new opening', async () => {
+        const h = harness([app('one')], { includeInstruction: false });
+        const base = snapshot('one');
+        const makeView = (id: string, opening: string, body: string): ViewSnapshot => ({
+            id, viewInstanceId: opening, type: 'AnyView', name: id, body, toolIds: [], canClose: true,
+        });
+        const viewOrder = (ctx: Awaited<ReturnType<SemanticAOTUIDrivenSource['getContext']>>) =>
+            projectionViews(ctx).map(block => block.match(/view_id="([^"]+)"/)?.[1]);
+        try {
+            h.snapshots.set('one', { ...base, views: [makeView('a', 'a1', 'A v1'), makeView('b', 'b1', 'B v1'), makeView('c', 'c1', 'C v1')] });
+            const t1 = await consume(h.source);
+            const p1 = projectionText(t1);
+            expect(p1.indexOf('</desktop>')).toBeLessThan(p1.indexOf('<view '));
+            expect(viewOrder(t1)).toEqual(['a', 'b', 'c']);
+            await t1.release!();
+
+            // Identical content produces byte-identical projection
+            const t1Repeat = await consume(h.source);
+            expect(projectionText(t1Repeat)).toBe(p1);
+            await t1Repeat.release!();
+
+            // Update B -> [a, c, b]
+            h.snapshots.set('one', { ...base, views: [makeView('a', 'a1', 'A v1'), makeView('b', 'b1', 'B v2'), makeView('c', 'c1', 'C v1')] });
+            const t2 = await consume(h.source);
+            expect(viewOrder(t2)).toEqual(['a', 'c', 'b']);
+            await t2.release!();
+
+            // Unrelated Desktop change (adding a registered app) does NOT reorder Views
+            h.installed.push(app('pending_other', 'registered'));
+            const t3 = await consume(h.source);
+            expect(viewOrder(t3)).toEqual(['a', 'c', 'b']);
+            await t3.release!();
+
+            // Close C -> [a, b]; reopen C with new viewInstanceId -> [a, b, c] at tail
+            h.snapshots.set('one', { ...base, views: [makeView('a', 'a1', 'A v1'), makeView('b', 'b1', 'B v2')] });
+            const t4 = await consume(h.source);
+            expect(viewOrder(t4)).toEqual(['a', 'b']);
+            await t4.release!();
+
+            h.snapshots.set('one', { ...base, views: [makeView('a', 'a1', 'A v1'), makeView('b', 'b1', 'B v2'), makeView('c', 'c2', 'C v1')] });
+            const t5 = await consume(h.source);
+            expect(viewOrder(t5)).toEqual(['a', 'b', 'c']);
+            await t5.release!();
+        } finally { await h.source.dispose(); }
+    });
+
+    it('preserves ordinary View recency order across a managementOnly recovery turn (B, A -> managementOnly -> B, A)', async () => {
+        const h = harness([app('one')], { includeInstruction: false });
+        const base = snapshot('one');
+        const makeView = (id: string, opening: string, body: string): ViewSnapshot => ({
+            id, viewInstanceId: opening, type: 'AnyView', name: id, body, toolIds: [], canClose: true,
+        });
+        const viewOrder = (ctx: Awaited<ReturnType<SemanticAOTUIDrivenSource['getContext']>>) =>
+            projectionViews(ctx).map(block => block.match(/view_id="([^"]+)"/)?.[1]);
+        try {
+            // Initial catalog order: A then B
+            h.snapshots.set('one', { ...base, views: [makeView('a', 'a1', 'A v1'), makeView('b', 'b1', 'B v1')] });
+            const t1 = await consume(h.source);
+            expect(viewOrder(t1)).toEqual(['a', 'b']);
+            await t1.release!();
+
+            // Update A -> recency order becomes [b, a]
+            h.snapshots.set('one', { ...base, views: [makeView('a', 'a1', 'A v2'), makeView('b', 'b1', 'B v1')] });
+            const t2 = await consume(h.source);
+            expect(viewOrder(t2)).toEqual(['b', 'a']);
+            await t2.release!();
+
+            // Trigger managementOnly budget recovery and adopt it
+            const overBudget = await h.source.getContext();
+            const plan = await overBudget.fitModelBudget!(async ctx => {
+                const estimated = ctx.managementOnly ? 100 : 10_000;
+                return { method: 'utf8-bytes', inputBytes: estimated, estimated, safety: 0, inputLimit: 500, outputReserved: 100 };
+            }, false);
+            expect(plan.context?.managementOnly).toBe(true);
+            expect(projectionViews(plan.context!)).toHaveLength(0);
+            await plan.context!.adopt!();
+            await overBudget.release!();
+
+            // Return to normal without changing A or B -> recency order MUST stay [b, a], NOT revert to [a, b]
+            const t3 = await consume(h.source);
+            expect(viewOrder(t3)).toEqual(['b', 'a']);
+            await t3.release!();
+        } finally { await h.source.dispose(); }
+    });
+
+    it('keeps a first-time static View downgraded to hint inside Projection without freezing until its body is adopted', async () => {
+        const h = harness([app('one')], { includeInstruction: false });
+        const base = snapshot('one');
+        const hugeGuide: ViewSnapshot = {
+            id: 'guide', viewInstanceId: 'g1', type: 'Guide', name: 'Guide',
+            body: 'Static guide content '.repeat(400), static: true, toolIds: [], canClose: false,
+        };
+        try {
+            h.snapshots.set('one', { ...base, views: [hugeGuide] });
+            const full = await h.source.getContext();
+            const fitted = await full.fitModelBudget!(async ctx => {
+                const inputBytes = Buffer.byteLength(JSON.stringify(ctx.messages));
+                return { method: 'utf8-bytes', inputBytes, estimated: inputBytes, safety: 0, inputLimit: 2500, outputReserved: 200 };
+            }, false);
+            expect(fitted.context?.managementOnly).toBeUndefined();
+            expect(fitted.context!.messages.filter(m => m.region === 'static')).toHaveLength(0);
+            expect(projectionViews(fitted.context!)[0]).toContain('This View is open.');
+            await fitted.context!.adopt!();
+            await full.release!();
+
+            // Subsequent turn with enough budget adopts full body -> freezes into Static and leaves Projection
+            const restored = await consume(h.source);
+            const staticMsgs = restored.messages.filter(m => m.region === 'static');
+            expect(staticMsgs).toHaveLength(1);
+            expect(staticMsgs[0]!.content).toContain('Static guide content');
+            expect(projectionViews(restored)).toHaveLength(0);
+            await restored.release!();
+
+            // Next turn keeps Static once and never duplicates it into Projection
+            const steady = await consume(h.source);
+            expect(steady.messages.filter(m => m.region === 'static')).toHaveLength(1);
+            expect(projectionViews(steady)).toHaveLength(0);
+            await steady.release!();
+        } finally { await h.source.dispose(); }
+    });
+
+    it('escapes XML breakout sequences in Console bindings, diagnostics, and Views without double-escaping valid markup', async () => {
+        const h = harness([app('one')], { includeInstruction: false });
+        const base = snapshot('one');
+        const trickySchema = {
+            type: 'object',
+            properties: {
+                tag: { const: '</console_bindings></aotui_projection><script>&' },
+            },
+            required: ['tag'],
+            additionalProperties: false,
+        };
+        h.snapshots.set('one', {
+            ...base,
+            views: [{ ...base.views[0]!, body: 'Literal </view></aotui_projection> & `code` <T>' }],
+            tools: [{ ...base.tools[0]!, inputSchema: trickySchema }],
+        });
+        try {
+            const ctx = await consume(h.source);
+            const text = projectionText(ctx);
+            expect(text.match(/<\/aotui_projection>/g)).toHaveLength(1);
+            expect(text.match(/<\/console_bindings>/g)).toHaveLength(1);
+            expect(text.match(/<\/view>/g)).toHaveLength(1);
+            expect(text).toContain('&lt;/console_bindings&gt;&lt;/aotui_projection&gt;&lt;script&gt;&amp;');
+            expect(text).toContain('Literal &lt;/view&gt;&lt;/aotui_projection&gt; &amp; `code` &lt;T&gt;');
+            expect(text).not.toContain('&amp;lt;');
+            await ctx.release!();
+        } finally { await h.source.dispose(); }
+    });
+
+    it('renders Attention inside Projection metadata ordered by event time, consumes only on adopt, and explains managementOnly restrictions', async () => {
+        const h = harness([app('alpha'), app('beta')], { includeInstruction: false });
+        const unsubscribe = h.source.onUpdate(() => {});
+        try {
+            // Emit beta (t=200) then alpha (t=100) -> Projection must order alpha before beta, and both before Views
+            const emit = (signal: UpdateSignal) => { for (const listener of h.updates) listener(signal); };
+            emit({ appId: 'beta' as AppID, instanceId: 'beta-instance', reason: 'attention_requested', timestamp: 200 });
+            emit({ appId: 'alpha' as AppID, instanceId: 'alpha-instance', reason: 'attention_requested', timestamp: 100 });
+
+            // Unadopted trial must NOT consume pendingAttention
+            const trial = await h.source.getContext();
+            const trialText = projectionText(trial);
+            const attentions = extractBlocks(trialText, 'aotui_attention');
+            expect(attentions).toHaveLength(2);
+            expect(attentions[0]).toContain('app_id="alpha"');
+            expect(attentions[1]).toContain('app_id="beta"');
+            expect(attentions[0]).toContain('Read its latest View.');
+            expect(trialText.indexOf(attentions[1]!)).toBeLessThan(trialText.indexOf('<view '));
+            expect(trial.messages.every(m => m.region !== ('request' as any))).toBe(true);
+            await trial.release!();
+
+            // Adopted managementOnly renders restricted wording and consumes those attention events
+            const overBudget = await h.source.getContext();
+            const mgmt = await overBudget.fitModelBudget!(async ctx => {
+                const estimated = ctx.managementOnly ? 100 : 10_000;
+                return { method: 'utf8-bytes', inputBytes: estimated, estimated, safety: 0, inputLimit: 500, outputReserved: 100 };
+            }, false);
+            const mgmtAttentions = extractBlocks(projectionText(mgmt.context!), 'aotui_attention');
+            expect(mgmtAttentions).toHaveLength(2);
+            expect(mgmtAttentions[0]).toContain('View bodies are unavailable in this management-only request');
+            await mgmt.context!.adopt!();
+            await overBudget.release!();
+
+            // Next turn has no stale attention
+            const after = await consume(h.source);
+            expect(extractBlocks(projectionText(after), 'aotui_attention')).toHaveLength(0);
+            await after.release!();
+        } finally {
+            unsubscribe();
+            await h.source.dispose();
+        }
+    });
+
+    it('keeps Console bindings when Apps are disabled and handles disabled Console cleanly without empty Desktop', async () => {
+        const h = harness([app('one')], { includeInstruction: false });
+        try {
+            h.source.setAppsEnabled(false);
+            const consoleOnly = await h.source.getContext();
+            expect(consoleOnly.tools.run_code).toBeDefined();
+            expect(desktopBlock(consoleOnly)).toBeUndefined();
+            expect(consoleBindingsBlock(consoleOnly)).toBeDefined();
+            expect(projectionViews(consoleOnly)).toHaveLength(0);
+            await consoleOnly.release!();
+
+            const noConsolePolicy = {
+                label: 'no-console',
+                check: () => ({ path: '$.properties.code', reason: 'disabled' }),
+            };
+            const empty = await h.source.getContext(noConsolePolicy);
+            expect(desktopBlock(empty)).toBeUndefined();
+            expect(consoleBindingsBlock(empty)).toBeUndefined();
+            expect(extractBlocks(projectionText(empty), 'aotui_diagnostic')).toHaveLength(1);
+            await empty.release!();
+        } finally { await h.source.dispose(); }
+    });
+
+    it('returns root valueSchema and parsed path from system-inspect_ref in schema mode', async () => {
+        const h = harness([app('one')], { includeInstruction: false });
+        const source = snapshot('one');
+        const rootSchema = { type: 'object', properties: { nested: { type: 'string' } }, required: ['nested'], additionalProperties: false };
+        h.snapshots.set('one', {
+            ...source,
+            refs: [{ viewId: 'workspace', refId: 'doc', scope: 'private', valueSchema: rootSchema }],
+        });
+        const origBeginTurn = h.desktop.beginTurn.getMockImplementation()!;
+        h.desktop.beginTurn.mockImplementation(() => {
+            const turn = origBeginTurn();
+            turn.inspectRef = () => ({ status: 'ready', schema: rootSchema, path: ['nested'] });
+            return turn;
+        });
+        try {
+            const context = await consume(h.source);
+            const result = await context.executeTool!('system-inspect_ref', { address: 'one.workspace.doc.nested', mode: 'schema' }, 'inspect-b2');
+            expect(result).toMatchObject({
+                outcomeStatus: 'succeeded',
+                result: { schema: rootSchema, path: ['nested'] },
+            });
+            await context.release!();
+        } finally { await h.source.dispose(); }
+    });
+
+    it('records Console call identity before entering a synchronously reentrant host executor', async () => {
+        let calls = 0;
+        let context: Awaited<ReturnType<typeof consume>> | undefined;
+        let sameReplay: ReturnType<NonNullable<Awaited<ReturnType<typeof consume>>['executeTool']>> | undefined;
+        let conflictReplay: ReturnType<NonNullable<Awaited<ReturnType<typeof consume>>['executeTool']>> | undefined;
+        const input = { code: '1' };
+        const consoleExecutor = Object.assign(async () => {
+            const callNumber = ++calls;
+            if (callNumber === 1) {
+                sameReplay = context!.executeTool!('run_code', input, 'same-call');
+                conflictReplay = context!.executeTool!('run_code', { code: '2' }, 'same-call');
+            }
+            return { output: [String(callNumber)] };
+        }, { mode: 'scoped' as const, async dispose() {} });
+        const h = harness([app('one')], { includeInstruction: false, consoleExecutor });
+        try {
+            context = await consume(h.source);
+            const first = await context.executeTool!('run_code', input, 'same-call');
+            const duplicate = await sameReplay!;
+            const conflict = await conflictReplay!;
+            const later = await context.executeTool!('run_code', input, 'same-call');
+            expect(calls).toBe(1);
+            expect(first).toMatchObject({ outcomeStatus: 'succeeded', result: { output: ['1'] } });
+            expect(duplicate).toEqual(first);
+            expect(later).toEqual(first);
+            expect(conflict).toMatchObject({ outcomeStatus: 'rejected', error: { code: 'INVOCATION_ID_CONFLICT' } });
+            await context.release!();
+        } finally { await h.source.dispose(); }
+    });
 });

@@ -9,7 +9,7 @@ from time import monotonic, sleep
 
 
 mode = sys.argv[1]
-vectors = json.loads((Path(__file__).resolve().parents[3] / "examples" / "app-protocol-v6-vectors.json").read_text())
+vectors = json.loads((Path(__file__).resolve().parents[3] / "examples" / "app-protocol-v7-vectors.json").read_text())
 identity = {}
 original = None
 

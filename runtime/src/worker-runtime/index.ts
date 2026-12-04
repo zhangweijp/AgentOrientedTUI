@@ -1,8 +1,10 @@
 import { MessagePort, workerData } from 'node:worker_threads';
+import { isAbsolute } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { checkJsonLimits, isInstanceName, readAppFactory, sanitizeDiagnosticText, type Issue, type JsonObject } from '@aotui/core';
-import { externalAppProtocol } from '../adapters/external-app-protocol.js';
-import { type TransportEvent } from '../adapters/execution-transport.js';
-import { WORKER_MESSAGE_LIMITS, invocationObject, text } from '../adapters/worker-message-capture.js';
+import { externalAppProtocol } from '../transport/external-app-protocol.js';
+import { type TransportEvent } from '../transport/execution-transport.js';
+import { WORKER_MESSAGE_LIMITS, invocationObject, text } from '../transport/worker-message-capture.js';
 import { createAppId } from '../spi/core/id-factory.js';
 import { captureWorkerRequest, type MainToWorkerMessage, type WorkerToMainMessage } from '../spi/worker-protocol/messages.js';
 
@@ -65,7 +67,7 @@ async function connect(message: Extract<MainToWorkerMessage, { kind: 'initialize
     if (loadAttempted) return fail(id, { code: 'APP_INSTANCE_REUSE_UNSUPPORTED', message: 'A Worker loads one App instance' });
     loadAttempted = true;
     try {
-        const module = await import(modulePath);
+        const module = await import(isAbsolute(modulePath) ? pathToFileURL(modulePath).href : modulePath);
         if (stopping) return fail(id, stopped);
         const factory = readAppFactory(module.default);
         if (typeof factory === 'string')

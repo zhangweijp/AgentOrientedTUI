@@ -69,7 +69,7 @@ it.each(['sync', 'async'] as const)('keeps the App write after a real SDK %s cle
         const adopted = turn.adopt({ apps: [selection(snapshot)] });
         if (adopted.status !== 'adopted') throw Error(adopted.issue.code);
         await expect(turn.invoke({
-            kind: 'tool', appId, toolId: snapshot.tools[0].id, invocationId: 'save-once',
+            kind: 'tool', appId, toolId: snapshot.tools[0].id, viewId: snapshot.views[0].id, invocationId: 'save-once',
             args: { value: 7 },
         })).resolves.toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
         const close = owner.beginClose();
@@ -255,7 +255,7 @@ it('a held real Tool can honor the App abort signal and report its outcome befor
         const source = observed.observation;
         const adopted = turn.adopt({ apps: [selection(source)] });
         if (adopted.status !== 'adopted') throw Error(adopted.issue.code);
-        const inFlight = turn.invoke({ kind: 'tool', appId, toolId: source.tools[0].id, invocationId: 'held', args: {} });
+        const inFlight = turn.invoke({ kind: 'tool', appId, toolId: source.tools[0].id, viewId: source.views[0].id, invocationId: 'held', args: {} });
         await vi.waitFor(async () => expect(await order()).toBe('entered\n'));
         const closing = running.beginClose();
         await expect(inFlight).resolves.toMatchObject({ status: 'completed', admitted: true, result: { success: false,

@@ -92,7 +92,7 @@ function fixture(checkDispatch?: Parameters<typeof createHostedAppInteraction>[1
     const close = (snapshot: AppObservation, invocationId = 'close'): Invocation =>
         ({ kind: 'closeView', appId: snapshot.appId, invocationId, viewId: snapshot.views[0]!.id });
     const edit = (snapshot: AppObservation, invocationId = 'edit'): Invocation =>
-        ({ kind: 'tool', appId: snapshot.appId, invocationId, toolId: snapshot.tools[0]!.id, args: {} });
+        ({ kind: 'tool', appId: snapshot.appId, invocationId, toolId: snapshot.tools[0]!.id, viewId: snapshot.views[0]!.id, args: {} });
     async function dispose() {
         turns.close();
         interaction.close();

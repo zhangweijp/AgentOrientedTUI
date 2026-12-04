@@ -4,7 +4,7 @@ import { fixtureProvider, watchUntil } from './batch-two-support.mjs';
 
 export const providerIds = ['openai', 'anthropic', 'deepseek'];
 export const budget = { contextWindow: 160_000, maxOutputTokens: 1_000 };
-export const pathFor = id => id === 'anthropic' ? '/v1/messages'
+const pathFor = id => id === 'anthropic' ? '/v1/messages'
     : id === 'deepseek' ? '/v1/beta/chat/completions' : '/v1/chat/completions';
 
 export function providerConfig(id, url, strict = true) {

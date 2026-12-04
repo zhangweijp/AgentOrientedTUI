@@ -105,7 +105,7 @@ it.each([undefined, true, false])('preserves the fixed Host execution gate %s ov
     try {
         const options = { ...(toolsEnabled === undefined ? {} : { toolsEnabled }), config: { toolsEnabled: true } };
         expect(desktop.registerApp(installation(options))).toBeUndefined();
-        expect(desktop.listApps()).toEqual([{ status: 'registered', installationId: 'files', name: 'interaction_example' }]);
+        expect(desktop.listApps()).toEqual([{ status: 'registered', installationId: 'files', name: 'interaction_example', registrationId: expect.any(String) }]);
         const app = await desktop.openApp('files', { policy: {
             project: grants, authorize(context) { authorized.push(context); return true; }, canReadReceipt: () => true,
         } });
@@ -132,11 +132,11 @@ it.each([undefined, true, false])('preserves the fixed Host execution gate %s ov
             expect(context.messages.some(message => String(message.content).includes('view_id="detail"'))).toBe(true);
             expect(Boolean(context.tools[select])).toBe(toolsEnabled !== false);
             if (toolsEnabled !== false) {
-                expect(await context.executeTool?.(select, { selected: '$ref.' + address(app) }, 'typed'))
+                expect(await context.executeTool?.(select, { args: { selected: '$ref.' + address(app) } }, 'typed'))
                     .toMatchObject({ outcomeStatus: 'succeeded', result: { original: 'original', selected: 'original' } });
-                expect(await context.executeTool?.(write, { text: 'declined' }, 'declined'))
+                expect(await context.executeTool?.(write, { args: { text: 'declined' } }, 'declined'))
                     .toMatchObject({ outcomeStatus: 'failed', error: { code: 'E_HANDLER_ERROR', message: 'Business declined' } });
-                expect(await context.executeTool?.(write, { text: 'throw' }, 'throw'))
+                expect(await context.executeTool?.(write, { args: { text: 'throw' } }, 'throw'))
                     .toMatchObject({ outcomeStatus: 'unknown' });
                 expect(authorized).toMatchObject([
                     { source: { tool: { name: 'choose' } }, rawArgs: { selected: address(app) } },
@@ -185,7 +185,7 @@ it.each(['project', 'authorize'] as const)('joins in-flight %s before physical o
                 const snapshot: AppObservation = observed.observation;
                 adopt(turn, snapshot);
                 return await turn.invoke({ kind: 'tool', appId: app.appId, invocationId: 'during-policy',
-                    toolId: snapshot.tools.find(tool => tool.name === 'write')!.id, args: { text: 'must not run' } });
+                    viewId: 'detail', toolId: snapshot.tools.find(tool => tool.name === 'write')!.id, args: { text: 'must not run' } });
             } finally { expect(turn.release()).toEqual([]); }
         })();
         await started.open;

@@ -32,7 +32,6 @@ export function consoleInputSchema() {
 
 export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs: readonly PresentedRef[], executor: ScopedConsoleExecutor,
     identifyInvocation: (callId: string, slot: number) => string): {
-    schema: ReturnType<typeof consoleInputSchema>;
     names: ReadonlySet<string>;
     issues: readonly Readonly<{ tool: string; path: string }>[];
     tool: Tool;
@@ -42,13 +41,14 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
 } {
     const sdk = consoleDeclarations(tools, refs);
     const bindings = new Set(sdk.names);
+    const systemNames = tools.filter(tool => tool.system && bindings.has(tool.name)).map(tool => tool.name);
     const schema = consoleInputSchema();
     const description = [
         'Run JavaScript in this live Agent’s isolated scoped Console. Top-level await, variables and functions are supported. Each call runs only its new code. A declaration shadows an old name while existing closures retain their bindings.',
-        'Read the Console bindings message in this request for its refs and tools.',
+        'Read the Console bindings in this request for its refs and tools.',
         'Get tools again each run; saved tool handles expire. Set reset: true to start empty. A lost scope requires recreating local values.',
-        'Use inspect(value) or console.log(value) for bounded output. Use only the declared App tools through tools[name](args).',
-        'Use imports to read selected public values with refs. By default no values are loaded. Pass ref("app.view.refId") to forward an authorized source to a business parameter or a direct array element. Ref markers expire at the end of the run. Plain strings keep every dollar sign.',
+        'Use inspect(value) or console.log(value) for bounded output. Use only the declared App tools through tools[name](input). Business tools take { args } for single-view tools or { view_id, args } for multi-view tools.',
+        'Use imports to read selected public values with refs. By default no values are loaded. Pass ref("app.view.refId") only inside args on a business parameter or a direct array element. Ref markers expire at the end of the run. Plain strings keep every dollar sign.',
         'Only the tools already published in this request are callable. Check child receipts before retrying.',
         'A tool failure rejects with ToolCallError. Catch it to read toolName, code and message and continue.',
     ].join('\n');
@@ -61,14 +61,14 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
 
     async function run(code: string, imports: readonly string[], reset: boolean, callId: string, turn: Pick<Turn, 'readPublicRefs'>,
         signal: AbortSignal, dispatch: Dispatch, remember: (locator: PendingAppReceipt, result: ToolResult) => void): Promise<ToolResult> {
-        const inputs = await prepareConsoleInputs(turn, imports);
+        const inputs = prepareConsoleInputs(turn, imports);
         if (inputs.status === 'rejected') return reject(callId, inputs.issue.code, inputs.issue.message);
         const subcalls: Array<{ invocationId: string; toolName: string; status: string; admitted?: boolean; code?: string }> = [];
         const pending: PendingAppReceipt[] = [];
         const result = await executor({
-            code, ...(reset ? { reset: true } : {}), names: sdk.names, inputs, signal,
-            async recheck() {
-                const current = await turn.readPublicRefs(imports);
+            code, ...(reset ? { reset: true } : {}), names: sdk.names, ...(systemNames.length ? { systemNames } : {}), inputs, signal,
+            recheck() {
+                const current = turn.readPublicRefs(imports);
                 if (current.status === 'rejected' && current.issue.code === 'REF_READ_CAPACITY')
                     return consoleInputCapacity;
                 if (current.status === 'rejected') return current.issue;
@@ -96,7 +96,7 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
     }
 
     return {
-        schema, bindingsMessage, names: bindings, issues: sdk.issues, tool: { description, inputSchema: jsonSchema(schema) },
+        bindingsMessage, names: bindings, issues: sdk.issues, tool: { description, inputSchema: jsonSchema(schema) },
         execute(args: unknown, id: string, turn: Pick<Turn, 'readPublicRefs'>, signal: AbortSignal, dispatch: Dispatch,
             remember: (locator: PendingAppReceipt, result: ToolResult) => void): Promise<ToolResult> {
             let input: Record<string, unknown>;
@@ -120,9 +120,12 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
             if (prior) return prior.fingerprint === fingerprint ? prior.result :
                 Promise.resolve(reject(id, 'INVOCATION_ID_CONFLICT', 'This call ID already ran a different Console program.'));
             if (calls.size >= 16) return Promise.resolve(reject(id, 'CONSOLE_CALL_CAPACITY', 'Prepare a new turn before running more programs.'));
-            const result = run(code, selected, reset === true, id, turn, signal, dispatch, remember)
-                .catch(() => reject(id, 'CONSOLE_UNAVAILABLE', 'The program environment could not be prepared.'));
+            let resolve!: (value: ToolResult) => void;
+            const result = new Promise<ToolResult>(done => { resolve = done; });
             calls.set(id, { fingerprint, result });
+            void run(code, selected, reset === true, id, turn, signal, dispatch, remember)
+                .catch(() => reject(id, 'CONSOLE_UNAVAILABLE', 'The program environment could not be prepared.'))
+                .then(resolve);
             return result;
         },
     };

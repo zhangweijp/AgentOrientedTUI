@@ -28,12 +28,26 @@ describe('bounded execution reply capture', () => {
         expect(captureExecutionUpdate(update, 'type')).toEqual({ kind: 'update', appId: 'app', instanceId: 'original', reason: 'view_updated' });
         expect(captureExecutionUpdate({ ...update, frame: {} }, 'type')).toBeUndefined();
     });
-    it('retains a control reply correlation when its content fails delivery validation', () => {
+    it('retains a bounded reply correlation for control and malformed/oversized tool replies', () => {
         const control = { ...reply, id: 'sample', status: 'done', frame: { views: [] }, extra: true };
         expect(readExecutionReply(control, 'type')).toEqual({
             kind: 'waitFailed', id: 'sample', appId: 'app', instanceId: 'original',
         });
         expect(readExecutionReply({ ...control, id: undefined }, 'type')).toBeUndefined();
-        expect(readExecutionReply({ ...reply, terminal: { status: 'pending' } }, 'type')).toBeUndefined();
+        expect(readExecutionReply({ ...reply, terminal: { status: 'pending' } }, 'type')).toEqual({
+            kind: 'waitFailed', id: 'call', appId: 'app', instanceId: 'original',
+        });
+        expect(readExecutionReply({
+            ...reply,
+            terminal: { status: 'completed', result: { success: true, data: { text: 'a'.repeat(521 * 1024) } } },
+        }, 'type')).toEqual({
+            kind: 'waitFailed', id: 'call', appId: 'app', instanceId: 'original',
+        });
+        expect(readExecutionReply({ ...reply, id: 'x'.repeat(257), terminal: { status: 'pending' } }, 'type')).toBeUndefined();
+        expect(readExecutionReply({ ...reply, appId: 'a'.repeat(129), terminal: { status: 'pending' } }, 'type')).toBeUndefined();
+        expect(readExecutionReply({ ...reply, instanceId: 'i'.repeat(257), terminal: { status: 'pending' } }, 'type')).toBeUndefined();
+        const getterTrap = { type: 'reply', appId: 'app', instanceId: 'original', status: 'tool', terminal: { status: 'pending' } };
+        Object.defineProperty(getterTrap, 'id', { enumerable: true, get() { throw new Error('getter must not run'); } });
+        expect(readExecutionReply(getterTrap, 'type')).toBeUndefined();
     });
 });

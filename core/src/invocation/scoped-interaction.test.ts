@@ -96,8 +96,8 @@ function fixture({ maxHeldSnapshotBytes, multiplicity = 'single', toolName = 'ed
         return { snapshot, turn };
     }
     const request = (snapshot: AppObservation, invocationId = 'call', value?: JsonValue): Invocation => ({
-        kind: 'tool', appId: snapshot.appId, invocationId, toolId: snapshot.tools[0]!.id, args: value === undefined ? {} : { value },
-        ...(multiplicity === 'multiple' ? { viewId: snapshot.views[0]!.id } : {}),
+        kind: 'tool', appId: snapshot.appId, invocationId, toolId: snapshot.tools[0]!.id, viewId: snapshot.views[0]!.id,
+        args: value === undefined ? {} : { value },
     });
     async function dispose() {
         turns.close();
@@ -264,13 +264,13 @@ it.each([
     ['allocated bytes', () => 'x'.repeat(INVOCATION_INPUT_LIMITS.maxApproxBytes)],
     ['unsafe depth', () => Array.from({ length: 164 }).reduce<JsonValue>(value => ({ value }), null)],
     ['sparse array', () => Array(1_000_000_000)],
-    ['routing input', () => undefined],
+    ['undeclared property', () => undefined],
 ])('refuses invalid or oversized %s input before authorization and keeps the ID unclaimed', async (kind, raw) => {
     const f = fixture();
     try {
         const { snapshot, turn } = await f.adopt();
         const valid = f.request(snapshot, 'a', 'valid');
-        const request = kind === 'routing input'
+        const request = kind === 'undeclared property'
             ? { ...valid, args: { view_id: 'page' } }
             : f.request(snapshot, 'a', raw());
         expect(await turn.invoke(request)).toMatchObject({ status: 'rejected', admitted: false });
@@ -399,7 +399,7 @@ it('rechecks receipt expiry after an asynchronous read policy allows it', async 
     } finally { gate.resolve(true); await f.dispose(); }
 });
 
-it('reports an inaccessible result when the completion clock fails and preserves deduplication', async () => {
+it('delivers the live receipt to an authorized waiter when the completion clock fails while preserving deduplication', async () => {
     const f = fixture(), gate = deferred(), entered = deferred();
     try {
         const { snapshot, turn } = await f.adopt();
@@ -413,10 +413,107 @@ it('reports an inaccessible result when the completion clock fails and preserves
         expect(f.interaction.inspect().activeInvocations).toBe(1);
         f.failClock(true);
         gate.resolve();
-        expect(await running).toMatchObject({ status: 'unavailable', admitted: true });
+        expect(await running).toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
         expect(f.interaction.inspect()).toMatchObject({ activeInvocations: 0, receiptEntries: 1, receiptContents: 0 });
+        expect(await f.interaction.readReceipt('call')).toMatchObject({ status: 'unavailable' });
         expect(await turn.invoke(f.request(snapshot))).toMatchObject({ status: 'unavailable', admitted: true });
-        expect(await turn.invoke(f.request(snapshot, 'new'))).toMatchObject({ status: 'rejected', admitted: false });
+        expect(await turn.invoke(f.request(snapshot, 'call', 'different'))).toMatchObject({
+            status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ID_CONFLICT' },
+        });
+        expect(await turn.invoke(f.request(snapshot, 'new'))).toMatchObject({
+            status: 'rejected', admitted: false, issue: { code: 'INVOCATION_CLOCK_INVALID' },
+        });
         expect(f.entries).toHaveLength(1);
     } finally { gate.resolve(); await f.dispose(); }
+});
+
+it('rechecks canReadReceipt before delivering a live receipt when retention fails', async () => {
+    const f = fixture(), gate = deferred(), entered = deferred();
+    try {
+        const { snapshot, turn } = await f.adopt();
+        f.controls.resolve = original => ({ async execute(context, originalContext) {
+            entered.resolve();
+            await gate.promise;
+            return original.execute(context, originalContext);
+        } });
+        const running = turn.invoke(f.request(snapshot));
+        await entered.promise;
+        f.failClock(true);
+        f.controls.canReadReceipt = () => false;
+        gate.resolve();
+        expect(await running).toMatchObject({ status: 'unavailable', admitted: true, invocationId: 'call' });
+        expect(f.interaction.inspect()).toMatchObject({ activeInvocations: 0, receiptEntries: 1, receiptContents: 0 });
+        expect(f.entries).toHaveLength(1);
+    } finally { gate.resolve(); await f.dispose(); }
+});
+
+it('uses monotonic performance.now() for default wait deadlines and receipt retention regardless of Date.now() jumps', async () => {
+    const identity = { appId: 'app', instanceId: 'monotonic-run' };
+    const core = createSnapshotCore(identity);
+    const projection = new SemanticProjectionCoordinator({ identity: () => identity });
+    const registry = createViewOwnedTools(identity.appId, identity.instanceId);
+    let wallClock = 1_000_000;
+    const dateSpy = vi.spyOn(Date, 'now').mockImplementation(() => wallClock);
+    const entered = deferred(), release = deferred();
+    let calls = 0;
+    registry.defineViewTypes([{ name: 'Doc', multiplicity: 'single', contextual: false, id: 'doc', tools: [{
+        name: 'write', description: 'Write document', inputSchema: { type: 'object', properties: { view_id: { type: 'string' } } },
+        async execute(args) {
+            calls++;
+            entered.resolve();
+            await release.promise;
+            return { success: true, data: { view_id: args.view_id ?? null } };
+        },
+    }] }]);
+    const commit = commitAppFrame(projection, registry, () => ({ views: [{ type: 'Doc', body: 'hi', refs: [] }] }));
+    if (!commit.ok) throw Error(commit.issue.message);
+    const published = projection.publishTo(core.committer, registry.viewTypes());
+    if (published.status === 'rejected') throw Error(published.issue.message);
+    const interaction = createAppInteraction(core.store, {
+        ...identity,
+        policy: {
+            project: ({ source }) => ({ views: source.views.map(v => ({ viewId: v.id, toolIds: v.toolIds })), refs: [], closeViewIds: [] }),
+            authorize: () => true, canReadReceipt: () => true,
+        },
+        execution: {
+            retain: () => ({ retainExecution: () => () => {}, release() {}, execution: {
+                resolve: source => source.kind === 'tool'
+                    ? { execute: context => registry.invokeTypeTool(source.tool, source.receiver, context.effectiveArgs) }
+                    : null,
+            } }),
+        },
+    });
+    const turns = createTurnCoordinator();
+    try {
+        const turn = turns.beginTurn();
+        const obs = await turn.observe([interaction]);
+        if (obs.status !== 'observed' || obs.apps[0]?.status !== 'observed') throw Error('observe failed');
+        const snap = obs.apps[0].observation;
+        expect(turn.adopt({ apps: [{ appId: snap.appId, instanceId: snap.instanceId,
+            views: snap.views.map(v => ({ viewId: v.id, toolIds: v.toolIds })), refs: [], closeViewIds: [] }] }).status).toBe('adopted');
+
+        // Jump wall clock backward before admission and forward during wait; monotonic deadlines must not drift or reject.
+        wallClock -= 60_000;
+        const req: Invocation = { kind: 'tool', appId: snap.appId, toolId: snap.tools[0]!.id, viewId: 'doc',
+            invocationId: 'wall-jump', args: { view_id: 'business-17' } };
+        const pending = turn.invoke(req, { timeoutMs: 250 });
+        await entered.promise;
+        wallClock += 180_000;
+        release.resolve();
+        expect(await pending).toMatchObject({
+            status: 'completed', admitted: true, result: { success: true, data: { view_id: 'business-17' } },
+        });
+        expect(calls).toBe(1);
+        // Receipt retention also uses monotonic clock, so a +180s Date.now jump must not expire the receipt.
+        expect(await interaction.readReceipt('wall-jump')).toMatchObject({ status: 'completed', admitted: true });
+    } finally {
+        release.resolve();
+        dateSpy.mockRestore();
+        turns.close();
+        interaction.close();
+        await interaction.whenClosed();
+        projection.close();
+        registry.dispose();
+        core.lifecycle.dispose();
+    }
 });

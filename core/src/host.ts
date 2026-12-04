@@ -11,5 +11,5 @@ export type {
 } from './invocation/app-interaction-types.js';
 export type {
     CommitResult, HoldResult, SnapshotCommitter, SnapshotCore, SnapshotDraftEnvelope, SnapshotHold, SnapshotLifecycle,
-    SnapshotPrepareIssue, SnapshotRead, SnapshotStore, SnapshotStoreOptions,
+    SnapshotRead, SnapshotStore, SnapshotStoreOptions,
 } from './snapshot/types.js';

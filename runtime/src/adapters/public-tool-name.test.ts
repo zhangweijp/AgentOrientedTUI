@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AppObservation } from '@aotui/core';
 import { createAppId } from '../spi/core/id-factory.js';
-import { buildPublicToolName, DESKTOP_TOOL_NAMES, projectToolNames } from './public-tool-name.js';
+import { DESKTOP_TOOL_NAMES, projectToolNames } from './public-tool-name.js';
 
 function snapshot(appId: string, ...pairs: [viewType: string, name: string][]): Pick<AppObservation, 'appId' | 'tools'> {
     return { appId: createAppId(appId), tools: pairs.map(([viewType, name]) => ({
@@ -12,9 +12,22 @@ function snapshot(appId: string, ...pairs: [viewType: string, name: string][]): 
 
 describe('fixed public Tool names', () => {
     it('uses three unambiguous components and reserves system controls separately', () => {
-        expect(buildPublicToolName('system_ide', 'FileDetail', 'edit_file')).toBe('system_ide-FileDetail-edit_file');
-        expect(buildPublicToolName('demo', 'A_B', 'C')).not.toBe(buildPublicToolName('demo', 'A', 'B_C'));
-        expect(buildPublicToolName('system', 'Editor', 'open_app')).toBe('system-Editor-open_app');
+        const [ide, first, second, system] = projectToolNames([
+            snapshot('system_ide', ['FileDetail', 'edit_file']),
+            snapshot('demo_a', ['A_B', 'C']),
+            snapshot('demo_b', ['A', 'B_C']),
+            snapshot('system', ['Editor', 'open_app']),
+        ], 'native');
+        expect(ide).toMatchObject({ status: 'ready' });
+        expect(first).toMatchObject({ status: 'ready' });
+        expect(second).toMatchObject({ status: 'ready' });
+        expect(system).toMatchObject({ status: 'ready' });
+        if (ide?.status !== 'ready' || first?.status !== 'ready' || second?.status !== 'ready' || system?.status !== 'ready') {
+            throw Error('Expected named tools');
+        }
+        expect([...ide.tools.keys()]).toEqual(['system_ide-FileDetail-edit_file']);
+        expect([...first.tools.keys()][0]?.slice('demo_a-'.length)).not.toBe([...second.tools.keys()][0]?.slice('demo_b-'.length));
+        expect([...system.tools.keys()]).toEqual(['system-Editor-open_app']);
         expect(Object.values(DESKTOP_TOOL_NAMES)).not.toContain('system-Editor-open_app');
     });
 
@@ -23,19 +36,29 @@ describe('fixed public Tool names', () => {
         for (const invalid of ['', 'bad-app', 'has space', '名字', 'has/slash']) {
             const args: [string, string, string] = ['valid', 'View', 'Tool'];
             args[index] = invalid;
-            expect(() => buildPublicToolName(...args)).toThrow(expect.objectContaining({
-                code: 'AOTUI_TOOL_NAME_INVALID', path: field,
-            }));
+            const [result] = projectToolNames([snapshot(args[0], [args[1], args[2]])], 'native');
+            if (field === 'appName') {
+                expect(result).toMatchObject({ status: 'rejected', issue: { code: 'AOTUI_TOOL_NAME_INVALID', path: 'appName' } });
+            } else {
+                expect(result).toMatchObject({
+                    status: 'ready', tools: new Map(),
+                    excluded: [{ code: 'AOTUI_TOOL_NAME_INVALID', path: field }],
+                });
+            }
         }
     });
     it.each([63, 64])('accepts complete native names of %i characters', length => {
-        expect(buildPublicToolName('a', 'b', 'x'.repeat(length - 4))).toHaveLength(length);
+        const [result] = projectToolNames([snapshot('a', ['b', 'x'.repeat(length - 4)])], 'native');
+        expect(result).toMatchObject({ status: 'ready', excluded: [] });
+        if (result?.status !== 'ready') throw Error('Expected named tool');
+        expect([...result.tools.keys()][0]).toHaveLength(length);
     });
     it('rejects a complete native name over 64 characters', () => {
-        expect(() => buildPublicToolName('a', 'b', 'x'.repeat(61))).toThrow(expect.objectContaining({
-            code: 'AOTUI_TOOL_NAME_INVALID', path: 'publicToolName',
-            message: expect.stringContaining('65 characters'),
-        }));
+        const [result] = projectToolNames([snapshot('a', ['b', 'x'.repeat(61)])], 'native');
+        expect(result).toMatchObject({
+            status: 'ready', tools: new Map(),
+            excluded: [{ code: 'AOTUI_TOOL_NAME_INVALID', path: 'publicToolName', message: expect.stringContaining('65 characters') }],
+        });
     });
     it('keeps a declaration name when a same-named declaration appears or disappears', () => {
         for (const pairs of [[['Editor', 'save']], [['Editor', 'save'], ['Search', 'save']], [['Editor', 'save']]] as [string,string][][]) {

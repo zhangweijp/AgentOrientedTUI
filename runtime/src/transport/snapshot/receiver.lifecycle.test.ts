@@ -41,11 +41,12 @@ it('keeps Runtime receipt time monotonic when the wall clock moves backwards', a
         const snapshot = first.observation;
         const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, views: [{ viewId: 'page', toolIds: [snapshot.tools[0].id] }], closeViewIds: [], refs: [] }] });
         if (adopted.status === 'rejected') throw Error(adopted.issue.message);
-        const request = { kind: 'tool' as const, appId, toolId: snapshot.tools[0].id, args: {} };
+        const request = { kind: 'tool' as const, appId, toolId: snapshot.tools[0].id, viewId: 'page', args: {} };
         expect(await turn.invoke({ ...request, invocationId: 'first' })).toMatchObject({ status: 'completed' });
         const clock = vi.spyOn(Date, 'now').mockReturnValue(0);
         try {
-            expect(await turn.invoke({ ...request, invocationId: 'second' })).toMatchObject({ status: 'completed' });
+            expect(await turn.invoke({ ...request, invocationId: 'second' }, { timeoutMs: 200 })).toMatchObject({ status: 'completed' });
+            clock.mockReturnValue(1_000_000);
             expect(await interaction.readReceipt('first')).toMatchObject({ status: 'completed' });
         } finally { clock.mockRestore(); }
         receiver.stop();

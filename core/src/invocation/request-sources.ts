@@ -71,13 +71,10 @@ export function captureOperation(app: SelectedApp, request: Invocation) {
     const receivers = app.receivers.get(request.toolId);
     const tool = tools[request.toolId];
     if (!receivers || !tool) return rejectOperation('TOOL_UNAVAILABLE', 'The adopted turn did not select this Tool.');
-    const single = tool.multiplicity === 'single';
     const { viewId } = request;
-    if (single && viewId !== undefined)
-        return rejectOperation('TOOL_INVALID_ARGS', 'Omit the receiving View ID for a single-instance ViewType.', '$.viewId');
-    if (!single && !isInstanceName(viewId))
+    if (!isInstanceName(viewId))
         return rejectOperation('TOOL_INVALID_ARGS', 'Supply the receiving View ID.', '$.viewId');
-    const receiver = viewId === undefined ? receivers.values().next().value : receivers.get(viewId);
+    const receiver = receivers.get(viewId);
     if (!receiver) return rejectOperation('TOOL_UNAVAILABLE', 'The selected View cannot receive this Tool in the adopted turn.', '$.viewId');
     const source: InvocationSource = Object.freeze({ ...origin, kind: 'tool', tool, receiver });
     return Object.freeze({ status: 'found' as const, source });

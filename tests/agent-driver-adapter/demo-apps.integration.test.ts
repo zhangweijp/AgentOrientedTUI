@@ -7,7 +7,8 @@ import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import { inspectObservation, modelCall, observeOne, watchUntil } from '../fixtures/batch-two-support.mjs';
 import { localModel, sourceContext, userText, wireTools } from '../fixtures/provider-mode-local.mjs';
 
-const views = (body: Parameters<typeof userText>[0]) => userText(body).filter((message: string) => message.startsWith('<view '));
+const views = (body: Parameters<typeof userText>[0]) =>
+    userText(body).flatMap((message: string) => [...message.matchAll(/<view\b[^>]*>[\s\S]*?<\/view>/g)].map(match => match[0]));
 
 async function demo(packageDir: string, initialize?: (folder: string) => Promise<AppLaunchConfig>) {
     const folder = await realpath(await mkdtemp(join(tmpdir(), 'aotui-demo-host-')));
@@ -89,18 +90,19 @@ it('loads real IDE pages, targets one FileDetail and writes only the selected fi
             return observed.status === 'observed' && observed.observation.tools.some(tool => tool.name === 'multi_open_file');
         });
         const a = join(app.folder, 'project', 'a.txt'), b = join(app.folder, 'project', 'b.txt');
-        const opened = await app.invoke('Workspace-multi_open_file', 'open IDE files', { filePaths: [a, b] });
+        const opened = await app.invoke('Workspace-multi_open_file', 'open IDE files', { args: { filePaths: [a, b] } });
         expect(views(opened.request).some((page: string) => page.includes('view_type="FileDetail"'))).toBe(false);
         const files = (await preview(app.running)).filter(view => view.type === 'FileDetail');
         expect(files).toHaveLength(2);
         const chosen = files.find(view => view.body.includes('IDE Bravo'))!;
         const exactEdit = await app.invoke('FileDetail-edit_file', 'edit literal escape exactly', {
-            view_id: chosen.id, oldString: oldLiteral, newString: newLiteral,
+            view_id: chosen.id, args: { oldString: oldLiteral, newString: newLiteral },
         });
         expect(views(exactEdit.request).join('\n')).toContain(oldLiteral);
         expect(await readFile(b, 'utf8')).toBe('IDE Bravo\n' + newLiteral);
-        const write = await app.invoke('FileDetail-write_file', 'write B only', { view_id: chosen.id, content: 'IDE B updated' });
-        expect(write.tool.schema.required).toEqual(['view_id', 'content']);
+        const write = await app.invoke('FileDetail-write_file', 'write B only', { view_id: chosen.id, args: { content: 'IDE B updated' } });
+        expect(write.tool.schema.required).toEqual(['view_id', 'args']);
+        expect(write.tool.schema.properties.args.required).toEqual(['content']);
         expect(views(write.request).join('\n')).toContain('IDE Alpha');
         expect(views(write.request).join('\n')).toContain('IDE Bravo');
         expect(await readFile(a, 'utf8')).toBe('IDE Alpha');
@@ -114,7 +116,7 @@ it('loads real IDE pages, targets one FileDetail and writes only the selected fi
 it('creates a real persisted Planning record and presents its detail on the next request', async () => {
     const app = await demo('planning-app', async folder => ({ planningDbPath: join(folder, 'planning.sqlite') }));
     try {
-        await app.invoke('PlanList-create_plan', 'create planning record', { title: 'Stage five plan' });
+        await app.invoke('PlanList-create_plan', 'create planning record', { args: { title: 'Stage five plan' } });
         const after = await app.run.step('Read Planner projection after the receipt');
         const pages = views(after.body);
         expect(pages).toContainEqual(expect.stringMatching(/view_type="PlanDetail"[\s\S]*Stage five plan/));
@@ -123,7 +125,7 @@ it('creates a real persisted Planning record and presents its detail on the next
         expect(marker).toBeTruthy();
         expect(list).not.toContain('Available references');
         const viewId = /view_id="([^"]+)"/.exec(list)![1];
-        await app.invoke('PlanList-open_plan', 'open Planning from the local marker', { plan: `$ref.${app.appId}.${viewId}.${marker![1]}` });
+        await app.invoke('PlanList-open_plan', 'open Planning from the local marker', { args: { plan: `$ref.${app.appId}.${viewId}.${marker![1]}` } });
         expect((await readFile(join(app.folder, 'planning.sqlite'))).subarray(0, 15).toString()).toBe('SQLite format 3');
     } finally { await app.close(); }
 }, 20_000);
@@ -132,7 +134,7 @@ it('presents real Terminal output and routes tail updates to the selected openin
     const app = await demo('terminal-app', async projectPath => ({ projectPath }));
     try {
         await app.invoke('TerminalConsole-new_terminal_and_send_command', 'start fixture terminal', {
-            command: "printf '\\033[31mAOTUI-DEMO-OUTPUT\\033[0m'",
+            args: { command: "printf '\\033[31mAOTUI-DEMO-OUTPUT\\033[0m'" },
         });
         const terminal = await watchUntil(async () => (await preview(app.running)).find(view =>
             view.type === 'Terminal' && view.body.includes('AOTUI-DEMO-OUTPUT') && !view.body.includes('Status:** running')));
@@ -144,14 +146,14 @@ it('presents real Terminal output and routes tail updates to the selected openin
         expect(terminalMarkup).not.toContain('\u001b');
         expect((await preview(app.running)).find(view => view.id === terminal.id)?.viewInstanceId).toBe(terminal.viewInstanceId);
 
-        await app.invoke('TerminalConsole-new_terminal_and_send_command', 'start second terminal', { command: 'printf SECOND-TERMINAL' });
+        await app.invoke('TerminalConsole-new_terminal_and_send_command', 'start second terminal', { args: { command: 'printf SECOND-TERMINAL' } });
         const second = await watchUntil(async () => (await preview(app.running)).find(view =>
             view.type === 'Terminal' && view.body.includes('SECOND-TERMINAL') && view.id !== terminal.id));
         const outputTails = async () => Object.fromEntries((await preview(app.running)).filter(view => view.type === 'Terminal').map(view => [
             view.id, Number(/\*\*Output Tail:\*\* (\d+) lines/.exec(view.body)?.[1]),
         ]));
         expect(await outputTails()).toEqual({ [terminal.id]: 50, [second.id]: 50 });
-        await app.invoke('Terminal-load_more_output', 'expand second terminal output', { view_id: second.id, tail_lines: 3 });
+        await app.invoke('Terminal-load_more_output', 'expand second terminal output', { view_id: second.id, args: { tail_lines: 3 } });
         expect(await outputTails()).toEqual({ [terminal.id]: 50, [second.id]: 53 });
 
         const turn = app.desktop.beginTurn();
@@ -167,7 +169,8 @@ it('presents real Terminal output and routes tail updates to the selected openin
             {
                 await expect(turn.invoke({ kind: 'closeView', appId: app.appId, viewId: second.id, invocationId: 'close second terminal' }))
                     .resolves.toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
-                await expect(turn.invoke({ kind: 'tool', appId: app.appId, toolId: open.id, invocationId: 'reopen terminal',
+                const openView = snapshot.views.find(view => view.toolIds.includes(open.id))!;
+                await expect(turn.invoke({ kind: 'tool', appId: app.appId, toolId: open.id, viewId: openView.id, invocationId: 'reopen terminal',
                     args: { command: 'printf REOPENED-TERMINAL' } }))
                     .resolves.toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
                 await expect(turn.invoke({ kind: 'tool', appId: app.appId, toolId: expand.id, viewId: second.id,
@@ -181,7 +184,7 @@ it('presents real Terminal output and routes tail updates to the selected openin
         } finally { expect(turn.release()).toEqual([]); }
 
         await app.invoke('TerminalConsole-new_terminal_and_send_command', 'start cancellable Terminal command', {
-            command: 'printf "%s" "$$" > live-terminal.pid; exec sleep 20',
+            args: { command: 'printf "%s" "$$" > live-terminal.pid; exec sleep 20' },
         });
         const pid = await watchUntil(async () => Number(await readFile(join(app.folder, 'live-terminal.pid'), 'utf8').catch(error => {
             if (error.code === 'ENOENT') return '';

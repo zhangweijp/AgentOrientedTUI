@@ -60,14 +60,14 @@ export async function runManagedHost(localPath: string, dataDirectory: string) {
                 if (!tool) throw Error('Tool unavailable');
                 const offered = plan.tools.find(candidate => candidate.route?.toolId === tool.id);
                 if (!offered) throw Error('Native Tool unavailable');
-                const outcome = await adopted.invokeNative(offered.name, { view_id: view.id, ...request.args }, `example-${index}`);
+                const outcome = await adopted.invokeNative(offered.name, { view_id: view.id, args: request.args }, `example-${index}`);
                 if (outcome.kind !== 'invocation' || outcome.result.status !== 'completed' || !outcome.result.result.success)
                     throw Error(JSON.stringify(outcome));
                 outcomes.push(outcome.result);
             }
             const consoleTool = plan.ptcTools.find(tool => tool.appId === secondary.appId && tool.name.endsWith('-ordinary'));
             if (!consoleTool) throw Error('PTC Tool unavailable');
-            const called = await adopted.invokePtc(consoleTool.name, { view_id: otherView.id, text: '$ref.literal' }, undefined, 'example-0', 1);
+            const called = await adopted.invokePtc(consoleTool.name, { view_id: otherView.id, args: { text: '$ref.literal' } }, undefined, 'example-0', 1);
             if (called.kind !== 'invocation' || called.result.status !== 'completed' || !called.result.result.success)
                 throw Error(JSON.stringify(called));
             if (called.result.instanceId !== secondary.instanceId || called.result.invocationId !== adopted.deriveInvocationId('example-0', 1))

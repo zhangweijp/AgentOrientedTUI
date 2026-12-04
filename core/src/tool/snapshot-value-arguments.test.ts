@@ -119,12 +119,12 @@ it('resolves only the explicitly selected slots and does not reinterpret expande
     } finally { f.close(); }
 });
 it.each([
-    [{ nominal: body }, [], 'REF_TYPE_MISMATCH'],
+    [{ nominal: body }, [], 'TOOL_INVALID_ARGS'],
     [{ nominal: addr('plain[0]') }, [{ param: 'nominal' }], 'REF_TYPE_MISMATCH'],
     [{ nominal: [addr('people[0]')] }, [{ param: 'nominal', index: 0 }], 'TOOL_INVALID_ARGS'],
     [{ nominal: addr('people[0].email') }, [{ param: 'nominal' }], 'REF_TYPE_MISMATCH'],
     [{ labels: [addr('plain[0]')] }, [{ param: 'labels', index: 0 }], 'REF_TYPE_MISMATCH'],
-    [{ labels: [addr('people[0]'), body] }, [{ param: 'labels', index: 0 }], 'REF_TYPE_MISMATCH'],
+    [{ labels: [addr('people[0]'), body] }, [{ param: 'labels', index: 0 }], 'TOOL_INVALID_ARGS'],
     [{ labels: addr('plain') }, [{ param: 'labels' }], 'TOOL_INVALID_ARGS'],
     [{ labels: addr('people') }, [{ param: 'labels' }], 'TOOL_INVALID_ARGS'],
     [{ text: addr('people[0]') }, [{ param: 'text' }], 'REF_VALUE_UNSUPPORTED'],

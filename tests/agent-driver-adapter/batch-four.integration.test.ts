@@ -14,13 +14,14 @@ it('validates the actual budgeted Provider request and permits operations only f
         { strict: false, inputBudget: () => ({ contextWindow: INPUT + OUTPUT, maxOutputTokens: OUTPUT }) });
     try {
         const running = await f.desktop.openApp('files');
-        await run.step('Open both files', ['a.txt', 'b.txt'].map(name => modelCall(name, operations.open, { name })));
+        await run.step('Open both files', ['a.txt', 'b.txt'].map(name => modelCall(name, operations.open, { args: { name } })));
         const previews = await filesPreview(running);
         const a = previews.find(view => view.name === 'a.txt')!, b = previews.find(view => view.name === 'b.txt')!;
         const page = (wire: Parameters<typeof userText>[0], id: string) =>
-            userText(wire).find((message: string) => message.startsWith('<view ') && message.includes('view_id="' + id + '"'));
+            userText(wire).flatMap((message: string) => [...message.matchAll(/<view\b[^>]*>[\s\S]*?<\/view>/g)].map(match => match[0]))
+                .find((block: string) => block.includes('view_id="' + id + '"'));
         const call = (id: string, viewId: string, text: string) =>
-            modelCall(id, operations.edit, { view_id: viewId, expected: fileRef({ id: viewId }), text });
+            modelCall(id, operations.edit, { view_id: viewId, args: { expected: fileRef({ id: viewId }), text } });
         const action = (id: string, name: string, viewId: string, note?: string) =>
             modelCall(id, 'system-' + name, { app_id: filesApp, view_id: viewId, ...(note ? { note } : {}) });
 
@@ -77,17 +78,17 @@ it('keeps the original model Turn when a healthy Worker Commit exceeds receiver 
     try {
         const running = await f.desktop.openApp('files');
         const directory = await f.turn(running);
-        expect(await directory.invoke(operations.open, 'a', { name: 'a.txt' })).toMatchObject(completed);
+        expect(await directory.invoke(operations.open, 'a', { args: { name: 'a.txt' } })).toMatchObject(completed);
         const original = await f.turn(running);
         const a = original.snapshot.views.find(view => view.name === 'a.txt')!;
         await writeFile(join(f.folder, 'b.txt'), 'too large '.repeat(1024 * 1024));
-        expect(await original.invoke(operations.open, 'large', { name: 'b.txt' })).toMatchObject(completed);
+        expect(await original.invoke(operations.open, 'large', { args: { name: 'b.txt' } })).toMatchObject(completed);
         for (const reading of [await running.preview(), await inspectObservation(f.desktop, running)])
             expect(reading).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
         expect(original.turn.isCurrent).toBe(true);
         expect(original.turn.inspectRef(fileAddress(a), 'value')).toEqual({ status: 'ready', value: 'Alpha' });
         await writeFile(join(f.folder, 'b.txt'), 'b'.repeat(4_600_000));
-        expect(await original.invoke(operations.open, 'reload-b', { name: 'b.txt' })).toMatchObject(completed);
+        expect(await original.invoke(operations.open, 'reload-b', { args: { name: 'b.txt' } })).toMatchObject(completed);
         const after = await f.turn(running);
         expect(after.presentation.views).toHaveLength(3);
         expect(after.snapshot.views.find(view => view.name === 'b.txt')?.body.length).toBeGreaterThan(4_600_000);

@@ -165,7 +165,6 @@ describe('Snapshot metadata boundary', () => {
         input.refs[refId]!.value.text = text.repeat(600);
         input.views[0]!.toolIds = [];
         const frame = { ...input, tools: {} };
-        const bytes = canonicalBytes(frame);
         expect(prepareSnapshotContent(frame, { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: measureJson(frame, SNAPSHOT_RECEIVE_LIMITS) }))
             .toMatchObject({ ok: true, value: { bytes: expect.any(Number) } });
         expect(prepareSnapshotContent(frame, { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: measureJson(frame, SNAPSHOT_RECEIVE_LIMITS) - 1 }))
@@ -269,7 +268,7 @@ describe('LT-02 first-seal ViewType Tool schema normalization', () => {
         expect((omittedReq[0] as { tools: readonly { inputSchema: any }[] }).tools[0]!.inputSchema.required).toEqual([]);
     });
 
-    it('rejects missing explicit wire root additionalProperties, duplicate/unknown required, and reserved view_id', () => {
+    it('rejects missing explicit wire root additionalProperties and duplicate/unknown required, while allowing business view_id', () => {
         expect(() => captureViewTypes(viewTypeWith({
             type: 'object', properties: { a: { type: 'string' } }, required: ['a'],
         }), SNAPSHOT_RECEIVE_LIMITS)).toThrow(expect.objectContaining({
@@ -281,8 +280,11 @@ describe('LT-02 first-seal ViewType Tool schema normalization', () => {
         expect(() => captureViewTypes(viewTypeWith({
             type: 'object', properties: { a: { type: 'string' } }, required: ['missing'], additionalProperties: false,
         }), SNAPSHOT_RECEIVE_LIMITS)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID' }));
-        expect(() => captureViewTypes(viewTypeWith({
-            type: 'object', properties: { view_id: { type: 'string' } }, additionalProperties: false,
-        }), SNAPSHOT_RECEIVE_LIMITS)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID' }));
+        const withBusinessViewId = captureViewTypes(viewTypeWith({
+            type: 'object', properties: { view_id: { type: 'string' } }, required: ['view_id'], additionalProperties: false,
+        }), SNAPSHOT_RECEIVE_LIMITS);
+        expect((withBusinessViewId[0] as { tools: readonly { inputSchema: any }[] }).tools[0]!.inputSchema).toEqual({
+            type: 'object', properties: { view_id: { type: 'string' } }, required: ['view_id'], additionalProperties: false,
+        });
     });
 });

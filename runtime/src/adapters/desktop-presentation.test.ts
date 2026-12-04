@@ -28,7 +28,7 @@ function appFixture(id: string) {
             consumers: [{ appId, instanceId, viewId: 'b_2', viewInstanceId: 'm:2' }],
         }],
     };
-    const app = { appId, instanceId, installationId: id, name: id, status: 'running' } as const satisfies AppDiscoveryInfo;
+    const app = { appId, instanceId, installationId: id, registrationId: id + '-registration', name: id, status: 'running' } as const satisfies AppDiscoveryInfo;
     return { snapshot, app };
 }
 
@@ -128,6 +128,24 @@ async function usingProjection<T>(input: FixtureInput, run: (
 }
 
 const projectFixture = (input: FixtureInput) => usingProjection(input, projectDesktop);
+
+it('keeps duplicate names visible as single-line labels without admitting the omitted page', async () => {
+    const { app, snapshot } = appFixture('names');
+    const name = '同名 <& "\n[click](item)\u001b';
+    const complete = { ...snapshot, views: snapshot.views.map(view => ({ ...view, name })) };
+    const layout = new Map<string, ViewPresentation>([['m:2', { kind: 'omitted' }]]);
+    const plan = await projectFixture({ apps: [{ snapshot: complete, layout }], catalog: [{ app }], capabilities: [] });
+    expect(plan.views.map(view => view.viewId)).toEqual(['a_1']);
+    expect(plan.views[0]?.content).toContain('view_name="同名 &lt;&amp; &quot;&#10;[click](item)\\u{001b}"');
+    const names = plan.desktop.split('\n').filter(line => line.includes('view_name: "同名'));
+    expect(names).toHaveLength(2);
+    expect(names[0]).toContain('view_id: a_1');
+    expect(names[1]).toContain('view_id: b_2');
+    for (const line of names) expect(line).toContain('&#10;&#91;click&#93;&#40;item&#41;&#92;u{001b}');
+    expect(plan.adoption.apps[0]?.views).toEqual([{ viewId: 'a_1', toolIds: [toolId('names')] }]);
+    expect(nativeInvocation(plan, 'names-File-write', { view_id: 'b_2', args: { value: 7 } }, 'omitted'))
+        .toMatchObject({ status: 'rejected', issue: { code: 'TOOL_UNAVAILABLE' } });
+});
 
 type Plan = ReturnType<typeof projectDesktop>;
 function nativeInvocation(plan: Plan, name: string, input: unknown, invocationId: string) {
@@ -233,7 +251,7 @@ describe('shared Desktop projection', () => {
             ]);
             expect(hinted.desktop).toContain('view_id: a_1 [open; collapse, close]');
             expect(hinted.desktop).toContain('view_id: b_2 [collapsed; expand, close]');
-            expect(nativeInvocation(hinted, 'notes-File-write', { view_id: 'a_1', value: 7 }, 'same')).toMatchObject({
+            expect(nativeInvocation(hinted, 'notes-File-write', { view_id: 'a_1', args: { value: 7 } }, 'same')).toMatchObject({
                 status: 'rejected', issue: { code: 'TOOL_UNAVAILABLE' },
             });
             const restored = project('body');
@@ -250,12 +268,12 @@ describe('shared Desktop projection', () => {
             expect(sources[0]?.policy).toHaveBeenCalledTimes(1);
             expect(sources[0]?.core.store.inspect().activeHolds).toBe(1);
             expect(restored.tools.map(tool => tool.name)).toContain(DESKTOP_TOOL_NAMES.inspectRef);
-            expect(nativeInvocation(restored, 'notes-File-write', { view_id: 'a_1', value: '$ref.notes.a_1.number' }, 'same'))
+            expect(nativeInvocation(restored, 'notes-File-write', { view_id: 'a_1', args: { value: '$ref.notes.a_1.number' } }, 'same'))
                 .toEqual({ status: 'ready', invocation: {
                     kind: 'tool', appId: 'notes', toolId: toolId('notes'), viewId: 'a_1', invocationId: 'same',
                     args: { value: 'notes.a_1.number' }, refSlots: [{ param: 'value' }],
                 } });
-            expect(nativeInvocation(restored, 'notes-File-write', { value: 7 }, 'bad')).toMatchObject({
+            expect(nativeInvocation(restored, 'notes-File-write', { args: { value: 7 } }, 'bad')).toMatchObject({
                 status: 'rejected', issue: { code: 'TOOL_INVALID_ARGS', path: '$.view_id' },
             });
         });
@@ -302,7 +320,7 @@ describe('shared Desktop projection', () => {
         expect(issues).toEqual([]);
         expect(desktop).not.toMatch(/hidden|view_id: .*stale/);
         expect(tools.map(tool => tool.name)).not.toContain('stale-File-write');
-        expect(tools[0]?.inputSchema.properties).toMatchObject({ value: { anyOf: [expect.anything(), expect.anything()] } });
+        expect(tools[0]?.inputSchema.properties).toMatchObject({ args: { properties: { value: { anyOf: [expect.anything(), expect.anything()] } } } });
     });
 
     it('uses a four-state catalog even when there are no sampled pages for an App', async () => {
@@ -313,7 +331,7 @@ describe('shared Desktop projection', () => {
         const { desktop, adoption } = await projectFixture({
             apps: [starting, running, closing],
             catalog: [
-                { app: { installationId: registered.installationId, name: registered.name, status: 'registered' } },
+                { app: { installationId: registered.installationId, registrationId: registered.registrationId, name: registered.name, status: 'registered' } },
                 { app: { ...starting.app, status: 'starting' } }, running,
                 { app: { ...closing.app, status: 'closing' }, issue: { code: 'CLOSE_PENDING', message: 'Resource held' } },
             ],
@@ -361,19 +379,19 @@ it('does not offer a Tool when only a folded page of that type enabled it in the
 it('separates native routing from a captured JSON business object', async () => {
     const { app, snapshot } = appFixture('notes');
     const plan = await projectFixture({ apps: [{ snapshot }], catalog: [{ app }], capabilities: [] });
-    const input = { view_id: 'b_2', value: { nested: [1] } };
+    const input = { view_id: 'b_2', args: { value: { nested: [1] } } };
     const routed = nativeInvocation(plan, 'notes-File-write', input, 'call');
-    input.value.nested.push(2);
+    input.args.value.nested.push(2);
     expect(routed).toMatchObject({ status: 'ready', invocation: { viewId: 'b_2', args: { value: { nested: [1] } } } });
     if (routed.status !== 'ready') throw new Error('Expected captured input');
     expect(routed.invocation.args).not.toHaveProperty('view_id');
     expect(Object.isFrozen(routed.invocation.args.value)).toBe(true);
     const get = vi.fn(() => 'b_2');
-    const badReceiver = Object.defineProperty({ value: 1 }, 'view_id', { enumerable: true, get });
+    const badReceiver = Object.defineProperty({ args: { value: 1 } }, 'view_id', { enumerable: true, get });
     expect(nativeInvocation(plan, 'notes-File-write', badReceiver, 'call')).toMatchObject({
         status: 'rejected', issue: { code: 'TOOL_INVALID_ARGS', path: '$.view_id' },
     });
-    const badValue = Object.defineProperty({ view_id: 'b_2' }, 'value', { enumerable: true, get });
+    const badValue = { view_id: 'b_2', args: Object.defineProperty({}, 'value', { enumerable: true, get }) };
     expect(nativeInvocation(plan, 'notes-File-write', badValue, 'call')).toMatchObject({
         status: 'rejected', issue: { code: 'INVOCATION_INVALID', path: '$["value"]' },
     });
@@ -635,7 +653,7 @@ it('keeps plans bound to the original Turn when both observations have identical
         expect(latest.turn.adopt(selectionFor(first.plan))).toMatchObject({ status: 'rejected' });
         expect(first.turn.isCurrent).toBe(true);
         const invoke = ({ plan, turn }: typeof first, invocationId: string, value: string) => {
-            const request = nativeInvocation(plan, 'notes-File-write', { view_id: 'b_2', value }, invocationId);
+            const request = nativeInvocation(plan, 'notes-File-write', { view_id: 'b_2', args: { value } }, invocationId);
             if (request.status !== 'ready') throw new Error(JSON.stringify(request.issue));
             return turn.invoke(request.invocation);
         };

@@ -1,12 +1,12 @@
 import type { Issue } from '../errors.js';
 import { isInstanceName, isRefId, isToolName, isViewTypeName, SNAPSHOT_SCHEMA_VERSION } from './types.js';
-import { canonicalJson, sameJson, copyJson, createJsonCopier, JsonCopyLimitError, measureWireJson, SnapshotDataError, type JsonCopyLimits } from './json.js';
+import { canonicalJson, sameJson, copyJson, createJsonCopier, isSnapshotDataError, JsonCopyLimitError, measureWireJson, SnapshotDataError, type JsonCopyLimits } from './json.js';
 import { SNAPSHOT_RECEIVE_LIMITS, refKey } from './snapshot-support.js';
 import { MAX_REF_ADDRESS_BYTES } from '../tool/ref-path.js';
 import { compileCapturedToolParameters, compileValueSchema, getCapturedToolParameters, sealWireToolParameters } from '../tool/tool-parameters.js';
 import type { SnapshotDraftEnvelope, MinimalViewType } from './types.js';
 import type {
-    JsonValue, PreparedAppSnapshotDraft, ToolDescriptor,
+    JsonValue, PreparedAppSnapshotDraft,
 } from './types.js';
 
 type Plain = Readonly<Record<string, JsonValue>>;
@@ -96,7 +96,7 @@ function publicDraftPath(path: string, input: unknown): string {
 }
 
 function rejected(error: unknown, envelope?: SnapshotDraftEnvelope, input?: unknown): SnapshotValidationFailure {
-    const issue: Issue = error instanceof SnapshotDataError
+    const issue: Issue = isSnapshotDataError(error)
         ? Object.freeze({ code: error instanceof JsonCopyLimitError && error.limit === 'bytes' ? 'SNAPSHOT_CAPACITY' : error.code,
             path: publicDraftPath(error.path, input), message: error.message })
         : Object.freeze({
@@ -117,7 +117,7 @@ export function captureViewTypes(input: unknown, limits: JsonCopyLimits): readon
         if (error instanceof JsonCopyLimitError)
             throw new SnapshotDataError('SNAPSHOT_CAPACITY', '$.viewTypes', 'ViewType declaration exceeds the frame data boundary: ' + error.message +
                 ' (maxDepth=' + limits.maxDepth + ', maxNodes=' + limits.maxNodes + ', maxApproxBytes=' + limits.maxApproxBytes + ')');
-        if (error instanceof SnapshotDataError) throw new SnapshotDataError('SNAPSHOT_INVALID', '$.viewTypes' + error.path.slice(1), error.message);
+        if (isSnapshotDataError(error)) throw new SnapshotDataError('SNAPSHOT_INVALID', '$.viewTypes' + error.path.slice(1), error.message);
         throw error;
     }
     const names = new Set<string>();
@@ -182,7 +182,6 @@ export function captureViewTypes(input: unknown, limits: JsonCopyLimits): readon
 /** Semantics over JSON already owned by this local capture or the Receiver. */
 export function validateCapturedSnapshot(
     copied: JsonValue, types?: readonly MinimalViewType[],
-    previousTools?: (appId: string, instanceId: string) => Readonly<Record<string, ToolDescriptor>> | undefined,
 ): CapturedDraft {
     try {
         const root = obj(copied, '$');
@@ -192,7 +191,6 @@ export function validateCapturedSnapshot(
         const appId = str(root.appId, '$.appId');
         if (!isInstanceName(appId)) fail('$.appId', 'Invalid App ID');
         const instanceId = str(root.instanceId, '$.instanceId');
-        const previous = previousTools?.(appId, instanceId);
         int(root.sourceEpoch, '$.sourceEpoch', 1);
 
         const views = list(root.views, '$.views');
@@ -343,7 +341,7 @@ export function validateCapturedSnapshot(
                     !compileCapturedToolParameters(schema, canonicalJson(schema), definition.inputSchema))
                     fail(path + '.inputSchema', 'Expected a supported normalized Tool parameter schema');
             } else if (!getCapturedToolParameters(schema) &&
-                !compileCapturedToolParameters(schema, canonicalJson(schema), previous?.[id]?.inputSchema)) {
+                !compileCapturedToolParameters(schema, canonicalJson(schema))) {
                 fail(path + '.inputSchema', 'Expected a supported normalized Tool parameter schema');
             }
             if (!activeTools.has(id)) fail(path, 'Tool requires at least one enabled View binding');
@@ -358,7 +356,6 @@ export function validateCapturedSnapshot(
 export function prepareSnapshotContent(
     input: unknown,
     limits: JsonCopyLimits = SNAPSHOT_RECEIVE_LIMITS,
-    previousTools?: (appId: string, instanceId: string) => Readonly<Record<string, ToolDescriptor>> | undefined,
     types?: readonly MinimalViewType[],
     retainedBudget = Number.MAX_SAFE_INTEGER,
 ): SnapshotValidation<PreparedContent> {
@@ -371,7 +368,7 @@ export function prepareSnapshotContent(
     } catch (error) {
         return rejected(error, envelope, input);
     }
-    const captured = validateCapturedSnapshot(copied, types, previousTools);
+    const captured = validateCapturedSnapshot(copied, types);
     if (!captured.ok) return captured;
     const { draft } = captured;
     try {

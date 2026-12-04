@@ -28,13 +28,14 @@ it('preserves authored Markdown and visibly escapes control characters on the ac
     const window = new Window();
     try {
         const running = await f.desktop.openApp('files');
-        await run.step('Open Markdown file', [modelCall('open', operations.open, { name: 'b.txt' })]);
+        await run.step('Open Markdown file', [modelCall('open', operations.open, { args: { name: 'b.txt' } })]);
         const selected = (await filesPreview(running)).find(view => view.name === 'b.txt')!;
-        const pageText = (wire: Parameters<typeof userText>[0]) => userText(wire).find((text: string) =>
-            text.startsWith('<view ') && text.includes('view_id="' + selected.id + '"'));
+        const pageText = (wire: Parameters<typeof userText>[0]) =>
+            userText(wire).flatMap((text: string) => [...text.matchAll(/<view\b[^>]*>[\s\S]*?<\/view>/g)].map(match => match[0]))
+                .find((block: string) => block.includes('view_id="' + selected.id + '"'));
         const literal = String.raw`literal \u{001b}`;
         const invalid = 'raw control ' + String.fromCodePoint(0x1b) + ' and ' + literal;
-        const input = { view_id: selected.id, expected: fileRef(selected), text: invalid };
+        const input = { view_id: selected.id, args: { expected: fileRef(selected), text: invalid } };
 
         const candidate = f.desktop.beginTurn();
         let independent;
@@ -52,7 +53,8 @@ it('preserves authored Markdown and visibly escapes control characters on the ac
         expect(wireTools(shown.body)).toContainEqual(expect.objectContaining({ name: 'run_code' }));
         const decoded = new window.DOMParser().parseFromString(pageText(shown.body)!, 'text/xml');
         expect(decoded.querySelectorAll('view')).toHaveLength(1);
-        expect(decoded.documentElement.getAttributeNames()).toEqual(['view_id', 'view_type', 'app_id', 'app_name', 'tools']);
+        expect(decoded.documentElement.getAttributeNames()).toEqual(['view_id', 'view_type', 'view_name', 'app_id', 'app_name', 'tools']);
+        expect(decoded.documentElement.getAttribute('view_name')).toBe('b.txt');
         expect(decoded.documentElement.textContent).toContain('# b.txt\n\n' + file);
         expect(decoded.documentElement.textContent).toContain('[Current text](text)');
         expect(decoded.documentElement.textContent).not.toContain('Available references');
@@ -79,7 +81,7 @@ it('preserves authored Markdown and visibly escapes control characters on the ac
         const repaired = 'Markdown recovery\r\n\r\n' + AUTHOR_TABLE;
         await writeFile(join(f.folder, 'b.txt'), repaired);
         const recovery = await f.turn(running, new Map([[selected.viewInstanceId, { kind: 'omitted' }]]));
-        expect(await recovery.invoke(operations.open, 'refresh-external', { name: 'b.txt' })).toMatchObject(completed);
+        expect(await recovery.invoke(operations.open, 'refresh-external', { args: { name: 'b.txt' } })).toMatchObject(completed);
         const after = await run.step('Read the current repaired Markdown');
         expect(pageText(after.body)).toContain('Markdown recovery&#13;');
         expect(pageText(after.body)).not.toContain('raw control');

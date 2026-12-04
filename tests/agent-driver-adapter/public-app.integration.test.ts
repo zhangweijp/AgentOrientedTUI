@@ -86,7 +86,8 @@ export default createApp({ app_name: ${JSON.stringify(name)}, async initialize(a
 } });
 `;
 
-const openTargets = (content: unknown) => String(content).startsWith('<view ');
+const viewBlocks = (content: unknown) => typeof content === 'string'
+    ? [...content.matchAll(/<view\b[^>]*>[\s\S]*?<\/view>/g)].map(match => match[0]) : [];
 const grants: AppInteractionPolicy['project'] = ({ source }) => ({
     views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), refs: Object.values(source.refs).map(({ ownerViewId: viewId, id: refId }) => ({ viewId, refId })),
     closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
@@ -109,7 +110,9 @@ it('uses a packed SDK factory and stable native alias when the original receiver
         const a = metadataView.views.find(view => view.name === 'A.txt')!;
         const b = metadataView.views.find(view => view.name === 'B.txt')!;
         const edit = running.appId + '-Detail-edit';
-        const route = (viewId: string, text: string) => ({ view_id: viewId, selected: '$ref.' + running.appId + '.' + viewId + '.selection', text });
+        const route = (viewId: string, text: string) => ({
+            view_id: viewId, args: { selected: '$ref.' + running.appId + '.' + viewId + '.selection', text },
+        });
         const prepare = async () => {
             const context = await source.getContext();
             await context.adopt?.();
@@ -117,9 +120,10 @@ it('uses a packed SDK factory and stable native alias when the original receiver
         };
         const original = await prepare();
         const schema = original.tools[edit]!.inputSchema;
-        expect(schema).toMatchObject({ jsonSchema: { required: ['view_id', 'selected', 'text'],
-            properties: { view_id: { type: 'string' }, selected: { type: 'string' } } } });
-        const rendered = original.messages.filter(item => openTargets(item.content)).map(item => String(item.content));
+        expect(schema).toMatchObject({ jsonSchema: { required: ['view_id', 'args'], properties: {
+            view_id: { type: 'string' }, args: { required: ['selected', 'text'], properties: { selected: { type: 'string' } } },
+        } } });
+        const rendered = original.messages.flatMap(item => viewBlocks(item.content));
         expect(rendered.some(item => item.includes('# File guide'))).toBe(true);
         expect(rendered.join('\n')).not.toContain(a.viewInstanceId);
         expect(rendered.join('\n')).not.toContain('region=');
@@ -140,7 +144,7 @@ it('uses a packed SDK factory and stable native alias when the original receiver
         expect(await folded.executeTool?.('system-expand_view', { app_id: running.appId, view_id: a.id }, 'expand-a'))
             .toMatchObject({ outcomeStatus: 'succeeded' });
         expect(await folded.executeTool?.(edit, route(a.id, 'Still not granted'), 'not-yet-a')).toMatchObject({ outcomeStatus: 'rejected' });
-        expect(await folded.executeTool?.(running.appId + '-Index-mode', { mode: 'disable' }, 'disable-b'))
+        expect(await folded.executeTool?.(running.appId + '-Index-mode', { args: { mode: 'disable' } }, 'disable-b'))
             .toMatchObject({ outcomeStatus: 'succeeded' });
         await folded.release?.();
 
@@ -188,7 +192,7 @@ it('keeps an actual starting owner in the catalog and preserves the healthy peer
         const initial = await source.getContext();
         await initial.adopt?.();
         expect(initial.tools['startup-Detail-edit']).toBeDefined();
-        const run = (mode: string) => initial.executeTool?.(app.appId + '-Index-mode', { mode }, mode);
+        const run = (mode: string) => initial.executeTool?.(app.appId + '-Index-mode', { args: { mode } }, mode);
         expect(await run('fault')).toMatchObject({ outcomeStatus: 'succeeded', result: { issue: 'SNAPSHOT_INVALID' } });
         expect(await inspectObservation(desktop, app)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
         const degraded = await source.getContext();

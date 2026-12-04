@@ -86,7 +86,7 @@ let callId = 0;
 function schema(tools: Record<string, Tool>, name: string) {
     const result = (tools[name]?.inputSchema as { jsonSchema?: Schema } | undefined)?.jsonSchema;
     assert.ok(result, `${name} exposes a JSON Schema`);
-    return result;
+    return JSON.parse(JSON.stringify(result)) as Schema;
 }
 function literal(schema: Schema | undefined, type: string): Schema {
     const branch = schema?.type === type ? schema : schema?.anyOf?.find(branch => branch.type === type);
@@ -130,6 +130,8 @@ try {
             mcp: { enabled: false, disabledItems: [] }, skill: { enabled: false, disabledItems: [] },
         } });
     const session = await manager.ensureSession(topicId);
+    // Keep automatic inference stopped during direct Source/App setup steps and enable it only around explicit model turns.
+    session.agentDriver.stop();
     assert.equal(session.sources.aotui.constructor.name, 'SemanticAOTUIDrivenSource');
     const source = session.sources.aotui;
     const installed = (installationId: string) => {
@@ -164,7 +166,7 @@ try {
     }
     function checkIdeStatus(messages: readonly { role: string; content: unknown }[], state: 'registered' | 'running') {
         const { appId } = installed(ideInstallation);
-        const directory = messages.find(message => message.role === 'user' && String(message.content).startsWith('<desktop>'));
+        const directory = messages.find(message => message.role === 'user' && typeof message.content === 'string' && message.content.includes('<desktop>'));
         const instance = state === 'running' ? `    - app_id: ${appId}\n` : '';
         assert.ok(String(directory?.content).includes(`    - installation_id: ${ideInstallation}\n${instance}    - Status: ${state}`));
     }
@@ -190,11 +192,16 @@ try {
     async function wire(label: string, toolNames: { present: string[]; absent: string[] }) {
         const marker = 'Synthetic capture ' + label;
         provider.replyNext({ label, text: fixtureReply });
-        await manager.sendMessage(topicId, marker);
-        const request = await capturedWire(label, toolNames);
-        assert.ok(request.messages.some(message => message.role === 'user' && message.content === marker));
-        await waitFor(async () => session.agentDriver.getState(), state => state === 'idle', 'model fixture completion');
-        return request;
+        session.agentDriver.start();
+        try {
+            await manager.sendMessage(topicId, marker);
+            const request = await capturedWire(label, toolNames);
+            assert.ok(request.messages.some(message => message.role === 'user' && message.content === marker));
+            await waitFor(async () => session.agentDriver.getState(), state => state === 'idle', 'model fixture completion');
+            return request;
+        } finally {
+            session.agentDriver.stop();
+        }
     }
 
     const lifecycle: Record<string, unknown> = cases.lifecycle = {};
@@ -306,8 +313,8 @@ try {
     await context(async current => {
         assert.match(view(current, planAppId, 'PlanList', 'plan_list'), /No unfinished plans/);
         const createSchema = schema(current.tools, create);
-        assert.ok(!createSchema.required?.includes('view_id'));
-        const phases = createSchema.properties?.phases;
+        assert.deepEqual(createSchema.required, ['args']);
+        const phases = createSchema.properties?.args?.properties?.phases;
         const phase = literal(literal(phases, 'array').items, 'object');
         assert.match(literal(phases, 'string').description ?? '', /\$ref\.app_id\.view_id\.ref_id/);
         planningFacts.createSchema = phases;
@@ -319,14 +326,14 @@ try {
         assert.equal(tasks.items?.properties?.description?.type, 'string');
         assert.equal(phase.additionalProperties, false);
         assert.equal(phase.properties?.todos, undefined);
-        assert.deepEqual(disabledRequest.definitions?.find(tool => tool.function.name === create)?.function.parameters.properties?.phases,
-            JSON.parse(JSON.stringify(phases)));
+        assert.deepEqual(disabledRequest.definitions?.find(tool => tool.function.name === create)?.function.parameters.properties?.args?.properties?.phases,
+            phases);
         for (const [label, phase, path] of [
             ['malformedTasks', { title: 'Design', tasks: ['bad task'] }, '$.phases[0].tasks[0]'],
             ['retiredTodos', { title: 'Design', todos: [{ title: 'Retired' }] }, '$.phases[0]'],
             ['mixedTasksAndTodos', { title: 'Design', tasks: [{ title: 'Valid task' }], todos: [{ title: 'Retired' }] }, '$.phases[0]'],
         ] as const) {
-            const reply = await invoke(current, create, { title: label, phases: [phase] });
+            const reply = await invoke(current, create, { args: { title: label, phases: [phase] } });
             planningFacts[label] = reply;
             assert.equal(reply.outcomeStatus, 'rejected');
             assert.equal(reply.error?.code, 'TOOL_INVALID_ARGS');
@@ -336,7 +343,7 @@ try {
     }, current => !!current.tools[create]);
     await context(async current => {
         const phase = { title: 'Design tasks', tasks: [{ title: 'Accepted tasks', description: 'Concrete task' }] };
-        const reply = await invoke(current, create, { title: 'Plan tasks', phases: [phase] });
+        const reply = await invoke(current, create, { args: { title: 'Plan tasks', phases: [phase] } });
         assert.equal(reply.outcomeStatus, 'succeeded');
         planningFacts.created = reply;
     });
@@ -349,33 +356,33 @@ try {
     }, current => planDetail(current).includes('Plan tasks'));
     const beforeAdd = await database();
     await context(async current => {
-        const tasks = schema(current.tools, addPhase).properties?.tasks;
+        const tasks = schema(current.tools, addPhase).properties?.args?.properties?.tasks;
         const item = literal(literal(tasks, 'array').items, 'object');
         planningFacts.addPhaseSchema = tasks;
         assert.deepEqual(item.required, ['title']);
         assert.equal(item.properties?.description?.type, 'string');
         const plan = planAddress(current, 'plan_detail_current');
-        const reply = await invoke(current, addPhase, { plan, title: 'Malformed phase', tasks: ['bad'] });
+        const reply = await invoke(current, addPhase, { args: { plan, title: 'Malformed phase', tasks: ['bad'] } });
         planningFacts.malformedAddPhase = reply;
         assert.equal(reply.outcomeStatus, 'rejected');
         assert.equal(reply.error?.code, 'TOOL_INVALID_ARGS');
         assert.ok(reply.error?.message.includes('$.tasks[0]'));
         assert.deepEqual(await database(), beforeAdd);
-        const missingTitle = await invoke(current, addPhase, { plan, title: 'Missing title phase', tasks: [{ description: 'bad' }] });
+        const missingTitle = await invoke(current, addPhase, { args: { plan, title: 'Missing title phase', tasks: [{ description: 'bad' }] } });
         planningFacts.missingTaskTitle = missingTitle;
         assert.equal(missingTitle.outcomeStatus, 'rejected');
         assert.equal(missingTitle.error?.code, 'TOOL_INVALID_ARGS');
         assert.ok(missingTitle.error?.message.includes('$.tasks[0].title'));
         assert.deepEqual(await database(), beforeAdd);
-        assert.equal((await invoke(current, addPhase, { plan, title: 'Added phase', tasks: [{ title: 'Added task' }] })).outcomeStatus, 'succeeded');
+        assert.equal((await invoke(current, addPhase, { args: { plan, title: 'Added phase', tasks: [{ title: 'Added task' }] } })).outcomeStatus, 'succeeded');
     });
     await context(async current => {
-        const reply = await invoke(current, planAppId + '-PlanDetail-complete_phase', { phase: planAddress(current, 'current_phase') });
+        const reply = await invoke(current, planAppId + '-PlanDetail-complete_phase', { args: { phase: planAddress(current, 'current_phase') } });
         assert.equal(reply.outcomeStatus, 'succeeded');
     }, current => planDetail(current).includes('Added phase'));
     await context(async current => {
         assert.match(planDetail(current), /\[Added task\]\(pending_tasks\[0\]\)/);
-        const reply = await invoke(current, planAppId + '-PlanDetail-complete_task', { task: planAddress(current, 'pending_tasks[0]') });
+        const reply = await invoke(current, planAppId + '-PlanDetail-complete_task', { args: { task: planAddress(current, 'pending_tasks[0]') } });
         assert.equal(reply.outcomeStatus, 'succeeded');
     }, current => planDetail(current).includes('[Added phase](current_phase)'));
     planningFacts.refCalls = ['Plan', 'Phase', 'Task'];
@@ -384,11 +391,11 @@ try {
     await manager.setSourceItemEnabled(topicId, 'apps', ideInstallation, true);
     const reopenedIde = await context(openIde);
     await context(async current => {
-        assert.equal((await invoke(current, addWorkspace, { folderPath: project })).outcomeStatus, 'succeeded');
+        assert.equal((await invoke(current, addWorkspace, { args: { folderPath: project } })).outcomeStatus, 'succeeded');
     }, current => !!current.tools[addWorkspace]);
     await context(async current => {
         assert.ok(!schema(current.tools, workspace).required?.includes('view_id'));
-        assert.equal((await invoke(current, workspace, { filePaths: [file] })).outcomeStatus, 'succeeded');
+        assert.equal((await invoke(current, workspace, { args: { filePaths: [file] } })).outcomeStatus, 'succeeded');
     }, current => !!current.tools[workspace]);
     const hoverFacts: Record<string, unknown> = cases.hover = { source: greet, column17: greet[16] };
     assert.equal(greet[16], 'g');
@@ -398,7 +405,7 @@ try {
             assert.ok(target);
             assert.equal(schema(current.tools, hover).properties?.view_id?.type, 'string');
             assert.ok(schema(current.tools, hover).required?.includes('view_id'));
-            return { id: target.id, reply: await invoke(current, hover, { view_id: target.id, line, character }) };
+            return { id: target.id, reply: await invoke(current, hover, { view_id: target.id, args: { line, character } }) };
         }, current => !!current.tools[hover]);
         assert.equal(reply.outcomeStatus, 'succeeded', JSON.stringify(reply));
         const receipt = reply.result as { message: string; view_id: string };
@@ -458,12 +465,20 @@ try {
     const compactMarker = 'Synthetic capture ' + compactLabel;
     provider.replyNext({ label: compactLabel, calls: [modelCall(compactionCallId, compactionTool, compactionInput)],
         beforeReply: () => provider.replyNext({ label: continuedLabel, text: fixtureReply }) });
-    await manager.sendMessage(topicId, compactMarker);
-    const compactGuideRequest = await capturedWire(compactLabel, { present: [compactionTool, open], absent: [create] });
-    assert.ok(compactGuideRequest.messages.some(message => message.role === 'user' && message.content === compactMarker));
-    assert.deepEqual(modelViews(compactGuideRequest.messages).filter(page => page.appId === planAppId).map(page => page.markup), [guide.markup]);
+    let compactGuideRequest: Awaited<ReturnType<typeof capturedWire>>;
+    let compactedGuideRequest: Awaited<ReturnType<typeof capturedWire>>;
+    session.agentDriver.start();
+    try {
+        await manager.sendMessage(topicId, compactMarker);
+        compactGuideRequest = await capturedWire(compactLabel, { present: [compactionTool, open], absent: [create] });
+        assert.ok(compactGuideRequest.messages.some(message => message.role === 'user' && message.content === compactMarker));
+        assert.deepEqual(modelViews(compactGuideRequest.messages).filter(page => page.appId === planAppId).map(page => page.markup), [guide.markup]);
 
-    const compactedGuideRequest = await capturedWire(continuedLabel, { present: [compactionTool, open, close], absent: [create] });
+        compactedGuideRequest = await capturedWire(continuedLabel, { present: [compactionTool, open, close], absent: [create] });
+        await waitFor(async () => session.agentDriver.getState(), state => state === 'idle', 'compaction continuation completion');
+    } finally {
+        session.agentDriver.stop();
+    }
     assert.deepEqual(modelViews(compactedGuideRequest.messages).filter(page => page.appId === planAppId), []);
     assert.ok(!compactedGuideRequest.messages.some(message => message.content?.includes('Synthetic capture ')));
     const compactedHistory = compactedGuideRequest.messages.filter(message => message.role === 'assistant' || message.role === 'tool');
@@ -487,7 +502,6 @@ try {
         .find(part => part.type === 'tool-result' && part.toolCallId === compactionCallId);
     assert.ok(storedReceipt?.type === 'tool-result' && storedReceipt.output.type === 'json');
     assert.deepEqual(storedReceipt.output.value, compacted);
-    await waitFor(async () => session.agentDriver.getState(), state => state === 'idle', 'compaction continuation completion');
 
     await context(async current => {
         const result = await invoke(current, open, { installation_id: planInstallation });

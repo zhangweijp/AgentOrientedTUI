@@ -3,7 +3,21 @@ import type { ModelMessage } from 'ai';
 import type { ContextRegion, MessageWithTimestamp } from './interfaces.js';
 
 function normalizeRegion(region?: ContextRegion): ContextRegion {
-  return region ?? 'session';
+  if (region === undefined) {
+    return 'session';
+  }
+  if (region === 'static' || region === 'session' || region === 'projection') {
+    return region;
+  }
+  throw new TypeError(`Unsupported context region: ${String(region)}`);
+}
+
+export function validateContextMessage(message: MessageWithTimestamp): ContextRegion {
+  const region = normalizeRegion(message.region);
+  if (region === 'projection' && (message.role !== 'user' || typeof message.content !== 'string')) {
+    throw new TypeError('Projection messages must have role "user" and string text content.');
+  }
+  return region;
 }
 
 function stripTiming(message: MessageWithTimestamp): ModelMessage {
@@ -29,13 +43,20 @@ export function getToolResultIds(message: ModelMessage): string[] {
     part?.type === 'tool-result' && typeof part.toolCallId === 'string' ? [part.toolCallId] : []);
 }
 
-function findMatchingAssistantIndex(messages: readonly ModelMessage[], toolIndex: number): number | null {
-  const toolResultIds = new Set(getToolResultIds(messages[toolIndex]));
+function findMatchingAssistantIndex(messages: readonly ModelMessage[], lastToolIndex: number): number | null {
+  const toolResultIds = new Set<string>();
+  let cursor = lastToolIndex;
+  while (cursor >= 0 && messages[cursor]?.role === 'tool') {
+    for (const id of getToolResultIds(messages[cursor]!)) {
+      toolResultIds.add(id);
+    }
+    cursor -= 1;
+  }
   if (toolResultIds.size === 0) {
     return null;
   }
 
-  for (let index = toolIndex - 1; index >= 0; index -= 1) {
+  for (let index = cursor; index >= 0; index -= 1) {
     const message = messages[index];
     if (message.role === 'assistant') {
       const toolCallIds = getClientToolCallIds(message);
@@ -50,40 +71,6 @@ function findMatchingAssistantIndex(messages: readonly ModelMessage[], toolIndex
   }
 
   return null;
-}
-
-function maybeExpandAssistantTail(messages: readonly ModelMessage[], assistantIndex: number): number {
-  const assistantMessage = messages[assistantIndex];
-  if (assistantMessage.role !== 'assistant' || getClientToolCallIds(assistantMessage).length > 0) {
-    return assistantIndex;
-  }
-
-  let cursor = assistantIndex - 1;
-  while (cursor >= 0 && messages[cursor]?.role === 'tool') {
-    cursor -= 1;
-  }
-
-  const candidateAssistantIndex = cursor;
-  if (candidateAssistantIndex < 0) {
-    return assistantIndex;
-  }
-
-  const candidateAssistant = messages[candidateAssistantIndex];
-  if (candidateAssistant.role !== 'assistant') {
-    return assistantIndex;
-  }
-
-  const candidateToolCallIds = new Set(getClientToolCallIds(candidateAssistant));
-  if (candidateToolCallIds.size === 0) {
-    return assistantIndex;
-  }
-
-  const toolMessages = messages.slice(candidateAssistantIndex + 1, assistantIndex);
-  const matched = toolMessages.some((message) =>
-    getToolResultIds(message).some((toolCallId) => candidateToolCallIds.has(toolCallId)),
-  );
-
-  return matched ? candidateAssistantIndex : assistantIndex;
 }
 
 export function splitActiveTail<T extends ModelMessage>(messages: readonly T[]): {
@@ -111,8 +98,13 @@ export function splitActiveTail<T extends ModelMessage>(messages: readonly T[]):
       };
     }
     tailStart = assistantIndex;
-  } else if (lastMessage.role === 'assistant') {
-    tailStart = maybeExpandAssistantTail(messages, lastIndex);
+  } else if (lastMessage.role === 'assistant' && getClientToolCallIds(lastMessage).length === 0) {
+    // A completed assistant reply (including any preceding tool group) settles into Static
+    // so projection-only continuations end with the current user Projection instead of assistant prefill.
+    return {
+      sessionMessages: [...messages],
+      activeTailMessages: [],
+    };
   }
 
   return {
@@ -121,36 +113,139 @@ export function splitActiveTail<T extends ModelMessage>(messages: readonly T[]):
   };
 }
 
-export function assembleContextRegions(messages: readonly MessageWithTimestamp[], previous: readonly string[] = []) {
-  const byTime = (left: MessageWithTimestamp, right: MessageWithTimestamp) => left.timestamp - right.timestamp;
-  const staticMessages = messages
-    .filter((message) => normalizeRegion(message.region) === 'static')
-    .sort(byTime);
+type ToolMessageWithTimestamp = Extract<ModelMessage, { role: 'tool' }> & {
+  timestamp: number;
+  region?: ContextRegion;
+};
 
-  const sessionMessages = messages
-    .filter((message) => normalizeRegion(message.region) === 'session')
-    .sort(byTime);
+type ToolGroup = {
+  region: ContextRegion;
+  pending: Set<string>;
+  messages: ToolMessageWithTimestamp[];
+};
 
-  const dynamicMessages = messages
-    .filter((message) => normalizeRegion(message.region) === 'dynamic')
-    .sort((a, b) => a.timestamp - b.timestamp)
-    .map(stripTiming);
+export function pairHistoryToolMessages(
+  messages: readonly MessageWithTimestamp[],
+  onWarn?: (message: string) => void,
+): MessageWithTimestamp[] {
+  const groups = new Map<number, ToolGroup>();
+  const firstCall = new Map<string, ToolGroup>();
+  for (const [index, message] of messages.entries()) {
+    const pending = new Set(getClientToolCallIds(message));
+    if (pending.size === 0) continue;
+    const group: ToolGroup = { region: normalizeRegion(message.region), pending, messages: [] };
+    groups.set(index, group);
+    for (const id of pending) if (!firstCall.has(id)) firstCall.set(id, group);
+  }
 
-  const requestMessages = messages
-    .filter((message) => message.region === 'request')
-    .sort((a, b) => a.timestamp - b.timestamp)
-    .map(stripTiming);
+  const latestCall = new Map<string, ToolGroup>();
+  for (const [index, message] of messages.entries()) {
+    const group = groups.get(index);
+    if (group) for (const id of getClientToolCallIds(message)) latestCall.set(id, group);
+    if (message.role !== 'tool') continue;
+    if (!Array.isArray(message.content) || message.content.length === 0) {
+      onWarn?.('Dropping malformed tool message with empty content');
+      continue;
+    }
+
+    // Provider IDs can repeat across requests. Reuse the latest matching
+    // declaration and repair timestamp-skewed result-first history when none precedes it.
+    const matched = new Map<ToolGroup, ToolMessageWithTimestamp['content']>();
+    for (const part of message.content) {
+      if (part?.type !== 'tool-result' || typeof part.toolCallId !== 'string') continue;
+      const owner = latestCall.get(part.toolCallId) ?? firstCall.get(part.toolCallId);
+      if (!owner?.pending.delete(part.toolCallId)) continue;
+      const parts = matched.get(owner);
+      if (parts) parts.push(part);
+      else matched.set(owner, [part]);
+    }
+    if (!matched.size) {
+      onWarn?.('Dropping tool message without a matching pending assistant tool-call');
+      continue;
+    }
+    for (const [owner, content] of matched) {
+      owner.messages.push({ ...message, region: owner.region, content } as ToolMessageWithTimestamp);
+    }
+  }
+
+  return messages.flatMap((message, index) =>
+    message.role === 'tool' ? [] : [message, ...(groups.get(index)?.messages ?? [])]);
+}
+
+interface StableUnit {
+  readonly timestamp: number;
+  readonly region: ContextRegion;
+  readonly messages: readonly ModelMessage[];
+}
+
+function groupContiguousToolUnits(messages: readonly MessageWithTimestamp[]): StableUnit[] {
+  const units: StableUnit[] = [];
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index]!;
+    if (message.role === 'assistant' && getClientToolCallIds(message).length > 0) {
+      const grouped: ModelMessage[] = [stripTiming(message)];
+      while (index + 1 < messages.length && messages[index + 1]?.role === 'tool') {
+        index += 1;
+        grouped.push(stripTiming(messages[index]!));
+      }
+      units.push({ timestamp: message.timestamp, region: normalizeRegion(message.region), messages: grouped });
+    } else {
+      units.push({ timestamp: message.timestamp, region: normalizeRegion(message.region), messages: [stripTiming(message)] });
+    }
+  }
+  return units;
+}
+
+export function assembleContextRegions(
+  messages: readonly MessageWithTimestamp[],
+  previous: readonly string[] = [],
+  onWarn?: (message: string) => void,
+) {
+  const byTime = (left: { timestamp: number }, right: { timestamp: number }) => left.timestamp - right.timestamp;
+  const historyMessages: MessageWithTimestamp[] = [];
+  const projectionParts: string[] = [];
+
+  for (const message of messages) {
+    const region = validateContextMessage(message);
+    if (region === 'projection') {
+      if (typeof message.content === 'string' && message.content.length > 0) {
+        projectionParts.push(message.content);
+      }
+    } else {
+      historyMessages.push(message);
+    }
+  }
+
+  historyMessages.sort(byTime);
+  const pairedHistory = pairHistoryToolMessages(historyMessages, onWarn);
+
+  const staticMessages: MessageWithTimestamp[] = [];
+  const sessionMessages: MessageWithTimestamp[] = [];
+  for (const message of pairedHistory) {
+    if (normalizeRegion(message.region) === 'static') {
+      staticMessages.push(message);
+    } else {
+      sessionMessages.push(message);
+    }
+  }
+
+  const projectionMessages: ModelMessage[] = projectionParts.length === 0
+    ? []
+    : [{ role: 'user', content: projectionParts.length === 1 ? projectionParts[0]! : projectionParts.join('\n\n') }];
 
   const { sessionMessages: compactedSessionMessages, activeTailMessages } = splitActiveTail(sessionMessages);
   const instructions = staticMessages.filter(message => message.role === 'system').map(stripTiming);
-  const stable = [...staticMessages.filter(message => message.role !== 'system'), ...compactedSessionMessages].sort(byTime);
+  const staticUnits = groupContiguousToolUnits(staticMessages.filter(message => message.role !== 'system'));
+  const stableUnits = [...staticUnits, ...groupContiguousToolUnits(compactedSessionMessages)].sort(byTime);
   const repeats = new Map<string, number>();
-  const entries = new Map(stable.map(message => {
-    const modelMessage = stripTiming(message);
-    const digest = createHash('sha256').update(JSON.stringify([normalizeRegion(message.region), message.timestamp, modelMessage])).digest('base64url');
+  const entries = new Map(stableUnits.map(unit => {
+    const payload = unit.messages.length === 1
+      ? [unit.region, unit.timestamp, unit.messages[0]]
+      : [unit.region, unit.timestamp, unit.messages];
+    const digest = createHash('sha256').update(JSON.stringify(payload)).digest('base64url');
     const occurrence = repeats.get(digest) ?? 0;
     repeats.set(digest, occurrence + 1);
-    return [digest + ':' + occurrence, modelMessage] as const;
+    return [digest + ':' + occurrence, unit.messages] as const;
   }));
   // A newly settled request can predate a Static page first shown with it.
   // Keep their adopted order, rebuilding only when an earlier entry was removed.
@@ -159,7 +254,7 @@ export function assembleContextRegions(messages: readonly MessageWithTimestamp[]
     : [...entries.keys()];
 
   return { order, messages: [
-    ...instructions, ...order.map(key => entries.get(key)!), ...dynamicMessages,
-    ...activeTailMessages.map(stripTiming), ...requestMessages,
+    ...instructions, ...order.flatMap(key => entries.get(key)!), ...projectionMessages,
+    ...activeTailMessages.map(stripTiming),
   ] };
 }

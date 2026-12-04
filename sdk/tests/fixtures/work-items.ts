@@ -83,7 +83,7 @@ export function defineWorkViewTypes(change: Change, options: WorkItemOptions) {
 }
 
 export const label = 'Selected [work] \\ item';
-export const selectedViewPrefix = 'billing_export_2026_11';
+const selectedViewPrefix = 'billing_export_2026_11';
 export const selectedViewId = 'billing_export_2026_11_3';
 export const otherViewId = 'billing_export_2026_11_2';
 const initialItems = [0, false, '', null, { nested: [1, [false]] }] as const;

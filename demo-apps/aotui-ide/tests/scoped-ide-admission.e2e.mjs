@@ -215,7 +215,8 @@ try {
         const { turn, observation } = await capture(app);
         const filePath = path.join(root, 'created.txt'), content = 'created\n' + 'z'.repeat(110 * KiB);
         const toolId = observation.tools.find(tool => tool.name === 'create_file').id;
-        const request = { kind: 'tool', appId: observation.appId, invocationId: 'actually-written', toolId, args: { filePath, content } };
+        const viewId = observation.views.find(view => view.toolIds.includes(toolId)).id;
+        const request = { kind: 'tool', appId: observation.appId, invocationId: 'actually-written', toolId, viewId, args: { filePath, content } };
         try {
             adopt(turn, observation);
             assert.ok(fileViewBytes(observation) + Buffer.byteLength(content) > 8 * MiB);

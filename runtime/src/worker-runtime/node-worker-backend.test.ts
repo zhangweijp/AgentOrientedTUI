@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { WORKER_MESSAGE_LIMITS } from '../adapters/worker-message-capture.js';
+import { WORKER_MESSAGE_LIMITS } from '../transport/worker-message-capture.js';
 import { build } from 'esbuild';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { createRuntime } from '../index.js';
@@ -24,7 +24,7 @@ beforeAll(async () => {
     await build({
         entryPoints: {
             'worker-runtime/index': join(runtime, 'src/worker-runtime/index.ts'),
-            'adapters/node-worker-transport': join(runtime, 'src/adapters/node-worker-transport.ts'),
+            'transport/node-worker-transport': join(runtime, 'src/transport/node-worker-transport.ts'),
         },
         outdir: temp, bundle: true, platform: 'node', format: 'esm', packages: 'external',
     });
@@ -94,7 +94,7 @@ beforeAll(async () => {
             publish();
         } });
     `);
-    ({ nodeWorkerBackend: backend } = await import(pathToFileURL(join(temp, 'adapters', 'node-worker-transport.js')).href));
+    ({ nodeWorkerBackend: backend } = await import(pathToFileURL(join(temp, 'transport', 'node-worker-transport.js')).href));
 });
 
 afterAll(async () => {

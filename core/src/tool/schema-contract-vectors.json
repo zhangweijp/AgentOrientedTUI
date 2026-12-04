@@ -174,6 +174,108 @@
       "invalidInputs": [{ "a": 1 }],
       "coreExtraOk": false,
       "sdkExtraOk": false
+    },
+    {
+      "name": "business-properties-named-view-id-args-ref-slots",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "view_id": { "type": "string" },
+          "args": { "type": "array", "items": { "type": "string" } },
+          "refSlots": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["view_id", "args"],
+        "additionalProperties": false
+      },
+      "expect": "valid",
+      "validInputs": [{ "view_id": "remote-17", "args": ["a"] }, { "view_id": "remote-17", "args": [], "refSlots": ["x"] }],
+      "invalidInputs": [{ "view_id": 1, "args": [] }, { "args": [] }]
+    },
+    {
+      "name": "safe-numeric-domain-and-unicode",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "count": { "type": "number", "minimum": -9007199254740991, "maximum": 9007199254740991 },
+          "label": { "type": "string", "minLength": 1 }
+        },
+        "required": ["count", "label"],
+        "additionalProperties": false
+      },
+      "expect": "valid",
+      "validInputs": [
+        { "count": 9007199254740991, "label": "😀" },
+        { "count": -9007199254740991, "label": "\uFDD0" },
+        { "count": 0.25, "label": "中文" }
+      ],
+      "invalidInputs": [
+        { "count": 9007199254740992, "label": "ok" },
+        { "count": -9007199254740992, "label": "ok" },
+        { "count": 0, "label": "" }
+      ]
+    },
+    {
+      "name": "integer-inclusive-minimum",
+      "schema": {
+        "type": "object",
+        "properties": { "count": { "type": "integer", "minimum": 1 } },
+        "required": ["count"],
+        "additionalProperties": false
+      },
+      "expect": "valid",
+      "validInputs": [{ "count": 1 }, { "count": 42 }],
+      "invalidInputs": [{ "count": 0 }, { "count": 1.5 }, {}]
+    },
+    {
+      "name": "unsupported-exclusive-minimum",
+      "schema": {
+        "type": "object",
+        "properties": { "count": { "type": "integer", "exclusiveMinimum": 0 } },
+        "required": ["count"],
+        "additionalProperties": false
+      },
+      "expect": "unsupported"
+    },
+    {
+      "name": "nullable-anyof-and-optional-absence",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "label": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+          "note": { "type": "string" }
+        },
+        "required": ["label"],
+        "additionalProperties": false
+      },
+      "expect": "valid",
+      "validInputs": [{ "label": "ok" }, { "label": null }, { "label": "ok", "note": "hi" }],
+      "invalidInputs": [{}, { "label": 1 }, { "label": "ok", "note": null }],
+      "preserveExact": { "label": null }
+    },
+    {
+      "name": "invalid-type-array-nullable",
+      "schema": {
+        "type": "object",
+        "properties": { "label": { "type": ["string", "null"] } }
+      },
+      "expect": "invalid"
+    },
+    {
+      "name": "unsupported-schema-additional-properties",
+      "schema": {
+        "type": "object",
+        "properties": { "meta": { "type": "object", "additionalProperties": { "type": "string" } } }
+      },
+      "expect": "unsupported"
+    },
+    {
+      "name": "unsupported-root-anyof",
+      "schema": {
+        "type": "object",
+        "properties": { "a": { "type": "string" } },
+        "anyOf": [{ "required": ["a"] }]
+      },
+      "expect": "unsupported"
     }
   ],
   "valueSchemas": [
@@ -282,6 +384,32 @@
       "expect": "valid",
       "validValues": [["ok", true]],
       "invalidValues": [["ok"], ["ok", true, 1], [1, true]]
+    },
+    {
+      "name": "integer-inclusive-minimum-value",
+      "schema": { "type": "integer", "minimum": 1 },
+      "expect": "valid",
+      "validValues": [1, 2],
+      "invalidValues": [0, 1.5, null]
+    },
+    {
+      "name": "unsupported-exclusive-minimum-value",
+      "schema": { "type": "integer", "exclusiveMinimum": 0 },
+      "expect": "unsupported",
+      "issuePath": "$.exclusiveMinimum"
+    },
+    {
+      "name": "nullable-anyof-value",
+      "schema": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+      "expect": "valid",
+      "validValues": ["ok", null],
+      "invalidValues": [1, {}]
+    },
+    {
+      "name": "invalid-type-array-value",
+      "schema": { "type": ["string", "null"] },
+      "expect": "invalid",
+      "issuePath": "$.type"
     }
   ]
 }

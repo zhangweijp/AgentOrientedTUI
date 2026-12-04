@@ -35,3 +35,7 @@ See [SCOPED_IDE.md](./SCOPED_IDE.md) for tool contracts, limits and cleanup. See
 The default JavaScript/TypeScript backend is the pinned native 7.0.2 candidate with a same-version shutdown backport, currently qualified on darwin-arm64. Installed App artifacts include the executable; source builds require Go 1.26.2.
 
 See [LSP_SETUP.md](./LSP_SETUP.md) for language server configuration details.
+
+## Verification
+
+Run `npm test` for the IDE's unit tests. Run `npm run test:run` to rebuild the App and also exercise its View Tools, workspace creation lifecycle and Runtime integration.

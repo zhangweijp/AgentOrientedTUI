@@ -1,10 +1,9 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { canonicalJson, utf8Size } from '../snapshot/json.js';
 import { TOOL_SCHEMA_COMPILATION_BYTES } from '../snapshot/snapshot-support.js';
 import { createSnapshotCore } from '../snapshot/store.js';
 import { SNAPSHOT_SCHEMA_VERSION, type JsonValue } from '../snapshot/types.js';
 import { compileToolParameters, getCapturedToolParameters } from './tool-parameters.js';
-import { createViewOwnedTools } from './view-owned-tools.js';
 
 const limit = TOOL_SCHEMA_COMPILATION_BYTES;
 function boundarySchema(bytes: number) {

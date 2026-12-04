@@ -5,10 +5,10 @@ export type { ViewToolInvocationTerminal } from './tool/invocation-terminal.js';
 export type { AppLaunchConfig } from './app/app-config.interface.js';
 export type { AppID, DesktopID } from './app/identity.js';
 export { isInstanceName, isRefId, isToolName, isViewTypeName } from './snapshot/types.js';
-export type { JsonObject, JsonValue, MinimalViewType, PreparedAppSnapshotDraft, RefScope, ToolDescriptor, ViewMultiplicity, ViewSnapshot } from './snapshot/types.js';
+export type { JsonObject, JsonValue, MinimalViewType, RefScope, ToolDescriptor, ViewMultiplicity, ViewSnapshot } from './snapshot/types.js';
 export {
     canonicalJson, checkJsonLimits, checkWireJson, copyJson, copyWireJson,
-    isSafeJsonNumber, MAX_SAFE_JSON_NUMBER, sanitizeDiagnosticText, SnapshotDataError, utf8Size,
+    isSafeJsonNumber, isSnapshotDataError, MAX_SAFE_JSON_NUMBER, sanitizeDiagnosticText, SnapshotDataError, utf8Size,
     type JsonCopyLimits,
 } from './snapshot/json.js';
 export { compileToolParameters, compileValueSchema } from './tool/tool-parameters.js';

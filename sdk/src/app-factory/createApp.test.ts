@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { runInNewContext } from 'node:vm';
-import type { PreparedAppSnapshotDraft } from '@aotui/core';
+import type { PreparedAppSnapshotDraft } from '@aotui/core/producer';
 import { bindAuthor } from '../../tests/fixtures/static-tool-cases.mjs';
 import * as SDK from '../index.js';
 import { createApp, defineViewType, type AppAuthorContext, type FrameRef, type ViewType } from '../index.js';
@@ -20,7 +20,7 @@ function draftOf(app: ReturnType<typeof bind>) {
 describe('TypeScript App factory', () => {
     it('exports the SDK author API and captures factory metadata without reading accessors', () => {
         expect(Object.keys(SDK).sort()).toEqual([
-            'AOTUIError', 'createApp', 'defineViewType', 'refParam',
+            'createApp', 'defineViewType', 'refParam',
         ]);
         const initialize = vi.fn();
         const readName = vi.fn(() => 'file_app');

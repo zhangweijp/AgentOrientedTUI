@@ -13,26 +13,41 @@ const business = (properties: Schema, required: string[] = []) => {
 const compile = (inputSchema: Schema, multiplicity: 'multiple' | 'single' = 'multiple') =>
     projectNativeToolSchema({ inputSchema, viewType: 'Editor', multiplicity });
 const props = (schema: Schema) => schema.properties as Schema;
+const argsProps = (schema: Schema) => ((schema.properties as Schema).args as Schema).properties as Schema;
 const marker = { 'x-aotui-ref-kind': 'File', 'x-aotui-ref-value': { type: 'string' } } as const;
 
-it('compiles only declaration and multiplicity, and captures a frozen copy', () => {
-    const original = business({ text: { type: 'string' }, raw: {}, priority: { type: 'integer' } }, ['text', 'priority']);
+it('compiles only declaration and multiplicity into an explicit args envelope, and captures a frozen copy', () => {
+    const original = business({ view_id: { type: 'string' }, text: { type: 'string' }, raw: {}, priority: { type: 'integer' } }, ['view_id', 'text', 'priority']);
     const result = compile(original);
-    expect(result).toMatchObject({ required: ['view_id', 'priority', 'text'], properties: {
-        view_id: { type: 'string' },
-        text: { type: 'string', description: expect.stringContaining('$ref.') },
-        raw: {},
-        priority: { anyOf: [{ type: 'integer' }, address] },
-    } });
-    expect((props(result).text as Schema).description).toContain('escape literal "$ref."');
-    const described = props(compile(business({ text: { type: 'string', description: 'Body text.' } }))).text as Schema;
+    expect(result).toMatchObject({
+        type: 'object',
+        additionalProperties: false,
+        required: ['view_id', 'args'],
+        properties: {
+            view_id: { type: 'string' },
+            args: {
+                type: 'object',
+                required: ['priority', 'text', 'view_id'],
+                properties: {
+                    view_id: { type: 'string', description: expect.stringContaining('$ref.') },
+                    text: { type: 'string', description: expect.stringContaining('$ref.') },
+                    raw: {},
+                    priority: { anyOf: [{ type: 'integer' }, address] },
+                },
+            },
+        },
+    });
+    expect((argsProps(result).text as Schema).description).toContain('escape literal "$ref."');
+    const described = argsProps(compile(business({ text: { type: 'string', description: 'Body text.' } }))).text as Schema;
     expect(described.description).toContain('Body text.');
     expect(described.description).toContain('$ref.');
-    expect(props(compile(original, 'single'))).not.toHaveProperty('view_id');
-    expect(props(original)).not.toHaveProperty('view_id');
+    const singleResult = compile(original, 'single');
+    expect(singleResult.required).toEqual(['args']);
+    expect(props(singleResult)).not.toHaveProperty('view_id');
+    expect(argsProps(singleResult)).toHaveProperty('view_id');
     expect(Object.isFrozen(result)).toBe(true);
     expect(Object.isFrozen(props(result))).toBe(true);
-    expect(Object.isFrozen(props(result).priority)).toBe(true);
+    expect(Object.isFrozen(argsProps(result).priority)).toBe(true);
     expect(canonicalJson(compile(JSON.parse(JSON.stringify(original))))).toBe(canonicalJson(result));
 });
 
@@ -50,7 +65,7 @@ it('escapes literal const/enum/default only at named and direct array slots', ()
         list: { type: 'array', items: { type: 'string' }, default: ['$ref.x', '$$ref.x', '$$$ref.x'] },
     });
     const before = canonicalJson(original);
-    expect(props(compile(original))).toMatchObject({
+    expect(argsProps(compile(original))).toMatchObject({
         exact: { default: '$$ref.x', anyOf: [{ const: '$$ref.x' }, address] },
         choice: { anyOf: [{ enum: ['open', '$$$ref.x', '$HOME'] }, address] },
         bounded: { anyOf: [{ maxLength: 7 }, address] },
@@ -71,12 +86,14 @@ it('distinguishes ordinary, whole refParam and refParam array slots', () => {
         whole: { ...marker, 'x-aotui-ref-value': { type: 'array', items: { type: 'string' } } },
         parts: { type: 'array', items: marker, maxItems: 3 },
     });
-    const result = props(compile(original));
+    const result = argsProps(compile(original));
     expect(result).toMatchObject({
         ordinary: { anyOf: [{ type: 'array', items: { anyOf: [{ type: 'integer' }, address] } }, address] },
         whole: { type: 'string', description: expect.stringContaining('File Ref') },
         parts: { type: 'array', maxItems: 3, items: { type: 'string', description: expect.stringContaining('File Ref') } },
     });
+    expect(result.whole).toMatchObject({ description: expect.stringContaining('do not omit the "$ref." prefix') });
+    expect(result.parts).toMatchObject({ items: { description: expect.stringContaining('do not omit the "$ref." prefix') } });
     expect(result.whole).not.toHaveProperty('anyOf');
     expect(result.parts).not.toHaveProperty('anyOf');
     expect(JSON.stringify(result)).not.toContain('x-aotui-ref-');
@@ -92,7 +109,7 @@ it('admits direct element addresses for array enum/const without weakening busin
         literal: { type: 'object', enum: [{ a: '$ref.x' }] },
     });
     const before = canonicalJson(original);
-    const result = props(compile(original));
+    const result = argsProps(compile(original));
     expect(result.choices).toMatchObject({ anyOf: [{ type: 'array', items: { type: 'string' }, maxItems: 1 }, address] });
     expect((result.choices as Schema).anyOf).toHaveLength(2);
     expect((result.choices as { anyOf: Schema[] }).anyOf[0]).not.toHaveProperty('enum');
@@ -108,7 +125,7 @@ it('admits direct element addresses for array enum/const without weakening busin
 });
 
 it('reduces exact duplicate and plainly contained branches only', () => {
-    const result = props(compile(business({
+    const result = argsProps(compile(business({
         text: { anyOf: [{ type: 'string' }, { const: 'foo' }, { type: 'integer' }, { type: 'integer' }] },
         all: { anyOf: [{}, { type: 'integer' }] },
         constrained: { type: 'string', enum: ['fast', 'accurate'] },
@@ -125,7 +142,9 @@ it('reports exact unsupported schema paths and bounded JSON failures', () => {
     const base = business({});
     const exact = 64 * 1024 - Buffer.byteLength(JSON.stringify(compile({ ...base, description: '' })));
     expect(Buffer.byteLength(JSON.stringify(compile({ ...base, description: 'x'.repeat(exact) })))).toBe(64 * 1024);
-    expect(() => compile({ ...base, description: 'x'.repeat(exact + 1) })).toThrow(expect.objectContaining({ code: 'MODEL_TOOL_SCHEMA_UNSUPPORTED', path: '$["description"]', message: 'Encoded JSON exceeds the byte limit' }));
+    expect(() => compile({ ...base, description: 'x'.repeat(exact + 1) })).toThrow(expect.objectContaining({
+        code: 'MODEL_TOOL_SCHEMA_UNSUPPORTED', path: '$["additionalProperties"]', message: 'Encoded JSON exceeds the byte limit',
+    }));
     let nested: JsonValue = null;
     for (let i = 0; i < 60; i++) nested = [nested];
     expect(() => compile({ ...base, properties: { deep: { const: nested } } })).toThrow(expect.objectContaining({
@@ -142,7 +161,7 @@ it('clamps Native maxLength + 1 escape headroom at MAX_SAFE_JSON_NUMBER without 
         short: { type: 'string', maxLength: 6 },
         huge: { type: 'string', maxLength: maxSafe },
     }));
-    const props = projected.properties as Record<string, { anyOf?: Array<{ maxLength?: number }> }>;
-    expect(props.short?.anyOf?.[0]?.maxLength).toBe(7);
-    expect(props.huge?.anyOf?.[0]?.maxLength).toBe(maxSafe);
+    const fields = argsProps(projected) as Record<string, { anyOf?: Array<{ maxLength?: number }> }>;
+    expect(fields.short?.anyOf?.[0]?.maxLength).toBe(7);
+    expect(fields.huge?.anyOf?.[0]?.maxLength).toBe(maxSafe);
 });

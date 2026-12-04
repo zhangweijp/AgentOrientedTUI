@@ -18,29 +18,22 @@ describe('installNpmPackage', () => {
         await fs.rm(tmpDir, { recursive: true, force: true });
     });
 
-    it.each(['managed', 'external', 'cache-root', 'redirected'])('removes only an owned App package in the %s case', async ownership => {
-        vi.spyOn(os, 'homedir').mockReturnValue(tmpDir);
-        const cacheRoot = path.join(tmpDir, '.agentina', 'apps', 'npm');
-        const installRoot = ownership === 'managed' || ownership === 'redirected' ? path.join(cacheRoot, 'demo-app', 'latest')
-            : ownership === 'external' ? path.join(tmpDir, 'external', 'latest') : cacheRoot;
-        const installedPath = path.join(installRoot, 'node_modules', 'demo-app');
-        if (ownership === 'redirected') {
-            const external = path.join(tmpDir, 'redirected');
-            await fs.mkdir(external);
-            await fs.mkdir(path.dirname(installRoot), { recursive: true });
-            await fs.symlink(external, installRoot, 'dir');
-        }
-        await fs.mkdir(installedPath, { recursive: true });
-        const configPath = path.join(tmpDir, 'registry.json');
-        await fs.writeFile(configPath, JSON.stringify({ version: 2, apps: { demo: {
-            source: 'local:' + installedPath, enabled: false,
-            distribution: { type: 'npm', installRoot, installedPath },
-        } } }));
-        const catalog = new AppCatalog({ configPath });
-        await catalog.remove('demo');
+    it.each(['directory', 'redirect'])('preserves a %s that replaced the unpublished workspace', async replacement => {
+        const install = await installNpmPackage('demo-app', {
+            cacheRoot: path.join(tmpDir, 'cache'),
+            async commandRunner(_command, _args, cwd) {
+                await fs.mkdir(path.join(cwd, 'node_modules', 'demo-app'), { recursive: true });
+            },
+        });
+        await fs.rename(install.installRoot, path.join(tmpDir, 'original'));
+        const userData = replacement === 'directory' ? install.installRoot : path.join(tmpDir, 'user-data');
+        await fs.mkdir(userData);
+        await fs.writeFile(path.join(userData, 'keep.txt'), 'user file');
+        if (replacement === 'redirect') await fs.symlink(userData, install.installRoot, process.platform === 'win32' ? 'junction' : 'dir');
 
-        expect(fssync.existsSync(installRoot)).toBe(ownership !== 'managed');
-        expect((await catalog.getConfig()).apps).toEqual({});
+        await install.discardUnpublishedWorkspace();
+
+        expect(await fs.readFile(path.join(install.installRoot, 'keep.txt'), 'utf8')).toBe('user file');
     });
 
     it('waits for the catalog commit and retains an npm workspace still referenced by another installation', async () => {
@@ -60,11 +53,12 @@ describe('installNpmPackage', () => {
         expect(await fs.readFile(configPath, 'utf8')).toBe(original);
         expect(fssync.existsSync(installRoot)).toBe(true);
 
-        await catalog.remove('demo');
+        expect(await catalog.remove('demo')).toEqual({ name: 'demo', files: 'shared-cache-retained' });
         expect(fssync.existsSync(installRoot)).toBe(true);
         expect((await catalog.getConfig()).apps).toEqual({ alias: entry });
-        await catalog.remove('alias');
-        await expect(fs.stat(installRoot)).rejects.toHaveProperty('code', 'ENOENT');
+        expect(await catalog.remove('alias')).toEqual({ name: 'alias', files: 'shared-cache-retained' });
+        expect(fssync.existsSync(installRoot)).toBe(true);
+        expect((await catalog.getConfig()).apps).toEqual({});
     });
 
     it('also retains a workspace used as another installation\'s local path', async () => {
@@ -124,6 +118,8 @@ describe('installNpmPackage', () => {
         expect(runner).toHaveBeenCalledTimes(2);
         expect(next.installRoot).not.toBe(first.installRoot);
         expect(next.resolvedVersion).toBe('1.2.0');
+        await next.discardUnpublishedWorkspace();
+        expect(fssync.existsSync(next.installRoot)).toBe(false);
         expect(JSON.parse(await fs.readFile(path.join(first.installedPath, 'package.json'), 'utf8')).version).toBe('1.0.0');
     });
 

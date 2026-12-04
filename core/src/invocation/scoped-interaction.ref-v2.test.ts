@@ -97,12 +97,12 @@ function app(appId: string, instanceId: string, label: string, consumers?: reado
     cleanup.push(close);
     function request(invocationId: string, file: string, extra: JsonObject = {}): Invocation {
         const tool = Object.values(original.tools).find(tool => tool.name === 'read')!;
-        return { kind: 'tool', appId: original.appId, invocationId, toolId: tool.id,
+        return { kind: 'tool', appId: original.appId, invocationId, toolId: tool.id, viewId,
             args: { file, ...extra }, refSlots: [{ param: 'file' }] };
     }
     function write(invocationId: string, args: JsonObject, refSlots?: readonly RefSlot[]) {
         const tool = Object.values(original.tools).find(tool => tool.name === 'write')!;
-        return { kind: 'tool' as const, appId: original.appId, invocationId, toolId: tool.id, args,
+        return { kind: 'tool' as const, appId: original.appId, invocationId, toolId: tool.id, viewId, args,
             ...(refSlots === undefined ? {} : { refSlots }) };
     }
     return { core, registry, original, calls, control, publish, client, close, request, write };
@@ -254,8 +254,8 @@ it('uses the adopted source across same-name replacement and disposal, including
     const candidate = turns.beginTurn();
     expect(await candidate.observe([restarted.client])).toMatchObject({ status: 'observed', apps: [{ status: 'observed' }] });
     candidate.release();
-    expect(turn.inspectRef('files.file.private.label', 'schema')).toEqual({ status: 'ready', schema: { type: 'string' } });
-    expect(turn.inspectRef('files.file.protected', 'schema')).toEqual({ status: 'ready', schema: fileSchema });
+    expect(turn.inspectRef('files.file.private.label', 'schema')).toEqual({ status: 'ready', schema: fileSchema, path: ['label'] });
+    expect(turn.inspectRef('files.file.protected', 'schema')).toEqual({ status: 'ready', schema: fileSchema, path: [] });
     expect(turn.readPublicRefs([publicFile, activeReader])).toEqual({ status: 'ready', refs: [
         { appId: 'files', viewId, refId: 'selected', path: [], value: { label: 'original' } },
         { appId: 'reader', viewId, refId: 'selected', path: [], value: { label: 'reader' } },

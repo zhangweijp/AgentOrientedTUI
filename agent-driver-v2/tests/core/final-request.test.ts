@@ -28,7 +28,7 @@ function source(name: string, context: Partial<DrivenSourceContext> = {}) {
     const adopt = vi.fn(), release = vi.fn();
     const executeTool = vi.fn(async (toolName: string, _args: unknown, toolCallId: string) =>
         ({toolName,toolCallId,result:{owner:name}}));
-    const captured: DrivenSourceContext = {messages:[{role:'user',content:name,timestamp:1,region:'dynamic'}],
+    const captured: DrivenSourceContext = {messages:[{role:'user',content:name,timestamp:1,region:'projection'}],
         tools:{[name]:{inputSchema:jsonSchema(schema)}},adopt,release,executeTool,...context};
     const value: ContextDrivenSource = {name, getContext: vi.fn(async ()=>captured), onUpdate:()=>()=>{}};
     return {value,captured,adopt,release,executeTool};
@@ -166,15 +166,15 @@ it('C2-T02 preserves only recovery history from nonselected sources, without the
             {role:'assistant',content:[callPart('a'),callPart('b')],timestamp:3},
             {role:'tool',content:[resultPart('a'),resultPart('b')],timestamp:4},
             {role:'user',content:'last user',timestamp:5},
-            {role:'user',content:'UNSELECTED PRIVATE VIEW',timestamp:6,region:'dynamic'},
-            {role:'system',content:'UNSELECTED DYNAMIC SYSTEM VIEW',timestamp:7,region:'dynamic'},
+            {role:'user',content:'UNSELECTED PRIVATE VIEW',timestamp:6,region:'projection'},
+            {role:'system',content:'UNSELECTED PROJECTION SYSTEM VIEW',timestamp:7,region:'projection'},
         ]});
     const call=vi.spyOn(LLMClient.prototype,'call');
     const fetch=vi.fn(async (_url:string,init:RequestInit)=>{
         const body=JSON.parse(String(init.body)), text=JSON.stringify(body.messages);
         expect(body.tools.map((tool:any)=>tool.function.name)).toEqual(['directory']);
         for(const value of ['system instruction','last user','old-result-a','old-result-b','directory']) expect(text).toContain(value);
-        for(const value of ['old user','UNSELECTED PRIVATE VIEW','UNSELECTED DYNAMIC SYSTEM VIEW']) expect(text).not.toContain(value);
+        for(const value of ['old user','UNSELECTED PRIVATE VIEW','UNSELECTED PROJECTION SYSTEM VIEW']) expect(text).not.toContain(value);
         expect(body.messages.filter((m:any)=>m.role==='tool').map((m:any)=>m.tool_call_id)).toEqual(['a','b']);
         return chatReply('directory');
     });
@@ -889,5 +889,529 @@ it.each(['budgeted', 'unbudgeted'] as const)('preserves positioned Responses too
         revDriver.dispose();
         globalThis.fetch = origFetch;
         await provider.close();
+    }
+});
+
+it('ends assistant-replied continuations with the current user Projection across Anthropic, Google, OpenAI Responses, and DeepSeek', async () => {
+    const providers: Array<{ name: string; llm: LLMConfig; roles: (body: any) => string[]; reply: () => Response }> = [
+        {
+            name: 'anthropic-claude-4-6',
+            llm: { model: 'claude-opus-4-6', apiKey: 'test-only', provider: { id: 'anthropic', baseURL: 'https://anthropic.invalid/v1' } },
+            roles: (body) => body.messages.map((m: { role: string }) => m.role),
+            reply: () => new Response(
+                'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","content":[],"model":"claude-opus-4-6","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}}\n\n' +
+                'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n' +
+                'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Noted."}}\n\n' +
+                'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n' +
+                'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}\n\n' +
+                'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+                { headers: { 'content-type': 'text/event-stream' } },
+            ),
+        },
+        {
+            name: 'google',
+            llm: googleConfig,
+            roles: (body) => body.contents.map((m: { role: string }) => m.role),
+            reply: () => googleReply(),
+        },
+        {
+            name: 'openai-responses',
+            llm: { model: 'gpt-5', apiKey: 'test-only', provider: { id: 'openai' } },
+            roles: (body) => body.input.map((m: { role: string }) => m.role),
+            reply: () => new Response(
+                'data: {"type":"response.created","response":{"id":"r1","created_at":1,"model":"gpt-5"}}\n\n' +
+                'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m1","role":"assistant","status":"in_progress","content":[]}}\n\n' +
+                'data: {"type":"response.output_text.delta","item_id":"m1","output_index":0,"content_index":0,"delta":"Noted."}\n\n' +
+                'data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"m1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Noted."}]}}\n\n' +
+                'data: {"type":"response.completed","response":{"id":"r1","model":"gpt-5","status":"completed","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}\n\n',
+                { headers: { 'content-type': 'text/event-stream' } },
+            ),
+        },
+        {
+            name: 'deepseek',
+            llm: { model: 'deepseek-chat', apiKey: 'test-only', provider: { id: 'deepseek', baseURL: 'https://deepseek.invalid/v1' } },
+            roles: (body) => body.messages.map((m: { role: string }) => m.role),
+            reply: () => chatReply(),
+        },
+    ];
+
+    for (const target of providers) {
+        const seenBodies: any[] = [];
+        vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+            seenBodies.push(JSON.parse(String(init.body)));
+            return target.reply();
+        }));
+        const history: MessageWithTimestamp[] = [
+            { role: 'user', content: 'Run the background job.', timestamp: 1 },
+            { role: 'assistant', content: 'Started; waiting for notification.', timestamp: 2 },
+        ];
+        const env = source('aotui', {
+            tools: {},
+            messages: [{ role: 'user', region: 'projection', timestamp: 3, content: '<aotui_projection>\n<aotui_attention app_id="terminal" source="host">\nThis App requests your attention now. Read its latest View.\n</aotui_attention>\n</aotui_projection>' }],
+        });
+        const session = source('session', { tools: {}, messages: history });
+        const run = driver([env.value, session.value], target.llm);
+        await run.run();
+        expect(run.onRunError, target.name).not.toHaveBeenCalled();
+        expect(seenBodies, target.name).toHaveLength(1);
+        const expectedRoles = target.name === 'google' ? ['user', 'model', 'user'] : ['user', 'assistant', 'user'];
+        expect(target.roles(seenBodies[0]), target.name).toEqual(expectedRoles);
+        const lastMessage = target.name === 'google'
+            ? seenBodies[0].contents.at(-1).parts[0].text
+            : target.name === 'anthropic-claude-4-6'
+                ? seenBodies[0].messages.at(-1).content[0].text
+                : target.name === 'openai-responses'
+                    ? seenBodies[0].input.at(-1).content[0].text
+                    : seenBodies[0].messages.at(-1).content;
+        expect(lastMessage, target.name).toContain('<aotui_attention app_id="terminal" source="host">');
+        run.d.dispose();
+    }
+});
+
+it('keeps normal stableOrder intact across a managementOnly recovery turn', async () => {
+    let managementOnly = false;
+    let projection = 'Normal page 1';
+    const history: MessageWithTimestamp[] = [
+        { role: 'user', content: 'First task', timestamp: 30 },
+    ];
+    const staticMessages: MessageWithTimestamp[] = [
+        { role: 'user', region: 'static', content: 'Guide A', timestamp: 40 },
+    ];
+    const envSource: ContextDrivenSource = {
+        name: 'aotui',
+        onUpdate: () => () => {},
+        getContext: async () => managementOnly
+            ? {
+                managementOnly: true,
+                tools: { manage: { inputSchema: jsonSchema(schema) } },
+                messages: [{ role: 'user', region: 'projection', timestamp: 100, content: 'Management directory' }],
+            }
+            : {
+                tools: {},
+                messages: [...staticMessages, { role: 'user', region: 'projection', timestamp: 50, content: projection }],
+            },
+    };
+    const sessionSource: ContextDrivenSource = {
+        name: 'session',
+        onUpdate: () => () => {},
+        getContext: async () => ({ tools: {}, messages: [...history] }),
+    };
+    const seen: string[][] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+        const body = JSON.parse(String(init.body)) as { messages: Array<{ content: string }> };
+        seen.push(body.messages.map(m => m.content));
+        return chatReply();
+    }));
+
+    const f = driver([envSource, sessionSource]);
+    // Turn 1: Static=[Guide A], Projection=[Normal page 1], Tail=[First task]
+    await f.run();
+    expect(seen[0]).toEqual(['Guide A', 'Normal page 1', 'First task']);
+
+    // Turn 2: First task settles AFTER Guide A despite earlier timestamp 30 < 40 because Guide A was already frozen!
+    history.push({ role: 'user', content: 'Second task', timestamp: 80 });
+    projection = 'Normal page 2';
+    await f.run();
+    expect(seen[1]).toEqual(['Guide A', 'First task', 'Normal page 2', 'Second task']);
+
+    // Turn 3: managementOnly recovery turn must NOT overwrite normal stableOrder
+    managementOnly = true;
+    await f.run();
+    expect(seen[2]).toEqual(['Management directory', 'Second task']);
+
+    // Turn 4: Return to normal with a new Static Guide B and Third task — Guide A MUST still precede First task!
+    managementOnly = false;
+    staticMessages.push({ role: 'user', region: 'static', content: 'Guide B', timestamp: 90 });
+    history.push({ role: 'user', content: 'Third task', timestamp: 120 });
+    projection = 'Normal page 3';
+    await f.run();
+    expect(seen[3]).toEqual(['Guide A', 'First task', 'Second task', 'Guide B', 'Normal page 3', 'Third task']);
+    expect(f.onRunError).not.toHaveBeenCalled();
+});
+
+it('prepends optional tool diagnostics ahead of AOTUI projection in one user message and omits <aotui_projection> when standalone', async () => {
+    const badSchema = { type: 'object' as const, properties: { optional: { type: 'string' as const } }, additionalProperties: false };
+    const seen: any[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+        seen.push(JSON.parse(String(init.body)));
+        return chatReply();
+    }));
+
+    const mcp = source('mcp', {
+        adopt: undefined,
+        messages: [],
+        tools: { bad_optional: { inputSchema: jsonSchema(badSchema) } },
+    });
+    const aotui = source('aotui', {
+        tools: {},
+        messages: [{ role: 'user', region: 'projection', timestamp: 50, content: '<aotui_projection>\n<desktop/>\n</aotui_projection>' }],
+    });
+    const session = source('session', {
+        tools: {},
+        messages: [{ role: 'user', content: 'Hello', timestamp: 60 }],
+    });
+
+    const combined = driver([mcp.value, aotui.value, session.value], strictChat);
+    await combined.run();
+    expect(combined.onRunError).not.toHaveBeenCalled();
+    expect(seen[0].messages).toHaveLength(2);
+    expect(seen[0].messages[0].role).toBe('user');
+    expect(seen[0].messages[0].content).toMatch(/^Optional tools unavailable for this request\.[\s\S]+\n\n<aotui_projection>\n<desktop\/>\n<\/aotui_projection>$/);
+    expect(seen[0].messages[1]).toEqual({ role: 'user', content: 'Hello' });
+
+    const standalone = driver([mcp.value, session.value], strictChat);
+    await standalone.run();
+    expect(standalone.onRunError).not.toHaveBeenCalled();
+    expect(seen[1].messages).toHaveLength(2);
+    expect(seen[1].messages[0].content).toMatch(/^Optional tools unavailable for this request\./);
+    expect(seen[1].messages[0].content).not.toContain('<aotui_projection>');
+});
+
+it('rejects illegal empty-assistant projection and legacy regions before empty-assistant filtering, while omitting empty user projections', async () => {
+    const cases: Array<{ label: string; message: MessageWithTimestamp }> = [
+        { label: 'empty assistant projection', message: { role: 'assistant', region: 'projection', content: '', timestamp: 1 } },
+        { label: 'legacy dynamic region', message: { role: 'user', region: 'dynamic' as any, content: 'old', timestamp: 1 } },
+        { label: 'legacy request region', message: { role: 'user', region: 'request' as any, content: 'old', timestamp: 1 } },
+        { label: 'non-string projection parts', message: { role: 'user', region: 'projection', content: [{ type: 'text', text: 'parts' }], timestamp: 1 } },
+    ];
+    for (const item of cases) {
+        const fetch = vi.fn(async () => chatReply());
+        vi.stubGlobal('fetch', fetch);
+        const bad = source('bad', { tools: {}, messages: [item.message] });
+        const f = driver([bad.value]);
+        await f.run();
+        expect(f.onRunError, item.label).toHaveBeenCalledWith(expect.any(TypeError));
+        expect(fetch, item.label).not.toHaveBeenCalled();
+        expect(bad.adopt, item.label).not.toHaveBeenCalled();
+        expect(bad.release, item.label).toHaveBeenCalledOnce();
+    }
+
+    const fetch = vi.fn(async (_url: string, init: RequestInit) => {
+        const body = JSON.parse(String(init.body)) as { messages: Array<{ role: string; content: string }> };
+        expect(body.messages).toEqual([{ role: 'user', content: 'Only user task' }]);
+        return chatReply();
+    });
+    vi.stubGlobal('fetch', fetch);
+    const emptyProjection = source('empty', {
+        tools: {},
+        messages: [
+            { role: 'user', region: 'projection', content: '', timestamp: 1 },
+            { role: 'user', content: 'Only user task', timestamp: 2 },
+        ],
+    });
+    const ok = driver([emptyProjection.value]);
+    await ok.run();
+    expect(ok.onRunError).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledOnce();
+});
+
+it('preserves a 4-call multi-app, multi-message, out-of-order mixed-outcome batch in Active Tail and settles it atomically into Static on real wire encoding', async () => {
+    const batchAssistant: MessageWithTimestamp = {
+        role: 'assistant',
+        timestamp: 10,
+        content: [
+            { type: 'tool-call', toolCallId: 'tc_ide_1', toolName: 'ide_edit', input: { file: 'a.ts' } },
+            { type: 'tool-call', toolCallId: 'tc_ide_2', toolName: 'ide_diag', input: { file: 'a.ts' } },
+            { type: 'tool-call', toolCallId: 'tc_term_3', toolName: 'term_exec', input: { cmd: 'pnpm test' } },
+            { type: 'tool-call', toolCallId: 'tc_plan_4', toolName: 'plan_update', input: { task: '1' } },
+        ] as any,
+    };
+    const outOfOrderResults: MessageWithTimestamp[] = [
+        {
+            role: 'tool',
+            timestamp: 11,
+            content: [
+                { type: 'tool-result', toolCallId: 'tc_term_3', toolName: 'term_exec', output: { type: 'json', value: { exitCode: 0 } } },
+                { type: 'tool-result', toolCallId: 'tc_ide_1', toolName: 'ide_edit', output: { type: 'json', value: { saved: true } } },
+            ] as any,
+        },
+        {
+            role: 'tool',
+            timestamp: 12,
+            content: [
+                { type: 'tool-result', toolCallId: 'tc_plan_4', toolName: 'plan_update', output: { type: 'error-json', value: { code: 'INVOCATION_RESULT_UNKNOWN', retryable: false } } },
+            ] as any,
+        },
+        {
+            role: 'tool',
+            timestamp: 13,
+            content: [
+                { type: 'tool-result', toolCallId: 'tc_ide_2', toolName: 'ide_diag', output: { type: 'error-json', value: { code: 'DIAGNOSTICS_FAILED' } } },
+            ] as any,
+        },
+        // Trailing orphan tool message must be dropped without splitting or displacing the valid 4-call batch.
+        {
+            role: 'tool',
+            timestamp: 14,
+            content: [
+                { type: 'tool-result', toolCallId: 'orphan_id', toolName: 'ghost', output: { type: 'json', value: { ignored: true } } },
+            ] as any,
+        },
+    ];
+    const history: MessageWithTimestamp[] = [
+        { role: 'user', content: 'Update code, test, and mark plan.', timestamp: 1 },
+        batchAssistant,
+        ...outOfOrderResults,
+    ];
+    let projText = '<aotui_projection>\n<desktop>turn-1</desktop>\n</aotui_projection>';
+    const envSource: ContextDrivenSource = {
+        name: 'aotui',
+        onUpdate: () => () => {},
+        getContext: async () => ({
+            tools: {},
+            messages: [
+                { role: 'user', region: 'static', content: 'Guide', timestamp: 2 },
+                { role: 'user', region: 'projection', content: projText, timestamp: 20 },
+            ],
+        }),
+    };
+    const sessionSource: ContextDrivenSource = {
+        name: 'session',
+        onUpdate: () => () => {},
+        getContext: async () => ({ tools: {}, messages: [...history] }),
+    };
+
+    const seen: any[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+        seen.push(JSON.parse(String(init.body)));
+        return chatReply();
+    }));
+
+    const f = driver([envSource, sessionSource]);
+    // Turn 1: Projection MUST precede the entire 4-call batch; all 4 tool results present (orphan dropped)
+    await f.run();
+    expect(f.onRunError).not.toHaveBeenCalled();
+    const msgs1 = seen[0].messages as Array<{ role: string; content?: string; tool_calls?: Array<{ id: string }>; tool_call_id?: string }>;
+    const projIdx1 = msgs1.findIndex(m => m.role === 'user' && m.content === projText);
+    const asstIdx1 = msgs1.findIndex(m => m.role === 'assistant' && m.tool_calls?.length === 4);
+    expect(projIdx1).toBeGreaterThan(0);
+    expect(asstIdx1).toBe(projIdx1 + 1);
+    const tailTools1 = msgs1.slice(asstIdx1 + 1);
+    expect(tailTools1.map(m => m.tool_call_id)).toEqual(['tc_term_3', 'tc_ide_1', 'tc_plan_4', 'tc_ide_2']);
+    expect(tailTools1[2]!.content).toContain('INVOCATION_RESULT_UNKNOWN');
+    expect(tailTools1[3]!.content).toContain('DIAGNOSTICS_FAILED');
+
+    // Turn 2: Next user turn -> entire 4-call batch settles atomically into Static BEFORE new Projection, preserving Static prefix
+    history.push({ role: 'user', content: 'Proceed to next step.', timestamp: 30 });
+    projText = '<aotui_projection>\n<desktop>turn-2</desktop>\n</aotui_projection>';
+    await f.run();
+    expect(f.onRunError).not.toHaveBeenCalled();
+    const msgs2 = seen[1].messages as Array<{ role: string; content?: string; tool_calls?: Array<{ id: string }>; tool_call_id?: string }>;
+    const projIdx2 = msgs2.findIndex(m => m.role === 'user' && m.content === projText);
+    const asstIdx2 = msgs2.findIndex(m => m.role === 'assistant' && m.tool_calls?.length === 4);
+    expect(msgs2.slice(0, projIdx1)).toEqual(msgs1.slice(0, projIdx1));
+    expect(asstIdx2).toBeLessThan(projIdx2);
+    expect(msgs2.slice(asstIdx2 + 1, projIdx2).map(m => m.tool_call_id)).toEqual(['tc_term_3', 'tc_ide_1', 'tc_plan_4', 'tc_ide_2']);
+    expect(msgs2[projIdx2 + 1]).toEqual({ role: 'user', content: 'Proceed to next step.' });
+});
+
+it('keeps a mid-dispatch queued user follow-up after Projection while settling the completed 4-call batch into Static across refreshes', async () => {
+    let timestamp = 0;
+    const histories: MessageWithTimestamp[] = [];
+    const append = (message: Omit<MessageWithTimestamp, 'timestamp'>) => { histories.push({ ...message, timestamp: ++timestamp }); };
+    append({ role: 'system', region: 'static', content: 'Help with the current task.' });
+    append({ role: 'user', region: 'static', content: 'Existing guide.' });
+    append({ role: 'user', content: 'Run the four operations.' });
+
+    const callIds = ['edit', 'diagnostics', 'execute', 'update'];
+    const callNames = ['ide_edit', 'ide_diagnostics', 'terminal_execute', 'planning_update'];
+    const outcomes: Record<string, Partial<ToolResult>> = {
+        edit: { outcomeStatus: 'succeeded', result: { revision: 2 } },
+        diagnostics: { outcomeStatus: 'failed', error: { code: 'DIAGNOSTIC_ERROR', message: 'Diagnostics unavailable.' } },
+        execute: { outcomeStatus: 'unknown', error: { code: 'EXECUTION_UNKNOWN', message: 'Completion is unknown.' } },
+        update: { outcomeStatus: 'succeeded', result: { updated: true } },
+    };
+    const followUpText = 'User follow-up arrived while dispatch was running.';
+    let projection = '<aotui_projection>Initial observation</aotui_projection>';
+
+    const historySource: ContextDrivenSource = { name: 'history', onUpdate: () => () => {}, getContext: async () => ({ messages: histories.slice(), tools: {} }) };
+    const obsSource: ContextDrivenSource = {
+        name: 'observation', onUpdate: () => () => {},
+        getContext: async () => ({ messages: [{ role: 'user', region: 'projection', timestamp: 0, content: projection }], tools: {} }),
+    };
+    const appSource: ContextDrivenSource = {
+        name: 'apps', onUpdate: () => () => {},
+        getContext: async () => ({
+            messages: [],
+            tools: Object.fromEntries(callNames.map(name => [name, { inputSchema: jsonSchema({ type: 'object', properties: {}, required: [], additionalProperties: false }) }])),
+            async executeTool(toolName, _input, toolCallId) {
+                if (toolCallId === 'execute') append({ role: 'user', content: followUpText });
+                return { toolName, toolCallId, ...outcomes[toolCallId] };
+            },
+        }),
+    };
+
+    const requests: any[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+        requests.push(JSON.parse(String(init.body)));
+        if (requests.length === 1) {
+            return frames([{ id: 'fixture', model: chat.model, created: 1, choices: [{ index: 0,
+                delta: { tool_calls: callIds.map((id, index) => ({ index, type: 'function', id, function: { name: callNames[index], arguments: '{}' } })) },
+                finish_reason: 'tool_calls' }] }]);
+        }
+        return chatReply();
+    }));
+
+    const onRunError = vi.fn();
+    const d = new AgentDriverV2({
+        sources: [historySource, obsSource, appSource],
+        llm: chat,
+        onAssistantMessage: (message) => {
+            if (Array.isArray(message.content) && message.content.some(part => part.type === 'tool-call')) append(message);
+        },
+        onToolResult: (message) => append(message),
+        onRunError,
+    });
+    drivers.push(d);
+
+    // Turn 1: model emits 4 tool calls; user follow-up arrives mid-dispatch (before onToolResult persists!)
+    await d.trigger();
+    await d['runInFlight'];
+    expect(onRunError).not.toHaveBeenCalled();
+
+    // Turn 2: old 4-call batch must be settled intact in Static, followed by Projection v2, ending on the queued user follow-up
+    projection = '<aotui_projection>Current views, version two</aotui_projection>';
+    await d.trigger();
+    await d['runInFlight'];
+    expect(onRunError).not.toHaveBeenCalled();
+    const msgs2 = requests[1].messages as Array<{ role: string; content?: string; tool_calls?: Array<{ id: string }>; tool_call_id?: string }>;
+    const projIdx2 = msgs2.findIndex(m => m.content === projection);
+    const asstIdx2 = msgs2.findIndex(m => m.role === 'assistant' && m.tool_calls?.length === 4);
+    expect(asstIdx2).toBe(3);
+    expect(msgs2.slice(asstIdx2 + 1, projIdx2).map(m => m.tool_call_id)).toEqual(callIds);
+    expect(projIdx2).toBe(8);
+    expect(msgs2.at(-1)).toEqual({ role: 'user', content: followUpText });
+
+    // Turn 3: Projection refreshes to version three — Static prefix & 4-call batch remain intact and follow-up stays at tail
+    projection = '<aotui_projection>Current views, version three</aotui_projection>';
+    await d.trigger();
+    await d['runInFlight'];
+    expect(onRunError).not.toHaveBeenCalled();
+    const msgs3 = requests[2].messages as Array<{ role: string; content?: string; tool_calls?: Array<{ id: string }>; tool_call_id?: string }>;
+    expect(msgs3.slice(0, projIdx2)).toEqual(msgs2.slice(0, projIdx2));
+    expect(msgs3[projIdx2]).toEqual({ role: 'user', content: projection });
+    expect(msgs3.at(-1)).toEqual({ role: 'user', content: followUpText });
+});
+
+it('pairs static and cross-region static/session tool history by owning assistant and drops static orphan tool results', async () => {
+    const archiveCall: MessageWithTimestamp = {
+        role: 'assistant',
+        content: [{ type: 'tool-call', toolCallId: 'archive-call', toolName: 'archived_read', input: { file: 'notes.txt' } }] as any,
+        timestamp: 4,
+        region: 'static',
+    };
+    const archiveResult: MessageWithTimestamp = {
+        role: 'tool',
+        content: [{ type: 'tool-result', toolCallId: 'archive-call', toolName: 'archived_read', output: { type: 'text', value: 'Archived content' } }] as any,
+        timestamp: 6,
+    };
+    const orphanStatic: MessageWithTimestamp = {
+        role: 'tool',
+        content: [{ type: 'tool-result', toolCallId: 'orphan', toolName: 'archived_read', output: { type: 'text', value: 'Discard' } }] as any,
+        timestamp: 7,
+        region: 'static',
+    };
+
+    const cases: Array<{ label: string; results: MessageWithTimestamp[] }> = [
+        { label: 'staticGroup', results: [{ ...archiveResult, region: 'static' }] },
+        { label: 'staticCallSessionResult', results: [archiveResult] },
+        { label: 'orphanStaticAfterCompleteGroup', results: [{ ...archiveResult, region: 'static' }, orphanStatic] },
+    ];
+
+    for (const item of cases) {
+        const seen: any[] = [];
+        vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+            seen.push(JSON.parse(String(init.body)));
+            return chatReply();
+        }));
+        const persisted = source('persisted', {
+            tools: {},
+            messages: [
+                { role: 'user', content: 'Earlier conversation', timestamp: 1, region: 'static' },
+                archiveCall,
+                { role: 'user', content: 'Remember this static guide', timestamp: 5, region: 'static' },
+                ...item.results,
+                { role: 'user', content: 'Current request', timestamp: 8 },
+                { role: 'user', content: 'New environment', timestamp: 9, region: 'projection' },
+            ],
+        });
+        const f = driver([persisted.value]);
+        await f.run();
+        expect(f.onRunError, item.label).not.toHaveBeenCalled();
+        expect(seen, item.label).toHaveLength(1);
+        const wire = seen[0].messages.map((m: any) => m.tool_calls
+            ? [m.role, m.tool_calls.map((c: any) => c.id)]
+            : m.tool_call_id ? [m.role, m.tool_call_id, m.content] : [m.role, m.content]);
+        expect(wire, item.label).toEqual([
+            ['user', 'Earlier conversation'],
+            ['assistant', ['archive-call']],
+            ['tool', 'archive-call', 'Archived content'],
+            ['user', 'Remember this static guide'],
+            ['user', 'New environment'],
+            ['user', 'Current request'],
+        ]);
+        f.d.dispose();
+    }
+});
+
+it('retains a complete same-ms or trailing-orphan tool batch during managementOnly recovery', async () => {
+    const task: MessageWithTimestamp = { role: 'user', content: 'Restore the view and report the result.', timestamp: 1 };
+    const call: MessageWithTimestamp = {
+        role: 'assistant',
+        timestamp: 10,
+        content: [
+            { type: 'tool-call', toolCallId: 'budget', toolName: 'manage_window', input: {} },
+            { type: 'tool-call', toolCallId: 'state', toolName: 'read_state', input: {} },
+        ] as any,
+    };
+    const resultMsg = (id: string, timestamp: number): MessageWithTimestamp => ({
+        role: 'tool',
+        timestamp,
+        content: [{
+            type: 'tool-result',
+            toolCallId: id,
+            toolName: id === 'budget' ? 'manage_window' : 'read_state',
+            output: { type: 'text', value: 'Actual result for ' + id },
+        }] as any,
+    });
+
+    for (const [label, timestamp, orphan] of [
+        ['sameMs', 10, false],
+        ['trailingOrphan', 11, true],
+    ] as const) {
+        const seen: any[] = [];
+        vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+            seen.push(JSON.parse(String(init.body)));
+            return chatReply();
+        }));
+        const historySrc = source('history', {
+            tools: {},
+            messages: [
+                task,
+                call,
+                resultMsg('state', timestamp),
+                resultMsg('budget', timestamp),
+                ...(orphan ? [resultMsg('orphan', timestamp + 1)] : []),
+            ],
+        });
+        const mgmtSrc = source('window', {
+            managementOnly: true,
+            tools: {},
+            messages: [{ role: 'user', region: 'projection', content: '<aotui_projection>Desktop</aotui_projection>', timestamp: 0 }],
+        });
+        const f = driver([historySrc.value, mgmtSrc.value]);
+        await f.run();
+        expect(f.onRunError, label).not.toHaveBeenCalled();
+        const wire = seen[0].messages.map((m: any) => m.tool_calls
+            ? [m.role, m.tool_calls.map((t: any) => t.id)]
+            : m.tool_call_id ? [m.role, m.tool_call_id, m.content] : [m.role, m.content]);
+        expect(wire, label).toEqual([
+            ['user', 'Restore the view and report the result.'],
+            ['user', '<aotui_projection>Desktop</aotui_projection>'],
+            ['assistant', ['budget', 'state']],
+            ['tool', 'state', 'Actual result for state'],
+            ['tool', 'budget', 'Actual result for budget'],
+        ]);
+        f.d.dispose();
     }
 });

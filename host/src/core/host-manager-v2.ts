@@ -320,8 +320,16 @@ export class HostManagerV2 {
         return this.requireDesktopManager().installApp(source, options);
     }
 
-    async removeApp(name: string): Promise<void> {
-        await this.requireDesktopManager().removeApp(name);
+    async removeApp(name: string) {
+        return this.requireDesktopManager().removeApp(name);
+    }
+
+    async installAppOnDesktop(desktopId: string, source: string, options?: InstallAppOptions) {
+        return this.requireDesktopManager().installAppOnDesktop(createDesktopId(desktopId), source, options);
+    }
+
+    async uninstallAppFromDesktop(desktopId: string, name: string, registrationId: string) {
+        return this.requireDesktopManager().uninstallAppFromDesktop(createDesktopId(desktopId), name, registrationId);
     }
 
     async setAppEnabled(name: string, enabled: boolean): Promise<void> {

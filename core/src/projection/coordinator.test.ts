@@ -363,4 +363,40 @@ describe('shared complete projection frame', () => {
         expect(publish().status).toBe('published');
         expect(publishedRefs(core)).toMatchObject([{ id: 'items', value: { 'file.path': 'notes/a.txt' } }]);
     });
+
+    it('rejects unbranded Error code spoofing while preserving branded cross-copy SnapshotDataError fields', () => {
+        const { commit } = fixture();
+        const spoofed = Object.assign(new Error('ordinary author failure'), {
+            code: 'SNAPSHOT_CAPACITY',
+            path: '$.fake',
+            reason: 'spoofed reason',
+        });
+        expect(commit(() => { throw spoofed; })).toMatchObject({
+            ok: false,
+            issue: { code: 'SNAPSHOT_INVALID', path: '$.build', message: 'Semantic projection commit failed' },
+        });
+        const branded = Object.assign(new Error('TOOL_SCHEMA_UNSUPPORTED at $.properties.x.pattern: unsupported'), {
+            [Symbol.for('@aotui/core/snapshot-data-error')]: true,
+            code: 'TOOL_SCHEMA_UNSUPPORTED',
+            path: '$.properties.x.pattern',
+        });
+        Object.defineProperty(branded, 'reason', { value: 'Declaration uses unsupported vocabulary.' });
+        expect(commit(() => { throw branded; })).toMatchObject({
+            ok: false,
+            issue: {
+                code: 'TOOL_SCHEMA_UNSUPPORTED',
+                path: '$.properties.x.pattern',
+                message: 'Declaration uses unsupported vocabulary.',
+            },
+        });
+        // A branded error with a getter or invalid code is not accepted as a framework diagnostic.
+        const getterTrap = new Error('trap');
+        Object.defineProperty(getterTrap, Symbol.for('@aotui/core/snapshot-data-error'), { value: true });
+        Object.defineProperty(getterTrap, 'code', { get() { throw new Error('getter must not run'); } });
+        Object.defineProperty(getterTrap, 'path', { value: '$' });
+        expect(commit(() => { throw getterTrap; })).toMatchObject({
+            ok: false,
+            issue: { code: 'SNAPSHOT_INVALID', path: '$.build' },
+        });
+    });
 });

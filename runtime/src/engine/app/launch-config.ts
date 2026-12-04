@@ -1,4 +1,4 @@
-import { AOTUIError, copyJson, SnapshotDataError } from '@aotui/core';
+import { AOTUIError, copyJson, isSnapshotDataError } from '@aotui/core';
 import type { AppLaunchConfig } from '@aotui/core';
 
 export function isRecord(value: unknown): boolean {
@@ -12,7 +12,7 @@ export function captureJsonOption(value: unknown, path: string): object {
         return copyJson(value, { maxDepth: 48, maxNodes: 100_000, maxApproxBytes: 4 * 1024 * 1024 }) as object;
     } catch (error) {
         throw new AOTUIError('CONFIG_INVALID', {
-            path: error instanceof SnapshotDataError ? path + error.path.slice(1) : path,
+            path: isSnapshotDataError(error) ? path + error.path.slice(1) : path,
             reason: error instanceof Error ? error.message : 'Expected JSON launch configuration',
         });
     }

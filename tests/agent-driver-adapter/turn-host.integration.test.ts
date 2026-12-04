@@ -18,29 +18,29 @@ it('binds an edit to both its selected file and the independent source Ref, then
         const directory = await f.turn(running);
         expect(directory.presentation.tools.map(tool => tool.name)).not.toContain(operations.edit);
         for (const name of ['a.txt', 'b.txt'])
-            expect(await directory.invoke(operations.open, 'open-' + name, { name })).toMatchObject(completed);
+            expect(await directory.invoke(operations.open, 'open-' + name, { args: { name } })).toMatchObject(completed);
 
         const current = await f.turn(running);
         expect(directory.turn.isCurrent).toBe(false);
         const [a, b] = ['a.txt', 'b.txt'].map(name => current.snapshot.views.find(view => view.name === name)!);
         expect(a.id).not.toBe(b.id);
         expect(current.presentation.tools.filter(tool => tool.name === operations.edit)).toHaveLength(1);
-        expect(await current.invoke(operations.edit, 'wrong-expected', { view_id: b.id, expected: fileRef(a), text: 'must not land' }))
+        expect(await current.invoke(operations.edit, 'wrong-expected', { view_id: b.id, args: { expected: fileRef(a), text: 'must not land' } }))
             .toMatchObject({ status: 'completed', admitted: true, result: { success: false, error: { code: 'FILE_CHANGED' } } });
         expect(await readFile(join(f.folder, 'b.txt'), 'utf8')).toBe('Bravo');
-        const changed = await current.invoke(operations.edit, 'edit-b', { view_id: b.id, expected: fileRef(b), text: fileRef(a) });
+        const changed = await current.invoke(operations.edit, 'edit-b', { view_id: b.id, args: { expected: fileRef(b), text: fileRef(a) } });
         expect(changed).toMatchObject(completed);
         expect(await readFile(join(f.folder, 'a.txt'), 'utf8')).toBe('Alpha');
         expect(await readFile(join(f.folder, 'b.txt'), 'utf8')).toBe('Alpha');
         expect(current.turn.inspectRef(fileAddress(b), 'value')).toEqual({ status: 'ready', value: 'Bravo' });
 
         await writeFile(join(f.folder, 'a.txt'), 'External');
-        expect(await current.invoke(operations.open, 'refresh-disk', { name: 'a.txt' })).toMatchObject(completed);
+        expect(await current.invoke(operations.open, 'refresh-disk', { args: { name: 'a.txt' } })).toMatchObject(completed);
         expect(await filesPreview(running)).toContainEqual(expect.objectContaining({
             id: a.id, viewInstanceId: a.viewInstanceId, body: expect.stringContaining('External'),
         }));
         expect(current.turn.inspectRef(fileAddress(a), 'value')).toEqual({ status: 'ready', value: 'Alpha' });
-        expect(await current.invoke(operations.edit, 'conflict', { view_id: a.id, expected: fileRef(a), text: 'must not land' }))
+        expect(await current.invoke(operations.edit, 'conflict', { view_id: a.id, args: { expected: fileRef(a), text: 'must not land' } }))
             .toMatchObject({ status: 'completed', admitted: true, result: { success: false, error: { code: 'FILE_CHANGED' } } });
         expect(await readFile(join(f.folder, 'a.txt'), 'utf8')).toBe('External');
         expect(await journal(f.folder, 'edits')).toEqual([{ name: 'b.txt', text: 'Alpha' }]);
@@ -61,24 +61,24 @@ it('uses layout only for future adoption, preserves independent close and never 
         const running = await f.desktop.openApp('files');
         const directory = await observe();
         for (const name of ['a.txt', 'b.txt'])
-            expect(await directory.executeTool!(operations.open, { name }, 'open-' + name)).toMatchObject({ outcomeStatus: 'succeeded' });
+            expect(await directory.executeTool!(operations.open, { args: { name } }, 'open-' + name)).toMatchObject({ outcomeStatus: 'succeeded' });
         const first = await observe();
         const [a, b] = ['a.txt', 'b.txt'].map(name => (name));
         const visible = await filesPreview(running);
         const left = visible.find(v => v.name === a)!, right = visible.find(v => v.name === b)!;
         const currentAddress = { app_id: filesApp, view_id: left.id };
-        const editInput = { view_id: left.id, expected: fileRef(left), text: 'Edited through original Turn' };
+        const editInput = { view_id: left.id, args: { expected: fileRef(left), text: 'Edited through original Turn' } };
 
         expect(await first.executeTool!('system-collapse_view', { ...currentAddress, note: 'Return <A> & check' }, 'fold'))
             .toMatchObject({ outcomeStatus: 'succeeded' });
         expect(await first.executeTool!('system-inspect_ref', { address: fileAddress(left), mode: 'value' }, 'read-original'))
             .toMatchObject({ outcomeStatus: 'succeeded', result: { value: 'Alpha' } });
 
-        expect(await first.executeTool!(operations.writable, { name: a, writable: false }, 'disable-app-edit'))
+        expect(await first.executeTool!(operations.writable, { args: { name: a, writable: false } }, 'disable-app-edit'))
             .toMatchObject({ outcomeStatus: 'succeeded' });
         expect(await first.executeTool!(operations.edit, editInput, 'original-now-readonly'))
             .toMatchObject({ outcomeStatus: 'failed', error: { code: 'FILE_READ_ONLY' } });
-        expect(await first.executeTool!(operations.writable, { name: a, writable: true }, 'enable-app-edit'))
+        expect(await first.executeTool!(operations.writable, { args: { name: a, writable: true } }, 'enable-app-edit'))
             .toMatchObject({ outcomeStatus: 'succeeded' });
         expect(await first.executeTool!(operations.edit, editInput, 'still-original'))
             .toMatchObject({ outcomeStatus: 'succeeded' });
@@ -97,13 +97,13 @@ it('uses layout only for future adoption, preserves independent close and never 
             .toMatchObject({ outcomeStatus: 'rejected', error: { code: 'TOOL_UNAVAILABLE' } });
         expect(await folded.executeTool!('system-inspect_ref', { address: fileAddress(left), mode: 'value' }, 'refused-hidden-ref'))
             .toMatchObject({ error: { code: 'REF_NOT_VISIBLE' } });
-        expect(await folded.executeTool!(operations.edit, { view_id: right.id, expected: fileRef(right), text: 'Sibling remains editable' }, 'right'))
+        expect(await folded.executeTool!(operations.edit, { view_id: right.id, args: { expected: fileRef(right), text: 'Sibling remains editable' } }, 'right'))
             .toMatchObject({ outcomeStatus: 'succeeded' });
 
         const closed = await folded.executeTool!('system-close_view', currentAddress, 'close-old');
         expect(closed).toMatchObject({ outcomeStatus: 'succeeded', result: { removal: 'unconfirmed' } });
         expect(await folded.executeTool!('system-close_view', currentAddress, 'close-old')).toEqual(closed);
-        expect(await folded.executeTool!(operations.open, { name: a }, 'open-replacement'))
+        expect(await folded.executeTool!(operations.open, { args: { name: a } }, 'open-replacement'))
             .toMatchObject({ outcomeStatus: 'succeeded' });
         const newLeft = (await filesPreview(running)).find(view => view.name === a)!;
         expect(newLeft.viewInstanceId).not.toBe(left.viewInstanceId);
@@ -126,12 +126,12 @@ it('surfaces the once-only write and clears projection health after an accepted 
     try {
         const running = await f.desktop.openApp('files');
         const root = await f.turn(running);
-        expect(await root.invoke(operations.open, 'open', { name: 'a.txt' })).toMatchObject(completed);
+        expect(await root.invoke(operations.open, 'open', { args: { name: 'a.txt' } })).toMatchObject(completed);
         const current = await f.turn(running);
         const a = current.snapshot.views.find(view => view.name === 'a.txt')!;
         const fault = join(f.folder, '.fail-file-view');
         await writeFile(fault, '');
-        const input = { view_id: a.id, expected: fileRef(a), text: 'Once only' };
+        const input = { view_id: a.id, args: { expected: fileRef(a), text: 'Once only' } };
         const written = await current.invoke(operations.edit, 'original-write', input);
         expect(written).toMatchObject({ ...completed, result: { success: true, data: { saved: true, projection: 'SNAPSHOT_INVALID' } } });
         await watchUntil(() => f.desktop.listApps()[0]?.issue?.code === 'SNAPSHOT_INVALID');
@@ -175,11 +175,11 @@ it('captures policy for each real App owner and denies a forbidden call before a
     } });
     try {
         await expect(f.desktop.openApp('files')).rejects.toMatchObject({ code: 'APP_INTERACTION_POLICY_CREATION_FAILED', cause });
-        expect(f.desktop.listApps()).toEqual([{ installationId: 'files', name: filesApp, status: 'registered' }]);
+        expect(f.desktop.listApps()).toEqual([{ installationId: 'files', name: filesApp, status: 'registered', registrationId: expect.any(String) }]);
         fail = false;
         const first = await f.desktop.openApp('files', { policy: { ...grants, authorize: () => true } });
         const allowed = await f.turn(first);
-        const opened = await allowed.invoke(operations.open, 'allowed-first', { name: 'a.txt' });
+        const opened = await allowed.invoke(operations.open, 'allowed-first', { args: { name: 'a.txt' } });
         expect(opened).toMatchObject(completed);
         expect(await first.readReceipt(allowed.invocationId('allowed-first'))).toEqual(opened);
         const locator = { appId: first.appId, instanceId: first.instanceId, invocationId: allowed.invocationId('allowed-first') };
@@ -190,7 +190,7 @@ it('captures policy for each real App owner and denies a forbidden call before a
         expect(second.instanceId).not.toBe(first.instanceId);
         expect(f.desktop.getRunningApp(first.appId, first.instanceId)).toMatchObject({ status: 'rejected' });
         const denied = await f.turn(second);
-        expect(await denied.invoke(operations.open, 'denied-second', { name: 'b.txt' }))
+        expect(await denied.invoke(operations.open, 'denied-second', { args: { name: 'b.txt' } }))
             .toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_PERMISSION_DENIED' } });
         expect(await second.readReceipt(denied.invocationId('denied-second'))).toMatchObject({ status: 'unavailable' });
         expect(await f.desktop.readReceipt(locator)).toMatchObject({ status: 'unavailable', issue: { code: 'RESULT_UNAVAILABLE' } });
@@ -247,7 +247,9 @@ it('sends the installed Files App pages and native tool schemas in an adopted re
         const started = await step('open-app', [modelCall('start-files', 'system-open_app', { installation_id: 'files' })]);
         expect(started.tools.map(tool => tool.function.name)).toEqual(expect.arrayContaining(['system-open_app', 'system-close_app']));
         expect(results.get('start-files')).toMatchObject({ outcomeStatus: 'succeeded' });
-        const root = await step('open-files', [modelCall('open-a', operations.open, { name: 'a.txt' }), modelCall('open-b', operations.open, { name: 'b.txt' })]);
+        const root = await step('open-files', [
+            modelCall('open-a', operations.open, { args: { name: 'a.txt' } }), modelCall('open-b', operations.open, { args: { name: 'b.txt' } }),
+        ]);
         expect(root.tools.map(tool => tool.function.name)).not.toContain(operations.edit);
         expect(results.get('open-a')).toMatchObject({ outcomeStatus: 'succeeded' });
         expect(results.get('open-b')).toMatchObject({ outcomeStatus: 'succeeded' });
@@ -257,10 +259,14 @@ it('sends the installed Files App pages and native tool schemas in an adopted re
         if (running.status !== 'ready') throw Error(running.issue.message);
         const preview = await filesPreview(running.app);
         const a = preview.find(view => view.name === 'a.txt')!, b = preview.find(view => view.name === 'b.txt')!;
-        const edited = await step('edit-b', [modelCall('edit-b', operations.edit, { view_id: b.id, expected: fileRef(b), text: 'Bravo updated' })]);
+        const edited = await step('edit-b', [
+            modelCall('edit-b', operations.edit, { view_id: b.id, args: { expected: fileRef(b), text: 'Bravo updated' } }),
+        ]);
         const schema = edited.tools.filter(tool => tool.function.name === operations.edit).map(tool => tool.function.parameters);
         expect(schema).toHaveLength(1);
-        expect(schema[0]).toMatchObject({ required: ['view_id', 'expected', 'text'], properties: { view_id: { type: 'string' } } });
+        expect(schema[0]).toMatchObject({ required: ['view_id', 'args'], properties: {
+            view_id: { type: 'string' }, args: { required: ['expected', 'text'] },
+        } });
         expect(JSON.stringify(edited.messages)).toContain('# a.txt');
         expect(JSON.stringify(edited.messages)).toContain('# b.txt');
         expect(results.get('edit-b')).toMatchObject({ outcomeStatus: 'succeeded' });
@@ -279,11 +285,13 @@ it('sends the installed Files App pages and native tool schemas in an adopted re
         expect(results.get('read-prior-a')).toMatchObject({ outcomeStatus: 'succeeded', result: { value: 'Alpha' } });
         const folded = await step('folded', [modelCall('read-folded-a', 'system-inspect_ref', { address: fileAddress(a), mode: 'value' }),
             modelCall('read-visible-b', 'system-inspect_ref', { address: fileAddress(b), mode: 'value' })]);
-        const foldedPage = folded.messages.find(message => message.role === 'user' &&
-            typeof message.content === 'string' && message.content.startsWith(`<view view_id="${a.id}"`));
-        expect(foldedPage?.content).toContain('See &lt;A&gt;');
-        expect(foldedPage?.content).not.toContain('Available references');
-        expect(foldedPage?.content).not.toContain('Alpha');
+        const foldedPage = folded.messages
+            .flatMap(message => message.role === 'user' && typeof message.content === 'string'
+                ? [...message.content.matchAll(/<view\b[^>]*>[\s\S]*?<\/view>/g)].map(match => match[0]) : [])
+            .find(block => block.startsWith(`<view view_id="${a.id}"`));
+        expect(foldedPage).toContain('See &lt;A&gt;');
+        expect(foldedPage).not.toContain('Available references');
+        expect(foldedPage).not.toContain('Alpha');
         expect(folded.tools.filter(tool => tool.function.name === operations.edit).map(tool => tool.function.parameters)).toEqual(schema);
         expect(results.get('read-folded-a')).toMatchObject({ outcomeStatus: 'rejected', error: { code: 'REF_NOT_VISIBLE' } });
         expect(results.get('read-visible-b')).toMatchObject({ outcomeStatus: 'succeeded', result: { value: 'Bravo updated' } });

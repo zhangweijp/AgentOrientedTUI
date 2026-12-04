@@ -158,7 +158,7 @@ SHORT_CONTROLS = {
 
 
 def canonical_json_string(s: str) -> str:
-    """Deterministic canonical JSON string encoder per Issue 02.2 §3."""
+    """Deterministic canonical JSON string encoder."""
     out = ['"']
     for ch in s:
         code = ord(ch)
@@ -252,8 +252,6 @@ def check_simple_schema(value, schema: dict | None, path: str) -> str | None:
 def evaluate_slot_case(fixture: dict, case: dict) -> dict:
     """Independent Python evaluator of AOTUI slot dispatch, nominal refParam, scope, and path rules."""
     args = case["args"]
-    if "view_id" in args:
-        return {"status": "rejected", "code": "TOOL_INVALID_ARGS", "path": "$.view_id"}
 
     refs_by_key = {(r["viewId"], r["viewInstanceId"], r["id"]): r for r in fixture["refs"]}
     visible = fixture["visibleRefs"]
@@ -355,11 +353,11 @@ def evaluate_slot_case(fixture: dict, case: dict) -> dict:
             continue
         indices = seen.get(param, set())
         if "x-aotui-ref-kind" in declaration and not indices:
-            return {"status": "rejected", "code": "REF_TYPE_MISMATCH", "path": format_slot_path(param)}
+            return {"status": "rejected", "code": "TOOL_INVALID_ARGS", "path": format_slot_path(param)}
         if item_kind(declaration) is not None and isinstance(args[param], list):
             for index in range(len(args[param])):
                 if index not in indices:
-                    return {"status": "rejected", "code": "REF_TYPE_MISMATCH", "path": format_slot_path(param, index)}
+                    return {"status": "rejected", "code": "TOOL_INVALID_ARGS", "path": format_slot_path(param, index)}
 
     err_path = check_simple_schema(effective, schema, "$")
     if err_path is not None:

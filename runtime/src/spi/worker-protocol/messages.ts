@@ -1,6 +1,6 @@
 import type { MessagePort } from 'node:worker_threads';
 import { copyJson, isInstanceName, isViewTypeName } from '@aotui/core';
-import { exact, WORKER_MESSAGE_LIMITS, invocationObject, text } from '../../adapters/worker-message-capture.js';
+import { exact, WORKER_MESSAGE_LIMITS, invocationObject, text } from '../../transport/worker-message-capture.js';
 import type { AppExecutionLaunch, AppExecutionRequest, ExecutionReply, ExecutionUpdate } from '../runtime/execution-backend.js';
 
 type WorkerIdentity = Pick<AppExecutionLaunch, 'appId' | 'instanceId'>;

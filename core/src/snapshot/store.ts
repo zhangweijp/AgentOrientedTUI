@@ -5,7 +5,7 @@ import type {
     SnapshotHealth, SnapshotHold, SnapshotLookup, SnapshotRead,
     SnapshotStoreOptions, SnapshotStoreStats, AppIdentityRead, SnapshotDraftEnvelope, MinimalViewType,
 } from './types.js';
-import { boundedDiagnosticText, sameJson, measureJson, SnapshotDataError, utf8Size } from './json.js';
+import { boundedDiagnosticText, isSnapshotDataError, sameJson, measureJson, SnapshotDataError, utf8Size } from './json.js';
 import { SNAPSHOT_RECEIVE_LIMITS, snapshotId } from './snapshot-support.js';
 import { captureSnapshotDraftEnvelope, captureViewTypes, prepareSnapshotContent } from './validate-snapshot.js';
 
@@ -214,13 +214,11 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
                 }
                 const frameBudget = retention.maxCurrentBytes - declarationBytes;
                 checked = prepareSnapshotContent(input, { ...limits, maxApproxBytes: Math.min(limits.maxApproxBytes, frameBudget) },
-                    (appId, instanceId) =>
-                    appId === source.appId && instanceId === source.instanceId ? current?.snapshot.tools : undefined,
                     types, frameBudget);
                 // Input capture can reenter. Check the actual owner after all caller data has been read.
                 if (first && sealedViewTypes !== undefined) throw duplicate();
             } catch (error) {
-                const problem = error instanceof SnapshotDataError ? error :
+                const problem = isSnapshotDataError(error) ? error :
                     new SnapshotDataError('SNAPSHOT_INVALID', '$.viewTypes', 'Invalid ViewType declarations');
                 checked = { ok: false, issue: problem, envelope: captureSnapshotDraftEnvelope(input) };
             }

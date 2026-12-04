@@ -1,8 +1,9 @@
 import os from 'node:os';
 import path from 'node:path';
-import { AOTUIError, readAppManifest, type AppID, type AppLaunchConfig, type IDesktop, type RegisterAppOptions } from '@aotui/runtime';
-import { Config } from '../config/config.js';
-import { installNpmPackage, removeNpmCache } from './npm-installer.js';
+import { randomUUID } from 'node:crypto';
+import { AOTUIError, readAppManifest, type AppID, type AppLaunchConfig, type IDesktop, type Issue, type RegisterAppOptions } from '@aotui/runtime';
+import { Config, type TuiInfo } from '../config/config.js';
+import { installNpmPackage } from './npm-installer.js';
 import { parseInstallSource } from './sources.js';
 
 export interface AppConfigEntry {
@@ -11,6 +12,7 @@ export interface AppConfigEntry {
     autoStart?: boolean;
     installedAt?: string;
     originalSource?: string;
+    catalogRevision?: string;
     distribution?: {
         type: 'local' | 'npm';
         packageName?: string;
@@ -48,6 +50,7 @@ type AppSelection = {
 type AppInstallOptions = Pick<RegisterAppOptions, 'toolsEnabled'> & AppSelection & {
     dynamicConfig?: AppLaunchConfig;
     startAll?: boolean;
+    expectedEntry?: AppConfigEntry;
 };
 
 export interface AppCatalogFailure {
@@ -56,15 +59,32 @@ export interface AppCatalogFailure {
     readonly phase: 'discovery' | 'install' | 'register';
     readonly issue: { readonly code: string; readonly message: string; readonly path?: string };
     readonly installationId?: string;
+    readonly registrationId?: string;
     readonly appId?: AppID;
 }
 
 export type AppDiscoveryResult =
     | Readonly<{ name: string; entry: AppConfigEntry; status: 'loaded' | 'disabled' }>
     | AppCatalogFailure;
-export type AppInstallResult = Readonly<{ name: string; installationId: string } & (
+export type AppInstallResult = Readonly<{ name: string; installationId: string; registrationId: string } & (
     { status: 'installed'; appId: AppID } | { status: 'registered' }
 )> | AppCatalogFailure;
+
+export type DesktopInstallResult = InstallAppResult & Readonly<{
+    registration: AppInstallResult | Readonly<{ status: 'disabled' }>;
+}>;
+
+export interface RemoveAppResult {
+    readonly name: string;
+    readonly files: 'local-source-retained' | 'shared-cache-retained';
+}
+
+export type DesktopUninstallResult = Readonly<{ name: string; registrationId: string } & (
+    | { status: 'uninstalled'; catalog: 'removed' | 'already-removed'; files: RemoveAppResult['files'] }
+    | { status: 'failed'; unregistered: boolean; issue: Issue }
+)>;
+
+type CatalogRegistration = Readonly<{ registrationId: string; entry: AppConfigEntry }>;
 
 const distributionFields = ['packageName', 'requested', 'resolvedVersion', 'installRoot', 'installedPath', 'installedAt'];
 
@@ -81,7 +101,7 @@ function readEntry(name: string, value: unknown): AppConfigEntry {
     if (entry.autoStart !== undefined && typeof entry.autoStart !== 'boolean') {
         throw invalid('.autoStart', 'Expected a boolean');
     }
-    for (const field of ['installedAt', 'originalSource']) {
+    for (const field of ['installedAt', 'originalSource', 'catalogRevision']) {
         if (entry[field] !== undefined && typeof entry[field] !== 'string') {
             throw invalid('.' + field, 'Expected a string');
         }
@@ -108,6 +128,21 @@ function localAppPath(source: string): string {
     return path.resolve(source.slice(6));
 }
 
+function sameInstallation(current: AppConfigEntry, expected: AppConfigEntry): boolean {
+    return current.catalogRevision === expected.catalogRevision && current.source === expected.source &&
+        current.originalSource === expected.originalSource && current.installedAt === expected.installedAt &&
+        current.distribution?.installRoot === expected.distribution?.installRoot;
+}
+
+function changedInstallation(name: string, filename: string) {
+    return Object.assign(new Error(`Installation "${name}" changed in ${filename}. Refresh the catalog and retry.`),
+        { code: 'CONFIG_CONFLICT', path: filename });
+}
+
+function retainedFiles(entry: Partial<AppConfigEntry> | null): RemoveAppResult['files'] {
+    return entry?.distribution?.type === 'npm' ? 'shared-cache-retained' : 'local-source-retained';
+}
+
 function failedApp(name: string, phase: AppCatalogFailure['phase'], error: unknown, fallbackPath?: string): AppCatalogFailure {
     const own = (value: unknown, key: string): unknown => {
         if (typeof value !== 'object' || value === null) return;
@@ -128,6 +163,8 @@ function failedApp(name: string, phase: AppCatalogFailure['phase'], error: unkno
 
 /** Agentina's installed applications and their launch policy. Reads always use the product file. */
 export class AppCatalog {
+    private readonly registrations = new WeakMap<IDesktop, Map<string, CatalogRegistration>>();
+
     constructor(private readonly options?: { configPath?: string }) {}
 
     getConfig() {
@@ -205,44 +242,93 @@ export class AppCatalog {
         if (config.AOTUI_DATA_DIR === undefined) {
             config.AOTUI_DATA_DIR = process.env.AOTUI_DATA_DIR || path.join(os.homedir(), '.aotui', 'data');
         }
-        const results: AppInstallResult[] = [];
+        const prepared: (AppCatalogFailure | { name: string; entry: AppConfigEntry; registration: RegisterAppOptions })[] = [];
         for await (const item of this.entries(options)) {
+            if ('status' in item) {
+                prepared.push(item);
+                continue;
+            }
+            const { name, entry } = item;
+            try {
+                if (options?.expectedEntry && !sameInstallation(entry, options.expectedEntry))
+                    throw changedInstallation(name, 'apps.' + name);
+                if (!entry.enabled) continue;
+                const { metadata: { app_name, ...metadata }, modulePath } = await readAppManifest(localAppPath(entry.source));
+                prepared.push({ name, entry, registration: { installationId: name, name: app_name, ...metadata, modulePath, config,
+                    ...(options?.toolsEnabled === undefined ? {} : { toolsEnabled: options.toolsEnabled }) } });
+            } catch (error) {
+                prepared.push(failedApp(name, 'discovery', error, 'apps.' + name + '.source'));
+            }
+        }
+
+        const register = (current?: TuiInfo, filename = 'apps') => {
+            const registered = prepared.map(item => {
+                if ('status' in item) return item;
+                const { name, entry, registration } = item;
+                try {
+                    if (current) {
+                        const apps = current.apps ?? {};
+                        const latest = Object.hasOwn(apps, name) ? readEntry(name, apps[name]) : undefined;
+                        if (!latest || !sameInstallation(latest, entry) || !latest.enabled || latest.autoStart !== entry.autoStart)
+                            throw changedInstallation(name, filename);
+                    }
+                    desktop.registerApp(registration);
+                    return { name, entry };
+                } catch (error) {
+                    return failedApp(name, 'register', error);
+                }
+            });
+            const catalog = new Map(desktop.listApps().map(app => [app.installationId, app.registrationId]));
+            return registered.map(item => {
+                if ('status' in item) return item;
+                const registrationId = catalog.get(item.name);
+                if (!registrationId) return failedApp(item.name, 'register', changedInstallation(item.name, filename));
+                if (current) {
+                    let owned = this.registrations.get(desktop);
+                    if (!owned) this.registrations.set(desktop, owned = new Map());
+                    owned.set(item.name, { registrationId, entry: item.entry });
+                }
+                return { ...item, registrationId };
+            });
+        };
+        const registered = options?.entries || !prepared.some(item => !('status' in item))
+            ? register() : await Config.withCurrentTuiConfig(register, this.options?.configPath);
+        const results: AppInstallResult[] = [];
+        for (const item of registered) {
             if ('status' in item) {
                 results.push(item);
                 continue;
             }
-            const { name, entry } = item;
-            if (!entry.enabled) continue;
-            let installationId: string | undefined;
-            let localPath: string | undefined;
-            let phase: AppCatalogFailure['phase'] = 'discovery';
+            const { name, entry, registrationId } = item;
+            const identity = { name, installationId: name, registrationId };
             try {
-                localPath = localAppPath(entry.source);
-                const { metadata: { app_name, ...metadata }, modulePath } = await readAppManifest(localPath);
-                phase = 'register';
-                desktop.registerApp({ installationId: name, name: app_name, ...metadata, modulePath, config,
-                    ...(options?.toolsEnabled === undefined ? {} : { toolsEnabled: options.toolsEnabled }) });
-                installationId = name;
                 if (options?.startAll || (entry.autoStart ?? true)) {
-                    phase = 'install';
-                    const { appId } = await desktop.openApp(installationId);
-                    results.push({ name, installationId, status: 'installed', appId });
+                    const { appId } = await desktop.openApp(name, { registrationId });
+                    results.push({ ...identity, status: 'installed', appId });
                 } else {
-                    results.push({ name, installationId, status: 'registered' });
+                    results.push({ ...identity, status: 'registered' });
                 }
             } catch (error) {
-                const result = failedApp(name, phase, error, localPath ?? 'apps.' + name + '.source');
-                const appId = installationId
-                    ? desktop.listApps().find(app => app.installationId === installationId)?.appId
-                    : undefined;
-                results.push({ ...result, ...(installationId ? { installationId } : {}), ...(appId ? { appId } : {}) });
+                const app = desktop.listApps().find(app => app.registrationId === registrationId);
+                results.push({ ...failedApp(name, 'install', error), ...identity, ...(app?.appId ? { appId: app.appId } : {}) });
             }
         }
         return results;
     }
 
-    install(source: string, options?: InstallAppOptions): Promise<InstallAppResult> {
-        return this.installSource(source, options);
+    async install(source: string, options?: InstallAppOptions): Promise<InstallAppResult> {
+        return (await this.installSource(source, options)).result;
+    }
+
+    async installOnDesktop(desktop: IDesktop, source: string, dynamicConfig?: AppLaunchConfig,
+        options?: InstallAppOptions): Promise<DesktopInstallResult> {
+        const { entry, result } = await this.installSource(source, options);
+        try {
+            const [registration] = await this.installAll(desktop, { name: result.name, expectedEntry: entry, dynamicConfig });
+            return { ...result, registration: registration ?? { status: 'disabled' } };
+        } catch (error) {
+            return { ...result, registration: failedApp(result.name, 'register', error) };
+        }
     }
 
     async update(name: string): Promise<InstallAppResult> {
@@ -250,10 +336,10 @@ export class AppCatalog {
         if (!entry.originalSource?.startsWith('npm:')) {
             throw new Error(`App "${name}" is not installed from npm and cannot be updated yet`);
         }
-        return this.installSource(entry.originalSource, { force: true }, { name, entry });
+        return (await this.installSource(entry.originalSource, { force: true }, { name, entry })).result;
     }
 
-    private async installSource(input: string, options?: InstallAppOptions, update?: { name: string; entry: AppConfigEntry }): Promise<InstallAppResult> {
+    private async installSource(input: string, options?: InstallAppOptions, update?: { name: string; entry: AppConfigEntry }): Promise<{ result: InstallAppResult; entry: AppConfigEntry }> {
         const source = parseInstallSource(input);
         const startingApps = update ? {} : (await this.getConfig()).apps ?? {};
         const npm = source.kind === 'npm' ? await installNpmPackage(source.packageSpec) : undefined;
@@ -271,10 +357,10 @@ export class AppCatalog {
                 if (exists && !options?.force) {
                     throw new AOTUIError('APP_ALREADY_REGISTERED', { appName: name, reason: 'Use --force to replace the installation' });
                 }
-                if (options?.force && (existed !== exists || previous?.source !== expected?.source
-                    || previous?.originalSource !== expected?.originalSource || previous?.installedAt !== expected?.installedAt)) {
-                    throw Object.assign(new Error(`CONFIG_CONFLICT ${filename}: Installation "${name}" changed. Refresh the catalog and retry.`),
-                        { code: 'CONFIG_CONFLICT', path: filename });
+                if (options?.force && (existed !== exists || previous?.source !== expected?.source ||
+                    previous?.originalSource !== expected?.originalSource || previous?.installedAt !== expected?.installedAt ||
+                    previous?.catalogRevision !== expected?.catalogRevision)) {
+                    throw changedInstallation(name, filename);
                 }
                 const installedAt = new Date().toISOString();
                 const distribution: AppConfigEntry['distribution'] = npm ? {
@@ -282,16 +368,17 @@ export class AppCatalog {
                     resolvedVersion: npm.resolvedVersion ?? undefined, installRoot: npm.installRoot,
                     installedPath: npm.installedPath, installedAt,
                 } : { type: 'local', installedPath: localPath, installedAt };
-                config.apps = { ...apps, [name]: {
+                const entry: AppConfigEntry = {
                     ...previous, source: localSource, originalSource: source.source, distribution, installedAt,
+                    catalogRevision: randomUUID(),
                     enabled: options?.enabled ?? (typeof previous?.enabled === 'boolean' ? previous.enabled : true),
                     autoStart: options?.autoStart ?? (typeof previous?.autoStart === 'boolean' ? previous.autoStart : true),
-                } };
-                // A Desktop may still have an older confirmed path registered, including a pending App.
-                return { name, source: localSource, originalSource: source.source, distributionType: source.kind };
+                };
+                config.apps = { ...apps, [name]: entry };
+                return { result: { name, source: localSource, originalSource: source.source, distributionType: source.kind }, entry };
             }, this.options?.configPath);
         } catch (error) {
-            if (npm) await removeNpmCache(npm.installRoot).catch(cause => console.warn(`Could not remove unpublished npm workspace ${npm.installRoot}`, cause));
+            if (npm) await npm.discardUnpublishedWorkspace().catch(cause => console.warn(`Could not remove unpublished npm workspace ${npm.installRoot}`, cause));
             throw error;
         }
     }
@@ -312,29 +399,44 @@ export class AppCatalog {
         }, this.options?.configPath);
     }
 
-    async remove(name: string): Promise<void> {
-        await Config.updateTuiConfig(config => {
+    remove(name: string): Promise<RemoveAppResult> {
+        return Config.updateTuiConfig(config => {
             const apps = config.apps ?? {};
             if (!Object.hasOwn(apps, name)) throw new AOTUIError('APP_NOT_FOUND', { appId: name });
-            const removed = apps[name] as Partial<AppConfigEntry> | null;
+            const files = retainedFiles(apps[name] as Partial<AppConfigEntry> | null);
             delete apps[name];
-            const root = removed?.distribution?.type === 'npm' ? removed.distribution.installRoot : undefined;
-            if (typeof root === 'string' && root && !Object.values(apps).some(value => {
-                const entry = value as Partial<AppConfigEntry> | null;
-                const current = entry?.distribution?.installRoot;
-                if (typeof current === 'string' && path.resolve(current) === path.resolve(root)) return true;
-                const source = entry?.source;
-                if (typeof source !== 'string' || !source.startsWith('local:') || !source.slice(6).trim()) return false;
-                const relative = path.relative(root, localAppPath(source));
-                return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
-            })) return root;
-        }, this.options?.configPath, async root => {
-            if (!root) return;
-            try { await removeNpmCache(root); }
-            catch (cause) {
-                throw Object.assign(new Error(`Removed ${name} from the catalog. Could not remove the npm cache at ${root}.`, { cause }),
-                    { code: 'APP_CACHE_REMOVE_FAILED', path: root });
-            }
-        });
+            return { name, files };
+        }, this.options?.configPath);
+    }
+
+    async uninstallFromDesktop(desktop: IDesktop, name: string, registrationId: string): Promise<DesktopUninstallResult> {
+        const owned = this.registrations.get(desktop);
+        const original = owned?.get(name);
+        const identity = { name, registrationId };
+        let unregistered = false;
+        try {
+            const result = await Config.updateTuiConfig((config, filename) => {
+                if (!original || original.registrationId !== registrationId || owned?.get(name) !== original)
+                    throw changedInstallation(name, filename);
+                if (desktop.isClosing) throw new AOTUIError('DESKTOP_DISPOSED', { desktopId: desktop.id });
+                const apps = config.apps ?? {};
+                const current = Object.hasOwn(apps, name) ? readEntry(name, apps[name]) : undefined;
+                const registered = desktop.listApps().find(app => app.installationId === name);
+                if (registered && registered.registrationId !== registrationId)
+                    throw changedInstallation(name, filename);
+                if (registered) desktop.unregisterApp(name);
+                unregistered = true;
+                if (current && !sameInstallation(current, original.entry)) throw changedInstallation(name, filename);
+                delete apps[name];
+                return { ...identity, status: 'uninstalled' as const, catalog: current ? 'removed' as const : 'already-removed' as const,
+                    files: retainedFiles(original.entry) };
+            }, this.options?.configPath);
+            if (owned?.get(name) === original) owned?.delete(name);
+            return result;
+        } catch (error) {
+            const issue = failedApp(name, 'register', error).issue;
+            const code = error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : issue.code;
+            return { ...identity, status: 'failed', unregistered, issue: { ...issue, code } };
+        }
     }
 }

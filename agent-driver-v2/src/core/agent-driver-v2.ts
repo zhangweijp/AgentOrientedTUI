@@ -29,7 +29,7 @@ import { debounce } from '../utils/debounce.js';
 import { Logger } from '../utils/logger.js';
 import { LLMClient, inputBudgetExceeded } from './llm-client.js';
 import { ProviderToolSchemaError } from './provider-tool-schema.js';
-import { assembleContextRegions, getClientToolCallIds, getToolResultIds } from './context-regions.js';
+import { assembleContextRegions, getClientToolCallIds, getToolResultIds, pairHistoryToolMessages, validateContextMessage } from './context-regions.js';
 
 const REQUEST_SKIPPED = Symbol('model request skipped');
 const TOOL_TURN_CLOSED = Symbol('tool turn closed');
@@ -69,22 +69,35 @@ function createToolTurn() {
 type ToolTurn = ReturnType<typeof createToolTurn>;
 
 function recoveryHistory(messages: readonly MessageWithTimestamp[]): MessageWithTimestamp[] {
-    const history = messages.filter(message => message.region === undefined || message.region === 'session')
-        .sort((a, b) => b.timestamp - a.timestamp);
-    const user = history.find(message => message.role === 'user');
-    const lastResult = history.findIndex(message => message.role === 'tool');
-    const result = history[lastResult];
-    const ids = result ? new Set(getToolResultIds(result)) : undefined;
-    const callIndex = ids ? history.findIndex((message, index) => index > lastResult &&
-        getClientToolCallIds(message).some(id => ids.has(id))) : -1;
-    const call = history[callIndex];
-    const clientIds = new Set(call ? getClientToolCallIds(call) : []);
-    const paired = new Set(call ? history.slice(0, callIndex).filter(message =>
-        getToolResultIds(message).some(id => clientIds.has(id))) : []);
-    const delivered = new Set([...paired].flatMap(getToolResultIds));
-    const complete = !!call && [...clientIds].every(id => delivered.has(id));
-    return messages.filter(message => (message.role === 'system' && message.region !== 'dynamic') ||
-        message === user || complete && (message === call || paired.has(message)));
+    const allowed = messages.filter(message =>
+        message.region === undefined || message.region === 'session' ||
+        (message.role === 'system' && message.region === 'static'));
+    const systems = allowed.filter(message => message.role === 'system');
+    const session = allowed
+        .filter(message => message.region === undefined || message.region === 'session')
+        .sort((a, b) => a.timestamp - b.timestamp);
+    const paired = pairHistoryToolMessages(session);
+    let latestUser: MessageWithTimestamp | undefined;
+    for (let index = paired.length - 1; index >= 0; index -= 1) {
+        if (paired[index]?.role === 'user') { latestUser = paired[index]; break; }
+    }
+    let latestBatch: MessageWithTimestamp[] = [];
+    for (let index = paired.length - 1; index >= 0; index -= 1) {
+        const message = paired[index]!;
+        const clientIds = getClientToolCallIds(message);
+        if (clientIds.length === 0) continue;
+        const tools: MessageWithTimestamp[] = [];
+        for (let cursor = index + 1; cursor < paired.length && paired[cursor]?.role === 'tool'; cursor += 1) {
+            tools.push(paired[cursor]!);
+        }
+        const delivered = new Set(tools.flatMap(getToolResultIds));
+        if (clientIds.every(id => delivered.has(id))) {
+            latestBatch = [message, ...tools];
+        }
+        break;
+    }
+    const kept = new Set<MessageWithTimestamp>([...(latestUser ? [latestUser] : []), ...latestBatch]);
+    return [...systems, ...paired.filter(message => message.role !== 'system' && kept.has(message))];
 }
 
 /**
@@ -219,54 +232,15 @@ export class AgentDriverV2 {
             history.push({ ...assistant, timestamp: time },
                 { ...this.createToolMessage(results, feedback, result => routes.get(result.toolName)?.source === feedbackSource), timestamp: time + 1 });
         }
-        const allMessages = management ? [...management.context.messages, ...recoveryHistory(history)] : history;
-        if (notices.length) allMessages.push({ role: 'user', region: 'dynamic', timestamp: 0,
+        const allMessages = management ? [...management.context.messages, ...recoveryHistory(history)] : [...history];
+        if (notices.length) allMessages.unshift({ role: 'user', region: 'projection', timestamp: 0,
             content: 'Optional tools unavailable for this request.\n' + notices.join('\n') });
+        for (const message of allMessages) validateContextMessage(message);
 
         const normalizedTimedMessages = allMessages.filter(message => message.role !== 'assistant' ||
             (typeof message.content === 'string' ? message.content.trim().length > 0 : message.content.length > 0));
 
-        const { messages: normalized, order } = assembleContextRegions(normalizedTimedMessages, this.stableOrder);
-
-        type ToolMessage = Extract<ModelMessage, { role: 'tool' }>;
-        type ToolGroup = { pending: Set<string>; messages: ToolMessage[] };
-        const groups = new Map<number, ToolGroup>();
-        const firstCall = new Map<string, ToolGroup>();
-        for (const [index, message] of normalized.entries()) {
-            const pending = new Set(getClientToolCallIds(message));
-            if (pending.size === 0) continue;
-            const group: ToolGroup = { pending, messages: [] };
-            groups.set(index, group);
-            for (const id of pending) if (!firstCall.has(id)) firstCall.set(id, group);
-        }
-
-        const latestCall = new Map<string, ToolGroup>();
-        for (const [index, message] of normalized.entries()) {
-            const group = groups.get(index);
-            if (group) for (const id of getClientToolCallIds(message)) latestCall.set(id, group);
-            if (message.role !== 'tool') continue;
-            if (!Array.isArray(message.content) || message.content.length === 0) {
-                this.logger.warn('Dropping malformed tool message with empty content');
-                continue;
-            }
-
-            // Provider IDs can repeat across requests. Reuse the latest matching
-            // declaration and repair timestamp-skewed result-first history when none precedes it.
-            const matched = new Map<ToolGroup, ToolMessage['content']>();
-            for (const part of message.content) {
-                if (part?.type !== 'tool-result' || typeof part.toolCallId !== 'string') continue;
-                const owner = latestCall.get(part.toolCallId) ?? firstCall.get(part.toolCallId);
-                if (!owner?.pending.delete(part.toolCallId)) continue;
-                const parts = matched.get(owner);
-                if (parts) parts.push(part);
-                else matched.set(owner, [part]);
-            }
-            if (!matched.size) this.logger.warn('Dropping tool message without a matching pending assistant tool-call');
-            for (const [owner, content] of matched) owner.messages.push({ ...message, content });
-        }
-
-        return { messages: normalized.flatMap((message, index) =>
-            message.role === 'tool' ? [] : [message, ...groups.get(index)?.messages ?? []]), order };
+        return assembleContextRegions(normalizedTimedMessages, management ? [] : this.stableOrder, warning => this.logger.warn(warning));
     }
 
     /** Capture once per source; never silently replace a failed atomic capture. */
@@ -313,7 +287,7 @@ export class AgentDriverV2 {
             routes.delete(name);
             owners.delete(name);
         }
-        return { selected, tools, routes, owners, preserveTools,
+        return { selected, tools, routes, owners, preserveTools, managementOnly: Boolean(management),
             ...await this.collectMessages(captured, management, batch, feedback, notices) };
     }
 
@@ -610,7 +584,7 @@ export class AgentDriverV2 {
                 signal.throwIfAborted();
                 if (fit && fit.measurement.estimated > fit.measurement.inputLimit) throw inputBudgetExceeded(fit.measurement);
             }
-            const { selected, messages, tools, routes, owners, preserveTools, order } = await this.prepareRequest(retained);
+            const { selected, messages, tools, routes, owners, preserveTools, order, managementOnly } = await this.prepareRequest(retained);
             signal.throwIfAborted();
 
             this.logger.info('Run iteration:', {
@@ -638,7 +612,7 @@ export class AgentDriverV2 {
                         await context.adopt?.();
                     }
                     signal.throwIfAborted();
-                    this.stableOrder = order;
+                    if (!managementOnly) this.stableOrder = order;
                     this.lastInputSignature = signature;
                     this.lastRunFailed = false;
                 },

@@ -16,7 +16,7 @@ function draft(appId = 'a', instanceId = 'i', sourceEpoch = 1, value = 'old') {
 const declarations = [{ name: 'Detail', multiplicity: 'single', contextual: false, hasClose: true, id: 'v', tools: [] }] as const;
 const declarationBytes = measureJson(declarations, SNAPSHOT_RECEIVE_LIMITS);
 function size(input: ReturnType<typeof draft>, includeDeclarations = false) {
-    const capture = prepareSnapshotContent(input, undefined, undefined, declarations);
+    const capture = prepareSnapshotContent(input, undefined, declarations);
     if (!capture.ok) throw Error(capture.issue.message);
     return capture.value.bytes + (includeDeclarations ? declarationBytes + capture.value.canonicalBytes : 0);
 }

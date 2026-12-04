@@ -123,7 +123,7 @@ function output(message: SavedMessage | undefined, id: string) {
 }
 
 async function exercise(label: string, sessionId: string, run: RunTurn) {
-    await run(label + ' open', ['a.txt', 'b.txt'].map(name => modelCall(label + '-open-' + name, openTool, { name })));
+    await run(label + ' open', ['a.txt', 'b.txt'].map(name => modelCall(label + '-open-' + name, openTool, { args: { name } })));
     const owner = files.get(sessionId);
     assert.ok(owner);
     const preview = await owner.app.preview();
@@ -133,7 +133,7 @@ async function exercise(label: string, sessionId: string, run: RunTurn) {
     assert.ok(a && b && a.id !== b.id);
     const ref = (viewId: string) => appId + '.' + viewId + '.text';
     const edit = (id: string, viewId: string, text: string) =>
-        modelCall(id, editTool, { view_id: viewId, expected: '$ref.' + ref(viewId), text });
+        modelCall(id, editTool, { view_id: viewId, args: { expected: '$ref.' + ref(viewId), text } });
     function page(request: Request, viewId: string) {
         const found = modelViews(request.body.messages).filter(view => view.appId === appId && view.id === viewId);
         assert.equal(found.length, 1);
@@ -143,6 +143,8 @@ async function exercise(label: string, sessionId: string, run: RunTurn) {
     const write = label + '-write-b';
     const { request: both, saved } = await run(label + ' write', [edit(write, b.id, editedB)]);
     assert.ok(page(both, a.id).includes(originalA));
+    assert.match(page(both, a.id), /view_name="a\.txt"/);
+    assert.match(page(both, b.id), /view_name="b\.txt"/);
     assert.match(page(both, b.id), /B-INITIAL[\s\S]*\[Current text\]\(text\)/);
     assert.doesNotMatch(page(both, b.id), /Available references/);
     const written = output(saved, write);
@@ -160,13 +162,17 @@ async function exercise(label: string, sessionId: string, run: RunTurn) {
     ]);
     assert.match(page(hinted, a.id), /\[Current text\]\(text\)/);
     const hint = page(hinted, b.id);
+    assert.match(hint, /view_name="b\.txt"/);
     assert.match(hint, /body does not fit/);
     assert.doesNotMatch(hint, /B-LATEST|Available references|\[Current text\]\(text\)/);
     assert.ok(!hint.includes(ref(b.id)));
-    const tools = hinted.body.tools.map((tool: { function: { name: string; parameters: { required: string[] } } }) => tool.function);
+    const tools = hinted.body.tools.map((tool: { function: { name: string; parameters: {
+        required: string[]; properties: { args?: { required: string[] } };
+    } } }) => tool.function);
     const edits = tools.filter((tool: { name: string }) => tool.name === editTool);
     assert.equal(edits.length, 1);
-    assert.deepEqual([...edits[0].parameters.required].sort(), ['expected', 'text', 'view_id']);
+    assert.deepEqual([...edits[0].parameters.required].sort(), ['args', 'view_id']);
+    assert.deepEqual([...edits[0].parameters.properties.args.required].sort(), ['expected', 'text']);
     assert.ok(tools.some((tool: { name: string }) => tool.name === 'system-read_window_budget'));
     assert.equal(output(control, hiddenEdit).code, 'TOOL_UNAVAILABLE');
     assert.equal(output(control, hiddenRef).code, 'REF_NOT_VISIBLE');

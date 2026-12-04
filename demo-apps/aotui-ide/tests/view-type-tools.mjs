@@ -239,8 +239,10 @@ test('an adopted Workspace bulk close targets the current file at a reopened pat
         try {
             const tool = opening.tools.find(tool => tool.name === 'multi_open_file');
             assert.ok(tool);
+            const receiver = opening.views.find(view => view.toolIds.includes(tool.id));
+            assert.ok(receiver);
             assert.equal((await completed(opening.turn.invoke({
-                kind: 'tool', appId: running.appId, invocationId: 'open-both', toolId: tool.id, args: { filePaths: [file, other] },
+                kind: 'tool', appId: running.appId, invocationId: 'open-both', toolId: tool.id, viewId: receiver.id, args: { filePaths: [file, other] },
             }))).success, true);
         } finally { opening.turn.release(); }
 
@@ -253,8 +255,10 @@ test('an adopted Workspace bulk close targets the current file at a reopened pat
             function workspaceTool(name) {
                 const tool = tools.find(candidate => candidate.name === name);
                 assert.ok(tool, 'Expected Workspace tool ' + name);
+                const receiver = views.find(view => view.toolIds.includes(tool.id));
+                assert.ok(receiver, 'Expected receiving View for ' + name);
                 return completed(turn.invoke({ kind: 'tool', appId: running.appId, invocationId: name,
-                    toolId: tool.id, args: { filePaths: [file] } }));
+                    toolId: tool.id, viewId: receiver.id, args: { filePaths: [file] } }));
             }
             const fileAt = async () => (await preview()).views.find(view => view.name === 'File: ' + file);
             assert.equal((await completed(closeDetail('close-original'))).data.closed, 1);

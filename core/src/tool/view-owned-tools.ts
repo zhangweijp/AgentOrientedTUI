@@ -440,7 +440,7 @@ export function createViewOwnedTools(appId: string, appInstanceId: string, optio
             try { context = contextFor(definition.declaration, suppliedContext); }
             catch { return rejected('E_INVALID_ARGS', 'Invalid original View Context.'); }
             const validated = operation.contract.validateResolvedInput(args);
-            if (!validated.ok || Object.hasOwn(validated.value, 'view_id'))
+            if (!validated.ok)
                 return rejected('E_INVALID_ARGS', 'Expected only valid business arguments.');
             if (!isOpening(receiver, tool.viewType)) return rejected('VIEW_INSTANCE_REVOKED', 'The receiving View was closed or replaced.');
             const { execute } = operation;

@@ -43,9 +43,12 @@ async function callWorkspaceTool(desktop, running, toolName, input) {
         adopt(turn, observation);
         const tool = observation.tools.find(item => item.name === toolName);
         assert.ok(tool, `Missing tool ${toolName}`);
+        const view = observation.views.find(item => item.toolIds.includes(tool.id));
+        assert.ok(view, `Missing receiving view for ${toolName}`);
         return await turn.invoke({ kind: 'tool', appId: running.appId,
             invocationId: `${toolName}-${Date.now()}-${Math.random()}`,
             toolId: tool.id,
+            viewId: view.id,
             args: input,
         });
     } finally {
@@ -278,10 +281,13 @@ try {
         const { turn, observation } = await capture(app1);
         const tool = observation.tools.find(t => t.name === 'multi_open_file');
         assert.ok(tool);
+        const receiver = observation.views.find(v => v.toolIds.includes(tool.id));
+        assert.ok(receiver);
         adopt(turn, observation);
         const opening = turn.invoke({ kind: 'tool', appId: app1.app.appId,
             invocationId: 'open-with-paused-background-save',
             toolId: tool.id,
+            viewId: receiver.id,
             args: { filePaths: [fileA] },
         }).finally(() => { openingFinished = true; });
         for (let i = 0; i < 80 && !renamePaused; i++) await new Promise(r => setTimeout(r, 25));

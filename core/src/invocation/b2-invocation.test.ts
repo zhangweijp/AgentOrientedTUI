@@ -20,7 +20,7 @@ const unavailable = { status: 'unavailable', issue: { code: 'RESULT_UNAVAILABLE'
 function fixture(instanceId = 'run') {
     let time = 10;
     const identity = { appId: 'app', instanceId };
-    const core = createSnapshotCore({ ...identity, now: () => time });
+    const core = createSnapshotCore(identity);
     const tools = createViewOwnedTools(identity.appId, identity.instanceId);
     const projection = new SemanticProjectionCoordinator({ identity: () => identity });
     tools.defineViewTypes([{ name: 'Detail', multiplicity: 'single', contextual: false, onClose: { execute: () => ({ success: true }) }, tools: [
@@ -37,12 +37,13 @@ function fixture(instanceId = 'run') {
         execute: (_context: InvocationContext): ExecutionFact | Promise<ExecutionFact> => success(),
         authorize: (_context: InvocationContext): ReturnType<AppInteractionPolicy['authorize']> => true,
         read: (_metadata: Parameters<AppInteractionPolicy['canReadReceipt']>[0]): ReturnType<AppInteractionPolicy['canReadReceipt']> => true,
+        now: () => time,
     };
     const entered: string[] = [];
     const authorized: string[] = [];
     const turns = createTurnCoordinator();
     const { interaction, control } = createHostedAppInteraction(core.store, {
-        ...identity, now: () => time,
+        ...identity, now: () => controls.now(),
         policy: {
             project: ({ source }) => ({ views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
                 refs: [], closeViewIds: source.views.map(view => view.id) }),
@@ -72,7 +73,7 @@ function fixture(instanceId = 'run') {
         return { turn, snapshot };
     }
     const request = (snapshot: AppObservation, invocationId: string): Invocation =>
-        ({ kind: 'tool', appId: snapshot.appId, invocationId, toolId: snapshot.tools[0]!.id, args: {} });
+        ({ kind: 'tool', appId: snapshot.appId, invocationId, toolId: snapshot.tools[0]!.id, viewId: snapshot.views[0]!.id, args: {} });
     const close = (snapshot: AppObservation, invocationId: string): Invocation =>
         ({ kind: 'closeView', appId: snapshot.appId, invocationId, viewId: snapshot.views[0]!.id });
     async function dispose() {
@@ -570,5 +571,38 @@ it('bounds live dedup records by actual identifier storage without evicting acce
             status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ID_CONFLICT' },
         });
         expect(f.entered.map(id => id.at(-1))).toEqual(['0', '1', '2', '3']);
+    } finally { await f.dispose(); }
+});
+
+it('does not retain a receipt or arm expiry when the retention clock closes the interaction during finish', async () => {
+    let time = 1_000;
+    let closeOnNextClock = false;
+    const f = fixture('close-during-finish');
+    f.controls.now = () => {
+        time += 10;
+        if (closeOnNextClock) {
+            closeOnNextClock = false;
+            f.interaction.close();
+        }
+        return time;
+    };
+    f.controls.execute = async () => {
+        closeOnNextClock = true;
+        return { status: 'completed', result: { success: true, data: { note: 'finished-while-closing' } } };
+    };
+    try {
+        const { turn, snapshot } = await f.observe();
+        const result = await turn.invoke(f.request(snapshot, 'close-during-finish'));
+        expect(result).toMatchObject({ status: 'unavailable', admitted: true, invocationId: 'close-during-finish' });
+        await f.interaction.whenClosed();
+        expect(await f.interaction.readReceipt('close-during-finish')).toEqual(unavailable);
+        expect(f.interaction.inspect()).toMatchObject({
+            closed: true,
+            activeInvocations: 0,
+            receiptEntries: 0,
+            receiptContents: 0,
+            receiptBytes: 0,
+            retiredReceiptBytes: 0,
+        });
     } finally { await f.dispose(); }
 });

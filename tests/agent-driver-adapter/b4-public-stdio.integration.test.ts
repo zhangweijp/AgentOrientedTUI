@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { PresentationAdoption } from '@aotui/runtime/adapters';
-import type { AppID, AppObservation, Issue, ObserveResult, TurnSelection } from '@aotui/runtime';
+import type { AppDiscoveryInfo, AppID, AppObservation, Issue, ObserveResult, TurnSelection } from '@aotui/runtime';
 
 type Fields = Record<string, unknown>;
 type Reply = { id: number | null; result?: unknown; error?: Issue };
@@ -67,7 +67,7 @@ function bridge() {
     };
 }
 
-const vectors = JSON.parse(readFileSync(join(examples, 'stdio-v7-vectors.json'), 'utf8'));
+const vectors = JSON.parse(readFileSync(join(examples, 'stdio-v8-vectors.json'), 'utf8'));
 const hello: { protocol: string; majorVersion: number } = vectors.initialize.params;
 const source = `
 import { createApp, defineViewType } from ${JSON.stringify(sdk)};
@@ -125,8 +125,8 @@ function choose(sample: AppObservation): Selection {
     };
 }
 
-it('switches directly to major 7 and adopts exactly the selected native Tools, Ref and close actions', async () => {
-    const folder = await mkdtemp(join(consumer ?? tmpdir(), 'aotui-stdio-v7-'));
+it('switches directly to major 8 and adopts exactly the selected native Tools, Ref and close actions', async () => {
+    const folder = await mkdtemp(join(consumer ?? tmpdir(), 'aotui-stdio-v8-'));
     const client = bridge();
     const modulePath = join(folder, 'app.mjs');
     await writeFile(modulePath, source);
@@ -142,7 +142,8 @@ it('switches directly to major 7 and adopts exactly the selected native Tools, R
         expect(await client.request('registerApp', { installationId: 'legacy', localPath: folder }))
             .toMatchObject({ error: { code: 'INVALID_REQUEST' } });
         expect(await client.call('registerApp', { installationId: 'files', name: 'narrow', modulePath })).toBe(null);
-        expect(await client.call('listApps')).toEqual([{ installationId: 'files', name: 'narrow', status: 'registered' }]);
+        const [registration] = await client.call<AppDiscoveryInfo[]>('listApps');
+        expect(registration).toEqual({ installationId: 'files', registrationId: expect.any(String), name: 'narrow', status: 'registered' });
         const app = await client.call<App>('openApp', { installationId: 'files' });
         expect(app.app).toBe(app.instanceId);
         expect(await client.call('getRunningApp', { appId: app.appId, instanceId: app.instanceId }))
@@ -177,7 +178,7 @@ it('switches directly to major 7 and adopts exactly the selected native Tools, R
         const bad = first.tools.find(tool => tool.name === 'bad')!.id;
         const address = app.appId + '.detail.data';
         const limited = app.appId + '.detail.limited';
-        const invocation = { turnId: firstTurnId, kind: 'tool', appId: app.appId, toolId: read, invocationId: 'read', args: { value: address }, refSlots: [{ param: 'value' }] };
+        const invocation = { turnId: firstTurnId, kind: 'tool', appId: app.appId, viewId: 'detail', toolId: read, invocationId: 'read', args: { value: address }, refSlots: [{ param: 'value' }] };
         const receipt = await client.call('invoke', invocation);
         expect(receipt).toMatchObject({ status: 'completed', admitted: true, appId: app.appId, instanceId: app.instanceId,
             invocationId: 'read', result: { success: true, data: { value: 'alpha', calls: 1 } } });
@@ -204,7 +205,7 @@ it('switches directly to major 7 and adopts exactly the selected native Tools, R
         const mount = second.views.find(view => view.id === 'detail')!;
         const opening = { appId: app.appId, instanceId: app.instanceId };
         const plan = { turnId: secondTurnId, apps: [{ ...opening, views: [{ viewInstanceId: mount.viewInstanceId,
-            kind: 'collapsed', note: 'hold <&>' }] }], catalog: [{installationId:'files'}], capabilities: ['closeView', 'inspectRef'] };
+            kind: 'collapsed', note: 'hold <&>' }] }], catalog: [{ installationId: 'files', registrationId: registration.registrationId }], capabilities: ['closeView', 'inspectRef'] };
         expect(await client.request('presentTurn', { ...plan, apps: [{ ...plan.apps[0], unexpected: true }] }))
             .toMatchObject({ error: { code: 'TURN_SELECTION_INVALID', path: '$.apps[0].unexpected' } });
         expect(await client.request('presentTurn', { ...plan, apps: [{ ...opening, instanceId: 'different', views: [] }] }))
@@ -280,7 +281,7 @@ it('keeps frozen cross-App data across close waits and the original physical exi
         const address = sourceApp.appId + '.detail.data';
         expect(await client.call('inspectRef', { turnId, address, mode: 'value' })).toEqual({ status: 'ready', value: 'alpha' });
         const toolId = choose(writeSample).views.flatMap(view => view.toolIds)[0]!;
-        const forwarded = await client.call('invoke', { turnId, kind: 'tool', appId: receiver.appId, toolId, invocationId: 'forward', args: { value: address }, refSlots:[{param:'value'}] });
+        const forwarded = await client.call('invoke', { turnId, kind: 'tool', appId: receiver.appId, viewId: 'detail', toolId, invocationId: 'forward', args: { value: address }, refSlots:[{param:'value'}] });
         expect(forwarded).toMatchObject({ status: 'completed', result: { data: { value: 'alpha' } } });
         const again = await client.call<App>('openApp', { installationId: 'source' });
         expect(again.instanceId).not.toBe(sourceApp.instanceId);
@@ -355,7 +356,7 @@ it('bounds the complete public Ref result while retaining each selected source',
     }
 }, 15000);
 
-it('preserves bounded startup diagnostics and actual cleanup reports over major 7', async () => {
+it('preserves bounded startup diagnostics and actual cleanup reports over major 8', async () => {
     const folder = await mkdtemp(join(consumer ?? tmpdir(), 'aotui-stdio-startup-'));
     const client = bridge();
     try {
@@ -443,7 +444,7 @@ export default createApp({ app_name: 'c1app', initialize(app) {
 `);
     try {
         // Initialize with exact numeric id 1.0 (accepted -> 1) and 1e2 (accepted -> 100)
-        sendRaw('{"id":1.0,"method":"initialize","params":{"protocol":"aotui-stdio","majorVersion":7}}');
+        sendRaw('{"id":1.0,"method":"initialize","params":{"protocol":"aotui-stdio","majorVersion":8}}');
         expect((await nextMatch(r => r.id === 1)).result).toEqual(vectors.initialize.result);
         sendRaw('{"id":1e2,"method":"desktop","params":{}}');
         expect((await nextMatch(r => r.id === 100)).result).toMatchObject({ id: expect.any(String) });
@@ -476,20 +477,20 @@ export default createApp({ app_name: 'c1app', initialize(app) {
         expect((await nextMatch(r => r.id === 14)).result).toMatchObject({ status: 'adopted', turnId });
 
         // LT-01: trailing & escaped top-level id on bad C1 number / duplicate key -> correlated INVALID_DATA, zero handler calls, invocationId reusable!
-        sendRaw(`{"method":"invoke","params":{"turnId":${JSON.stringify(turnId)},"kind":"tool","appId":${JSON.stringify(app.appId)},"toolId":${JSON.stringify(echoId)},"invocationId":"reusable-1","args":{"value":9007199254740993}},"\\u0069d":20}`);
+        sendRaw(`{"method":"invoke","params":{"turnId":${JSON.stringify(turnId)},"kind":"tool","appId":${JSON.stringify(app.appId)},"toolId":${JSON.stringify(echoId)},"viewId":"page","invocationId":"reusable-1","args":{"value":9007199254740993}},"\\u0069d":20}`);
         expect(await nextMatch(r => r.id === 20)).toMatchObject({ id: 20, error: { code: 'INVALID_DATA' } });
-        sendRaw(`{"method":"invoke","params":{"turnId":${JSON.stringify(turnId)},"kind":"tool","appId":${JSON.stringify(app.appId)},"toolId":${JSON.stringify(echoId)},"invocationId":"reusable-1","args":{"\\u0076alue":1,"value":2}},"id":21}`);
+        sendRaw(`{"method":"invoke","params":{"turnId":${JSON.stringify(turnId)},"kind":"tool","appId":${JSON.stringify(app.appId)},"toolId":${JSON.stringify(echoId)},"viewId":"page","invocationId":"reusable-1","args":{"\\u0076alue":1,"value":2}},"id":21}`);
         expect(await nextMatch(r => r.id === 21)).toMatchObject({ id: 21, error: { code: 'INVALID_DATA' } });
         // Same invocationId succeeds cleanly and calls === 1 (proving 0 handler entry on rejected requests!)
         sendRaw(JSON.stringify({
             id: 22, method: 'invoke',
-            params: { turnId, kind: 'tool', appId: app.appId, toolId: echoId, invocationId: 'reusable-1', args: { value: '9007199254740993' } },
+            params: { turnId, kind: 'tool', appId: app.appId, viewId: 'page', toolId: echoId, invocationId: 'reusable-1', args: { value: '9007199254740993' } },
         }));
         expect((await nextMatch(r => r.id === 22)).result).toMatchObject({
             status: 'completed', result: { success: true, data: { value: '9007199254740993', calls: 1 } },
         });
         // Business rounding 1.0000000000000001 -> 1 and 1e-400 -> 0 accepted
-        sendRaw(`{"id":23,"method":"invoke","params":{"turnId":${JSON.stringify(turnId)},"kind":"tool","appId":${JSON.stringify(app.appId)},"toolId":${JSON.stringify(echoId)},"invocationId":"c1-round","args":{"value":[1.0000000000000001,1e-400,-0,9007199254740991,-9007199254740991]}}}`);
+        sendRaw(`{"id":23,"method":"invoke","params":{"turnId":${JSON.stringify(turnId)},"kind":"tool","appId":${JSON.stringify(app.appId)},"toolId":${JSON.stringify(echoId)},"viewId":"page","invocationId":"c1-round","args":{"value":[1.0000000000000001,1e-400,-0,9007199254740991,-9007199254740991]}}}`);
         expect((await nextMatch(r => r.id === 23)).result).toMatchObject({
             status: 'completed', result: { success: true, data: { value: [1, 0, 0, 9007199254740991, -9007199254740991], calls: 2 } },
         });
@@ -497,7 +498,7 @@ export default createApp({ app_name: 'c1app', initialize(app) {
         // LT-01: Interleaved 7 / 7 / 8 in-flight concurrency!
         sendRaw(JSON.stringify({
             id: 7, method: 'invoke',
-            params: { turnId, kind: 'tool', appId: app.appId, toolId: echoId, invocationId: 'hold-7', args: { value: 'held', wait: true } },
+            params: { turnId, kind: 'tool', appId: app.appId, viewId: 'page', toolId: echoId, invocationId: 'hold-7', args: { value: 'held', wait: true } },
         }));
         await expect.poll(async () => (await readFile(join(folder, 'entered')).catch(() => null)) !== null).toBe(true);
         // Second 7 while 7 is in-flight -> id: null, REQUEST_ID_IN_USE; original 7 still held!

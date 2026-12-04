@@ -15,6 +15,10 @@
     "./adapters": {
       "import": "./dist/adapters/index.js",
       "types": "./dist/adapters/index.d.ts"
+    },
+    "./stdio": {
+      "types": "./dist/stdio-api.d.ts",
+      "import": "./dist/stdio-api.js"
     }
   },
   "scripts": {

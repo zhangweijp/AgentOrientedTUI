@@ -12,6 +12,7 @@ interface ConsoleProgram {
     readonly code: string;
     readonly reset?: true;
     readonly names: readonly string[];
+    readonly systemNames?: readonly string[];
     readonly inputs: Extract<ConsoleInputs, { status: 'ready' }>;
     readonly signal: AbortSignal;
     recheck(): Issue | undefined | Promise<Issue | undefined>;
@@ -159,6 +160,7 @@ function openProgramProcess(options: NodeConsoleOptions) {
                     prepare() {
                         if (life.stage !== 'ready') return;
                         const payload = { type: 'run', version: VERSION, run, code: program.code, names: program.names,
+                            ...(program.systemNames?.length ? { systemNames: program.systemNames } : {}),
                             refs: program.inputs.refs, paths: program.inputs.paths.map(path => [path.appId, path.viewId, path.refId, ...path.path.map(String)]) };
                         let data: string;
                         try { data = frame(payload); }

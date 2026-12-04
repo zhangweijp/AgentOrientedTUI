@@ -1,12 +1,12 @@
 import { copyJson, copyWireJson, isInstanceName, SnapshotDataError } from '@aotui/core';
 import { INVOCATION_INPUT_LIMITS, parseRefAddress } from '@aotui/core/host';
 import type { AppID, Issue, JsonObject, JsonValue, RefGrant, ToolDescriptor, Turn, ViewGrant, ViewSnapshot } from '@aotui/core';
-import type { AppDiscoveryInfo } from '../spi/runtime/kernel.interface.js';
+import type { AppDiscoveryInfo } from '../index.js';
 import type { BusinessToolRoute } from './native-invocation.js';
 import { DESKTOP_TOOL_NAMES, projectToolNames } from './public-tool-name.js';
 import { DEFAULT_AOTUI_SYSTEM_INSTRUCTION } from './system-instruction.js';
 import { ModelToolSchemaError, projectNativeToolSchema, type PresentedRef } from './tool-projection.js';
-import { buildViewMessageMarkup, collapsedWindowText, diagnosticXmlText, escapeXmlText } from './view-message.js';
+import { buildViewMessageMarkup, collapsedWindowText, diagnosticXmlText, escapeXmlAttribute, escapeXmlText } from './view-message.js';
 
 export type ViewPresentation = { kind: 'body' } | { kind: 'omitted' } | { kind: 'hint'; text?: string } |
     { kind: 'collapsed'; note?: string };
@@ -37,7 +37,7 @@ export interface DeliveredApp {
 export type AppTarget = Readonly<{ installationId: string; appId: AppID; instanceId: string }>;
 export type ViewTarget = AppTarget & Readonly<{ viewId: string; viewInstanceId: string }>;
 export type SystemRoute =
-    | Readonly<{ name: 'system-open_app'; targets: readonly Readonly<{ installationId: string }>[] }>
+    | Readonly<{ name: 'system-open_app'; targets: readonly Readonly<Pick<AppDiscoveryInfo, 'installationId' | 'registrationId'>>[] }>
     | Readonly<{ name: 'system-close_app' | 'system-collapse_app' | 'system-expand_app'; targets: readonly AppTarget[] }>
     | Readonly<{ name: 'system-collapse_view' | 'system-expand_view'; targets: readonly ViewTarget[] }>
     | Readonly<{ name: 'system-close_view' | 'system-inspect_ref' }>;
@@ -369,7 +369,8 @@ export function projectDesktop(input: {
     const refs: PresentedRef[] = plans.flatMap(plan => plan.refs.map(ref => ({ source: plan.source, ref })));
     const systemIssues: { name: string; issue: Issue; required: boolean }[] = [];
     const tools = [...business];
-    const openTargets = input.catalog.flatMap(({ app }) => app.status === 'registered' ? [{ installationId: app.installationId }] : []);
+    const openTargets = input.catalog.flatMap(({ app }) => app.status === 'registered'
+        ? [{ installationId: app.installationId, registrationId: app.registrationId }] : []);
     const appTargets = input.catalog.flatMap(({ app, expanded }) => app.status === 'registered' ? [] : [{
         status: app.status, expanded, target: { installationId: app.installationId, appId: app.appId, instanceId: app.instanceId },
     }]);
@@ -429,7 +430,7 @@ export function projectDesktop(input: {
             const choice = choices.get(viewId);
             const granted = choice && new Set(choice.toolIds);
             const tools = !view.static && granted ? view.toolIds.filter(id => granted.has(id)).map(id => namesById.get(id)!) : undefined;
-            const content = buildViewMessageMarkup({ appId: source.appId, appName, viewId, viewType: view.type, markup, tools });
+            const content = buildViewMessageMarkup({ appId: source.appId, appName, viewId, viewType: view.type, viewName: view.name, markup, tools });
             return [{
                 ...source, viewId, viewInstanceId, content, kind: presentation.kind,
                 ...(view.static && presentation.kind === 'body' ? { static: true as const } : {}),
@@ -473,7 +474,9 @@ export function projectDesktop(input: {
                 if (view.canClose && action('closeView')) viewActions.push('close');
                 if (!isInstanceName(view.id))
                     throw new SnapshotDataError('SNAPSHOT_INVALID', `${path}.views[${viewIndex}].id`, 'Invalid View ID.');
-                return `    - view_id: ${view.id} [${folded ? 'collapsed' : 'open'}${viewActions.length ? '; ' + viewActions.join(', ') : ''}]`;
+                const name = escapeXmlAttribute(view.name).replace(/[\\`'*_[\]()~!|/\u007f-\u009f\u2028\u2029]/g, char =>
+                    '&#' + char.charCodeAt(0) + ';');
+                return `    - view_id: ${view.id} [${folded ? 'collapsed' : 'open'}${viewActions.length ? '; ' + viewActions.join(', ') : ''}] view_name: "${name}"`;
             }),
         ].join('\n');
     });

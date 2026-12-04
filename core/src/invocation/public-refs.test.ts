@@ -27,20 +27,44 @@ function sample(appId: string, entries: readonly { id: string; scope: RefScope; 
 const limited = { status: 'rejected', issue: { code: 'REF_READ_CAPACITY', message: expect.any(String) } };
 
 describe('Ref inspection and batch reads from adopted data', () => {
-    it('checks declared paths and reads only the public values of selected Refs', () => {
+    it('returns the original root schema with parsed path and reads only the public values of selected Refs', () => {
         const field = { type: 'string' }, schema = { type: 'object', properties: { optional: field } };
+        const unionSchema = {
+            anyOf: [
+                { type: 'object', properties: { kind: { const: 'a' }, count: { type: 'integer' } }, required: ['kind', 'count'] },
+                { type: 'object', properties: { kind: { const: 'b' }, label: { type: 'string' } }, required: ['kind', 'label'] },
+            ],
+        };
+        const openSchema = { type: 'object' };
+        const tupleSchema = { type: 'array', minItems: 2, items: false, prefixItems: [{ type: 'string' }, { const: 'fixed' }] };
+        const constSchema = { const: { secret: 'hidden' } };
         const source = sample('files', [
             { id: 'private', scope: 'private', value: {}, schema },
             { id: 'protected', scope: 'protected', value: {}, schema },
             { id: 'public', scope: 'public', value: { optional: 'original' }, schema },
+            { id: 'union', scope: 'protected', value: { kind: 'a', count: 1 }, schema: unionSchema },
+            { id: 'open', scope: 'private', value: { dynamic: 42 }, schema: openSchema },
+            { id: 'tuple', scope: 'protected', value: ['head', 'fixed'], schema: tupleSchema },
+            { id: 'fixed', scope: 'private', value: { secret: 'hidden' }, schema: constSchema },
         ]);
         const sources = new Map([['files', source]]);
         for (const scope of ['private', 'protected']) {
-            expect(inspectTurnRef(sources, 'files.file.' + scope + '.optional', 'schema')).toEqual({ status: 'ready', schema: field });
+            expect(inspectTurnRef(sources, 'files.file.' + scope, 'schema')).toEqual({ status: 'ready', schema, path: [] });
+            expect(inspectTurnRef(sources, 'files.file.' + scope + '.optional', 'schema')).toEqual({ status: 'ready', schema, path: ['optional'] });
             expect(inspectTurnRef(sources, 'files.file.' + scope, 'value')).toMatchObject({ status: 'rejected', issue: { code: 'REF_VALUE_PRIVATE' } });
         }
         expect(inspectTurnRef(sources, 'files.file.public.optional', 'value')).toEqual({ status: 'ready', value: 'original' });
-        expect(inspectTurnRef(sources, 'files.file.public.missing', 'schema')).toMatchObject({ status: 'rejected', issue: { code: 'REF_NOT_VISIBLE' } });
+        // Non-existent subkeys still return the original root schema and path without probing values.
+        expect(inspectTurnRef(sources, 'files.file.public.missing', 'schema')).toEqual({ status: 'ready', schema, path: ['missing'] });
+        expect(inspectTurnRef(sources, 'files.file.public.missing', 'value')).toMatchObject({ status: 'rejected', issue: { code: 'REF_NOT_VISIBLE' } });
+        // Parent unions, open objects, tuples, const roots, and string vs numeric segments stay lossless.
+        expect(inspectTurnRef(sources, 'files.file.union.label', 'schema')).toEqual({ status: 'ready', schema: unionSchema, path: ['label'] });
+        expect(inspectTurnRef(sources, 'files.file.open["dynamic.key"].absent', 'schema')).toEqual({ status: 'ready', schema: openSchema, path: ['dynamic.key', 'absent'] });
+        expect(inspectTurnRef(sources, 'files.file.tuple[0]', 'schema')).toEqual({ status: 'ready', schema: tupleSchema, path: [0] });
+        expect(inspectTurnRef(sources, 'files.file.tuple["0"]', 'schema')).toEqual({ status: 'ready', schema: tupleSchema, path: ['0'] });
+        expect(inspectTurnRef(sources, 'files.file.fixed.secret', 'schema')).toEqual({ status: 'ready', schema: constSchema, path: ['secret'] });
+        expect(inspectTurnRef(sources, 'files.file.unlisted.field', 'schema')).toMatchObject({ status: 'rejected', issue: { code: 'REF_NOT_VISIBLE' } });
+        expect(inspectTurnRef(sources, 'files.file.public[', 'schema')).toMatchObject({ status: 'rejected', issue: { code: 'REF_INSPECTION_INVALID' } });
         const all = readTurnPublicRefs(sources);
         expect(all).toEqual({ status: 'ready', refs: [
             { appId: 'files', viewId: 'file', refId: 'public', path: [], value: { optional: 'original' } },

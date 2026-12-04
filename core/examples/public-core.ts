@@ -119,7 +119,7 @@ async function observePair(): Promise<{ turn: Turn; draft: AppObservation }> {
 
 const address = 'library.List.doc';
 function insert(draft: AppObservation, invocationId: string): Invocation {
-    return { kind: 'tool', appId: draft.appId, toolId: draft.tools[0].id, invocationId,
+    return { kind: 'tool', appId: draft.appId, toolId: draft.tools[0].id, viewId: draft.views[0].id, invocationId,
         args: { document: address }, refSlots: [{ param: 'document' }] };
 }
 try {
@@ -134,6 +134,10 @@ try {
     check(!first.turn.isCurrent && first.turn !== current.turn, 'New adoption must retire the original turn');
     check(first.turn.release().length === 0, 'Retired handle cleanup failed');
     await source.close();
+    const schema = current.turn.inspectRef(address + '.title', 'schema');
+    check(schema.status === 'ready' && 'schema' in schema && JSON.stringify(schema.schema) === JSON.stringify(documentSchema) &&
+        JSON.stringify(schema.path) === '["title"]',
+        'Schema inspection must return the original root schema and segmented path');
     const read = current.turn.inspectRef(address, 'value');
     check(read.status === 'ready' && 'value' in read && JSON.stringify(read.value) === '{"title":"Guide v2"}',
         'Original public data must remain readable after the source App exits');
