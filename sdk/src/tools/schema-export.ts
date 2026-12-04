@@ -1,4 +1,4 @@
-import { utf8Size, type JsonValue, type ToolParameterCompileResult } from '@aotui/core';
+import { isSnapshotDataError, SnapshotDataError, utf8Size, type JsonValue, type ToolParameterCompileResult } from '@aotui/core';
 import type { StandardJSONSchemaV1 } from './schema-types.js';
 
 export type SchemaExportErrorCode =
@@ -6,17 +6,15 @@ export type SchemaExportErrorCode =
     | 'TOOL_SCHEMA_UNSUPPORTED'
     | 'TOOL_SCHEMA_CAPACITY';
 
-export class SchemaExportError extends Error {
-    readonly code: SchemaExportErrorCode;
-    readonly path: string;
+export class SchemaExportError extends SnapshotDataError {
+    override readonly code: SchemaExportErrorCode;
     declare readonly reason: string;
 
     constructor(code: SchemaExportErrorCode, path: string, detail: string, options?: ErrorOptions) {
         const boundedPath = path.length <= MAX_DIAGNOSTIC_PATH ? path : `…${path.slice(-(MAX_DIAGNOSTIC_PATH - 1))}`;
-        super(`${code} at ${boundedPath}: ${detail}`, options);
+        super(code, boundedPath, `${code} at ${boundedPath}: ${detail}`, options);
         this.name = 'SchemaExportError';
         this.code = code;
-        this.path = boundedPath;
         Object.defineProperty(this, 'reason', { value: detail });
     }
 }
@@ -108,7 +106,7 @@ function standardInput(schema: object & Record<'~standard', unknown>, path: stri
         }
         return standard.jsonSchema.input({ target: 'draft-2020-12' });
     } catch (error) {
-        if (error instanceof SchemaExportError) throw error;
+        if (isSnapshotDataError(error)) throw error;
         throw new SchemaExportError('TOOL_SCHEMA_UNSUPPORTED', path, 'Standard JSON Schema input() could not export draft-2020-12.', { cause: error });
     }
 }

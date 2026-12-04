@@ -65,11 +65,11 @@ function checkSchemaCapacity() {
   const longWire = modelSchemaFor(long);
   assert.equal(size(long), limit);
   assert.equal(long.properties.target['x-aotui-ref-kind'], longType);
-  assert.ok(!longWire.properties.target.description.includes(longType));
-  assert.match(longWire.properties.target.description, /type-matched Ref/);
+  assert.ok(!longWire.properties.args.properties.target.description.includes(longType));
+  assert.match(longWire.properties.args.properties.target.description, /type-matched Ref/);
   return { limit, declarationBytes: size(near), receiverBytes: size(reachable),
     longTypeBytes: bytes(longType), longDeclarationBytes: size(long), longReceiverBytes: size(longWire),
-    longHint: longWire.properties.target.description, extraReceiverCode: 'MODEL_TOOL_SCHEMA_UNSUPPORTED' };
+    longHint: longWire.properties.args.properties.target.description, extraReceiverCode: 'MODEL_TOOL_SCHEMA_UNSUPPORTED' };
 }
 
 try {
@@ -119,7 +119,7 @@ try {
     const capture = { preparations: [], authorized: [] };
     current = capture;
     runs.push(turn);
-    const replies = calls.map(([id, name, args]) => [id, toolName(name), { view_id: 'editor_3', ...args }]);
+    const replies = calls.map(([id, name, args]) => [id, toolName(name), { view_id: 'editor_3', args }]);
     try {
       await runProviderTurn(source, turn, replies, () => {
         const adopted = capture.preparations.filter(candidate => candidate.isCurrent);
@@ -163,7 +163,9 @@ try {
   assert.equal(accepted.body, complete.body);
   const wire = JSON.parse(accepted.body);
   assert.equal(wire.max_tokens, 256);
-  const filesView = wire.messages.find(m => m.role === 'user' && m.content.startsWith('<view view_id="files_1"'));
+  const viewBlocksOf = messages => messages.flatMap(m => m.role === 'user' && typeof m.content === 'string'
+    ? [...m.content.matchAll(/<view\b[^>]*>[\s\S]*?<\/view>/g)].map(match => match[0]) : []);
+  const filesView = { content: viewBlocksOf(wire.messages).find(block => block.startsWith('<view view_id="files_1"')) };
   assert.match(filesView.content, /\[label\]\(items\[0\]\)/);
   assert.doesNotMatch(filesView.content, /Available references|protected \$ref\.refs\.files_1\.items/);
   assert.ok(filesView.content.includes('\n- password\n'));
@@ -199,18 +201,18 @@ try {
       assert.deepEqual(tool.parameters, observedSchemas.get(tool.name));
       return [tool.name.slice('refs-Editor-select_'.length), tool.parameters];
     }));
-  const params = Object.fromEntries(Object.entries(schemas).map(([name, schema]) => [name, schema.properties.target]));
+  const params = Object.fromEntries(Object.entries(schemas).map(([name, schema]) => [name, schema.properties.args.properties.target]));
   for (const key of ['all', 'file', 'task']) {
     assert.equal(params[key].type, 'string');
     assert.match(params[key].description, /^Choose the source\. /);
-    assert.ok(schemas[key].required.includes('target'));
+    assert.ok(schemas[key].properties.args.required.includes('target'));
   }
   assert.equal(params.many.type, 'array');
   assert.equal(params.many.items.type, 'string');
   assert.equal(params.many.description, 'Choose the source.');
-  assert.ok(!schemas.many.required.includes('target'));
-  assert.equal(schemas.many.properties.path.type, 'string');
-  assert.equal(schemas.many.properties.text.type, 'string');
+  assert.ok(!schemas.many.properties.args.required.includes('target'));
+  assert.equal(schemas.many.properties.args.properties.path.type, 'string');
+  assert.equal(schemas.many.properties.args.properties.text.type, 'string');
   assert.match(params.file.description, /File Ref/);
   assert.match(params.task.description, /Task Ref/);
   assert.match(params.all.description, /File Ref/);
@@ -259,7 +261,7 @@ try {
   let oldSource;
   try {
     await next.adopt();
-    const updated = next.messages.find(m => m.content.startsWith('<view view_id="editor_3"'));
+    const updated = { content: viewBlocksOf(next.messages).find(block => block.startsWith('<view view_id="editor_3"')) };
     const actions = updated.content.split('\n').find(line => line.startsWith('['));
     assert.deepEqual(JSON.parse(actions), expectedActions);
     const original = accepted.receipts.find(({ tool }) => tool === 'select_file').request;

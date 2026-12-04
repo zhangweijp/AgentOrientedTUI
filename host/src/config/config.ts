@@ -7,6 +7,7 @@
  */
 
 import fs from "fs/promises"
+import { readFileSync } from "node:fs"
 import path from "path"
 import os from "os"
 import { randomUUID } from "node:crypto"
@@ -195,6 +196,10 @@ async function readTuiConfigFile(filepath: string): Promise<TuiInfo> {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return {}
     throw tuiConfigError("CONFIG_READ_FAILED", filepath, err)
   }
+  return parseTuiConfigFile(text, filepath)
+}
+
+function parseTuiConfigFile(text: string, filepath: string): TuiInfo {
   try {
     const config: unknown = JSON.parse(preprocessJsonc(text))
     if (!isConfigObject(config)) throw new TypeError("Expected a configuration object")
@@ -218,7 +223,7 @@ function tuiConfigError(code: string, filepath: string, cause?: unknown) {
 
 const require = createRequire(import.meta.url)
 
-async function lockTuiConfig(filepath: string) {
+async function resolveTuiConfigPath(filepath: string) {
   const absolute = path.resolve(filepath)
   let target = absolute
   try {
@@ -234,7 +239,15 @@ async function lockTuiConfig(filepath: string) {
       if (entry?.isSymbolicLink()) throw new Error("The configuration link has no target")
       target = path.join(await fs.realpath(path.dirname(absolute)), path.basename(absolute))
     }
-    const lockPath = `${target}.lock`
+    return target
+  } catch (err) {
+    throw tuiConfigError("CONFIG_WRITE_FAILED", target, err)
+  }
+}
+
+function lockTuiConfig(target: string) {
+  const lockPath = `${target}.lock`
+  try {
     // The sidecar only supplies SQLite's local file lock. It contains no tables or config data.
     // Keep the inode in place so all writers coordinate on it. Process exit releases the lock.
     const Database = require("better-sqlite3") as new (file: string, options: { timeout: number }) => {
@@ -252,7 +265,11 @@ async function lockTuiConfig(filepath: string) {
       }
       throw err
     }
-    return { target, lockPath, lock }
+    return () => {
+      try { lock.close() } catch (error) {
+        console.warn(tuiConfigError("CONFIG_LOCK_RELEASE_FAILED", lockPath, error))
+      }
+    }
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "CONFIG_CONFLICT") throw err
     throw tuiConfigError("CONFIG_WRITE_FAILED", target, err)
@@ -440,9 +457,25 @@ export namespace Config {
     return readTuiConfigFile(filepath)
   }
 
-  export async function updateTuiConfig<T>(edit: (config: TuiInfo, filename: string) => T, filepath = getTuiConfigPath(),
-    afterWrite?: (result: T) => Promise<void>): Promise<T> {
-    const { target, lockPath, lock } = await lockTuiConfig(filepath)
+  /** Read the current catalog and synchronously register from it under the existing writer lock. */
+  export async function withCurrentTuiConfig<T>(use: (config: TuiInfo, filename: string) => T, filepath = getTuiConfigPath()): Promise<T> {
+    const target = await resolveTuiConfigPath(filepath)
+    const unlock = lockTuiConfig(target)
+    try {
+      let text: string
+      try { text = readFileSync(target, "utf8") } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return use({}, target)
+        throw tuiConfigError("CONFIG_READ_FAILED", target, err)
+      }
+      return use(parseTuiConfigFile(text, target), target)
+    } finally {
+      unlock()
+    }
+  }
+
+  export async function updateTuiConfig<T>(edit: (config: TuiInfo, filename: string) => T, filepath = getTuiConfigPath()): Promise<T> {
+    const target = await resolveTuiConfigPath(filepath)
+    const unlock = lockTuiConfig(target)
     try {
       const config = await readTuiConfigFile(target)
       const result = edit(config, target)
@@ -460,13 +493,9 @@ export namespace Config {
         await fs.rm(temporary, { force: true }).catch(() => {})
         throw tuiConfigError("CONFIG_WRITE_FAILED", target, err)
       }
-      // Cache cleanup may only follow a confirmed removal and must finish before another installer can reuse it.
-      await afterWrite?.(result)
       return result
     } finally {
-      try { lock.close() } catch (error) {
-        console.warn(tuiConfigError("CONFIG_LOCK_RELEASE_FAILED", lockPath, error))
-      }
+      unlock()
     }
   }
 }

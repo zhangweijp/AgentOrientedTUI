@@ -194,8 +194,9 @@ async function handleRemove(catalog: AppCatalog, args: string[]): Promise<void> 
     }
 
     const name = args[0];
-    await catalog.remove(name);
+    const result = await catalog.remove(name);
     console.log(`✅ Successfully removed: ${name}`);
+    if (result.files === 'shared-cache-retained') console.log('The npm cache remains available to other Desktops and processes.');
 }
 
 async function handleList(catalog: AppCatalog, json: boolean): Promise<void> {
@@ -276,7 +277,7 @@ async function handleRun(catalog: AppCatalog, args: string[]): Promise<void> {
             console.log(`--- App ${appId} ---`);
             for (const view of result.views) {
                 try { console.log(buildViewMessageMarkup({ appId, appName: app.name || appId,
-                    viewId: view.id, viewType: view.type, markup: view.body })); }
+                    viewId: view.id, viewType: view.type, viewName: view.name, markup: view.body })); }
                 catch (error) {
                     console.error('[TUI] View presentation unavailable:', error instanceof Error ? error.message : 'Invalid XML field');
                 }

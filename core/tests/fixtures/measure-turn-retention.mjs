@@ -60,12 +60,13 @@ async function adopt() {
         assert.equal(observed.status, 'observed');
         assert.equal(observed.apps[0].status, 'observed');
         const snapshot = observed.apps[0].observation;
+        const viewId = snapshot.views[0].id;
         const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId,
-            views: [{ viewId: 'Page', toolIds: [snapshot.tools[0].id] }], refs: [], closeViewIds: [] }] });
+            views: [{ viewId, toolIds: [snapshot.tools[0].id] }], refs: [], closeViewIds: [] }] });
         assert.equal(adopted.status, 'adopted');
         assert.deepEqual(adopted.cleanupIssues, []);
         return { turn, invoke(invocationId, mode, text, options) {
-            return turn.invoke({ invocationId, kind: 'tool', appId: snapshot.appId, toolId: snapshot.tools[0].id,
+            return turn.invoke({ invocationId, kind: 'tool', appId: snapshot.appId, toolId: snapshot.tools[0].id, viewId,
                 args: { mode, ...(text === undefined ? {} : { text }) } }, options);
         } };
     } finally { if (!turn.isCurrent) assert.deepEqual(turn.release(), []); }

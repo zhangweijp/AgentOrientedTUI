@@ -1,4 +1,4 @@
-import { canonicalJson, checkWireJson, copyWireJson, MAX_SAFE_JSON_NUMBER, SnapshotDataError } from '@aotui/core';
+import { canonicalJson, checkWireJson, copyWireJson, isSnapshotDataError, MAX_SAFE_JSON_NUMBER } from '@aotui/core';
 import type { AppObservation, Issue, JsonObject, JsonValue, RefDescriptor, ToolDescriptor } from '@aotui/core';
 import { encodeRefLiteral, REF_ADDRESS_PREFIX } from './native-invocation.js';
 
@@ -60,7 +60,7 @@ function addressOnly(field: JsonObject): JsonObject {
     const label = kind.length <= 128 ? kind + ' Ref' : 'type-matched Ref';
     const description = typeof field.description === 'string' ? field.description + ' ' : '';
     return { ...NATIVE_RESTRICTED_REF_ADDRESS_SCHEMA,
-        description: description + 'Provide a published ' + label + ' address using $ref.app_id.view_id.ref_id.' };
+        description: description + 'Requires a published ' + label + '. Use "$ref.app_id.view_id.ref_id"; do not omit the "$ref." prefix.' };
 }
 
 function addressSlot(field: JsonObject): JsonObject {
@@ -137,8 +137,6 @@ export function projectNativeToolSchema(tool: Pick<ToolDescriptor, 'inputSchema'
         checkWireJson(input, modelSchemaLimits);
         if (!object(input) || input.type !== 'object' || !object(input.properties) || !Array.isArray(input.required))
             unsupported('$', 'Expected a sealed business parameter object.');
-        if (Object.hasOwn(input.properties, 'view_id'))
-            unsupported('$.properties.view_id', 'view_id is reserved for the receiving View.');
         const properties = Object.fromEntries(Object.entries(input.properties).map(([name, schema]) => {
             const path = pathOf('$.properties', name);
             if (!object(schema)) unsupported(path, 'Expected a business parameter schema.');
@@ -147,13 +145,19 @@ export function projectNativeToolSchema(tool: Pick<ToolDescriptor, 'inputSchema'
             const addressArray = object(schema.items) && typeof schema.items[REF_KIND] === 'string';
             return [name, addressArray ? field : addressSlot(field)];
         }));
+        const businessArgs = { ...input, properties };
         const multiple = tool.multiplicity === 'multiple';
         return copyWireJson({
-            ...input, properties: { ...(multiple ? { view_id: { type: 'string', description: 'Receiving ' + tool.viewType + ' page XML view_id.' } } : {}), ...properties },
-            required: multiple ? ['view_id', ...input.required] : input.required,
+            type: 'object',
+            properties: {
+                ...(multiple ? { view_id: { type: 'string', description: 'Receiving ' + tool.viewType + ' page XML view_id.' } } : {}),
+                args: businessArgs,
+            },
+            required: multiple ? ['view_id', 'args'] : ['args'],
+            additionalProperties: false,
         }, modelSchemaLimits) as JsonObject;
     } catch (error) {
-        if (error instanceof SnapshotDataError) unsupported(error.path, error.message);
+        if (isSnapshotDataError(error)) unsupported(error.path, error.message);
         throw error;
     }
 }

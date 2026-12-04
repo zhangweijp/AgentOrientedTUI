@@ -1,7 +1,7 @@
 import { Compile, type XSchema } from 'typebox/schema';
 import {
-  canonicalJson, checkJsonLimits, checkWireJson, copyJson, copyWireJson, isSafeJsonNumber,
-  JsonCopyLimitError, measureJson, sanitizeDiagnosticText, SnapshotDataError,
+  canonicalJson, checkJsonLimits, checkWireJson, copyJson, copyWireJson, isSafeJsonNumber, isSnapshotDataError,
+  JsonCopyLimitError, measureJson, sanitizeDiagnosticText,
 } from '../snapshot/json.js';
 import type { JsonValue } from '../snapshot/types.js';
 import { EXECUTION_ALLOCATION_LIMITS, TOOL_SCHEMA_COMPILATION_BYTES } from '../snapshot/snapshot-support.js';
@@ -265,7 +265,7 @@ function declarationIssue(error: unknown) {
   return Object.freeze({
     code: error instanceof DeclarationError ? error.code : 'PARAMETER_DECLARATION_INVALID' as const,
     message: error instanceof DeclarationError ? error.message : 'Expected a valid bounded tool parameter declaration.',
-    path: diagnosticPath(error instanceof DeclarationError || error instanceof SnapshotDataError ? error.path ?? '$' : '$'),
+    path: diagnosticPath(error instanceof DeclarationError || isSnapshotDataError(error) ? error.path ?? '$' : '$'),
   });
 }
 
@@ -280,10 +280,6 @@ export function compileValueSchema(input: unknown): Readonly<
 }
 
 function finish(root: JsonValue): ToolParameterCompileResult {
-  if (object(root) && object(root.properties) && has(root.properties, 'view_id')) {
-    throw new DeclarationError('PARAMETER_DECLARATION_INVALID',
-      'view_id is reserved for the receiving View. Declare only business parameters.', '$.properties.view_id');
-  }
   // Compile fields once. The root assembles their diagnostics, retaining the
   // existing limit and the parameter name as well as the nested JSON path.
   const schema = captureDeclaration(compileValue(root, '$', 'root')) as JsonObject;

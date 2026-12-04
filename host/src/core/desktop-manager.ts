@@ -7,10 +7,11 @@ import {
     type IKernel,
 } from '@aotui/runtime';
 import { AppCatalog, type AppCatalogEntry, type AppCatalogFailure, type AppConfigEntry,
-    type InstallAppOptions, type InstallAppResult } from '../app-distribution/app-catalog.js';
+    type DesktopInstallResult, type DesktopUninstallResult, type InstallAppOptions, type InstallAppResult,
+    type RemoveAppResult } from '../app-distribution/app-catalog.js';
 import { rethrowAfterDesktopClose } from './desktop-close.js';
 
-export type { DesktopID, InstallAppOptions, InstallAppResult };
+export type { DesktopID, DesktopInstallResult, DesktopUninstallResult, InstallAppOptions, InstallAppResult, RemoveAppResult };
 
 export interface DesktopManagerOptions {
     kernel?: IKernel;
@@ -24,6 +25,7 @@ export interface DesktopManagerInitializeOptions {
 export class DesktopManager {
     private readonly kernel: IKernel;
     private readonly appCatalog: AppCatalog;
+    private readonly launchConfig = new WeakMap<IDesktop, AppLaunchConfig | undefined>();
     private appEntries?: readonly AppCatalogEntry[];
 
     constructor(options?: DesktopManagerOptions) {
@@ -57,9 +59,10 @@ export class DesktopManager {
         const desktop = await this.kernel.createDesktop(desktopId === undefined ? undefined : { id: desktopId });
         try {
             if (desktop.isClosing) throw new AOTUIError('DESKTOP_DISPOSED', { desktopId: desktop.id });
+            const dynamicConfig = structuredClone(config);
             const results = await this.appCatalog.installAll(desktop, {
                 entries: this.appEntries,
-                dynamicConfig: config,
+                dynamicConfig,
             });
             for (const result of results) {
                 if (result.status === 'failed') this.reportAppFailure(result);
@@ -67,6 +70,7 @@ export class DesktopManager {
             if (desktop.isClosing || this.getDesktop(desktop.id) !== desktop) {
                 throw new AOTUIError('DESKTOP_DISPOSED', { desktopId: desktop.id });
             }
+            this.launchConfig.set(desktop, dynamicConfig);
             console.log(`[DesktopManager] Created Desktop ${desktop.id} with ${desktop.listApps().length} apps`);
             return desktop;
         } catch (error) {
@@ -98,8 +102,26 @@ export class DesktopManager {
         return this.appCatalog.install(source, options);
     }
 
-    removeApp(name: string): Promise<void> {
+    removeApp(name: string): Promise<RemoveAppResult> {
         return this.appCatalog.remove(name);
+    }
+
+    async installAppOnDesktop(desktopId: DesktopID, source: string, options?: InstallAppOptions): Promise<DesktopInstallResult> {
+        const desktop = this.assembledDesktop(desktopId);
+        return this.appCatalog.installOnDesktop(desktop, source, this.launchConfig.get(desktop), options);
+    }
+
+    async uninstallAppFromDesktop(desktopId: DesktopID, name: string, registrationId: string): Promise<DesktopUninstallResult> {
+        return this.appCatalog.uninstallFromDesktop(this.assembledDesktop(desktopId), name, registrationId);
+    }
+
+    private assembledDesktop(desktopId: DesktopID): IDesktop {
+        const desktop = this.kernel.getDesktop(desktopId);
+        if (desktop.isClosing) throw new AOTUIError('DESKTOP_DISPOSED', { desktopId });
+        if (!this.launchConfig.has(desktop)) throw Object.assign(new Error('Wait until the target Desktop finishes opening.'), {
+            code: 'DESKTOP_NOT_READY',
+        });
+        return desktop;
     }
 
     setAppEnabled(name: string, enabled: boolean): Promise<void> {

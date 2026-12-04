@@ -174,7 +174,7 @@ describe('AgentDriverV2', () => {
         source1 = new MockDrivenSource(
             'StaticSource',
             [
-                { role: 'user', content: [{ type: 'text', text: 'dynamic-view' }], timestamp: 50, region: 'dynamic' as const },
+                { role: 'user', content: 'projection-view', timestamp: 50, region: 'projection' as const },
                 { role: 'user', content: [{ type: 'text', text: 'static-msg' }], timestamp: 100, region: 'static' as const },
             ],
         );
@@ -211,7 +211,7 @@ describe('AgentDriverV2', () => {
 
         expect((messages[0].content as any)[0].text).toBe('session-old');
         expect((messages[1].content as any)[0].text).toBe('static-msg');
-        expect((messages[2].content as any)[0].text).toBe('dynamic-view');
+        expect(messages[2].content).toBe('projection-view');
         expect(((messages[3].content as any[])[0]).toolName).toBe('tool_tail');
         expect(((messages[4].content as any[])[0]).toolName).toBe('tool_tail');
     });

@@ -78,7 +78,7 @@ export default createApp({app_name:'b2receipt',initialize(app) {
         try{
             for(const kind of ['native','console','close'] as const){
                 const controller=new AbortController(),id='model-'+kind;
-                const args=kind==='native'?{name:kind}:kind==='close'?{app_id:app.appId,view_id:'Work'}:{code:`await tools[${JSON.stringify(name)}]({name:"console"});`};
+                const args=kind==='native'?{args:{name:kind}}:kind==='close'?{app_id:app.appId,view_id:'Work'}:{code:`await tools[${JSON.stringify(name)}]({args:{name:"console"}});`};
                 const action=ctx.executeTool!(kind==='native'?name:kind==='close'?'system-close_view':'run_code',args,id,undefined,controller.signal);
                 const entered = vi.waitFor(() => expect(existsSync(join(root,'entered-'+kind))).toBe(true), { interval: 10, timeout: 2000 });
                 const early = await Promise.race([entered.then(() => false), action.then(result => ({ result }))]);

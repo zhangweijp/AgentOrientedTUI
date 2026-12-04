@@ -411,7 +411,7 @@ it('keeps a settled business failure separate from release and a new App instanc
     expect(await replacement.entries()).toHaveLength(1);
 });
 
-it('keeps admitted work pending across an invalid terminal until the actual Worker exits', async () => {
+it('settles unknown on a correlated invalid terminal while keeping the work slot held until exit', async () => {
     const run = await start();
     const first = await run.adopt();
     const work = first.turn.invoke(run.request(first.snapshot, 'held', 'behavior', { mode: 'hold' }), { timeoutMs: 200 });
@@ -426,8 +426,8 @@ it('keeps admitted work pending across an invalid terminal until the actual Work
             ? Object.assign({}, event, { unexpected: true }) : event;
         await run.unlock();
         await vi.waitFor(() => expect(run.delivered.some(event => Object.hasOwn(event, 'unexpected'))).toBe(true));
-        expect(await work).toMatchObject({ status: 'pending', admitted: true, invocationId: 'held' });
-        expect(await run.host.interaction.readReceipt('held')).toMatchObject({ status: 'pending', admitted: true });
+        expect(await work).toMatchObject({ status: 'unknown', admitted: true, invocationId: 'held', issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
+        expect(await run.host.interaction.readReceipt('held')).toMatchObject({ status: 'unknown', admitted: true, invocationId: 'held', issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
         expect(await next.turn.invoke(run.request(next.snapshot, 'still-busy', 'zero', {})))
             .toMatchObject(receiptIssue('INVOCATION_BUSY', false));
         expect(run.posts()).toHaveLength(1);

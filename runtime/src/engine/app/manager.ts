@@ -14,6 +14,7 @@ import { WorkerCapacity } from './worker-capacity.js';
 import { AppWorkerHost } from './worker-host.js';
 
 interface Registration {
+    readonly registrationId: string;
     readonly options: RegisterAppOptions;
     readonly backend?: AppExecutionBackend;
     run?: Run;
@@ -94,7 +95,15 @@ export class AppManager {
         } else if (modulePath === undefined) invalid('modulePath', 'Provide an executable source');
 
         this.assertActive();
-        this.registrations.set(installationId, { options: Object.freeze(options), backend: execution });
+        this.registrations.set(installationId, { registrationId: randomUUID(), options: Object.freeze(options), backend: execution });
+    }
+
+    unregisterApp(installationId: string): void {
+        this.assertActive();
+        const registration = this.registrations.get(installationId);
+        if (!registration) throw closeError('LIFECYCLE_CONFLICT', 'The installation is no longer registered.');
+        if (registration.run) throw closeError('LIFECYCLE_CONFLICT', 'Close the App and wait for resource release before unregistering.');
+        this.registrations.delete(installationId);
     }
 
     private nextAppId(name: string): AppID {
@@ -105,10 +114,12 @@ export class AppManager {
         throw closeError('APP_ID_UNAVAILABLE');
     }
 
-    openApp(installationId: string, policy?: AppInteractionPolicy): Promise<AppWorkerHost> {
+    openApp(installationId: string, policy?: AppInteractionPolicy, registrationId?: string): Promise<AppWorkerHost> {
         try {
             this.assertActive();
             const registration = this.registrations.get(installationId);
+            if (registrationId !== undefined && registration?.registrationId !== registrationId)
+                throw closeError('APP_STATE_CHANGED');
             if (!registration) throw closeError('LIFECYCLE_CONFLICT');
             const current = registration.run;
             if (current?.opening && !current.owner?.isClosing) {
@@ -117,6 +128,9 @@ export class AppManager {
             }
             if (current) throw closeError('LIFECYCLE_CONFLICT');
             const captured = capturePolicy(policy);
+            this.assertActive();
+            if (this.registrations.get(installationId) !== registration) throw closeError('APP_STATE_CHANGED');
+            if (registration.run) throw closeError('LIFECYCLE_CONFLICT');
 
             const appId = this.nextAppId(registration.options.name);
             let resolve!: (app: AppWorkerHost) => void;
@@ -150,6 +164,8 @@ export class AppManager {
                 }
             }
             this.assertActive();
+            if (this.registrations.get(installationId) !== registration || registration.run !== run || this.runs.get(appId) !== run)
+                throw closeError('APP_STATE_CHANGED');
             const owner = new AppWorkerHost({
                 appId, desktopId, instanceId, installationId, name,
                 appModulePath: modulePath, command, config, toolsEnabled: toolsEnabled !== false,
@@ -196,9 +212,9 @@ export class AppManager {
     }
 
     listApps(): readonly AppDiscoveryInfo[] {
-        return Object.freeze([...this.registrations.values()].map(({ options, run }): AppDiscoveryInfo => {
+        return Object.freeze([...this.registrations.values()].map(({ registrationId, options, run }): AppDiscoveryInfo => {
             const { installationId, name, description, whatItIs, whenToUse } = options;
-            const common = { installationId, name, ...(description === undefined ? {} : { description }),
+            const common = { installationId, registrationId, name, ...(description === undefined ? {} : { description }),
                 ...(whatItIs === undefined ? {} : { whatItIs }), ...(whenToUse === undefined ? {} : { whenToUse }) };
             const owner = run?.owner;
             if (!owner) return Object.freeze({ ...common, status: 'registered' });

@@ -44,6 +44,10 @@ class InteractionFailure {
     constructor(readonly issue: Issue) {}
 }
 function fail(value: Issue): never { throw new InteractionFailure(value); }
+/** Parameter preparation paths are relative to the business object, not the invocation. */
+function argumentIssue(value: Issue): Issue {
+    return value.path === undefined ? value : Object.freeze({ ...value, path: ('$.args' + value.path.slice(1)).slice(0, 512) });
+}
 function problem(error: unknown): Issue { return error instanceof InteractionFailure ? error.issue : internal; }
 function rejected(reason: Issue, invocationId?: string): InvokeResult {
     return Object.freeze({ status: 'rejected', admitted: false, issue: reason, ...(invocationId === undefined ? {} : { invocationId }) });
@@ -70,10 +74,11 @@ function capturedRequest(raw: unknown, admittedBytes: number): Invocation {
         const fields = ['kind', 'invocationId', 'appId'];
         if (data.kind === 'tool' && Object.hasOwn(data, 'input'))
             invalidRequest('$.input', 'Supply business parameters in args and identify Ref slots in refSlots.');
-        if (data.kind === 'tool' && exactFields(data, [...fields, 'toolId', 'args',
-            ...(Object.hasOwn(data, 'viewId') ? ['viewId'] : []), ...(Object.hasOwn(data, 'refSlots') ? ['refSlots'] : [])]) &&
-            nonEmpty(data.toolId) && jsonObject(data.args) &&
-            (data.viewId === undefined || nonEmpty(data.viewId))) {
+        if (data.kind === 'tool' && (!Object.hasOwn(data, 'viewId') || !nonEmpty(data.viewId)))
+            invalidRequest('$.viewId', 'Supply the receiving View ID in viewId.');
+        if (data.kind === 'tool' && exactFields(data, [...fields, 'toolId', 'viewId', 'args',
+            ...(Object.hasOwn(data, 'refSlots') ? ['refSlots'] : [])]) &&
+            nonEmpty(data.toolId) && nonEmpty(data.viewId) && jsonObject(data.args)) {
             let refSlots: readonly RefSlot[] = [];
             const slots = data.refSlots;
             if (slots !== undefined) {
@@ -85,11 +90,10 @@ function capturedRequest(raw: unknown, admittedBytes: number): Invocation {
                         invalidRequest('$.refSlots[' + index + ']', 'Supply a Ref slot with a parameter name and optional numeric index.');
                 }
                 const normalized = normalizeRefSlots(slots as readonly RefSlot[]);
-                if (normalized.status === 'rejected') fail(normalized.issue);
+                if (normalized.status === 'rejected') fail(argumentIssue(normalized.issue));
                 refSlots = normalized.slots;
             }
-            return Object.freeze({ ...common, kind: 'tool', toolId: data.toolId, args: data.args,
-                ...(data.viewId === undefined ? {} : { viewId: data.viewId }),
+            return Object.freeze({ ...common, kind: 'tool', toolId: data.toolId, viewId: data.viewId, args: data.args,
                 ...(refSlots.length ? { refSlots } : {}) });
         }
         if (data.kind === 'closeView' && exactFields(data, [...fields, 'viewId']) && nonEmpty(data.viewId))
@@ -101,7 +105,10 @@ function capturedRequest(raw: unknown, admittedBytes: number): Invocation {
     }
 }
 
-type Wait = Readonly<{ deadline?: number; signal?: CancellationSignal }>;
+const monotonicMs = (): number => globalThis.performance.now();
+const defaultRetentionNow = (): number => Math.floor(globalThis.performance.now());
+
+type Wait = { readonly deadline?: number; readonly signal?: CancellationSignal; timedOut?: boolean };
 function isCancellationSignal(value: unknown): value is CancellationSignal {
     return !!value && typeof value === 'object' &&
         'aborted' in value && typeof value.aborted === 'boolean' &&
@@ -118,12 +125,12 @@ function captureWait(raw: WaitOptions | undefined): Wait {
     if (timeoutMs !== undefined && (typeof timeoutMs !== 'number' || !Number.isSafeInteger(timeoutMs) ||
         timeoutMs < 0 || timeoutMs > 2_147_483_647)) return fail(invalid);
     if (signal !== undefined && !isCancellationSignal(signal)) return fail(invalid);
-    return { ...(timeoutMs === undefined ? {} : { deadline: Date.now() + timeoutMs }),
+    return { ...(timeoutMs === undefined ? {} : { deadline: monotonicMs() + timeoutMs }),
         ...(signal === undefined ? {} : { signal }) };
 }
 
 function waitEnded(wait: Wait): boolean {
-    return wait.signal?.aborted === true || (wait.deadline !== undefined && Date.now() >= wait.deadline);
+    return wait.timedOut === true || wait.signal?.aborted === true || (wait.deadline !== undefined && monotonicMs() >= wait.deadline);
 }
 function waitFor<T>(wait: Wait, subscribe: (complete: (value: T) => void) => (() => void) | void,
     stopped?: AbortSignal): Promise<T | typeof interrupted> {
@@ -140,10 +147,14 @@ function waitFor<T>(wait: Wait, subscribe: (complete: (value: T) => void) => (()
             resolve(value);
         }
         const cancel = () => finish(interrupted);
+        const onTimeout = () => {
+            wait.timedOut = true;
+            cancel();
+        };
         if (waitEnded(wait) || stopped?.aborted) { cancel(); return; }
         unsubscribe = subscribe(finish);
         if (done) { unsubscribe?.(); return; }
-        if (wait.deadline !== undefined) timer = setTimeout(cancel, Math.max(0, wait.deadline - Date.now()));
+        if (wait.deadline !== undefined) timer = setTimeout(onTimeout, Math.max(0, Math.ceil(wait.deadline - monotonicMs())));
         try { wait.signal?.addEventListener('abort', cancel, { once: true }); }
         catch { cancel(); return; }
         if (done) return;
@@ -151,6 +162,8 @@ function waitFor<T>(wait: Wait, subscribe: (complete: (value: T) => void) => (()
         if (waitEnded(wait) || stopped?.aborted) cancel();
     });
 }
+
+type LiveReceipt = Readonly<{ receipt: Receipt; bytes: number }>;
 
 interface Entry {
     readonly metadata: ReceiptMetadata;
@@ -161,7 +174,7 @@ interface Entry {
     receipt?: Receipt;
     expiresAt: number;
     bytes: number;
-    readonly waiters: Set<(receipt: Receipt | undefined) => void>;
+    readonly waiters: Set<(live: LiveReceipt | undefined) => void>;
     readonly recordBytes: number;
 }
 
@@ -206,7 +219,8 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
                 sampleProjection = config.sampleProjection.bind(options);
             }
             return { appId: config.appId, instanceId: config.instanceId, policy: captured, retain, sampleProjection,
-                canExposeTools: config.canExposeTools?.bind(options), checkDispatch: config.checkDispatch?.bind(options), now: config.now?.bind(options) ?? Date.now };
+                canExposeTools: config.canExposeTools?.bind(options), checkDispatch: config.checkDispatch?.bind(options),
+                now: config.now?.bind(options) ?? defaultRetentionNow };
         } catch { throw new TypeError('Invalid App interaction configuration'); }
     })();
 
@@ -272,6 +286,7 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
     }
 
     function scheduleExpiry(time: number) {
+        if (closed) return;
         const first = expiring.values().next().value;
         const next = first?.expiresAt;
         if (next === scheduledExpiry) return;
@@ -322,29 +337,37 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
         if (entry.terminal !== undefined) return;
         entry.terminal = outcome.status;
         const receipt = Object.freeze({ ...entry.locator, admitted: true as const, ...outcome });
-        const time = expire();
-        const validClock = time !== undefined && Number.isSafeInteger(time + receiptTtlMs);
-        if (!closed && validClock) {
-            const bytes = measureJson(receipt, EXECUTION_ALLOCATION_LIMITS);
-            for (const previous of retired) {
-                if (bytes <= maxReceiptBytes - receiptBytes) break;
-                dropBody(previous);
-            }
-            if (bytes <= maxReceiptBytes - receiptBytes) {
-                entry.receipt = receipt;
-                entry.expiresAt = time + receiptTtlMs;
-                entry.bytes = bytes;
-                receiptBytes += bytes;
-                expiring.add(entry);
-                if (entry.fingerprint === undefined) {
-                    retired.add(entry);
-                    retiredBytes += bytes;
-                    trimRetired();
+        let live: LiveReceipt | undefined;
+        if (!closed) {
+            try {
+                const bytes = measureJson(receipt, EXECUTION_ALLOCATION_LIMITS);
+                live = Object.freeze({ receipt, bytes });
+                const time = expire();
+                const validClock = !closed && time !== undefined && Number.isSafeInteger(time + receiptTtlMs);
+                if (validClock) {
+                    for (const previous of retired) {
+                        if (bytes <= maxReceiptBytes - receiptBytes) break;
+                        dropBody(previous);
+                    }
+                    if (bytes <= maxReceiptBytes - receiptBytes) {
+                        entry.receipt = receipt;
+                        entry.expiresAt = time + receiptTtlMs;
+                        entry.bytes = bytes;
+                        receiptBytes += bytes;
+                        expiring.add(entry);
+                        if (entry.fingerprint === undefined) {
+                            retired.add(entry);
+                            retiredBytes += bytes;
+                            trimRetired();
+                        }
+                        scheduleExpiry(time);
+                    }
                 }
-                scheduleExpiry(time);
+            } catch {
+                // Over-budget receipts cannot be delivered; retention failures never suppress an already-measured live receipt.
             }
         }
-        for (const wake of entry.waiters) wake(validClock ? receipt : undefined);
+        for (const wake of entry.waiters) wake(closed ? undefined : live);
     }
 
     async function execute(task: NonNullable<typeof active>, handler: ExecutionBinding['execute'], context: InvocationContext, viewContext?: JsonObject) {
@@ -410,11 +433,10 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
         return decision;
     }
 
-    async function allowRead(entry: Entry, wait: Wait, live?: Receipt): Promise<boolean> {
+    async function allowRead(entry: Entry, wait: Wait, live?: LiveReceipt): Promise<boolean> {
         const canFindOriginal = () => live !== undefined || records.get(entry.locator.invocationId) === entry;
         if (closed || !canFindOriginal()) return false;
-        const receipt = live ?? entry.receipt;
-        const charge = receipt === undefined ? entry.recordBytes : measureJson(receipt, EXECUTION_ALLOCATION_LIMITS);
+        const charge = live !== undefined ? live.bytes : entry.receipt !== undefined ? entry.bytes : entry.recordBytes;
         const decision = await permission('read', wait, signal => policy.canReadReceipt(entry.metadata, signal), charge);
         expire();
         return decision === true && !closed && !waitEnded(wait) && canFindOriginal();
@@ -442,13 +464,13 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
         const unavailable = (discloseAdmission: boolean) => discloseAdmission
             ? Object.freeze({ ...entry.locator, admitted: true as const, ...resultUnavailable }) : resultUnavailable;
         try {
-            let live: Receipt | undefined;
+            let live: LiveReceipt | undefined;
             if (entry.terminal === undefined) {
                 if (!newlyAdmitted && !await allowRead(entry, wait)) return resultUnavailable;
                 if (entry.terminal === undefined) {
                     const releaseWaiter = reserveWork(0);
                     try {
-                        const outcome = await waitFor<Receipt | undefined>(wait, complete => {
+                        const outcome = await waitFor<LiveReceipt | undefined>(wait, complete => {
                             entry.waiters.add(complete);
                             return () => entry.waiters.delete(complete);
                         });
@@ -458,7 +480,7 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
                 if (entry.terminal === undefined) return Object.freeze({ ...entry.locator, status: 'pending', admitted: true });
             }
             if (!await allowRead(entry, wait, live)) return unavailable(newlyAdmitted);
-            const result = live ?? access(entry);
+            const result = live?.receipt ?? access(entry);
             return result.status === 'unavailable' ? unavailable(true) : result;
         } catch { return unavailable(newlyAdmitted); }
     }
@@ -511,6 +533,7 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
             const now = expire();
             const original = earlier();
             if (original) return awaitReceipt(original, wait, false);
+            if (closed) fail(appUnavailable);
             if (now === undefined) fail(issue('INVOCATION_CLOCK_INVALID', 'The App interaction clock is unavailable.'));
             checkAdmission(turn, app, wait);
             if (active) fail(busy);
@@ -542,7 +565,7 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
                 if (!contract) return rejected(issue('TOOL_SCHEMA_UNAVAILABLE', 'The original Tool schema is unavailable.'), invocationId);
                 const receiver = { appId, instanceId, ...source.receiver };
                 const prepared = prepareViewTypeParameters(turn.apps, receiver, contract, rawArgs, request.refSlots, checkOperation);
-                if (prepared.status === 'rejected') fail(prepared.issue);
+                if (prepared.status === 'rejected') fail(argumentIssue(prepared.issue));
                 effectiveArgs = prepared.effectiveArgs;
                 refSources = prepared.refSources;
             } else checkOperation();
@@ -688,6 +711,8 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
                         dropBody(entry);
                     }
                     clearTimeout(timeout);
+                    timeout = undefined;
+                    scheduledExpiry = undefined;
                     for (const controller of pendingTasks.keys()) controller.abort();
                     active?.controller.abort();
                     settleClose();

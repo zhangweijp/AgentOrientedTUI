@@ -20,7 +20,7 @@ export async function useTurn(source: SemanticAOTUIDrivenSource) {
 ```
 
 Create one Source per live Agent session. Keep each captured Context alive until
-its model turn and tool calls finish. Releasing a Context releases the samples
+its model turn and tool calls finish. Releasing a Context releases the observations
 it still owns or its adopted Turn. At session shutdown, `await source.dispose()` to release any
 remaining Contexts, subscriptions and the Console process. When the Host saves
 conversation history, await `driver.closeToolTurn()` before releasing the owning
@@ -29,19 +29,24 @@ the published assistant turn through `onToolResult`. Save that message to the
 original session, including during close, and return the save promise if needed.
 Runtime shutdown remains the host's separate responsibility. The Driver calls `context.adopt()` after the final model input check. The Source adopts the complete selection as one Desktop turn. The saved route uses that turn for all its App Tools. A `public` Ref can be used across Apps presented in the same request. On rejection the Driver reports an error and stops the send. The previous live selection keeps its eligibility. Manual consumers also call `context.adopt()`. For diagnostic rendering, use `RunningApp.preview()`.
 
-The Source forwards `attention_requested` from a current, enabled App to the Driver. Page, projection health and App lifecycle notices can update an open Host preview without scheduling a model request. The next model request takes fresh samples.
+The Source forwards `attention_requested` from a current, enabled App to the Driver and renders adopted attention notices in the current request's Projection metadata (ordered by event time, and noting when View bodies are unavailable during a `managementOnly` recovery turn). Page, projection health and App lifecycle notices can update an open Host preview without scheduling a model request. The next model request takes fresh observations.
+
+Each adopted Context emits frozen `static` messages (the AOTUI instruction and any static View whose body was adopted) plus at most one `projection` `user` message (`<aotui_projection>`) containing Desktop metadata, escaped `<console_bindings>`, `<aotui_diagnostic>` items, `<aotui_attention>` notices, and selected ordinary Views ordered by their latest presentation content-change time. Ordinary App/View closes do not remove already-adopted static messages; `resetStaticPresentation()` (used on history compaction) and `setAppsEnabled` / `setAppEnabled` rebuild or revoke static knowledge as authorized. `managementOnly` recovery turns preserve the last normal turn's `staticMessages`, `presentations`, and `presentationTime`.
 
 Use the App or Desktop interaction policy to allow an entire Ref for specific
-receiving mounts when needed. View messages show the selected Ref addresses.
-`system-inspect_ref` can read a visible declaration with `mode: "schema"` and
-an original public value with `mode: "value"`. Its address is the bare
-`app_id.view_id.ref_id` followed by any selected JSON path.
-Native Tool arguments encode a reference as `"$ref.app_id.view_id.ref_id"`.
-At the root business field or a direct array element, add one leading dollar
-sign to send a literal starting with one or more dollar signs followed by `ref.`.
-In Console code, `ref("app_id.view_id.ref_id")` passes a reference. Ordinary
-strings and imported values retain their contents. After resolution, Core
-validates the input against the original App declaration.
+receiving mounts when needed. View blocks in the Projection show the selected Ref addresses.
+`system-inspect_ref` can read a visible declaration with `mode: "schema"` (returning
+the root declared `schema` and parsed `path`) and an original public value with
+`mode: "value"`. Its address is the bare `app_id.view_id.ref_id` followed by any
+selected JSON path. Business tools place business arguments under `args` (`{ args }`
+for `single` ViewTypes, `{ view_id, args }` for `multiple` ViewTypes) across both
+Native and Console entrances. Inside `args`, Native Tool arguments encode a
+reference as `"$ref.app_id.view_id.ref_id"`. At a root business field or a direct
+array element inside `args`, add one leading dollar sign to send a literal starting
+with one or more dollar signs followed by `ref.`. In Console code,
+`ref("app_id.view_id.ref_id")` passes a reference inside `args`. Ordinary strings
+and imported values retain their contents. After resolution, Core validates the
+input against the original App declaration.
 
 When App access is enabled, the Source advertises `system-open_app` and `system-close_app` with required string `installation_id` and `app_id`, respectively. Choose the applicable ID from the current Context's Desktop list. Open accepts only an installation with no retained owner. Close uses the exact appId and instanceId captured by the Context, even while that owner is closing; it does not open a replacement. A settled close attempt with resourcesReleased=false is not a released installation. An ineligible target is rejected. `setAppsEnabled(false)` removes these App controls. Desktop previews show installation state for inspection. Context tools and their targets are scoped to the conversation.
 
@@ -49,7 +54,7 @@ The Desktop directory also advertises App and View collapse and expansion, and i
 
 App Tools always use `appId-viewType-toolName`. Names and standard schemas derive from the declared Tool and its multiplicity, not current mounts or Ref values. Use only names from the final request.
 
-The Source presents Runtime samples as Driver messages and callable tools, and maps
+The Source presents Runtime observations as Driver messages and callable tools, and maps
 invocation results for the Driver. It builds native schemas and Console
 signatures from the selected pages and their original business declarations.
 Both routes use the same Runtime entry for Ref resolution, binding, authorization
@@ -70,7 +75,7 @@ retain the original Desktop, App, instance and invocation IDs in the owning
 session. The Driver supplies those execution result objects to
 `onToolResult(message, results)`. At save time, the topic Host associates each
 pending locator with the saved message ID and its tool call ID. A caller can
-then use `readAppReceipt(topicId, { messageId, toolCallId }, timeoutMs?)` on the
+then use `readAppReceipt(topicId, { messageId, toolCallId, subcallId? }, timeoutMs?)` on the
 topic session manager. The Host checks session ownership, App permission and
 the original instance before and after Runtime's `readReceipt`. An `unknown`
 receipt retains its original issue, such as `ACTION_OUTCOME_UNKNOWN`.
@@ -82,8 +87,9 @@ JavaScript with top-level `await`. Variables and functions persist in the live
 session, and each submission runs only its new code. Redeclaration creates a
 new binding, while an older closure keeps the binding it captured. A failed
 initializer preserves the previous binding, and completed changes remain.
-The Tool description uses TypeScript syntax to describe the current `refs`
-and `tools`. Scoped programs use JavaScript, with no cross-run type checking.
+The Projection includes a `<console_bindings>` block using TypeScript syntax to
+describe the current `refs` and `tools`. Scoped programs use JavaScript, with no
+cross-run type checking.
 
 ```js
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
@@ -115,10 +121,8 @@ cannot represent the standard schema, the Source publishes the Native tools
 and omits `run_code` and its bindings.
 
 A custom `consoleExecutor` implements `ScopedConsoleExecutor` with
-`mode: 'scoped'`, one live session, `reset`, and `dispose()`. The former
-`createNodeConsoleExecutor` and one-shot custom executors are retired, including
-their per-call process startup, erasable TypeScript function bodies, and function
-`return` values. Use top-level `await` and `inspect(value)` in the scoped Console.
+`mode: 'scoped'`, one live session, `reset`, and `dispose()`. Use top-level
+`await` and `inspect(value)` in the scoped Console.
 
 Add this Source to the Driver as usual. A custom Host can use the captured
 `tools`, `messages`, `adopt()`, `executeTool()`, and `release()`
@@ -140,7 +144,7 @@ The following example calls `notes-Note-edit` from the current model request.
 
 ```js
 try {
-    await tools['notes-Note-edit']({ text: 'draft' });
+    await tools['notes-Note-edit']({ args: { text: 'draft' } });
 } catch (failure) {
     if (!(failure instanceof ToolCallError)) throw failure;
     inspect({ toolName: failure.toolName, code: failure.code, message: failure.message });
@@ -162,7 +166,7 @@ in `LICENSE.deepseek-harness`. The child bundles Acorn with its own MIT license.
 
 Import the Source from `@aotui/agent-driver-adapter`. The Source and Runtime stdio share the default instruction, View XML, Desktop directory, native tools and routes through `@aotui/runtime/adapters`. Instruction selection uses explicit text, an explicit instruction path, `AOTUI_SYSTEM_INSTRUCTION_PATH`, then the built-in default.
 
-Set the Desktop's default interaction policy at creation or supply an App's policy when opening it. The Source budgets layouts against samples and adopts the actual selection once. It releases all unused samples and reports cleanup issues through the optional `onCleanupIssues` callback. Native and Console calls use the same adopted Turn. Collapse notes are keyed by App instance and View opening.
+Set the Desktop's default interaction policy at creation or supply an App's policy when opening it. The Source budgets layouts against observations and adopts the actual selection once. It releases all unused turns and reports cleanup issues through the optional `onCleanupIssues` callback. Native and Console calls use the same adopted Turn. Collapse notes are keyed by App instance and View opening.
 
 The Source maintains the stable Static prefix for its conversation. It deduplicates complete messages in the active prefix and can retain text after a normal App close. When the Host compacts history, call `resetStaticPresentation()` to rebuild the prefix from the currently available Static pages. Disabling an installation removes its Static history from subsequent input together with its operation grants.
 

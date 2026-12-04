@@ -84,10 +84,15 @@ export class Desktop implements IDesktop {
         this.appManager.registerApp(options);
     }
 
+    unregisterApp(installationId: string): void {
+        this.assertActive();
+        this.appManager.unregisterApp(installationId);
+    }
+
     async openApp(installationId: string, options?: OpenAppOptions): Promise<RunningApp> {
         this.assertActive();
-        const input = captureOptions(options, { policy: 'object' });
-        const owner = await this.appManager.openApp(installationId, input?.policy);
+        const input = captureOptions(options, { policy: 'object', registrationId: 'string' });
+        const owner = await this.appManager.openApp(installationId, input?.policy, input?.registrationId);
         const result = this.getRunningApp(owner.appId, owner.appInstanceId);
         if (result.status === 'rejected') throw closeError(result.issue.code);
         return result.app;

@@ -121,7 +121,7 @@ async function planTools(desktop: IDesktop, running: RunningApp) {
         }] });
         if (adopted.status !== 'adopted') throw new Error(adopted.issue.code + ' ' + adopted.issue.message);
         expect(adopted.cleanupIssues).toEqual([]);
-        return { turn, tools };
+        return { turn, tools, views };
     } catch (error) {
         expect(turn.release()).toEqual([]);
         throw error;
@@ -129,12 +129,14 @@ async function planTools(desktop: IDesktop, running: RunningApp) {
 }
 
 async function callTool(desktop: IDesktop, running: RunningApp, toolName: string, args: AppLaunchConfig, refSlots: readonly { param: string }[] = []) {
-    const { turn, tools } = await planTools(desktop, running);
+    const { turn, tools, views } = await planTools(desktop, running);
     try {
         const tool = tools.find(item => item.name === toolName);
         if (!tool) throw new Error(`Missing tool ${toolName}`);
+        const view = views.find(item => item.toolIds.includes(tool.id));
+        if (!view) throw new Error(`Missing receiving view for ${toolName}`);
         return await turn.invoke({
-            kind: 'tool', appId: running.appId, invocationId: randomUUID(), toolId: tool.id, args, refSlots,
+            kind: 'tool', appId: running.appId, invocationId: randomUUID(), toolId: tool.id, viewId: view.id, args, refSlots,
         });
     } finally {
         expect(turn.release()).toEqual([]);
@@ -344,9 +346,11 @@ export default appFactory;
             const app2 = await openPlanning(desktop2, 'p-crash-2', { planningDbPath: dbPath });
             await waitForObservedText(desktop2, app2, 'Other Desktop Plan');
 
-            const { turn, tools } = await planTools(desktop1, app1);
+            const { turn, tools, views } = await planTools(desktop1, app1);
             const createTool = tools.find(tool => tool.name === 'create_plan');
             if (!createTool) throw new Error('Expected create_plan on the PlanList page');
+            const createView = views.find(view => view.toolIds.includes(createTool.id));
+            if (!createView) throw new Error('Expected receiving view for create_plan');
 
             // Wait through the forced-close grace so this test observes actual
             // Worker termination independently of the caller's wait timeout.
@@ -354,6 +358,7 @@ export default appFactory;
                 kind: 'tool', appId: app1.appId,
                 invocationId: 'create-hang-1',
                 toolId: createTool.id,
+                viewId: createView.id,
                 args: { title: 'Interrupted Plan' },
             }, { timeoutMs: 12000 });
 

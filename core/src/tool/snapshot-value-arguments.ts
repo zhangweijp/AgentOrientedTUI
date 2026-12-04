@@ -98,7 +98,6 @@ export function prepareViewTypeParameters(
     }
 
     try {
-        if (Object.hasOwn(args, 'view_id')) fail('TOOL_INVALID_ARGS', 'Supply the receiving View separately.', { param: 'view_id' });
         const normalized = normalizeRefSlots(refSlots);
         if (normalized.status === 'rejected') return normalized;
         const byParam = new Map<string, RefSlot[]>();
@@ -139,7 +138,7 @@ export function prepareViewTypeParameters(
             const slots = byParam.get(param);
             const expectedType = schema?.['x-aotui-ref-kind'];
             if (expectedType !== undefined && !slots)
-                fail('REF_TYPE_MISMATCH', 'Choose a published Ref of type ' + expectedType + '.', { param });
+                fail('TOOL_INVALID_ARGS', 'Expected a Ref of type ' + expectedType + ', but this argument was not marked as a Ref.', { param });
             const value = args[param];
             const itemType = schemaObject(schema?.items)?.['x-aotui-ref-kind'];
             if (itemType !== undefined && Array.isArray(value) && (slots?.length ?? 0) < value.length) {
@@ -148,7 +147,7 @@ export function prepareViewTypeParameters(
                     if (slot.index !== index) break;
                     index++;
                 }
-                fail('REF_TYPE_MISMATCH', 'Choose a published Ref of type ' + itemType + '.', { param, index });
+                fail('TOOL_INVALID_ARGS', 'Expected a Ref of type ' + itemType + ', but this array element was not marked as a Ref.', { param, index });
             }
         }
         const effective = Object.freeze(resolved);

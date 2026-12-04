@@ -174,7 +174,9 @@ async function openFixture(initialEmpty = false, contextPressure = false, toolPr
 function invoke(turn: Turn, snapshot: AppObservation, name: string, invocationId = name, args: JsonObject = {}, refSlots?: readonly {param: string}[]) {
     const tool = snapshot.tools.find(value => value.name === name);
     if (!tool) throw Error('Expected tool ' + name);
-    return turn.invoke({ kind: 'tool', appId, toolId: tool.id, invocationId, args, ...(refSlots && {refSlots}) });
+    const receiver = snapshot.views.find(view => view.toolIds.includes(tool.id));
+    if (!receiver) throw Error('Expected receiving view for ' + name);
+    return turn.invoke({ kind: 'tool', appId, toolId: tool.id, viewId: receiver.id, invocationId, args, ...(refSlots && {refSlots}) });
 }
 
 it('keeps the original execution version even when the visible bytes are identical', async () => {

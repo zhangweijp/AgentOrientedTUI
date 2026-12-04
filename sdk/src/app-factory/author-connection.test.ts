@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createApp, defineViewType, type AppAuthorContext, type AppExecutionDiagnostic, type ToolResult } from '../index.js';
 import type { JsonObject } from '@aotui/core';
 
-const hello = { type: 'hello', protocol: 'aotui-app', major: 6, capabilities: ['attention'], requires: [] };
+const hello = { type: 'hello', protocol: 'aotui-app', major: 7, capabilities: ['attention'], requires: [] };
 const identity = { appId: 'files', instanceId: 'instance' };
 
 function connect(factory: ReturnType<typeof createApp>) {
@@ -28,8 +28,8 @@ describe('SDK author connection', () => {
         const initialize = vi.fn(() => { throw Object.assign(new Error('Cannot start'), { code: 'FORGED_CODE', path: 'setup' }); });
         const factory = createApp({ app_name: 'files', initialize });
         for (const [offer, negotiated, code] of [
-            [{ ...hello, major: 4 }, ['attention'], 'PROTOCOL_UNSUPPORTED'],
             [{ ...hello, major: 5 }, ['attention'], 'PROTOCOL_UNSUPPORTED'],
+            [{ ...hello, major: 6 }, ['attention'], 'PROTOCOL_UNSUPPORTED'],
             [{ ...hello, capabilities: ['attention', 'attention'] }, ['attention'], 'APP_PROTOCOL_INVALID'],
             [{ ...hello, capabilities: ['future'], requires: ['future'] }, [], 'CAPABILITY_REQUIRED'],
             [hello, [], 'APP_PROTOCOL_INVALID'],
@@ -379,6 +379,95 @@ describe('SDK author connection', () => {
         expect(await channel.request('initialize', initialization)).toMatchObject({ status: 'ready' });
         expect(await channel.request('open')).toMatchObject({ status: 'done' });
         expect(reads).toBe(0);
+        expect(await channel.request('close')).toMatchObject({ status: 'done', cleanup: { status: 'not-required' } });
+    });
+
+    it('preserves branded cross-copy SchemaExportError codes, rejects unbranded spoofing, and allows business view_id input', async () => {
+        // Cross-copy branded SchemaExportError preserves stable code/path even when instanceof differs.
+        const brandedChannel = connect(createApp({ app_name: 'files', initialize() {
+            const crossCopy = Object.assign(new Error('TOOL_SCHEMA_UNSUPPORTED at $.properties.code.pattern: unsupported'), {
+                [Symbol.for('@aotui/core/snapshot-data-error')]: true,
+                code: 'TOOL_SCHEMA_UNSUPPORTED',
+                path: '$.properties.code.pattern',
+            });
+            throw crossCopy;
+        } }));
+        brandedChannel.receive(hello);
+        expect(await brandedChannel.request('initialize', initialization)).toMatchObject({ status: 'ready' });
+        expect(await brandedChannel.request('open')).toMatchObject({
+            status: 'failed',
+            issue: { code: 'TOOL_SCHEMA_UNSUPPORTED', path: '$.properties.code.pattern' },
+        });
+        expect(await brandedChannel.request('close')).toMatchObject({ status: 'done', cleanup: { status: 'not-required' } });
+
+        // Unbranded error carrying a framework code must stay E_OPEN_FAILED; private context subpaths are redacted.
+        const spoofChannel = connect(createApp({ app_name: 'files', initialize() {
+            throw Object.assign(new Error('ordinary author failure'), {
+                code: 'TOOL_SCHEMA_UNSUPPORTED',
+                path: '$.properties.code.pattern',
+            });
+        } }));
+        spoofChannel.receive(hello);
+        expect(await spoofChannel.request('initialize', initialization)).toMatchObject({ status: 'ready' });
+        expect(await spoofChannel.request('open')).toMatchObject({
+            status: 'failed',
+            issue: { code: 'E_OPEN_FAILED', path: '$.properties.code.pattern' },
+        });
+        expect(await spoofChannel.request('close')).toMatchObject({ status: 'done', cleanup: { status: 'not-required' } });
+
+        const contextChannel = connect(createApp({ app_name: 'files', initialize() {
+            throw Object.assign(new Error('leaked secret'), {
+                code: 'TOOL_SCHEMA_UNSUPPORTED',
+                path: '$.views[0].context.secretToken',
+            });
+        } }));
+        contextChannel.receive(hello);
+        expect(await contextChannel.request('initialize', initialization)).toMatchObject({ status: 'ready' });
+        const contextOpen = await contextChannel.request('open');
+        expect(contextOpen).toMatchObject({
+            status: 'failed',
+            issue: { code: 'SNAPSHOT_INVALID', path: '$.views[0].context' },
+        });
+        expect(JSON.stringify(contextOpen)).not.toContain('secretToken');
+        expect(await contextChannel.request('close')).toMatchObject({ status: 'done', cleanup: { status: 'not-required' } });
+
+        // App v7 permits business view_id and args inside tool input without interfering with the receiving page.
+        const receivedInputs: JsonObject[] = [];
+        const channel = connect(createApp({ app_name: 'files', initialize(app) {
+            const Doc = defineViewType({
+                name: 'Doc', multiplicity: 'multiple', idPrefix: 'fd',
+                tools: {
+                    forward: {
+                        description: 'Forward business view_id',
+                        inputSchema: {
+                            type: 'object',
+                            properties: { view_id: { type: 'string' }, args: { type: 'array', items: { type: 'string' } } },
+                            required: ['view_id', 'args'],
+                            additionalProperties: false,
+                        } as const,
+                        execute({ input }) {
+                            receivedInputs.push({ view_id: input.view_id, args: [...input.args] });
+                            return { success: true, data: { remote: input.view_id, count: input.args.length } };
+                        },
+                    },
+                },
+            });
+            app.defineViewTypes([Doc]);
+            expect(app.publish(() => [Doc.frame({ key: 'one', body: 'One' }), Doc.frame({ key: 'two', body: 'Two' })]).ok).toBe(true);
+        } }));
+        channel.receive(hello);
+        expect(await channel.request('initialize', initialization)).toMatchObject({ status: 'ready' });
+        const opened = await channel.request('open');
+        const views = (opened.frame as { views: Array<{ id: string; type: string; viewInstanceId: string }> }).views;
+        const second = views[1]!;
+        expect(await channel.request('invoke', {
+            ...identity, viewId: second.id, viewInstanceId: second.viewInstanceId, viewType: second.type,
+            operation: 'tool', tool: 'forward', input: { view_id: 'remote-17', args: ['a'] },
+        })).toMatchObject({
+            status: 'tool',
+            terminal: { status: 'completed', result: { success: true, data: { remote: 'remote-17', count: 1 } } },
+        });
+        expect(receivedInputs).toEqual([{ view_id: 'remote-17', args: ['a'] }]);
         expect(await channel.request('close')).toMatchObject({ status: 'done', cleanup: { status: 'not-required' } });
     });
 });

@@ -4,6 +4,9 @@ import {
     type CreateAppConfig, type DesktopID, type FrameRef, type Issue, type JsonSchemaObject, type PublishResult,
     type StandardJSONSchemaV1, type ToolError, type ToolResult, type TUIAppFactory,
 } from '@aotui/sdk';
+// @ts-expect-error AOTUIError belongs to Core/Runtime hosts, not App authors.
+import { AOTUIError as SdkAotuiError } from '@aotui/sdk';
+void (null as unknown as typeof SdkAotuiError);
 import type {
     Issue as CoreIssue, JsonObject, ToolError as CoreToolError, ToolResult as CoreToolResult, TUIAppFactory as CoreFactory,
 } from '@aotui/core';
@@ -56,7 +59,7 @@ const config: CreateAppConfig = {
 export const factory: TUIAppFactory = createApp(config);
 const managed: CoreFactory = factory;
 const receive = factory.connect(packet => { const json: JsonObject = packet; void json; });
-receive({ type: 'hello', protocol: 'aotui-app', major: 6 });
+receive({ type: 'hello', protocol: 'aotui-app', major: 7 });
 // @ts-expect-error The App module exports connect rather than a Runtime lifecycle injection.
 factory.initialize;
 void managed;

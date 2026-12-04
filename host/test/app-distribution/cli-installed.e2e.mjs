@@ -65,7 +65,7 @@ export default createApp({ app_name: '${name}', initialize(app) {
         await waitFor(() => output + errors, 'Runtime ready.');
         child.stdin.write('snapshot\n');
         await waitFor(() => output, 'View from the custom manifest entry');
-        assert.match(output, /<view view_id="current" view_type="Item" app_id="cli_manifest" app_name="cli_manifest">/);
+        assert.match(output, /<view view_id="current" view_type="Item" view_name="Item" app_id="cli_manifest" app_name="cli_manifest">/);
         child.stdin.end('exit\n');
         assert.deepEqual(await finished, [0, null]);
         assert.equal(errors, '');

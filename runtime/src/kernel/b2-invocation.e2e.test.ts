@@ -100,11 +100,11 @@ async function adopt(desktop: IDesktop, app: RunningApp, closeOnly = false) {
             closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id) }] });
         if (selection.status !== 'adopted') throw new Error(JSON.stringify(selection));
         const change = (replace: boolean): Invocation => ({
-            kind: 'tool', appId: app.appId, invocationId: 'change', args: { replace },
+            kind: 'tool', appId: app.appId, invocationId: 'change', viewId: 'detail', args: { replace },
             toolId: snapshot.tools.find(tool => tool.name === 'change')!.id,
         });
         const work = (action: 'A' | 'C'): Invocation => ({
-            kind: 'tool', appId: app.appId, invocationId: action, args: { action },
+            kind: 'tool', appId: app.appId, invocationId: action, viewId: 'detail', args: { action },
             toolId: snapshot.tools.find(tool => tool.name === 'work')!.id,
         });
         const close = (invocationId: string): Invocation => ({

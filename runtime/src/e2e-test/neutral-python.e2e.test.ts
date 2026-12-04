@@ -5,9 +5,9 @@ import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
 import type { AppObservation, JsonObject, Turn } from '@aotui/core';
 import { inspectObservation, observeOne, selection } from './__tests__/hosted-node-fixture.js';
-import { localCommandBackend } from '../adapters/local-command-backend.js';
-import { startExecutionBackend, type TransportEvent } from '../adapters/execution-transport.js';
-import { readRuntimeProtocolIssue } from '../adapters/initialization-error.js';
+import { localCommandBackend } from '../transport/local-command-backend.js';
+import { startExecutionBackend, type TransportEvent } from '../transport/execution-transport.js';
+import { readRuntimeProtocolIssue } from '../transport/initialization-error.js';
 import { createRuntime } from '../index.js';
 import { createAppId, createDesktopId } from '../spi/core/id-factory.js';
 import type { IDesktop, RunningApp } from '../spi/runtime/kernel.interface.js';
@@ -15,7 +15,7 @@ import type { AppExecutionRequest, ExecutionReply } from '../spi/runtime/executi
 
 const program = fileURLToPath(new URL('../../examples/python-files.py', import.meta.url));
 const raw = fileURLToPath(new URL('./fixtures/neutral-raw.py', import.meta.url));
-const vectors = JSON.parse(await readFile(new URL('../../examples/app-protocol-v6-vectors.json', import.meta.url), 'utf8'));
+const vectors = JSON.parse(await readFile(new URL('../../examples/app-protocol-v7-vectors.json', import.meta.url), 'utf8'));
 const completed = { status: 'completed', admitted: true, result: { success: true } };
 
 async function fileFolder() {
@@ -46,8 +46,9 @@ async function adopt(desktop: IDesktop, ...apps: RunningApp[]) {
 function invoke(turn: Turn<never>, snapshot: AppObservation, name: string, invocationId: string, args: JsonObject, viewId?: string, refSlots?: readonly {param: string}[]) {
     const tool = snapshot.tools.find(item => item.name === name);
     if (!tool) throw new Error('Missing ' + name);
-    return turn.invoke({ kind: 'tool', appId: snapshot.appId, toolId: tool.id, invocationId, args, ...(refSlots && {refSlots}),
-        ...(viewId === undefined ? {} : { viewId }) });
+    const resolvedViewId = viewId ?? snapshot.views.find(view => view.toolIds.includes(tool.id))?.id;
+    if (!resolvedViewId) throw new Error('Missing receiver for ' + name);
+    return turn.invoke({ kind: 'tool', appId: snapshot.appId, toolId: tool.id, viewId: resolvedViewId, invocationId, args, ...(refSlots && {refSlots}) });
 }
 
 it('uses real Python file openings, original Ref grants, permission checks and flat receipts', async () => {
@@ -379,7 +380,7 @@ it('close grace actively terminates a real command and releases the original own
         const app = await desktop.openApp('probe');
         const { turn, snapshots: [sample] } = await adopt(desktop, app);
         const tool = sample.tools.find(tool => tool.name === 'touch')!;
-        const awaiting = turn.invoke({ kind: 'tool', appId: app.appId, toolId: tool.id, invocationId: 'blocked', args: {} },
+        const awaiting = turn.invoke({ kind: 'tool', appId: app.appId, toolId: tool.id, viewId: 'work', invocationId: 'blocked', args: {} },
             { timeoutMs: 250 });
         const pidPath = join(folder, 'pid');
         await expect.poll(() => readFile(pidPath, 'utf8').catch(() => '')).toMatch(/^\d+$/);

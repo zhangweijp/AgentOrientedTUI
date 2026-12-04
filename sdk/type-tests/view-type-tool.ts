@@ -120,8 +120,26 @@ void actualExecute;
 
 // @ts-expect-error Context handlers take one named invocation object
 defineViewType<EditorContext>()({ multiplicity: 'multiple', name: 'OldPrototype', tools: { clear: { description: 'Clear', execute(_input: object, _context: EditorContext) { return { success: true }; } } } });
-// @ts-expect-error The receiver field is reserved in the business Schema
-defineViewType<EditorContext>()({ multiplicity: 'multiple', name: 'InvalidReceiver', tools: { send: { description: 'Send', inputSchema: { type: 'object', properties: { view_id: { type: 'string' } }, required: ['view_id'] } as const, execute() { return { success: true }; } } } });
+// Business fields may be named view_id, args, or refSlots because routing stays outside args.
+const BusinessNames = defineViewType<EditorContext>()({
+    multiplicity: 'multiple', name: 'BusinessNames', tools: {
+        send: {
+            description: 'Send',
+            inputSchema: {
+                type: 'object',
+                properties: { view_id: { type: 'string' }, args: { type: 'array', items: { type: 'string' } } },
+                required: ['view_id', 'args'],
+            } as const,
+            execute({ input }) {
+                const remoteId: string = input.view_id;
+                const first: string | undefined = input.args[0];
+                void [remoteId, first];
+                return { success: true };
+            },
+        },
+    },
+});
+void BusinessNames;
 
 declare const standardObject: StandardJSONSchemaV1<{
     must: string;

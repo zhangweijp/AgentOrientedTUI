@@ -40,7 +40,7 @@ export const nodeWorkerBackend: AppExecutionBackend = {
         port1.on('message', (input: unknown) => {
             if (!invocationObject(input) || input.appId !== appId || input.instanceId !== instanceId) return;
             if (input.kind === 'waitFailed') {
-                if (exact(input, ['kind', 'appId', 'instanceId', 'id']) && text(input.id))
+                if (exact(input, ['kind', 'appId', 'instanceId', 'id']) && text(input.id) && input.id.length <= 256)
                     (emit as TransportEvents)({ kind: 'waitFailed', ...identity, id: input.id });
                 return;
             }

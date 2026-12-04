@@ -344,7 +344,7 @@ it('preserves DeepSeek reasoning through successive tool calls and the next user
         return { toolName: name, toolCallId, result: { success: true } };
     });
     const source: ContextDrivenSource = { name: 'work', onUpdate: () => () => {}, getContext: async () => ({
-        messages: [...history, { role: 'user', region: 'dynamic', content: '<view>revision ' + revision + '</view>', timestamp: 0 }],
+        messages: [...history, { role: 'user', region: 'projection', content: '<view>revision ' + revision + '</view>', timestamp: 0 }],
         tools: { [toolName]: { description: 'Update the item.', inputSchema: jsonSchema({ type: 'object', properties: {} }) } },
         executeTool,
     }) };

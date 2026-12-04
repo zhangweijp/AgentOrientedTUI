@@ -72,8 +72,14 @@ async function exercise(factory, launchConfig, run) {
         tool(name, invocationId, args, viewId, refSlots) {
           const tool = snapshot.tools.find(candidate => candidate.name === name);
           assert.ok(tool, 'Expected tool ' + name);
-          return turn.invoke({ kind: 'tool', appId, invocationId, toolId: tool.id, args,
-            ...(viewId === undefined ? {} : { viewId }), ...(refSlots === undefined ? {} : { refSlots }) });
+          if (viewId === undefined) {
+            assert.equal(tool.multiplicity, 'single', 'Choose the receiving page for ' + name);
+            const receivers = snapshot.views.filter(view => view.toolIds.includes(tool.id));
+            assert.equal(receivers.length, 1);
+            viewId = receivers[0].id;
+          }
+          return turn.invoke({ kind: 'tool', appId, invocationId, toolId: tool.id, viewId, args,
+            ...(refSlots === undefined ? {} : { refSlots }) });
         },
         close(viewId, invocationId) { return turn.invoke({ kind: 'closeView', appId, invocationId, viewId }); },
         ref(viewId, key) { return appId + '.' + viewId + '.' + key; },

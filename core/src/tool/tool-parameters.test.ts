@@ -20,7 +20,7 @@ const schema = (properties: object, extra: object = {}) => ({ type: 'object', pr
 const compile = (properties: object, extra: object = {}) => contract(compileToolParameters(schema(properties, extra)));
 
 describe('Tuple and union tool parameters', () => {
-  it('accepts TypeBox fixed tuples and preserves nested literal strings', () => {
+  it('accepts JSON Schema 2020-12 fixed tuples and preserves nested literal strings', () => {
     const tuple = { type: 'array', minItems: 2, items: false,
       prefixItems: [{ type: 'number' }, { anyOf: [{ type: 'string' }, { type: 'null' }] }] };
     const c = compile({ pair: tuple });

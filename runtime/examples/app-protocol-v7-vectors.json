@@ -1,11 +1,11 @@
 {
   "hello": {
     "protocol": "aotui-app",
-    "major": 6
+    "major": 7
   },
   "unknownOptional": "example.future-feature",
   "unknownRequired": "example.mandatory-feature",
-  "incompatibleMajor": 5,
+  "incompatibleMajor": 6,
   "text": "Read <文件> & review 🙂\r\nEOF",
   "xmlText": "Read &lt;文件&gt; &amp; review 🙂&#13;\nEOF",
   "viewTypes": [
@@ -77,7 +77,7 @@
       ["β", "α"],
       ["α", "β"]
     ],
-    "reservedTopLevelToolParam": "view_id"
+    "allowedBusinessToolParams": ["view_id", "args", "refSlots"]
   },
   "openingSemantics": {
     "format": "m:<positive-integer>",

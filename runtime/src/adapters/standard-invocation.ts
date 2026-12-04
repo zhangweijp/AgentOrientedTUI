@@ -1,9 +1,8 @@
 import { createHash } from 'node:crypto';
-import { canonicalJson, copyJson, copyWireJson, SnapshotDataError, type AppID, type AppObservation, type InspectRefResult,
+import { canonicalJson, copyJson, copyWireJson, isSnapshotDataError, SnapshotDataError, type AppID, type AppObservation, type InspectRefResult,
     type InvokeResult, type Issue, type RefSlot, type Turn, type TurnSelection, type WaitOptions } from '@aotui/core';
 import { parseRefAddress } from '@aotui/core/host';
-import type { CloseWaitResult } from '../spi/runtime/close.interface.js';
-import type { AppDiscoveryInfo, IDesktop, RunningApp } from '../spi/runtime/kernel.interface.js';
+import type { AppDiscoveryInfo, CloseWaitResult, IDesktop, RunningApp } from '../index.js';
 import { captureSystemInput, PRESENTATION_WIRE_LIMITS, SYSTEM_TOOLS, toolReceivers, type AppTarget,
     type PresentationAdoption, type PresentationPlan, type SystemRoute, type ToolEntrance, type ViewTarget } from './desktop-presentation.js';
 import { routeBusinessInvocation, type BusinessReceivers } from './native-invocation.js';
@@ -159,17 +158,20 @@ function stageAdoption(desktop: IDesktop, turn: Turn<never>, input: Presentation
             const targetPath = `${path}.targets[${position}]`;
             const isOpen = route.name === 'system-open_app';
             const isView = route.name === 'system-collapse_view' || route.name === 'system-expand_view';
-            const fields = isOpen ? ['installationId'] : isView ? ['installationId', 'appId', 'instanceId', 'viewId', 'viewInstanceId'] :
+            const fields = isOpen ? ['installationId', 'registrationId'] : isView ? ['installationId', 'appId', 'instanceId', 'viewId', 'viewInstanceId'] :
                 ['installationId', 'appId', 'instanceId'];
             if (!exactFields(target, fields) || !nonEmpty(target.installationId))
                 return invalid(targetPath, 'Provide the original target identity.');
-            const entry = verifyAllowed(directory.get(target.installationId), targetPath);
+            const current = directory.get(target.installationId);
             if (isOpen) {
-                if (!isOpenTarget(entry) || targets.has(target.installationId))
+                if (!current || !isOpenTarget(current) || !('registrationId' in target) || !nonEmpty(target.registrationId) ||
+                    current.registrationId !== target.registrationId || targets.has(target.installationId))
                     return invalid(targetPath, 'Choose each original currently registered installation once.');
+                verifyAllowed(current, targetPath);
                 targets.add(target.installationId);
                 continue;
             }
+            const entry = verifyAllowed(current, targetPath);
             if (!('appId' in target) || !sameInstance(entry, target) ||
                 (route.name === 'system-close_app' ? entry.status === 'registered' : entry.status !== 'running'))
                 return invalid(targetPath, 'The original App instance no longer supports this system operation.');
@@ -204,11 +206,13 @@ function stageAdoption(desktop: IDesktop, turn: Turn<never>, input: Presentation
         const latest = new Map(desktop.listApps().map(entry => [entry.installationId, entry]));
         for (const entry of checked.values()) {
             const current = latest.get(entry.installationId);
-            if (!current || current.status !== entry.status || current.appId !== entry.appId || current.instanceId !== entry.instanceId)
+            if (!current || current.registrationId !== entry.registrationId || current.status !== entry.status ||
+                current.appId !== entry.appId || current.instanceId !== entry.instanceId)
                 invalid('$.adoption', 'An original App target changed while preparing adoption.');
         }
     }
-    return { selection, appRoutes, closes, entrances, business, systems };
+    const registrations = new Map([...checked].map(([id, entry]) => [id, entry.registrationId]));
+    return { selection, appRoutes, closes, entrances, business, systems, registrations };
 }
 
 function readWindowState(input: unknown, isView: boolean): WindowState | undefined {
@@ -233,12 +237,12 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
     const allowApp = options?.allowApp;
     try { prepared = stageAdoption(desktop, turn, plan.adoption, allowApp); }
     catch (error) {
-        return { status: 'rejected', issue: error instanceof SnapshotDataError ? {
+        return { status: 'rejected', issue: isSnapshotDataError(error) ? {
             code: error.code === 'TURN_NOT_ACTIVE' ? error.code : 'TURN_SELECTION_INVALID', message: error.message, path: error.path,
         } : { code: 'TURN_SELECTION_INVALID', message: 'The chosen presentation could not be validated.' } };
     }
 
-    const { business, entrances, systems, appRoutes, closes } = prepared;
+    const { business, entrances, systems, appRoutes, closes, registrations } = prepared;
     const openCalls = new Map<string, { installationId: string; result: Promise<StandardInvocationResult> }>();
     const desktopId = desktop.id;
     const scope = turnScope;
@@ -250,18 +254,28 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
 
     function allowedEntry(installationId: string) {
         const changed = () => reject('APP_STATE_CHANGED', 'The selected application state changed. Refresh the Desktop.');
-        try {
+        const registrationId = registrations.get(installationId);
+        if (registrationId === undefined) return changed();
+        const readOriginal = () => {
             const entry = desktop.listApps().find(app => {
                 try { return ownData(app, 'installationId') === installationId; }
                 catch { return false; }
             });
+            return entry && ownData(entry, 'registrationId') === registrationId ? entry : undefined;
+        };
+        try {
+            const entry = readOriginal();
             if (!entry) return changed();
             const status = ownData(entry, 'status');
             if (status !== 'registered' && status !== 'starting' && status !== 'running' && status !== 'closing') return changed();
             const appId = status === 'registered' ? undefined : ownData(entry, 'appId');
             const instanceId = status === 'registered' ? undefined : ownData(entry, 'instanceId');
             if (status !== 'registered' && (!nonEmpty(appId) || !nonEmpty(instanceId))) return changed();
-            if (allowApp && allowApp(entry) !== true) return reject('APP_DISABLED', 'The Host no longer allows this application.');
+            if (allowApp) {
+                const allowed = allowApp(entry) === true;
+                if (!readOriginal()) return changed();
+                if (!allowed) return reject('APP_DISABLED', 'The Host no longer allows this application.');
+            }
             return { status, appId: appId as AppID | undefined, instanceId: instanceId as string | undefined } as const;
         } catch { return changed(); }
     }
@@ -275,7 +289,18 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
         if ('kind' in entry) return entry;
         if (!sameInstance(entry, target)) return reject('APP_INSTANCE_CHANGED', 'The selected application instance changed.');
         if (!turn.isCurrent) return inactiveCall();
-        return { kind: 'invocation', result: await turn.invoke(resolution.invocation, wait) };
+        const result = await turn.invoke(resolution.invocation, wait);
+        // Only pre-admission argument errors get entrance-specific guidance. Never rewrite a receipt.
+        if (result.status === 'rejected' && !result.admitted && result.issue.code === 'TOOL_INVALID_ARGS' &&
+            result.issue.path?.startsWith('$.args')) {
+            const hint = encoding.kind === 'native'
+                ? ' To pass a Ref, use "$ref.app_id.view_id.ref_id" with the literal "$ref." prefix.'
+                : ' To pass a Ref, use ref("app_id.view_id.ref_id").';
+            return { kind: 'invocation', result: Object.freeze({ ...result, issue: Object.freeze({
+                ...result.issue, message: result.issue.message + hint,
+            }) }) };
+        }
+        return { kind: 'invocation', result };
     }
 
     async function invokeNative(name: string, input: unknown, callId: string, options?: NativeInvocationOptions): Promise<StandardInvocationResult> {
@@ -315,7 +340,15 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
             if (!isOpenTarget(entry)) return reject('APP_STATE_CHANGED', 'The selected installation is no longer registered and idle.');
             if (openCalls.size >= Math.max(128, route.targets.length))
                 return reject('APP_LIFECYCLE_CAPACITY', 'Prepare a new Turn to start another application.');
-            const result = desktop.openApp(target.installationId).then(app => ({ kind: 'openApp' as const, result: app }));
+            const result = desktop.openApp(target.installationId, { registrationId: target.registrationId }).then(
+                app => ({ kind: 'openApp' as const, result: app }),
+                (cause: unknown) => {
+                    if (cause instanceof Error && 'code' in cause &&
+                        (cause.code === 'APP_STATE_CHANGED' || cause.code === 'APP_ALREADY_EXISTS' || cause.code === 'LIFECYCLE_CONFLICT'))
+                        return reject('APP_STATE_CHANGED', 'The selected application state changed. Refresh the Desktop.');
+                    throw cause;
+                },
+            );
             openCalls.set(callId, { installationId: target.installationId, result });
             return result;
         }

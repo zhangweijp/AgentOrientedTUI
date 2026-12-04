@@ -1,7 +1,7 @@
 import type { CloseFailure, CloseHandle, CloseReport, CloseTarget, CloseWaitResult } from '../../spi/runtime/close.interface.js';
 
-export function closeError(code: string): Error & { readonly code: string } {
-    return Object.assign(new Error(code), { code });
+export function closeError(code: string, message = code): Error & { readonly code: string } {
+    return Object.assign(new Error(message), { code });
 }
 
 function closeTimeout(options: Parameters<CloseHandle['wait']>[0]): number | undefined {

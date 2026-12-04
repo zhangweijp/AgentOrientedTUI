@@ -17,21 +17,29 @@ export interface NpmInstallOptions {
 export interface NpmInstallResult {
     packageName: string;
     packageSpec: string;
-    requestedVersion: string | null;
     resolvedVersion: string | null;
     installRoot: string;
     installedPath: string;
     localSource: string;
+    discardUnpublishedWorkspace(): Promise<void>;
 }
 
 export async function installNpmPackage(packageInput: string, options?: NpmInstallOptions): Promise<NpmInstallResult> {
     const parsed = parseNpmSpecifier(packageInput);
     const cacheRoot = options?.cacheRoot ?? getDefaultAppCacheRoot();
     const npmBinary = options?.npmBinary ?? 'npm';
-    const requestedVersion = parsed.version;
     await fsp.mkdir(cacheRoot, { recursive: true });
     // npm may replace packages in its working directory. Only this attempt owns this workspace.
-    const installRoot = await fsp.mkdtemp(path.join(cacheRoot, 'install-'));
+    const installRoot = await fsp.mkdtemp(path.join(await fsp.realpath(cacheRoot), 'install-'));
+    const original = await fsp.lstat(installRoot, { bigint: true });
+    async function discardUnpublishedWorkspace(): Promise<void> {
+        const current = await fsp.lstat(installRoot, { bigint: true }).catch(error => {
+            if (error.code !== 'ENOENT') throw error;
+            return undefined;
+        });
+        if (current?.isDirectory() && current.dev === original.dev && current.ino === original.ino)
+            await fsp.rm(installRoot, { recursive: true, force: true });
+    }
     try {
         await fsp.writeFile(path.join(installRoot, 'package.json'), JSON.stringify({ name: 'agentina-app-cache', private: true }));
         await runInstallCommand(
@@ -45,39 +53,19 @@ export async function installNpmPackage(packageInput: string, options?: NpmInsta
             throw new Error(`Package install succeeded but app path was not found: ${installedPath}`);
         }
         return {
-            packageName: parsed.packageName, packageSpec: parsed.packageSpec, requestedVersion,
+            packageName: parsed.packageName, packageSpec: parsed.packageSpec,
             resolvedVersion: await readPackageVersion(installedPath), installRoot, installedPath,
             localSource: `local:${installedPath}`,
+            discardUnpublishedWorkspace,
         };
     } catch (error) {
-        await removeNpmCache(installRoot, cacheRoot).catch(cause => console.warn(`Could not remove failed npm workspace ${installRoot}`, cause));
+        await discardUnpublishedWorkspace().catch(cause => console.warn(`Could not remove failed npm workspace ${installRoot}`, cause));
         throw error;
     }
 }
 
 function getDefaultAppCacheRoot(): string {
     return path.join(os.homedir(), '.agentina', 'apps', 'npm');
-}
-
-/** Remove only a cache workspace owned by this product. */
-export async function removeNpmCache(installRoot: string, cacheRoot = getDefaultAppCacheRoot()): Promise<void> {
-    if (typeof installRoot !== 'string' || !installRoot.trim()) return;
-    const managed = await fsp.realpath(cacheRoot).catch(error => {
-        if (error.code !== 'ENOENT') throw error;
-        return undefined;
-    });
-    const relative = path.relative(path.resolve(cacheRoot), path.resolve(installRoot));
-    if (!managed || !relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) return;
-    const installed = await fsp.realpath(installRoot).catch(error => {
-        if (error.code !== 'ENOENT') throw error;
-        return undefined;
-    });
-    if (!installed || installed !== path.join(managed, relative)) return;
-    await fsp.rm(installed, { recursive: true, force: true });
-    for (let parent = path.dirname(installed); parent.startsWith(managed + path.sep); parent = path.dirname(parent)) {
-        try { await fsp.rmdir(parent); }
-        catch { break; }
-    }
 }
 
 async function runInstallCommand(

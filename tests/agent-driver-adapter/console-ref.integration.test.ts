@@ -43,9 +43,9 @@ export default createApp({ app_name: 'notes', initialize(app) {
             const run = (code: string, imports?: string[]) => context.executeTool!('run_code',
                 { code, ...(imports ? { imports } : {}) }, 'console-' + ++next);
             const call = 'notes-Page-receive';
-            expect(await context.executeTool!(call, { value: '$ref.notes.Page.text' }, 'native'))
+            expect(await context.executeTool!(call, { args: { value: '$ref.notes.Page.text' } }, 'native'))
                 .toMatchObject({ outcomeStatus: 'succeeded', result: { value: '$ref.notes.Page.secret' } });
-            expect(await run('inspect(Object.keys(refs).length); inspect((await tools["notes-Page-receive"]({value:ref("notes.Page.large")})).value)'))
+            expect(await run('inspect(Object.keys(refs).length); inspect((await tools["notes-Page-receive"]({args:{value:ref("notes.Page.large")}})).value)'))
                 .toMatchObject({ outcomeStatus: 'succeeded', result: { output: ['0', String(140 * 1024)] } });
             expect(await run('inspect("should not run")', ['notes.Page.large']))
                 .toMatchObject({ error: { code: 'CONSOLE_INPUT_CAPACITY' } });
@@ -57,19 +57,19 @@ const saved = refs.notes.Page.text;
 const marker = ref("notes.Page.secret");
 const array = [ref("notes.Page.list[0]"), "$$ref.example", ref("notes.Page.list[1]")].reverse();
 for (const value of [saved, ref("notes.Page.text"), marker, array]) {
-    const received = await send({value});
-    inspect(JSON.stringify((await send({value:received.value})).value));
+    const received = await send({args:{value}});
+    inspect(JSON.stringify((await send({args:{value:received.value}})).value));
 }
-try { await send({value:{nested:marker}}); } catch (err) { inspect(err.message); }
+try { await send({args:{value:{nested:marker}}}); } catch (err) { inspect(err.message); }
 `, ['notes.Page.text']);
             expect(first).toMatchObject({ outcomeStatus: 'succeeded', result: { output: [
                 '"$ref.notes.Page.secret"', '"$ref.notes.Page.secret"', '"Hello"', '["b","$$ref.example","a"]',
                 expect.stringContaining('direct array element'),
             ] } });
             const later = await run(`
-try { await send({value:saved}); } catch (err) { inspect(err.code); }
-try { await tools["notes-Page-receive"]({value:marker}); } catch (err) { inspect(err.message); }
-inspect((await tools["notes-Page-receive"]({value:saved})).value);
+try { await send({args:{value:saved}}); } catch (err) { inspect(err.code); }
+try { await tools["notes-Page-receive"]({args:{value:marker}}); } catch (err) { inspect(err.message); }
+inspect((await tools["notes-Page-receive"]({args:{value:saved}})).value);
 `);
             expect(later).toMatchObject({ outcomeStatus: 'succeeded', result: { output: [
                 'CONSOLE_TOOL_SCOPE_ENDED', expect.stringContaining('ended run'), '$ref.notes.Page.secret',

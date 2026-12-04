@@ -7,7 +7,7 @@ it('exposes shared validation, producer operations and trusted Host operations o
     expect(Object.keys(core).sort()).toEqual([
         'AOTUIError', 'APP_PROTOCOL', 'APP_PROTOCOL_MAJOR', 'MAX_SAFE_JSON_NUMBER', 'SnapshotDataError', 'readAppFactory', 'canonicalJson', 'captureAppMetadata',
         'checkJsonLimits', 'checkWireJson', 'compileToolParameters', 'compileValueSchema', 'copyJson', 'copyWireJson',
-        'isInstanceName', 'isRefId', 'isSafeJsonNumber', 'isToolName', 'isToolResultData', 'isViewTypeName', 'sanitizeDiagnosticText', 'utf8Size',
+        'isInstanceName', 'isRefId', 'isSafeJsonNumber', 'isSnapshotDataError', 'isToolName', 'isToolResultData', 'isViewTypeName', 'sanitizeDiagnosticText', 'utf8Size',
     ].sort());
     expect(Object.keys(producer).sort()).toEqual([
         'SemanticProjectionCoordinator',

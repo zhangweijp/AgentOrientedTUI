@@ -4,6 +4,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -52,7 +53,7 @@ def released(outcome):
 
 
 def verify_stream(example, executable, examples):
-    vectors = json.loads((examples / "stdio-v7-vectors.json").read_text(encoding="utf-8"))
+    vectors = json.loads((examples / "stdio-v8-vectors.json").read_text(encoding="utf-8"))
     required = {"id": 2, "method": "initialize", "params": vectors["initialize"]["params"]}
     wire = b'{"id":1,"method":"listApps"}\n' + json.dumps(required).encode() + b"\r\n"
     wire += b'\xff\n' + b'x' * (1024 * 1024 + 1) + b'\n{"id":3,"method":"desktop"}'
@@ -111,6 +112,11 @@ def fixture_app(consumer, source):
     return temporary, package
 
 
+def catalog_choices(client, *names):
+    available = {entry["installationId"]: entry["registrationId"] for entry in client.call("listApps")}
+    return [{"installationId": name, "registrationId": available[name]} for name in names]
+
+
 def comparable_presentation(presentation, instance_id, turn_id=None):
     def normalize(value):
         if isinstance(value, list):
@@ -129,8 +135,8 @@ def comparable_presentation(presentation, instance_id, turn_id=None):
 
 
 def verify_files(example, executable, consumer, fixtures):
-    vectors = json.loads((fixtures / "stdio-v7" / "vectors.json").read_text(encoding="utf-8"))
-    installed, module = fixture_app(consumer, fixtures / "stdio-v7")
+    vectors = json.loads((fixtures / "stdio-v8" / "vectors.json").read_text(encoding="utf-8"))
+    installed, module = fixture_app(consumer, fixtures / "stdio-v8")
     with installed, TemporaryDirectory(prefix="aotui-stdio-data-") as scratch, \
             example.RuntimeClient(executable, required=["output-events"], optional=["future-output"]) as client:
         folder = Path(scratch)
@@ -139,7 +145,9 @@ def verify_files(example, executable, consumer, fixtures):
         b_file.write_text("Bravo", encoding="utf-8")
         assert client.capabilities == {"output-events"}
         assert example.register_module(client, "files", module, config={"folder": scratch}) is None
-        assert client.call("listApps") == [{"installationId": "files", "name": "stdio_files", "status": "registered"}]
+        registration, = client.call("listApps")
+        assert registration.pop("registrationId")
+        assert registration == {"installationId": "files", "name": "stdio_files", "status": "registered"}
         app = client.call("openApp", installationId="files")
         assert app["app"] == app["instanceId"]
         assert client.call("getRunningApp", appId=app["appId"], instanceId=app["instanceId"]) == {"status": "ready", **app}
@@ -165,13 +173,14 @@ def verify_files(example, executable, consumer, fixtures):
         xml = [row["content"] for row in messages if row["content"].startswith("<view ")]
         assert xml[0] == vectors["staticXml"]
         a_view = ElementTree.fromstring(xml[1])
-        assert set(a_view.attrib) == {"view_id", "view_type", "app_id", "app_name", "tools"}
+        assert set(a_view.attrib) == {"view_id", "view_type", "view_name", "app_id", "app_name", "tools"}
+        assert a_view.attrib["view_name"] == "A.txt"
         assert a_view.attrib["tools"] == "edit,refresh"
         assert a_view.text == "\n" + vectors["source"] + "\n[小梅](people[0])\n"
         assert all("value" not in ref for ref in snapshot["refs"])
         people, = [ref for ref in snapshot["refs"] if ref["viewId"] == a["id"] and ref["refId"] == "people"]
         assert people["itemType"] == "Person" and "refType" not in people
-        bad = example.invoke(client, original, tool_name, "no-view", text="wrong")
+        bad = example.invoke(client, original, tool_name, "no-view", args={"text": "wrong"})
         assert bad["status"] == "rejected" and not bad["admitted"] and bad["issue"]["path"] == "$.view_id"
 
         # This layout action only changes the next presentation; the actual old Turn remains executable.
@@ -181,12 +190,12 @@ def verify_files(example, executable, consumer, fixtures):
         locator = {"appId": app["appId"], "instanceId": app["instanceId"],
                    "invocationId": example.invocation_id(client.desktop_id, turn, "held")}
         held = {"turnId": turn, "name": tool_name, "callId": "held",
-                "args": {"view_id": a["id"], "text": "$" + vectors["literal"], "wait": True}}
+                "args": {"view_id": a["id"], "args": {"text": "$" + vectors["literal"], "wait": True}}}
         deferred = client.send("invokeNative", **held, timeoutMs=300)
         timed_value(lambda: (folder / "edit-entered").exists())
         assert client.call("readReceipt", **locator)["status"] == "pending"
         repeat_wait = client.send("invokeNative", **held)
-        busy = example.invoke(client, original, tool_name, "busy", view_id=b["id"], text="never")
+        busy = example.invoke(client, original, tool_name, "busy", view_id=b["id"], args={"text": "never"})
         assert busy["status"] == "rejected" and not busy["admitted"] and busy["issue"]["code"] == "INVOCATION_BUSY"
         pending = example.native_result(deferred.result(timeout=5))
         assert pending["status"] == "pending" and pending["admitted"]
@@ -198,7 +207,7 @@ def verify_files(example, executable, consumer, fixtures):
         assert example.native_result(repeat_wait.result(timeout=5)) == written
         assert written["result"]["data"]["saved"] == "A.txt"
         assert a_file.read_text() == vectors["literal"] and b_file.read_text() == "Bravo"
-        assert example.invoke(client, original, tool_name, "held", view_id=a["id"], text="$" + vectors["literal"], wait=True) == written
+        assert example.invoke(client, original, tool_name, "held", view_id=a["id"], args={"text": "$" + vectors["literal"], "wait": True}) == written
         assert len((folder / "writes.jsonl").read_text().splitlines()) == 1
 
         projector = module / "project.mjs"
@@ -208,7 +217,7 @@ def verify_files(example, executable, consumer, fixtures):
             identity = {"appId": sample["appId"], "instanceId": sample["instanceId"]}
             layout = {**identity, "views": [{"viewInstanceId": a["viewInstanceId"], "kind": "collapsed", "note": vectors["foldedNote"]},
                                            {"viewInstanceId": b["viewInstanceId"], "kind": "hint"}]}
-            plan = {"turnId": folded_turn, "apps": [layout], "catalog": [{"installationId": "files"}],
+            plan = {"turnId": folded_turn, "apps": [layout], "catalog": catalog_choices(client, "files"),
                     "capabilities": ["collapseView", "expandView", "inspectRef", "closeView"]}
             presented = client.call("presentTurn", **plan)
             compact = client.call("presentTurn", **plan, compact=True)
@@ -268,12 +277,12 @@ def verify_files(example, executable, consumer, fixtures):
         assert example.apply_window_tool(client, app, full, "system-close_view", app_id=app["appId"], view_id=a["id"],
                                          invocation_id="close-a") == closed
         assert client.call("inspectRef", turnId=full[0], address=a_address, mode="value")["value"] == vectors["literal"]
-        revoked = example.invoke(client, full, tool_name, "stale", view_id=a["id"], text="forbidden")
+        revoked = example.invoke(client, full, tool_name, "stale", view_id=a["id"], args={"text": "forbidden"})
         assert revoked["status"] == "rejected" and revoked["admitted"] and revoked["issue"]["code"] == "VIEW_INSTANCE_REVOKED"
 
         # A business write can finish while its next projection is explicitly unavailable.
         (folder / "projection-fault").touch()
-        written = example.completed(example.invoke(client, full, tool_name, "projection-fails", view_id=b["id"], text="written once"))
+        written = example.completed(example.invoke(client, full, tool_name, "projection-fails", view_id=b["id"], args={"text": "written once"}))
         assert b_file.read_text() == "written once" and written["result"]["data"]["projectionIssue"]
         with example.turn_scope(client) as rejected_turn:
             failed_observation = client.call("observe", turnId=rejected_turn, apps=[app["app"]])
@@ -281,9 +290,9 @@ def verify_files(example, executable, consumer, fixtures):
             failure, = failed_observation["apps"]
             assert failure["status"] == "rejected" and failure["appId"] == app["appId"] and failure["instanceId"] == app["instanceId"]
             assert failure["issue"]["code"] == written["result"]["data"]["projectionIssue"]
-        assert example.invoke(client, full, tool_name, "projection-fails", view_id=b["id"], text="written once") == written
+        assert example.invoke(client, full, tool_name, "projection-fails", view_id=b["id"], args={"text": "written once"}) == written
         (folder / "projection-fault").unlink()
-        example.completed(example.invoke(client, full, f"{app['appId']}-File-refresh", "refresh", view_id=b["id"]))
+        example.completed(example.invoke(client, full, f"{app['appId']}-File-refresh", "refresh", view_id=b["id"], args={}))
         repaired = example.prepare_turn(client, app)
         assert any("written once" in message["content"] for message in repaired[2])
         assert len((folder / "writes.jsonl").read_text().splitlines()) == 2
@@ -298,7 +307,7 @@ def verify_files(example, executable, consumer, fixtures):
 
 
 def verify_chosen_routes(example, executable, consumer, fixtures):
-    installed, module = fixture_app(consumer, fixtures / "stdio-v7")
+    installed, module = fixture_app(consumer, fixtures / "stdio-v8")
     with installed, TemporaryDirectory(prefix="aotui-stdio-route-choice-") as scratch, example.RuntimeClient(executable) as client:
         folders = {name: Path(scratch) / name for name in ("alpha", "beta")}
         for name, folder in folders.items():
@@ -309,7 +318,7 @@ def verify_chosen_routes(example, executable, consumer, fixtures):
 
         def present(turn, apps, *entries, **options):
             result = client.call("presentTurn", turnId=turn, apps=apps, capabilities=[],
-                                 catalog=[{"installationId": name} for name in entries], **options)
+                                 catalog=catalog_choices(client, *entries), **options)
             assert result["status"] == "ready", result
             return result
 
@@ -349,7 +358,7 @@ def verify_chosen_routes(example, executable, consumer, fixtures):
             invalid = [app_choice(left, viewGrants=[grant(left_a)], unexpected=True),
                        app_choice(right, viewGrants=[grant(right_b)])]
             error = rejected(example, client, "TURN_SELECTION_INVALID", "presentTurn", turnId=turn, apps=invalid,
-                             capabilities=[], catalog=[{"installationId": "alpha"}, {"installationId": "beta"}], entrances=["native", "ptc"])
+                             capabilities=[], catalog=catalog_choices(client, "alpha", "beta"), entrances=["native", "ptc"])
             assert error["path"] == "$.apps[0].unexpected"
             assert client.current_turn == candidate_a["adoption"]["turnId"]
             allowed = present(turn, [app_choice(left, viewGrants=[grant(left_a)]),
@@ -375,8 +384,8 @@ def verify_chosen_routes(example, executable, consumer, fixtures):
             assert wrong_turn["status"] == "rejected" and client.current_turn == candidate_a["adoption"]["turnId"]
             activate(allowed)
             # Unauthorized pages (left_b, right_a) are rejected by BOTH Native and PTC, leaving disk untouched.
-            assert invoke(allowed, left_name, "wrong-native-left", view_id=left_b["id"], text="bad")["issue"]["code"] == "TOOL_UNAVAILABLE"
-            assert invoke(allowed, right_name, "wrong-native-right", view_id=right_a["id"], text="bad")["issue"]["code"] == "TOOL_UNAVAILABLE"
+            assert invoke(allowed, left_name, "wrong-native-left", view_id=left_b["id"], args={"text": "bad"})["issue"]["code"] == "TOOL_UNAVAILABLE"
+            assert invoke(allowed, right_name, "wrong-native-right", view_id=right_a["id"], args={"text": "bad"})["issue"]["code"] == "TOOL_UNAVAILABLE"
             left_binding = next(tool for tool in allowed["ptcTools"] if tool["name"] == left_name)
             right_binding = next(tool for tool in allowed["ptcTools"] if tool["name"] == right_name)
             denied_ptc = client.call("invoke", turnId=turn, kind="tool", appId=left_binding["appId"], toolId=left_binding["toolId"],
@@ -388,16 +397,16 @@ def verify_chosen_routes(example, executable, consumer, fixtures):
                                     appId=left["appId"], viewId=left_a["id"], invocationId="old", input={"text": "bad"})
             assert old_input["issue"]["code"] == "INVOCATION_INVALID"
             call_id = "call_0 é🙂"
-            native = example.completed(invoke(allowed, left_name, call_id, view_id=left_a["id"], text="$ref." + ref_for(right, right_a)))
+            native = example.completed(invoke(allowed, left_name, call_id, view_id=left_a["id"], args={"text": "$ref." + ref_for(right, right_a)}))
             assert native["invocationId"] == example.invocation_id(client.desktop_id, turn, call_id)
-            assert example.completed(invoke(allowed, left_name, call_id, view_id=left_a["id"], text="$ref." + ref_for(right, right_a))) == native
+            assert example.completed(invoke(allowed, left_name, call_id, view_id=left_a["id"], args={"text": "$ref." + ref_for(right, right_a)})) == native
             assert (folders["alpha"] / "A.txt").read_text() == "beta:A"
 
             # Both Native and PTC work on authorized right_b under the same shared grant.
             projected = next(app for app in allowed["adoption"]["apps"] if app["appId"] == right["appId"])
             receiver = next(view for view in projected["views"] if right_binding["toolId"] in view["toolIds"])
             assert receiver["viewId"] == right_b["id"]
-            example.completed(invoke(allowed, right_name, "native-right-b", view_id=right_b["id"], text="native:B"))
+            example.completed(invoke(allowed, right_name, "native-right-b", view_id=right_b["id"], args={"text": "native:B"}))
             assert (folders["beta"] / "B.txt").read_text() == "native:B"
             child = example.invocation_id(client.desktop_id, turn, call_id, 1)
             example.completed(client.call("invoke", turnId=turn, kind="tool", appId=right_binding["appId"], toolId=right_binding["toolId"],
@@ -407,7 +416,7 @@ def verify_chosen_routes(example, executable, consumer, fixtures):
             fresh = example.observe_app(client, next_turn, alpha)
             second = present(next_turn, [app_choice(fresh)], "alpha")
             activate(second)
-            next_receipt = example.completed(invoke(second, left_name, call_id, view_id=left_a["id"], text="$$ref.kept"))
+            next_receipt = example.completed(invoke(second, left_name, call_id, view_id=left_a["id"], args={"text": "$$ref.kept"}))
             assert next_receipt["invocationId"] != native["invocationId"]
             assert (folders["alpha"] / "A.txt").read_text() == "$ref.kept" and (folders["beta"] / "B.txt").read_text() == "$ref.literal"
             assert [len((folder / "writes.jsonl").read_text().splitlines()) for folder in folders.values()] == [2, 2]
@@ -454,14 +463,14 @@ def verify_numeric(example, executable, consumer, fixtures):
             prepared = example.prepare_turn(client, app)
             name = f"{app['appId']}-page-echo"
             schema, = [tool["schema"] for tool in prepared[3] if tool["name"] == name]
-            param = schema["properties"]["value"]
+            param = schema["properties"]["args"]["properties"]["value"]
             assert [choice["type"] for choice in param["anyOf"]] == ["integer", "string"]
             assert "$ref." in param["description"] and "pattern" not in param["anyOf"][1]
             addr = f"$ref.{app['appId']}.page.label"
-            result = example.invoke(client, prepared, name, key, value=addr)
+            result = example.invoke(client, prepared, name, key, args={"value": addr})
             if not compatible:
                 assert result["status"] == "rejected" and not result["admitted"]
-                result = example.invoke(client, prepared, name, "literal", value=7)
+                result = example.invoke(client, prepared, name, "literal", args={"value": 7})
             data = example.completed(result)["result"]["data"]
             assert type(data["value"]) is int and data["value"] == 7 and data["frozen"] and data["threadId"] > 0
             outcomes.append(data)
@@ -502,15 +511,15 @@ def verify_command(example, executable, examples):
         app = client.call("openApp", installationId="files")
         base = example.prepare_turn(client, app)
         open_name = f"{app['appId']}-directory-open_file"
-        example.completed(example.invoke(client, base, open_name, "a", name="A.txt"))
-        example.completed(example.invoke(client, base, open_name, "b", name="B.txt"))
+        example.completed(example.invoke(client, base, open_name, "a", args={"name": "A.txt"}))
+        example.completed(example.invoke(client, base, open_name, "b", args={"name": "B.txt"}))
         plan = example.prepare_turn(client, app)
         a, b = [next(view for view in plan[1]["views"] if view["name"] == name) for name in ("A.txt", "B.txt")]
         address = f"{app['appId']}.{a['id']}.content"
         example.completed(example.apply_window_tool(client, app, plan, "system-close_view", app_id=app["appId"],
                                                     view_id=a["id"], invocation_id="close-a"))
         assert client.call("inspectRef", turnId=plan[0], address=address, mode="value")["value"] == "Alpha"
-        receipt = example.completed(example.invoke(client, plan, f"{app['appId']}-file-edit", "copy", view_id=b["id"], text="$ref." + address))
+        receipt = example.completed(example.invoke(client, plan, f"{app['appId']}-file-edit", "copy", view_id=b["id"], args={"text": "$ref." + address}))
         assert (folder / "A.txt").read_text() == (folder / "B.txt").read_text() == "Alpha"
         assert client.call("readReceipt", appId=app["appId"], instanceId=app["instanceId"],
                            invocationId=example.invocation_id(client.desktop_id, plan[0], "copy")) == receipt
@@ -731,14 +740,24 @@ sys.exit(child.wait(timeout=10))
 
 def compare(python, product):
     def views(messages):
+        required = {"view_id", "view_type", "view_name", "app_id", "app_name"}
         out = []
         for message in messages:
             content = message["content"]
-            if message["role"] == "user" and isinstance(content, str) and content.startswith("<view "):
-                view = ElementTree.fromstring(content)
-                assert set(view.attrib) in ({"view_id", "view_type", "app_id", "app_name"},
-                                            {"view_id", "view_type", "app_id", "app_name", "tools"})
-                out.append((view.attrib["view_id"], content))
+            if message["role"] != "user" or not isinstance(content, str):
+                continue
+            if content.startswith("<view "):
+                blocks = [content]
+            elif content.startswith("<aotui_projection>\n"):
+                assert content.endswith("\n</aotui_projection>")
+                # Standard presentation escapes the View body. Keep each original block for byte comparison.
+                blocks = re.findall(r"^<view [^\n]*>\n.*?^</view>$", content, re.MULTILINE | re.DOTALL)
+            else:
+                continue
+            for block in blocks:
+                view = ElementTree.fromstring(block)
+                assert set(view.attrib) in (required, required | {"tools"})
+                out.append((view.attrib["view_id"], block))
         return out
 
     captured, = [event for event in product["requests"] if event["label"] == "edit-b"]
@@ -760,11 +779,100 @@ def compare(python, product):
     return {"views": [id for id, _ in snapshot], "businessTools": [name for name, _, _ in business], "files": python["files"]}
 
 
+def verify_assemblies(example, executable, consumer, fixtures):
+    with TemporaryDirectory(prefix="aotui-stdio-assemblies-", dir=consumer) as working:
+        folder = Path(working)
+        module = folder / "app.mjs"
+        copyfile(fixtures / "stdio-v8" / "app.mjs", module)
+        (folder / "A.txt").write_text("Alpha")
+        (folder / "B.txt").write_text("Bravo")
+        pure = folder / "pure.mjs"
+        pure.write_text("""#!/usr/bin/env node
+import { registerHooks } from 'node:module';
+registerHooks({ resolve(specifier, context, next) {
+    const result = next(specifier, context);
+    if (result.url.includes('/@aotui/runtime/dist/adapters/')) throw Error(result.url);
+    return result;
+} });
+const { createRuntime } = await import('@aotui/runtime');
+const { runStdio } = await import('@aotui/runtime/stdio');
+const report = await runStdio({ runtime: createRuntime(), input: process.stdin, output: process.stdout });
+process.stdin.pause();
+if (!report.ok) process.exitCode = 1;
+""")
+        pure.chmod(0o755)
+        with example.RuntimeClient(pure, optional=["standard-presentation"], default_timeout=8) as client:
+            assert not client.capabilities
+            client.call("registerApp", installationId="files", name="stdio_files", modulePath=str(module), config={"folder": working})
+            app = client.call("openApp", installationId="files")
+            with example.turn_scope(client) as turn:
+                snapshot = example.observe_app(client, turn, app)
+                a, b = [next(view for view in snapshot["views"] if view["name"] == name) for name in ("A.txt", "B.txt")]
+                for method, extra in (("presentTurn", {}), ("adoptTurn", {"presentation": {}}), ("invokeNative", {})):
+                    rejected(example, client, "PROTOCOL_UNSUPPORTED", method, turnId=turn, **extra)
+                selection = selected(snapshot, views=[b["id"]], tools=b["toolIds"],
+                                     refs=[{"viewId": a["id"], "refId": "people"}])
+                selection["views"].insert(0, {"viewId": a["id"], "toolIds": []})
+                adopted = client.call("adoptTurn", turnId=turn, selection={"apps": [selection]})
+                assert adopted["status"] == "adopted", adopted
+                address = f'{app["appId"]}.{a["id"]}.people[0]["display.name"]'
+                described = client.call("inspectRef", turnId=turn, address=address, mode="schema")
+                assert described["status"] == "ready" and described["schema"]["type"] == "array"
+                assert described["path"] == [0, "display.name"], described
+                tool = next(item for item in snapshot["tools"] if item["name"] == "edit")
+                receipt = example.completed(client.call("invoke", turnId=turn, kind="tool", appId=app["appId"],
+                    toolId=tool["id"], viewId=b["id"], invocationId="pure-write",
+                    args={"text": address}, refSlots=[{"param": "text"}]))
+                assert receipt["result"]["data"]["saved"] == "B.txt"
+                assert (folder / "B.txt").read_text() == "小梅 & Team"
+            assert released(client.call("closeApp", appId=app["appId"], instanceId=app["instanceId"]))["ok"]
+            assert (folder / "close-finished").exists()
+            client.call("unregisterApp", installationId="files")
+            assert client.call("listApps") == []
+        with example.RuntimeClient(executable, required=["standard-presentation"], default_timeout=8) as client:
+            def register():
+                client.call("registerApp", installationId="files", name="stdio_files", modulePath=str(module), config={"folder": working})
+                return catalog_choices(client, "files")
+
+            def replace():
+                client.call("unregisterApp", installationId="files")
+                return register()
+
+            original = register()
+            with example.turn_scope(client, keep_active=True) as turn:
+                assert client.call("observe", turnId=turn, apps=[])["status"] == "observed"
+                parameters = {"turnId": turn, "apps": [], "capabilities": ["open", "close"]}
+                old = client.call("presentTurn", **parameters, catalog=original)
+                assert old["status"] == "ready"
+                second = replace()
+                assert second != original
+                for catalog in (original, [{"installationId": "files"}]):
+                    issue = rejected(example, client, "TURN_SELECTION_INVALID", "presentTurn", **parameters, catalog=catalog)
+                    assert issue["path"] == "$.catalog[0].registrationId"
+                assert client.call("adoptTurn", turnId=turn, presentation=old["adoption"])["status"] == "rejected"
+                fresh = client.call("presentTurn", **parameters, catalog=second)
+                assert client.call("adoptTurn", turnId=turn, presentation=fresh["adoption"])["status"] == "adopted"
+                third = replace()
+                assert client.call("invokeNative", turnId=turn, name="system-open_app", callId="stale",
+                                   args={"installation_id": "files"})["issue"]["code"] == "APP_STATE_CHANGED"
+                rejected(example, client, "APP_STATE_CHANGED", "openApp", **second[0])
+                assert client.call("listApps")[0]["status"] == "registered"
+            with example.turn_scope(client) as turn:
+                client.call("observe", turnId=turn, apps=[])
+                ready = client.call("presentTurn", turnId=turn, apps=[], catalog=third, capabilities=[])
+                client.call("adoptTurn", turnId=turn, presentation=ready["adoption"])
+                opened = client.call("invokeNative", turnId=turn, name="system-open_app", callId="new", args={"installation_id": "files"})
+                assert opened["kind"] == "openApp"
+            assert released(client.call("shutdown"))["ok"]
+        return {"purePythonReceipt": receipt, "staleCatalogRejected": True, "sameNameReplacementOpenedFromNewTurn": True}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("consumer", type=Path)
     parser.add_argument("python_turn", type=Path, nargs="?")
     parser.add_argument("product_turn", type=Path, nargs="?")
+    parser.add_argument("--previous-stdio", type=Path, help="Independent stdio v7 package consumer.")
     args = parser.parse_args()
     assert (args.python_turn is None) == (args.product_turn is None), "Provide both actual request artifacts for comparison."
     consumer = args.consumer.resolve()
@@ -776,7 +884,22 @@ def main():
               "numeric": verify_numeric(example, executable, consumer, fixtures), "command": verify_command(example, executable, examples),
               "turnRace": verify_turn_race(example, executable, fixtures),
               "abandonedReplyIsolation": verify_abandoned_reply_isolation(example, executable, fixtures),
-              "timeoutRecovery": verify_timeout_recovery(example, executable)}
+              "timeoutRecovery": verify_timeout_recovery(example, executable),
+              "assemblies": verify_assemblies(example, executable, consumer, fixtures)}
+    if args.previous_stdio:
+        previous = args.previous_stdio.resolve()
+        old_client, _ = load_example(previous)
+        old_executable = previous / "node_modules" / ".bin" / "aotui-stdio"
+        with old_client.RuntimeClient(old_executable, default_timeout=8) as client:
+            assert client.desktop_id
+        for client_type, service in ((old_client, executable), (example, old_executable)):
+            try:
+                client_type.RuntimeClient(service, default_timeout=8)
+            except client_type.ProtocolError as failure:
+                assert failure.code == "PROTOCOL_UNSUPPORTED"
+            else:
+                raise AssertionError("Incompatible stdio peers completed the handshake")
+        report["mixedStdio"] = {"oldOld": True, "newNew": True, "rejectedBothDirections": True}
     if args.python_turn is not None:
         report["comparison"] = compare(json.loads(args.python_turn.read_text()), json.loads(args.product_turn.read_text()))
     print(json.dumps(report))

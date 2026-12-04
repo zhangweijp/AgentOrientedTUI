@@ -111,7 +111,7 @@ function sampledInteraction(identity, projection, registry, receiver) {
 }
 
 function toolRequest(snapshot, invocationId, args = {}, refSlots) {
-    return { kind: 'tool', appId: snapshot.appId, invocationId, toolId: snapshot.tools[0].id, args,
+    return { kind: 'tool', appId: snapshot.appId, invocationId, toolId: snapshot.tools[0].id, viewId: snapshot.views[0].id, args,
         ...(refSlots === undefined ? {} : { refSlots }) };
 }
 

@@ -10,11 +10,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const execute = promisify(execFile);
 const [consumerDirectory, evidence, profile = 'full'] = process.argv.slice(2);
 assert.ok(consumerDirectory && evidence, 'Consumer directory and evidence path are required');
-assert.ok(['plain', 'full', 'author-plain', 'core'].includes(profile), 'Select a package profile');
+assert.ok(['full', 'author-plain', 'core'].includes(profile), 'Select a package profile');
 
 const consumer = path.resolve(consumerDirectory);
-const plain = profile === 'plain';
-const host = plain || profile === 'full';
+const host = profile === 'full';
 const output = path.join(consumer, 'package-checks');
 const coreExample = path.join(consumer, 'node_modules/@aotui/core/examples/public-core.ts');
 const sdkRoot = path.join(consumer, 'node_modules/@aotui/sdk');
@@ -142,7 +141,7 @@ if (!host) {
   facts.load = lastJson(await checked(`${profile}-load`, ['--input-type=module', '--eval', guardedLoad, specifier]));
   if (profile !== 'core') {
     const forbiddenUrls = facts.load.loadedFiles.filter(url =>
-      /\/@aotui\/core\/dist\/(?:host|persistence)\b|\/@aotui\/core\/dist\/(?:invocation\/(?:app-interaction|snapshot-sampling)|snapshot\/store)|\/node_modules\/acorn\//.test(url) ||
+      /\/@aotui\/core\/dist\/host\b|\/@aotui\/core\/dist\/(?:invocation\/(?:app-interaction|snapshot-sampling)|snapshot\/store)|\/node_modules\/acorn\//.test(url) ||
       /\/node_modules\/(?:preact|linkedom|zod)\//.test(url));
     assert.deepEqual(forbiddenUrls, [], `Forbidden transitive files loaded for ${profile}: ${JSON.stringify(forbiddenUrls)}`);
   }
@@ -153,7 +152,7 @@ if (!host) {
   } else {
     assert.equal(facts.load.definedViewType, true);
     assert.equal(facts.load.builtApp, true);
-    assert.deepEqual(facts.load.exports, ['AOTUIError', 'createApp', 'defineViewType', 'refParam']);
+    assert.deepEqual(facts.load.exports, ['createApp', 'defineViewType', 'refParam']);
     await fs.copyFile(new URL('../../type-tests/canonical-declarations.ts', import.meta.url), path.join(output, 'canonical-declarations.ts'));
     await compile(`${profile}-canonical-declarations`, {
       lib: ['ES2022', 'DOM'], types: [], declaration: true, emitDeclarationOnly: true, outDir: './canonical-out',
@@ -254,69 +253,63 @@ export async function useTurn(desktop: IDesktop, app: RunningApp) {
 `);
 await compile('host-turn-contract', { lib: ['ES2022'], types: ['node'], noEmit: true }, ['host-turn-contract.ts']);
 
-if (!plain) {
-  // Install a second physical copy of the delivered SDK and Core for the descriptor and diagnostic checks.
-  const sdkCopy = path.join(consumer, 'node_modules/@aotui/sdk-copy');
-  const realSdk = await fs.realpath(sdkRoot);
-  await fs.cp(realSdk, sdkCopy, { recursive: true });
-  const realCore = await fs.realpath(path.join(consumer, 'node_modules/@aotui/core'));
-  await fs.mkdir(path.join(sdkCopy, 'node_modules/@aotui'), { recursive: true });
-  await fs.cp(realCore, path.join(sdkCopy, 'node_modules/@aotui/core'), { recursive: true });
-  await stageFixtures(sdkFixtures, ['file-app.ts', 'file-tools.ts', 'ref-app.ts', 'source-host.mjs', 'assembly-consumer.mjs',
-    'sdk-copies.ts', 'ref-prompt-app.ts', 'ref-prompt-consumer.mjs', 'scripted-provider-turn.mjs']);
-  await stageFixtures(runtimeFixtures, ['managed-host.ts', 'managed-host-app.mjs']);
-  await stageReadmeExample(runtimeRoot, 'js', 'readme-host.mjs');
-  await compile('full', { lib: ['ES2022'], types: ['node'], outDir: './full-out' },
-    ['file-app.ts', 'ref-app.ts', 'ref-prompt-app.ts', 'sdk-copies.ts', 'managed-host.ts']);
-  const readmeSource = await stageReadmeExample(sdkRoot, 'ts', 'app.ts');
-  await compile('readme-notes', { lib: ['ES2022', 'DOM'], types: [], rootDir: './readme-src', outDir: './readme-notes/dist' }, [readmeSource]);
-  const readmeApp = path.join(output, 'readme-notes');
-  await fs.writeFile(path.join(readmeApp, 'package.json'), JSON.stringify({ name: 'aotui-readme-notes',
-    version: '0.1.0', type: 'module', main: './dist/app.js', aotui: { app_name: 'notes' } }));
-  await checked('readme-manifest', [readmeApp], path.join(consumer, 'node_modules/.bin/generate-aoapp'));
-  const readme = await checked('readme-execution', [path.join(output, 'readme-host.mjs'), readmeApp]);
-  const note = lastJson(readme);
-  assert.deepEqual([note.before, note.after], ['Draft', 'Reviewed']);
-  assert.equal(note.receipt.invocationId, 'edit-1');
-  assert.equal(note.receipt.status, 'completed');
-  assert.equal(note.receipt.result.success, true);
-  assert.equal(note.resourcesReleased, true);
-  facts.readmeNote = note;
-}
+// Install a second physical copy of the delivered SDK and Core for the descriptor and diagnostic checks.
+const sdkCopy = path.join(consumer, 'node_modules/@aotui/sdk-copy');
+const realSdk = await fs.realpath(sdkRoot);
+await fs.cp(realSdk, sdkCopy, { recursive: true });
+const realCore = await fs.realpath(path.join(consumer, 'node_modules/@aotui/core'));
+await fs.mkdir(path.join(sdkCopy, 'node_modules/@aotui'), { recursive: true });
+await fs.cp(realCore, path.join(sdkCopy, 'node_modules/@aotui/core'), { recursive: true });
+await stageFixtures(sdkFixtures, ['file-app.ts', 'file-tools.ts', 'ref-app.ts', 'source-host.mjs', 'assembly-consumer.mjs',
+  'sdk-copies.ts', 'ref-prompt-app.ts', 'ref-prompt-consumer.mjs', 'scripted-provider-turn.mjs']);
+await stageFixtures(runtimeFixtures, ['managed-host.ts', 'managed-host-app.mjs']);
+await stageReadmeExample(runtimeRoot, 'js', 'readme-host.mjs');
+await compile('full', { lib: ['ES2022'], types: ['node'], outDir: './full-out' },
+  ['file-app.ts', 'ref-app.ts', 'ref-prompt-app.ts', 'sdk-copies.ts', 'managed-host.ts']);
+const readmeSource = await stageReadmeExample(sdkRoot, 'ts', 'app.ts');
+await compile('readme-notes', { lib: ['ES2022', 'DOM'], types: [], rootDir: './readme-src', outDir: './readme-notes/dist' }, [readmeSource]);
+const readmeApp = path.join(output, 'readme-notes');
+await fs.writeFile(path.join(readmeApp, 'package.json'), JSON.stringify({ name: 'aotui-readme-notes',
+  version: '0.1.0', type: 'module', main: './dist/app.js', aotui: { app_name: 'notes' } }));
+await checked('readme-manifest', [readmeApp], path.join(consumer, 'node_modules/.bin/generate-aoapp'));
+const readme = await checked('readme-execution', [path.join(output, 'readme-host.mjs'), readmeApp]);
+const note = lastJson(readme);
+assert.deepEqual([note.before, note.after], ['Draft', 'Reviewed']);
+assert.equal(note.receipt.invocationId, 'edit-1');
+assert.equal(note.receipt.status, 'completed');
+assert.equal(note.receipt.result.success, true);
+assert.equal(note.resourcesReleased, true);
+facts.readmeNote = note;
 
-facts.workerApps = lastJson(await checked('worker-execution', ['--experimental-import-meta-resolve', path.join(output, 'worker-app-contracts.mjs'), profile]));
-if (!plain) {
-  const app = path.join(output, 'source-host-app');
-  await fs.mkdir(app, { recursive: true });
-  await fs.writeFile(path.join(app, 'index.mjs'), "import { workItemsApp } from '../core-out/work-items-plain.js';\nexport default workItemsApp('work_items');\n");
-  await fs.writeFile(path.join(app, 'aoapp.json'), JSON.stringify({
-    app_name: 'work_items', version: '0.1.0', entry: { main: './index.mjs' },
-  }));
-  const { receipt, workspace } = lastJson(await checked('source-host-execution', [path.join(output, 'source-host.mjs'), app]));
-  assert.equal(receipt.outcomeStatus, 'succeeded');
-  assert.match(workspace, /Inspections: 1\b/);
-  assert.match(workspace, /"selected":null/);
-  assert.doesNotMatch(JSON.stringify(receipt), /Inspections:/);
-  facts.sourceHost = { receipt, workspace, resourcesReleased: true };
+facts.workerApps = lastJson(await checked('worker-execution', ['--experimental-import-meta-resolve', path.join(output, 'worker-app-contracts.mjs')]));
+const app = path.join(output, 'source-host-app');
+await fs.mkdir(app, { recursive: true });
+await fs.writeFile(path.join(app, 'index.mjs'), "import { workItemsApp } from '../core-out/work-items-plain.js';\nexport default workItemsApp('work_items');\n");
+await fs.writeFile(path.join(app, 'aoapp.json'), JSON.stringify({
+  app_name: 'work_items', version: '0.1.0', entry: { main: './index.mjs' },
+}));
+const { receipt, workspace } = lastJson(await checked('source-host-execution', [path.join(output, 'source-host.mjs'), app]));
+assert.equal(receipt.outcomeStatus, 'succeeded');
+assert.match(workspace, /Inspections: 1\b/);
+assert.match(workspace, /"selected":null/);
+assert.doesNotMatch(JSON.stringify(receipt), /Inspections:/);
+facts.sourceHost = { receipt, workspace, resourcesReleased: true };
 
-  const assemblyApp = path.join(output, 'assembly-host-app');
-  await fs.mkdir(assemblyApp, { recursive: true });
-  await fs.writeFile(path.join(assemblyApp, 'index.mjs'), "import { workItemsApp } from '../core-out/work-items-plain.js';\nexport default workItemsApp('work_items');\n");
-  await fs.writeFile(path.join(assemblyApp, 'aoapp.json'), JSON.stringify({
-    app_name: 'work_items', version: '0.1.0', entry: { main: './index.mjs' },
-  }));
-  const assembly = await checked('assembly-provider-execution', [
-    '--experimental-import-meta-resolve', path.join(output, 'assembly-consumer.mjs'), assemblyApp,
-  ]);
-  facts.assembly = lastJson(assembly);
+const assemblyApp = path.join(output, 'assembly-host-app');
+await fs.mkdir(assemblyApp, { recursive: true });
+await fs.writeFile(path.join(assemblyApp, 'index.mjs'), "import { workItemsApp } from '../core-out/work-items-plain.js';\nexport default workItemsApp('work_items');\n");
+await fs.writeFile(path.join(assemblyApp, 'aoapp.json'), JSON.stringify({
+  app_name: 'work_items', version: '0.1.0', entry: { main: './index.mjs' },
+}));
+const assembly = await checked('assembly-provider-execution', [
+  '--experimental-import-meta-resolve', path.join(output, 'assembly-consumer.mjs'), assemblyApp,
+]);
+facts.assembly = lastJson(assembly);
 
-  const refPrompt = await checked('ref-prompt-provider-execution', [
-    path.join(output, 'ref-prompt-consumer.mjs'), '--assert-hints', '--assert-list-words',
-  ]);
-  facts.refPrompt = lastJson(refPrompt);
-
-
-}
+const refPrompt = await checked('ref-prompt-provider-execution', [
+  path.join(output, 'ref-prompt-consumer.mjs'), '--assert-list-words',
+]);
+facts.refPrompt = lastJson(refPrompt);
 
 facts.passed = true;
 await fs.writeFile(evidence, JSON.stringify(facts, null, 2) + '\n');

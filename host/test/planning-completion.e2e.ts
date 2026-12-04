@@ -47,7 +47,7 @@ const first = 'Preparation', second = 'Verification', taskOne = 'Read workspace'
 const late = 'Confirm late requirement';
 const address = (id: string) => '$ref.planning_app.plan_detail.' + id;
 const call = (id: string, name: string, input: object) =>
-    modelCall(id, 'planning_app-' + (name === 'create_plan' ? 'PlanList' : 'PlanDetail') + '-' + name, input);
+    modelCall(id, 'planning_app-' + (name === 'create_plan' ? 'PlanList' : 'PlanDetail') + '-' + name, { args: input });
 const steps = [
     ['create', call('create-plan', 'create_plan', { title: 'Planning completion check', phases: [
         { title: first, tasks: [{ title: taskOne }, { title: taskTwo }] },
@@ -79,9 +79,11 @@ function requestAt(label: string) {
 }
 function page(label: string, id: string) {
     const messages = requestAt(label).messages as { role: string; content?: string }[];
-    const pages = messages.filter(message => message.role === 'user' && message.content?.startsWith(`<view view_id="${id}" `));
+    const pages = messages.flatMap(message => message.role === 'user' && typeof message.content === 'string'
+        ? [...message.content.matchAll(/<view\b[^>]*>[\s\S]*?<\/view>/g)].map(match => match[0]) : [])
+        .filter(block => block.startsWith(`<view view_id="${id}" `));
     assert.equal(pages.length, 1, `${label} should contain one ${id} page`);
-    return pages[0]!.content!;
+    return pages[0]!;
 }
 function receipt(label: string, id: string) {
     const messages = requestAt(label).messages as { role: string; tool_call_id?: string; content?: string }[];
@@ -112,7 +114,7 @@ try {
     assert.deepEqual(provider.requests.map(item => item.label), steps.map(([label]) => label));
 
     assert.match(page('after-task', 'plan_list'), /0\/2/);
-    assert.match(currentPhase('after-task'), /\[Preparation\]\(private current_phase: Phase\)/);
+    assert.match(currentPhase('after-task'), /\[Preparation\]\(current_phase\)/);
     assert.match(currentPhase('after-task'), /\[Check terminal\]\(pending_tasks\[0\]\)/);
     assert.match(currentPhase('after-task'), /\[Read workspace\]\(completed_tasks\[0\]\)/);
     assert.deepEqual(disk['after-task']!.rows.map(row => row.taskStatus), ['completed', 'pending', 'pending', 'pending']);
@@ -121,7 +123,7 @@ try {
     assert.match(requestAt('after-task').tools.find((tool: { function: { name: string } }) =>
         tool.function.name === 'planning_app-PlanDetail-complete_phase')?.function.description, /all its remaining pending Tasks/);
     assert.match(page('after-current', 'plan_list'), /1\/2/);
-    assert.match(currentPhase('after-current'), /\[Verification\]\(private current_phase: Phase\)/);
+    assert.match(currentPhase('after-current'), /\[Verification\]\(current_phase\)/);
     assert.match(currentPhase('after-current'), /\[Review plan\]\(pending_tasks\[0\]\)/);
     assert.match(currentPhase('after-current'), /\[Review status\]\(pending_tasks\[1\]\)/);
     const completed = disk['after-current']!.rows;

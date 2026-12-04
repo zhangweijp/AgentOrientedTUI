@@ -1,7 +1,7 @@
 import type { Issue } from '../errors.js';
 import { isSnapshotDataError, JsonCopyLimitError, SnapshotDataError, createFrameJsonCopiers, createJsonCopier,
     sanitizeDiagnosticText } from '../snapshot/json.js';
-import { captureSnapshotPrepareIssue, LOCAL_JSON_LIMITS, isSnapshotPrepareIssueCode, publicFrameIssue, refKey } from '../snapshot/snapshot-support.js';
+import { LOCAL_JSON_LIMITS, publicFrameIssue, refKey } from '../snapshot/snapshot-support.js';
 import {
     SNAPSHOT_SCHEMA_VERSION,
     type JsonObject, type JsonValue, type MinimalViewType, type PreparedAppSnapshotDraft,
@@ -65,25 +65,19 @@ const asyncFunction = Object.getPrototypeOf(async function () {});
 
 function failureIssue(error: unknown): Issue {
     try {
-        if (isSnapshotDataError(error)) return {
-            code: error instanceof JsonCopyLimitError && error.limit === 'bytes' ? 'SNAPSHOT_CAPACITY' : error.code,
-            path: error.path, message: error.message,
-        };
+        if (isSnapshotDataError(error)) {
+            const reason = Object.getOwnPropertyDescriptor(error, 'reason')?.value;
+            return {
+                code: error instanceof JsonCopyLimitError && error.limit === 'bytes' ? 'SNAPSHOT_CAPACITY' : error.code,
+                path: error.path, message: typeof reason === 'string' ? reason : error.message,
+            };
+        }
         if (error instanceof ViewToolContractError) {
             const { code, message, path } = error;
             return {
                 code: code === 'TOOL_CAPACITY' || code === 'VIEW_CAPACITY' ? 'SNAPSHOT_CAPACITY' : 'SNAPSHOT_INVALID',
                 message, ...(path === undefined ? {} : { path }),
             };
-        }
-        if (error instanceof Error) {
-            const code = Object.getOwnPropertyDescriptor(error, 'code')?.value;
-            const message = Object.getOwnPropertyDescriptor(error, 'message')?.value;
-            if (isSnapshotPrepareIssueCode(code)) {
-                const reason = Object.getOwnPropertyDescriptor(error, 'reason')?.value;
-                const path = Object.getOwnPropertyDescriptor(error, 'path')?.value;
-                return captureSnapshotPrepareIssue({ code, message: typeof reason === 'string' ? reason : message, path });
-            }
         }
     } catch { /* Diagnostic capture cannot replace the App's error. */ }
     return { code: 'SNAPSHOT_INVALID', path: '$.build', message: 'Semantic projection commit failed' };

@@ -121,7 +121,9 @@ it.each([
         const snapshot = first.observation;
         const selection = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, views: [{ viewId: 'work', toolIds: [snapshot.tools[0]!.id] }], refs: [{ viewId: 'work', refId: 'text' }], closeViewIds: [] }] });
         if (selection.status !== 'adopted') throw new Error(selection.issue.message);
-        expect(await turn.invoke({ kind: 'tool', appId: app.appId, toolId: snapshot.tools[0]!.id,
+        const receiver = snapshot.views.find(view => view.toolIds.includes(snapshot.tools[0]!.id));
+        expect(receiver).toBeDefined();
+        expect(await turn.invoke({ kind: 'tool', appId: app.appId, toolId: snapshot.tools[0]!.id, viewId: receiver!.id,
             invocationId: 'fault', args: {} })).toMatchObject({ status: 'completed', result: { success: true } });
         const source = new SemanticAOTUIDrivenSource(desktop, { includeInstruction: false });
         try {
@@ -165,19 +167,19 @@ it('isolates a provider alias diagnostic while preserving independent real App s
             expect(first.tools['healthy_app-Workspace-run']).toBeDefined();
             const text = first.messages.map(message => String(message.content)).join('\n');
             for (const body of ['BAD_APP_BODY', 'FIRST_BODY', 'SECOND_BODY', 'HEALTHY_APP_BODY']) expect(text).toContain(body);
-            expect(text).toContain('<view view_id="workspace" view_type="Workspace" app_id="healthy_app" app_name="healthy_app" tools="run">');
+            expect(text).toContain('<view view_id="workspace" view_type="Workspace" view_name="Workspace" app_id="healthy_app" app_name="healthy_app" tools="run">');
             expect(text).toContain('\n&lt;view id="literal"&gt;HEALTHY_APP_BODY&lt;/view&gt;\n</view>');
             expect(text).toContain('AOTUI_TOOL_NAME_INVALID');
-            expect(await first.executeTool!('shared_app-Workspace-run', { value: 'one' }, 'shared-first'))
+            expect(await first.executeTool!('shared_app-Workspace-run', { args: { value: 'one' } }, 'shared-first'))
                 .toMatchObject({ outcomeStatus: 'succeeded', result: { appId: 'shared_app', value: 'one' } });
-            expect(await first.executeTool!('shared_app_1-Workspace-run', { value: 'two' }, 'shared-second'))
+            expect(await first.executeTool!('shared_app_1-Workspace-run', { args: { value: 'two' } }, 'shared-second'))
                 .toMatchObject({ outcomeStatus: 'succeeded', result: { appId: 'shared_app_1', value: 'two' } });
-            expect(await first.executeTool!('healthy_app-Workspace-run', { value: 'usable' }, 'healthy'))
+            expect(await first.executeTool!('healthy_app-Workspace-run', { args: { value: 'usable' } }, 'healthy'))
                 .toMatchObject({ outcomeStatus: 'succeeded', result: { appId: 'healthy_app', value: 'usable' } });
             expect([one.calls, two.calls, healthy.calls, bad.calls]).toEqual([['one'], ['two'], ['usable'], []]);
             expect(observed).toHaveLength(4);
             await first.release!();
-            expect(await first.executeTool!('healthy_app-Workspace-run', { value: 'lost' }, 'after-release'))
+            expect(await first.executeTool!('healthy_app-Workspace-run', { args: { value: 'lost' } }, 'after-release'))
                 .toMatchObject({ outcomeStatus: 'rejected', error: { code: 'SEMANTIC_CONTEXT_RELEASED' } });
             expect(healthy.calls).toEqual(['usable']);
 
@@ -189,7 +191,7 @@ it('isolates a provider alias diagnostic while preserving independent real App s
             const after = recovered.messages.map(message => String(message.content)).join('\n');
             expect(after).toContain('REPAIRED_APP_BODY');
             expect(after).not.toContain('AOTUI_TOOL_NAME_INVALID');
-            expect(await recovered.executeTool!('bad_app-Workspace-run', { value: 'recovered' }, 'recovered'))
+            expect(await recovered.executeTool!('bad_app-Workspace-run', { args: { value: 'recovered' } }, 'recovered'))
                 .toMatchObject({ outcomeStatus: 'succeeded', result: { appId: 'bad_app', value: 'recovered' } });
             expect(bad.calls).toEqual(['recovered']);
             await recovered.release!();
@@ -236,8 +238,7 @@ it('sends frozen page A when it changes during B sampling and rejects only revok
                 else a.change({ body: 'new A body' });
             };
             if (change !== 'release') {
-                provider.replyNext({ label: change, calls: [{ id: 'same-round-a', type: 'function',
-                    function: { name: 'first_app-Workspace-run', arguments: '{"value":"first"}' } }] });
+                provider.replyNext({ label: change, calls: [modelCall('same-round-a', 'first_app-Workspace-run', { args: { value: 'first' } })] });
             }
             await driver.trigger();
             await watchUntil(() => driver.getState() === 'idle');
@@ -247,7 +248,7 @@ it('sends frozen page A when it changes during B sampling and rejects only revok
             if (change === 'release') {
                 expect(provider.requests).toHaveLength(0);
                 expect(errors).toMatchObject([{ code: 'TURN_NOT_ACTIVE' }]);
-                expect(await prior.executeTool!('second_app-Workspace-run', { value: 'prior' }, 'retained-b'))
+                expect(await prior.executeTool!('second_app-Workspace-run', { args: { value: 'prior' } }, 'retained-b'))
                     .toMatchObject({ outcomeStatus: 'succeeded' });
                 expect(b.calls).toEqual(['prior']);
             } else {
@@ -269,7 +270,7 @@ it('sends frozen page A when it changes during B sampling and rejects only revok
                 }
             }
             await prior.release!();
-            expect(await prior.executeTool!('second_app-Workspace-run', { value: 'after release' }, 'released-b'))
+            expect(await prior.executeTool!('second_app-Workspace-run', { args: { value: 'after release' } }, 'released-b'))
                 .toMatchObject({ outcomeStatus: 'rejected', error: { code: 'SEMANTIC_CONTEXT_RELEASED' } });
             facts.push({ change, requests: provider.requests, results, errors: errors.map(error => [error.code, error.cause?.code]),
                 firstCalls: a.calls, secondCalls: b.calls });
@@ -313,7 +314,7 @@ it('executes and replays two legitimate Provider calls that reuse a request-loca
         const rawId = 'request-local-1';
         for (const value of ['first', 'second']) {
             append({ role: 'user', content: value });
-            provider.replyNext({ label: value, calls: [modelCall(rawId, 'test_app-Workspace-run', { value })] });
+            provider.replyNext({ label: value, calls: [modelCall(rawId, 'test_app-Workspace-run', { args: { value } })] });
             await driver.trigger();
             await watchUntil(() => driver.getState() === 'idle' &&
                 (errors.length || provider.failures.length || provider.requests.some(request => request.label === value)));
@@ -389,8 +390,9 @@ it('uses the configured Host directory limit and adopts more than 128 actual sou
                 await driver.trigger();
                 await watchUntil(() => driver.getState() === 'idle');
                 const requests = provider.requests.slice(sent);
-                const pages = requests.flatMap(request => request.body.messages.filter(({ role, content }: { role: string; content: unknown }) =>
-                    role === 'user' && typeof content === 'string' && content.startsWith('<view ')));
+                const pages = requests.flatMap(request => request.body.messages.flatMap(({ role, content }: { role: string; content: unknown }) =>
+                    role === 'user' && typeof content === 'string'
+                        ? [...content.matchAll(/<view\b[^>]*>[\s\S]*?<\/view>/g)].map(match => match[0]) : []));
                 facts.push({ directorySize, maxApps, issuedClients: issueClient.mock.calls.length, observed: observed.length,
                     bound: adopted, requests: requests.length, pages: pages.length, errors: errors.map(error => error.message) });
                 if (directorySize > maxApps) {

@@ -50,7 +50,7 @@
 - Tool 定义按 **App + ViewType** 共享；每个 View 实例拥有自己的 `context`、状态和局部行为。同类型的多个页面共享一组 Tool Schema，不共享同一个执行上下文。
 - 名称、说明、业务参数 Schema 和实现声明在一处，供类型推导、注册、校验与工具目录复用。当前作者入口为 `defineViewType`，页面提供实例 `context`。模型 Tool 固定采用 `appId-viewType-toolName`，名称及标准 Schema 不随挂载数量或 Ref 值变化。
 - Native Tool 与 `run_code` 各自呈现同一份业务契约。同一原 Turn 内，同一页的同一业务工具在两个入口同允同拒。Runtime 统一校验本轮目标页、Ref 来源、授权和最终业务参数。入口格式的变化由对应适配器承接。
-- 多实例工具由框架向模型 Schema 加入必填的 `view_id`，单实例工具只接收业务参数。Runtime 校验本轮选中的页面，handler 接收业务参数与该页面的上下文。
+- 标准业务工具将参数置于 `args`。多实例工具另提供必填的 `view_id`，单实例工具由采用的选择确定唯一接收页。Runtime 校验本轮选中的页面，handler 接收完整业务参数与该页面的上下文。
 - 当次 Commit 冻结页面的 Tool 启用结果。没有合格正文页时，对应工具离开新模型请求。旧 Turn 内的新调用仍以原资格为依据，并检查原接收页是否处于同一次打开。
 - 工具完整说明和参数 Schema 只进入当轮模型请求的 Tools。Root 可以按 ViewType 简列工具名和必要流程，数据页不重复整份工具定义。
 - 不恢复 `Mutating`、`isMutating`、`effects`、`failureEffects` 或同义框架分类。App 自有业务结果和实际失败事实仍须准确表达。
@@ -96,7 +96,7 @@
 | SDK | 作者声明、View 实例、Ref、Tool、投影准备与应用清理登记 | 服务 App 作者，不要求其理解内部 Worker 协议 |
 | Runtime Core | 提交、采样、Turn 采用、来源与实例绑定、调用受理及持有释放 | 语义与渲染、Node 和特定 Agent Driver 解耦 |
 | Runtime 托管层与 SPI | App 实例装配、Worker 通信、执行端口、资源生命周期 | Core 定义共有语义，SPI 组合环境合同，不反向制造依赖 |
-| 呈现适配器与 Source | 将已提交状态转成 View Messages 和实际工具表，衔接观察采用 | 保持同源，不因格式化重建另一份当前状态或授权体系 |
+| 呈现适配器与 Source | 将已提交状态转成单条 Projection（及已采用的静态页）和实际工具表，衔接观察采用 | 保持同源，不因格式化重建另一份当前状态或授权体系 |
 | Host | Desktop、会话、来源启用、执行策略、模型请求与总上下文预算 | 资源策略归宿主；不以单 App 检查代替整个请求的预算 |
 | App 与业务适配器 | 业务状态、对象归属、权限、外部写入、冲突与业务恢复 | 框架不推断业务依赖，不自动补偿或轮询业务数据 |
 
@@ -116,14 +116,14 @@
 
 ### Runtime：身份、执行与资源生命周期
 
-- Runtime 登记来源、打开实例并按真实所有者派生 `registered`、`starting`、`running`、`closing`。`installationId` 选择登记，`appId` 路由运行中的 App，`instanceId` 标识一次实际执行。Host 按不透明值比较和传递 `instanceId`、`viewInstanceId` 和 stdio 的 `turnId`。
+- Runtime 登记来源、打开实例并按真实所有者派生 `registered`、`starting`、`running`、`closing`。`installationId` 选择目录项，`registrationId` 标识该次登记，`appId` 路由运行中的 App，`instanceId` 标识一次实际执行。标准管理路径从首次采样保留登记身份，旧目录和旧 Turn 不能打开同名替换项。
 - Host 启动 App 时取得与实际实例绑定的 `RunningApp`。可以在桌面创建时设置默认策略，在打开 App 时为该实例指定策略。TypeScript Host 与本地 stdio 入口共用同一套页面、目录、工具呈现和选页规则。模型给出的顶层 `view_id` 由适配器拆出，业务参数交给 Runtime 校验。
 - 删除多余公开标识或作者包装，不等于删除内部执行绑定、发布者所有权、参数校验、授权后复查及跨 Worker 来源校验。
 - 真实序列化和初始化边界保留协议识别；公共名称按当前职责表达，不携带无意义的历史代号，也不新增全局版本协商或兼容回退体系。
 - 按 App 隔离声明、命名和投影错误，保留健康 App 的工作能力；错误不能被静默丢弃或伪装成成功快照。
 - 关闭时停止接纳新工作，给已派发操作和 App 清理有限宽限期。到期后 Runtime 主动请求后端终止，未确认的派发结果记为 `unknown`。调用方的等待超时只结束本次等待。App 报告清理结果，资源所有者根据实际退出确认释放，Desktop 和 Runtime 汇总子级与各自承担的失败。
 - 运行实例、Desktop、Runtime 通过各自的 `beginClose()` 关闭。已结算的关闭若仍持有资源，可从原所有者或仍在关闭的上级重试释放，保留首次错误。冷重启由 Host 关闭后再打开，永久删除业务数据由 App 或 Host 单独处理。
-- 默认 Node Worker 提供可信 App 的线程和生命周期边界，OS 权限隔离由有相应能力的执行后端承担。Node App 的 `connect(send)` 与命令 App 共用 `aotui-app` major 6 纯数据协议，Host 桥接使用 `aotui-stdio` major 7。App 提交当前 Frame，Runtime 按需拉取并持有原观察与私有 Context。目录和通知关联原实例。通道结束、实际退出与资源释放各有独立确认条件。 [Runtime README](runtime/README.md)
+- 默认 Node Worker 提供可信 App 的线程和生命周期边界，OS 权限隔离由有相应能力的执行后端承担。Node App 的 `connect(send)` 与命令 App 共用 `aotui-app` major 7 纯数据协议。Host stdio major 8 提供纯语义与官方呈现两种装配，每条连接拥有专用 Runtime 的关闭责任。App 提交当前 Frame，Runtime 按需拉取并持有原观察与私有 Context。通道结束、实际退出与资源释放各有独立确认条件。 [Runtime README](runtime/README.md)
 - `worker.maxWorkers` 限制实际占用的执行槽位，默认 `Number.POSITIVE_INFINITY`。执行槽位和模型请求预算各由自己的资源边界约束。
 - Worker 限额的完整策略留待讨论。保留真实计数、退出与清理，不新增配额平台、自动回收、队列或后台重试机制；暂停或切换话题不自动等于销毁 App。
 
@@ -136,11 +136,13 @@
 ### Host：投影集成与上下文预算
 
 - Host 将选中的页面、历史、指令、其他来源、Tools 和预留输出计入实际模型请求预算。预算检查先于采用最终选取。模型 token 按实际请求计量。JSON 捕获、传输和快照持有各自检查实际资源接纳。
+- 标准 Driver 与 AOTUI Adapter 将发往模型的消息收敛为三分区：**Static**（系统提示、AOTUI 指令、首次正文采用后冻结的静态页与已沉淀历史，正常请求中只追加，普通关闭/刷新不删改，仅在 Compaction、显式撤权、系统提示更新或会话重建等边界重建）、**AOTUI Projection**（至多一条 `user` 消息，按固定元数据在前、普通 View 按实际呈现内容最近变化时间升序排列，含 Desktop、Console 绑定、诊断与 Attention）、**Active Tail**（最近一次尚待模型接续的完整交互单元：最新用户消息，或同一次模型推理产生的整轮 Tool Calls 及其全部 Tool Results；已完成的普通 assistant 回复连同关联工具组归入 Static，使后台 Attention 续跑以 Projection 结束）。`managementOnly` 预算恢复请求保留最近一次正常采用的 `stableOrder`、`staticMessages`、`presentations` 与呈现时间，不覆盖正常顺序。Core、SDK 与 Runtime 的低级语义合同不绑定此布局。
 - 页面更新通知供已打开的预览按需刷新。App 在后台任务结束等值得关注的时刻，用零参数 `requestAttention()` 提醒 Host。Host 核对发出提醒的实例和会话启用范围，再决定是否发起模型请求。刷新预览与正式观察独立安排，模型从下一轮正式采用的完整页面读取业务结果。
 - Node Worker 与外部 App 共用完整投影的数据合同。Core 校验 JSON 及其业务语义，实际 JSON 捕获、传输、Ref 参数展开及 Runtime 持有资源在各自的分配入口保护。App 根据 `PublishResult` 处理本地失败，Host 按真实观察结果处理后续接纳失败。
 - 不用自动隐藏已打开页面来绕过容量约束。分页、正文范围和导航由 App 设计；复杂全局配额、自动摘要和回收策略不因现有限额而获准。
 - 系统提示、Ref 地址说明、App 流程说明和真实 Tools 必须一致。应用过滤也应作用于诊断，不能借日志暴露被禁用的应用信息。
 - 按实际资源所有权判断能力和释放状态。页面从预览中消失不证明底层进程或在途调用已经释放。
+- 可信 Host 可在指定常驻 Desktop 安装和登记应用。确认原执行资源归还后注销精确登记，再移除对应配置项。保留用户本地源码和业务数据，已发布的共享安装文件须有跨进程独占证据才可清理。
 
 ## 开发、清理与验证
 

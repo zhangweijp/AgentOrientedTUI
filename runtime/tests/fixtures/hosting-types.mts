@@ -1,7 +1,8 @@
 import { createRuntime, type AppExecutionBackend, type IDesktop, type Invocation, type RunningApp,
     type RuntimeConfigInput, type Turn } from '@aotui/runtime';
 import type { Receipt, ReceiptAccess } from '@aotui/core';
-import { adoptPresentation, projectDesktop, type BoundPresentation, type StandardInvocationResult } from '@aotui/runtime/adapters';
+import { adoptPresentation, projectDesktop, runStandardStdio, type BoundPresentation, type StandardInvocationResult } from '@aotui/runtime/adapters';
+import { runStdio, type StdioOptions } from '@aotui/runtime/stdio';
 
 export const supportedConfig: RuntimeConfigInput = { worker: { timeoutMs: 60_000, maxWorkers: 12 } };
 // @ts-expect-error Runtime accepts only its declared configuration domains.
@@ -16,8 +17,8 @@ export function register(desktop: IDesktop, modulePath: string): void {
     desktop.createCandidateScope();
 }
 
-export async function invoke(app: RunningApp, turn: Turn, toolId: string): Promise<ReceiptAccess> {
-    const request: Invocation = { kind: 'tool', appId: app.appId, invocationId: 'edit-1', toolId, args: {} };
+export async function invoke(app: RunningApp, turn: Turn, toolId: string, viewId: string): Promise<ReceiptAccess> {
+    const request: Invocation = { kind: 'tool', appId: app.appId, invocationId: 'edit-1', toolId, viewId, args: {} };
     const outcome = await turn.invoke(request, { timeoutMs: 100 });
     if (outcome.status === 'completed') {
         const receipt: Receipt = outcome;
@@ -46,4 +47,8 @@ export function standard(desktop: IDesktop, turn: Turn<RunningApp>, app: Running
 
 export function native(bound: BoundPresentation): Promise<StandardInvocationResult> {
     return bound.invokeNative('system-close_app', { app_id: 'files' }, 'call_0', { timeoutMs: 3 });
+}
+
+export function stdio(options: StdioOptions, standard: boolean) {
+    return standard ? runStandardStdio(options) : runStdio(options);
 }

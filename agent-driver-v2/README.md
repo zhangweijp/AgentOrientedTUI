@@ -79,7 +79,7 @@ MCP 的 Context 固定原 Tool 执行函数及接收者，执行前复核当前 
 import { AgentDriverV2, type ContextDrivenSource } from '@aotui/agent-driver-v2';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 
-// desktop、kernel 由宿主创建；会话消息与通知也由宿主管理。
+// 宿主提供已创建的 Desktop，并管理会话消息与通知。
 const conversation: ContextDrivenSource = {
   name: 'conversation',
   async getContext() {
@@ -90,23 +90,31 @@ const conversation: ContextDrivenSource = {
   },
   onUpdate() { return () => {}; },
 };
+const aotui = new SemanticAOTUIDrivenSource(desktop);
 const driver = new AgentDriverV2({
-  sources: [new SemanticAOTUIDrivenSource(desktop, kernel), conversation],
+  sources: [aotui, conversation],
   llm: { provider: { id: 'openai' }, model: 'gpt-4' },
   onAssistantMessage: message => console.log(message),
   onToolResult: message => console.log(message),
 });
 await driver.trigger();
-// 宿主结束会话时先等工具结果保存，再释放订阅。
+// 宿主结束会话时先等工具结果保存，再释放订阅和 Source。
 await driver.closeToolTurn();
 driver.dispose();
+await aotui.dispose();
 ```
 
 `closeToolTurn()` 停止调度，并等待 `onToolResult` 保存已公布的整组调用结果。已返回的结果按原样交付，未派发的调用报告未执行。仍等待外部执行器时报告未知结果。若来源能在取消后及时交回原结果或收据，可在本轮 Context 的 `toolsSettlingOnAbort` 声明对应工具。异步保存应从 `onToolResult` 返回保存 Promise。
 
-### 消息格式
+### 消息格式与三分区布局
 
-`MessageWithTimestamp` 在 AI SDK 的 `ModelMessage` 上增加毫秒 `timestamp` 和可选 `region`。工具调用参数放在 `input`，工具消息使用 `ToolResultPart.output`，例如 `{ type: 'json', value: { saved: true } }`。普通 assistant 字符串按原文发送。
+`MessageWithTimestamp` 在 AI SDK 的 `ModelMessage` 上增加毫秒 `timestamp` 和可选 `region`（`'static' | 'session' | 'projection'`，缺省为 `'session'`；旧 `'dynamic'` 与 `'request'` 标签已移除，传入未知标签或非 `user` / 非字符串 `projection` 会明确报错）。工具调用参数放在 `input`，工具消息使用 `ToolResultPart.output`，例如 `{ type: 'json', value: { saved: true } }`。普通 assistant 字符串按原文发送。
+
+Driver 最终将模型输入组织为三个固定区域（不向模型发送 `timestamp` 与 `region`）：
+
+1. **Static**：`system` 静态提示在最前，其后按稳定顺序混合追加非 `system` 静态消息与已沉淀的历史会话。正常连续请求中既有 Static 作为完整前缀保持不变；`managementOnly` 预算恢复请求不会覆盖正常的 `stableOrder`。
+2. **Projection**：将所有非空文本 `projection` 片段（Driver 自身的可选工具不兼容提示在前，后接各 Source 捕获顺序）归并成至多一条 `user` 消息；无内容时省略，不虚构 AOTUI 标签。
+3. **Active Tail**：保留最近一次尚待模型接续的完整交互单元——最新 `user` 消息，或同一次模型输出产生的全部 Tool Calls 及其对应的全部 Tool Results（无论跨多少 App、拆成多少条 Tool Message 或结果顺序如何，均整批留在 Active Tail，并在下一轮整批沉淀进 Static）。已完成的普通 `assistant` 回复（无待决客户端工具调用）连同其关联工具组归入 Static，使无新用户输入的环境/Attention 续跑以 Projection 结束。
 
 ### LLM 配置
 

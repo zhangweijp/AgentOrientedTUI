@@ -5,8 +5,7 @@ import { createRuntime } from '@aotui/runtime';
 import { coreFixtureFacts } from './core-out/public-core.js';
 import { selectedViewId, otherViewId } from './core-out/work-items.js';
 
-const profile = process.argv[2];
-const facts = { profile, core: coreFixtureFacts, calls: [], reports: [] };
+const facts = { core: coreFixtureFacts, calls: [], reports: [] };
 
 async function openModule(desktop, installationId, name, entry, config) {
     desktop.registerApp({ installationId, name, modulePath: fileURLToPath(entry), ...(config ? { config } : {}) });
@@ -96,8 +95,7 @@ try {
  facts.reports.push(report); assert.equal(report.ok, true); assert.equal(report.resourcesReleased, true);
 }
 
-if (profile === 'full') {
-  const sdk = await import('@aotui/sdk');
+const sdk = await import('@aotui/sdk');
   const copy = await import('@aotui/sdk-copy');
   assert.notEqual(await fs.realpath(fileURLToPath(import.meta.resolve('@aotui/sdk'))),
     await fs.realpath(fileURLToPath(import.meta.resolve('@aotui/sdk-copy'))));
@@ -159,7 +157,7 @@ if (profile === 'full') {
      const [tool] = current.tools;
      assert.equal(tool.name, 'choose');
      assert.deepEqual(tool.inputSchema.required, ['value']);
-     const request = { kind: 'tool', appId, toolId: tool.id,
+     const request = { kind: 'tool', appId, toolId: tool.id, viewId: 'detail',
        invocationId: 'select-' + mode, args: { value: appId + '.detail.value' }, refSlots: [{ param: 'value' }] };
      const result = await turn.invoke(request);
      assert.equal(result.status, 'completed', JSON.stringify(result));
@@ -201,8 +199,8 @@ if (profile === 'full') {
    const url = new URL('./full-out/file-app.js', import.meta.url);
    for (const id of ['file_demo', 'file_demo_1']) await openModule(desktop, id, 'file_demo', url);
    source = new SemanticAOTUIDrivenSource(desktop, { includeInstruction: false });
-   const messages = c => c.messages.map(m => String(m.content));
-   const views = (c, app, id) => messages(c).filter(m => m.startsWith('<view ') && m.includes('app_id="'+app+'"') && (!id || m.includes('view_id="'+id+'"')));
+   const messages = c => c.messages.flatMap(m => typeof m.content === 'string' ? [...m.content.matchAll(/<view\b[^>]*>[\s\S]*?<\/view>/g)].map(match => match[0]) : []);
+   const views = (c, app, id) => messages(c).filter(m => m.includes('app_id="'+app+'"') && (!id || m.includes('view_id="'+id+'"')));
    const name = (c, app, tool) => { const n = app+'-'+(tool === 'edit_file' ? 'FileDetail' : 'Workspace')+'-'+tool; assert.ok(c.tools[n], 'Tool available: '+n); return n; };
    async function capture(ready) {
     const end = Date.now()+15000;
@@ -214,8 +212,8 @@ if (profile === 'full') {
      await new Promise(r=>setTimeout(r,20));
     }
    }
-   async function call(c, app, tool, args) {
-    const result = await c.executeTool(name(c,app,tool), { view_id: 'workspace_2', ...args }, 'files-'+facts.calls.length);
+   async function call(c, app, tool, args, viewId = 'workspace_2') {
+    const result = await c.executeTool(name(c,app,tool), { view_id: viewId, args }, 'files-'+facts.calls.length);
     facts.calls.push({ app, tool, result }); return result;
    }
    let current = await capture(c => ['file_demo','file_demo_1'].every(app=>c.tools[app+'-Workspace-open_file']));
@@ -228,22 +226,22 @@ if (profile === 'full') {
    current = await capture(c=>views(c,'file_demo').length===4 && c.tools['file_demo-FileDetail-edit_file'] && c.tools['file_demo_1-FileDetail-edit_file']);
    const observed = current;
    assert.equal(Object.keys(current.tools).filter(n=>n==='file_demo-FileDetail-edit_file').length,1);
-   const edit = await call(current,'file_demo','edit_file',{view_id:'file_3',content:'UPDATED_A'});
+   const edit = await call(current,'file_demo','edit_file',{content:'UPDATED_A'},'file_3');
    assert.equal(edit.outcomeStatus,'succeeded'); assert.ok(!JSON.stringify(edit).includes('UPDATED_A'));
    assert.equal((await call(current,'file_demo','close_file',{filePath:'b.txt'})).outcomeStatus,'succeeded');
-   const denied = await call(current,'file_demo','edit_file',{view_id:'file_4',content:'MUST_NOT_APPEAR'});
+   const denied = await call(current,'file_demo','edit_file',{content:'MUST_NOT_APPEAR'},'file_4');
    assert.equal(denied.outcomeStatus,'rejected');assert.equal(denied.error.code,'VIEW_INSTANCE_REVOKED');
    current = await capture(c=>views(c,'file_demo','file_3')[0]?.includes('UPDATED_A') && views(c,'file_demo','file_4').length===0);
    assert.ok(views(current,'file_demo_1','file_3')[0].includes('Initial A'));
    assert.ok(!views(current,'file_demo_1','file_3')[0].includes('UPDATED_A'));
    assert.equal(views(current,'file_demo','root_1')[0],catalog);
    assert.equal((await call(current,'file_demo','close_file',{filePath:'a.txt'})).outcomeStatus,'succeeded');
-   const stale = await call(observed,'file_demo','edit_file',{view_id:'file_3',content:'STALE'});assert.equal(stale.outcomeStatus,'rejected');
+   const stale = await call(observed,'file_demo','edit_file',{content:'STALE'},'file_3');assert.equal(stale.outcomeStatus,'rejected');
    current = await capture(c=>!c.tools['file_demo-FileDetail-edit_file'] && views(c,'file_demo').length===2);
    assert.ok(current.tools['file_demo_1-FileDetail-edit_file'],'Other App still active');
    assert.equal((await call(current,'file_demo','open_file',{filePath:'a.txt'})).outcomeStatus,'succeeded');
    current = await capture(c=>!!c.tools['file_demo-FileDetail-edit_file']);
-   assert.equal((await call(observed,'file_demo','edit_file',{view_id:'file_3',content:'STALE_AGAIN'})).outcomeStatus,'rejected');
+   assert.equal((await call(observed,'file_demo','edit_file',{content:'STALE_AGAIN'},'file_3')).outcomeStatus,'rejected');
    assert.equal(views(current,'file_demo','root_1')[0],catalog);
    facts.fileExample = true;
   } finally {
@@ -271,7 +269,7 @@ if (profile === 'full') {
    }
    let context = await observe(c => c.tools['notes_example-Workspace-open_notes']);
    assert.ok(!context.tools['notes_example-NoteDetail-inspect_note']);
-   assert.equal((await context.executeTool('notes_example-Workspace-open_notes', { view_id: 'workspace_2' }, 'notes-open')).outcomeStatus, 'succeeded');
+   assert.equal((await context.executeTool('notes_example-Workspace-open_notes', { view_id: 'workspace_2', args: {} }, 'notes-open')).outcomeStatus, 'succeeded');
    context = await observe(c => c.tools['notes_example-NoteDetail-inspect_note'] && c.tools['notes_example-NoteDetail-inspect_notes']);
    for (const ref of ['(current)', '(notes)', '(notes[0])']) assert.ok(text(context).includes(ref), ref);
    assert.doesNotMatch(text(context), /Available references|private current: Note|element type Note/);
@@ -282,13 +280,14 @@ if (profile === 'full') {
     ['inspect_selection', { selected: ['$ref.notes_example.detail_3.notes[1]', '$ref.notes_example.detail_3.notes[0]', '$ref.notes_example.detail_3.notes[1]'], primary: '$ref.notes_example.detail_3.current', whole: '$ref.notes_example.detail_3.notes' }, 'Second note: Another note'],
     ['inspect_selection', { selected: [] }, 'No notes selected.'],
    ]) {
-    const result = await context.executeTool('notes_example-NoteDetail-' + tool, { view_id: 'detail_3', ...args }, 'ref-' + facts.calls.length);
+    const result = await context.executeTool('notes_example-NoteDetail-' + tool, { view_id: 'detail_3', args }, 'ref-' + facts.calls.length);
     facts.calls.push({ app: 'notes', tool, args, result });
     assert.equal(result.outcomeStatus, 'succeeded');
     assert.ok(!JSON.stringify(result).includes('First line'), 'Business content stays in the View');
-    context = await observe(c => c.messages.some(m => String(m.content).startsWith('<view view_id="detail_3"') && String(m.content).split('## Inspection')[1]?.includes(expected)));
+    const detailView = c => c.messages.flatMap(m => typeof m.content === 'string' ? [...m.content.matchAll(/<view\b[^>]*>[\s\S]*?<\/view>/g)].map(match => match[0]) : []).find(block => block.startsWith('<view view_id="detail_3"'));
+    context = await observe(c => Boolean(detailView(c)?.split('## Inspection')[1]?.includes(expected)));
     if (tool === 'inspect_selection' && args.selected.length) {
-     const projection = context.messages.map(m => String(m.content)).find(m => m.startsWith('<view view_id="detail_3"'))?.split('## Inspection')[1];
+     const projection = detailView(context)?.split('## Inspection')[1];
      assert.match(projection, /Second note: Another note[\s\S]*First note: First line[\s\S]*Second note: Another note[\s\S]*First note: First line[\s\S]*First note: First line[\s\S]*Second note: Another note/);
     }
    }
@@ -298,14 +297,14 @@ if (profile === 'full') {
     ['inspect_selection', { selected: [], primary: null }],
     ['inspect_selection', { selected: ['$ref.notes_example.detail_3.missing'] }],
    ]) {
-    const result = await context.executeTool('notes_example-NoteDetail-' + tool, { view_id: 'detail_3', ...args }, 'invalid-' + facts.calls.length);
+    const result = await context.executeTool('notes_example-NoteDetail-' + tool, { view_id: 'detail_3', args }, 'invalid-' + facts.calls.length);
     assert.equal(result.outcomeStatus, 'rejected');
     facts.calls.push({ app: 'notes', tool, args, result });
    }
    const old = context;
-   assert.equal((await context.executeTool('notes_example-Workspace-close_notes', { view_id: 'workspace_2' }, 'notes-close')).outcomeStatus, 'succeeded');
+   assert.equal((await context.executeTool('notes_example-Workspace-close_notes', { view_id: 'workspace_2', args: {} }, 'notes-close')).outcomeStatus, 'succeeded');
    context = await observe(c => !c.tools['notes_example-NoteDetail-inspect_note']);
-   assert.equal((await old.executeTool('notes_example-NoteDetail-inspect_note', { view_id: 'detail_3', note: '$ref.notes_example.detail_3.current' }, 'closed-note')).outcomeStatus, 'rejected');
+   assert.equal((await old.executeTool('notes_example-NoteDetail-inspect_note', { view_id: 'detail_3', args: { note: '$ref.notes_example.detail_3.current' } }, 'closed-note')).outcomeStatus, 'rejected');
    assert.ok(!text(context).includes('(notes[0])'));
    facts.refExample = true;
   } finally {
@@ -328,5 +327,4 @@ if (profile === 'full') {
    assert.equal(result.close.ok,true);assert.equal(result.close.resourcesReleased,true);
    facts.runtimeExample=true;facts.reports.push(result.close);facts.runtimeOutcomes=result.outcomes;
   } finally { await fs.rm(data,{recursive:true,force:true}); }
-}
 console.log(JSON.stringify(facts));

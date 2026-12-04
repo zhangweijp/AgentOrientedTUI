@@ -4,5 +4,5 @@ export { createViewOwnedTools, ViewToolContractError } from './tool/view-owned-t
 export type { AppViewTypeDefinition, ExecutionDiagnostic, ViewOwnedToolsOptions } from './tool/view-owned-tools.js';
 export { captureSnapshotPrepareIssue, publicFrameIssue } from './snapshot/snapshot-support.js';
 export type {
-    SnapshotPrepareIssue, ToolRoute, ViewToolReceiver,
+    PreparedAppSnapshotDraft, SnapshotPrepareIssue, ToolRoute, ViewToolReceiver,
 } from './snapshot/types.js';

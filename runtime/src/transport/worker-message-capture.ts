@@ -115,16 +115,16 @@ export function readExecutionReply(input: unknown, discriminator: Discriminator 
     const reply = captureExecutionReply(input, discriminator);
     if (reply || !invocationObject(input)) return reply;
     try {
-        // A malformed reply can still be correlated to the original pending request.
+        // A malformed or oversized reply can still be correlated to the original pending or business request.
         const field = (key: string): unknown => {
             const descriptor = Object.getOwnPropertyDescriptor(input, key);
             return descriptor?.enumerable && 'value' in descriptor ? descriptor.value : undefined;
         };
-        if (field(discriminator) !== 'reply' || field('status') === 'tool') return;
+        if (field(discriminator) !== 'reply') return;
         const id = field('id'), appId = field('appId'), instanceId = field('instanceId');
-        if (!text(id) || !text(appId) || !text(instanceId)) return;
+        if (!text(id) || id.length > 256 || !text(appId) || appId.length > 128 || !text(instanceId) || instanceId.length > 256) return;
         return { kind: 'waitFailed' as const, id, appId, instanceId };
-    } catch { /* No usable correlation to an original control request. */ }
+    } catch { /* No usable correlation to an original request. */ }
 }
 
 export function captureExecutionUpdate(input: unknown, discriminator: Discriminator = 'kind'): ExecutionUpdate | undefined {

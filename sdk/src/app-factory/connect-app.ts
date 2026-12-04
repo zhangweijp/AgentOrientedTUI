@@ -1,14 +1,13 @@
 import {
-    APP_PROTOCOL, APP_PROTOCOL_MAJOR, checkJsonLimits, copyJson, isInstanceName, isToolName, isViewTypeName, sanitizeDiagnosticText, SnapshotDataError,
+    APP_PROTOCOL, APP_PROTOCOL_MAJOR, checkJsonLimits, copyJson, isInstanceName, isSnapshotDataError, isToolName, isViewTypeName, sanitizeDiagnosticText, SnapshotDataError,
     type AppID, type AppLaunchConfig, type DesktopID, type Issue, type JsonObject, type JsonValue,
-    type PreparedAppSnapshotDraft, type TUIAppFactory, type ViewToolInvocationTerminal,
+    type TUIAppFactory, type ViewToolInvocationTerminal,
 } from '@aotui/core';
 import {
     captureSnapshotPrepareIssue, createViewOwnedTools, publicFrameIssue, SemanticProjectionCoordinator,
-    type ExecutionDiagnostic,
+    type ExecutionDiagnostic, type PreparedAppSnapshotDraft,
 } from '@aotui/core/producer';
 import type { AppAuthorContext } from './createApp.js';
-import { SchemaExportError } from '../tools/schema-export.js';
 import { dataFields, invalid } from './data-fields.js';
 import { ignoreNativePromiseRejection } from './frames.js';
 
@@ -55,12 +54,19 @@ function diagnostic(error: unknown): Issue {
     const fallback = { code: 'E_OPEN_FAILED', message: 'App initialization did not complete with a healthy first Frame.' };
     if (text(error)) return { ...fallback, message: sanitizeDiagnosticText(error, 4096) };
     try {
+        if (isSnapshotDataError(error)) {
+            const { code, message, path } = error;
+            return publicFrameIssue({
+                code: sanitizeDiagnosticText(code, 128) || fallback.code,
+                message: sanitizeDiagnosticText(message, 4096),
+                ...(text(path) ? { path: sanitizeDiagnosticText(path, 2048) } : {}),
+            });
+        }
         if (error && typeof error === 'object') {
             const data = (key: string): unknown => Object.getOwnPropertyDescriptor(error, key)?.value;
-            const code = error instanceof SnapshotDataError || error instanceof SchemaExportError ? error.code : fallback.code;
             const message = data('message'), path = data('path');
             return publicFrameIssue({
-                code: text(code) && code.length <= 128 ? sanitizeDiagnosticText(code) : fallback.code,
+                code: fallback.code,
                 message: typeof message === 'string' ? sanitizeDiagnosticText(message, 4096) : fallback.message,
                 ...(text(path) ? { path: sanitizeDiagnosticText(path, 2048) } : {}),
             });
@@ -267,8 +273,8 @@ function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: 
         const result = { status: 'done', frame: frameOf(publication.draft), ...(first ? { viewTypes: registry.viewTypes() } : {}) };
         try { checkJsonLimits({ type: 'reply', id, ...identity, ...result }, limits); }
         catch (error) {
-            if (!(error instanceof SnapshotDataError)) throw error;
-            return fail(id, { code: 'TRANSPORT_MESSAGE_TOO_LARGE', message: 'The current Frame exceeds the Worker message allocation budget.' });
+            if (!isSnapshotDataError(error)) throw error;
+            return fail(id, { code: 'TRANSPORT_MESSAGE_TOO_LARGE', message: 'The current Frame exceeds the App message allocation budget.' });
         }
         if (first) {
             opened = true;

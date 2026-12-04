@@ -31,12 +31,12 @@ const jsonProfile = (maxDepth: number, maxNodes: number, bytes: number) => Objec
 export const REF_READ_ADDRESS_LIMITS = jsonProfile(24, 10_000, 128 * KiB);
 export const REF_READ_RESULT_LIMITS = jsonProfile(160, 200_000, 4 * 1024 * KiB);
 
-export function isSnapshotPrepareIssueCode(code: unknown): code is SnapshotPrepareIssue['code'] {
+function isSnapshotPrepareIssueCode(code: unknown): code is SnapshotPrepareIssue['code'] {
     return SNAPSHOT_PREPARE_ISSUE_CODES.some(allowed => allowed === code);
 }
 
 export function publicFrameIssue(issue: Issue): Issue {
-    const path = /^(\$\.(?:frame|(?:frame\.)?views\[\d+\])\.context|\$\.viewContexts)(?:\[|$)/.exec(issue.path ?? '')?.[1];
+    const path = /^(\$\.(?:frame|(?:frame\.)?views\[\d+\])\.context|\$\.viewContexts)(?:\.|\[|$)/.exec(issue.path ?? '')?.[1];
     return path === undefined ? issue : {
         code: isSnapshotPrepareIssueCode(issue.code) ? issue.code : 'SNAPSHOT_INVALID',
         path, message: 'View Context could not be captured as bounded JSON data',

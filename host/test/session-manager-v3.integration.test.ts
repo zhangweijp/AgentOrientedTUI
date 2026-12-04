@@ -58,7 +58,7 @@ vi.mock('@aotui/agent-driver-adapter', () => ({ SemanticAOTUIDrivenSource: class
     async getContext(): Promise<DrivenSourceContext> { return {
         messages: [
             { role: 'system', content: 'AOTUI Instruction', timestamp: 1, region: 'static' },
-            { role: 'user', content: 'Desktop State', timestamp: 2, region: 'dynamic' },
+            { role: 'user', content: 'Desktop State', timestamp: 2, region: 'projection' },
         ], tools: {}, release: vi.fn(),
     }; }
     async dispose() {}

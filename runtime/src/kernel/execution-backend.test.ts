@@ -160,7 +160,7 @@ it.each([false, true])('keeps a dispatched operation and capacity occupied until
         const installation = register(desktop);
         const app = await desktop.openApp(installation);
         const { turn, snapshot } = await observe(desktop, app);
-        const request: Invocation = { kind: 'tool', appId: app.appId, invocationId: 'edit-once',
+        const request: Invocation = { kind: 'tool', appId: app.appId, invocationId: 'edit-once', viewId: 'file',
             toolId: snapshot.tools[0]!.id, args: { value: app.appId + '.file.text' }, refSlots: [{ param: 'value' }] };
         const pending = turn.invoke(request, { timeoutMs: 10 });
         const run = runs[0]!;
@@ -284,7 +284,8 @@ it('retries an explicitly failed termination without repeating App cleanup', asy
     const { backend, runs } = controlled({ exitOnTerminate: false });
     const runtime = createRuntime({ executionBackends: { controlled: backend }, worker: { timeoutMs: 1000 } });
     const desktop = await runtime.createDesktop();
-    const app = await desktop.openApp(register(desktop));
+    const installationId = register(desktop);
+    const app = await desktop.openApp(installationId);
     const run = runs[0]!;
     run.terminate.mockRejectedValueOnce(new Error('Could not terminate now'));
     try {
@@ -300,10 +301,13 @@ it('retries an explicitly failed termination without repeating App cleanup', asy
         expect(run.messages.filter(message => message.kind === 'close')).toHaveLength(1);
         expect(run.terminate).toHaveBeenCalledTimes(2);
         expect(retry.inspect().resourcesReleased).toBe(false);
+        expect(() => desktop.unregisterApp(installationId)).toThrow(expect.objectContaining({ code: 'LIFECYCLE_CONFLICT' }));
         run.exit();
+        expect(() => desktop.unregisterApp(installationId)).toThrow(expect.objectContaining({ code: 'LIFECYCLE_CONFLICT' }));
         expect(await retry.completion).toMatchObject({ resourcesReleased: true, ok: false, failures: failed.failures });
         expect(closing.inspect()).toBe(failed);
         expect(desktop.listApps()[0]).toMatchObject({ status: 'registered' });
+        desktop.unregisterApp(installationId);
     } finally {
         run.exit();
         await runtime.beginClose().completion;
@@ -319,7 +323,12 @@ it('opens another instance after failed business cleanup when physical resources
         const first = await desktop.openApp(key);
         expect(await first.beginClose().completion).toMatchObject({ scope: 'app', ok: false, resourcesReleased: true,
             appCleanup: [{ status: 'failed', issue: { code: 'APP_CLEANUP_FAILED' } }] });
-        expect(desktop.listApps()[0]).toMatchObject({ status: 'registered' });
+        const [released] = desktop.listApps();
+        expect(released?.status).toBe('registered');
+        desktop.unregisterApp(key);
+        expect(desktop.listApps()).toEqual([]);
+        register(desktop, key);
+        expect(desktop.listApps()[0]?.registrationId).not.toBe(released?.registrationId);
         const next = await desktop.openApp(key);
         expect(next.instanceId).not.toBe(first.instanceId);
         expect(runs[0]!.messages.filter(message => message.kind === 'close')).toHaveLength(1);
@@ -398,7 +407,7 @@ it('preserves a late confirmed business result when the grace expires before the
     const run = runs[0]!;
     try {
         const { turn, snapshot } = await observe(desktop, app);
-        const request: Invocation = { kind: 'tool', appId: app.appId, invocationId: 'late-result',
+        const request: Invocation = { kind: 'tool', appId: app.appId, invocationId: 'late-result', viewId: 'file',
             toolId: snapshot.tools[0]!.id, args: { value: 'late' } };
         const settled = turn.invoke(request);
         const wire = await run.invoked.promise;

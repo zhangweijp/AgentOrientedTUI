@@ -81,7 +81,7 @@ async function setValue(desktop: IDesktop, app: RunningApp, value: string): Prom
         const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, views: [{ viewId: 'root', toolIds: snapshot.views[0]!.toolIds }], refs: [], closeViewIds: [] }] });
         if (adopted.status !== 'adopted') throw new Error(JSON.stringify(adopted));
         const result = await turn.invoke({ kind: 'tool', appId: app.appId, invocationId: 'set-' + value,
-            toolId: snapshot.tools[0]!.id, args: { value } });
+            toolId: snapshot.tools[0]!.id, viewId: 'root', args: { value } });
         if (result.status !== 'completed' || !result.result.success || typeof result.result.data?.threadId !== 'number')
             throw new Error(JSON.stringify(result));
         return result.result.data.threadId;

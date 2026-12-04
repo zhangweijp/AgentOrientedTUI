@@ -52,11 +52,11 @@ export type AdoptTurnResult = Readonly<{ status: 'adopted'; cleanupIssues: reado
     | Readonly<{ status: 'rejected'; issue: Issue }>;
 export type RefSlot = Readonly<{ param: string; index?: number }>;
 export type Invocation = Readonly<{ invocationId: string; appId: AppID }> & (
-    | Readonly<{ kind: 'tool'; toolId: string; viewId?: string; args: JsonObject; refSlots?: readonly RefSlot[] }>
+    | Readonly<{ kind: 'tool'; toolId: string; viewId: string; args: JsonObject; refSlots?: readonly RefSlot[] }>
     | Readonly<{ kind: 'closeView'; viewId: string }>
 );
 export type InspectRefMode = 'schema' | 'value';
-export type InspectRefResult = Readonly<{ status: 'ready'; schema: JsonValue }>
+export type InspectRefResult = Readonly<{ status: 'ready'; schema: JsonObject; path: RefPath }>
     | Readonly<{ status: 'ready'; value: JsonValue }> | Readonly<{ status: 'rejected'; issue: Issue }>;
 export type PublicRefValue = Readonly<{ appId: AppID; viewId: string; refId: string; path: RefPath; value: JsonValue }>;
 export type ReadPublicRefsResult = Readonly<{ status: 'ready'; refs: readonly PublicRefValue[] }>

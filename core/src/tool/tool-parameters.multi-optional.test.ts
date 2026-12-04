@@ -225,7 +225,7 @@ describe('multi/optional: actual registration, original source, and instance inv
         });
     it.each([undefined, null, '', [], {}, 0, false])('rejects present invalid optional value %j rather than skipping it', b => {
         const f = fixture({ a: ref(), b: ref() }, ['a']);
-        expect(f.prepare({ a: addresses.a, b }, [aSlot])).toMatchObject({ status: 'rejected', issue: { code: 'REF_TYPE_MISMATCH' } });
+        expect(f.prepare({ a: addresses.a, b }, [aSlot])).toMatchObject({ status: 'rejected', issue: { code: 'TOOL_INVALID_ARGS', path: '$.b', message: expect.stringContaining('not marked as a Ref') } });
         expect(f.core.store.inspect().activeHolds).toBe(0);
     });
 });

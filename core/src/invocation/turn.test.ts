@@ -108,9 +108,8 @@ function fixture(appId: string, options: { multiple?: boolean; sharedTools?: boo
         return accepted.snapshot;
     }
     const initialSnapshot = publish(appId);
-    function invoke(snapshot: AppObservation, invocationId: string, text = 'literal', viewId?: string) {
-        return { appId: snapshot.appId, kind: 'tool' as const, invocationId, toolId: snapshot.tools[0]!.id, args: { text },
-            ...(viewId === undefined ? {} : { viewId }) };
+    function invoke(snapshot: AppObservation, invocationId: string, text = 'literal', viewId = snapshot.views[0]!.id) {
+        return { appId: snapshot.appId, kind: 'tool' as const, invocationId, toolId: snapshot.tools[0]!.id, viewId, args: { text } };
     }
     return {
         identity, core, instance, control, tool, onClose, registry, publish, initialSnapshot,
@@ -612,7 +611,9 @@ describe('Frozen routes and retained data', () => {
                 .toMatchObject(rejected('TURN_SELECTION_INVALID'));
             const choice = { ...full(snapshot), views, refs: [{ viewId: first, refId: 'public' }], closeViewIds: [second] };
             adopt(turn, choice);
-            expect(await turn.invoke(a.invoke(snapshot, 'missing-view'))).toMatchObject(refused('TOOL_INVALID_ARGS'));
+            const { viewId: _omitted, ...missingView } = a.invoke(snapshot, 'missing-view');
+            expect(await turn.invoke(missingView as never)).toMatchObject(refused('INVOCATION_INVALID'));
+            expect(await turn.invoke(a.invoke(snapshot, 'invalid-view', 'literal', '123'))).toMatchObject(refused('TOOL_INVALID_ARGS'));
             expect(await turn.invoke(a.invoke(snapshot, 'disabled-view', 'literal', second))).toMatchObject(refused('TOOL_UNAVAILABLE'));
             expect(await turn.invoke(a.invoke(snapshot, 'allowed', 'literal', first))).toMatchObject(completed);
             expect(turn.inspectRef('a.' + second + '.public', 'value')).toMatchObject(rejected('REF_NOT_VISIBLE'));
@@ -701,7 +702,7 @@ describe('Frozen routes and retained data', () => {
             pending.release();
             expect(turn.isCurrent).toBe(true);
             for (const scope of ['protected', 'private']) {
-                expect(turn.inspectRef('a.File.' + scope, 'schema')).toEqual({ status: 'ready', schema: { type: 'string' } });
+                expect(turn.inspectRef('a.File.' + scope, 'schema')).toEqual({ status: 'ready', schema: { type: 'string' }, path: [] });
                 expect(turn.inspectRef('a.File.' + scope, 'value')).toMatchObject(rejected('REF_VALUE_PRIVATE'));
             }
             expect(turn.readPublicRefs()).toMatchObject({ status: 'ready', refs: [

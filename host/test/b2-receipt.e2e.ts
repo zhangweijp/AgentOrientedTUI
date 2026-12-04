@@ -131,7 +131,7 @@ export default createApp({app_name:'b2receipt',initialize(a){
             };
             try {
                 const name=kind==='native'?'b2receipt-Work-write':kind==='console'?'run_code':'system-close_view';
-                const args=kind==='native'?{name:kind}:kind==='console'?{code:'await tools["b2receipt-Work-write"]({name:"console"});'}:{app_id:'b2receipt',view_id:'Work'};
+                const args=kind==='native'?{args:{name:kind}}:kind==='console'?{code:'await tools["b2receipt-Work-write"]({args:{name:"console"}});'}:{app_id:'b2receipt',view_id:'Work'};
                 const entered=marker(join(data,'entered-'+kind));
                 provider.replyNext({label:id,calls:[{id,type:'function',function:{name,arguments:JSON.stringify(args)}}]});
                 driver.start();driver.resume();
@@ -174,7 +174,7 @@ export default createApp({app_name:'b2receipt',initialize(a){
                         assert.equal(selected.status,'adopted');
                         assert.deepEqual(selected.cleanupIssues,[]);
                         const probe=observation.tools.find(t=>t.name==='probe')!;
-                        const denied=await turn.invoke({kind:'tool',appId,toolId:probe.id,invocationId:sessionId+'-not-granted',input:{}});
+                        const denied=await turn.invoke({kind:'tool',appId,toolId:probe.id,viewId:aux.id,invocationId:sessionId+'-not-granted',args:{}});
                         assert.equal(denied.status,'rejected');assert.equal(denied.admitted,false);
                         const request={kind:'closeView' as const,appId,viewId:aux.id,invocationId:sessionId+'-short-close'};
                         const one=await turn.invoke(request);assert.equal(one.status,'completed',JSON.stringify(one));

@@ -113,6 +113,10 @@ export function boundedDiagnosticText(value: string, maxBytes: number): string {
 }
 
 const snapshotError = Symbol.for('@aotui/core/snapshot-data-error');
+const ownData = (value: object, key: PropertyKey): unknown => {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    return descriptor && 'value' in descriptor ? descriptor.value : undefined;
+};
 
 /** Parsing/normalization errors, never a business Tool error. */
 export class SnapshotDataError extends Error implements Issue {
@@ -122,14 +126,21 @@ export class SnapshotDataError extends Error implements Issue {
         readonly code: string,
         readonly path: string,
         message: string,
+        options?: ErrorOptions,
     ) {
-        super(message);
+        super(message, options);
         this.name = 'SnapshotDataError';
     }
 }
 
 export function isSnapshotDataError(value: unknown): value is SnapshotDataError {
-    return value instanceof Error && Object.getOwnPropertyDescriptor(value, snapshotError)?.value === true;
+    if (!(value instanceof Error) || ownData(value, snapshotError) !== true) return false;
+    const code = ownData(value, 'code');
+    const path = ownData(value, 'path');
+    const message = ownData(value, 'message');
+    return typeof code === 'string' && code.length > 0 && code.length <= 128 && /^[A-Za-z0-9_.-]+$/.test(code) &&
+        typeof path === 'string' && path.length <= 16_384 &&
+        typeof message === 'string' && message.length <= 8_192;
 }
 
 /** Internal reason for a strict JSON copy budget rejection. */

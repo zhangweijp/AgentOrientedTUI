@@ -5,7 +5,6 @@ import { parseRefAddress } from '../tool/ref-parameters.js';
 import { readRefPath, type RefAddress, type RefPath } from '../tool/ref-path.js';
 import { grantedRefDescriptor, refSelectionKey, type RefArgumentSource } from '../tool/snapshot-value-arguments.js';
 import type { InspectRefMode, InspectRefResult, Issue, PublicRefValue, ReadPublicRefsResult } from './app-interaction-types.js';
-import { declaredRefSchema } from './ref-schema.js';
 
 const hidden: Issue = Object.freeze({ code: 'REF_NOT_VISIBLE', message: 'Choose a published Ref from a selected page in this turn.' });
 const capacity: Issue = Object.freeze({ code: 'REF_READ_CAPACITY', message: 'Public Ref reads exceed the JSON boundary. Supply fewer or smaller selections.' });
@@ -45,8 +44,7 @@ export function inspectTurnRef(sources: Sources, address: string, mode: InspectR
     const original = source && selectedRef(source, parsed);
     if (!original) return rejected(hidden);
     if (mode === 'value') return publicValue(original, parsed.path);
-    const schema = declaredRefSchema(original.valueSchema, parsed.path);
-    return schema === undefined ? rejected(hidden) : Object.freeze({ status: 'ready' as const, schema });
+    return Object.freeze({ status: 'ready' as const, schema: original.valueSchema, path: parsed.path });
 }
 
 function captureAddresses(input: readonly string[]) {

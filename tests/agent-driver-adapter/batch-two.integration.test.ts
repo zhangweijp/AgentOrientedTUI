@@ -62,7 +62,10 @@ async function adopt(desktop: IDesktop, apps: readonly RunningApp[]) {
         return { turn, request(name: string, invocationId: string, args: { to?: string }) {
             for (const snapshot of snapshots) {
                 const tool = snapshot.tools.find(tool => snapshot.appId + '-' + tool.viewType + '-' + tool.name === name);
-                if (tool) return { kind: 'tool' as const, appId: snapshot.appId, toolId: tool.id, invocationId, args,
+                if (!tool) continue;
+                const receivers = snapshot.views.filter(view => view.toolIds.includes(tool.id));
+                expect(receivers).toHaveLength(1);
+                return { kind: 'tool' as const, appId: snapshot.appId, toolId: tool.id, viewId: receivers[0]!.id, invocationId, args,
                     ...(args.to === undefined ? {} : { refSlots: [{ param: 'to' }] }) };
             }
             throw new Error('No observed Tool ' + name);
@@ -77,7 +80,7 @@ it('sends the exact two-App selection, freezes public Ref values across a Provid
     try {
         const contacts = await f.desktop.openApp('contacts', { policy });
         const mail = await f.openDraft();
-        const request = await run.step('Capture both Apps', [modelCall('capture', tool, { to: nativeTo })], async () => {
+        const request = await run.step('Capture both Apps', [modelCall('capture', tool, { args: { to: nativeTo } })], async () => {
             await setBook(f.folder, 'updated contacts', CHANGED);
             await watchUntil(async () => {
                 const next = await contacts.preview();
@@ -87,7 +90,8 @@ it('sends the exact two-App selection, freezes public Ref values across a Provid
         expect(userText(request.body).join('\n')).toContain('original contacts');
         expect(userText(request.body).join('\n')).not.toContain('updated contacts');
         expect(wireTools(request.body).find((entry: { name: string }) => entry.name === tool)?.schema)
-            .toMatchObject({ required: ['to'], additionalProperties: false });
+            .toMatchObject({ required: ['args'], additionalProperties: false,
+                properties: { args: { required: ['to'], additionalProperties: false } } });
         expect(run.results.get('capture')).toMatchObject({ outcomeStatus: 'succeeded' });
         expect(f.tried).toMatchObject([{ rawArgs: { to }, effectiveArgs: { to: ORIGINAL },
             source: { instanceId: mail.instanceId }, refSources: [{ appId: contacts.appId, scope: 'public', param: 'to' }] }]);
@@ -98,7 +102,7 @@ it('sends the exact two-App selection, freezes public Ref values across a Provid
         expect(f.tried[0]?.refSources[0]?.snapshotId).not.toBe(f.tried[0]?.source.snapshotId);
 
         source.setAppEnabled('contacts', false);
-        const targetOnly = await run.step('The source is disabled', [modelCall('denied', tool, { to: nativeTo })]);
+        const targetOnly = await run.step('The source is disabled', [modelCall('denied', tool, { args: { to: nativeTo } })]);
         expect(userText(targetOnly.body).join('\n')).not.toContain('app_id="contacts"');
         expect(run.results.get('denied')).toMatchObject({ outcomeStatus: 'rejected', error: { code: 'REF_NOT_VISIBLE' } });
         expect(f.tried).toHaveLength(1);

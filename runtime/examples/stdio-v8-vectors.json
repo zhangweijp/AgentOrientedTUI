@@ -1,27 +1,45 @@
 {
   "initialize": {
-    "params": { "protocol": "aotui-stdio", "majorVersion": 7 },
-    "result": { "protocol": "aotui-stdio", "majorVersion": 7, "capabilities": [] }
+    "params": { "protocol": "aotui-stdio", "majorVersion": 8 },
+    "result": { "protocol": "aotui-stdio", "majorVersion": 8, "capabilities": [] }
   },
-  "unsupportedMajor": 6,
+  "unsupportedMajor": 7,
+  "presentationCapability": {
+    "required": "standard-presentation",
+    "pureError": "PROTOCOL_UNSUPPORTED",
+    "standardMethods": ["presentTurn", "invokeNative"]
+  },
   "retiredMethods": ["releaseSample"],
   "nativeRefEncoding": [
     {
       "name": "single prefixed address",
-      "wire": { "text": "$ref.notes.page.value" },
+      "wire": { "args": { "text": "$ref.notes.page.value" } },
       "args": { "text": "notes.page.value" },
       "refSlots": [{ "param": "text" }]
     },
     {
       "name": "literal dollar signs and bare addresses",
-      "wire": { "first": "$$ref.notes.page.value", "next": "$$$ref.x", "bare": "notes.page.value", "path": "$HOME" },
+      "wire": { "args": { "first": "$$ref.notes.page.value", "next": "$$$ref.x", "bare": "notes.page.value", "path": "$HOME" } },
       "args": { "first": "$ref.notes.page.value", "next": "$$ref.x", "bare": "notes.page.value", "path": "$HOME" }
     },
     {
       "name": "direct elements, complete property names and nested data",
-      "wire": { "array.key": ["$ref.notes.page.values[0]", "$$ref.x", ["$ref.x"], { "$ref": "$ref.x" }] },
+      "wire": { "args": { "array.key": ["$ref.notes.page.values[0]", "$$ref.x", ["$ref.x"], { "$ref": "$ref.x" }] } },
       "args": { "array.key": ["notes.page.values[0]", "$ref.x", ["$ref.x"], { "$ref": "$ref.x" }] },
       "refSlots": [{ "param": "array.key", "index": 0 }]
+    },
+    {
+      "name": "business view_id and args inside envelope",
+      "multiplicity": "multiple",
+      "viewId": "fd_2",
+      "wire": { "view_id": "fd_2", "args": { "view_id": "$ref.notes.fd_1.remote", "args": ["a"] } },
+      "args": { "view_id": "notes.fd_1.remote", "args": ["a"] },
+      "refSlots": [{ "param": "view_id" }]
+    },
+    {
+      "name": "empty business arguments envelope",
+      "wire": { "args": {} },
+      "args": {}
     }
   ],
   "emptyTurn": [

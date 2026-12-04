@@ -8,10 +8,10 @@ import type { AuthorSchema, JsonSchemaObject, SchemaInput, StandardJSONSchemaV1 
 
 export type { JsonSchemaObject } from './schema-types.js';
 
-const emptyInputSchema = { type: 'object', properties: {} } as const;
+const emptyInputSchema = { type: 'object', properties: {}, additionalProperties: false } as const;
 type ToolSchema = StandardJSONSchemaV1 | {
     readonly type: 'object';
-    readonly properties: Readonly<Record<string, unknown>> & { readonly view_id?: never };
+    readonly properties: Readonly<Record<string, unknown>>;
 };
 type InputSchema<Schema> = [Extract<Schema, ToolSchema>] extends [never]
     ? typeof emptyInputSchema : Extract<Schema, ToolSchema>;

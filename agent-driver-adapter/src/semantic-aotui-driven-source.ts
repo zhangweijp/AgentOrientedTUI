@@ -452,26 +452,29 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                     }));
                     assertPlan(projected);
                 }
-                for (const { issue } of projected.systemIssues) {
-                    const content = formatAppIssue(issue);
-                    messages.push({ role: 'user', region: 'dynamic', content, timestamp: timestamp('ref-inspection-availability', content) });
-                }
+                const projectionViews: Array<{ content: string; timestamp: number; index: number }> = [];
+                const metadataBlocks: string[] = [];
                 for (const tool of projected.tools) {
                     tools[tool.name] = { description: tool.description, inputSchema: jsonSchema(tool.inputSchema) };
                 }
                 for (const view of projected.views) {
-                    if (view.static && staticMessages.has(view.content)) continue;
+                    const isStaticBody = view.static === true && view.kind === 'body';
+                    if (isStaticBody && staticMessages.has(view.content)) continue;
                     const key = windowKey(view.appId, view.viewInstanceId);
                     const bytes = Buffer.byteLength(view.content, 'utf8');
                     windows.push({ key, app_id: view.appId, view_id: view.viewId,
                         presentation: view.kind === 'collapsed' ? 'note' : view.kind, bytes });
-                    const region = view.static ? 'static' : 'dynamic';
-                    const message: MessageWithTimestamp = { role: 'user', region,
-                        timestamp: timestamp(key, region + '\0' + view.content, view.kind === 'body' ? bytes : undefined),
-                        content: view.content };
-                    const installationId = catalogApps.get(view.appId)?.installationId;
-                    if (view.static && installationId !== undefined) staticMessages.set(view.content, { installationId, message });
-                    messages.push(message);
+                    if (isStaticBody) {
+                        const message: MessageWithTimestamp = { role: 'user', region: 'static',
+                            timestamp: timestamp(key, 'static\0' + view.content, bytes),
+                            content: view.content };
+                        const installationId = catalogApps.get(view.appId)?.installationId;
+                        if (installationId !== undefined) staticMessages.set(view.content, { installationId, message });
+                        messages.push(message);
+                    } else {
+                        const ts = timestamp(key, 'projection\0' + view.content, view.kind === 'body' ? bytes : undefined);
+                        projectionViews.push({ content: view.content, timestamp: ts, index: projectionViews.length });
+                    }
                 }
                 if (appsEnabled) {
                     if (!managementOnly) for (const app of displayed) {
@@ -480,26 +483,41 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                         windows.push({ key: 'app:' + app.instanceId, app_id: app.appId, presentation: 'note',
                             bytes: Buffer.byteLength(escapeXmlText(note), 'utf8') });
                     }
-                    const content = projected.desktop;
-                    messages.push({ role: 'user', region: 'dynamic', content, timestamp: timestamp('desktop', content) });
+                    metadataBlocks.push(projected.desktop);
                 }
                 if (consoleTool) {
                     tools[RUN_CODE] = consoleTool.tool;
-                    const content = consoleTool.bindingsMessage;
-                    messages.push({ role: 'user', region: 'dynamic', content, timestamp: timestamp('console-bindings', content) });
-                } else if (!managementOnly && consoleIssue) {
-                    const content = formatAppIssue(consoleIssue);
-                    messages.push({ role: 'user', region: 'dynamic', content, timestamp: timestamp('console-availability', content) });
+                    metadataBlocks.push('<console_bindings>\n' + escapeXmlText(consoleTool.bindingsMessage) + '\n</console_bindings>');
+                }
+                for (const { issue } of projected.systemIssues) {
+                    metadataBlocks.push('<aotui_diagnostic>\n' + formatAppIssue(issue) + '\n</aotui_diagnostic>');
+                }
+                if (!consoleTool && !managementOnly && consoleIssue) {
+                    metadataBlocks.push('<aotui_diagnostic>\n' + formatAppIssue(consoleIssue) + '\n</aotui_diagnostic>');
                 }
                 const budgetTool = projected.tools.find(tool => tool.name === BUDGET_TOOL);
                 const toolsSettlingOnAbort = new Set(projected.tools.filter(tool => tool.route || tool.name === desktopToolNames.closeView)
                     .map(tool => tool.name));
                 if (consoleTool && this.consoleExecutor.settlesOnAbort) toolsSettlingOnAbort.add(RUN_CODE);
-                for (const { appId, timestamp } of attention.values()) {
+                const orderedAttention = [...attention.values()].sort((left, right) =>
+                    left.timestamp - right.timestamp || left.appId.localeCompare(right.appId) || left.instanceId.localeCompare(right.instanceId));
+                for (const { appId } of orderedAttention) {
                     const id = escapeXmlText(appId).replace(/"/g, '&quot;');
-                    messages.push({ role: 'user', region: 'request', timestamp,
-                        content: `<aotui_attention app_id="${id}" source="host">\n` +
-                            'This App requests your attention now. Read its latest View messages.\n</aotui_attention>' });
+                    const noticeText = managementOnly
+                        ? 'This App requests your attention now. View bodies are unavailable in this management-only request; use the available management actions to free context budget.'
+                        : 'This App requests your attention now. Read its latest View.';
+                    metadataBlocks.push(`<aotui_attention app_id="${id}" source="host">\n${noticeText}\n</aotui_attention>`);
+                }
+                projectionViews.sort((left, right) => left.timestamp - right.timestamp || left.index - right.index);
+                const projectionBlocks = [...metadataBlocks, ...projectionViews.map(view => view.content)];
+                if (projectionBlocks.length) {
+                    const projectionTimestamp = projectionViews.reduce((latest, view) => Math.max(latest, view.timestamp), 0);
+                    messages.push({
+                        role: 'user',
+                        region: 'projection',
+                        timestamp: projectionTimestamp,
+                        content: '<aotui_projection>\n' + projectionBlocks.join('\n\n') + '\n</aotui_projection>',
+                    });
                 }
                 const context: DrivenSourceContext = {
                     messages, tools, preserveTools: true, toolsSettlingOnAbort,
@@ -533,9 +551,11 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                             this.reportCleanupIssues(cleanup);
                             releaseAfterFailure(owner, new AppProjectionError('SEMANTIC_CONTEXT_RELEASED', 'The App selection changed during adoption.'));
                         }
-                        this.presentations = presentations;
-                        this.staticMessages = staticMessages;
-                        this.presentationTime = nextTimestamp;
+                        if (!managementOnly) {
+                            this.presentations = presentations;
+                            this.staticMessages = staticMessages;
+                            this.presentationTime = nextTimestamp;
+                        }
                         for (const [installationId, signal] of attention) {
                             if (this.pendingAttention.get(installationId) === signal) this.pendingAttention.delete(installationId);
                         }
@@ -705,7 +725,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
             }
             case 'inspectRef': {
                 const result = answer.result;
-                return result.status === 'ready' ? success('schema' in result ? { schema: result.schema } : { value: result.value })
+                return result.status === 'ready' ? success('schema' in result ? { schema: result.schema, path: result.path } : { value: result.value })
                     : unavailable(name, callId, result.issue.code, result.issue.message);
             }
             case 'openApp':

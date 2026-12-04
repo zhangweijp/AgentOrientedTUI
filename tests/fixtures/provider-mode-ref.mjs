@@ -29,7 +29,10 @@ function replaceFields(context, schemas, onlyField) {
         if (!tool) continue;
         const previous = tool.inputSchema.jsonSchema;
         tools[name(field)] = { ...tool, inputSchema: jsonSchema({
-            ...previous, properties: { ...previous.properties, [field]: schemas[field].properties[field] },
+            ...previous, properties: { ...previous.properties, args: {
+                ...previous.properties.args,
+                properties: { ...previous.properties.args.properties, [field]: schemas[field].properties.args.properties[field] },
+            } },
         }) };
     }
     return { ...context, tools };
@@ -94,7 +97,7 @@ export async function isolatedReplay(folder) {
     const facts = {};
     try {
         assert.deepEqual(before, after);
-        assert.deepEqual(after.count.properties.count.anyOf.map(branch => branch.type), ['integer', 'string']);
+        assert.deepEqual(after.count.properties.args.properties.count.anyOf.map(branch => branch.type), ['integer', 'string']);
         for (const id of providerIds) {
             const policy = await createProviderToolSchemaPolicy(providerConfig(id, 'http://127.0.0.1:1/v1'));
             const base = await source.getContext(policy);
@@ -134,7 +137,7 @@ export async function refStrategy(folder, strategy, explicit = false) {
         const { fitModelBudget, ...context } = await source.getContext(policy);
         return replaceFields(context, projection);
     })], { strict: false });
-    const schema = field => selected[field].properties[field];
+    const schema = field => selected[field].properties.args.properties[field];
     const grants = withContacts[1].refs.filter(ref => ref.scope === 'public');
     assert.ok(grants.every(ref => explicit ? ref.consumers?.length === 1 : ref.consumers === undefined));
     const disk = async () => JSON.parse(await readFile(join(folder, 'ref-draft.json'), 'utf8'));
@@ -142,7 +145,7 @@ export async function refStrategy(folder, strategy, explicit = false) {
     const expectWrite = async (id, field, input, expected = input, raw = input) => {
         const count = (await writes()).length;
         const beforeAuthorization = authorizations.length;
-        await run.step(id, [modelCall(id, name(field), { [field]: input })]);
+        await run.step(id, [modelCall(id, name(field), { args: { [field]: input } })]);
         const result = run.results.get(id);
         assert.equal(result?.outcomeStatus, 'succeeded', id + ': ' + JSON.stringify(result));
         assert.equal(result.toolCallId, id);
@@ -166,7 +169,7 @@ export async function refStrategy(folder, strategy, explicit = false) {
     };
     const expectReject = async (id, field, input, code) => {
         const before = await disk(), count = (await writes()).length;
-        await run.step(id, [modelCall(id, name(field), { [field]: input })]);
+        await run.step(id, [modelCall(id, name(field), { args: { [field]: input } })]);
         const result = run.results.get(id);
         assert.equal(result?.error?.code, code, id + ': ' + JSON.stringify(result));
         assert.deepEqual(await disk(), before);
@@ -178,7 +181,7 @@ export async function refStrategy(folder, strategy, explicit = false) {
         const request = await run.step('two real Apps with contact and draft pages');
         for (const field of Object.keys(fields)) {
             const tool = wireTools(request.body).find(tool => tool.name === name(field));
-            assert.deepEqual(tool.schema.properties[field], clone(schema(field)));
+            assert.deepEqual(tool.schema.properties.args.properties[field], clone(schema(field)));
         }
         assert.equal(Check(schema('count'), score), true);
         assert.equal(Check(schema('to'), whole), true);
@@ -230,8 +233,8 @@ export async function refStrategy(folder, strategy, explicit = false) {
         projection = empty;
         const after = await run.step('new request with the sources withdrawn');
         assert.ok(!after.body.tools.some(entry => entry.function.name.startsWith('contacts-')));
-        assert.deepEqual(wireTools(after.body).find(tool => tool.name === name('count')).schema.properties.count, clone(empty.count.properties.count));
-        assert.equal(Check(empty.count.properties.count, score), true);
+        assert.deepEqual(wireTools(after.body).find(tool => tool.name === name('count')).schema.properties.args.properties.count, clone(empty.count.properties.args.properties.count));
+        assert.equal(Check(empty.count.properties.args.properties.count, score), true);
         assert.deepEqual(selected, empty);
         facts.closedSource = await expectReject('static permits the unavailable address at the wire', 'count', score, 'REF_NOT_VISIBLE');
         facts.literalAfterClose = await expectWrite('write literal count after close', 'count', 8);
@@ -241,8 +244,8 @@ export async function refStrategy(folder, strategy, explicit = false) {
             const policy = await createProviderToolSchemaPolicy(providerConfig(provider, 'http://127.0.0.1:1/v1'));
             preflight[provider] = Object.fromEntries(Object.entries(selected).map(([field, toolSchema]) => [field, policy.check(toolSchema) ?? null]));
         }
-        assert.equal(preflight.openai.exact.path, '$.properties.exact.anyOf[0].const');
-        assert.equal(preflight.deepseek.exact.path, '$.properties.exact.anyOf[0].const');
+        assert.equal(preflight.openai.exact.path, '$.properties.args.properties.exact.anyOf[0].const');
+        assert.equal(preflight.deepseek.exact.path, '$.properties.args.properties.exact.anyOf[0].const');
         assert.ok(Object.values(preflight.anthropic).every(issue => issue === null));
         const actualWrites = await writes();
         assert.ok(actualWrites.every(record => record.threadId > 0));

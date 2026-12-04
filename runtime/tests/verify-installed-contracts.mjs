@@ -45,20 +45,20 @@ console.log(JSON.stringify(await runManagedHost(process.argv[2], process.env.AOT
     const managedOutput = await run([managedRunner, hostApp],
         'independent TypeScript Host adopts the published candidate and executes Native values and Ref slots');
     facts.standardHost = JSON.parse(managedOutput.stdout);
-    const baselineApp = path.join(folder, 'independent-v6');
-    await fs.mkdir(baselineApp);
-    await fs.copyFile(new URL('./fixtures/raw-app-v6.mjs', import.meta.url), path.join(baselineApp, 'app.mjs'));
-    const vectors = JSON.parse(await fs.readFile(path.join(consumer, 'node_modules/@aotui/runtime/examples/app-protocol-v6-vectors.json'), 'utf8'));
-    await fs.writeFile(path.join(baselineApp, 'app-protocol-v6-vectors.json'), JSON.stringify(vectors));
-    const baselineRunner = path.join(folder, 'baseline-runner.mjs');
-    await fs.writeFile(baselineRunner, `import assert from 'node:assert/strict';
+    const wireApp = path.join(folder, 'independent-v7');
+    await fs.mkdir(wireApp);
+    await fs.copyFile(new URL('./fixtures/raw-app-v7.mjs', import.meta.url), path.join(wireApp, 'app.mjs'));
+    const vectors = JSON.parse(await fs.readFile(path.join(consumer, 'node_modules/@aotui/runtime/examples/app-protocol-v7-vectors.json'), 'utf8'));
+    await fs.writeFile(path.join(wireApp, 'app-protocol-v7-vectors.json'), JSON.stringify(vectors));
+    const wireRunner = path.join(folder, 'wire-runner.mjs');
+    await fs.writeFile(wireRunner, `import assert from 'node:assert/strict';
 import { createRuntime } from '@aotui/runtime';
 import { adoptPresentation, projectDesktop } from '@aotui/runtime/adapters';
 const runtime = createRuntime();
 try {
  const desktop = await runtime.createDesktop();
- desktop.registerApp({ installationId: 'wire-v6', name: 'protocol_baseline', modulePath: process.argv[2] });
- const app = await desktop.openApp('wire-v6');
+ desktop.registerApp({ installationId: 'wire-v7', name: 'protocol_baseline', modulePath: process.argv[2] });
+ const app = await desktop.openApp('wire-v7');
  const turn = desktop.beginTurn();
  const observed = await turn.observe([app]);
  assert.equal(observed.apps[0].observation.views[1].body, 'Ready');
@@ -66,16 +66,16 @@ try {
  const bound = adoptPresentation(desktop, turn, candidate);
  assert.equal(bound.status, 'adopted');
  const name = 'protocol_baseline-Workspace-touch';
- const result = await bound.invokeNative(name, {}, 'call_0');
+ const result = await bound.invokeNative(name, { args: {} }, 'call_0');
  assert.equal(result.kind, 'invocation');
  assert.equal(result.result.status, 'completed');
  assert.equal(result.result.result.data.entered, 1);
- assert.deepEqual(await bound.invokeNative(name, {}, 'call_0'), result);
+ assert.deepEqual(await bound.invokeNative(name, { args: {} }, 'call_0'), result);
  assert.deepEqual(turn.release(), []);
  const closing = await app.beginClose().wait();
  assert.equal(closing.report.resourcesReleased, true);
  assert.equal(closing.report.appCleanup[0].status, 'completed');
- console.log(JSON.stringify({ protocol: 'aotui-app', major: 6, handlerEntries: result.result.result.data.entered, resourcesReleased: true }));
+ console.log(JSON.stringify({ protocol: 'aotui-app', major: 7, handlerEntries: result.result.result.data.entered, resourcesReleased: true }));
 } finally { assert.equal((await runtime.beginClose().completion).resourcesReleased, true); }
 `);
     const hostImports = path.join(folder, 'host-imports.mjs');
@@ -84,9 +84,16 @@ registerHooks({ resolve(specifier, context, next) {
     if (specifier === '@aotui/core/producer' || specifier === '@aotui/sdk') throw Error('Unexpected App-side dependency: ' + specifier);
     return next(specifier, context);
 } });`);
-    const baselineOutput = await run(['--import', hostImports, baselineRunner, path.join(baselineApp, 'app.mjs')],
-        'packaged Host and Worker run an independent v6 App with SDK and Producer imports disabled');
-    facts.v6WireBaseline = JSON.parse(baselineOutput.stdout);
+    const wireOutput = await run(['--import', hostImports, wireRunner, path.join(wireApp, 'app.mjs')],
+        'packaged Host and Worker run an independent v7 App with SDK and Producer imports disabled');
+    facts.v7Wire = JSON.parse(wireOutput.stdout);
+    const bridgeFixture = path.join(folder, 'stdio-assembly.mjs');
+    await fs.copyFile(new URL('./fixtures/stdio-assembly.mjs', import.meta.url), bridgeFixture);
+    facts.stdio = {};
+    for (const mode of ['pure', 'standard']) {
+        const started = await run([bridgeFixture, mode, folder], 'independent Node ' + mode + ' stdio assembly');
+        facts.stdio[mode] = JSON.parse(started.stdout);
+    }
     const ideTypeImports = `import ideDefault from '@agentina/aotui-ide';
 // @ts-expect-error The IDE package has one default managed factory, not route-specific entries.
 import { ideEntryForRoute } from '@agentina/aotui-ide';`;
@@ -288,7 +295,7 @@ try {
  }
  context = await captureReady();
  const editName = toolName(context, 'edit_file'), refName = toolName(context, 'inspect_snapshot');
- const inspected = await context.executeTool(refName, { view_id: receiver, record: address }, 'snapshot-before-edit');
+ const inspected = await context.executeTool(refName, { view_id: receiver, args: { record: address } }, 'snapshot-before-edit');
  assert.equal(inspected?.outcomeStatus, 'succeeded', JSON.stringify(inspected));
  assert.equal(inspected.result?.message, 'Snapshot inspected.');
  assert.ok(!JSON.stringify(inspected).includes('OLD_PACKAGE_VIEW_VALUE'));
@@ -296,12 +303,12 @@ try {
  assert.equal(beforeWitness.length, 1); assert.equal(beforeWitness[0].payload.filePath, '/open/a.txt');
  assert.equal(beforeWitness[0].payload.content, 'OLD_PACKAGE_VIEW_VALUE'); assert.equal(beforeWitness[0].frozen, true);
  calls.push({ name: 'inspect-before', result: inspected });
- const denied = await context.executeTool(editName, { view_id: receiver, filePath: '/open/b.txt', content: 'MUST_NOT_APPEAR' }, 'edit-closed-file');
+ const denied = await context.executeTool(editName, { view_id: receiver, args: { filePath: '/open/b.txt', content: 'MUST_NOT_APPEAR' } }, 'edit-closed-file');
  calls.push({ name: 'edit_file-b', result: denied });
  assert.equal(denied?.outcomeStatus, 'failed', JSON.stringify(denied));
  assert.equal(denied.error?.code, 'FILE_NOT_OPEN', JSON.stringify(denied));
  assert.ok(!JSON.stringify(denied).includes('MUST_NOT_APPEAR'));
- const changed = await context.executeTool(editName, { view_id: receiver, filePath: '/open/a.txt', content: 'NEW_PACKAGE_VIEW_VALUE' }, 'edit-open-file');
+ const changed = await context.executeTool(editName, { view_id: receiver, args: { filePath: '/open/a.txt', content: 'NEW_PACKAGE_VIEW_VALUE' } }, 'edit-open-file');
  calls.push({ name: 'edit_file-a', result: changed });
  assert.equal(changed?.outcomeStatus, 'succeeded', JSON.stringify(changed));
  assert.ok(!JSON.stringify(changed).includes('NEW_PACKAGE_VIEW_VALUE'), 'Tool receipt must not duplicate View data');
@@ -310,7 +317,7 @@ try {
  const latest = context.messages.map(message => String(message.content)).join('\\n');
  assert.ok(latest.includes('NEW_PACKAGE_VIEW_VALUE'), 'A fresh Source context observes the updated FileDetail View');
  assert.ok(!latest.includes('OLD_PACKAGE_VIEW_VALUE'), 'The old FileDetail snapshot is not retained as current');
- const latestRef = await context.executeTool(toolName(context, 'inspect_snapshot'), { view_id: receiver, record: address }, 'snapshot-after-edit');
+ const latestRef = await context.executeTool(toolName(context, 'inspect_snapshot'), { view_id: receiver, args: { record: address } }, 'snapshot-after-edit');
  assert.equal(latestRef?.outcomeStatus, 'succeeded', JSON.stringify(latestRef));
  assert.equal(latestRef.result?.message, 'Snapshot inspected.');
  assert.ok(!JSON.stringify(latestRef).includes('NEW_PACKAGE_VIEW_VALUE'));
@@ -357,10 +364,29 @@ try {
    await new Promise(resolve=>setTimeout(resolve,20));
   }
  }
- async function invoke(current,suffix,input,expectedStatus='succeeded'){const name=Object.keys(current.tools).find(key=>key.endsWith('-'+suffix));assert.ok(name,'Semantic context includes '+suffix+': '+Object.keys(current.tools));const receiver=suffix==='multi_open_file'?'workspace':current.messages.map(message=>String(message.content)).find(text=>text.startsWith('<view view_id=')&&text.includes('view_type="FileDetail"'))?.match(/view_id="([^"]+)"/)?.[1];assert.ok(receiver);const result=await current.executeTool(name,suffix==='multi_open_file'?input:{view_id:receiver,...input},'public-'+outcomes.length);assert.ok(result);outcomes.push(result);assert.equal(result.outcomeStatus,expectedStatus,JSON.stringify(result));return result;}
+ function viewBlocks(current) {
+  return current.messages.flatMap(message =>
+   [...String(message.content).matchAll(/<view\\b[^>]*>[\\s\\S]*?<\\/view>/g)].map(match => match[0]));
+ }
+ async function invoke(current, suffix, input, expectedStatus = 'succeeded') {
+  const name = Object.keys(current.tools).find(key => key.endsWith('-' + suffix));
+  assert.ok(name, 'Semantic context includes ' + suffix + ': ' + Object.keys(current.tools));
+  let request = { args: input };
+  if (suffix !== 'multi_open_file') {
+   const detail = viewBlocks(current).find(text => text.includes('view_type="FileDetail"'));
+   const receiver = detail?.match(/view_id="([^"]+)"/)?.[1];
+   assert.ok(receiver);
+   request = { view_id: receiver, args: input };
+  }
+  const result = await current.executeTool(name, request, 'public-' + outcomes.length);
+  assert.ok(result);
+  outcomes.push(result);
+  assert.equal(result.outcomeStatus, expectedStatus, JSON.stringify(result));
+  return result;
+ }
  context=await captureWhenToolIsAvailable('add_folder_to_workspace');
  const add=Object.keys(context.tools).find(name=>name.endsWith('-add_folder_to_workspace'));
- assert.equal((await context.executeTool(add,{folderPath:root},'workspace-add'))?.outcomeStatus,'succeeded');
+ assert.equal((await context.executeTool(add,{args:{folderPath:root}},'workspace-add'))?.outcomeStatus,'succeeded');
  await context.release?.();context=undefined;
  context=await captureWhenToolIsAvailable('multi_open_file');
  const opened=await invoke(context,'multi_open_file',{filePaths:[file]});assert.equal(opened.result?.message,'multi_open_file completed. Read the current IDE Views for the updated state.');
@@ -377,7 +403,7 @@ try {
  assert.equal(hover.result?.message,'Hover information available at 1:15. See FileDetail '+detailId+', hover section.');
  assert.deepEqual(Object.keys(hover.result).sort(),['message','view_id'],'Hover data stays in FileDetail');
  await context.release?.();context=undefined;context=await capture();
- const currentView=context.messages.map(message=>String(message.content)).find(message=>message.startsWith('<view view_id="'+detailId+'" view_type="FileDetail"'));
+ const currentView=viewBlocks(context).find(block=>block.startsWith('<view view_id="'+detailId+'" view_type="FileDetail"'));
  const currentHover=currentView?.split('### hover')[1];assert.ok(currentHover,'The receipt points to the current FileDetail hover section');
  assert.match(currentHover,/documentVersion[^0-9]*[1-9][0-9]*/,'The current FileDetail View contains an actual versioned LSP hover result');assert.match(currentHover,/answer/);
  await context.release?.();context=undefined;await source.dispose();source=undefined;

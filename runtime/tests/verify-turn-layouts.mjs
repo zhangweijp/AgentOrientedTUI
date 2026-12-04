@@ -47,6 +47,8 @@ async function verifyPython(left, right, parent) {
         };
         const { turn: open, observation: directory } = await observe();
         const chooser = directory.tools.find(tool => tool.name === 'open_file');
+        const receivers = directory.views.filter(view => view.toolIds.includes(chooser.id));
+        assert.equal(receivers.length, 1);
         assert.equal(open.adopt({ apps: [{ appId: app.appId, instanceId: app.instanceId,
             views: directory.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), refs: [], closeViewIds: [] }] }).status, 'adopted');
         const complete = result => {
@@ -55,7 +57,8 @@ async function verifyPython(left, right, parent) {
             return result;
         };
         for (const file of ['A.txt', 'B.txt'])
-            complete(await open.invoke({ kind: 'tool', appId: app.appId, toolId: chooser.id, invocationId: 'open-' + file, args: { name: file } }));
+            complete(await open.invoke({ kind: 'tool', appId: app.appId, toolId: chooser.id, viewId: receivers[0].id,
+                invocationId: 'open-' + file, args: { name: file } }));
         open.release();
         const choose = async () => {
             const { turn, observation } = await observe();
@@ -70,13 +73,13 @@ async function verifyPython(left, right, parent) {
         };
         const name = app.appId + '-file-edit';
         const native = await choose();
-        const nativeCall = () => native.bound.invokeNative(name, { view_id: native.target, text: '$ref.' + native.source }, 'copy');
+        const nativeCall = () => native.bound.invokeNative(name, { view_id: native.target, args: { text: '$ref.' + native.source } }, 'copy');
         const copied = complete((await nativeCall()).result);
         assert.deepEqual((await nativeCall()).result, copied);
         assert.equal(await readFile(b, 'utf8'), 'Original A');
         native.turn.release();
         const ptc = await choose();
-        const edited = complete((await ptc.bound.invokePtc(name, { view_id: ptc.target, text: 'Written by PTC' }, undefined, 'edit', 1)).result);
+        const edited = complete((await ptc.bound.invokePtc(name, { view_id: ptc.target, args: { text: 'Written by PTC' } }, undefined, 'edit', 1)).result);
         assert.deepEqual(await app.readReceipt(edited.invocationId), edited);
         assert.equal(await readFile(a, 'utf8'), 'Original A');
         assert.equal(await readFile(b, 'utf8'), 'Written by PTC');
@@ -165,15 +168,15 @@ async function verify(layout) {
         const name = app.appId + '-Page-write';
         const source = app.appId + '.page.text';
         assert.deepEqual(turn.inspectRef(source, 'value'), { status: 'ready', value: 'Original A' });
-        const call = () => bound.invokeNative(name, { text: '$ref.' + source }, 'copy');
+        const call = () => bound.invokeNative(name, { args: { text: '$ref.' + source } }, 'copy');
         const native = await call();
         assert.equal(native.result?.status, 'completed', JSON.stringify(native));
         assert.deepEqual(await call(), native);
         assert.equal(native.result.invocationId, bound.deriveInvocationId('copy'));
         assert.deepEqual(await turn.invoke({ kind: 'tool', invocationId: native.result.invocationId, appId: app.appId,
-            toolId: tool.id, args: { text: source }, refSlots: [{ param: 'text' }] }), native.result);
+            toolId: tool.id, viewId: entry.observation.views[0].id, args: { text: source }, refSlots: [{ param: 'text' }] }), native.result);
         assert.deepEqual(await app.readReceipt(native.result.invocationId), native.result);
-        const ptc = slot => bound.invokePtc(name, { text: 'Slot ' + slot }, undefined, 'compose', slot);
+        const ptc = slot => bound.invokePtc(name, { args: { text: 'Slot ' + slot } }, undefined, 'compose', slot);
         const one = await ptc(1), two = await ptc(2);
         assert.equal(one.result?.status, 'completed', JSON.stringify(one));
         assert.equal(two.result?.status, 'completed', JSON.stringify(two));
