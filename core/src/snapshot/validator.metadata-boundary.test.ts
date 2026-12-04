@@ -276,10 +276,14 @@ describe('LT-02 first-seal ViewType Tool schema normalization', () => {
         }));
         expect(() => captureViewTypes(viewTypeWith({
             type: 'object', properties: { a: { type: 'string' } }, required: ['a', 'a'], additionalProperties: false,
-        }), SNAPSHOT_RECEIVE_LIMITS)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID' }));
+        }), SNAPSHOT_RECEIVE_LIMITS)).toThrow(expect.objectContaining({
+            code: 'PARAMETER_DECLARATION_INVALID', path: '$.viewTypes[0].tools[0].inputSchema.required',
+        }));
         expect(() => captureViewTypes(viewTypeWith({
             type: 'object', properties: { a: { type: 'string' } }, required: ['missing'], additionalProperties: false,
-        }), SNAPSHOT_RECEIVE_LIMITS)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID' }));
+        }), SNAPSHOT_RECEIVE_LIMITS)).toThrow(expect.objectContaining({
+            code: 'PARAMETER_DECLARATION_INVALID', path: '$.viewTypes[0].tools[0].inputSchema.required',
+        }));
         const withBusinessViewId = captureViewTypes(viewTypeWith({
             type: 'object', properties: { view_id: { type: 'string' } }, required: ['view_id'], additionalProperties: false,
         }), SNAPSHOT_RECEIVE_LIMITS);
@@ -287,4 +291,30 @@ describe('LT-02 first-seal ViewType Tool schema normalization', () => {
             type: 'object', properties: { view_id: { type: 'string' } }, required: ['view_id'], additionalProperties: false,
         });
     });
+
+    it.each([
+        [{ title: 'Unsupported annotation' }, '.title', 'PARAMETER_DECLARATION_UNSUPPORTED'],
+        [{ properties: { count: { type: 'number', minimum: 2, maximum: 1 } } }, '.properties.count.maximum', 'PARAMETER_DECLARATION_INVALID'],
+        [{ properties: { text: { type: 'string', pattern: 'a' } } }, '.properties.text.pattern', 'PARAMETER_DECLARATION_UNSUPPORTED'],
+    ])('preserves the direct diagnostic in a valid wire root: %s', (field, leaf, code) => {
+        const schema = { type: 'object', properties: {}, additionalProperties: false, ...field };
+        const direct = compileToolParameters(schema);
+        expect(direct).toMatchObject({ ok: false, issue: { code, path: '$' + leaf } });
+        if (direct.ok) throw Error('Expected a declaration failure');
+        expect(() => captureViewTypes(viewTypeWith(schema), SNAPSHOT_RECEIVE_LIMITS)).toThrow(expect.objectContaining({
+            code, path: '$.viewTypes[0].tools[0].inputSchema' + leaf, message: direct.issue.message,
+        }));
+    });
+
+    it('reports the wire Tool declaration budget separately from malformed frame data', () => {
+        const schema = { type: 'object', properties: {}, additionalProperties: false, description: 'x'.repeat(70 * 1024) };
+        const direct = compileToolParameters(schema);
+        expect(direct).toMatchObject({ ok: false, issue: { code: 'PARAMETER_DECLARATION_CAPACITY' } });
+        if (direct.ok) throw Error('Expected a declaration capacity failure');
+        expect(() => captureViewTypes(viewTypeWith(schema), SNAPSHOT_RECEIVE_LIMITS)).toThrow(expect.objectContaining({
+            code: 'TOOL_SCHEMA_CAPACITY', message: direct.issue.message,
+            path: '$.viewTypes[0].tools[0].inputSchema' + direct.issue.path.slice(1),
+        }));
+    });
+
 });

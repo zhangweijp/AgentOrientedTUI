@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
 import type { AppObservation, JsonObject, Turn } from '@aotui/core';
-import { inspectObservation, observeOne, selection } from './__tests__/hosted-node-fixture.js';
+import { observeOne, selection } from './__tests__/hosted-node-fixture.js';
 import { localCommandBackend } from '../transport/local-command-backend.js';
 import { startExecutionBackend, type TransportEvent } from '../transport/execution-transport.js';
 import { readRuntimeProtocolIssue } from '../transport/initialization-error.js';
@@ -64,6 +64,7 @@ it('uses real Python file openings, original Ref grants, permission checks and f
         expect(await invoke(directory, initial, 'open_file', 'open-a', { name: 'A.txt' })).toMatchObject(completed);
         expect(await invoke(directory, initial, 'open_file', 'open-b', { name: 'B.txt' })).toMatchObject(completed);
 
+        expect(directory.release()).toEqual([]);
         const { turn, snapshots: [both] } = await adopt(desktop, app);
         const a = both.views.find(view => view.name === 'A.txt')!;
         const b = both.views.find(view => view.name === 'B.txt')!;
@@ -76,12 +77,13 @@ it('uses real Python file openings, original Ref grants, permission checks and f
         expect(await turn.invoke({ kind: 'closeView', appId: app.appId, invocationId: 'close-a', viewId: a.id })).toMatchObject(completed);
         expect(turn.inspectRef(originalRef, 'value')).toEqual({ status: 'ready', value: 'Original A' });
         const copied = await invoke(turn, both, 'edit', 'copy-a-to-b', { text: originalRef }, b.id, ['text']);
-        expect(copied).toMatchObject({ ...completed, appId: app.appId, instanceId: app.instanceId, invocationId: 'copy-a-to-b' });
-        expect(await desktop.readReceipt({ appId: app.appId, instanceId: app.instanceId, invocationId: 'copy-a-to-b' })).toEqual(copied);
-        expect(await invoke(turn, both, 'edit', 'copy-a-to-b', { text: originalRef }, b.id, ['text'])).toEqual(copied);
+        expect(copied).toMatchObject({ ...completed, appId: app.appId, instanceId: app.instanceId, turnId: turn.id, invocationId: 'copy-a-to-b' });
+        expect(await desktop.readReceipt({ appId: app.appId, instanceId: app.instanceId, turnId: turn.id, invocationId: 'copy-a-to-b' })).toEqual(copied);
+        expect(await invoke(turn, both, 'edit', 'copy-a-to-b', { text: originalRef }, b.id, ['text'])).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
         expect(await readFile(join(folder, 'B.txt'), 'utf8')).toBe('Original A');
         expect(await readFile(join(folder, 'A.txt'), 'utf8')).toBe('Original A');
 
+        expect(turn.release()).toEqual([]);
         const { turn: latest, snapshots: [beforeReplacement] } = await adopt(desktop, app);
         await writeFile(join(folder, 'replacement'), 'Original A');
         await rename(join(folder, 'replacement'), join(folder, 'B.txt'));
@@ -114,6 +116,7 @@ it('separates a healthy Python Commit from transport admission and keeps the ori
         const app = await desktop.openApp('files');
         const { turn: directory, snapshots: [initial] } = await adopt(desktop, app);
         expect(await invoke(directory, initial, 'open_file', 'measure-open', { name: 'A.txt' })).toMatchObject(completed);
+        expect(directory.release()).toEqual([]);
         const { turn, snapshots: [small] } = await adopt(desktop, app);
         const opening = small.views.find(view => view.name === 'A.txt')!;
         const address = small.appId + '.' + opening.id + '.content';
@@ -122,16 +125,16 @@ it('separates a healthy Python Commit from transport admission and keeps the ori
         const larger = 'x'.repeat(Math.floor(4.5 * 1024 * 1024));
         await writeFile(file, larger);
         expect(await invoke(turn, small, 'reload_a', 'above-old-frame', {})).toMatchObject(completed);
-        const observed = await inspectObservation(desktop, app);
-        if (observed.status !== 'observed') throw new Error(JSON.stringify(observed));
-        const view = observed.observation.views.find(candidate => candidate.id === opening.id);
+        const observed = await app.preview();
+        if (observed.status !== 'previewed') throw new Error(JSON.stringify(observed));
+        const view = observed.views.find(candidate => candidate.id === opening.id);
         expect(view?.viewInstanceId).toBe(opening.viewInstanceId);
         expect(view?.body.length).toBeGreaterThan(larger.length);
-        expect(observed.observation.views).not.toContainEqual(expect.objectContaining({ context: expect.anything() }));
+        expect(observed.views).not.toContainEqual(expect.objectContaining({ context: expect.anything() }));
 
         await writeFile(file, 'y'.repeat(9 * 1024 * 1024));
         expect(await invoke(turn, small, 'reload_a', 'untransportable-frame', {})).toMatchObject(completed);
-        expect(await inspectObservation(desktop, app)).toMatchObject({ status: 'rejected', issue: { code: 'TRANSPORT_MESSAGE_TOO_LARGE' } });
+        expect(await app.preview()).toMatchObject({ status: 'rejected', issue: { code: 'TRANSPORT_MESSAGE_TOO_LARGE' } });
         expect(turn.isCurrent).toBe(true);
         expect(turn.inspectRef(address, 'value')).toEqual({ status: 'ready', value: 'Original A' });
         expect(await invoke(turn, small, 'inspect_text', 'read-original', { text: address }, opening.id, ['text'])).toMatchObject({
@@ -157,6 +160,7 @@ it('preserves the adopted Python observation through real producer failure and r
         const app = await desktop.openApp('files');
         const initial = await adopt(desktop, app);
         expect(await invoke(initial.turn, initial.snapshots[0]!, 'open_file', 'open-a', { name: 'A.txt' })).toMatchObject(completed);
+        expect(initial.turn.release()).toEqual([]);
         const { turn, snapshots: [observed] } = await adopt(desktop, app);
         const a = observed!.views.find(view => view.name === 'A.txt')!;
         const address = app.appId + '.' + a.id + '.content';
@@ -170,7 +174,7 @@ it('preserves the adopted Python observation through real producer failure and r
         expect(await invoke(turn, observed!, 'disable_a', 'publish-recovery', {})).toMatchObject(completed);
         expect(await app.preview()).toMatchObject({ status: 'previewed' });
         expect(desktop.listApps()[0]).not.toHaveProperty('issue');
-        expect(await app.readReceipt('publish-fault')).toEqual(failed);
+        expect(await app.readReceipt({ turnId: turn.id, invocationId: 'publish-fault' })).toEqual(failed);
         expect(turn.release()).toEqual([]);
         expect(await app.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
     } finally {
@@ -191,6 +195,7 @@ it('settles an unrepresentable result from a valid large Ref and accepts the nex
         const app = await desktop.openApp('files');
         const { turn: directory, snapshots: [initial] } = await adopt(desktop, app);
         expect(await invoke(directory, initial, 'open_file', 'open-a', { name: 'A.txt' })).toMatchObject(completed);
+        expect(directory.release()).toEqual([]);
         const { turn, snapshots: [sample] } = await adopt(desktop, app);
         const viewId = sample.views.find(view => view.name === 'A.txt')!.id;
         const ref = app.appId + '.' + viewId + '.content';
@@ -202,7 +207,7 @@ it('settles an unrepresentable result from a valid large Ref and accepts the nex
         const result = await turn.invoke({ kind: 'tool', appId: app.appId, toolId: tool.id, invocationId: 'large-result',
             viewId, args: { text: ref }, refSlots: ['text'] }, { timeoutMs: 1500 });
         expect(result).toMatchObject({ admitted: true, status: 'unknown', issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
-        expect(await app.readReceipt('large-result')).toEqual(result);
+        expect(await app.readReceipt({ turnId: turn.id, invocationId: 'large-result' })).toEqual(result);
         expect(await invoke(turn, sample, 'edit', 'write-after', { text: 'still working' }, viewId)).toMatchObject(completed);
         expect(await readFile(join(folder, 'A.txt'), 'utf8')).toBe('still working');
         expect(turn.release()).toEqual([]);

@@ -2,40 +2,30 @@ import { expect, it } from 'vitest';
 import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createRuntime, type AppInteractionPolicy, type IDesktop, type InvocationContext, type RunningApp } from '@aotui/runtime';
+import { createRuntime, type IDesktop, type RunningApp } from '@aotui/runtime';
+import type { RefConsumer } from '@aotui/core';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
-import { CHANGED, ORIGINAL, journal, modelCall, watchUntil } from '../fixtures/batch-two-support.mjs';
+import { CHANGED, ORIGINAL, journal, modelCall, trackProviderInvocations, watchUntil } from '../fixtures/batch-two-support.mjs';
 import { localModel, sourceContext, userText, wireTools } from '../fixtures/provider-mode-local.mjs';
 
 const contactsModule = new URL('../../sdk/tests/fixtures/batch-three-contacts.ts', import.meta.url).href;
 const draftModule = new URL('../fixtures/phase-five-mail.mjs', import.meta.url).href;
 const tool = 'mail-draft-set_recipients';
 const to = 'contacts.list.emails';
-const project: AppInteractionPolicy['project'] = ({ source }) => ({
-    refs: Object.values(source.refs).map(ref => ({ viewId: ref.ownerViewId, refId: ref.id })),
-    views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
-});
-const policy: AppInteractionPolicy = { project, authorize: () => true, canReadReceipt: () => true };
-
 async function setBook(folder: string, revision: string, emails: readonly string[]) {
     const path = join(folder, 'people.json');
     await writeFile(path + '.next', JSON.stringify({ revision, people: [], emails }));
     await rename(path + '.next', path);
 }
 
-async function world(record?: readonly string[]) {
+async function world() {
     const folder = await mkdtemp(join(tmpdir(), 'aotui-phase-five-mail-'));
     const runtime = createRuntime({ worker: { timeoutMs: 4000 } });
     const desktop = await runtime.createDesktop();
-    const tried: InvocationContext[] = [];
-    const accept = { ...policy, authorize(context: InvocationContext) {
-        if (!record || record.includes(context.invocationId)) tried.push(context);
-        return true;
-    } };
     desktop.registerApp({ installationId: 'contacts', name: 'contacts', modulePath: contactsModule, config: { folder } });
     desktop.registerApp({ installationId: 'mail', name: 'mail', modulePath: draftModule, config: { folder } });
     await setBook(folder, 'original contacts', ORIGINAL);
-    return { desktop, folder, tried, openDraft: () => desktop.openApp('mail', { policy: accept }), close: async () => {
+    return { desktop, folder, openDraft: () => desktop.openApp('mail'), close: async () => {
         try {
             await rm(join(folder, 'park-draft'), { force: true });
             return await runtime.beginClose().completion;
@@ -43,7 +33,7 @@ async function world(record?: readonly string[]) {
     } };
 }
 
-async function adopt(desktop: IDesktop, apps: readonly RunningApp[]) {
+async function adopt(desktop: IDesktop, apps: readonly RunningApp[], consumers?: readonly RefConsumer[]) {
     const turn = desktop.beginTurn();
     try {
         const batch = await turn.observe(apps);
@@ -54,7 +44,9 @@ async function adopt(desktop: IDesktop, apps: readonly RunningApp[]) {
         });
         const adopted = turn.adopt({ apps: snapshots.map(s => ({
             appId: s.appId, instanceId: s.instanceId, views: s.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
-            refs: s.refs.map(({viewId,refId,consumers}) => ({ viewId, refId, ...(consumers && { consumers }) })), closeViewIds: [],
+            refs: s.refs.map(({ viewId, refId }) => ({ viewId, refId,
+                ...(consumers && s.appId === 'contacts' ? { consumers } : {}),
+            })), closeViewIds: [],
         })) });
         if (adopted.status === 'rejected') throw new Error(adopted.issue.message);
         expect(adopted.cleanupIssues).toEqual([]);
@@ -77,9 +69,12 @@ it('sends the exact two-App selection, freezes public Ref values across a Provid
     const source = new SemanticAOTUIDrivenSource(f.desktop);
     const run = await localModel('openai', [sourceContext(source.name, source.getContext.bind(source))]);
     try {
-        const contacts = await f.desktop.openApp('contacts', { policy });
+        const contacts = await f.desktop.openApp('contacts');
         const mail = await f.openDraft();
+        const identify = trackProviderInvocations(f.desktop);
+        let lookup = { turnId: '', invocationId: '' };
         const request = await run.step('Capture both Apps', [modelCall('capture', tool, { args: { to }, refSlots: ['to'] })], async () => {
+            lookup = identify('capture');
             await setBook(f.folder, 'updated contacts', CHANGED);
             await watchUntil(async () => {
                 const next = await contacts.preview();
@@ -92,22 +87,17 @@ it('sends the exact two-App selection, freezes public Ref values across a Provid
             .toMatchObject({ required: ['args', 'refSlots'], additionalProperties: false,
                 properties: { args: { required: ['to'], additionalProperties: false } } });
         expect(run.results.get('capture')).toMatchObject({ outcomeStatus: 'succeeded' });
-        expect(f.tried).toMatchObject([{ rawArgs: { to }, effectiveArgs: { to: ORIGINAL },
-            source: { instanceId: mail.instanceId }, refSources: [{ appId: contacts.appId, targetPath: ['to'] }] }]);
-        const { invocationId } = f.tried[0]!;
-        expect(invocationId).not.toBe('capture');
-        const original = await mail.readReceipt(invocationId);
+        expect(lookup.invocationId).not.toBe('capture');
+        const original = await mail.readReceipt(lookup);
         expect(original).toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
-        expect(f.tried[0]?.refSources[0]?.snapshotId).not.toBe(f.tried[0]?.source.snapshotId);
 
         source.setAppEnabled('contacts', false);
         const targetOnly = await run.step('The source is disabled', [modelCall('denied', tool, { args: { to }, refSlots: ['to'] })]);
         expect(userText(targetOnly.body).join('\n')).not.toContain('app_id="contacts"');
         expect(run.results.get('denied')).toMatchObject({ outcomeStatus: 'rejected', error: { code: 'REF_NOT_VISIBLE' } });
-        expect(f.tried).toHaveLength(1);
         expect(await journal(f.folder, 'draft-writes')).toEqual(await journal(f.folder, 'draft-handler'));
         expect(await journal(f.folder, 'draft-writes')).toMatchObject([{ to: ORIGINAL, threadId: expect.any(Number) }]);
-        expect(await f.desktop.readReceipt({ appId: mail.appId, instanceId: mail.instanceId, invocationId })).toEqual(original);
+        expect(await f.desktop.readReceipt({ appId: mail.appId, instanceId: mail.instanceId, ...lookup })).toEqual(original);
     } finally {
         await run.close();
         await source.dispose();
@@ -116,9 +106,9 @@ it('sends the exact two-App selection, freezes public Ref values across a Provid
 }, 20_000);
 
 it('holds a closed origin and one admitted late write, then resolves the same original receipt without retry', async () => {
-    const f = await world(['late', 'duplicate']);
+    const f = await world();
     try {
-        const contacts = await f.desktop.openApp('contacts', { policy });
+        const contacts = await f.desktop.openApp('contacts');
         const mail = await f.openDraft();
         const original = await adopt(f.desktop, [contacts, mail]);
         expect(await contacts.beginClose().completion).toMatchObject({ resourcesReleased: true });
@@ -128,25 +118,26 @@ it('holds a closed origin and one admitted late write, then resolves the same or
         const request = original.request(tool, 'late', { to });
         expect(await original.turn.invoke(request, { timeoutMs: 100 })).toMatchObject({ status: 'pending', admitted: true });
         await watchUntil(async () => (await journal(f.folder, 'draft-handler')).length === 1);
-        expect(await original.turn.invoke(request, { timeoutMs: 25 })).toMatchObject({ status: 'pending', admitted: true });
+        expect(await original.turn.invoke(request, { timeoutMs: 25 })).toMatchObject({ status: 'rejected', admitted: false,
+            issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
         expect(await original.turn.invoke(original.request(tool, 'duplicate', { to }))).toMatchObject({
             status: 'rejected', admitted: false, issue: { code: 'INVOCATION_BUSY' },
         });
-        expect(await f.desktop.readReceipt({ appId: mail.appId, instanceId: mail.instanceId, invocationId: 'late' }))
+        expect(await f.desktop.readReceipt({ appId: mail.appId, instanceId: mail.instanceId, turnId: original.turn.id, invocationId: 'late' }))
             .toMatchObject({ status: 'pending', admitted: true });
         expect(await journal(f.folder, 'draft-writes')).toEqual([]);
 
+        expect(original.turn.release()).toEqual([]);
         const next = await adopt(f.desktop, [mail]);
         expect(original.turn.isCurrent).toBe(false);
         expect(next.turn.inspectRef(to, 'value')).toMatchObject({ status: 'rejected', issue: { code: 'REF_NOT_VISIBLE' } });
         await rm(park);
         const late = await watchUntil(async () => {
-            const receipt = await mail.readReceipt('late');
+            const receipt = await mail.readReceipt({ turnId: original.turn.id, invocationId: 'late' });
             return receipt.status !== 'pending' && receipt;
         });
         expect(late).toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
-        expect(await mail.readReceipt('late')).toEqual(late);
-        expect(f.tried).toHaveLength(1);
+        expect(await mail.readReceipt({ turnId: original.turn.id, invocationId: 'late' })).toEqual(late);
         expect(await journal(f.folder, 'draft-handler')).toEqual(await journal(f.folder, 'draft-writes'));
         expect(await journal(f.folder, 'draft-writes')).toMatchObject([{ to: ORIGINAL, threadId: expect.any(Number) }]);
         expect(next.turn.release()).toEqual([]);
@@ -156,7 +147,7 @@ it('holds a closed origin and one admitted late write, then resolves the same or
 }, 15_000);
 
 it('keeps the grant on the exact single Draft opening despite same-name siblings and fixed-ID replacement', async () => {
-    const f = await world(['allowed', 'wrong-owner', 'old-opening', 'new-opening']);
+    const f = await world();
     try {
         const mail = await f.openDraft();
         const views = await mail.preview();
@@ -167,13 +158,9 @@ it('keeps the grant on the exact single Draft opening despite same-name siblings
         f.desktop.registerApp({ installationId: 'mail2', name: 'mail', modulePath: draftModule, config: { folder: other } });
         const otherDraft = await f.desktop.openApp('mail2');
         expect(otherDraft.appId).not.toBe(mail.appId);
-        const contacts = await f.desktop.openApp('contacts', { policy: { ...policy, async project(context) {
-            const original = await project(context);
-            return { ...original, refs: original.refs.map(grant => ({
-                ...grant, consumers: [{ appId: mail.appId, instanceId: mail.instanceId, viewId: old.id, viewInstanceId: old.viewInstanceId }],
-            })) };
-        } } });
-        const first = await adopt(f.desktop, [contacts, mail, otherDraft]);
+        const contacts = await f.desktop.openApp('contacts');
+        const consumers = [{ appId: mail.appId, instanceId: mail.instanceId, viewId: old.id, viewInstanceId: old.viewInstanceId }];
+        const first = await adopt(f.desktop, [contacts, mail, otherDraft], consumers);
         expect(await first.turn.invoke(first.request(tool, 'allowed', { to }))).toMatchObject({ status: 'completed', admitted: true });
         expect(await first.turn.invoke(first.request(otherDraft.appId + '-draft-set_recipients', 'wrong-owner', { to })))
             .toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'REF_NOT_VISIBLE' } });
@@ -184,7 +171,8 @@ it('keeps the grant on the exact single Draft opening despite same-name siblings
         ]) });
         expect(await first.turn.invoke(first.request(tool, 'old-opening', { to })))
             .toMatchObject({ status: 'rejected', admitted: true, issue: { code: 'VIEW_INSTANCE_REVOKED' } });
-        const latest = await adopt(f.desktop, [contacts, mail]);
+        expect(first.turn.release()).toEqual([]);
+        const latest = await adopt(f.desktop, [contacts, mail], consumers);
         expect(await latest.turn.invoke(latest.request(tool, 'new-opening', { to })))
             .toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'REF_NOT_VISIBLE' } });
         expect(await journal(f.folder, 'draft-handler')).toMatchObject([{ to: ORIGINAL }]);

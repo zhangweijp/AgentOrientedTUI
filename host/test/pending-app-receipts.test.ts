@@ -19,9 +19,9 @@ function fixture() {
         isAppEnabled,
     };
     const pending = new PendingAppReceipts();
-    const remember = (toolCallId: string, invocationId = toolCallId): ToolResult => {
+    const remember = (toolCallId: string, invocationId = toolCallId, turnId = 'first-turn'): ToolResult => {
         const result: ToolResult = { toolName: 'mail-set_recipients', toolCallId, outcomeStatus: 'unknown' };
-        const locator: PendingAppReceipt = { desktopId, appId, instanceId, invocationId };
+        const locator: PendingAppReceipt = { desktopId, appId, instanceId, turnId, invocationId };
         pending.remember(locator, result);
         return result;
     };
@@ -36,7 +36,7 @@ it('associates multiple results independently and distinguishes two saved messag
     const original = f.remember('reused', 'contacts-1');
     const sibling = f.remember('sibling', 'contacts-2');
     f.pending.associate('first-message', [original, sibling]);
-    const later = f.remember('reused', 'contacts-3');
+    const later = f.remember('reused', 'contacts-1', 'later-turn');
     expect(await f.read('later-message', 'reused')).toMatchObject(missing);
     f.pending.associate('later-message', [later]);
     expect(await f.read('later-message', 'sibling')).toMatchObject(missing);
@@ -45,9 +45,9 @@ it('associates multiple results independently and distinguishes two saved messag
     await f.read('first-message', 'reused');
     const identity = { appId: 'mail', instanceId: 'instance' };
     expect(f.readReceipt.mock.calls).toEqual([
-        [{ ...identity, invocationId: 'contacts-3' }, { timeoutMs: 50 }],
-        [{ ...identity, invocationId: 'contacts-2' }, { timeoutMs: 50 }],
-        [{ ...identity, invocationId: 'contacts-1' }, { timeoutMs: 50 }],
+        [{ ...identity, turnId: 'later-turn', invocationId: 'contacts-1' }, { timeoutMs: 50 }],
+        [{ ...identity, turnId: 'first-turn', invocationId: 'contacts-2' }, { timeoutMs: 50 }],
+        [{ ...identity, turnId: 'first-turn', invocationId: 'contacts-1' }, { timeoutMs: 50 }],
     ]);
 });
 
@@ -83,7 +83,7 @@ it('checks permissions again after a delayed read and consumes a terminal receip
     const f = fixture(), pending = f.remember('call');
     f.pending.associate('message', [pending]);
     await expect(f.read('message', 'call')).resolves.toMatchObject({ status: 'pending', admitted: true });
-    const terminal = { appId: f.appId, instanceId: f.instanceId, invocationId: 'call', status: 'completed', admitted: true,
+    const terminal = { appId: f.appId, instanceId: f.instanceId, turnId: 'first-turn', invocationId: 'call', status: 'completed', admitted: true,
         result: { success: true } } as const satisfies ReceiptAccess;
     let release!: (receipt: ReceiptAccess) => void;
     f.readReceipt.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));

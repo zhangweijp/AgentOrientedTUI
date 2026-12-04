@@ -181,10 +181,14 @@ export default createApp({app_name:'b2receipt',initialize(a){
                         assert.equal(one.admitted,true);
                         assert.deepEqual(JSON.parse(JSON.stringify(one.result)),{success:true,data:{calls:1}});
                         assert.equal(one.instanceId,instanceId);
-                        assert.deepEqual(await turn.invoke(request),one);
+                        assert.equal(one.turnId,turn.id);
+                        const duplicate=await turn.invoke(request);
+                        assert.equal(duplicate.status,'rejected');
+                        assert.equal(duplicate.admitted,false);
+                        assert.equal(duplicate.issue?.code,'INVOCATION_ALREADY_ADMITTED');
                         const preview=await access.app.preview();assert.equal(preview.status,'previewed');
                         assert.ok(preview.views.some(v=>v.viewInstanceId===aux.viewInstanceId));
-                        assert.deepEqual(await desktop.readReceipt({appId:one.appId,instanceId:one.instanceId,invocationId:one.invocationId}),one);
+                        assert.deepEqual(await desktop.readReceipt({appId:one.appId,instanceId:one.instanceId,turnId:one.turnId,invocationId:one.invocationId}),one);
                     }finally{assert.deepEqual(turn.release(),[]);}
                     console.log('PASS',sessionId,'short close-only after actual save; original locator; callback once; mount remains');
                 }
@@ -200,6 +204,7 @@ export default createApp({app_name:'b2receipt',initialize(a){
                 assert.equal(pending.status,'pending',JSON.stringify(pending));
                 assert.equal(pending.admitted,true);
                 assert.equal(pending.invocationId,record.locator.invocationId);
+                assert.equal(pending.turnId,record.locator.turnId);
                 await writeFile(join(data,'release-'+kind),'release');
                 const receipt=await watchUntil(async()=>{
                     const status=await read();
@@ -210,10 +215,11 @@ export default createApp({app_name:'b2receipt',initialize(a){
                 assert.deepEqual(JSON.parse(JSON.stringify(receipt.result)),{success:true,data:{written:kind}});
                 assert.equal(receipt.invocationId,record.locator.invocationId);
                 assert.equal(receipt.instanceId,record.locator.instanceId);
-                const {appId,instanceId,invocationId}=record.locator;
+                const {appId,instanceId,turnId,invocationId}=record.locator;
+                assert.equal(receipt.turnId,turnId);
                 const desktop=appDesktops.get(sessionId)!;
-                assert.deepEqual(await desktop.readReceipt({appId,instanceId,invocationId}),receipt);
-                assert.equal((await desktop.readReceipt({appId,instanceId,invocationId:id})).status,'unavailable');
+                assert.deepEqual(await desktop.readReceipt({appId,instanceId,turnId,invocationId}),receipt);
+                assert.equal((await desktop.readReceipt({appId,instanceId,turnId,invocationId:id})).status,'unavailable');
                 if(kind==='native') await checkCloseOnly();
                 console.log('PASS',sessionId,kind,'actual result identity, save barrier, stored message, original late Receipt');
             } finally {allowSave.resolve();driverConfig.onToolResult=originalSave;await writeFile(join(data,'release-'+kind),'release');}

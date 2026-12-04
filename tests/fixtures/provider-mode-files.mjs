@@ -7,7 +7,7 @@ import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import { createRuntime } from '@aotui/runtime';
 import { projectDesktop, adoptPresentation } from '@aotui/runtime/adapters';
 import { appName, setupFiles } from './batch-ten-delivery.mjs';
-import { consoleBindings, fixtureProvider, installFixture, journal, modelCall, observeOne, watchUntil } from './batch-two-support.mjs';
+import { consoleBindings, fixtureProvider, installFixture, journal, modelCall, observeOne, trackProviderInvocations, watchUntil } from './batch-two-support.mjs';
 import { claudeTurn, foundTool, REGEX_SEARCH, wireBlocks } from './claude-tool-search.mjs';
 import { fileIO } from './dist/file-io.mjs';
 import { fileUnavailable } from './dist/files.js';
@@ -61,14 +61,14 @@ function restrictContext(context, mode) {
                 content: '## Available fixed-dispatch operations\n' + available.map(operation => operation === 'open_file'
                     ? '- open_file. target is a file name from the directory, text is an empty string.'
                     : '- edit. target is the current XML view_id and text is the replacement.').join('\n') }];
-        presentation.executeTool = async (name, input, id, budget, signal) => {
-            if (name !== entry) return context.executeTool(name, input, id, budget, signal);
+        presentation.executeTool = async (name, input, id, signal) => {
+            if (name !== entry) return context.executeTool(name, input, id, signal);
             const { operation, target, text, refSlots } = input;
             if (!available.includes(operation))
                 return { toolName: entry, toolCallId: id, outcomeStatus: 'rejected',
                     error: { code: 'TOOL_NOT_AVAILABLE', message: 'Choose an operation in the current request.' } };
             const dispatched = await context.executeTool(actionName(operation),
-                operation === 'edit' ? { view_id: target, args: { text }, refSlots } : { args: { name: target } }, id, budget, signal);
+                operation === 'edit' ? { view_id: target, args: { text }, refSlots } : { args: { name: target } }, id, signal);
             return { ...dispatched, toolName: entry };
         };
     }
@@ -128,6 +128,7 @@ export async function independentFiles(folder) {
     const provider = await fixtureProvider();
     let turn;
     async function request(label, calls) {
+        if (turn) assert.deepEqual(turn.release(), []);
         const preparing = desktop.beginTurn();
         let projected, binding;
         try {
@@ -163,7 +164,7 @@ export async function independentFiles(folder) {
             const receipt = called.result;
             assert.equal(receipt.status, 'completed', JSON.stringify(receipt));
             assert.equal(receipt.result.success, true, JSON.stringify(receipt));
-            assert.deepEqual(await running.readReceipt(binding.deriveInvocationId(call.id)), receipt);
+            assert.deepEqual(await running.readReceipt({ turnId: binding.turnId, invocationId: binding.deriveInvocationId(call.id) }), receipt);
             receipts.push(receipt);
         }
         return { projected, receipts };
@@ -349,14 +350,8 @@ export async function claudeBackgroundFiles(folder) {
     await setupFiles(folder);
     const runtime = createRuntime();
     const desktop = await runtime.createDesktop();
-    const authorizations = [];
-    const { running } = await installFixture(desktop, appName, appName, moduleURL, folder, {
-        project: ({ source }) => ({ views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
-            refs: Object.values(source.refs).map(({ ownerViewId: viewId, id: refId }) => ({ viewId, refId })),
-            closeViewIds: source.views.filter(view => view.canClose).map(view => view.id) }),
-        authorize(invocation) { authorizations.push(invocation); return true; },
-        canReadReceipt: () => true,
-    });
+    const { running } = await installFixture(desktop, appName, appName, moduleURL, folder);
+    const identify = trackProviderInvocations(desktop);
     const source = new SemanticAOTUIDrivenSource(desktop);
     const require = createRequire(import.meta.url);
     const { anthropic } = createRequire(require.resolve('@aotui/agent-driver-v2'))('@ai-sdk/anthropic');
@@ -412,9 +407,10 @@ export async function claudeBackgroundFiles(folder) {
         assert.ok(run.history.some(message => message.role === 'assistant' && Array.isArray(message.content) &&
             message.content.some(part => part.type === 'tool-call' && part.toolCallId === searchId && part.providerExecuted)));
 
-        let replacement;
+        let replacement, lookup;
         const stale = await run.step('Try the captured B route after background replacement',
             [modelCall(staleId, edit, { view_id: firstB.id, args: { text: 'This must never be written' } })], async body => {
+                lookup = identify(staleId);
                 assert.deepEqual(findEdit(body), definition);
                 assert.ok(adopted?.views.some(view => view.id === firstB.id && view.viewInstanceId === firstB.viewInstanceId));
                 replacement = await signalBackgroundB(folder, running, 'Replace B during the model request', firstB);
@@ -428,14 +424,10 @@ export async function claudeBackgroundFiles(folder) {
         assert.equal(rejected?.error?.code, 'VIEW_INSTANCE_REVOKED');
         assert.equal(rejected.toolCallId, staleId);
         assert.equal(run.results.size, 1);
-        assert.equal(authorizations.length, 1);
-        const [{ invocationId, source: binding }] = authorizations;
-        assert.equal(binding.appId, running.appId);
-        assert.equal(binding.instanceId, running.instanceId);
-        assert.equal(binding.receiver.viewInstanceId, firstB.viewInstanceId);
+        const { turnId, invocationId } = lookup;
         assert.notEqual(invocationId, staleId);
-        assert.equal((await running.readReceipt(staleId)).status, 'unavailable');
-        const original = await running.readReceipt(invocationId);
+        assert.equal((await running.readReceipt({ turnId, invocationId: staleId })).status, 'unavailable');
+        const original = await running.readReceipt(lookup);
         assert.equal(original.status, 'rejected', JSON.stringify(original));
         assert.equal(original.admitted, true);
         assert.equal(original.invocationId, invocationId);

@@ -11,7 +11,7 @@ import { TuiDesktopViewer } from '../../src/gui/components/TuiDesktopViewer.js';
 import { appRouter } from '../../src/trpc/router.js';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import { createHostedAppInteraction, createSnapshotCore, createTurnCoordinator } from '@aotui/core/host';
-import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator } from '@aotui/core/producer';
+import { AppProducer } from '@aotui/core/producer';
 import { createDesktopId, type AppID, type IDesktop, type UpdateSignal } from '@aotui/runtime';
 
 // Existing DI boundaries: no singleton DesktopManager, user database/config,
@@ -39,11 +39,11 @@ function assembly(topicId: string, instanceId: string) {
     const appId = 'preview_app' as AppID;
     const identity = { appId, instanceId };
     const core = createSnapshotCore(identity);
-    const projection = new SemanticProjectionCoordinator({ identity: () => identity });
-    const registry = createViewOwnedTools(appId, instanceId);
+    const projection = new AppProducer(identity.appId, identity.instanceId);
+
     const inputSchema = { type: 'object', properties: {}, additionalProperties: false };
     let entries = 0;
-    registry.defineViewTypes([{ name: 'Workspace', multiplicity: 'multiple', idPrefix: 'work', contextual: false, tools: [{
+    projection.defineViewTypes([{ name: 'Workspace', multiplicity: 'multiple', idPrefix: 'work', contextual: false, tools: [{
         name: 'inspect', description: 'Inspect current work.', inputSchema, execute: () => {
             entries++;
             return { success: true, data: { completed: true } };
@@ -51,7 +51,6 @@ function assembly(topicId: string, instanceId: string) {
     }] }]);
     const observe = vi.fn();
     const { interaction: authority } = createHostedAppInteraction(core.store, { ...identity, now: Date.now,
-        policy: { project: ({ source }) => ({ refs: [], views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), closeViewIds: [] }), authorize: () => true, canReadReceipt: () => true },
         async sampleProjection() {
             observe();
             const latest = core.store.readLatest(identity.appId);
@@ -60,7 +59,7 @@ function assembly(topicId: string, instanceId: string) {
             if (acquired.status !== 'acquired') throw new Error(acquired.issue.message);
             return { status: 'sampled', hold: acquired.hold, execution: {
                 resolve: source => source.kind === 'tool' ? {
-                    execute: ({ effectiveArgs }, context) => registry.invokeTypeTool(source.tool, source.receiver, effectiveArgs, context),
+                    execute: ({ effectiveArgs }, context) => projection.invokeTypeTool(source.tool, source.receiver, effectiveArgs, context),
                 } : null,
             } };
         } });
@@ -80,19 +79,22 @@ function assembly(topicId: string, instanceId: string) {
     };
     const getRunningApp = () => ({ status: 'ready' as const, app });
     const turns = createTurnCoordinator<typeof app>(source => source === app ? authority : undefined);
-    const desktop = { id: desktopId, beginTurn: turns.beginTurn, getTurnScope: () => 'scope_' + instanceId, getRunningApp,
+    const owned = new WeakSet<object>();
+    const desktop = { id: desktopId, beginTurn() {
+        const turn = turns.beginTurn(); owned.add(turn); return turn;
+    }, ownsTurn: (turn: object) => owned.has(turn), getRunningApp,
         output: { subscribe: (fn: (signal: UpdateSignal) => void) => { listeners.add(fn); },
             unsubscribe: (fn: (signal: UpdateSignal) => void) => { listeners.delete(fn); } },
-        listApps: () => [{ installationId: 'preview', ...identity, name: 'preview_app', status: 'running' as const }],
+        listApps: () => [{ installationId: 'preview', registrationId: 'preview-registration', ...identity, name: 'preview_app', status: 'running' as const }],
         beginClose: () => ({ completion: Promise.resolve({ ok: true }) }),
     };
     function publish(body: string, notify = true) {
         businessValue = body;
-        const committed = commitAppFrame(projection, registry, () => ({ views: [{ type: 'Workspace', key: 'work',
+        const committed = projection.commit(() => ({ views: [{ type: 'Workspace', key: 'work',
             name: 'Current work', body, refs: [],
         }] }));
         expect(committed.ok).toBe(true);
-        const accepted = projection.publishTo(core.committer, first ? registry.viewTypes() : undefined);
+        const accepted = projection.publishTo(core.committer, { includeViewTypes: first });
         expect(accepted.status).toBe('published');
         first = false;
         if (notify) for (const listener of [...listeners]) listener({ ...identity, desktopId, timestamp: Date.now(), reason: 'view_updated' });
@@ -100,7 +102,7 @@ function assembly(topicId: string, instanceId: string) {
     publish('Initial ' + topicId, false);
     return { desktop, core, authority, observe, listeners, publish, instanceId, stage(body: string) { businessValue = body; }, businessValue: () => businessValue, entries: () => entries,
         holdNextRead() { const barrier = { started: deferred(), resume: deferred() }; hold = barrier; gates.push(barrier.resume); return barrier; },
-        async dispose() { for (const gate of gates) gate.resolve(); turns.close(); authority.close(); await authority.whenClosed(); projection.close(); registry.dispose(); core.lifecycle.dispose(); },
+        async dispose() { for (const gate of gates) gate.resolve(); turns.close(); authority.close(); await authority.whenClosed(); projection.close(); core.lifecycle.dispose(); },
     };
 }
 function fixture() {
@@ -225,7 +227,6 @@ describe('current Host preview subscription', () => {
                 await context.release?.();
             } finally { agent.dispose(); }
             expect(app.observe).toHaveBeenCalledOnce();
-            expect(app.authority.inspect()).toMatchObject({ activeReads: 0, activeProjects: 0 });
             expect(app.core.store.inspect().activeHolds).toBe(0);
         } finally { await f.dispose(); }
     });
@@ -325,7 +326,6 @@ describe('current Host preview subscription', () => {
             expect(app.observe).not.toHaveBeenCalled();
             barrier.resume.resolve();
             await vi.waitFor(() => expect(app.core.store.inspect().activeHolds).toBe(0));
-            expect(app.authority.inspect()).toMatchObject({ activeReads: 0, activeProjects: 0 });
             expect(f.bridge.getDesktopPreview('release')).toBe(cached);
             expect(app.listeners.size).toBe(0);
             app.publish('After cancellation');
@@ -526,7 +526,7 @@ it('restores the current preview after real Session teardown without accepting t
         await vi.waitFor(() => expect(previewBody(f.bridge.getDesktopPreview('recycled'))).toContain('New incarnation page'));
         expect(seen.some(value => value.includes('Held previous Session'))).toBe(false);
         expect(app.listeners.size).toBe(0); expect(app.observe).not.toHaveBeenCalled();
-        expect(app.core.store.inspect().activeHolds).toBe(0); expect(app.authority.inspect()).toMatchObject({ activeReads: 0, activeProjects: 0 });
+        expect(app.core.store.inspect().activeHolds).toBe(0);
         app.publish('Late old Desktop notification');
         expect(previewBody(f.bridge.getDesktopPreview('recycled'))).toContain('New incarnation page');
         current.app.publish('New incarnation second update');

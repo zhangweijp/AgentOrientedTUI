@@ -18,11 +18,11 @@ type AppIdentity = Readonly<{ appId: AppID; instanceId: string }>;
 export type RefIdentity = Readonly<{ viewId: string; refId: string }>;
 export type RefConsumer = AppIdentity & Readonly<{ viewId: string; viewInstanceId: string }>;
 export type RefGrant = RefIdentity & Readonly<{ consumers?: readonly RefConsumer[] }>;
-export interface RefDescriptor extends RefGrant {
+export interface RefDescriptor extends RefIdentity {
     readonly valueSchema: JsonObject;
 }
 
-/** Read-only metadata within the original project grant. Its Turn owns the sample. */
+/** Read-only metadata from the original sample owned by its Turn. */
 export interface AppObservation extends AppIdentity {
     readonly views: readonly ViewSnapshot[];
     readonly tools: readonly ToolDescriptor[];
@@ -58,6 +58,7 @@ export type RefValue = Readonly<{ appId: AppID; viewId: string; refId: string; p
 export type ReadRefsResult = Readonly<{ status: 'ready'; refs: readonly RefValue[] }>
     | Readonly<{ status: 'rejected'; issue: Issue }>;
 export interface Turn<App = InstanceInteraction> {
+    readonly id: string;
     readonly isCurrent: boolean;
     observe(apps: readonly App[]): Promise<ObserveResult>;
     /** Original observations, available after observe settles and before adoption or release. */
@@ -69,7 +70,8 @@ export interface Turn<App = InstanceInteraction> {
     release(): readonly Issue[];
 }
 
-export type ReceiptLocator = AppIdentity & Readonly<{ invocationId: string }>;
+export type ReceiptLookup = Readonly<{ turnId: string; invocationId: string }>;
+export type ReceiptLocator = AppIdentity & ReceiptLookup;
 export type Receipt = ReceiptLocator & Readonly<{ admitted: true }> & ViewToolInvocationTerminal;
 export type Pending = ReceiptLocator & Readonly<{ status: 'pending'; admitted: true }>;
 export type Refused = Readonly<{ status: 'rejected'; admitted: false; issue: Issue; invocationId?: string }>;
@@ -85,6 +87,7 @@ export type InvocationSource = AppIdentity & Readonly<{ snapshotId: string }> & 
     | Readonly<{ kind: 'closeView'; viewType: string; receiver: ViewToolReceiver }>
 );
 export interface InvocationContext {
+    readonly turnId: string;
     readonly invocationId: string;
     readonly source: InvocationSource;
     readonly rawArgs: JsonObject;
@@ -92,9 +95,6 @@ export interface InvocationContext {
     readonly refSources: readonly SnapshotValueRefSource[];
     readonly signal: CancellationSignal;
 }
-export type ReceiptMetadata = ReceiptLocator & Readonly<{ snapshotId: string; operation:
-    | Readonly<{ kind: 'tool'; toolId: string; viewId: string; viewInstanceId: string }>
-    | Readonly<{ kind: 'closeView'; viewId: string; viewInstanceId: string }> }>;
 export type ExecutionFact = ViewToolInvocationTerminal;
 export interface ExecutionBinding {
     /** Settle only when the backend confirms the work has actually ended. Report earlier transport loss separately. */
@@ -110,16 +110,9 @@ export interface RetainedExecution {
     retainExecution(): () => void;
     release(): void;
 }
-export interface AppInteractionPolicy {
-    project(context: Readonly<{ source: Pick<StoredSnapshot, 'id' | 'appId' | 'instanceId' | 'views' | 'refs' | 'tools'>; signal: CancellationSignal }>):
-        AppSelection | Promise<AppSelection>;
-    authorize(context: InvocationContext): boolean | Promise<boolean>;
-    canReadReceipt(metadata: ReceiptMetadata, signal: CancellationSignal): boolean | Promise<boolean>;
-}
 export interface AppInteractionSource {
     readonly appId: string;
     readonly instanceId: string;
-    readonly policy: AppInteractionPolicy;
     readonly execution: {
         retain(publication: Readonly<{ snapshot: StoredSnapshot; sourceEpoch: number }>): RetainedExecution;
     };
@@ -127,9 +120,6 @@ export interface AppInteractionSource {
 export interface InteractionStats {
     readonly closed: boolean;
     readonly activeInvocations: number;
-    readonly activeReads: number;
-    readonly activeAuthorizations: number;
-    readonly activeProjects: number;
     readonly receiptEntries: number;
     readonly receiptContents: number;
     readonly receiptBytes: number;
@@ -139,7 +129,7 @@ export interface InteractionStats {
 }
 export interface InstanceInteraction {
     preview(): Promise<PreviewResult>;
-    readReceipt(invocationId: string, options?: WaitOptions): Promise<ReceiptAccess>;
+    readReceipt(lookup: ReceiptLookup, options?: WaitOptions): Promise<ReceiptAccess>;
     inspect(): InteractionStats;
     close(): InteractionStats;
     whenClosed(): Promise<void>;

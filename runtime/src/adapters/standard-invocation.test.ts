@@ -3,28 +3,21 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
-import { createRuntime, type AppDiscoveryInfo, type AppObservation, type IDesktop, type InvocationContext,
+import { createRuntime, type AppDiscoveryInfo, type AppObservation, type IDesktop,
     type JsonObject, type RunningApp, type Turn } from '../index.js';
 import { adoptPresentation, projectDesktop, type BoundPresentation, type StandardInvocationResult } from './index.js';
 
 const command = ['python3', '-B', fileURLToPath(new URL('../../examples/python-files.py', import.meta.url))];
 
-async function withFiles(run: (desktop: IDesktop, folder: string, calls: InvocationContext[]) => Promise<void>) {
+async function withFiles(run: (desktop: IDesktop, folder: string) => Promise<void>) {
     const folder = await mkdtemp(join(tmpdir(), 'aotui-standard-host-'));
     const runtime = createRuntime();
     try {
         await Promise.all([writeFile(join(folder, 'A.txt'), 'Alpha'), writeFile(join(folder, 'B.txt'), 'Bravo')]);
-        const calls: InvocationContext[] = [];
-        const desktop = await runtime.createDesktop({ policyForApp: () => ({
-            project: ({ source }) => ({ views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
-                refs: Object.values(source.refs).map(ref => ({ viewId: ref.ownerViewId, refId: ref.id })),
-                closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
-            }),
-            authorize: input => { calls.push(input); return true; }, canReadReceipt: () => true,
-        }) });
+        const desktop = await runtime.createDesktop();
         for (const installationId of ['alpha', 'beta'])
             desktop.registerApp({ installationId, name: 'python_files', command, config: { folder } });
-        await run(desktop, folder, calls);
+        await run(desktop, folder);
     } finally {
         try { expect((await runtime.beginClose().completion).resourcesReleased).toBe(true); }
         finally { await rm(folder, { recursive: true, force: true }); }
@@ -61,6 +54,7 @@ it('keeps original management targets through adoption and reentrant allowApp', 
         expect(await other.preview()).toMatchObject({ status: 'previewed' });
         expect(desktop.listApps().find(app => app.installationId === 'alpha')).toMatchObject({ status: 'registered' });
 
+        expect(turn.release()).toEqual([]);
         const next = await observation(desktop, other);
         const current = adopted(desktop, next.turn, projectDesktop({
             turn: next.turn, apps: [identityOf(other)], catalog: catalogFor(desktop), capabilities: [],
@@ -70,7 +64,7 @@ it('keeps original management targets through adoption and reentrant allowApp', 
     });
 });
 
-it('rejects a Native open when the Host starts the same registration during allowApp', async () => {
+it('shares startup with a Host open of the original registration during allowApp', async () => {
     await withFiles(async desktop => {
         const turn = desktop.beginTurn();
         expect(await turn.observe([])).toEqual({ status: 'observed', apps: [] });
@@ -80,22 +74,72 @@ it('rejects a Native open when the Host starts the same registration during allo
         const binding = adopted(desktop, turn, plan, () => {
             if (startDuringCall) {
                 startDuringCall = false;
-                hostOpen = desktop.openApp('alpha', { policy: {
-                    project: () => ({ views: [], refs: [], closeViewIds: [] }),
-                    authorize: () => true, canReadReceipt: () => true,
-                } });
+                hostOpen = desktop.openApp('alpha');
             }
             return true;
         });
 
         startDuringCall = true;
         const nativeOpen = binding.invokeNative('system-open_app', { installation_id: 'alpha' }, 'raced');
-        await Promise.all([
-            expect(nativeOpen).resolves.toMatchObject({ kind: 'rejected', issue: { code: 'APP_STATE_CHANGED' } }),
-            expect(hostOpen).resolves.toMatchObject({ appId: 'python_files' }),
-        ]);
+        const [opened, app] = await Promise.all([nativeOpen, hostOpen]);
+        expect(app).toMatchObject({ appId: 'python_files' });
+        expect(opened).toMatchObject({ kind: 'openApp', result: { appId: app?.appId, instanceId: app?.instanceId } });
         expect(turn.isCurrent).toBe(true);
         expect(desktop.listApps().map(app => app.status)).toEqual(['running', 'registered']);
+    });
+});
+
+it('returns only the original running owner for a repeated system open', async () => {
+    await withFiles(async desktop => {
+        const signals: string[] = [];
+        desktop.output.subscribe(signal => {
+            if (signal.reason === 'app_opened') signals.push(signal.instanceId);
+        });
+        const turn = desktop.beginTurn();
+        await expect(turn.observe([])).resolves.toEqual({ status: 'observed', apps: [] });
+        const plan = projectDesktop({ turn, apps: [], catalog: catalogFor(desktop), capabilities: [] });
+        const pendingHostOpen = desktop.openApp('alpha');
+        const binding = adopted(desktop, turn, plan);
+        const open = (installationId: string, id: string) =>
+            binding.invokeNative('system-open_app', { installation_id: installationId }, id);
+        const [first, duplicate, owner] = await Promise.all([open('alpha', 'one'), open('alpha', 'one'), pendingHostOpen]);
+        expect(first).toEqual({ kind: 'openApp', result: owner });
+        expect(duplicate).toEqual(first);
+        expect(await desktop.openApp('alpha')).toBe(owner);
+        expect(signals).toEqual([owner.instanceId]);
+        expect(await open('beta', 'one')).toMatchObject({ kind: 'rejected', issue: { code: 'INVOCATION_ID_CONFLICT' } });
+
+        const closing = owner.beginClose();
+        await expect(desktop.openApp('alpha')).rejects.toMatchObject({ code: 'LIFECYCLE_CONFLICT' });
+        expect(await open('alpha', 'one')).toMatchObject({ kind: 'rejected', issue: { code: 'APP_STATE_CHANGED' } });
+        await expect(closing.completion).resolves.toMatchObject({ resourcesReleased: true });
+        expect(await open('alpha', 'one')).toMatchObject({ kind: 'rejected', issue: { code: 'APP_STATE_CHANGED' } });
+        expect(desktop.listApps()[0]?.status).toBe('registered');
+        const replacement = await open('alpha', 'two');
+        if (replacement.kind !== 'openApp') throw Error(JSON.stringify(replacement));
+        expect(replacement.result.instanceId).not.toBe(owner.instanceId);
+        expect(await open('alpha', 'one')).toMatchObject({ kind: 'rejected', issue: { code: 'APP_STATE_CHANGED' } });
+        expect(signals).toEqual([owner.instanceId, replacement.result.instanceId]);
+    });
+});
+
+it('checks the original application state again after a repeated system open consults the Host', async () => {
+    await withFiles(async desktop => {
+        const turn = desktop.beginTurn();
+        await turn.observe([]);
+        const plan = projectDesktop({ turn, apps: [], catalog: catalogFor(desktop), capabilities: [] });
+        let closeWhenChecked: RunningApp | undefined;
+        const binding = adopted(desktop, turn, plan, () => {
+            closeWhenChecked?.beginClose();
+            return true;
+        });
+        const open = () => binding.invokeNative('system-open_app', { installation_id: 'alpha' }, 'one');
+        const original = await open();
+        if (original.kind !== 'openApp') throw Error(JSON.stringify(original));
+        closeWhenChecked = original.result;
+        expect(await open()).toMatchObject({ kind: 'rejected', issue: { code: 'APP_STATE_CHANGED' } });
+        await expect(original.result.beginClose().completion).resolves.toMatchObject({ resourcesReleased: true });
+        expect(desktop.listApps()[0]?.status).toBe('registered');
     });
 });
 
@@ -126,7 +170,8 @@ async function filesOpened(desktop: IDesktop, app: RunningApp) {
     const open = `${app.appId}-directory-open_file`;
     const receiptA = completed(await initial.invokeNative(open, { args: { name: 'A.txt' } }, 'A.txt'));
     completed(await initial.invokeNative(open, { args: { name: 'B.txt' } }, 'B.txt'));
-    return { ...await observation(desktop, app), active: initial, openFile: open, receiptA };
+    expect(base.turn.release()).toEqual([]);
+    return { ...await observation(desktop, app), receiptA };
 }
 
 it('checks the original Ref registration before and after allowApp', async () => {
@@ -164,6 +209,7 @@ it('checks the original Ref registration before and after allowApp', async () =>
         expect(checkedIds).toEqual([originalId]);
         expect(turn.inspectRef(inputs.address, 'value')).toEqual(ready);
 
+        expect(turn.release()).toEqual([]);
         const next = desktop.beginTurn();
         expect(await next.observe([])).toEqual({ status: 'observed', apps: [] });
         const nextPlan = projectDesktop({ turn: next, apps: [], catalog: catalogFor(desktop), capabilities: [] });
@@ -174,7 +220,7 @@ it('checks the original Ref registration before and after allowApp', async () =>
 });
 
 it('binds the chosen candidate, shares per-page permissions across Native and PTC, and rejects unknown selection fields', async () => {
-    await withFiles(async (desktop, folder, calls) => {
+    await withFiles(async (desktop, folder) => {
         const turn = desktop.beginTurn();
         expect(await turn.observe([])).toEqual({ status: 'observed', apps: [] });
         const [alpha, beta] = catalogFor(desktop);
@@ -192,7 +238,8 @@ it('binds the chosen candidate, shares per-page permissions across Native and PT
         expect(await chosen.invokeNative(open, { installation_id: 'alpha' }, 'start')).toEqual(opened);
         const app = opened.result;
 
-        const { turn: current, sample, active, openFile, receiptA } = await filesOpened(desktop, app);
+        expect(turn.release()).toEqual([]);
+        const { turn: current, sample, receiptA } = await filesOpened(desktop, app);
         const viewA = sample.views.find(view => view.name === 'A.txt')!, viewB = sample.views.find(view => view.name === 'B.txt')!;
         const choice = { ...identityOf(app), viewGrants: [{ viewId: viewB.id, toolIds: viewB.toolIds }] };
         expect(() => projectDesktop({
@@ -223,7 +270,7 @@ it('binds the chosen candidate, shares per-page permissions across Native and PT
         expect(adoptPresentation(desktop, current, invalidAdoption)).toMatchObject({
             status: 'rejected', issue: { code: 'TURN_SELECTION_INVALID' },
         });
-        expect(completed(await active.invokeNative(openFile, { args: { name: 'A.txt' } }, 'A.txt'))).toEqual(receiptA);
+        expect(await app.readReceipt({ turnId: receiptA.turnId, invocationId: receiptA.invocationId })).toEqual(receiptA);
         // The same Preparing Turn can still adopt a valid unified selection.
         const bound = adopted(desktop, current, bOnly);
         const edit = `${app.appId}-file-edit`;
@@ -239,12 +286,12 @@ it('binds the chosen candidate, shares per-page permissions across Native and PT
 
         // Both Native and PTC succeed on authorized B.txt in the same Turn.
         const args = { view_id: viewB.id, args: { text: address }, refSlots: ['text'] };
-        const locator = { appId: app.appId, instanceId: app.instanceId, invocationId: bound.deriveInvocationId('call_0') };
+        const locator = { appId: app.appId, instanceId: app.instanceId, turnId: current.id, invocationId: bound.deriveInvocationId('call_0') };
         const receipt = completed(await bound.invokeNative(edit, args, 'call_0'));
         expect(await desktop.readReceipt(locator)).toEqual(receipt);
-        expect(completed(await bound.invokeNative(edit, args, 'call_0'))).toEqual(receipt);
+        expect(await bound.invokeNative(edit, args, 'call_0')).toMatchObject({ kind: 'invocation', result: { status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } } });
         expect(await bound.invokeNative(edit, { ...args, args: { text: 'different' } }, 'call_0')).toMatchObject({
-            kind: 'invocation', result: { status: 'rejected', issue: { code: 'INVOCATION_ID_CONFLICT' } },
+            kind: 'invocation', result: { status: 'rejected', issue: { code: 'INVOCATION_ALREADY_ADMITTED' } },
         });
         expect(await readFile(join(folder, 'B.txt'), 'utf8')).toBe('Alpha');
 
@@ -252,14 +299,13 @@ it('binds the chosen candidate, shares per-page permissions across Native and PT
         expect(await bound.invokePtc(edit, { view_id: viewB.id, args: { text: '$ref.literal' } }, undefined, 'call_0', 1)).toMatchObject({
             kind: 'invocation', result: { status: 'completed', admitted: true, result: { success: false } },
         });
-        expect(calls.slice(-2).map(({ rawArgs, effectiveArgs, refSources }) => ({ rawArgs, effectiveArgs, sources: refSources.map(ref => ref.address) }))).toEqual([
-            { rawArgs: { text: address }, effectiveArgs: { text: 'Alpha' }, sources: [address] },
-            { rawArgs: { text: '$ref.literal' }, effectiveArgs: { text: '$ref.literal' }, sources: [] },
-        ]);
         expect(await readFile(join(folder, 'A.txt'), 'utf8')).toBe('Alpha');
         expect(await readFile(join(folder, 'B.txt'), 'utf8')).toBe('Alpha');
 
         // Refresh observation and verify PTC succeeds writing B.txt under the same B-only dual-entrance grant while A.txt remains denied on both entrances.
+        expect(current.isCurrent).toBe(true);
+        expect(await desktop.readReceipt(locator)).toEqual(receipt);
+        expect(current.release()).toEqual([]);
         const refreshed = await observation(desktop, app);
         const refB = refreshed.sample.views.find(view => view.name === 'B.txt')!;
         const refA = refreshed.sample.views.find(view => view.name === 'A.txt')!;
@@ -267,8 +313,7 @@ it('binds the chosen candidate, shares per-page permissions across Native and PT
         expect(adoptPresentation(desktop, refreshed.turn, { ...invalidAdoption, turn: refreshed.turn })).toMatchObject({
             status: 'rejected', issue: { code: 'TURN_SELECTION_INVALID' },
         });
-        expect(current.isCurrent).toBe(true);
-        expect(await bound.invokeNative(edit, args, 'call_0')).toMatchObject({ kind: 'invocation', result: receipt });
+        expect(refreshed.turn.isCurrent).toBe(false);
         const refreshedPlan = projectDesktop({
             ...refreshed, entrances: ['native', 'ptc'],
             apps: [{ ...identityOf(app), viewGrants: [{ viewId: refB.id, toolIds: refB.toolIds }] }],
@@ -287,11 +332,12 @@ it('binds the chosen candidate, shares per-page permissions across Native and PT
         expect(await readFile(join(folder, 'A.txt'), 'utf8')).toBe('Alpha');
         expect(await readFile(join(folder, 'B.txt'), 'utf8')).toBe('$ref.literal');
 
-        // Single-entrance Native Turn rejects PTC calls even on granted views, and preserves previous Active on disallowed adoption.
+        // A denied adoption can be corrected in this Preparing Turn. Native adoption excludes PTC.
+        expect(refreshed.turn.release()).toEqual([]);
         const next = await observation(desktop, app);
         const targetPlan = projectDesktop({ ...next, entrances: ['native'], apps: [identityOf(app)], catalog: catalogFor(desktop), capabilities: [] });
         expect(adoptPresentation(desktop, next.turn, targetPlan, { allowApp: () => false })).toMatchObject({ status: 'rejected' });
-        expect(refreshed.turn.isCurrent).toBe(true);
+        expect(next.turn.isCurrent).toBe(false);
         const latest = adopted(desktop, next.turn, targetPlan);
         expect(await latest.invokePtc(edit, { view_id: viewB.id, args: { text: 'no-ptc' } }, undefined, 'ptc-disabled', 1)).toMatchObject({
             kind: 'rejected', issue: { code: 'TOOL_UNAVAILABLE' },
@@ -324,6 +370,7 @@ it('returns a local window change for an unsampled App and rejects a replaced op
         expect(await bound.invokeNative('system-expand_app', { app_id: app.appId }, 'expand', { windowState: { appCollapsed: true } }))
             .toEqual({ kind: 'windowTransition', action: 'expandApp', target: { installationId: 'alpha', appId: app.appId, instanceId: app.instanceId } });
 
+        expect(folded.release()).toEqual([]);
         const { turn, sample } = await filesOpened(desktop, app);
         const page = sample.views.find(view => view.name === 'A.txt')!;
         const input = { app_id: app.appId, view_id: page.id };
@@ -404,16 +451,7 @@ createInterface({ input: process.stdin }).on('line', line => { if (line) receive
         const desktop = await runtime.createDesktop();
         desktop.registerApp({ installationId: 'src', name: 'src_app', command: [process.execPath, sourceModule] });
         desktop.registerApp({ installationId: 'dst', name: 'dst_app', command: [process.execPath, receiverModule] });
-        const src = await desktop.openApp('src', { policy: {
-            project({ source }) { return {
-                views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
-                refs: Object.values(source.refs).map(({ id: refId, ownerViewId: viewId }) => ({
-                    viewId, refId, ...(refId === 'secret' ? { consumers: [] } : {}),
-                })),
-                closeViewIds: [],
-            }; },
-            authorize: () => true, canReadReceipt: () => true,
-        } });
+        const src = await desktop.openApp('src');
         const dst = await desktop.openApp('dst');
         const turn = desktop.beginTurn();
         const observed = await turn.observe([src, dst]);
@@ -426,7 +464,12 @@ createInterface({ input: process.stdin }).on('line', line => { if (line) receive
         expect(props.text).toEqual({ type: 'string' });
         expect(projectedTool.inputSchema.required).toEqual(['args', 'refSlots']);
         expect((props.bounded?.anyOf as Array<{ maxLength?: number }>)?.[0]?.maxLength).toBe(6);
-        const bound = adopted(desktop, turn, plan);
+        if (plan.status !== 'ready') throw Error('Expected ready presentation');
+        const bound = adopted(desktop, turn, { ...plan, adoption: { ...plan.adoption,
+            apps: plan.adoption.apps.map(app => app.appId === src.appId ? {
+                ...app, refs: app.refs.map(ref => ref.refId === 'secret' ? { ...ref, consumers: [] } : ref),
+            } : app),
+        } });
 
         // Explicit fields and deeply nested slots use the same adopted source.
         const ok = completed(await bound.invokeNative(toolName, { args: {

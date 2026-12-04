@@ -1,5 +1,4 @@
 import { AOTUIError } from '@aotui/core';
-import type { AppInteractionPolicy } from '@aotui/core/host';
 import { captureJsonOption, captureLaunchConfig, isRecord } from './launch-config.js';
 
 export const registerAppFields = {
@@ -46,20 +45,4 @@ export function captureOptions<T extends object>(
     return captured as T;
 }
 
-type OptionFields = Readonly<Record<string, 'boolean' | 'string' | 'object' | 'function' | 'array'>>;
-
-export function capturePolicy(policy: AppInteractionPolicy | undefined): AppInteractionPolicy | undefined {
-    if (policy === undefined) return;
-    try {
-        const captured = captureOptions(policy, { project: 'function', authorize: 'function', canReadReceipt: 'function' }, 'options.policy');
-        if (captured && typeof captured.project === 'function' && typeof captured.authorize === 'function' &&
-            typeof captured.canReadReceipt === 'function') {
-            return Object.freeze({
-                project: captured.project.bind(policy),
-                authorize: captured.authorize.bind(policy),
-                canReadReceipt: captured.canReadReceipt.bind(policy),
-            });
-        }
-    } catch { /* Report the invalid policy at the lifecycle boundary. */ }
-    throw Object.assign(new TypeError('Provide project, authorize and canReadReceipt policy functions.'), { code: 'APP_INTERACTION_POLICY_INVALID' });
-}
+type OptionFields = Readonly<Record<string, 'boolean' | 'string' | 'object' | 'array'>>;

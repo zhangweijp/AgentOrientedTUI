@@ -159,3 +159,9 @@ Driver 的 `onLLMUsage(usage)` 接收 AI SDK 的 `LanguageModelUsage`。输入�
 ## AOTUI Runtime integration
 
 Hosts connecting this Driver to AOTUI Runtime use the separate `@aotui/agent-driver-adapter` package. It provides `SemanticAOTUIDrivenSource` and requires matching Runtime and Driver peers. The Driver itself does not depend on Runtime. See the adapter README for the package versions.
+
+### Source tool execution
+
+A Source handles calls with `executeTool(toolName, args, toolCallId, signal?)`.
+Pass the cancellation signal as the fourth argument when migrating a five-argument Source.
+The Driver releases each captured Source context after its tool batch and before sampling the next request.

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { AgentDriverV2 } from '@aotui/agent-driver-v2';
 
 export function scriptedProviderReply(calls, complete = true) {
@@ -9,6 +10,11 @@ export function scriptedProviderReply(calls, complete = true) {
     choices: [{ index: 0, delta, finish_reason }] }) + '\n\n';
   const tail = complete ? chunk({}, calls.length ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n' : '';
   return new Response(chunk(delta, null) + tail, { headers: { 'Content-Type': 'text/event-stream' } });
+}
+
+export function invocationIdFor(desktop, turnId, callId) {
+  assert.ok(turnId, 'The provider must execute against the original Desktop Turn');
+  return createHash('sha256').update(JSON.stringify([desktop.id, turnId, callId, null])).digest('base64url');
 }
 
 /** Exercise the real model serialization, with only HTTP transport scripted. */

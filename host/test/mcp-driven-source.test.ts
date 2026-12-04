@@ -138,7 +138,7 @@ describe('McpDrivenSource through the current Driver and model SDK', () => {
             expect(execute).toHaveBeenCalledTimes(1);
             expect(effects).toBe(1);
             expect(execute).toHaveBeenCalledWith({ value: 1 }, { toolCallId: 'mcp-owner-call', messages: [] });
-            expect(route).toHaveBeenCalledExactlyOnceWith('counter', { value: 1 }, 'mcp-owner-call', undefined, expect.any(AbortSignal));
+            expect(route).toHaveBeenCalledExactlyOnceWith('counter', { value: 1 }, 'mcp-owner-call', expect.any(AbortSignal));
             expect(getContext).toHaveBeenCalledTimes(1);
             expect((await getContext.mock.results[0].value).tools.counter).toBe(original);
             expect(original.execute).toBe(execute);

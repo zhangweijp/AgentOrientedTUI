@@ -412,9 +412,7 @@ export function projectDesktop(input: {
         if (!viewChoices.length && !closeViewIds.length) return [];
         return [{
             ...source, views: viewChoices, closeViewIds,
-            refs: refs.map(({ viewId, refId, consumers }) => ({
-                viewId, refId, ...(consumers === undefined ? {} : { consumers }),
-            })),
+            refs: refs.map(({ viewId, refId }) => ({ viewId, refId })),
         }];
     });
     const adoption = copyWireJson({ entrances, apps, systemRoutes }, PRESENTATION_WIRE_LIMITS) as unknown as PresentationAdoption;
@@ -502,9 +500,9 @@ export const SYSTEM_TOOLS = Object.freeze({
     'system-open_app': systemTool('open', 'Start an application using its installation_id from the Desktop.', { installation_id: { type: 'string' } }),
     'system-close_app': systemTool('close', 'Close the current application selected by app_id.', appFields),
     'system-collapse_app': systemTool('collapse', 'Collapse an application. Keep an optional note in its place.', { ...appFields, note: noteField }, ['app_id']),
-    'system-expand_app': systemTool('expand', 'Expand a collapsed application when the model budget allows it.', appFields),
+    'system-expand_app': systemTool('expand', 'Expand a collapsed application. The next request shows what fits its budget.', appFields),
     'system-collapse_view': systemTool('collapseView', 'Collapse an open ordinary View and optionally leave a note.', { ...viewFields, note: noteField }, ['app_id', 'view_id']),
-    'system-expand_view': systemTool('expandView', 'Expand a collapsed ordinary View when the model budget allows it.', viewFields),
+    'system-expand_view': systemTool('expandView', 'Expand a collapsed ordinary View. The next request shows what fits its budget.', viewFields),
     'system-close_view': systemTool('closeView', 'Ask an independently closable View to close, including when collapsed.', viewFields),
     'system-inspect_ref': Object.freeze({ name: DESKTOP_TOOL_NAMES.inspectRef,
         description: 'Read a selected Ref’s root schema or frozen value.', inputSchema: inspectRefSchema }),

@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import type { AppInteractionPolicy, AppObservation, InvocationContext, RegisterAppOptions, RunningApp, Turn } from '@aotui/runtime';
-import { observeOne, observationSelection } from '../fixtures/batch-two-support.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import type { AppObservation, RegisterAppOptions, RunningApp, Turn } from '@aotui/runtime';
+import { observeOne, observationSelection, trackProviderInvocations, watchUntil } from '../fixtures/batch-two-support.mjs';
 
 const consumer = process.env.AOTUI_PACKAGE_CONSUMER_DIR;
 const evidence = process.env.AOTUI_LIFECYCLE_EVIDENCE_DIR;
@@ -87,28 +88,17 @@ function adopt(turn: Turn<RunningApp>, observation: AppObservation) {
     expect(acquired.cleanupIssues).toEqual([]);
 }
 
-const grants: AppInteractionPolicy['project'] = ({ source }) => ({
-    refs: Object.values(source.refs).map(({ ownerViewId: viewId, id: refId }) => ({ viewId, refId })),
-    views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
-});
-function gate() {
-    let release!: () => void;
-    const open = new Promise<void>(resolve => { release = resolve; });
-    return { open, release };
-}
-
 it.each([undefined, true, false])('preserves the fixed Host execution gate %s over real native presentation', async (toolsEnabled) => {
     const runtime = runtimePackage.createRuntime();
     const desktop = await runtime.createDesktop();
     const source = new adapterPackage.SemanticAOTUIDrivenSource(desktop);
-    const authorized: InvocationContext[] = [];
+    const identify = trackProviderInvocations(desktop);
     try {
-        const options = { ...(toolsEnabled === undefined ? {} : { toolsEnabled }), config: { toolsEnabled: true } };
+        const trace = join(folder, 'write-' + toolsEnabled);
+        const options = { ...(toolsEnabled === undefined ? {} : { toolsEnabled }), config: { toolsEnabled: true, trace } };
         expect(desktop.registerApp(installation(options))).toBeUndefined();
         expect(desktop.listApps()).toEqual([{ status: 'registered', installationId: 'files', name: 'interaction_example', registrationId: expect.any(String) }]);
-        const app = await desktop.openApp('files', { policy: {
-            project: grants, authorize(context) { authorized.push(context); return true; }, canReadReceipt: () => true,
-        } });
+        const app = await desktop.openApp('files');
         expect(desktop.getRunningApp(app.appId, app.instanceId)).toEqual({ status: 'ready', app });
         const preview = await app.preview();
         expect(preview).toMatchObject({ status: 'previewed', views: [{ id: 'Guide', static: true }, { id: 'detail' }] });
@@ -122,6 +112,12 @@ it.each([undefined, true, false])('preserves the fixed Host execution gate %s ov
         expect(snapshot.views.find(view => view.id === 'detail')?.canClose).toBe(toolsEnabled !== false);
         adopt(turn, snapshot);
         expect(turn.inspectRef(address(app), 'value')).toEqual({ status: 'ready', value: { name: 'original' } });
+        if (toolsEnabled === false) {
+            expect(await turn.invoke({ kind: 'tool', appId: app.appId, invocationId: 'blocked',
+                toolId: JSON.stringify([app.appId, 'Detail', 'write']), viewId: 'detail', args: { text: 'blocked' } }))
+                .toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'TOOL_UNAVAILABLE' } });
+            expect(await app.readReceipt({ turnId: turn.id, invocationId: 'blocked' })).toMatchObject({ status: 'unavailable' });
+        }
         expect(turn.release()).toEqual([]);
 
         const context = await source.getContext();
@@ -138,17 +134,13 @@ it.each([undefined, true, false])('preserves the fixed Host execution gate %s ov
                     .toMatchObject({ outcomeStatus: 'failed', error: { code: 'E_HANDLER_ERROR', message: 'Business declined' } });
                 expect(await context.executeTool?.(write, { args: { text: 'throw' } }, 'throw'))
                     .toMatchObject({ outcomeStatus: 'unknown' });
-                expect(authorized).toMatchObject([
-                    { source: { tool: { name: 'choose' } }, rawArgs: { selected: address(app) } },
-                    { source: { tool: { name: 'write' } }, rawArgs: { text: 'declined' } },
-                    { source: { tool: { name: 'write' } }, rawArgs: { text: 'throw' } },
-                ]);
-                const [, declined, thrown] = authorized;
-                expect(await app.readReceipt(declined!.invocationId))
+                expect(await app.readReceipt(identify('declined')))
                     .toMatchObject({ status: 'completed', result: { success: false, error: { code: 'E_HANDLER_ERROR' } } });
-                expect(await app.readReceipt(thrown!.invocationId)).toMatchObject({ status: 'unknown', admitted: true });
+                expect(await app.readReceipt(identify('throw'))).toMatchObject({ status: 'unknown', admitted: true });
             } else {
-                expect(authorized).toEqual([]);
+                expect(context.tools[write]).toBeUndefined();
+                expect(context.tools['system-close_view']).toBeUndefined();
+                await expect(readFile(trace)).rejects.toMatchObject({ code: 'ENOENT' });
             }
             facts.push({ toolsEnabled, declared, previewHasGuide: true });
         } finally { await context.release?.(); }
@@ -158,49 +150,32 @@ it.each([undefined, true, false])('preserves the fixed Host execution gate %s ov
     }
 });
 
-it.each(['project', 'authorize'] as const)('joins in-flight %s before physical ownership is reported released', async mode => {
+it('keeps the original Command owned during a late observation until its actual exit', async () => {
     const runtime = runtimePackage.createRuntime({ worker: { timeoutMs: 3_000 } });
     const desktop = await runtime.createDesktop();
-    const started = gate(), held = gate();
-    const trace = join(folder, mode + '.trace');
+    const sampleFolder = await mkdtemp(join(folder, 'late-sample-'));
+    const gate = join(sampleFolder, 'release-sample');
+    const script = fileURLToPath(new URL('../../runtime/src/e2e-test/fixtures/neutral-raw.py', import.meta.url));
     try {
-        desktop.registerApp(installation({ config: { trace } }));
-        const policy: AppInteractionPolicy = {
-            project: async context => {
-                if (mode === 'project') { started.release(); await held.open; }
-                return grants(context);
-            },
-            authorize: async () => {
-                if (mode === 'authorize') { started.release(); await held.open; }
-                return true;
-            },
-            canReadReceipt: () => true,
-        };
-        const app = await desktop.openApp('files', { policy });
+        desktop.registerApp({ installationId: 'sample', name: 'sample',
+            command: ['python3', '-B', script, 'late-sample'], config: { folder: sampleFolder } });
+        const app = await desktop.openApp('sample');
         const turn = desktop.beginTurn();
-        const operation = mode === 'project' ? observeOne(turn, app) : (async () => {
-            try {
-                const observed = await observeOne(turn, app);
-                if (observed.status !== 'observed') throw new Error(observed.issue.message);
-                const snapshot: AppObservation = observed.observation;
-                adopt(turn, snapshot);
-                return await turn.invoke({ kind: 'tool', appId: app.appId, invocationId: 'during-policy',
-                    viewId: 'detail', toolId: snapshot.tools.find(tool => tool.name === 'write')!.id, args: { text: 'must not run' } });
-            } finally { expect(turn.release()).toEqual([]); }
-        })();
-        await started.open;
-        const close = mode === 'project' ? app.beginClose() : runtime.beginClose();
+        const operation = observeOne(turn, app);
+        await watchUntil(() => existsSync(join(sampleFolder, 'sample-held')));
+        const pid = Number(await readFile(join(sampleFolder, 'command-pid'), 'utf8'));
+        const close = app.beginClose();
         expect(await close.wait({ timeoutMs: 0 })).toMatchObject({ status: 'deadline', report: { resourcesReleased: false } });
-        held.release();
-        const outcome = await operation;
-        expect(outcome).toMatchObject({ status: 'rejected' });
-        if (mode === 'authorize') expect(outcome).toMatchObject({ admitted: false });
-        else expect(turn.release()).toEqual([]);
+        expect(() => process.kill(pid, 0)).not.toThrow();
+        await writeFile(gate, '');
+        expect(await operation).toMatchObject({ status: 'rejected' });
+        expect(turn.release()).toEqual([]);
         expect(await close.completion).toMatchObject({ resourcesReleased: true });
-        await expect(readFile(trace)).rejects.toMatchObject({ code: 'ENOENT' });
-        facts.push({ mode, pendingClose: true, noHandlerEntry: true });
+        expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+        expect(existsSync(join(sampleFolder, 'writes'))).toBe(false);
+        facts.push({ sampling: 'Command', pendingClose: true, processExited: true, noHandlerEntry: true });
     } finally {
-        held.release();
+        await writeFile(gate, '');
         await runtime.beginClose().completion;
     }
 }, 10_000);

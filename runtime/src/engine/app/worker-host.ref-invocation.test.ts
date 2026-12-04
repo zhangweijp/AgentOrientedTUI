@@ -2,7 +2,6 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import type { AppObservation, JsonObject, Turn } from '@aotui/core';
-import type { AppInteractionPolicy, InvocationContext } from '@aotui/core/host';
 import { createAppId, createDesktopId } from '../../spi/core/id-factory.js';
 import type { AppExecutionEvent, AppExecutionRequest, ExecutionReply } from '../../spi/runtime/execution-backend.js';
 import { authorSdk, executionHostFixture } from './__tests__/execution-host-fixture.js';
@@ -76,26 +75,11 @@ type ToolReply = Extract<ExecutionReply, { status: 'tool' }>;
 
 async function start(route: string, interceptReply?: (reply: ToolReply, emit: (event: AppExecutionEvent) => void) => void) {
     const app = await fixture.app(appSource), log = join(app.folder, 'entries');
-    const authorized: InvocationContext[] = [];
     const dispatched: Array<Extract<AppExecutionRequest, { kind: 'invoke'; operation: 'tool' }>> = [];
     let exited = false;
-    const policy: AppInteractionPolicy = {
-        project({ source }) { return {
-            views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), closeViewIds: [],
-            refs: Object.values(source.refs).filter(ref => ref.id !== 'excluded').map(ref => ({
-                viewId: ref.ownerViewId, refId: ref.id,
-                ...(ref.id === 'private' || ref.id === 'protected' ? { consumers: source.views
-                    .filter(view => ref.id === 'protected' || view.id === ref.ownerViewId)
-                    .map(view => ({ appId: source.appId, instanceId: source.instanceId,
-                        viewId: view.id, viewInstanceId: view.viewInstanceId })) } : {}),
-            })),
-        }; },
-        authorize(context) { authorized.push(context); return true; },
-        canReadReceipt: () => true,
-    };
     const host = new fixture.AppWorkerHost({
         appId: createAppId(route), desktopId: createDesktopId('refs'), instanceId: route + '-run',
-        name: 'reference_fixture', installationId: route, appModulePath: app.modulePath, config: { log }, policy,
+        name: 'reference_fixture', installationId: route, appModulePath: app.modulePath, config: { log },
         backend: { start(launch, emit) {
             const worker = fixture.nodeWorkerBackend.start(launch, event => {
                 if (event.kind === 'exited') exited = true;
@@ -110,7 +94,7 @@ async function start(route: string, interceptReply?: (reply: ToolReply, emit: (e
     });
     cleanup.push(async () => { expect((await host.beginClose().completion).resourcesReleased).toBe(true); });
     await host.start();
-    return { host, authorized, dispatched, log, exited: () => exited };
+    return { host, dispatched, log, exited: () => exited };
 }
 
 function invoke(turn: Turn, snapshot: AppObservation, invocationId: string, tool: 'named' | 'select' | 'count', args: JsonObject, view = 'owner', slots?: readonly string[]) {
@@ -136,7 +120,13 @@ async function adopt(...hosts: Awaited<ReturnType<typeof start>>[]) {
         const result = turn.adopt({ apps: snapshots.map(snapshot => ({
             appId: snapshot.appId, instanceId: snapshot.instanceId,
             views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
-            refs: snapshot.refs.filter(ref => ref.refId !== 'unselected').map(({ viewId, refId, consumers }) => ({ viewId, refId, ...(consumers ? { consumers } : {}) })),
+            refs: snapshot.refs.filter(ref => ref.refId !== 'unselected' && ref.refId !== 'excluded').map(({ viewId, refId }) => ({
+                viewId, refId, ...(refId === 'private' || refId === 'protected' ? {
+                    consumers: snapshot.views.filter(view => refId === 'protected' || view.id === viewId)
+                        .map(view => ({ appId: snapshot.appId, instanceId: snapshot.instanceId,
+                            viewId: view.id, viewInstanceId: view.viewInstanceId })),
+                } : {}),
+            })),
             closeViewIds: [],
         })) });
         if (result.status !== 'adopted') throw new Error(JSON.stringify(result));
@@ -161,7 +151,6 @@ it('refuses a real 500 KiB × 200 cross-App expansion before encoding or enterin
         expect(await invoke(turn, receiver!, 'too-large', 'count', { chunks: Array(200).fill(address) }))
             .toMatchObject(refused('REF_ARGUMENT_BUDGET_EXCEEDED'));
         expect(encoder.mock.calls.every(([text]) => (text?.length ?? 0) < 16 * 1024)).toBe(true);
-        expect(target.authorized).toHaveLength(0);
         expect(target.dispatched).toHaveLength(0);
         await expect(readFile(target.log, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
     } finally { encoder.mockRestore(); }
@@ -189,9 +178,6 @@ it('preserves own Ref parameter names, ordinary syntax, and exact data through t
     expect(args).toEqual(expected);
     expect(ownNames.every(name => Object.hasOwn(args, name))).toBe(true);
     expect(result.result.data).toMatchObject({ target: 'owner', frozen: true, nestedFrozen: true });
-    expect(run.authorized).toHaveLength(1);
-    expect(run.authorized[0]).toMatchObject({ rawArgs: input, effectiveArgs: expected });
-    expect(run.authorized[0]!.refSources.map(ref => ref.targetPath[0])).toEqual([...ownNames].sort());
     expect(run.dispatched).toHaveLength(1);
     expect(run.dispatched[0]).toMatchObject({ input: expected });
     expect(run.dispatched[0]).not.toHaveProperty('rawArgs');
@@ -230,8 +216,6 @@ it('enforces receiving-page grants and uses the original Ref after its source Wo
     }
     expect(await invoke(turn, target!, 'wrong-shape', 'select', { file: address('files') }))
         .toMatchObject(refused('REF_VALUE_UNSUPPORTED'));
-    expect(source.authorized).toEqual([]);
-    expect(reader.authorized).toEqual([]);
     expect(source.dispatched).toEqual([]);
     expect(reader.dispatched).toEqual([]);
 
@@ -239,8 +223,6 @@ it('enforces receiving-page grants and uses the original Ref after its source Wo
         .toMatchObject(completed('owner', 'private value'));
     expect(await invoke(turn, original!, 'same-app-protected', 'select', { file: address('protected') }, 'sibling'))
         .toMatchObject(completed('sibling', 'protected value'));
-    const originalSampleId = source.authorized[0]!.source.snapshotId;
-    expect(typeof originalSampleId).toBe('string');
     const close = await source.host.beginClose().completion;
     expect(close).toMatchObject({ ok: true, resourcesReleased: true });
     expect(source.exited()).toBe(true);
@@ -250,10 +232,7 @@ it('enforces receiving-page grants and uses the original Ref after its source Wo
     expect(turn.inspectRef(address('public'), 'value')).toEqual({ status: 'ready', value: publicValue });
     expect(await invoke(turn, target!, 'after-exit', 'select', { file: address('files[0]') }))
         .toMatchObject(completed('owner', 'public value'));
-    expect(reader.authorized[0]!.refSources).toEqual([expect.objectContaining({
-        appId: original!.appId, instanceId: original!.instanceId, snapshotId: originalSampleId,
-        viewInstanceId: view.viewInstanceId, refId: 'files', path: [0], value: publicValue,
-    })]);
+    expect(reader.dispatched[0]).toMatchObject({ input: { file: publicValue } });
     expect(reader.dispatched).toHaveLength(1);
     expect(await readFile(reader.log, 'utf8')).toBe('"owner"\n');
 });
@@ -281,7 +260,7 @@ it('ignores unrelated replies, settles unknown on correlated protocol fault, and
             { ...reply, id: 'other-request' },
         ] as const) {
             emit(unrelated);
-            expect(await run.host.interaction.readReceipt('delayed')).toMatchObject({ status: 'pending', admitted: true });
+            expect(await run.host.interaction.readReceipt({ turnId: turn.id, invocationId: 'delayed' })).toMatchObject({ status: 'pending', admitted: true });
         }
         expect(await invoke(turn, snapshot!, 'while-pending', 'select', { file })).toMatchObject(refused('INVOCATION_BUSY'));
 
@@ -289,11 +268,11 @@ it('ignores unrelated replies, settles unknown on correlated protocol fault, and
         emit(malformed);
         const receipt = await actual;
         expect(receipt).toMatchObject({ status: 'unknown', admitted: true, issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
-        expect(await run.host.interaction.readReceipt('delayed')).toEqual(receipt);
+        expect(await run.host.interaction.readReceipt({ turnId: turn.id, invocationId: 'delayed' })).toEqual(receipt);
         expect(await invoke(turn, snapshot!, 'while-unknown-held', 'select', { file })).toMatchObject(refused('INVOCATION_BUSY'));
     } finally { emit(reply); }
-    expect(await run.host.interaction.readReceipt('delayed')).toMatchObject({ status: 'unknown', admitted: true, issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
-    expect(await invoke(turn, snapshot!, 'delayed', 'select', { file })).toMatchObject({ status: 'unknown', admitted: true, issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
+    expect(await run.host.interaction.readReceipt({ turnId: turn.id, invocationId: 'delayed' })).toMatchObject({ status: 'unknown', admitted: true, issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
+    expect(await invoke(turn, snapshot!, 'delayed', 'select', { file })).toMatchObject(refused('INVOCATION_ALREADY_ADMITTED'));
     expect(run.dispatched).toHaveLength(1);
     expect(await readFile(run.log, 'utf8')).toBe('"owner"\n');
     expect(await invoke(turn, snapshot!, 'after-release', 'select', { file })).toMatchObject(completed('owner', 'public value'));

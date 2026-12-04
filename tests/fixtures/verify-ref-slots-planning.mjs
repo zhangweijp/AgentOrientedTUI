@@ -56,10 +56,10 @@ function rowChanges(before, after) {
     }));
 }
 
-async function attach(runtime, id, file, policy) {
+async function attach(runtime, id, file) {
     const desktop = await runtime.createDesktop({ id });
     desktop.registerApp({ installationId: 'planning', name: 'planning_app', modulePath: resolve(entry), config: { planningDbPath: file } });
-    const app = await desktop.openApp('planning', policy && { policy });
+    const app = await desktop.openApp('planning');
     return { desktop, app };
 }
 
@@ -179,21 +179,7 @@ try {
         const runtime = createRuntime();
         let source;
         try {
-            const authorizations = [];
-            let requireOrigin = false;
-            const policy = {
-                project: ({ source }) => ({
-                    views: source.views.map(({ id, toolIds }) => ({ viewId: id, toolIds })),
-                    refs: Object.values(source.refs).map(({ ownerViewId: viewId, id: refId }) => ({ viewId, refId })),
-                    closeViewIds: [],
-                }),
-                authorize(call) {
-                    authorizations.push(call);
-                    return !requireOrigin || call.source.tool.name !== 'complete_task' || call.refSources.length === 1;
-                },
-                canReadReceipt: () => true,
-            };
-            const trial = await attach(runtime, 'ref_main', file, policy);
+            const trial = await attach(runtime, 'ref_main', file);
             const other = await attach(runtime, 'ref_other', file);
             const seed = (instance, title, tasks) => low(instance, 'create_plan', title, { title, description: 'Plan summary',
                 phases: [{ title: 'Build', tasks }] });
@@ -230,17 +216,14 @@ try {
                     assert.equal(bad.result.error.code, 'TASK_NOT_FOUND');
                     assert.deepEqual(rows(file), before);
                 }
-                const count = authorizations.length;
                 const malformed = await low(trial, 'complete_task', 'type', { task_id: { id: target.id } });
                 assert.equal(malformed.issue.code, 'TOOL_INVALID_ARGS');
-                assert.equal(authorizations.length, count);
-                requireOrigin = true;
-                assert.equal((await low(trial, 'complete_task', 'needs-origin', { task_id: target.id })).issue.code, 'INVOCATION_PERMISSION_DENIED');
-                requireOrigin = false;
+                const hidden = await low(trial, 'complete_task', 'missing-ref',
+                    { task_id: 'planning_app.plan_detail.missing[0].id' }, ['task_id']);
+                assert.equal(hidden.issue.code, 'REF_NOT_VISIBLE');
                 assert.deepEqual(rows(file), before);
             }
             source = new SemanticAOTUIDrivenSource(trial.desktop);
-            const start = authorizations.length;
             let result, model;
             if (live) model = await modelTask(source, file, target.id);
             else if (mode === 'direct') completed(await low(trial, 'complete_task', 'complete', { task_id: target.id }));
@@ -269,16 +252,11 @@ try {
             }
             const after = rows(file);
             const expected = before.map(row => row.id === target.id ? { ...row, status: 'completed' } : row);
-            const calls = authorizations.slice(start);
             const baselineById = new Map(before.map(row => [row.id, row]));
             report[mode] = { ...report[mode], model, success: model?.success ?? isDeepStrictEqual(after, expected),
-                changedRows: after.filter(row => row.status !== baselineById.get(row.id)?.status).map(({ title, plan, status }) => ({ title, plan, status })),
-                sources: calls.flatMap(call => call.refSources.map(({ address, targetPath }) => ({ address, targetPath }))) };
+                changedRows: after.filter(row => row.status !== baselineById.get(row.id)?.status).map(({ title, plan, status }) => ({ title, plan, status })) };
             if (!live) {
                 assert.deepEqual(after, expected);
-                assert.equal(calls.length, 1);
-                assert.equal(calls[0].refSources.length, mode === 'direct' || mode === 'console-import' ? 0 : 1);
-                if (!baseline && calls[0].refSources.length) assert.deepEqual(calls[0].refSources[0].targetPath, ['task_id']);
                 const phase = 'planning_app.plan_detail.current_phase';
                 const receipt = await low(trial, 'complete_phase', 'phase',
                     baseline ? { phase } : { phase_id: phase + '.id' }, baseline ? [{ param: 'phase' }] : ['phase_id']);

@@ -2,9 +2,9 @@ import { expect, it } from 'vitest';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createRuntime, readAppManifest, type AppLaunchConfig, type InvocationContext, type RunningApp } from '@aotui/runtime';
+import { createRuntime, readAppManifest, type AppLaunchConfig, type RunningApp } from '@aotui/runtime';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
-import { inspectObservation, modelCall, observeOne, watchUntil } from '../fixtures/batch-two-support.mjs';
+import { inspectObservation, modelCall, observeOne, trackProviderInvocations, watchUntil } from '../fixtures/batch-two-support.mjs';
 import { localModel, sourceContext, userText, wireTools } from '../fixtures/provider-mode-local.mjs';
 
 const views = (body: Parameters<typeof userText>[0]) =>
@@ -24,15 +24,8 @@ async function demo(packageDir: string, initialize?: (folder: string) => Promise
     try {
         const appFolder = join(process.cwd(), 'demo-apps', packageDir);
         const { metadata, modulePath } = await readAppManifest(appFolder);
-        const authorized: InvocationContext[] = [];
-        const desktop = await runtime.createDesktop({ policyForApp: () => ({
-            project: ({ source }) => ({
-                refs: Object.values(source.refs).map(({ ownerViewId: viewId, id: refId }) => ({ viewId, refId })),
-                views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
-            }),
-            authorize(context) { authorized.push(context); return true; },
-            canReadReceipt: () => true,
-        }) });
+        const desktop = await runtime.createDesktop();
+        const identify = trackProviderInvocations(desktop);
         const config = { ...await initialize?.(folder), AOTUI_DATA_DIR: join(folder, 'app-data') };
         desktop.registerApp({ installationId: packageDir, name: metadata.app_name, modulePath, config });
         source = new SemanticAOTUIDrivenSource(desktop);
@@ -47,19 +40,13 @@ async function demo(packageDir: string, initialize?: (folder: string) => Promise
         const running = access.app;
         const invoke = async (operation: string, id: string, input: object) => {
             const name = app.appId + '-' + operation;
-            const before = authorized.length;
-            const request = await run!.step(id, [modelCall(id, name, input)]);
+            let lookup = { turnId: '', invocationId: '' };
+            const request = await run!.step(id, [modelCall(id, name, input)], () => { lookup = identify(id); });
             const tool = wireTools(request.body).find((item: { name: string }) => item.name === name);
             expect(tool).toBeDefined();
             expect(run!.results.get(id)).toMatchObject({ outcomeStatus: 'succeeded' });
-            const calls = authorized.slice(before);
-            expect(calls).toHaveLength(1);
-            const { source, invocationId } = calls[0]!;
-            if (source.kind !== 'tool') throw new Error('Expected a business Tool invocation.');
-            expect(source).toMatchObject({ appId: running.appId, instanceId: running.instanceId });
-            expect(source.tool.viewType + '-' + source.tool.name).toBe(operation);
-            expect(invocationId).not.toBe(id);
-            expect(await running.readReceipt(invocationId)).toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
+            expect(lookup.invocationId).not.toBe(id);
+            expect(await running.readReceipt(lookup)).toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
             return { request: request.body, tool };
         };
         return { folder, desktop, running, run, close, invoke, appId: app.appId };

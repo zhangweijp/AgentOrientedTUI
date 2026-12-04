@@ -177,7 +177,7 @@ it.each([
     ]) {
         primary.emit(unrelated);
     }
-    expect(await primary.host.interaction.readReceipt('inv-1')).toMatchObject({ status: 'pending', admitted: true });
+    expect(await primary.host.interaction.readReceipt({ turnId: first.turn.id, invocationId: 'inv-1' })).toMatchObject({ status: 'pending', admitted: true });
 
     // A failing control request (observe) must stay isolated from the active business invocation.
     primary.setObserveInterceptor((observeReply) => {
@@ -185,7 +185,7 @@ it.each([
         primary.emit({ kind: 'reply', id: observeReply.id, appId: reply.appId, instanceId: reply.instanceId, status: 'done', unexpected: true });
     });
     expect(await primary.host.preview()).toMatchObject({ status: 'rejected', issue: { code: 'APP_PROTOCOL_INVALID' } });
-    expect(await primary.host.interaction.readReceipt('inv-1')).toMatchObject({ status: 'pending', admitted: true });
+    expect(await primary.host.interaction.readReceipt({ turnId: first.turn.id, invocationId: 'inv-1' })).toMatchObject({ status: 'pending', admitted: true });
 
     // Deliver the correlated bad reply for the active business invocation.
     const badEvent: Record<string, unknown> = (() => {
@@ -210,8 +210,8 @@ it.each([
 
     const receipt = await inFlight;
     expect(receipt).toMatchObject({ status: 'unknown', admitted: true, invocationId: 'inv-1', issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
-    expect(await primary.host.interaction.readReceipt('inv-1')).toEqual(receipt);
-    expect(await toolInvoke(first.turn, first.snapshot, 'inv-1', { label: 'write-once' })).toEqual(receipt);
+    expect(await primary.host.interaction.readReceipt({ turnId: first.turn.id, invocationId: 'inv-1' })).toEqual(receipt);
+    expect(await toolInvoke(first.turn, first.snapshot, 'inv-1', { label: 'write-once' })).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
     expect(await toolInvoke(first.turn, first.snapshot, 'blocked-while-held', { label: 'must-not-enter' }))
         .toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_BUSY' } });
 
@@ -222,8 +222,8 @@ it.each([
 
     // Late legitimate completion on the healthy connection releases the slot WITHOUT rewriting the delivered unknown receipt.
     emit(reply);
-    expect(await primary.host.interaction.readReceipt('inv-1')).toEqual(receipt);
-    expect(await toolInvoke(first.turn, first.snapshot, 'inv-1', { label: 'write-once' })).toEqual(receipt);
+    expect(await primary.host.interaction.readReceipt({ turnId: first.turn.id, invocationId: 'inv-1' })).toEqual(receipt);
+    expect(await toolInvoke(first.turn, first.snapshot, 'inv-1', { label: 'write-once' })).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
     expect(await readWrites(primary.folder)).toEqual(['write-once']);
 
     expect(await toolInvoke(first.turn, first.snapshot, 'inv-2', { label: 'second-write' }))
@@ -378,7 +378,7 @@ rl.on('line', line => {
 
         const first = await toolInvoke(turn, snapshot, 'cmd-1', { label: 'cmd-once', corrupt: true });
         expect(first).toMatchObject({ status: 'unknown', admitted: true, invocationId: 'cmd-1', issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
-        expect(await host.interaction.readReceipt('cmd-1')).toEqual(first);
+        expect(await host.interaction.readReceipt({ turnId: turn.id, invocationId: 'cmd-1' })).toEqual(first);
         expect(await toolInvoke(turn, snapshot, 'cmd-busy', { label: 'blocked', corrupt: false }))
             .toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_BUSY' } });
         expect(await readWrites(folder)).toEqual(['cmd-once']);
@@ -388,7 +388,7 @@ rl.on('line', line => {
                 const retry = await toolInvoke(turn, snapshot, 'cmd-after-' + Date.now(), { label: 'after-late', corrupt: false });
                 expect(retry).toMatchObject({ status: 'completed', admitted: true, result: { success: true, data: { label: 'after-late' } } });
             }, { timeout: 2_000 });
-            expect(await host.interaction.readReceipt('cmd-1')).toEqual(first);
+            expect(await host.interaction.readReceipt({ turnId: turn.id, invocationId: 'cmd-1' })).toEqual(first);
             expect(await readWrites(folder)).toEqual(['cmd-once', 'after-late']);
         } else {
             const report = await host.beginClose().completion;
@@ -475,7 +475,8 @@ it('Custom backend settles unknown on correlated bad reply, waits for physical e
         report: { state: 'closing', resourcesReleased: false, unresolvedInvocations: [{ invocationId: 'custom-1', status: 'unknown' }] },
     });
 
-    // Physical exit arrives -> resources release and report settles with unknown preserved.
+    expect(terminated).toBe(true);
+    // Physical exit arrives after the immediate termination request.
     emitEvent({ kind: 'exited' });
     const settled = await closing.completion;
     expect(settled).toMatchObject({
@@ -484,5 +485,4 @@ it('Custom backend settles unknown on correlated bad reply, waits for physical e
         ok: false,
         unresolvedInvocations: [{ invocationId: 'custom-1', status: 'unknown' }],
     });
-    expect(terminated).toBe(false);
 });

@@ -7,11 +7,12 @@ import type { ScopedConsoleExecutor } from './node-process.js';
 import { copyWireJson } from '@aotui/core';
 import { parseRefAddress } from '@aotui/core/host';
 import { record } from './program-wire.js';
-import { consoleInputCapacity, prepareConsoleInputs } from './inputs.js';
+import { consoleInputCapacity, prepareConsoleInputs, type ConsoleInputs } from './inputs.js';
 
 export { RUN_CODE };
 export interface ConsoleRoutedCall { result: ToolResult; receipt?: Receipt; pending?: PendingAppReceipt; admitted?: boolean }
 type Dispatch = (name: string, args: Record<string, unknown>, slot: number, signal: AbortSignal, refSlots?: readonly string[]) => Promise<ConsoleRoutedCall>;
+type ConsoleTurn = Pick<Turn, 'readRefs' | 'isCurrent'>;
 
 const reject = (id: string, code: string, message: string): ToolResult =>
     ({ toolName: RUN_CODE, toolCallId: id, outcomeStatus: 'rejected', error: { code, message } });
@@ -36,7 +37,7 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
     issues: readonly Readonly<{ tool: string; path: string }>[];
     tool: Tool;
     bindingsMessage: string;
-    execute(args: unknown, id: string, turn: Pick<Turn, 'readRefs'>, signal: AbortSignal, dispatch: Dispatch,
+    execute(args: unknown, id: string, turn: ConsoleTurn, signal: AbortSignal, dispatch: Dispatch,
         remember: (locator: PendingAppReceipt, result: ToolResult) => void): Promise<ToolResult>;
 } {
     const sdk = consoleDeclarations(tools, refs);
@@ -57,12 +58,11 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
         ...sdk.issues.map(issue => 'Program binding omitted for ' + JSON.stringify(issue.tool) + ' at ' + issue.path + '.'),
         '```ts', sdk.declaration, '```',
     ].join('\n');
-    const calls = new Map<string, { readonly fingerprint: string; readonly result: Promise<ToolResult> }>();
+    const calls = new Set<string>();
 
-    async function run(code: string, imports: readonly string[], reset: boolean, callId: string, turn: Pick<Turn, 'readRefs'>,
-        signal: AbortSignal, dispatch: Dispatch, remember: (locator: PendingAppReceipt, result: ToolResult) => void): Promise<ToolResult> {
-        const inputs = prepareConsoleInputs(turn, imports);
-        if (inputs.status === 'rejected') return reject(callId, inputs.issue.code, inputs.issue.message);
+    async function run(code: string, imports: readonly string[], reset: boolean, callId: string, turn: ConsoleTurn,
+        inputs: Extract<ConsoleInputs, { status: 'ready' }>, signal: AbortSignal, dispatch: Dispatch,
+        remember: (locator: PendingAppReceipt, result: ToolResult) => void): Promise<ToolResult> {
         const subcalls: Array<{ invocationId: string; toolName: string; status: string; admitted?: boolean; code?: string }> = [];
         const pending: PendingAppReceipt[] = [];
         const result = await executor({
@@ -97,36 +97,42 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
 
     return {
         bindingsMessage, names: bindings, issues: sdk.issues, tool: { description, inputSchema: jsonSchema(schema) },
-        execute(args: unknown, id: string, turn: Pick<Turn, 'readRefs'>, signal: AbortSignal, dispatch: Dispatch,
+        async execute(args: unknown, id: string, turn: ConsoleTurn, signal: AbortSignal, dispatch: Dispatch,
             remember: (locator: PendingAppReceipt, result: ToolResult) => void): Promise<ToolResult> {
             let input: Record<string, unknown>;
             try {
                 const captured = copyWireJson(args, consoleInputLimits);
                 if (!record(captured)) throw new Error();
                 input = captured;
-            } catch { return Promise.resolve(reject(id, 'CONSOLE_INVALID_INPUT', 'Supply a bounded closed JSON object.')); }
+            } catch { return reject(id, 'CONSOLE_INVALID_INPUT', 'Supply a bounded closed JSON object.'); }
             const { code, imports, reset } = input;
-            if (typeof code !== 'string' || !code.trim() || Buffer.byteLength(code) > 24 * 1024 ||
+            if (typeof id !== 'string' || !id || Buffer.byteLength(id) > consoleInputLimits.maxCanonicalBytes ||
+                typeof code !== 'string' || !code.trim() || Buffer.byteLength(code) > 24 * 1024 ||
                 Object.keys(input).some(key => key !== 'code' && key !== 'imports' && key !== 'reset') ||
                 (reset !== undefined && typeof reset !== 'boolean') ||
                 (imports !== undefined && (!Array.isArray(imports) || imports.length > maxImports ||
                     imports.some(path => typeof path !== 'string' || !parseRefAddress(path))))) {
-                return Promise.resolve(reject(id, 'CONSOLE_INVALID_INPUT',
-                    'Supply JavaScript up to 24 KiB, an optional bounded imports list, and an optional boolean reset.'));
+                return reject(id, 'CONSOLE_INVALID_INPUT',
+                    'Supply a call ID, JavaScript up to 24 KiB, an optional bounded imports list, and an optional boolean reset.');
             }
             const selected = imports === undefined ? [] : [...imports as string[]];
-            const fingerprint = JSON.stringify([code, selected, reset === true]);
-            const prior = calls.get(id);
-            if (prior) return prior.fingerprint === fingerprint ? prior.result :
-                Promise.resolve(reject(id, 'INVOCATION_ID_CONFLICT', 'This call ID already ran a different Console program.'));
-            if (calls.size >= 16) return Promise.resolve(reject(id, 'CONSOLE_CALL_CAPACITY', 'Prepare a new turn before running more programs.'));
-            let resolve!: (value: ToolResult) => void;
-            const result = new Promise<ToolResult>(done => { resolve = done; });
-            calls.set(id, { fingerprint, result });
-            void run(code, selected, reset === true, id, turn, signal, dispatch, remember)
-                .catch(() => reject(id, 'CONSOLE_UNAVAILABLE', 'The program environment could not be prepared.'))
-                .then(resolve);
-            return result;
+            function admissionIssue() {
+                if (!turn.isCurrent) return reject(id, 'TURN_NOT_ACTIVE', 'Use the currently adopted Desktop turn.');
+                if (calls.has(id)) return reject(id, 'CONSOLE_ALREADY_EXECUTED',
+                    'This Console call has already entered execution. Check its child receipts and App state.');
+                if (signal.aborted) return reject(id, 'CONSOLE_CANCELLED', 'Console execution was cancelled.');
+                if (calls.size >= 16) return reject(id, 'CONSOLE_CALL_CAPACITY', 'Prepare a new turn before running more programs.');
+            }
+            try {
+                const blocked = admissionIssue();
+                if (blocked) return blocked;
+                const inputs = prepareConsoleInputs(turn, selected);
+                if (inputs.status === 'rejected') return reject(id, inputs.issue.code, inputs.issue.message);
+                const changed = admissionIssue();
+                if (changed) return changed;
+                calls.add(id);
+                return await run(code, selected, reset === true, id, turn, inputs, signal, dispatch, remember);
+            } catch { return reject(id, 'CONSOLE_UNAVAILABLE', 'The program environment could not be prepared.'); }
         },
     };
 }

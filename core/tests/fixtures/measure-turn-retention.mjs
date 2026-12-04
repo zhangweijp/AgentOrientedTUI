@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHostedAppInteraction, createSnapshotCore, createTurnCoordinator } from '../../dist/host.js';
-import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator } from '../../dist/producer.js';
+import { AppProducer } from '../../dist/producer.js';
 
 const mib = 1024 * 1024;
 const mem = () => {
@@ -14,12 +14,12 @@ const report = (event, values) => console.log(JSON.stringify({ event, ...values 
 const opt = process.argv[2];
 const identity = { appId: 'work', instanceId: 'turn-measure' };
 const core = createSnapshotCore(identity);
-const pages = createViewOwnedTools(identity.appId, identity.instanceId);
-const projection = new SemanticProjectionCoordinator({ identity: () => identity });
+
+const projection = new AppProducer(identity.appId, identity.instanceId);
 const schema = { type: 'object', properties: { mode: { type: 'string' }, text: { type: 'string' } }, required: ['mode'] };
 const entered = Promise.withResolvers(), complete = Promise.withResolvers();
 let executions = 0;
-pages.defineViewTypes([{ name: 'Page', multiplicity: 'single', contextual: false, tools: [{
+projection.defineViewTypes([{ name: 'Page', multiplicity: 'single', contextual: false, tools: [{
         name: 'save', description: 'Save', inputSchema: schema, async execute({ mode }) {
             const index = ++executions;
             if (mode === 'hold') { entered.resolve(); await complete.promise; }
@@ -31,24 +31,21 @@ pages.defineViewTypes([{ name: 'Page', multiplicity: 'single', contextual: false
         },
     }],
 }]);
-const commit = commitAppFrame(projection, pages, () => ({ views: [{
+const commit = projection.commit(() => ({ views: [{
     type: 'Page', body: 'Save a document', refs: [],
 }] }));
 assert.equal(commit.ok, true);
-assert.equal(projection.publishTo(core.committer, pages.viewTypes()).status, 'published');
+assert.equal(projection.publishTo(core.committer, { includeViewTypes: true }).status, 'published');
 const desktop = createTurnCoordinator();
 const { interaction, control } = createHostedAppInteraction(core.store, {
-    ...identity, policy: {
-        project: ({ source }) => ({ views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), refs: [], closeViewIds: [] }),
-        authorize: () => true, canReadReceipt: () => true,
-    }, async sampleProjection() {
+    ...identity, async sampleProjection() {
         const latest = core.store.readLatest(identity.appId);
         assert.equal(latest.status, 'ready');
         const acquired = core.store.acquire(latest.snapshot.id);
         assert.equal(acquired.status, 'acquired');
         return { status: 'sampled', hold: acquired.hold, execution: {
             resolve: source => ({ async execute({ effectiveArgs }, context) {
-                return pages.invokeTypeTool(source.tool, source.receiver, effectiveArgs, context);
+                return projection.invokeTypeTool(source.tool, source.receiver, effectiveArgs, context);
             } }),
         } };
     },
@@ -81,13 +78,14 @@ try {
         const settled = performance.now();
         assert.equal(item.status, 'completed');
         await delay(Math.max(0, 59_000 - (performance.now() - settled)));
-        assert.equal((await interaction.readReceipt('wall-clock')).status, 'completed');
+        assert.equal((await interaction.readReceipt({ turnId: first.turn.id, invocationId: 'wall-clock' })).status, 'completed');
         const presentMs = performance.now() - settled;
         await delay(Math.max(0, 60_080 - (performance.now() - settled)));
-        assert.equal((await interaction.readReceipt('wall-clock')).status, 'unavailable');
+        assert.equal((await interaction.readReceipt({ turnId: first.turn.id, invocationId: 'wall-clock' })).status, 'unavailable');
         const replay = await first.invoke('wall-clock', 'small');
-        assert.equal(replay.status, 'unavailable');
-        assert.equal(replay.admitted, true);
+        assert.equal(replay.status, 'rejected');
+        assert.equal(replay.admitted, false);
+        assert.equal(replay.issue.code, 'INVOCATION_ALREADY_ADMITTED');
         assert.equal(executions, 1);
         report('wall-ttl', { presentMs: Math.round(presentMs), expiredAtCheckMs: Math.round(performance.now() - settled),
             records: interaction.inspect().receiptEntries, executions });
@@ -107,15 +105,16 @@ try {
         const live = interaction.inspect();
         assert.equal(live.receiptContents, 1080);
         assert.equal(live.retiredReceiptBytes, 0);
-        assert.equal((await first.invoke('large-0', 'large')).status, 'completed');
+        assert.equal((await first.invoke('large-0', 'large')).issue.code, 'INVOCATION_ALREADY_ADMITTED');
         assert.equal(executions, 1080);
         report('active-receipt-bodies', { bodies: live.receiptContents, bytes: live.receiptBytes, memory: mem() });
 
+        assert.deepEqual(first.turn.release(), []);
         const next = await adopt();
         const history = interaction.inspect();
         assert.ok(history.receiptBytes < live.receiptBytes && history.receiptBytes > 0);
-        assert.equal((await interaction.readReceipt('large-0')).status, 'unavailable');
-        assert.equal((await interaction.readReceipt('large-79')).status, 'completed');
+        assert.equal((await interaction.readReceipt({ turnId: first.turn.id, invocationId: 'large-0' })).status, 'unavailable');
+        assert.equal((await interaction.readReceipt({ turnId: first.turn.id, invocationId: 'large-79' })).status, 'completed');
         assert.equal((await next.invoke('still-runs', 'small')).status, 'completed');
         report('retired-receipt-bodies', { bodies: history.receiptContents, bytes: history.retiredReceiptBytes, memory: mem() });
 
@@ -124,7 +123,7 @@ try {
         const afterWait = await promise;
         assert.deepEqual([afterWait.status, afterWait.admitted, interaction.inspect().activeInvocations], ['pending', true, 1]);
         control.reportUnknown();
-        assert.equal((await interaction.readReceipt('in-flight')).status, 'unknown');
+        assert.equal((await interaction.readReceipt({ turnId: next.turn.id, invocationId: 'in-flight' })).status, 'unknown');
         const busy = await next.invoke('busy', 'small');
         assert.deepEqual([busy.status, busy.admitted, busy.issue.code], ['rejected', false, 'INVOCATION_BUSY']);
         assert.deepEqual(next.turn.release(), []);
@@ -144,12 +143,12 @@ try {
     interaction.close();
     await interaction.whenClosed();
     projection.close();
-    pages.dispose();
+
     core.lifecycle.dispose();
 }
 await delay(0);
 const used = process.cpuUsage(cpu);
 report('released', { initial, final: mem(), entries: interaction.inspect().receiptEntries, actual: executions,
-    holds: core.store.inspect().activeHolds, currentOpenings: pages.inspect().views,
+    holds: core.store.inspect().activeHolds, projectionClosed: !projection.healthy,
     elapsedMs: Math.round(performance.now() - start), cpuMs: Math.round((used.user + used.system) / 1000),
     maxRssKiB: process.resourceUsage().maxRSS });

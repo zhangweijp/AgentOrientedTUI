@@ -356,8 +356,8 @@ describe('AgentDriverV2', () => {
         expect(results[0].output.value).toEqual({ success: true, data: { foo: 'bar' } });
         expect(results[1].toolName).toBe('tool2');
         expect(results[1].output.value).toEqual({ success: true, data: { baz: 'qux' } });
-        expect(first).toHaveBeenCalledExactlyOnceWith('tool1', { foo: 'bar' }, '1', undefined, expect.any(AbortSignal));
-        expect(second).toHaveBeenCalledExactlyOnceWith('tool2', { baz: 'qux' }, '2', undefined, expect.any(AbortSignal));
+        expect(first).toHaveBeenCalledExactlyOnceWith('tool1', { foo: 'bar' }, '1', expect.any(AbortSignal));
+        expect(second).toHaveBeenCalledExactlyOnceWith('tool2', { baz: 'qux' }, '2', expect.any(AbortSignal));
         expect(first.mock.contexts[0]).toBe(await captureFirst.mock.results[0].value);
         expect(second.mock.contexts[0]).toBe(await captureSecond.mock.results[0].value);
         const executed = onToolResult.mock.calls[0][1];
@@ -487,7 +487,7 @@ describe('AgentDriverV2', () => {
             await runTurn(localDriver);
 
             expect(firstExecute).not.toHaveBeenCalled();
-            expect(secondExecute).toHaveBeenCalledExactlyOnceWith('shared', { value: 7 }, 'winner-call', undefined, expect.any(AbortSignal));
+            expect(secondExecute).toHaveBeenCalledExactlyOnceWith('shared', { value: 7 }, 'winner-call', expect.any(AbortSignal));
             expect(secondExecute.mock.contexts[0]).toBe(secondContext);
             expect(result).toHaveBeenCalledExactlyOnceWith({ role: 'tool', content: [{ type: 'tool-result', toolCallId: 'winner-call', toolName: 'shared',
                 output: { type: 'json', value: { second: { value: 7 } } } }] }, expect.any(Array));
@@ -542,7 +542,7 @@ describe('AgentDriverV2', () => {
             expect(attempts).toHaveBeenCalledTimes(2);
             expect(adopt).toHaveBeenCalledTimes(2);
             expect(old).not.toHaveBeenCalled();
-            expect(current).toHaveBeenCalledExactlyOnceWith('edit', { value: 1 }, 'retry', undefined, expect.any(AbortSignal));
+            expect(current).toHaveBeenCalledExactlyOnceWith('edit', { value: 1 }, 'retry', expect.any(AbortSignal));
         });
 
         it.each(['context', 'late-source', 'missing', 'undefined'] as const)('preserves executor selection and full results: %s', async mode => {
@@ -566,7 +566,7 @@ describe('AgentDriverV2', () => {
             expect(execute).toHaveBeenCalledTimes(mode === 'missing' || mode === 'late-source' ? 0 : 1);
             expect(fallback).not.toHaveBeenCalled();
             if (mode !== 'missing' && mode !== 'late-source') {
-                expect(execute).toHaveBeenCalledWith('counter', { value: 9 }, 'selection-call', undefined, expect.any(AbortSignal));
+                expect(execute).toHaveBeenCalledWith('counter', { value: 9 }, 'selection-call', expect.any(AbortSignal));
                 expect(execute.mock.contexts[0]).toBe(context);
             }
             const output = mode === 'missing' || mode === 'late-source' ? { type: 'error-json', value: { code: 'E_SOURCE_UNAVAILABLE', message: 'The captured context has no executor for this tool.' } }
@@ -602,7 +602,7 @@ describe('AgentDriverV2', () => {
             } finally { proceed.resolve(); }
             await work;
 
-            expect(firstExecute).toHaveBeenCalledExactlyOnceWith('first', {}, 'gate-1', undefined, expect.any(AbortSignal));
+            expect(firstExecute).toHaveBeenCalledExactlyOnceWith('first', {}, 'gate-1', expect.any(AbortSignal));
             expect(secondExecute).not.toHaveBeenCalled();
             expect(assistant).toHaveBeenCalledExactlyOnceWith(response(calls).assistantMessage);
             expect(result).toHaveBeenCalledExactlyOnceWith({ role: 'tool', content: [

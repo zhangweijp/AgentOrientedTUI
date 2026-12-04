@@ -42,14 +42,14 @@ describe('Fixed ViewType behavior and current opening identity', () => {
         } finally { registry.dispose(); }
     });
 
-    it('keeps mount preparation off the registry returned by the public Producer entry', () => {
-        const registry = producer.createViewOwnedTools('app', 'run');
+    it('keeps mount preparation and the raw registry private to the Producer', () => {
+        const owner = new producer.AppProducer('app', 'run');
         try {
-            expect('prepareFrame' in registry).toBe(false);
-            expect(Object.getOwnPropertySymbols(registry)).toEqual([]);
+            expect(owner).not.toHaveProperty('prepareFrame');
+            expect(owner).not.toHaveProperty('registry');
+            expect(producer).not.toHaveProperty('createViewOwnedTools');
             expect(producer).not.toHaveProperty('prepareMountedFrame');
-            expect(() => prepareMountedFrame({ ...registry }, [])).toThrow(expect.objectContaining({ code: 'VIEW_INVALID' }));
-        } finally { registry.dispose(); }
+        } finally { owner.close(); }
     });
 
     it('shares one compiled Tool, with separate original Context for each opening', async () => {

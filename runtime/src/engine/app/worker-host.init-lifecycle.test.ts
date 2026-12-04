@@ -1,4 +1,7 @@
 import { expect, it, vi } from 'vitest';
+import { APP_PROTOCOL, APP_PROTOCOL_MAJOR } from '@aotui/core';
+import { externalAppProtocol } from '../../transport/external-app-protocol.js';
+import { startupControl } from '../../transport/execution-transport.js';
 import { defineRuntimeConfig } from '../../spi/config/index.js';
 import { createAppId, createDesktopId } from '../../spi/core/id-factory.js';
 import type { AppExecutionBackend, AppExecutionEvent, AppExecutionLaunch, AppExecutionRequest, ExecutionReply } from '../../spi/runtime/execution-backend.js';
@@ -129,4 +132,50 @@ it('bounds the Runtime timeout configuration', () => {
             .toThrow(expect.objectContaining({ code: 'CONFIG_INVALID' }));
     }
     for (const timeoutMs of [1_000, 300_000]) expect(defineRuntimeConfig({ worker: { timeoutMs } }).worker.timeoutMs).toBe(timeoutMs);
+});
+
+it('bounds synchronous startup events while retaining channel and physical exit', async () => {
+    const emitUpdate = vi.fn();
+    const terminate = vi.fn();
+    const send = vi.fn();
+    const host = new AppWorkerHost({ ...identity, installationId: 'test', name: identity.appId, emitUpdate,
+        backend: { start(_launch, emit) {
+            for (let index = 0; index < 64; index++)
+                emit({ kind: 'update', appId: identity.appId, instanceId: identity.instanceId, reason: 'view_updated' });
+            emit({ kind: 'channelEnded' });
+            emit({ kind: 'exited' });
+            return { send, terminate };
+        } },
+    });
+    await expect(host.start()).rejects.toMatchObject({ code: 'APP_STARTUP_CAPACITY' });
+    await expect(host.beginClose().completion).resolves.toMatchObject({ resourcesReleased: true, appCleanup: [{ status: 'not-required' }] });
+    expect(emitUpdate.mock.calls.filter(([update]) => update.reason === 'view_updated')).toHaveLength(16);
+    expect(send).not.toHaveBeenCalled();
+    expect(terminate).not.toHaveBeenCalled();
+});
+
+it.each(['hello', 'initialize'] as const)('seals synchronous startup close during %s', async phase => {
+    const packets: string[] = [];
+    const host = new AppWorkerHost({ ...identity, installationId: 'test', name: identity.appId,
+        backend: { start(launch, emit) {
+            const connection = externalAppProtocol(launch, packet => {
+                const type = String(packet.type);
+                packets.push(type);
+                if (type === phase) host.beginClose();
+                if (type === 'hello') connection.receive({ type: 'hello', protocol: APP_PROTOCOL, major: APP_PROTOCOL_MAJOR });
+                if (type === 'stop' || type === 'close') connection.receive({ type: 'reply', id: packet.id,
+                    appId: identity.appId, instanceId: identity.instanceId, status: 'done',
+                    ...(type === 'close' ? { cleanup: { status: 'completed' } } : {}),
+                });
+            }, event => emit(event as AppExecutionEvent));
+            return { send: connection.send, [startupControl]: connection,
+                terminate() { emit({ kind: 'channelEnded' }); emit({ kind: 'exited' }); },
+            };
+        } },
+    });
+    await expect(host.start()).rejects.toMatchObject({ code: 'APP_STOPPED' });
+    await expect(host.beginClose().completion).resolves.toMatchObject({
+        resourcesReleased: true, appCleanup: [{ status: phase === 'hello' ? 'not-required' : 'completed' }],
+    });
+    expect(packets).toEqual(phase === 'hello' ? ['hello'] : ['hello', 'initialize', 'stop', 'close']);
 });

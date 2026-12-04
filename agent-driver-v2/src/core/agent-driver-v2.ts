@@ -19,7 +19,6 @@ import type {
     DrivenSourceContext,
     MessageWithTimestamp,
     FittedModelRequest,
-    ToolExecutionBudget,
     ToolResult,
     ToolOutcomeStatus,
     AgentDriverV2Config,
@@ -368,7 +367,6 @@ export class AgentDriverV2 {
         routes: ReadonlyMap<string, ToolExecutionRoute>,
         turn: ToolTurn,
         signal: AbortSignal,
-        expansion?: (source: ContextDrivenSource, previous: readonly ToolResult[]) => ToolExecutionBudget
     ): Promise<ToolResult[]> {
         const results: ToolResult[] = [];
 
@@ -406,8 +404,7 @@ export class AgentDriverV2 {
                 const controller = new AbortController();
                 this.runningTool = { source: source.name, controller };
                 try {
-                    const execution = execute(toolCall.toolName, toolCall.args, toolCall.toolCallId,
-                        expansion?.(source, results), controller.signal);
+                    const execution = execute(toolCall.toolName, toolCall.args, toolCall.toolCallId, controller.signal);
                     const result = await (route.settlesOnAbort ? execution : Promise.race([execution, turn.interrupted]));
 
                     if (result === TOOL_TURN_CLOSED) {
@@ -569,6 +566,7 @@ export class AgentDriverV2 {
         const { signal } = controller;
         const retained: CapturedSourceContext[] = [];
         let turn: ToolTurn | undefined;
+        let feedbackWork: Promise<FittedModelRequest | undefined> | undefined;
 
         try {
             await this.setState('thinking');
@@ -661,24 +659,9 @@ export class AgentDriverV2 {
 
                 this.logger.info(`Executing ${response.toolCalls.length} tool calls...`);
 
-                const results = await this.executeToolCalls(response.toolCalls, routes, turn, signal, measure && ((source, previous) => ({
-                    checkExpansion: async (candidate, proposed) => {
-                        const captured: CapturedSourceContext[] = [];
-                        try {
-                            for (const active of this.getActiveSources()) {
-                                captured.push({ source: active, context: active === source ? candidate : await this.captureSource(active, signal) });
-                            }
-                            const results = [...previous, proposed, ...response.toolCalls.slice(previous.length + 1)
-                                .map(call => ({ toolName: call.toolName, toolCallId: call.toolCallId, result: { pending: true } }))];
-                            const batch = { assistant, results, routes, feedbackSource: source };
-                            const trial = await this.fitContexts(measure, captured.map(item => ({ ...item })), batch);
-                            if (!trial) return await this.measureContexts(measure, captured, batch);
-                            if (!trial.feedback || trial.measurement.estimated > trial.measurement.inputLimit) return trial.measurement;
-                            const sealed = await this.fitContexts(measure, captured, batch, trial.feedback);
-                            return (sealed ?? trial).measurement;
-                        } finally { await this.releaseContexts(captured.filter(item => item.source !== source)); }
-                    },
-                })));
+                const results = await this.executeToolCalls(response.toolCalls, routes, turn, signal);
+                const feedbackSource = selected.find(({ source, context }) => context.fitModelBudget &&
+                    results.some(result => routes.get(result.toolName)?.source === source))?.source;
                 const counts = { succeeded: 0, rejected: 0, failed: 0, accepted: 0, unknown: 0 };
                 for (const result of results) counts[this.outcomeStatus(result)] += 1;
                 if (counts.unknown > 0) this.lastRunFailed = true;
@@ -697,19 +680,20 @@ export class AgentDriverV2 {
                 let budgetFailure: unknown;
                 if (this.config.onToolResult) {
                     let feedback: object | undefined;
-                    const feedbackSource = selected.find(({ source, context }) => context.fitModelBudget &&
-                        results.some(result => routes.get(result.toolName)?.source === source))?.source;
                     if (measure && feedbackSource && !signal.aborted && !turn.closing) {
                         try {
-                            const prepareFeedback = async () => {
+                            const deliveredTurn = turn;
+                            feedbackWork = (async () => {
+                                if (await this.releaseContexts(retained.splice(0))) this.lastRunFailed = true;
+                                if (deliveredTurn.closing || signal.aborted) return;
                                 const next: CapturedSourceContext[] = [];
                                 try {
                                     await this.captureContexts(next, signal);
                                     signal.throwIfAborted();
                                     return await this.fitContexts(measure, next, { assistant, results, routes, feedbackSource });
                                 } finally { await this.releaseContexts(next); }
-                            };
-                            const plan = await Promise.race([prepareFeedback(), turn.interrupted]);
+                            })();
+                            const plan = await Promise.race([feedbackWork, turn.interrupted]);
                             if (plan !== TOOL_TURN_CLOSED && !turn.closing && !signal.aborted) {
                                 plan?.retainFeedback?.();
                                 feedback = plan?.feedback;
@@ -759,7 +743,10 @@ export class AgentDriverV2 {
             }
         } finally {
             try {
-                if (await this.releaseContexts(retained)) this.lastRunFailed = true;
+                // Delivery can finish on close while a Source is still returning its context.
+                // Keep the run occupied until all captured contexts are returned.
+                await feedbackWork?.catch(() => {});
+                if (await this.releaseContexts(retained.splice(0))) this.lastRunFailed = true;
             } finally {
                 this.runController = undefined;
                 await this.setState('idle');

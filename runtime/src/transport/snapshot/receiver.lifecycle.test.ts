@@ -1,15 +1,10 @@
 import { expect, it, vi } from 'vitest';
-import { createTurnCoordinator, type AppInteractionPolicy } from '@aotui/core/host';
+import { createTurnCoordinator } from '@aotui/core/host';
 import { createAppId } from '../../spi/core/id-factory.js';
 import { SemanticSnapshotReceiver } from './receiver.js';
 
 const appId = createAppId('app');
 const instanceId = 'instance';
-const policy: AppInteractionPolicy = {
-    project: ({ source }) => ({ views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), closeViewIds: [], refs: [] }),
-    authorize: () => true,
-    canReadReceipt: () => true,
-};
 
 it('keeps Runtime receipt time monotonic when the wall clock moves backwards', async () => {
     const receiver = new SemanticSnapshotReceiver(appId, instanceId);
@@ -29,8 +24,8 @@ it('keeps Runtime receipt time monotonic when the wall clock moves backwards', a
             ? { status: 'sampled' as const, hold: { ...held.hold, release() { held.hold.release(); release(); } }, execution }
             : held;
     };
-    const { interaction } = receiver.interaction(policy, sample, true, () => {});
-    expect(() => receiver.interaction(policy, sample, true, () => {})).toThrow('already owns an interaction source');
+    const { interaction } = receiver.interaction(sample, true, () => {});
+    expect(() => receiver.interaction(sample, true, () => {})).toThrow('already owns an interaction source');
     const coordinator = createTurnCoordinator();
     try {
         const turn = coordinator.beginTurn();
@@ -47,13 +42,14 @@ it('keeps Runtime receipt time monotonic when the wall clock moves backwards', a
         try {
             expect(await turn.invoke({ ...request, invocationId: 'second' }, { timeoutMs: 200 })).toMatchObject({ status: 'completed' });
             clock.mockReturnValue(1_000_000);
-            expect(await interaction.readReceipt('first')).toMatchObject({ status: 'completed' });
+            expect(await interaction.readReceipt({ turnId: turn.id, invocationId: 'first' })).toMatchObject({ status: 'completed' });
         } finally { clock.mockRestore(); }
         receiver.stop();
+        expect(await turn.invoke({ ...request, invocationId: 'after-stop' })).toMatchObject({ status: 'rejected' });
+        expect(turn.release()).toEqual([]);
         const probe = coordinator.beginTurn();
         expect(await probe.observe([interaction])).toMatchObject({ status: 'observed', apps: [{ status: 'rejected' }] });
         expect(probe.release()).toEqual([]);
-        expect(await turn.invoke({ ...request, invocationId: 'after-stop' })).toMatchObject({ status: 'rejected' });
     } finally {
         coordinator.close();
         interaction.close();

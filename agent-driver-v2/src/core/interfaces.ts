@@ -82,10 +82,6 @@ export interface FittedModelRequest {
     readonly retainFeedback?: () => void;
 }
 
-export interface ToolExecutionBudget {
-    checkExpansion(candidate: DrivenSourceContext, result: ToolResult): Promise<ModelInputMeasurement>;
-}
-
 /** One source's messages, tools and invocation route captured for one model turn. */
 export interface DrivenSourceContext {
     messages: MessageWithTimestamp[];
@@ -105,7 +101,6 @@ export interface DrivenSourceContext {
         toolName: string,
         args: unknown,
         toolCallId: string,
-        budget?: ToolExecutionBudget,
         signal?: AbortSignal,
     ) => Promise<ToolResult | undefined>;
     /** Releases resources held by this context after model and tool execution finish. */

@@ -18,23 +18,26 @@ type InputSchema<Schema> = [Extract<Schema, ToolSchema>] extends [never]
 type ToolSchemas = Readonly<Record<string, unknown>>;
 type ToolCall<Input, Context> = { readonly input: Input } &
     ([Context] extends [undefined] ? {} : { readonly context: Context });
-type Enabled<Context> = [Context] extends [undefined] ? () => boolean : (call: { readonly context: Context }) => boolean;
+type Enabled<Context> = [Context] extends [undefined] ? (this: void) => boolean : (this: void, call: { readonly context: Context }) => boolean;
 type ToolReturn = ToolResult | Promise<ToolResult>;
-type ToolInput<S> = DeepReadonly<SchemaInput<InputSchema<S>>>;
+type ToolRootSchema<Schema> = Schema extends { readonly type: 'object' }
+    ? Schema extends { readonly additionalProperties: boolean } ? Schema : Schema & { readonly additionalProperties: false }
+    : Schema;
+type ToolInput<S> = DeepReadonly<SchemaInput<ToolRootSchema<InputSchema<S>>>>;
 
 type AuthorTools<Context, Schemas extends ToolSchemas> = {
     readonly [Key in keyof Schemas]: {
         readonly description: string;
         readonly inputSchema?: Schemas[Key] & ToolSchema;
-        readonly execute: (call: ToolCall<ToolInput<NoInfer<Schemas[Key]>>, Context>) => ToolReturn;
+        readonly execute: (this: void, call: ToolCall<ToolInput<NoInfer<Schemas[Key]>>, Context>) => ToolReturn;
         readonly enabled?: Enabled<Context>;
     };
 };
 
 type ToolFields = { readonly description: string; readonly inputSchema: JsonSchemaObject };
 type CloseBinding = {
-    readonly execute: (call: never) => ToolReturn;
-    readonly enabled?: (call: never) => boolean;
+    readonly execute: (this: void, call: never) => ToolReturn;
+    readonly enabled?: (this: void, call: never) => boolean;
 };
 type SharedViewFields = {
     readonly name: string;
@@ -57,7 +60,7 @@ type TypedViewType<Schemas extends ToolSchemas, M extends ViewMultiplicity, Cont
     readonly contextual: [Context] extends [undefined] ? false : true;
     readonly tools: {
         readonly [Key in keyof Schemas]: ToolFields & {
-            readonly execute: (call: ToolCall<ToolInput<Schemas[Key]>, Context>) => ToolReturn;
+            readonly execute: (this: void, call: ToolCall<ToolInput<Schemas[Key]>, Context>) => ToolReturn;
             readonly enabled?: Enabled<Context>;
         };
     };
@@ -107,7 +110,7 @@ type StaticViewTypeDeclaration = {
 };
 type CloseDeclaration<Context> = {
     readonly enabled?: Enabled<Context>;
-    readonly execute: [Context] extends [undefined] ? () => ToolReturn : (call: { readonly context: Context }) => ToolReturn;
+    readonly execute: [Context] extends [undefined] ? (this: void) => ToolReturn : (this: void, call: { readonly context: Context }) => ToolReturn;
 };
 type ContextBusinessDeclaration<C, S extends ToolSchemas> =
     | ({ readonly tools: AuthorTools<C, S>; readonly onClose?: CloseDeclaration<C> }
@@ -141,9 +144,9 @@ type OrdinaryDefinition = Extract<AppViewTypeDefinition, { multiplicity: string 
 type Binding = OrdinaryDefinition['tools'][number];
 type Close = NonNullable<OrdinaryDefinition['onClose']>;
 type ContextCall = { readonly context: JsonObject };
-type Callback = ((call: { readonly input: JsonObject; readonly context?: JsonObject }) => ToolReturn);
-type CloseCallback = (call?: ContextCall) => ToolReturn;
-type EnableCallback = (call?: ContextCall) => boolean;
+type Callback = ((this: void, call: { readonly input: JsonObject; readonly context?: JsonObject }) => ToolReturn);
+type CloseCallback = (this: void, call?: ContextCall) => ToolReturn;
+type EnableCallback = (this: void, call?: ContextCall) => boolean;
 type StaticFields = Omit<StaticViewType, 'frame'>;
 type OrdinaryFields = Omit<SharedViewFields, 'tools' | 'onClose'> & {
     readonly tools: Readonly<Record<string, ToolFields & {

@@ -6,8 +6,8 @@ export { INVOCATION_INPUT_LIMITS } from './snapshot/snapshot-support.js';
 export { captureSnapshotDraftEnvelope, captureViewTypes } from './snapshot/validate-snapshot.js';
 export { SNAPSHOT_SCHEMA_VERSION } from './snapshot/types.js';
 export type {
-    AppInteractionPolicy, AppInteractionSource, ExecutionBinding, ExecutionFact, ExecutionResolver, InstanceInteraction,
-    InvocationContext, ReceiptMetadata, RetainedExecution,
+    AppInteractionSource, ExecutionBinding, ExecutionFact, ExecutionResolver, InstanceInteraction,
+    InvocationContext, RetainedExecution,
 } from './invocation/app-interaction-types.js';
 export type {
     CommitResult, HoldResult, SnapshotCommitter, SnapshotCore, SnapshotDraftEnvelope, SnapshotHold, SnapshotLifecycle,

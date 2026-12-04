@@ -1,15 +1,13 @@
-import { sanitizeDiagnosticText } from '@aotui/core';
-import { types } from 'node:util';
+import { sanitizeDiagnosticText, type CancellationSignal } from '@aotui/core';
 import type { AppID, AppLaunchConfig, CloseHandle, CloseReport, IDesktop, Invocation, Issue, ReceiptAccess,
     RegisterAppOptions, RunningApp, Turn, TurnSelection, UpdateSignal } from './index.js';
 import type { StdioOptions } from './stdio-api.js';
 import { readRuntimeProtocolIssue } from './transport/initialization-error.js';
-import { parseStrictJsonLine } from './transport/strict-jsonl.js';
-import { WORKER_MESSAGE_LIMITS } from './transport/worker-message-capture.js';
-import { error, maxRequestBytes, only, optionalBoolean, optionalText, record, strings, text, waitOptions,
+import { createStdioConnection, stdioLimits, type StdioLimits } from './transport/stdio-connection.js';
+import { error, only, optionalBoolean, optionalText, record, strings, text, waitOptions,
     type RecordValue } from './transport/stdio-request.js';
 
-type NativeRequest = (params: RecordValue) => Promise<{ readonly kind: string }>;
+type NativeRequest = (params: RecordValue, signal: CancellationSignal) => Promise<{ readonly kind: string }>;
 type StdioAdoption = Readonly<{ status: 'adopted'; cleanupIssues: readonly Issue[]; invokeNative: NativeRequest }> |
     Readonly<{ status: 'rejected'; issue: Issue }>;
 
@@ -20,14 +18,12 @@ export interface StandardStdio {
 }
 
 const protocol = 'aotui-stdio';
-const majorVersion = 9;
+const majorVersion = 10;
 const outputEvents = 'output-events';
 const commandApps = 'command-apps';
 const standardPresentation = 'standard-presentation';
-const stdioJsonlLimits = { ...WORKER_MESSAGE_LIMITS, maxLineBytes: maxRequestBytes };
 
 type WireTurn = Readonly<{ id: string; turn: Turn<RunningApp> }>;
-type RequestId = string | number;
 const connectionClosing = { code: 'CONNECTION_CLOSING', message: 'This Runtime connection is closing.' };
 const inactiveTurn = { code: 'TURN_NOT_ACTIVE', message: 'Use the currently adopted Desktop turn.' };
 const receiptUnavailable: ReceiptAccess = { status: 'unavailable',
@@ -90,8 +86,9 @@ function openAppIssue(cause: unknown): Issue {
     return { ...plain, ...extension };
 }
 
-export async function runStdioConnection(options: StdioOptions, standard?: StandardStdio): Promise<CloseReport> {
-    const { input, output, runtime, signal } = options;
+export async function runStdioConnection(options: StdioOptions, standard?: StandardStdio,
+    limits: StdioLimits = stdioLimits): Promise<CloseReport> {
+    const { runtime } = options;
     const supportedCapabilities = standard ? [outputEvents, commandApps, standardPresentation] : [outputEvents, commandApps];
     let desktop: IDesktop;
     let preparing: WireTurn | undefined;
@@ -100,13 +97,8 @@ export async function runStdioConnection(options: StdioOptions, standard?: Stand
     let capabilities: ReadonlySet<string> | undefined;
     let closing = false;
     let closeHandle: CloseHandle | undefined;
-    let inputStopped = false;
-    let outputBroken = false;
-    const pendingWrites = new Set<() => void>();
-    let finishInput!: () => void;
-    const inputClosed = new Promise<void>(resolve => { finishInput = resolve; });
-    const requests = new Set<RequestId>();
-    const inFlight = new Set<Promise<void>>();
+    const connection = createStdioConnection(options, respond, limits);
+    const connectionWait = (params: RecordValue) => ({ ...waitOptions(params), signal: connection.signal });
 
     function identity(handle: string) {
         const owner = desktop.listApps().find(entry => entry.instanceId === handle);
@@ -127,38 +119,42 @@ export async function runStdioConnection(options: StdioOptions, standard?: Stand
     }
 
     function forwardOutput(signal: UpdateSignal) {
-        if (closing || inputStopped) return;
-        if (subscribed.get(signal.instanceId) === signal.appId) track(sendFrame({ event: 'output', signal }));
+        if (closing || connection.signal.aborted) return;
+        if (subscribed.get(signal.instanceId) === signal.appId) connection.notify({ event: 'output', signal });
         if ((signal.reason === 'app_closed' || signal.reason === 'app_runtime_changed') && !identity(signal.instanceId))
             subscribed.delete(signal.instanceId);
     }
 
-    function beginClose() {
-        if (closeHandle) return closeHandle;
-        closing = true;
-        desktop?.output.unsubscribe(forwardOutput);
-        subscribed.clear();
-        preparing = undefined;
-        active = undefined;
-        return closeHandle = runtime.beginClose();
+    function beginClose(retry = false) {
+        if (!closing) {
+            closing = true;
+            desktop?.output.unsubscribe(forwardOutput);
+            subscribed.clear();
+            preparing = undefined;
+            active = undefined;
+        }
+        if (!closeHandle || retry) closeHandle = runtime.beginClose();
+        return closeHandle;
     }
 
-    function unsupportedPresentation(): never {
-        return error('PROTOCOL_UNSUPPORTED', 'This connection does not provide standard-presentation.');
+    function requirePresentation(): StandardStdio {
+        if (!standard || !capabilities?.has(standardPresentation))
+            error('PROTOCOL_UNSUPPORTED', 'Negotiate standard-presentation before using the standard Desktop routes.');
+        return standard;
     }
 
     function adoptTurn(params: RecordValue) {
         only(params, ['turnId', 'selection', 'presentation']);
         const usesPresentation = Object.hasOwn(params, 'presentation');
-        if (usesPresentation && !standard) return unsupportedPresentation();
+        const presentation = usesPresentation ? requirePresentation() : undefined;
         const id = text(params, 'turnId');
         const candidate = preparing;
         if (candidate?.id !== id) return { status: 'rejected', issue: inactiveTurn };
         if (usesPresentation === Object.hasOwn(params, 'selection'))
             return { status: 'rejected', issue: { code: 'TURN_SELECTION_INVALID', message: 'Provide either presentation or selection.' } };
         let result: StdioAdoption | ReturnType<WireTurn['turn']['adopt']>;
-        if (usesPresentation) {
-            result = standard!.adopt(desktop, candidate.turn, id, params.presentation);
+        if (presentation) {
+            result = presentation.adopt(desktop, candidate.turn, id, params.presentation);
         } else {
             const selection = record(params.selection, 'selection');
             only(selection, ['apps']);
@@ -243,16 +239,17 @@ export async function runStdioConnection(options: StdioOptions, standard?: Stand
     }
 
     function readReceipt(params: RecordValue) {
-        only(params, ['app', 'appId', 'instanceId', 'invocationId', 'timeoutMs']);
+        only(params, ['app', 'appId', 'instanceId', 'turnId', 'invocationId', 'timeoutMs']);
+        const turnId = text(params, 'turnId');
         const invocationId = text(params, 'invocationId');
-        const wait = waitOptions(params);
+        const wait = connectionWait(params);
         if (Object.hasOwn(params, 'app')) {
             if (Object.hasOwn(params, 'appId') || Object.hasOwn(params, 'instanceId'))
                 error('INVALID_REQUEST', 'Choose either app, or appId and instanceId.');
             const original = identity(text(params, 'app'));
-            return original ? desktop.readReceipt({ appId: original.appId, instanceId: original.instanceId, invocationId }, wait) : receiptUnavailable;
+            return original ? desktop.readReceipt({ appId: original.appId, instanceId: original.instanceId, turnId, invocationId }, wait) : receiptUnavailable;
         }
-        return desktop.readReceipt({ appId: text(params, 'appId') as AppID, instanceId: text(params, 'instanceId'), invocationId }, wait);
+        return desktop.readReceipt({ appId: text(params, 'appId') as AppID, instanceId: text(params, 'instanceId'), turnId, invocationId }, wait);
     }
 
     async function dispatch(method: string, params: RecordValue): Promise<unknown> {
@@ -272,7 +269,7 @@ export async function runStdioConnection(options: StdioOptions, standard?: Stand
                 only(params, ['installationId', 'registrationId']);
                 const registrationId = params.registrationId === undefined ? undefined : text(params, 'registrationId');
                 const result = await desktop.openApp(text(params, 'installationId'), { registrationId });
-                if (closing || inputStopped) error(connectionClosing.code, connectionClosing.message);
+                if (closing || connection.signal.aborted) error(connectionClosing.code, connectionClosing.message);
                 return opened(result);
             }
             case 'getRunningApp': {
@@ -284,28 +281,28 @@ export async function runStdioConnection(options: StdioOptions, standard?: Stand
             case 'beginTurn': {
                 only(params, []);
                 const turn = desktop.beginTurn();
-                const id = desktop.getTurnScope(turn)!;
+                const id = turn.id;
                 preparing = { id, turn };
                 return { turnId: id };
             }
             case 'observe': return observe(params);
             case 'presentTurn': {
-                if (!standard) return unsupportedPresentation();
+                const presentation = requirePresentation();
                 const id = text(params, 'turnId');
                 const candidate = preparing;
-                return candidate?.id === id ? standard.present(desktop, candidate.turn, id, params) :
+                return candidate?.id === id ? presentation.present(desktop, candidate.turn, id, params) :
                     { status: 'rejected', issue: inactiveTurn };
             }
             case 'adoptTurn': return adoptTurn(params);
             case 'invokeNative': {
-                if (!standard) return unsupportedPresentation();
+                requirePresentation();
                 only(params, ['turnId', 'name', 'args', 'callId', 'timeoutMs', 'windowState']);
                 if (!currentTurn(params)) return { kind: 'rejected', issue: inactiveTurn };
                 const invoke = active?.invokeNative;
                 if (!invoke) return { kind: 'rejected', issue: { code: 'TOOL_UNAVAILABLE',
                     message: 'This Turn was adopted without a standard presentation.' } };
-                const result = await invoke(params);
-                if (result.kind === 'openApp' && (closing || inputStopped))
+                const result = await invoke(params, connection.signal);
+                if (result.kind === 'openApp' && (closing || connection.signal.aborted))
                     error(connectionClosing.code, connectionClosing.message);
                 return result;
             }
@@ -313,7 +310,7 @@ export async function runStdioConnection(options: StdioOptions, standard?: Stand
                 const { turnId: _turnId, timeoutMs: _timeout, ...invocation } = params;
                 const current = currentTurn(params);
                 if (!current) return { status: 'rejected', admitted: false, issue: inactiveTurn };
-                return current.invoke(invocation as Invocation, waitOptions(params));
+                return current.invoke(invocation as Invocation, connectionWait(params));
             }
             case 'readRefs': {
                 only(params, ['turnId', 'addresses']);
@@ -355,153 +352,49 @@ export async function runStdioConnection(options: StdioOptions, standard?: Stand
             case 'shutdown': {
                 only(params, ['timeoutMs']);
                 const wait = waitOptions(params);
-                const attempt = beginClose();
+                const attempt = beginClose(true);
                 const result = await attempt.wait(wait);
-                if (result.status === 'settled' || result.report.resourcesReleased) stop();
+                if (result.report.resourcesReleased) connection.seal();
                 return result;
             }
             default: return error('METHOD_NOT_FOUND', 'Unknown Runtime stdio method.');
         }
     }
 
-    function stop() {
-        if (inputStopped) return;
-        inputStopped = true;
-        input.off('data', readInput);
-        parts = [];
-        finishInput();
-    }
-
-    function outputFailed() {
-        if (outputBroken) return;
-        outputBroken = true;
-        for (const finish of pendingWrites) finish();
-        stop();
-    }
-
-    function sendFrame(frame: unknown): Promise<void> {
-        if (outputBroken) return Promise.resolve();
-        const line = JSON.stringify(frame) + '\n';
-        return new Promise<void>(resolve => {
-            const finish = () => {
-                pendingWrites.delete(finish);
-                resolve();
-            };
-            pendingWrites.add(finish);
-            try { output.write(line, cause => { if (cause) outputFailed(); else finish(); }); }
-            catch { outputFailed(); }
-        });
-    }
-
-    async function respond(line: Buffer) {
-        let id: RequestId | null = null;
+    async function respond(raw: unknown): Promise<{ result: unknown } | { error: Issue }> {
         let method: string | undefined;
         let nativeOpen = false;
-        let payload: { result: unknown } | { error: Issue };
         try {
-            const scanned = parseStrictJsonLine(line, stdioJsonlLimits, { stdioMode: true });
-            if (!scanned.ok) {
-                if (scanned.id !== null) {
-                    if (requests.has(scanned.id)) {
-                        error('REQUEST_ID_IN_USE', 'Provide a different id for each in-flight request.');
-                    }
-                    id = scanned.id;
-                    requests.add(id);
-                }
-                error(scanned.code, scanned.message);
-            }
-            const request = record(scanned.value, 'request');
-            if (scanned.id !== null) {
-                if (requests.has(scanned.id)) error('REQUEST_ID_IN_USE', 'Provide a different id for each in-flight request.');
-                id = scanned.id;
-                requests.add(id);
-            } else {
-                error('INVALID_REQUEST', 'Provide a string or exact safe integer request id.');
-            }
+            const request = record(raw, 'request');
             only(request, ['id', 'method', 'params']);
             method = text(request, 'method');
             nativeOpen = method === 'invokeNative' && standard !== undefined && own(request.params, 'name') === standard.openToolName;
-            payload = { result: await dispatch(method, request.params === undefined ? {} : record(request.params, 'params')) };
-        } catch (cause) { payload = { error: method === 'openApp' || nativeOpen
-            ? openAppIssue(cause) : issueFrom(cause) }; }
-        try { await sendFrame({ id, ...payload }); }
-        finally { if (id !== null) requests.delete(id); }
-    }
-
-    function track(result: Promise<void>) {
-        const task = result.catch(outputFailed);
-        inFlight.add(task);
-        void task.then(() => inFlight.delete(task));
-    }
-
-    let parts: Buffer[] = [];
-    let bytes = 0;
-    let oversized = false;
-    function deliver() {
-        if (!oversized) track(respond(Buffer.concat(parts, bytes)));
-        parts = [];
-        bytes = 0;
-        oversized = false;
-    }
-
-    function readInput(value: Uint8Array) {
-        if (!types.isUint8Array(value)) {
-            track(sendFrame({ id: null, error: { code: 'INVALID_DATA', message: 'Use a readable stream of raw UTF-8 bytes.' } }));
-            stop();
-            return;
-        }
-        const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
-        for (let start = 0; start < chunk.length && !inputStopped;) {
-            const newline = chunk.indexOf(0x0a, start);
-            const last = newline < 0 ? chunk.length : newline;
-            if (!oversized) {
-                bytes += last - start;
-                if (bytes > maxRequestBytes) {
-                    oversized = true;
-                    parts = [];
-                    track(sendFrame({ id: null, error: { code: 'REQUEST_CAPACITY', message: 'A request may use at most 1 MiB of JSON.' } }));
-                } else if (last > start) parts.push(chunk.subarray(start, last));
-            }
-            if (newline >= 0) deliver();
-            start = last + 1;
+            return { result: await dispatch(method, request.params === undefined ? {} : record(request.params, 'params')) };
+        } catch (cause) {
+            return { error: method === 'openApp' || nativeOpen ? openAppIssue(cause) : issueFrom(cause) };
         }
     }
 
-    function endInput() {
-        if (!inputStopped && bytes > 0) deliver();
-        stop();
-    }
-
-    input.on('error', stop);
-    input.once('end', endInput);
-    input.once('close', stop);
-    output.on('error', outputFailed);
-    output.once('close', outputFailed);
-    output.once('finish', outputFailed);
-    signal?.addEventListener('abort', stop, { once: true });
     try {
         desktop = await runtime.createDesktop();
-        if (input.readableEnded || input.destroyed || signal?.aborted) stop();
-        if (output.writableEnded || output.destroyed) outputFailed();
-        if (!inputStopped) {
-            desktop.output.subscribe(forwardOutput);
-            input.on('data', readInput);
+        if (!connection.signal.aborted) desktop.output.subscribe(forwardOutput);
+        connection.start();
+        await connection.inputClosed;
+        const handle = beginClose();
+        let report = await Promise.race([handle.completion, connection.abandoned]);
+        if (!report) {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+                report = await Promise.race([handle.completion, new Promise<CloseReport>(resolve => {
+                    timer = setTimeout(() => resolve(handle.inspect()), Math.min(limits.progressMs, limits.finalMs));
+                })]);
+            } finally { clearTimeout(timer); }
         }
-        await inputClosed;
-        const report = await beginClose().completion;
-        await Promise.all(inFlight);
+        await connection.closed;
         return report;
     } catch (cause) {
+        connection.abort();
         if (!closing) await beginClose().completion;
         throw cause;
-    } finally {
-        input.off('data', readInput);
-        input.off('error', stop);
-        input.off('end', endInput);
-        input.off('close', stop);
-        output.off('error', outputFailed);
-        output.off('close', outputFailed);
-        output.off('finish', outputFailed);
-        signal?.removeEventListener('abort', stop);
     }
 }

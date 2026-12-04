@@ -14,13 +14,13 @@ export { AOTUIError } from '@aotui/core';
 export type {
     AdoptTurnResult, AppID, AppLaunchConfig, AppObservation, AppObserveResult, AppSelection, DesktopID, ErrorCode, InspectRefMode, InspectRefResult,
     Invocation, InvokeResult, Issue, JsonObject, JsonValue, ObserveResult, PreviewResult, RefValue, ReadRefsResult,
-    Receipt, ReceiptAccess, ReceiptLocator, RefConsumer, RefDescriptor, RefGrant, RefIdentity, RefPath, ToolDescriptor,
+    Receipt, ReceiptAccess, ReceiptLocator, ReceiptLookup, RefConsumer, RefDescriptor, RefGrant, RefIdentity, RefPath, ToolDescriptor,
     ToolError, ToolResult, Turn, TurnSelection, ViewGrant, ViewSnapshot, WaitOptions,
 } from '@aotui/core';
-export type { AppInteractionPolicy, InvocationContext, ReceiptMetadata } from '@aotui/core/host';
+export type { InvocationContext } from '@aotui/core/host';
 export type { UpdateSignal } from './spi/core/signals.js';
 export type {
-    AppDiscoveryInfo, AppPolicyTarget, CreateDesktopOptions, IDesktop, IKernel, OpenAppOptions,
+    AppDiscoveryInfo, CreateDesktopOptions, IDesktop, IKernel, OpenAppOptions,
     RegisterAppOptions, RunningApp, RunningAppResult,
 } from './spi/runtime/kernel.interface.js';
 export type {

@@ -147,11 +147,11 @@ it.each(['done', 'projection_failed'] as const)('preserves the latest projection
             expect(desktop.listApps()[0]).not.toHaveProperty('issue');
             expect(listener).not.toHaveBeenCalled();
 
-            const observed = inspectObservation(desktop, app);
+            const observed = app.preview();
             const active = f.peer.sent.at(-1)!;
             f.peer.reply(active, { status: 'done', frame: empty(3) });
             const sampled = await observed;
-            if (sampled.status !== 'observed') throw Error(sampled.issue.message);
+            if (sampled.status !== 'previewed') throw Error(sampled.issue.message);
             expect(candidate.isCurrent).toBe(true);
             expect(f.peer.sent.filter(request => request.kind === 'observe').map(request => request.id))
                 .toEqual([oldRequest.id, newRequest.id, active.id]);
@@ -219,7 +219,7 @@ it('rejects a late invalid frame without replacing the newer healthy projection 
             f.peer.reply(previewRequest, { status: 'done', frame: healthy });
             expect(await preview).toMatchObject({ status: 'previewed', views: [expect.objectContaining({ body: 'current' })] });
 
-            const pending = inspectObservation(desktop, app), pendingRequest = f.peer.sent.at(-1)!;
+            const pending = app.preview(), pendingRequest = f.peer.sent.at(-1)!;
             f.peer.reply(pendingRequest, { status: 'done', frame: { ...invalid, sourceEpoch: 4 } });
             const result = await pending;
             expect(result).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID', path: '$.views[1].id' } });

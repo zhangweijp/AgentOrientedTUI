@@ -106,8 +106,10 @@ async function files(label, app, folder, refId, expectedArg) {
             ['text', ...(expectedArg ? ['expected'] : [])]);
         const receipt = await opened.turn.invoke(request);
         success(receipt);
-        assert.deepEqual(await opened.turn.invoke(request), receipt);
-        assert.deepEqual(await desktop.readReceipt({ appId: app.appId, instanceId: app.instanceId, invocationId: request.invocationId }), receipt);
+        const duplicate = await opened.turn.invoke(request);
+        assert.equal(duplicate.admitted, false);
+        assert.equal(duplicate.issue.code, 'INVOCATION_ALREADY_ADMITTED');
+        assert.deepEqual(await desktop.readReceipt({ appId: app.appId, instanceId: app.instanceId, turnId: opened.turn.id, invocationId: request.invocationId }), receipt);
         assert.equal(await readFile(join(folder, 'A.txt'), 'utf8'), 'Source A');
         assert.equal(await readFile(join(folder, 'B.txt'), 'utf8'), 'Source A');
         const stale = await opened.turn.invoke(opened.request('edit', { text: 'Forbidden', ...(expectedArg ? { expected: 'Source A' } : {}) }, a.id));

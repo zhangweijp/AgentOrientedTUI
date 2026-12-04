@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createSnapshotCore, parseRefAddress } from '../host.js';
-import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator } from '../producer.js';
+import { AppProducer } from '../producer.js';
 import { compileToolParameters } from '../tool/tool-parameters.js';
 import { refKey } from './snapshot-support.js';
 import { SNAPSHOT_SCHEMA_VERSION } from './types.js';
@@ -43,14 +43,14 @@ describe('complete Ref root addresses at publication', () => {
 
     it('keeps legal roots and rejects an unaddressable Ref before replacing an opening', () => {
         const core = createSnapshotCore(identity);
-        const registry = createViewOwnedTools(identity.appId, identity.instanceId);
-        const producer = new SemanticProjectionCoordinator({ identity: () => identity });
+
+        const producer = new AppProducer(identity.appId, identity.instanceId);
         const noRefsId = 'n'.repeat(4096);
         const original = 'before', replacement = 'after';
         const file = (key: string, bytes: number) => ({ key, type: 'File', body: 'File',
             refs: [pageRef('summary'), pageRef(refIdAt(bytes))] });
         try {
-            registry.defineViewTypes([
+            producer.defineViewTypes([
                 { name: 'File', id: viewId, multiplicity: 'single', contextual: false, tools: [] },
                 { name: 'Overview', id: noRefsId, multiplicity: 'single', contextual: false, tools: [] },
             ]);
@@ -58,31 +58,31 @@ describe('complete Ref root addresses at publication', () => {
                 const refId = refIdAt(bytes);
                 const root = prefix + refId;
                 expect(Buffer.byteLength(root, 'utf8')).toBe(bytes);
-                expect(commitAppFrame(producer, registry, () => ({ views: [file(original, bytes)] }))).toMatchObject({ ok: true });
-                const sample = producer.publishTo(core.committer, bytes === 4095 ? registry.viewTypes() : undefined);
+                expect(producer.commit(() => ({ views: [file(original, bytes)] }))).toMatchObject({ ok: true });
+                const sample = producer.publishTo(core.committer, { includeViewTypes: bytes === 4095 });
                 if (sample.status !== 'published') throw new Error('Expected a published Ref');
                 expect(parseRefAddress(root)).toEqual({ appId: identity.appId, viewId, refId, path: [] });
                 expect(sample.snapshot.refs[refKey(viewId, 'm:1', refId)]?.value).toEqual(value);
             }
             expect(parseRefAddress(prefix + refIdAt(4096) + '.name')).toBeUndefined();
 
-            const failed = commitAppFrame(producer, registry, () => ({ views: [file(replacement, 4097)] }));
+            const failed = producer.commit(() => ({ views: [file(replacement, 4097)] }));
             if (failed.ok) throw new Error('Expected the producer to reject a 4097-byte root');
             const path = '$.refs[' + JSON.stringify(refKey(viewId, 'm:2', refIdAt(4097))) + '].id';
             expect(failed.issue).toMatchObject({ code: 'SNAPSHOT_INVALID', path,
                 message: expect.stringContaining('Ref entry 2 in $.refs') });
-            expect(registry.readViewId('File', original)).toBe(viewId);
-            expect(registry.readViewId('File', replacement)).toBeUndefined();
+            expect(producer.readViewId('File', original)).toBeUndefined();
+            expect(producer.readViewId('File', replacement)).toBeUndefined();
             expect(producer.publishTo(core.committer)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
 
             const overview = { type: 'Overview', body: 'No refs', refs: [] };
-            expect(commitAppFrame(producer, registry, () => ({ views: [file(replacement, 4096), overview] })))
+            expect(producer.commit(() => ({ views: [file(replacement, 4096), overview] })))
                 .toMatchObject({ ok: true });
             const recovered = producer.publishTo(core.committer);
             if (recovered.status !== 'published') throw new Error('Expected a recovered publication');
             expect(recovered.snapshot.views.map(view => [view.id, view.viewInstanceId])).toEqual([[viewId, 'm:2'], [noRefsId, 'm:3']]);
         } finally {
-            producer.close(); registry.dispose(); core.lifecycle.dispose();
+            producer.close(); core.lifecycle.dispose();
         }
     });
 

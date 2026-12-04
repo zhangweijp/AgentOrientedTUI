@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { createHostedAppInteraction, createSnapshotCore, createTurnCoordinator } from '../../dist/host.js';
 import { originalViewContext } from '../../dist/snapshot/store.js';
-import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator } from '../../dist/producer.js';
+import { AppProducer } from '../../dist/producer.js';
 
 assert.equal(typeof global.gc, 'function', 'Run the probe with --expose-gc');
 const definition = { name: 'read', description: 'Read the current file', inputSchema: { type: 'object', properties: {} } };
@@ -40,20 +40,20 @@ function newCallbacks(label) {
 
 async function verifyProducerGenerations() {
     const identity = { appId: 'probe', instanceId: 'generations' };
-    const projection = new SemanticProjectionCoordinator({ identity: () => identity });
-    const registry = createViewOwnedTools(identity.appId, identity.instanceId);
-    assert.equal('prepareFrame' in registry, false);
-    assert.deepEqual(Object.getOwnPropertySymbols(registry), []);
+    const projection = new AppProducer(identity.appId, identity.instanceId);
+
+    assert.equal('prepareFrame' in projection, false);
+    assert.deepEqual(Object.getOwnPropertySymbols(projection), []);
     const callbacks = (() => {
         const { tool, close, weak } = newCallbacks('fixed');
-        registry.defineViewTypes([{ name: 'File', multiplicity: 'single', contextual: true,
+        projection.defineViewTypes([{ name: 'File', multiplicity: 'single', contextual: true,
             tools: [{ ...definition, execute: tool }], onClose: { execute: close },
         }]);
         return weak;
     })();
     const generations = Array.from({ length: 12 }, (_, generation) => {
         const value = { generation };
-        const committed = commitAppFrame(projection, registry, () => ({ views: [{
+        const committed = projection.commit(() => ({ views: [{
             type: 'File', body: String(generation), refs: [], context: value,
         }] }));
         assert.equal(committed.ok, true, committed.issue?.message);
@@ -67,55 +67,48 @@ async function verifyProducerGenerations() {
         return { contexts, ...reachability(callbacks) };
     }
     try {
-        assert.equal(registry.inspect().views, 1);
+        assert.equal(projection.nextPublication().draft.views.length, 1);
         await verify('producer/current Context + fixed behavior', counts, { contexts: 1, tool: true, close: true });
-    } finally { projection.close(); registry.dispose(); }
+    } finally { projection.close(); }
     await verify('producer/disposed', counts, { contexts: 0, tool: false, close: false });
 }
 
 function fixture(instanceId) {
     const identity = { appId: 'probe', instanceId };
     const core = createSnapshotCore(identity);
-    const projection = new SemanticProjectionCoordinator({ identity: () => identity });
-    const registry = createViewOwnedTools(identity.appId, instanceId);
+    const projection = new AppProducer(identity.appId, identity.instanceId);
+
     const turns = createTurnCoordinator();
     let projectedPayload;
-    registry.defineViewTypes([{ name: 'File', multiplicity: 'single', contextual: true,
+    projection.defineViewTypes([{ name: 'File', multiplicity: 'single', contextual: true,
         tools: [{ ...definition, execute: (_args, context) => ({ success: true, data: context.label }) }],
         onClose: { execute: context => ({ success: true, data: context.label }) },
     }]);
-    const { interaction } = createHostedAppInteraction(core.store, { ...identity, policy: {
-        project({ source }) {
-            const [ref] = Object.values(source.refs);
-            assert.equal(ref.valueSchema.type, 'object');
-            // Observe the actual frozen Receiver value, without retaining it in the fixture.
-            projectedPayload = new WeakRef(ref.value);
-            return { views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
-                refs: [{ viewId: 'File', refId: ref.id }], closeViewIds: ['File'] };
-        },
-        authorize: () => true,
-        canReadReceipt: () => true,
-    }, async sampleProjection() {
+    const { interaction } = createHostedAppInteraction(core.store, { ...identity, async sampleProjection() {
         const latest = core.store.readLatest(identity.appId);
         assert.equal(latest.status, 'ready');
         const acquired = core.store.acquire(latest.snapshot.id);
         assert.equal(acquired.status, 'acquired');
+        // Observe the frozen Receiver value without owning it in the fixture.
+        const [ref] = Object.values(acquired.hold.snapshot.refs);
+        assert.equal(ref.valueSchema.type, 'object');
+        projectedPayload = new WeakRef(ref.value);
         return { status: 'sampled', hold: acquired.hold, execution: {
             resolve: operation => ({ execute: (invocation, context) => operation.kind === 'tool'
-                ? registry.invokeTypeTool(operation.tool, operation.receiver, invocation.effectiveArgs, context)
-                : registry.closeView(operation.viewType, operation.receiver, context) }),
+                ? projection.invokeTypeTool(operation.tool, operation.receiver, invocation.effectiveArgs, context)
+                : projection.closeView(operation.viewType, operation.receiver, context) }),
         } };
     } });
     let stopped = false;
     return {
         turns,
         async sample(label) {
-            const committed = commitAppFrame(projection, registry, () => ({ views: [{ type: 'File', body: label,
+            const committed = projection.commit(() => ({ views: [{ type: 'File', body: label,
                 refs: [{ id: 'secret', value: { label, nested: { data: label } }, valueSchema: { type: 'object' } }],
                 context: { label },
             }] }));
             assert.equal(committed.ok, true, committed.issue?.message);
-            const accepted = projection.publishTo(core.committer, core.store.inspect().currentSnapshots ? undefined : registry.viewTypes());
+            const accepted = projection.publishTo(core.committer, { includeViewTypes: core.store.inspect().currentSnapshots === 0 });
             assert.equal(accepted.status, 'published', accepted.issue?.message);
             const context = new WeakRef(originalViewContext(accepted.snapshot, 'File'));
             const turn = turns.beginTurn();
@@ -137,10 +130,10 @@ function fixture(instanceId) {
             await interaction.whenClosed();
             assert.equal(core.store.inspect().activeHolds, 0);
             projection.close();
-            registry.dispose();
+
             core.lifecycle.dispose();
             assert.equal(core.store.inspect().state, 'disposed');
-            assert.equal(registry.inspect().views, 0);
+            assert.throws(() => projection.nextPublication(), { code: 'PROJECTION_CLOSED' });
         },
     };
 }

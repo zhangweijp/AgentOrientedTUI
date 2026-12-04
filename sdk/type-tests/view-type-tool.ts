@@ -83,11 +83,8 @@ const Editor = defineViewType<EditorContext>()({ multiplicity: 'multiple', name:
         reset: {
             description: 'Reset the editor',
             execute({ input, context }) {
-                // @ts-expect-error Omitted Schema means zero business properties
-                input.since;
-                // @ts-expect-error A receiver field is never an author input
-                input.view_id;
-                void context.writable;
+                const empty: Readonly<Record<string, never>> = input;
+                void [empty, context.writable];
                 return { success: true };
             },
         },
@@ -99,8 +96,13 @@ const heterogeneousViews: readonly ViewType[] = [Editor, detail, empty];
 const editorTool: keyof typeof Editor.tools = 'replace';
 const args: ArgsOf<typeof Editor.tools.replace> = { target: { id: 'a' }, text: 'next', segments: [] };
 const resetArgs: ArgsOf<typeof Editor.tools.reset> = {};
-// @ts-expect-error The descriptor also retains the empty input contract
-resetArgs.extra;
+// @ts-expect-error The descriptor retains the empty input contract.
+const resetWithField: typeof resetArgs = { extra: true };
+// @ts-expect-error The empty input is an object.
+const resetWithPrimitive: typeof resetArgs = 1;
+// @ts-expect-error Arrays are outside the empty input contract.
+const resetWithArray: typeof resetArgs = [];
+void [resetWithField, resetWithPrimitive, resetWithArray];
 void [heterogeneousViews, editorTool, args, resetArgs];
 // @ts-expect-error This Tool-owning View requires its typed context.
 Editor.frame({ key: 'editor', body: 'Content' });
@@ -257,3 +259,54 @@ Unions.frame(({ ref }) => {
     ref('current_choice', 'turbo', { schema: choice });
     return { body: current.link('Current') };
 });
+
+const ObjectSchemas = defineViewType({
+    name: 'ObjectSchemas', multiplicity: 'single',
+    tools: {
+        empty: {
+            description: 'Accept an empty root',
+            inputSchema: { type: 'object', properties: {} },
+            execute: () => ({ success: true }),
+        },
+        nested: {
+            description: 'Use nested object declarations',
+            inputSchema: { type: 'object', properties: {
+                open: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+                closed: { type: 'object', properties: {}, additionalProperties: false },
+            }, required: ['open', 'closed'] },
+            execute({ input }) {
+                const id: string = input.open.id;
+                const extra: JsonValue | undefined = input.open['extra'];
+                const closed: Readonly<Record<string, never>> = input.closed;
+                void [id, extra, closed];
+                return { success: true };
+            },
+        },
+    },
+});
+type ObjectInput = ArgsOf<typeof ObjectSchemas.tools.nested>;
+const objectInput: ObjectInput = { open: { id: 'file', extra: [1, true] }, closed: {} };
+// @ts-expect-error Open objects still validate declared fields.
+const invalidKnownField: ObjectInput = { open: { id: 1 }, closed: {} };
+// @ts-expect-error Explicitly closed empty nested object.
+const invalidNested: ObjectInput = { open: { id: 'file' }, closed: { extra: true } };
+// @ts-expect-error Tool roots default to closed.
+const invalidToolRoot: ArgsOf<typeof ObjectSchemas.tools.empty> = { extra: true };
+void [objectInput, invalidKnownField, invalidNested, invalidToolRoot];
+
+ObjectSchemas.frame(({ ref }) => {
+    ref('open', { extra: true }, { schema: { type: 'object', properties: {} } });
+    // @ts-expect-error Closed Ref object does not accept an extra field.
+    ref('closed', { extra: true }, { schema: { type: 'object', additionalProperties: false } });
+    return { body: 'Contents' };
+});
+// @ts-expect-error The SDK calls the author initializer without a receiver.
+createApp({ app_name: 'invalid_this', initialize(this: { state: string }) { void this.state; } });
+// @ts-expect-error A Frame builder receives only its explicit scope.
+ObjectSchemas.frame(function (this: { body: string }) { return { body: this.body }; });
+const invalidToolReceiver = {
+    description: 'A handler requiring a receiver',
+    execute(this: { value: number }) { return { success: true, data: { value: this.value } }; },
+};
+// @ts-expect-error Tool handlers are called without a receiver.
+defineViewType({ name: 'InvalidThis', multiplicity: 'single', tools: { invalidToolReceiver } });

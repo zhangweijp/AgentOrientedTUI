@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { createRuntime, readAppManifest } from '@aotui/runtime';
-import { createViewOwnedTools } from '@aotui/core/producer';
+import { AppProducer } from '@aotui/core/producer';
 import { projectNativeToolSchema } from '@aotui/runtime/adapters';
 import { defineViewType } from '@aotui/sdk';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
-import { runProviderTurn } from './scripted-provider-turn.mjs';
+import { invocationIdFor, runProviderTurn } from './scripted-provider-turn.mjs';
 
 const checkListWords = process.argv.includes('--assert-list-words');
 const runtime = createRuntime();
@@ -51,10 +51,10 @@ function checkSchemaCapacity() {
   const registered = padding => {
     const viewType = declaration(padding);
     const { inputSchema, description } = viewType.tools.read;
-    const registry = createViewOwnedTools('capacity', 'capacity-1');
-    try { registry.defineViewTypes([{ name: viewType.name, multiplicity: viewType.multiplicity, contextual: false,
+    const producer = new AppProducer('capacity', 'capacity-1');
+    try { producer.defineViewTypes([{ name: viewType.name, multiplicity: viewType.multiplicity, contextual: false,
         tools: [{ name: 'read', inputSchema, description, execute: () => ({ success: true }) }] }]); }
-    finally { registry.dispose(); }
+    finally { producer.close(); }
     return inputSchema;
   };
   const empty = modelSchemaFor(declaration('').tools.read.inputSchema);
@@ -92,15 +92,7 @@ try {
 
   desktop.registerApp({ installationId: 'refs_install', name: 'refs',
     modulePath: fileURLToPath(new URL('./full-out/ref-prompt-app.js', import.meta.url)) });
-  const app = await desktop.openApp('refs_install', { policy: {
-    project: ({ source }) => ({
-      views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
-      refs: Object.values(source.refs).map(({ ownerViewId: viewId, id: refId }) => ({ viewId, refId })),
-      closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
-    }),
-    authorize(context) { current?.authorized.push(context); return true; },
-    canReadReceipt: () => true,
-  } });
+  const app = await desktop.openApp('refs_install');
   delete process.env.AOTUI_SYSTEM_INSTRUCTION_PATH;
   const beginTurn = desktop.beginTurn.bind(desktop);
   desktop.beginTurn = () => {
@@ -112,25 +104,31 @@ try {
 
   async function run(label, window, calls = []) {
     const turn = { label, window, adoptions: [], receipts: [], toolResults: [] };
-    const capture = { preparations: [], authorized: [] };
+    const capture = { preparations: [] };
     current = capture;
     runs.push(turn);
     const replies = calls.map(([id, name, args]) => [id, toolName(name), { view_id: 'editor_3', args, refSlots: slotsFor(args) }]);
     try {
-      await runProviderTurn(source, turn, replies, () => {
+      const fixtureSource = { name: source.name, async getContext(...args) {
+        const context = await source.getContext(...args);
+        const original = capture.preparations.at(-1)?.readObservations();
+        capture.observation ??= original?.find(item => item.status === 'observed' && item.observation.appId === app.appId)?.observation;
+        return context;
+      } };
+      await runProviderTurn(fixtureSource, turn, replies, () => {
         const adopted = capture.preparations.filter(candidate => candidate.isCurrent);
         assert.equal(adopted.length, 1);
         [active] = adopted;
         turn.adoptions.push('adopted');
       });
-      for (const { invocationId, source: origin, rawArgs, refSources } of capture.authorized) {
-        assert.equal(origin.kind, 'tool');
-        assert.equal(origin.appId, app.appId);
-        assert.equal(origin.instanceId, app.instanceId);
-        const refSlots = refSources.map(({ targetPath: [param, index] }) => index === undefined ? param : param + '[' + index + ']');
-        const request = { kind: origin.kind, appId: origin.appId, toolId: origin.tool.id, invocationId,
-          viewId: origin.receiver.viewId, args: rawArgs, ...(refSlots.length ? { refSlots } : {}) };
-        turn.receipts.push({ request, tool: origin.tool.name, result: await app.readReceipt(invocationId) });
+      for (const [id, name, args, code] of calls) {
+        if (code) continue;
+        const tool = capture.observation.tools.find(tool => tool.name === name);
+        const invocationId = invocationIdFor(desktop, active.id, id);
+        const refSlots = slotsFor(args);
+        const request = { kind: 'tool', appId: app.appId, toolId: tool.id, invocationId,
+          viewId: 'editor_3', args, ...(refSlots.length ? { refSlots } : {}) };
+        turn.receipts.push({ request, tool: name, result: await app.readReceipt({ turnId: active.id, invocationId }) });
       }
     }
     finally { current = undefined; }
@@ -212,7 +210,7 @@ try {
   for (const [i, [id, name, args, code]] of selections.entries()) {
     const modelResult = accepted.toolResults[i];
     assert.equal(modelResult.toolCallId, id);
-    assert.equal((await app.readReceipt(id)).status, 'unavailable');
+    assert.equal((await app.readReceipt({ turnId: originalTurn.id, invocationId: id })).status, 'unavailable');
     if (!code) {
       const { request, tool, result } = accepted.receipts[admitted++];
       assert.equal(tool, name);
@@ -224,7 +222,7 @@ try {
       assert.equal(result.status, 'completed', name + ': ' + JSON.stringify(result));
       assert.equal(result.admitted, true);
       assert.equal(result.result.success, true);
-      assert.deepEqual(await app.readReceipt(request.invocationId), result);
+      assert.deepEqual(await app.readReceipt({ turnId: originalTurn.id, invocationId: request.invocationId }), result);
     }
     else {
       assert.equal(modelResult.outcomeStatus, 'rejected');

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
@@ -8,10 +9,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 export const ORIGINAL = ['beta@example.test', 'alpha@example.test', 'beta@example.test'];
 export const CHANGED = ['alpha@example.test', 'beta@example.test'];
 
-export async function installFixture(desktop, appName, installationId, moduleURL, folder, policy) {
+export async function installFixture(desktop, appName, installationId, moduleURL, folder) {
     const modulePath = moduleURL.startsWith('file:') ? fileURLToPath(moduleURL) : resolve(moduleURL);
     desktop.registerApp({ installationId, modulePath, name: appName, config: { folder } });
-    const opened = await desktop.openApp(installationId, { policy });
+    const opened = await desktop.openApp(installationId);
     return appClient(desktop, opened.appId);
 }
 
@@ -59,6 +60,20 @@ export async function journal(folder, name) {
 
 export function modelCall(id, name, input) {
     return { id, type: 'function', function: { name, arguments: JSON.stringify(input) } };
+}
+
+// At the Provider request boundary, read the identity of the Turn that actually adopted.
+export function trackProviderInvocations(desktop) {
+    const begin = desktop.beginTurn.bind(desktop);
+    let turn;
+    desktop.beginTurn = () => (turn = begin());
+    return (callId, consoleSlot) => {
+        assert.ok(turn?.isCurrent, 'The Provider request must have an original adopted Turn');
+        assert.ok(desktop.ownsTurn(turn), 'The original Desktop must own the Turn');
+        const turnId = turn.id;
+        const invocationId = createHash('sha256').update(JSON.stringify([desktop.id, turnId, callId, consoleSlot ?? null])).digest('base64url');
+        return { turnId, invocationId };
+    };
 }
 
 export function consoleBindings(body) {

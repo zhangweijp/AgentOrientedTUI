@@ -1,7 +1,7 @@
 // Run from an installed @aotui/core package in an ES2022 ESM project.
 import type { AppObservation, Invocation, RefGrant, ToolResult, Turn } from '@aotui/core';
 import { createAppInteraction, createSnapshotCore, createTurnCoordinator, type ExecutionResolver } from '@aotui/core/host';
-import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator,
+import { AppProducer,
     type AppProjectionFrame, type AppViewTypeDefinition } from '@aotui/core/producer';
 
 function check(value: unknown, message: string): asserts value {
@@ -11,40 +11,30 @@ function check(value: unknown, message: string): asserts value {
 function localApp(appId: string, instanceId: string, types: readonly AppViewTypeDefinition[]) {
     const identity = { appId, instanceId };
     const core = createSnapshotCore(identity);
-    const projection = new SemanticProjectionCoordinator({ identity: () => identity });
-    const pages = createViewOwnedTools(appId, instanceId);
-    pages.defineViewTypes(types);
+    const projection = new AppProducer(identity.appId, identity.instanceId);
+    projection.defineViewTypes(types);
     let firstFrame = true;
     const interaction = createAppInteraction(core.store, {
         ...identity,
-        policy: {
-            project: ({ source }) => ({
-                views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
-                refs: Object.values(source.refs).map(ref => ({ viewId: ref.ownerViewId, refId: ref.id })),
-                closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
-            }),
-            authorize: () => true,
-            canReadReceipt: () => true,
-        },
         execution: { retain({ sourceEpoch }) {
             check(projection.healthy && projection.token().epoch === sourceEpoch,
                 'The sample must belong to the current committed source');
             const execution: ExecutionResolver = {
                 resolve: source => ({ execute({ effectiveArgs }, original) {
                     return source.kind === 'closeView'
-                        ? pages.closeView(source.viewType, source.receiver, original)
-                        : pages.invokeTypeTool(source.tool, source.receiver, effectiveArgs, original);
+                        ? projection.closeView(source.viewType, source.receiver, original)
+                        : projection.invokeTypeTool(source.tool, source.receiver, effectiveArgs, original);
                 } }),
             };
             return { execution, retainExecution: () => () => {}, release() {} };
         } },
     });
     return {
-        interaction, core, pages,
+        interaction, core,
         publish(build: () => AppProjectionFrame) {
-            const commit = commitAppFrame(projection, pages, build);
+            const commit = projection.commit(build);
             if (!commit.ok) throw new Error(commit.issue.message);
-            const received = projection.publishTo(core.committer, firstFrame ? pages.viewTypes() : undefined);
+            const received = projection.publishTo(core.committer, { includeViewTypes: firstFrame });
             if (received.status === 'rejected') throw new Error(received.issue.message);
             firstFrame = false;
             return commit;
@@ -54,7 +44,6 @@ function localApp(appId: string, instanceId: string, types: readonly AppViewType
             interaction.close();
             await interaction.whenClosed();
             projection.close();
-            pages.dispose();
             core.lifecycle.dispose();
         },
     };
@@ -128,9 +117,11 @@ try {
     showEditor('draft', 'second.md', true);
     const firstReceipt = await first.turn.invoke(insert(first.draft, 'first-insert'));
     check(firstReceipt.status === 'completed' && firstReceipt.result.success, 'Expected a completed first edit');
+    check(first.turn.release().length === 0, 'Releasing the original turn failed');
     const current = await observePair();
-    check(!first.turn.isCurrent && first.turn !== current.turn, 'New adoption must retire the original turn');
+    check(!first.turn.isCurrent && first.turn !== current.turn, 'The released turn must stay retired');
     check(first.turn.release().length === 0, 'Retired handle cleanup failed');
+    check(current.turn.isCurrent, 'Retired handle cleanup must preserve the current turn');
     await source.close();
     const schema = current.turn.inspectRef(address + '.title', 'schema');
     check(schema.status === 'ready' && 'schema' in schema && JSON.stringify(schema.schema) === JSON.stringify(documentSchema) &&
@@ -151,10 +142,11 @@ try {
     const rejected = await current.turn.invoke({ ...request, invocationId: 'new-insert' });
     check(rejected.status === 'rejected' && rejected.admitted, 'Producer must reject entry to the replaced page');
     const duplicate = await current.turn.invoke(request);
-    check(duplicate.status === 'completed' && changes.length === 2, 'Replaying an admitted call must read its original receipt');
+    check(duplicate.status === 'rejected' && !duplicate.admitted && duplicate.issue.code === 'INVOCATION_ALREADY_ADMITTED' &&
+        changes.length === 2, 'Submitting the same admitted call must never execute twice');
     check(current.turn.release().length === 0, 'Releasing the turn failed');
-    check((await editor.interaction.readReceipt(request.invocationId)).status === 'completed',
-        'An authorized receipt read must survive turn release');
+    check((await editor.interaction.readReceipt({ turnId: current.turn.id, invocationId: request.invocationId })).status === 'completed',
+        'The receipt must remain readable after turn release');
 } finally {
     const issues = desktop.close();
     await Promise.all([source.close(), editor.close()]);

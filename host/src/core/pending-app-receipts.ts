@@ -54,9 +54,10 @@ export class PendingAppReceipts {
     async read(query: AppReceiptMessageQuery, session: ReceiptSession, timeoutMs?: number): Promise<ReceiptAccess> {
         const key = receiptKey(query.messageId, query.toolCallId, query.subcallId);
         const locator = this.locators.get(key);
-        if (!locator || locator.desktopId !== session.desktop.id || !session.isCurrent())
+        if (!locator || typeof locator.turnId !== 'string' || !locator.turnId ||
+            locator.desktopId !== session.desktop.id || !session.isCurrent())
             return unavailable('RECEIPT_LOCATOR_UNAVAILABLE', 'No pending receipt belongs to this session and call.');
-        const { appId, instanceId, invocationId } = locator;
+        const { appId, instanceId, turnId, invocationId } = locator;
         const readAccess = () => {
             if (!session.isCurrent())
                 return { status: 'rejected' as const, issue: { code: 'RECEIPT_SESSION_CHANGED', message: 'The owning session is no longer current.' } };
@@ -75,12 +76,15 @@ export class PendingAppReceipts {
         const access = readAccess();
         if (access.status === 'rejected') return rejected(access.issue);
         let result: ReceiptAccess;
-        try { result = await session.desktop.readReceipt({ appId, instanceId, invocationId }, timeoutMs === undefined ? undefined : { timeoutMs }); }
+        try { result = await session.desktop.readReceipt({ appId, instanceId, turnId, invocationId }, timeoutMs === undefined ? undefined : { timeoutMs }); }
         catch { result = unavailable('RECEIPT_READ_FAILED', 'The original App receipt could not be read.'); }
         const current = readAccess();
         if (current.status === 'rejected') return rejected(current.issue);
         if (current.app !== access.app)
             return rejected({ code: 'APP_INSTANCE_MISMATCH', message: 'The original application instance is no longer current.' });
+        if (result.status !== 'unavailable' && (result.appId !== appId || result.instanceId !== instanceId ||
+            result.turnId !== turnId || result.invocationId !== invocationId))
+            return unavailable('RESULT_UNAVAILABLE', 'The original receipt is unavailable.');
         if (result.status !== 'pending' && (result.status !== 'unavailable' || result.issue.code === 'RESULT_UNAVAILABLE'))
             this.locators.delete(key);
         return result;

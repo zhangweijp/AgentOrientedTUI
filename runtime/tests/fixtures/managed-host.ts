@@ -73,7 +73,7 @@ export async function runManagedHost(localPath: string, dataDirectory: string) {
             if (called.result.instanceId !== secondary.instanceId || called.result.invocationId !== adopted.deriveInvocationId('example-0', 1))
                 throw Error('Wrong PTC receiver or child invocation ID');
         } finally { turn.release(); }
-        const original = await app.readReceipt(originalId);
+        const original = await app.readReceipt({ turnId: turn.id, invocationId: originalId });
         if (original.status !== 'completed' || !original.result.success) throw Error('Original receipt unavailable');
         const close = await runtime.beginClose().completion;
         if (!close.ok || !close.resourcesReleased) throw Error('Runtime shutdown did not complete successfully');

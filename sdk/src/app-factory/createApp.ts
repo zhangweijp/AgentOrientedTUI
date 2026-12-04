@@ -2,7 +2,7 @@ import {
     SnapshotDataError, captureAppMetadata,
     type AppID, type AppLaunchConfig, type DesktopID, type JsonObject, type PublishResult as CorePublishResult, type TUIAppFactory,
 } from '@aotui/core';
-import { commitAppFrame, type AppFrameRef, type AppProjectionFrame, type ExecutionDiagnostic } from '@aotui/core/producer';
+import type { AppFrameRef, AppProjectionFrame, ExecutionDiagnostic } from '@aotui/core/producer';
 import { captureViewTypes, type ViewIdQuery, type ViewType } from '../tools/view-type-tool.js';
 import { connectApp, type AuthorServices } from './connect-app.js';
 import { dataFields, invalid } from './data-fields.js';
@@ -13,8 +13,8 @@ export type PublishResult = Readonly<{ ok: true; viewId: ViewIdQuery }> | Extrac
 export type AppExecutionDiagnostic = ExecutionDiagnostic;
 
 export interface AppLifecycleCallbacks {
-    close?(): void | Promise<void>;
-    onDiagnostic?(diagnostic: AppExecutionDiagnostic): void;
+    close?(this: void): void | Promise<void>;
+    onDiagnostic?(this: void, diagnostic: AppExecutionDiagnostic): void;
 }
 
 export interface AppAuthorContext {
@@ -25,7 +25,7 @@ export interface AppAuthorContext {
     defineViewTypes(types: readonly ViewType[]): void;
     registerLifecycle(callbacks: AppLifecycleCallbacks): void;
     /** Commit one complete local frame synchronously. */
-    publish(build: () => readonly ViewFrame[]): PublishResult;
+    publish(build: (this: void) => readonly ViewFrame[]): PublishResult;
     /** Read the type and key's routing ID from the current healthy local frame. */
     readonly readViewId: ViewIdQuery;
     requestAttention(): void;
@@ -33,7 +33,7 @@ export interface AppAuthorContext {
 
 export interface CreateAppConfig {
     readonly app_name: string;
-    initialize(app: AppAuthorContext): void | Promise<void>;
+    initialize(this: void, app: AppAuthorContext): void | Promise<void>;
 }
 
 type RegisteredTypes = Pick<WeakMap<ViewType, Readonly<{ name: string; mode: 'static' | 'single' | 'multiple' }>>, 'get'>;
@@ -108,7 +108,7 @@ export function createApp(config: CreateAppConfig): TUIAppFactory {
         connect: send => connectApp(app_name, send, runAuthor),
     } satisfies TUIAppFactory);
 
-    async function runAuthor({ projection, registry, ...services }: AuthorServices) {
+    async function runAuthor({ producer, ...services }: AuthorServices) {
         let registered: RegisteredTypes | undefined;
         const captureScopes = new Set([enterFrameCapture]);
         let initializing = true;
@@ -120,11 +120,10 @@ export function createApp(config: CreateAppConfig): TUIAppFactory {
                     throw new SnapshotDataError('VIEW_TYPE_INVALID', 'viewTypes', 'Declare ViewTypes during initialize');
                 if (registered !== undefined || defining)
                     throw new SnapshotDataError('VIEW_TYPE_DUPLICATE', 'viewTypes', 'Define ViewTypes once per App instance');
-                projection.assertWritable();
                 defining = true;
                 try {
                     const captured = captureViewTypes(declarations);
-                    registry.defineViewTypes(captured.map(({ definition }) => definition));
+                    producer.defineViewTypes(captured.map(({ definition }) => definition));
                     for (const { capture } of captured) captureScopes.add(capture);
                     registered = new WeakMap(captured.map(({ reference, definition }) => [reference, {
                         name: definition.name,
@@ -134,7 +133,7 @@ export function createApp(config: CreateAppConfig): TUIAppFactory {
             },
             publish(builder) {
                 const count = arguments.length;
-                const committed = commitAppFrame(projection, registry, () => {
+                const committed = producer.commit(() => {
                     if (count !== 1) invalid('$.build', 'Pass one synchronous builder to publish');
                     return buildFrame(builder, registered);
                 }, (build, copy) => capturePublication(captureScopes, build, copy));
@@ -143,7 +142,7 @@ export function createApp(config: CreateAppConfig): TUIAppFactory {
             },
             readViewId(viewType: ViewType, ...args: readonly unknown[]) {
                 const { name, key } = viewQuery(registered, viewType, args);
-                return projection.readViewId(registry, name, key);
+                return producer.readViewId(name, key);
             },
         };
         try {

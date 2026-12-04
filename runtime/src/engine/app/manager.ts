@@ -1,15 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AOTUIError, captureAppMetadata, type AppID, type DesktopID } from '@aotui/core';
-import type { AppInteractionPolicy } from '@aotui/core/host';
-import type { AppDiscoveryInfo, CreateDesktopOptions, RegisterAppOptions } from '../../spi/runtime/kernel.interface.js';
+import { AOTUIError, captureAppMetadata, type AppID, type DesktopID, type Issue } from '@aotui/core';
+import type { AppDiscoveryInfo, RegisterAppOptions } from '../../spi/runtime/kernel.interface.js';
 import type { AppExecutionBackend } from '../../spi/runtime/execution-backend.js';
 import type { UpdateSignal } from '../../spi/core/signals.js';
 import { RUNTIME_DEFAULTS, type RuntimeConfig } from '../../spi/config/index.js';
 import { createAppId } from '../../spi/core/id-factory.js';
 import { closeError } from '../core/close-handle.js';
-import { captureOptions, capturePolicy, registerAppFields } from './interaction-config.js';
+import { captureOptions, registerAppFields } from './interaction-config.js';
 import { WorkerCapacity } from './worker-capacity.js';
 import { AppWorkerHost } from './worker-host.js';
 
@@ -22,16 +21,17 @@ interface Registration {
 
 interface Run {
     readonly appId: AppID;
-    readonly policy?: AppInteractionPolicy;
     opening?: Promise<AppWorkerHost>;
     owner?: AppWorkerHost;
     opened?: true;
+    detached?: true;
+    parentNotified?: true;
+    releaseIssue?: Issue;
 }
 
 interface AppManagerOptions {
     readonly runtimeConfig?: RuntimeConfig;
     readonly workerCapacity?: WorkerCapacity;
-    readonly policyForApp?: CreateDesktopOptions['policyForApp'];
     readonly onRelease?: () => void;
 }
 
@@ -114,7 +114,7 @@ export class AppManager {
         throw closeError('APP_ID_UNAVAILABLE');
     }
 
-    openApp(installationId: string, policy?: AppInteractionPolicy, registrationId?: string): Promise<AppWorkerHost> {
+    openApp(installationId: string, registrationId?: string): Promise<AppWorkerHost> {
         try {
             this.assertActive();
             const registration = this.registrations.get(installationId);
@@ -122,29 +122,26 @@ export class AppManager {
                 throw closeError('APP_STATE_CHANGED');
             if (!registration) throw closeError('LIFECYCLE_CONFLICT');
             const current = registration.run;
-            if (current?.opening && !current.owner?.isClosing) {
-                if (current.policy === policy) return current.opening;
-                throw closeError('APP_ALREADY_EXISTS');
+            if (current) {
+                if (current.owner?.isClosing) throw closeError('LIFECYCLE_CONFLICT');
+                if (current.opened && current.owner) return Promise.resolve(current.owner);
+                if (current.opening) return current.opening;
+                throw closeError('LIFECYCLE_CONFLICT');
             }
-            if (current) throw closeError('LIFECYCLE_CONFLICT');
-            const captured = capturePolicy(policy);
-            this.assertActive();
-            if (this.registrations.get(installationId) !== registration) throw closeError('APP_STATE_CHANGED');
-            if (registration.run) throw closeError('LIFECYCLE_CONFLICT');
 
             const appId = this.nextAppId(registration.options.name);
             let resolve!: (app: AppWorkerHost) => void;
             let reject!: (reason: unknown) => void;
             const opening = new Promise<AppWorkerHost>((yes, no) => { resolve = yes; reject = no; });
-            const run: Run = { appId, policy, opening };
+            const run: Run = { appId, opening };
             registration.run = run;
             this.runs.set(appId, run);
-            void this.start(registration, run, captured).then(resolve, reject);
+            void this.start(registration, run).then(resolve, reject);
             return opening;
         } catch (error) { return Promise.reject(error); }
     }
 
-    private async start(registration: Registration, run: Run, policy?: AppInteractionPolicy): Promise<AppWorkerHost> {
+    private async start(registration: Registration, run: Run): Promise<AppWorkerHost> {
         const { appId } = run;
         const { installationId, name, modulePath, command, config, toolsEnabled } = registration.options;
         const desktopId = this.desktop.id;
@@ -153,23 +150,13 @@ export class AppManager {
             if (this.runs.get(appId) === run) this.desktop.emitSignal({ appId, instanceId, reason });
         };
         try {
-            const makePolicy = this.options.policyForApp;
-            if (!policy && makePolicy) {
-                try {
-                    policy = capturePolicy(makePolicy(Object.freeze({ desktopId, appId, installationId, name })));
-                    if (!policy) throw new TypeError('Provide an App interaction policy.');
-                } catch (cause) {
-                    throw Object.assign(new Error('The Host could not create the App interaction policy.', { cause }),
-                        { code: 'APP_INTERACTION_POLICY_CREATION_FAILED' });
-                }
-            }
             this.assertActive();
             if (this.registrations.get(installationId) !== registration || registration.run !== run || this.runs.get(appId) !== run)
                 throw closeError('APP_STATE_CHANGED');
             const owner = new AppWorkerHost({
                 appId, desktopId, instanceId, installationId, name,
                 appModulePath: modulePath, command, config, toolsEnabled: toolsEnabled !== false,
-                backend: registration.backend, workerCapacity: this.workerCapacity, runtimeConfig: this.config, policy,
+                backend: registration.backend, workerCapacity: this.workerCapacity, runtimeConfig: this.config,
                 emitUpdate: signal => emit(signal.reason),
                 onRelease: () => this.release(registration, run),
             });
@@ -201,14 +188,26 @@ export class AppManager {
         }
     }
 
-    private release(registration: Registration, run: Run): void {
-        if (this.runs.get(run.appId) !== run || registration.run !== run) return;
-        this.runs.delete(run.appId);
-        registration.run = undefined;
-        if (run.owner) this.desktop.emitSignal({
-            appId: run.appId, instanceId: run.owner.appInstanceId, reason: run.opened ? 'app_closed' : 'app_runtime_changed',
-        });
-        this.options.onRelease?.();
+    private release(registration: Registration, run: Run): Issue | undefined {
+        if (!run.detached) {
+            if (this.runs.get(run.appId) !== run || registration.run !== run)
+                throw new Error('The original App owner could not be detached.');
+            this.runs.delete(run.appId);
+            registration.run = undefined;
+            run.detached = true;
+            try {
+                if (run.owner) this.desktop.emitSignal({
+                    appId: run.appId, instanceId: run.owner.appInstanceId, reason: run.opened ? 'app_closed' : 'app_runtime_changed',
+                });
+            } catch {
+                run.releaseIssue = { code: 'APP_UPDATE_FAILED', message: 'Could not deliver the App release notification.' };
+            }
+        }
+        if (!run.parentNotified) {
+            this.options.onRelease?.();
+            run.parentNotified = true;
+        }
+        return run.releaseIssue;
     }
 
     listApps(): readonly AppDiscoveryInfo[] {

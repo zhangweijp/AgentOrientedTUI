@@ -231,7 +231,7 @@ export default createApp({
                 expect(result).toMatchObject({ outcomeStatus: 'succeeded', result: expected[index] });
             }
 
-            const consoleResult = await current.executeTool!('run_code', {
+            const consoleInput = {
                 imports: [appId + '.board_1.work_item'],
                 code: `
 let literalError;
@@ -248,8 +248,11 @@ for (const body of ${JSON.stringify(values)}) {
 }
 console.log(JSON.stringify({ literalError, inline, ok, roundTrips }));
 `,
-            }, 'console-ok');
+            };
+            const consoleResult = await current.executeTool!('run_code', consoleInput, 'console-ok');
             expect(consoleResult, JSON.stringify(consoleResult)).toMatchObject({ outcomeStatus: 'succeeded' });
+            expect(await current.executeTool!('run_code', consoleInput, 'console-ok'))
+                .toMatchObject({ outcomeStatus: 'rejected', error: { code: 'CONSOLE_ALREADY_EXECUTED' } });
             const parsedOutput = JSON.parse(String((consoleResult!.result as { output: string[] }).output[0]));
             expect(parsedOutput.literalError).toMatchObject({ code: 'TOOL_INVALID_ARGS', message: expect.stringContaining('ref("app_id.view_id.ref_id")') });
             expect(parsedOutput.literalError.message).toContain('$.args.item');
@@ -454,6 +457,7 @@ export default createApp({ app_name: 'compiler_fault', initialize(app) {
         expect(JSON.stringify(context.messages)).toContain('Healthy business data');
         await context.adopt!();
         expect(await bad.preview()).toEqual(before);
+        await context.release?.();
         const direct = await inspectObservation(desktop, bad);
         expect(direct).toMatchObject({ status: 'observed' });
     } finally {
@@ -487,6 +491,7 @@ it.each(['ordinary', 'all-filtered', 'receiver-closed'])('adopts one actual Work
         const entry = join(folder, 'app.mjs');
         await writeFile(entry, `
 import {createApp,defineViewType} from ${JSON.stringify(sdk)};
+import {watch} from 'node:fs';
 const mode = ${JSON.stringify(mode)};
 const unsupported = {type:'object',properties:{choice:{type:'array',items:{type:'string'},description:'x'.repeat(65300)}},required:['choice']};
 const readInput = {type:'object',properties:{number:{type:'integer'}},required:['number']};
@@ -512,16 +517,16 @@ export default createApp({app_name:'narrow',initialize(app){
         if(!result.ok)throw Error(JSON.stringify(result));
     }
     show();
+    const watcher = watch(${JSON.stringify(folder)}, (_event, name) => {
+        if (name !== 'advance' || version !== 1) return;
+        version++;
+        show();
+    });
+    app.registerLifecycle({ close: () => watcher.close() });
 }});
 `);
         desktop.registerApp({ installationId: 'narrow', name: 'narrow', modulePath: entry });
         const running = await desktop.openApp('narrow');
-        const initial = desktop.beginTurn();
-        const first = await observeOne(initial, running);
-        if (first.status === 'rejected') throw new Error(first.issue.message);
-        const selection = initial.adopt({ apps: [observationSelection(first.observation)] });
-        if (selection.status === 'rejected') throw new Error(selection.issue.message);
-        const advance = first.observation.tools.find(tool => tool.name === 'advance')!;
         const begin = vi.spyOn(desktop, 'beginTurn');
         let turn: Turn<RunningApp> | undefined;
         let sampled: AppObservation | undefined;
@@ -532,16 +537,14 @@ export default createApp({app_name:'narrow',initialize(app){
             if (original[0]?.status !== 'observed') throw new Error('Expected the original observation');
             sampled = original[0].observation;
             expect(sampled.views[0]?.body).toBe('version-1');
-            expect(initial.isCurrent).toBe(true);
-            expect(await initial.invoke({ kind: 'tool', appId: running.appId, invocationId: 'advance-external', toolId: advance.id, viewId: 'detail',
-                args: mode === 'all-filtered' ? { choice: ['fast'] } : {} }))
-                .toMatchObject({ status: 'completed', admitted: true, result: { success: true, data: { version: 2 } } });
-            expect(await running.preview()).toMatchObject({ status: 'previewed', views: mode === 'receiver-closed' ? [] : [{ body: 'version-2' }] });
+            await writeFile(join(folder, 'advance'), '');
+            await vi.waitFor(async () => expect(await running.preview()).toMatchObject({
+                status: 'previewed', views: mode === 'receiver-closed' ? [] : [{ body: 'version-2' }],
+            }));
         };
         try {
             await run.step('Use the sampled View', [], async body => {
                 expect(sampled?.instanceId).toBe(running.instanceId);
-                expect(initial.isCurrent).toBe(false);
                 const captured = turn!;
                 expect(captured.isCurrent).toBe(true);
                 const business = wireTools(body).map(({ name }: { name: string }) => name).filter((name: string) => name.startsWith('narrow-'));

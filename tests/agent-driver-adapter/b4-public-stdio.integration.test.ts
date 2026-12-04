@@ -67,7 +67,7 @@ function bridge() {
     };
 }
 
-const vectors = JSON.parse(readFileSync(join(examples, 'stdio-v9-vectors.json'), 'utf8'));
+const vectors = JSON.parse(readFileSync(join(examples, 'stdio-v10-vectors.json'), 'utf8'));
 const hello: { protocol: string; majorVersion: number } = vectors.initialize.params;
 const source = `
 import { createApp, defineViewType } from ${JSON.stringify(sdk)};
@@ -125,8 +125,8 @@ function choose(sample: AppObservation): Selection {
     };
 }
 
-it('switches directly to major 9 and adopts exactly the selected native Tools, Ref and close actions', async () => {
-    const folder = await mkdtemp(join(consumer ?? tmpdir(), 'aotui-stdio-v9-'));
+it('switches directly to major 10 and adopts exactly the selected native Tools, Ref and close actions', async () => {
+    const folder = await mkdtemp(join(consumer ?? tmpdir(), 'aotui-stdio-v10-'));
     const client = bridge();
     const modulePath = join(folder, 'app.mjs');
     await writeFile(modulePath, source);
@@ -135,7 +135,8 @@ it('switches directly to major 9 and adopts exactly the selected native Tools, R
             expect(await client.request('initialize', { ...hello, majorVersion }))
                 .toMatchObject({ error: { code: 'PROTOCOL_UNSUPPORTED', path: '$.majorVersion' } });
         }
-        expect(await client.call('initialize', hello)).toEqual(vectors.initialize.result);
+        expect(await client.call('initialize', { ...hello, capabilities: { required: ['standard-presentation'] } }))
+            .toEqual({ ...vectors.initialize.result, capabilities: ['standard-presentation'] });
         for (const method of [...vectors.retiredMethods, 'beginCandidateScope', 'discardScope', 'getAppWindows',
             'revokeWindowAccess', 'readDesktopReceipt', 'closeView'])
             expect(await client.request(method)).toMatchObject({ error: { code: 'METHOD_NOT_FOUND' } });
@@ -181,14 +182,16 @@ it('switches directly to major 9 and adopts exactly the selected native Tools, R
         const invocation = { turnId: firstTurnId, kind: 'tool', appId: app.appId, viewId: 'detail', toolId: read, invocationId: 'read', args: { value: address }, refSlots: ['value'] };
         const receipt = await client.call('invoke', invocation);
         expect(receipt).toMatchObject({ status: 'completed', admitted: true, appId: app.appId, instanceId: app.instanceId,
-            invocationId: 'read', result: { success: true, data: { value: 'alpha', calls: 1 } } });
-        expect(await client.call('invoke', invocation)).toEqual(receipt);
+            turnId: firstTurnId, invocationId: 'read', result: { success: true, data: { value: 'alpha', calls: 1 } } });
+        expect(await client.call('invoke', invocation)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
         expect(await client.call('invoke', { ...invocation, invocationId: 'view-null', viewId: null }))
             .toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_INVALID' } });
         expect(await client.call('invoke', { ...invocation, invocationId: 'bad', toolId: bad, args: { choice: ['fast'] }, refSlots: [] }))
             .toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'TOOL_UNAVAILABLE' } });
-        expect(await client.call('readReceipt', { app: app.app, invocationId: 'read' })).toEqual(receipt);
-        expect(await client.call('readReceipt', { appId: app.appId, instanceId: app.instanceId, invocationId: 'read' })).toEqual(receipt);
+        expect(await client.request('readReceipt', { app: app.app, invocationId: 'read' }))
+            .toMatchObject({ error: { code: 'INVALID_REQUEST' } });
+        expect(await client.call('readReceipt', { app: app.app, turnId: firstTurnId, invocationId: 'read' })).toEqual(receipt);
+        expect(await client.call('readReceipt', { appId: app.appId, instanceId: app.instanceId, turnId: firstTurnId, invocationId: 'read' })).toEqual(receipt);
         expect(await client.call('readRefs', { turnId: firstTurnId, addresses: [] })).toEqual({ status: 'ready', refs: [] });
         expect(await client.call('readRefs', { turnId: firstTurnId, addresses: [address, address] }))
             .toMatchObject({ status: 'ready', refs: [{ value: 'alpha' }] });
@@ -199,6 +202,8 @@ it('switches directly to major 9 and adopts exactly the selected native Tools, R
         expect(await client.request('inspectRef', { turnId: firstTurnId, address, mode: 'value', extra: true }))
             .toMatchObject({ error: { code: 'INVALID_REQUEST' } });
 
+        expect(await client.request('beginTurn')).toMatchObject({ error: { code: 'TURN_ACTIVE_EXISTS' } });
+        expect(await client.call('releaseTurn', { turnId: firstTurnId })).toEqual({ cleanupIssues: [] });
         const secondTurnId = await begin(client);
         const [second] = await observe(client, secondTurnId, app);
         expect(second).toEqual(first);
@@ -225,7 +230,7 @@ it('switches directly to major 9 and adopts exactly the selected native Tools, R
         expect(normal.views[1].content).not.toContain('Score');
         expect(normal.adoption.apps[0].refs).toContainEqual({ viewId: 'detail', refId: 'numbers' });
         expect(await client.call('inspectRef', { turnId: firstTurnId, address, mode: 'value' }))
-            .toEqual({ status: 'ready', value: 'alpha' });
+            .toMatchObject({ status: 'rejected', issue: { code: 'TURN_NOT_ACTIVE' } });
         expect(await client.call('releaseTurn', { turnId: secondTurnId })).toEqual({ cleanupIssues: [] });
         const thirdTurnId = await begin(client);
         expect(thirdTurnId).not.toBe(secondTurnId);
@@ -243,7 +248,8 @@ it('switches directly to major 9 and adopts exactly the selected native Tools, R
         const close = { turnId: thirdTurnId, kind: 'closeView', appId: app.appId, viewId: 'detail', invocationId: 'close-page' };
         const closed = await client.call('invoke', close);
         expect(closed).toMatchObject({ status: 'completed', admitted: true, result: { success: true, data: { calls: 2 } } });
-        expect(await client.call('invoke', close)).toEqual(closed);
+        expect(await client.call('invoke', close)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
+        expect(await client.call('readReceipt', { app: app.app, turnId: close.turnId, invocationId: close.invocationId })).toEqual(closed);
         expect(await client.call('preview', { app: app.app })).toMatchObject({ status: 'previewed', views: expect.arrayContaining([expect.objectContaining({
             id: 'detail', viewInstanceId: mount.viewInstanceId,
         })]) });
@@ -356,7 +362,7 @@ it('bounds the complete public Ref result while retaining each selected source',
     }
 }, 15000);
 
-it('preserves bounded startup diagnostics and actual cleanup reports over major 9', async () => {
+it('preserves bounded startup diagnostics and actual cleanup reports over major 10', async () => {
     const folder = await mkdtemp(join(consumer ?? tmpdir(), 'aotui-stdio-startup-'));
     const client = bridge();
     try {
@@ -444,7 +450,7 @@ export default createApp({ app_name: 'c1app', initialize(app) {
 `);
     try {
         // Initialize with exact numeric id 1.0 (accepted -> 1) and 1e2 (accepted -> 100)
-        sendRaw('{"id":1.0,"method":"initialize","params":{"protocol":"aotui-stdio","majorVersion":9}}');
+        sendRaw('{"id":1.0,"method":"initialize","params":{"protocol":"aotui-stdio","majorVersion":10}}');
         expect((await nextMatch(r => r.id === 1)).result).toEqual(vectors.initialize.result);
         sendRaw('{"id":1e2,"method":"desktop","params":{}}');
         expect((await nextMatch(r => r.id === 100)).result).toMatchObject({ id: expect.any(String) });

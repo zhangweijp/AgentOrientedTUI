@@ -27,7 +27,7 @@ export type StandardInvocationResult = BusinessResult | WindowTransition |
 export interface BoundPresentation {
     readonly status: 'adopted';
     readonly cleanupIssues: readonly Issue[];
-    readonly turnScope: string;
+    readonly turnId: string;
     deriveInvocationId(callId: string, consoleSlot?: number): string;
     invokeNative(name: string, args: unknown, callId: string, options?: NativeInvocationOptions): Promise<StandardInvocationResult>;
     invokePtc(name: string, args: unknown, refSlots: readonly string[] | undefined, callId: string, consoleSlot: number,
@@ -41,7 +41,6 @@ const reject = (code: string, message: string, path?: string): Rejected =>
 const inactiveCall = (): Rejected => ({ kind: 'rejected', issue: inactive });
 const invalid = (path: string, message: string): never => { throw new SnapshotDataError('TURN_SELECTION_INVALID', path, message); };
 const nonEmpty = (value: unknown): value is string => typeof value === 'string' && value.length > 0;
-const isOpenTarget = (entry: Pick<AppDiscoveryInfo, 'status'>): boolean => entry.status === 'registered';
 
 function ownData(entry: object, key: string): unknown {
     const field = Object.getOwnPropertyDescriptor(entry, key);
@@ -85,10 +84,12 @@ function stageAdoption(desktop: IDesktop, turn: Turn<never>, input: Presentation
     const directory = new Map(installed.map(entry => [entry.installationId, entry]));
     const running = new Map(installed.flatMap(entry => entry.status === 'running' ? [[entry.appId, entry] as const] : []));
     const checked = new Map<string, AppDiscoveryInfo>();
-    const verifyAllowed = (entry: AppDiscoveryInfo | undefined, path: string) => {
+    const instanceChecks = new Set<string>();
+    const verifyAllowed = (entry: AppDiscoveryInfo | undefined, path: string, registrationOnly = false) => {
         if (!entry) return invalid(path, 'The selected App target is unavailable.');
         if (!checked.has(entry.installationId) && allowApp && allowApp(entry) !== true)
             return invalid(path, 'The Host no longer allows this App target.');
+        if (!registrationOnly) instanceChecks.add(entry.installationId);
         checked.set(entry.installationId, entry);
         return entry;
     };
@@ -164,10 +165,10 @@ function stageAdoption(desktop: IDesktop, turn: Turn<never>, input: Presentation
                 return invalid(targetPath, 'Provide the original target identity.');
             const current = directory.get(target.installationId);
             if (isOpen) {
-                if (!current || !isOpenTarget(current) || !('registrationId' in target) || !nonEmpty(target.registrationId) ||
+                if (!current || current.status === 'closing' || !('registrationId' in target) || !nonEmpty(target.registrationId) ||
                     current.registrationId !== target.registrationId || targets.has(target.installationId))
                     return invalid(targetPath, 'Choose each original currently registered installation once.');
-                verifyAllowed(current, targetPath);
+                verifyAllowed(current, targetPath, true);
                 targets.add(target.installationId);
                 continue;
             }
@@ -206,8 +207,10 @@ function stageAdoption(desktop: IDesktop, turn: Turn<never>, input: Presentation
         const latest = new Map(desktop.listApps().map(entry => [entry.installationId, entry]));
         for (const entry of checked.values()) {
             const current = latest.get(entry.installationId);
-            if (!current || current.registrationId !== entry.registrationId || current.status !== entry.status ||
-                current.appId !== entry.appId || current.instanceId !== entry.instanceId)
+            if (!current || current.registrationId !== entry.registrationId ||
+                (instanceChecks.has(entry.installationId) ?
+                    current.status !== entry.status || current.appId !== entry.appId || current.instanceId !== entry.instanceId :
+                    current.status === 'closing'))
                 invalid('$.adoption', 'An original App target changed while preparing adoption.');
         }
     }
@@ -227,10 +230,10 @@ function readWindowState(input: unknown, isView: boolean): WindowState | undefin
 /** Bind the chosen presentation's route and the Core selection to the same currently adopted turn. */
 export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: PresentationPlan,
     options?: Readonly<{ allowApp?: AllowApp }>): BoundPresentation | Readonly<{ status: 'rejected'; issue: Issue }> {
-    let turnScope: string | undefined;
-    try { turnScope = desktop.getTurnScope(turn); }
+    let owned = false;
+    try { owned = desktop.ownsTurn(turn); }
     catch { /* This receiver cannot establish ownership of the Turn. */ }
-    if (!turnScope || plan?.turn !== turn || plan.status !== 'ready')
+    if (!owned || plan?.turn !== turn || plan.status !== 'ready')
         return { status: 'rejected', issue: { code: 'TURN_SELECTION_INVALID', path: '$.adoption',
             message: 'Choose a ready candidate from this Desktop’s original Preparing Turn.' } };
     let prepared: ReturnType<typeof stageAdoption>;
@@ -243,13 +246,14 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
     }
 
     const { business, entrances, systems, appRoutes, closes, registrations } = prepared;
-    const openCalls = new Map<string, { installationId: string; result: Promise<StandardInvocationResult> }>();
+    type OpenCall = { installationId: string; result: Promise<StandardInvocationResult> };
+    const openCalls = new Map<string, OpenCall>();
     const desktopId = desktop.id;
-    const scope = turnScope;
+    const turnId = turn.id;
     function deriveInvocationId(callId: string, consoleSlot?: number) {
         if (!nonEmpty(callId) || (consoleSlot !== undefined && (!Number.isSafeInteger(consoleSlot) || consoleSlot < 1)))
             throw new TypeError('Provide a non-empty callId and, for Console children, a positive safe integer slot.');
-        return createHash('sha256').update(canonicalJson([desktopId, scope, callId, consoleSlot ?? null]), 'utf8').digest('base64url');
+        return createHash('sha256').update(canonicalJson([desktopId, turnId, callId, consoleSlot ?? null]), 'utf8').digest('base64url');
     }
 
     function allowedEntry(installationId: string) {
@@ -264,20 +268,46 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
             return entry && ownData(entry, 'registrationId') === registrationId ? entry : undefined;
         };
         try {
-            const entry = readOriginal();
+            let entry = readOriginal();
             if (!entry) return changed();
+            if (allowApp) {
+                const allowed = allowApp(entry) === true;
+                entry = readOriginal();
+                if (!entry) return changed();
+                if (!allowed) return reject('APP_DISABLED', 'The Host no longer allows this application.');
+            }
             const status = ownData(entry, 'status');
             if (status !== 'registered' && status !== 'starting' && status !== 'running' && status !== 'closing') return changed();
             const appId = status === 'registered' ? undefined : ownData(entry, 'appId');
             const instanceId = status === 'registered' ? undefined : ownData(entry, 'instanceId');
             if (status !== 'registered' && (!nonEmpty(appId) || !nonEmpty(instanceId))) return changed();
-            if (allowApp) {
-                const allowed = allowApp(entry) === true;
-                if (!readOriginal()) return changed();
-                if (!allowed) return reject('APP_DISABLED', 'The Host no longer allows this application.');
-            }
             return { status, appId: appId as AppID | undefined, instanceId: instanceId as string | undefined } as const;
         } catch { return changed(); }
+    }
+
+    const appStateChanged = () => reject('APP_STATE_CHANGED', 'The selected application state changed. Refresh the Desktop.');
+    async function originalOpen(call: OpenCall, installationId: string): Promise<StandardInvocationResult> {
+        if (call.installationId !== installationId)
+            return reject('INVOCATION_ID_CONFLICT', 'This call ID already selected another installation in this turn.');
+        const opened = await call.result;
+        if (!turn.isCurrent) return inactiveCall();
+        if (opened.kind !== 'openApp') return opened;
+        const entry = allowedEntry(installationId);
+        if (!turn.isCurrent) return inactiveCall();
+        if ('kind' in entry) return entry;
+        return entry.status === 'running' && entry.appId === opened.result.appId && entry.instanceId === opened.result.instanceId ?
+            opened : appStateChanged();
+    }
+
+    async function ensureOpen(installationId: string, registrationId: string): Promise<StandardInvocationResult> {
+        try { return { kind: 'openApp', result: await desktop.openApp(installationId, { registrationId }) }; }
+        catch (cause) {
+            const code = cause instanceof Error && 'code' in cause ? cause.code : undefined;
+            if (code === 'APP_STATE_CHANGED' || code === 'APP_ALREADY_EXISTS' || code === 'LIFECYCLE_CONFLICT' ||
+                code === 'APP_INTERACTION_UNAVAILABLE' || code === 'APP_INSTANCE_MISMATCH')
+                return appStateChanged();
+            throw cause;
+        }
     }
 
     async function invokeBusiness(route: BusinessReceivers | undefined, input: unknown, invocationId: string,
@@ -331,26 +361,23 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
         if (route.name === 'system-open_app') {
             const target = route.targets.find(item => item.installationId === installationId);
             if (!target) return reject('INVALID_APP_TARGET', 'Choose an installation_id published as registered in the original request.', '$.installation_id');
-            const entry = allowedEntry(target.installationId);
-            if ('kind' in entry) return entry;
-            if (!turn.isCurrent) return inactiveCall();
             const earlier = openCalls.get(callId);
-            if (earlier) return earlier.installationId === target.installationId ? earlier.result :
-                reject('INVOCATION_ID_CONFLICT', 'This call ID already selected another installation in this turn.');
-            if (!isOpenTarget(entry)) return reject('APP_STATE_CHANGED', 'The selected installation is no longer registered and idle.');
+            if (earlier) return originalOpen(earlier, target.installationId);
+            const entry = allowedEntry(target.installationId);
+            if (!turn.isCurrent) return inactiveCall();
+            const reentered = openCalls.get(callId);
+            if (reentered) return originalOpen(reentered, target.installationId);
+            if ('kind' in entry) return entry;
+            if (entry.status === 'closing') return appStateChanged();
             if (openCalls.size >= Math.max(128, route.targets.length))
                 return reject('APP_LIFECYCLE_CAPACITY', 'Prepare a new Turn to start another application.');
-            const result = desktop.openApp(target.installationId, { registrationId: target.registrationId }).then(
-                app => ({ kind: 'openApp' as const, result: app }),
-                (cause: unknown) => {
-                    if (cause instanceof Error && 'code' in cause &&
-                        (cause.code === 'APP_STATE_CHANGED' || cause.code === 'APP_ALREADY_EXISTS' || cause.code === 'LIFECYCLE_CONFLICT'))
-                        return reject('APP_STATE_CHANGED', 'The selected application state changed. Refresh the Desktop.');
-                    throw cause;
-                },
-            );
-            openCalls.set(callId, { installationId: target.installationId, result });
-            return result;
+            let complete!: (outcome: StandardInvocationResult) => void;
+            let failed!: (cause: unknown) => void;
+            const result = new Promise<StandardInvocationResult>((resolve, reject) => { complete = resolve; failed = reject; });
+            const call = { installationId: target.installationId, result };
+            openCalls.set(callId, call);
+            void ensureOpen(target.installationId, target.registrationId).then(complete, failed);
+            return originalOpen(call, target.installationId);
         }
         if (route.name === 'system-close_view') {
             const target = typeof appId === 'string' ? appRoutes.get(appId as AppID) : undefined;
@@ -423,5 +450,5 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
 
     const adopted = turn.adopt(prepared.selection);
     if (adopted.status === 'rejected') return adopted;
-    return Object.freeze({ ...adopted, turnScope, deriveInvocationId, invokeNative, invokePtc });
+    return Object.freeze({ ...adopted, turnId, deriveInvocationId, invokeNative, invokePtc });
 }

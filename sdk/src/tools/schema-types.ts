@@ -26,16 +26,17 @@ type ObjectInput<Properties, Required extends keyof Properties> = {
     readonly [Key in Exclude<keyof Properties, Required>]?: SchemaInput<Properties[Key]>;
 };
 
+type SchemaObjectInput<Schema, Properties = {}> = Schema extends { readonly additionalProperties: false }
+    ? keyof Properties extends never ? Readonly<Record<string, never>> : ObjectInput<Properties, RequiredKeys<Schema, Properties>>
+    : ObjectInput<Properties, RequiredKeys<Schema, Properties>> & JsonSchemaObject;
+
 type TupleInput<Items extends readonly unknown[]> = { readonly [Index in keyof Items]: SchemaInput<Items[Index]> };
 
 type JsonInput<Schema, Fallback = JsonValue> =
     Schema extends { readonly const: infer Value } ? Value :
     Schema extends { readonly enum: readonly (infer Value)[] } ? Value :
-    Schema extends { readonly type: 'object'; readonly properties: infer Properties }
-        ? ObjectInput<Properties, RequiredKeys<Schema, Properties>>
-            & (Schema extends { readonly additionalProperties: true } ? JsonSchemaObject : unknown) :
-    Schema extends { readonly type: 'object' }
-        ? Schema extends { readonly additionalProperties: false } ? Readonly<Record<never, never>> : JsonSchemaObject :
+    Schema extends { readonly type: 'object'; readonly properties: infer Properties } ? SchemaObjectInput<Schema, Properties> :
+    Schema extends { readonly type: 'object' } ? SchemaObjectInput<Schema> :
     Schema extends { readonly type: 'array'; readonly prefixItems: infer Items extends readonly unknown[] } ? TupleInput<Items> :
     Schema extends { readonly type: 'array'; readonly items: false } ? readonly [] :
     Schema extends { readonly type: 'array'; readonly items: infer Items } ? ReadonlyArray<SchemaInput<Items>> :

@@ -1,7 +1,7 @@
 import { currentPublishedEpoch, currentPublishedSnapshot, isSnapshotSourceActive } from '../snapshot/store.js';
 import { SNAPSHOT_SCHEMA_VERSION, type AppIdentityReader, type SnapshotHold, type SnapshotStore, type StoredSnapshot } from '../snapshot/types.js';
-import type { AppInteractionPolicy, AppObservation, ExecutionResolver, Issue, PreviewResult, RetainedExecution } from './app-interaction-types.js';
-import { projectSnapshot, snapshotFailure, SnapshotRequestError } from './snapshot-selection.js';
+import type { AppObservation, CancellationSignal, ExecutionResolver, Issue, PreviewResult, RetainedExecution } from './app-interaction-types.js';
+import { describeSnapshot, snapshotFailure, SnapshotRequestError } from './snapshot-selection.js';
 
 export const noCleanupIssues: readonly Issue[] = Object.freeze([]);
 const releaseFailure: Issue = Object.freeze({ code: 'SNAPSHOT_RELEASE_FAILED', message: 'A sample owner could not release its retained resources.' });
@@ -39,12 +39,11 @@ export function previewCommittedApp(store: SnapshotStore, appId: string, instanc
     } catch (error) { return rejected(error); }
 }
 
-export interface SnapshotReservation { readonly reservation: true }
-
 type Sampled = Readonly<{ status: 'sampled'; hold: SnapshotHold; execution: ExecutionResolver }>;
 type CaptureExecution = (snapshot: StoredSnapshot, sourceEpoch: number) => RetainedExecution;
 interface RetainedSample {
     readonly hold: SnapshotHold;
+    readonly snapshot: StoredSnapshot;
     readonly execution: ExecutionResolver;
     readonly retention?: RetainedExecution;
 }
@@ -53,9 +52,9 @@ export interface SnapshotOwner {
     readonly id: string;
     source(): StoredSnapshot | undefined;
     isAvailable(): boolean;
+    isRetained(): boolean;
     execution(): ExecutionResolver | undefined;
     retainExecution(): (() => void) | { issue: Issue } | undefined;
-    detachExecution(): (() => readonly Issue[]) | undefined;
     detach(): (() => readonly Issue[]) | undefined;
     release(): readonly Issue[];
 }
@@ -65,7 +64,6 @@ export type SampleResult = Readonly<{ status: 'observed'; observation: AppObserv
 let sampleSequence = 0;
 
 export function createSnapshotOperations(store: SnapshotStore & AppIdentityReader, appId: string, instanceId: string, isActive: () => boolean) {
-    const reservations = new Map<SnapshotReservation, SnapshotOwner>();
     const owners = new Set<SnapshotOwner>();
     let closed = false;
 
@@ -76,27 +74,31 @@ export function createSnapshotOperations(store: SnapshotStore & AppIdentityReade
     }
 
     function own(id: string, sample: RetainedSample): SnapshotOwner {
-        let held: RetainedSample | Pick<RetainedSample, 'hold'> | undefined = sample;
+        let held: RetainedSample | undefined = sample;
         function available(): RetainedSample | undefined {
             const record = held;
-            if (record && 'execution' in record && !closed && isActive() &&
-                isSnapshotSourceActive(record.hold.snapshot) === true && held === record) return record;
+            if (record && !closed && isActive() && record.hold.snapshot === record.snapshot &&
+                isSnapshotSourceActive(record.snapshot) === true && held === record && !closed && isActive()) return record;
         }
         const owner: SnapshotOwner = {
             id,
-            source: () => held?.hold.snapshot,
+            source() {
+                const record = held;
+                if (record && record.hold.snapshot === record.snapshot && held === record) return record.snapshot;
+            },
             isAvailable: () => available() !== undefined,
+            isRetained: () => held !== undefined && !closed && isActive() && isSnapshotSourceActive(held.snapshot) === true,
             execution: () => available()?.execution,
             retainExecution() {
                 const original = available();
                 if (!original) return;
                 const releases: (() => void)[] = [];
                 try {
-                    const acquired = store.acquire(original.hold.snapshot.id);
+                    const acquired = store.acquire(original.snapshot.id);
                     if (acquired.status === 'rejected') snapshotFailure(acquired.issue.code, acquired.issue.message, acquired.issue.path);
                     const { hold } = acquired;
                     releases.push(() => hold.release());
-                    if (hold.snapshot !== original.hold.snapshot || available() !== original)
+                    if (hold.snapshot !== original.snapshot || available() !== original)
                         snapshotFailure(unavailable.code, unavailable.message);
                     if (original.retention) {
                         const releaseExecution = original.retention.retainExecution();
@@ -117,19 +119,14 @@ export function createSnapshotOperations(store: SnapshotStore & AppIdentityReade
                     return { issue: cleanup.length ? Object.freeze({ ...issue, message: issue.message + ' Releasing the invocation hold also failed.' }) : issue };
                 }
             },
-            detachExecution() {
-                if (!held || !('execution' in held)) return;
-                const { hold, retention } = held;
-                held = { hold };
-                return retention && (() => collectCleanup([() => retention.release()]));
-            },
             detach() {
                 const record = held;
                 held = undefined;
                 owners.delete(owner);
                 if (!record) return;
                 const releases = [() => record.hold.release()];
-                if ('execution' in record && record.retention) releases.push(() => record.retention!.release());
+                const { retention } = record;
+                if (retention) releases.push(() => retention.release());
                 return () => collectCleanup(releases);
             },
             release: () => owner.detach()?.() ?? noCleanupIssues,
@@ -140,11 +137,12 @@ export function createSnapshotOperations(store: SnapshotStore & AppIdentityReade
 
     return Object.freeze({
         isLive,
-        begin(input: Sampled | CaptureExecution) {
+        sample(input: Sampled | CaptureExecution, canExposeTools?: () => boolean, signal?: CancellationSignal): SampleResult {
             const sample = typeof input === 'function' ? undefined : input;
             const suppliedHold = sample?.hold;
             let hold = suppliedHold;
             let retention: RetainedExecution | undefined;
+            let owner: SnapshotOwner | undefined;
             const releases: (() => void)[] = [];
             if (suppliedHold) releases.push(() => suppliedHold.release());
             try {
@@ -189,41 +187,21 @@ export function createSnapshotOperations(store: SnapshotStore & AppIdentityReade
 
                 if (sampleSequence === Number.MAX_SAFE_INTEGER)
                     snapshotFailure('SNAPSHOT_CAPACITY', 'The App sample identifier sequence is exhausted.');
-                const id = 'snapshot:' + ++sampleSequence;
-                const reservation = Object.freeze({ reservation: true as const });
-                const projectSource: Parameters<AppInteractionPolicy['project']>[0]['source'] = Object.freeze({
-                    id, appId: source.appId, instanceId, views: source.views, refs: source.refs, tools: source.tools,
-                });
-                reservations.set(reservation, own(id, { hold, execution, ...(retention === undefined ? {} : { retention }) }));
-                return Object.freeze({ status: 'reserved' as const, reservation, source: projectSource });
-            } catch (error) { return rejected(error, collectCleanup(releases)); }
-        },
-        complete(reservation: SnapshotReservation, grant: unknown, canExposeTools?: () => boolean): SampleResult {
-            const owner = reservations.get(reservation);
-            if (!owner) return Object.freeze({ status: 'rejected', issue: unavailable });
-            reservations.delete(reservation);
-            try {
-                const source = owner.source();
-                if (!source || !owner.isAvailable()) snapshotFailure('APP_STOPPED', 'The App stopped before returning the sample.');
-                const metadata = projectSnapshot(source, grant, canExposeTools);
-                if (!owner.isAvailable()) snapshotFailure('APP_STOPPED', 'The App stopped before returning the sample.');
-                const observation: AppObservation = Object.freeze({ appId: source.appId, instanceId, ...metadata });
+                if (signal?.aborted) snapshotFailure('TURN_NOT_ACTIVE', 'The Turn released its observation.');
+                owner = own('snapshot:' + ++sampleSequence, { hold, snapshot: source, execution, retention });
+                const toolsEnabled = canExposeTools ? canExposeTools() : true;
+                const stillAvailable = isLive() && owner.isAvailable();
+                if (signal?.aborted) snapshotFailure('TURN_NOT_ACTIVE', 'The Turn released its observation.');
+                if (!stillAvailable) snapshotFailure('APP_STOPPED', 'The App stopped before returning the sample.');
+                if (typeof toolsEnabled !== 'boolean')
+                    snapshotFailure('SNAPSHOT_PROJECT_INVALID', 'The Tool visibility callback must return a boolean.', '$');
+                const observation = describeSnapshot(source, toolsEnabled);
                 return Object.freeze({ status: 'observed', observation, owner });
-            } catch (error) { return rejected(error, owner.release()); }
-        },
-        cancel(reservation: SnapshotReservation): readonly Issue[] {
-            return reservations.get(reservation)?.detachExecution()?.() ?? noCleanupIssues;
-        },
-        abandon(reservation: SnapshotReservation): readonly Issue[] {
-            const owner = reservations.get(reservation);
-            reservations.delete(reservation);
-            return owner?.release() ?? noCleanupIssues;
+            } catch (error) { return rejected(error, owner ? owner.release() : collectCleanup(releases)); }
         },
         close(): readonly Issue[] {
             closed = true;
-            // A pending project still reads the frozen data. Its execution association can already retire.
-            const projects = new Set(reservations.values());
-            const retirements = [...owners].map(owner => projects.has(owner) ? owner.detachExecution() : owner.detach());
+            const retirements = [...owners].map(owner => owner.detach());
             const issues = retirements.flatMap(retire => retire?.() ?? noCleanupIssues);
             return issues.length ? Object.freeze(issues) : noCleanupIssues;
         },

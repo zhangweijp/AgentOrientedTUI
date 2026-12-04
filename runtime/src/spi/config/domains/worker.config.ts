@@ -9,6 +9,6 @@ export interface WorkerConfig {
 
 export const WORKER_DEFAULTS: WorkerConfig = {
     timeoutMs: 30_000,
-    maxWorkers: Number.POSITIVE_INFINITY,
+    maxWorkers: 16,
     commandMaxLineBytes: 16 * 1024 * 1024,
 };

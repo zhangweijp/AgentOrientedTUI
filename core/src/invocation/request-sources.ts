@@ -14,12 +14,13 @@ export interface SelectedApp extends RefArgumentSource {
     readonly receivers: ReadonlyMap<string, ReadonlyMap<string, ViewToolReceiver>>;
     readonly closeViewIds: ReadonlySet<string>;
     isExecutable(): boolean;
+    isRetained(): boolean;
     execution(): ExecutionResolver | undefined;
     retainExecution(): (() => void) | { issue: Issue } | undefined;
 }
 
 export interface BoundTurn {
-    readonly identity: symbol;
+    readonly id: string;
     readonly apps: ReadonlyMap<string, SelectedApp>;
     isCurrent(): boolean;
 }
@@ -30,7 +31,7 @@ export interface RequestSourceAuthority {
     observe(signal: CancellationSignal): Promise<SampleResult>;
     isLive(): boolean;
     invoke(request: unknown, options: WaitOptions | undefined, turn: BoundTurn, app: SelectedApp): Promise<InvokeResult>;
-    retireTurn(identity: symbol): void;
+    retireTurn(turnId: string): void;
 }
 
 const authorities = new WeakMap<InstanceInteraction, RequestSourceAuthority>();
@@ -132,7 +133,7 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
         binding.apps.clear();
         return () => {
             const issues = obsolete.flatMap(({ authority, release }) => [
-                ...collectCleanup([() => authority.deref()?.retireTurn(binding.identity)]),
+                ...collectCleanup([() => authority.deref()?.retireTurn(binding.id)]),
                 ...(release?.() ?? noCleanupIssues),
             ]);
             return issues.length ? Object.freeze(issues) : noCleanupIssues;
@@ -141,9 +142,10 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
 
     function beginTurn(): Turn<App> {
         if (closed) throw Object.assign(new Error(inactive.message), { code: inactive.code });
-        if (preparing) throw Object.assign(new Error('Release or adopt the original Preparing Turn first.'), { code: 'TURN_PREPARING_EXISTS' });
+        if (preparing) throw Object.assign(new Error('Release the current Preparing Turn first.'), { code: 'TURN_PREPARING_EXISTS' });
+        if (current) throw Object.assign(new Error('Release the current Active Turn first.'), { code: 'TURN_ACTIVE_EXISTS' });
         const apps = new Map<string, TurnApp>();
-        const binding: InstalledTurn = { identity: Symbol(), apps, isCurrent: () => current === binding };
+        const binding: InstalledTurn = { id: globalThis.crypto.randomUUID(), apps, isCurrent: () => current === binding };
         const samples = new Map<string, { owner: SnapshotOwner; observation: AppObservation; origin: SampleOrigin }>();
         const pending = new Set<AbortController>();
         let started = false;
@@ -221,7 +223,6 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
         function adopt(input: TurnSelection): AdoptTurnResult {
             if (preparing !== turn) return reject(inactive);
             if (!observations) return reject(incomplete);
-            const previous = current;
             const selected = new Map<string, TurnApp>();
             try {
                 const choice = plainConfigObject(input, ['apps', 'turn'], '$');
@@ -237,14 +238,14 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
                     if (!source) return reject(unavailable);
                     selected.set(appId, { ...selectSnapshot(observation, selection), owner, origin, snapshotId: owner.id, snapshot: source,
                         isExecutable: () => owner.isAvailable() && origin.isLive() && owner.isAvailable(),
-                        execution: owner.execution, retainExecution: owner.retainExecution });
+                        isRetained: owner.isRetained, execution: owner.execution, retainExecution: owner.retainExecution });
                 }
                 for (const app of selected.values()) if (!app.isExecutable()) return reject(unavailable);
             } catch (error) { return reject(error instanceof SnapshotRequestError ? error.issue : invalidTurn); }
 
-            if (preparing !== turn || current !== previous) return reject(inactive);
+            if (preparing !== turn) return reject(inactive);
             for (const app of selected.values()) if (!app.owner.isAvailable()) return reject(unavailable);
-            if (preparing !== turn || current !== previous) return reject(inactive);
+            if (preparing !== turn) return reject(inactive);
             for (const [appId, app] of selected) {
                 apps.set(appId, app);
                 samples.delete(appId);
@@ -253,11 +254,12 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
             current = binding;
             observations = undefined;
             const obsolete = detachSamples();
-            const cleanup = [...(detachActive(previous)?.() ?? []), ...obsolete.flatMap(release => release?.() ?? [])];
+            const cleanup = obsolete.flatMap(release => release?.() ?? []);
             return Object.freeze({ status: 'adopted', cleanupIssues: cleanup.length ? Object.freeze(cleanup) : noCleanupIssues });
         }
 
         const turn: Turn<App> = Object.freeze({
+            id: binding.id,
             get isCurrent() { return binding.isCurrent(); },
             observe, adopt,
             readObservations() {
@@ -307,10 +309,9 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
         beginTurn,
         close() {
             closed = true;
-            const releaseActive = detachActive(current);
+            const active = current;
             current = undefined;
-            const cleanup = [...(preparing?.release() ?? []), ...(releaseActive?.() ?? [])];
-            return cleanup.length ? Object.freeze(cleanup) : noCleanupIssues;
+            return preparing?.release() ?? detachActive(active)?.() ?? noCleanupIssues;
         },
     });
 }

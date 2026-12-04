@@ -6,7 +6,7 @@ import type { Issue } from './app-interaction-types.js';
 export function jsonObject(value: unknown): value is Readonly<Record<string, JsonValue>> {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
-export function exactFields(value: Readonly<Record<string, JsonValue>>, required: readonly string[]): boolean {
+export function exactFields(value: object, required: readonly string[]): boolean {
     return Object.keys(value).length === required.length && required.every(key => Object.hasOwn(value, key));
 }
 export type ExecutionMapping = Readonly<{ status: 'completed'; result: ToolResult & JsonValue }> |

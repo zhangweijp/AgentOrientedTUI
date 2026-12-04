@@ -29,7 +29,7 @@ describe('Configuration Architecture', () => {
             const config = defineRuntimeConfig();
 
             expect(config.worker.timeoutMs).toBe(30_000);
-            expect(config.worker.maxWorkers).toBe(Number.POSITIVE_INFINITY);
+            expect(config.worker.maxWorkers).toBe(16);
         });
 
         it('should return a frozen immutable object', () => {
@@ -45,8 +45,8 @@ describe('Configuration Architecture', () => {
             const later = defineRuntimeConfig();
 
             expect(overridden.worker).not.toBe(input.worker);
-            expect(first.worker.maxWorkers).toBe(Number.POSITIVE_INFINITY);
-            expect(later.worker.maxWorkers).toBe(Number.POSITIVE_INFINITY);
+            expect(first.worker.maxWorkers).toBe(16);
+            expect(later.worker.maxWorkers).toBe(16);
             expect(overridden.worker.maxWorkers).toBe(12);
             expect(Object.isFrozen(RUNTIME_DEFAULTS.worker)).toBe(true);
 
@@ -132,7 +132,7 @@ describe('Configuration Architecture', () => {
 
         it('uses defaults for explicitly undefined partial fields', () => {
             expect(defineRuntimeConfig({ worker: { timeoutMs: undefined, maxWorkers: undefined } })).toMatchObject({
-                worker: { timeoutMs: 30_000, maxWorkers: Number.POSITIVE_INFINITY },
+                worker: { timeoutMs: 30_000, maxWorkers: 16 },
             });
         });
 

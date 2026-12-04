@@ -7,8 +7,8 @@ import { build } from 'esbuild';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { createRuntime } from '../index.js';
 import { createAppId, createDesktopId } from '../spi/core/id-factory.js';
-import type { AppExecutionBackend, AppExecutionEvent, AppExecutionRequest } from '../spi/runtime/execution-backend.js';
-import { captureWorkerRequest } from '../spi/worker-protocol/messages.js';
+import type { AppExecutionBackend, AppExecutionRequest } from '../spi/runtime/execution-backend.js';
+import type { TransportEvent } from '../transport/execution-transport.js';
 
 const runtime = fileURLToPath(new URL('../../', import.meta.url));
 const identity = { appId: createAppId('node_files'), instanceId: 'first-run' };
@@ -105,19 +105,19 @@ async function launch(options: { toolsEnabled?: boolean; leak?: boolean; failClo
     const directory = await mkdtemp(join(temp, 'instance-'));
     const modulePath = options.source === undefined ? join(temp, 'app.mjs') : join(directory, 'app.mjs');
     if (options.source !== undefined) await writeFile(modulePath, options.source);
-    const events: AppExecutionEvent[] = [];
+    const events: TransportEvent[] = [];
     const handle = backend.start({
         ...identity, desktopId: createDesktopId('desk'), installationId: 'test',
         name: 'node_files', modulePath: pathToFileURL(modulePath).href,
         config: { directory, leak: options.leak ?? false, failClose: options.failClose ?? false },
         toolsEnabled: options.toolsEnabled ?? true, timeoutMs: 3_000,
     }, event => events.push(event));
-    async function received<K extends AppExecutionEvent['kind']>(kind: K, id?: string) {
+    async function received<K extends TransportEvent['kind']>(kind: K, id?: string) {
         return vi.waitFor(() => {
             const event = events.find(candidate => candidate.kind === kind &&
                 (id === undefined || ('id' in candidate && candidate.id === id)));
             expect(event, kind + ' ' + (id ?? '')).toBeDefined();
-            return event as Extract<AppExecutionEvent, { kind: K }>;
+            return event as Extract<TransportEvent, { kind: K }>;
         }, { timeout: 3_000, interval: 5 });
     }
     function send(request: AppExecutionRequest) { handle.send(request); }
@@ -163,7 +163,7 @@ it('samples the real Worker only on request and binds old tools to their actual 
         expect(firstDetail).toBeDefined();
         expect(await run.request({ kind: 'observe', id: 'preview' })).not.toHaveProperty('viewTypes');
         expect(await run.request({ kind: 'observe', id: 'bad-observe', retain: true } as unknown as AppExecutionRequest))
-            .toMatchObject({ status: 'failed', issue: { code: 'WORKER_REQUEST_INVALID' } });
+            .toMatchObject({ status: 'failed', issue: { code: 'APP_PROTOCOL_INVALID' } });
         expect(await run.request({ kind: 'invoke', id: 'bad-legacy', ...run.opening('open'),
             operation: 'tool', tool: 'read', input: { n: 1 }, sampleId: 'legacy' } as unknown as AppExecutionRequest))
             .toMatchObject({ terminal: { status: 'rejected', issue: { code: 'E_INVALID_ARGS' } } });
@@ -290,22 +290,57 @@ it('admits data above the retired input quota and rejects a real Worker allocati
     } finally { await run.handle.terminate(); }
 });
 
-it('captures detached Worker data and rejects malformed or unsafe request shape', () => {
-    const sender = {
-        ...identity, kind: 'invoke', id: 'work', viewId: 'detail', viewInstanceId: 'm:2', viewType: 'Detail',
-        operation: 'tool', tool: 'size', context: {}, input: { lines: [{ text: '汉字\n' }] },
-    };
-    const received = structuredClone(sender);
-    const captured = captureWorkerRequest(received);
-    expect(captured).toEqual(sender);
-    expect(captured).not.toBe(received);
-    if (!captured || captured.kind !== 'invoke' || captured.operation !== 'tool') throw Error('Expected captured Tool');
-    expect(Object.isFrozen(captured.input.lines)).toBe(true);
-    expect(Object.isFrozen(sender.input.lines[0])).toBe(false);
-    expect(captureWorkerRequest({ ...sender, effectiveArgs: sender.input })).toBeUndefined();
-    expect(captureWorkerRequest({ ...sender, context: [] })).toBeUndefined();
-    expect(captureWorkerRequest({ ...sender, kind: 'VIEW_TOOL_INVOKE' })).toBeUndefined();
-    expect(captureWorkerRequest({ ...sender, input: { text: 'x'.repeat(WORKER_MESSAGE_LIMITS.maxApproxBytes + 1) } })).toBeUndefined();
+it('sends detached input and rejects an invalid outgoing context on the real Worker', async () => {
+    const run = await launch();
+    try {
+        await run.start();
+        const input = { text: '汉字\n' };
+        const measuring = run.invoke('work', 'open', 'size', input);
+        input.text = 'changed after send';
+        expect(await measuring).toMatchObject({ terminal: { status: 'completed', result: { data: { length: 3 } } } });
+        expect(await run.request({ kind: 'invoke', id: 'invalid-context', ...run.opening('open'),
+            operation: 'tool', tool: 'size', input, context: [] } as unknown as AppExecutionRequest))
+            .toMatchObject({ terminal: { status: 'rejected', issue: { code: 'E_INVALID_ARGS' } } });
+        await run.request({ kind: 'close', id: 'close' });
+        await run.received('exited');
+    } finally { await run.handle.terminate(); }
+});
+
+it('reports a correlated reply delivery failure outside the App channel and accepts the later terminal', async () => {
+    const run = await launch({ source: `
+        import { existsSync } from 'node:fs';
+        import { setTimeout } from 'node:timers/promises';
+        import { join } from 'node:path';
+        import app from ${JSON.stringify(pathToFileURL(join(temp, 'app.mjs')).href)};
+        export default { app_name: app.app_name, connect(send) {
+            let folder;
+            const receive = app.connect(packet => {
+                if (packet.type !== 'reply' || packet.status !== 'tool') return send(packet);
+                send({ ...packet, oversized: 'x'.repeat(${WORKER_MESSAGE_LIMITS.maxApproxBytes + 1}) });
+                void (async () => {
+                    while (!existsSync(join(folder, 'deliver'))) await setTimeout(5);
+                    send(packet);
+                })();
+            });
+            return packet => {
+                if (packet.type === 'initialize') folder = packet.config.directory;
+                receive(packet);
+            };
+        }};
+    ` });
+    try {
+        await run.start();
+        await writeFile(join(run.directory, 'finish'), '');
+        const business = run.invoke('held-delivery', 'open', 'held');
+        const failed = await run.received('waitFailed', 'held-delivery');
+        expect(failed).toMatchObject({ ...identity, issue: { code: 'TRANSPORT_MESSAGE_TOO_LARGE' } });
+        await expect(readFile(join(run.directory, 'terminal'), 'utf8')).resolves.toBe('');
+        expect(run.events.filter(event => event.kind === 'reply' && event.id === 'held-delivery')).toHaveLength(0);
+        await writeFile(join(run.directory, 'deliver'), '');
+        expect(await business).toMatchObject({ status: 'tool', terminal: { status: 'completed' } });
+        await run.request({ kind: 'close', id: 'close' });
+        await run.received('exited');
+    } finally { await run.handle.terminate(); }
 });
 
 it('keeps entered work across stop and joins its terminal before cleanup and exit', async () => {
@@ -356,7 +391,8 @@ it.each([
 ])('rejects an incompatible factory with %s and releases an uninitialized Worker', async (factory, code) => {
     const run = await launch({ source: 'export default ' + factory });
     try {
-        expect(await run.request({ kind: 'initialize', id: 'init' })).toMatchObject({ status: 'failed', issue: { code } });
+        run.send({ kind: 'initialize', id: 'init' });
+        expect(await run.received('waitFailed', 'init')).toMatchObject({ error: { code } });
         expect(await run.request({ kind: 'close', id: 'close' })).toMatchObject({ status: 'done', cleanup: { status: 'not-required' } });
         await run.received('exited');
     } finally { await run.handle.terminate(); }
