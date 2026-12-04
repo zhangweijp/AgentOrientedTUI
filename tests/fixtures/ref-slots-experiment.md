@@ -55,7 +55,8 @@ node tests/fixtures/verify-ref-slots-planning.mjs "$old_host" "$old_planning" --
 node tests/fixtures/verify-ref-slots-planning.mjs "$new_host" "$new_planning" > "$work/new-planning.json"
 node tests/fixtures/verify-ref-slots-protocols.mjs "$old_host" "$new_host" > "$work/protocols.json"
 python3 tests/fixtures/verify-turn-stdio.py "$new_host" --previous-stdio "$old_host" > "$work/stdio.json"
-node tests/fixtures/verify-ref-slots-model-loopback.mjs "$new_host" "$new_planning" > "$work/loopback.json"
+node tests/fixtures/verify-ref-slots-model-loopback.mjs "$old_host" "$old_planning" --baseline > "$work/old-loopback.json"
+node tests/fixtures/verify-ref-slots-model-loopback.mjs "$new_host" "$new_planning" > "$work/new-loopback.json"
 node "$work/main/tests/fixtures/verify-provider-modes.mjs" "$old_host" "$work/old-wire"
 node tests/fixtures/verify-provider-modes.mjs "$new_host" "$work/new-wire"
 ```

@@ -171,7 +171,7 @@ async function exercise(label: string, sessionId: string, run: RunTurn) {
     } } }) => tool.function);
     const edits = tools.filter((tool: { name: string }) => tool.name === editTool);
     assert.equal(edits.length, 1);
-    assert.deepEqual([...edits[0].parameters.required].sort(), ['args', 'view_id']);
+    assert.deepEqual([...edits[0].parameters.required].sort(), ['args', 'refSlots', 'view_id']);
     assert.deepEqual([...edits[0].parameters.properties.args.required].sort(), ['expected', 'text']);
     assert.ok(tools.some((tool: { name: string }) => tool.name === 'system-read_window_budget'));
     assert.equal(output(control, hiddenEdit).code, 'TOOL_UNAVAILABLE');
