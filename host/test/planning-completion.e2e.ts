@@ -45,19 +45,19 @@ function readDisk() {
 
 const first = 'Preparation', second = 'Verification', taskOne = 'Read workspace', taskTwo = 'Check terminal';
 const late = 'Confirm late requirement';
-const address = (id: string) => '$ref.planning_app.plan_detail.' + id;
+const address = (id: string) => 'planning_app.plan_detail.' + id + '.id';
 const call = (id: string, name: string, input: object) =>
-    modelCall(id, 'planning_app-' + (name === 'create_plan' ? 'PlanList' : 'PlanDetail') + '-' + name, { args: input });
+    modelCall(id, 'planning_app-' + (name === 'create_plan' ? 'PlanList' : 'PlanDetail') + '-' + name, { args: input, refSlots: Object.keys(input).filter(key => key.endsWith('_id')) });
 const steps = [
     ['create', call('create-plan', 'create_plan', { title: 'Planning completion check', phases: [
         { title: first, tasks: [{ title: taskOne }, { title: taskTwo }] },
         { title: second, tasks: [{ title: 'Review plan' }, { title: 'Review status' }] },
     ] })],
-    ['after-create', call('complete-task', 'complete_task', { task: address('pending_tasks[0]') })],
-    ['after-task', call('complete-current', 'complete_phase', { phase: address('current_phase') })],
-    ['after-current', call('add-late-task', 'add_task', { phase: address('completed_phases[0]'), title: late })],
-    ['after-add', call('complete-late', 'complete_phase', { phase: address('completed_phases[0]') })],
-    ['after-late', call('complete-again', 'complete_phase', { phase: address('completed_phases[0]') })],
+    ['after-create', call('complete-task', 'complete_task', { task_id: address('pending_tasks[0]') })],
+    ['after-task', call('complete-current', 'complete_phase', { phase_id: address('current_phase') })],
+    ['after-current', call('add-late-task', 'add_task', { phase_id: address('completed_phases[0]'), title: late })],
+    ['after-add', call('complete-late', 'complete_phase', { phase_id: address('completed_phases[0]') })],
+    ['after-late', call('complete-again', 'complete_phase', { phase_id: address('completed_phases[0]') })],
     ['after-repeat', undefined],
 ] as const;
 const disk: Record<string, ReturnType<typeof readDisk>> = {};

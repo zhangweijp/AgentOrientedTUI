@@ -15,7 +15,7 @@ const mountA = 'm:1';
 const mountB = 'm:2';
 const toolId = JSON.stringify([appId, 'FileDetail', 'inspect']);
 const argsLimits = { maxDepth: 24, maxNodes: 10_000, maxApproxBytes: 128 * 1024 };
-const refParameters = compileToolParameters({ type: 'object', properties: { file: { 'x-aotui-ref-kind': 'File', 'x-aotui-ref-value': { type: 'object' } } }, required: ['file'], additionalProperties: true });
+const refParameters = compileToolParameters({ type: 'object', properties: { file: { type: 'object' } }, required: ['file'], additionalProperties: true });
 if (!refParameters.ok) throw new Error('Invalid Ref fixture');
 
 function draft(sourceEpoch = 1, valueA: JsonValue = { value: 'A' }, a = mountA): PreparedAppSnapshotDraft {
@@ -26,12 +26,12 @@ function draft(sourceEpoch = 1, valueA: JsonValue = { value: 'A' }, a = mountA):
             toolIds: [toolId], canClose: false, id, viewInstanceId, type: 'FileDetail', name: id, body: '[File](file)',
         })),
         refs: {
-            [refKey('fd_' + a.slice(2), a, 'file')]: { valueSchema: fixtureJsonSchema, scope: 'protected',
-                id: 'file', ownerViewId: 'fd_' + a.slice(2), ownerViewInstanceId: a, refType: 'File',
+            [refKey('fd_' + a.slice(2), a, 'file')]: { valueSchema: fixtureJsonSchema,
+                id: 'file', ownerViewId: 'fd_' + a.slice(2), ownerViewInstanceId: a,
                 value: valueA,
             },
-            [refKey('fd_2', mountB, 'file')]: { valueSchema: { type: 'object' }, scope: 'protected',
-                id: 'file', ownerViewId: 'fd_2', ownerViewInstanceId: mountB, refType: 'File',
+            [refKey('fd_2', mountB, 'file')]: { valueSchema: { type: 'object' },
+                id: 'file', ownerViewId: 'fd_2', ownerViewInstanceId: mountB,
                 value: { value: 'B' },
             },
         },
@@ -113,18 +113,18 @@ describe('Stored Ref ownership and frozen data', () => {
         expect(core.store.readLatest(appId)).toMatchObject({ status: 'ready', snapshot: source });
     });
 
-    it('returns the Ref type and business payload from the snapshot', () => {
+    it('keeps metadata-shaped keys within the business payload', () => {
         const core = start(); const input = draft();
         const source = publish(core, { ...input, refs: {
             ...input.refs,
             [refKey('fd_1', mountA, 'file')]: {
-                ...input.refs[refKey('fd_1', mountA, 'file')], refType: 'Todo',
-                value: { id: 'no-resource-is-opened', version: 'v1' },
+                ...input.refs[refKey('fd_1', mountA, 'file')],
+                value: { id: 'no-resource-is-opened', version: 'v1', scope: 'private', refType: 'Todo' },
             },
         } });
         expect(source.refs[keyA]).toMatchObject({
-            refType: 'Todo',
-            value: { id: 'no-resource-is-opened', version: 'v1' },
+
+            value: { id: 'no-resource-is-opened', version: 'v1', scope: 'private', refType: 'Todo' },
         });
     });
 

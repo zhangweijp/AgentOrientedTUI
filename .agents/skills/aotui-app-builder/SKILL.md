@@ -29,18 +29,14 @@ For the standard native Tool adapter choose ASCII letters, digits and underscore
 
 ## Select published objects through Ref
 
-For a business object published as a Ref, show a meaningful label and its local Ref marker. Use the App and View IDs from the publishing page XML to build the bare address `app_id.view_id.local_ref`. Native tools pass it as `"$ref.app_id.view_id.local_ref"`. Console uses `ref("app_id.view_id.local_ref")`. Core resolves against the adopted Turn's original Snapshot. The handler receives deeply readonly business parameters. IDs can remain inside App state and Ref payloads.
+Publish Ref values and their Markdown links in the synchronous `Type.frame(({ ref }) => ...)` callback. Register a note with `ref('current', value, { schema: NoteSchema })` and a list with `ref('notes', values, { schema: NoteListSchema })`. Use `notes.link('Notes')` for the list and `notes.link('Draft', 0)` for its first element. A selected Ref exposes the entire frozen JSON subtree to the Agent. Keep sensitive data in the App or its private execution Context.
 
-Declare Refs and build the body in one `Type.frame(({ ref }) => ...)` callback. The callback runs once synchronously and returns the ordinary Frame fields, including `context` when required. Each `ref(id, value, options)` registers one Ref for that Frame. Pass `ref` to synchronous helpers using the SDK's exported `FrameRef` type.
+The bare address includes the App and page IDs from the publishing View XML. For App `journal` and View `notes_view`, the first note is `journal.notes_view.notes[0]`. Append `.title` for a field or `["file.name"]` for a key containing a dot. In Native, put the address in the appropriate position under `args` and name that position in `refSlots`. Use `[]` when passing ordinary arguments. In Console, place `ref("journal.notes_view.notes[0]")` at the same position or compute with full imported JSON. The Agent can read selected values and inspect their root schemas with `system-inspect_ref`.
 
-Every Ref declares a value schema and scope. Use `private` for the owning page, `protected` for pages in the same App instance, or `public` for authorized cross-App use in the Turn. Register a single object with `ref('current', value, { scope: 'protected', refType: 'Note', schema: NoteSchema })`. For an array, use `const notes = ref('notes', values, { scope: 'protected', refType: 'NotebookNotes', itemType: 'Note', schema: NoteListSchema })`. `refType` labels the root value. `itemType` independently labels array elements.
-
-Use `notes.link('Notes')` for the collection marker. Inside the same callback, call `notes.link('Draft', 0)` for the element marker `[Draft](notes[0])`. In App `journal`, View `notes_view`, the full address is `journal.notes_view.notes[0]`. For an object key containing a dot, use a JSON-quoted member after the Ref ID, such as `journal.notes_view.current["file.name"]`. Ordinary named business fields accept a literal or an explicit Ref selection. In Native Tools, add one leading `$` when a literal argument or direct array element starts with one or more dollar signs followed by `ref.`. Send literal `$ref.x` as `$$ref.x` and literal `$$ref.x` as `$$$ref.x`. Other leading dollar signs, nested JSON, and text containing `$ref.` in the middle are ordinary data. Use `refParam` where the App requires a published source.
-
-For an ordinary string parameter, the Agent can select a granted field at `journal.notes_view.notes[0].title`. Object keys use dot notation or JSON-quoted brackets, and array indices use numbers. A `refParam` parameter requires a whole published Ref or an array element with a nominal type declared by `itemType`. Host policy can restrict each visible Ref to particular receiving mounts. The Agent can inspect the declared schema of any visible Ref and directly read a visible public value through `system-inspect_ref`.
+Use the Tool's normal business Schema for the resolved values. For example, this Tool accepts an ordered readonly list of notes and optional properties.
 
 ```ts
-import { defineViewType, refParam } from '@aotui/sdk';
+import { defineViewType } from '@aotui/sdk';
 
 const NoteSchema = {
   type: 'object',
@@ -61,8 +57,8 @@ export function defineNotes(
       inputSchema: {
         type: 'object',
         properties: {
-          selected: { type: 'array', items: refParam('Note', NoteSchema), maxItems: 50 },
-          whole: refParam('NotebookNotes', NoteListSchema),
+          selected: { type: 'array', items: NoteSchema, maxItems: 50 },
+          whole: NoteListSchema,
           message: { type: 'string' },
         },
         required: ['selected'],
@@ -75,22 +71,12 @@ export function defineNotes(
     },
   } });
 }
-// App journal and View notes_view. Model input:
-// { selected: ['$ref.journal.notes_view.notes[1]', '$ref.journal.notes_view.notes[0]'], whole: '$ref.journal.notes_view.notes' }
-// selected is an ordered readonly array of Note objects.
-// whole is the original readonly list when supplied.
+// Native arguments for the journal example:
+// { args: { selected: ['journal.notes_view.notes[1]', 'journal.notes_view.notes[0]'] },
+//   refSlots: ['selected[0]', 'selected[1]'] }
 ```
 
-- `refParam(type, ObjectSchema)` selects a whole object Ref or an object element of an array Ref with that type.
-- `refParam(type, { type: "array", items: ObjectSchema } as const)` selects a complete list whose root `refType` matches. Its model input is one string.
-- `{ type: "array", items: refParam(...) }` takes an array of complete Ref or element addresses. Order and duplicates remain. `[]` is a supplied empty selection.
-- Omit optional property names from `required`; omitted fields remain absent. An explicit Ref input must be a valid address string even when the selected JSON value is null.
-
-Multiple, optional and selection fields compose at the Tool parameter root. A Ref may select any supported JSON value, including a scalar, null, a nested object, or an array. The target schema validates the selected value after dereferencing. The complete invocation shares one parameter budget. [Schema compiler](../../../core/src/tool/tool-parameters.ts)
-
-Use an object for the Tool's `inputSchema`. A member declared as `{}` accepts bounded JSON, including when placed in array items or nested fields. A declared Ref value and the value schema passed to `refParam` need a root shape such as `{ type: 'object' }`. Provider tool policies separately check whether the selected encoder and mode can transmit the schema.
-
-The App still checks that resolved objects exist, belong to the intended current business context, and are permitted. Ref does not replace those checks or freeze the App's live data. Meaningful paths, titles, edit contents and amounts can remain ordinary fields. Readonly argument values do not constrain App business effects; authorization and current-state checks remain independent.
+Core verifies the original selection and receiving mount, resolves marked paths, then validates the complete business arguments. Omitted optional fields stay absent. A field may use `{}` to accept any bounded JSON value. A published Ref's root declaration requires a value shape. App code checks current object identity, ownership and permissions before applying a change. [SDK and Ref contract](../../../sdk/README.md)
 
 ## Views and instructions
 

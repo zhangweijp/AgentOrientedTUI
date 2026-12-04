@@ -11,8 +11,8 @@ export default createApp({ app_name: 'contract', initialize(app) {
     } });
     app.defineViewTypes([Page]);
     const published = app.publish(() => [Page.frame(({ ref }) => {
-        if (app.launchConfig.compatible) ref('label', 7, { schema: Integer, scope: 'public' });
-        else ref('label', 'seven', { schema: String, scope: 'public' });
+        if (app.launchConfig.compatible) ref('label', 7, { schema: Integer });
+        else ref('label', 'seven', { schema: String });
         return { body: 'Reference value' };
     })]);
     if (!published.ok) throw Error(published.issue.message);

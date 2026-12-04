@@ -147,11 +147,11 @@ Context 是 App 自有的 JSON 执行依据，不是 Tool Input Schema 或默认
 
 默认使用普通 JSON Schema，可用 `as const` 保留字面类型。完整公开规则、线协议要求及跨语言向量由 `@aotui/core` 的 Schema 小节维护（`core/README.md`、`@aotui/core/schema-contract-vectors.json`、`@aotui/core/ref-conformance-vectors.json`），TypeBox 仅为 Core 私有校验实现，作者无需安装。第三方库可使用 Standard JSON Schema v1 导出 draft-2020-12。缺少公开输入类型信息时，SDK 的输入类型是 `JsonValue`。工具输入根是带 `properties` 的对象，省略 `inputSchema` 时接受空对象。根字段 `additionalProperties` 缺省为 `false`（SDK 导出并规范化为显式布尔值），显式 `true` 允许附加属性。嵌套声明与 Ref 根保持自身规则。普通字段可用 `{}` 接受有界 JSON。`ArgsOf<typeof Type.tools.operation>` 可获取实际回调的只读输入类型。
 
-框架支持对象、数组、固定元组、`enum`、`const`、`anyOf` 和常见范围约束。Standard Schema 可放在 Tool 输入根、Ref 值或 `refParam` 值的位置，作为普通子属性时先导出 JSON Schema。Schema 声明中使用 `pattern` 关键字会报错。App 可以使用同名普通业务字段，并自行校验格式。
+框架支持对象、数组、固定元组、`enum`、`const`、`anyOf` 和常见范围约束。Standard Schema 可放在 Tool 输入根或 Ref 值的位置，作为普通子属性时先导出 JSON Schema。Schema 声明中使用 `pattern` 关键字会报错。App 可以使用同名普通业务字段，并自行校验格式。
 
-在同一个 `Type.frame(({ ref }) => ...)` 回调中声明 Ref 并构建正文。回调同步执行一次，返回正文和该 ViewType 所需的 `key`、`context` 等参数。`ref(id, value, { scope, schema, refType?, itemType? })` 将只读 JSON 值登记到该 Frame。`link(label)` 生成 `[标签](id)`。数组的 `link(label, index)` 必须在同一回调内调用，生成 `[标签](id[index])`。一项 Ref 可生成多个标记，也可省略标记。同步辅助函数可用 SDK 导出的 `FrameRef` 类型接收 `ref`。
+在同一个 `Type.frame(({ ref }) => ...)` 回调中声明 Ref 并构建正文。回调同步执行一次，返回正文和该 ViewType 所需的 `key`、`context` 等参数。`ref(id, value, { schema })` 将只读 JSON 值登记到该 Frame。`link(label)` 生成 `[标签](id)`。数组的 `link(label, index)` 必须在同一回调内调用，生成 `[标签](id[index])`。一项 Ref 可生成多个标记，也可省略标记。同步辅助函数可用 SDK 导出的 `FrameRef` 类型接收 `ref`。
 
-每项 Ref 都声明完整值的 Schema，使用 `type`、`enum`、`const` 或带明确备选形状的 `anyOf`。`ref()` 返回前捕获 Schema 和冻结后的值，数组下标使用这份值。Core 提交时核对 Schema 和实际值。同一 Frame 内重复 ID 会报错，回调结束后登记函数失效。Ref 的 scope 为 `private`（发布页）、`protected`（同一 App 实例）或 `public`（可跨 App）。实际可用范围取决于原观察、采用时的选择及接收者授权。
+每项 Ref 都声明完整值的 Schema，使用 `type`、`enum`、`const` 或带明确备选形状的 `anyOf`。`ref()` 返回前捕获 Schema 和冻结后的值，数组下标使用这份值。Core 提交时核对 Schema 和实际值。同一 Frame 内重复 ID 会报错，回调结束后登记函数失效。发布的整棵 JSON 值都可由获准观察该 Ref 的 Agent 读取。业务私有数据可以保存在 App 自有状态或私有执行 Context 中。显式传值还须通过接收页授权。
 
 ```ts
 import { defineViewType } from '@aotui/sdk';
@@ -162,13 +162,11 @@ const PersonSchema = {
 const PeopleSchema = { type: 'array', items: PersonSchema } as const;
 const Contacts = defineViewType({ name: 'Contacts', id: 'list', multiplicity: 'single' });
 Contacts.frame(({ ref }) => {
-  const people = ref('people', [{ email: 'reader@example.test' }], {
-    scope: 'public', schema: PeopleSchema, refType: 'Contacts', itemType: 'Person',
-  });
+  const people = ref('people', [{ email: 'reader@example.test' }], { schema: PeopleSchema });
   return { body: `${people.link('联系人')}\n${people.link('第一项', 0)}` };
 });
 ```
 
-若 App ID 为 `contacts`，地址 `contacts.list.people` 选中整个数组，`contacts.list.people[0]` 选中首个元素，后接 `.email` 可选中邮箱字符串。`refParam('Contacts', PeopleSchema)` 要求实际已发布的 `Contacts` 根值。`refParam('Person', PersonSchema)` 可选实际标记为 `Person` 的数组元素。根名义与元素名义分别由 `refType` 和 `itemType` 声明。
+若 App ID 为 `contacts`，`contacts.list.people` 选择整个数组，`contacts.list.people[0]` 选择首项，`contacts.list.people[0].email` 选择邮箱。用 `["display.name"]` 选择带点号的键。为 Tool 声明最终业务参数的 Schema，Core 用它校验字面量和引用展开后的数据。
 
-Native Tool 用 `"$ref.contacts.list.people[0]"` 表达引用，Console 用 `ref("contacts.list.people[0]")`。Native 的顶层参数或直接数组元素如果要传以一个或多个 `$` 紧跟 `ref.` 开头的字面量，再加一个 `$`，例如用 `$$ref.x` 传入 `$ref.x`。用 `["display.name"]` 选择含点号的对象键，用 `[0]` 选择数组元素。[SDK 声明](dist/index.d.ts)
+Native 在 `args` 的目标位置填写裸地址，再在外层的 `refSlots` 列出目标路径。例如把首项传给 `invitation.person` 时写 `{"args":{"invitation":{"person":"contacts.list.people[0]"}},"refSlots":["invitation.person"]}`。没有引用时写 `refSlots: []`。Console 可以在同一业务位置使用 `ref("contacts.list.people[0]")`，也可以读取完整导入数组进行计算。所有未标记的值原样传递。[SDK 声明](dist/index.d.ts)

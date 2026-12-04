@@ -3,7 +3,7 @@ import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AgentDriverV2Config, MessageWithTimestamp, ToolResult } from '@aotui/agent-driver-v2';
 import type { AppInteractionPolicy, AppPolicyTarget } from '@aotui/runtime';
-import { completed, fileAddress, fileDesktop, fileRef, filesApp, filesPreview, operations } from '../fixtures/phase-five-files.js';
+import { completed, fileAddress, fileDesktop, filesApp, filesPreview, operations } from '../fixtures/phase-five-files.js';
 import { fixtureProvider, inspectObservation, journal, modelCall, watchUntil } from '../fixtures/batch-two-support.mjs';
 
 const projectFiles: AppInteractionPolicy['project'] = ({ source }) => ({
@@ -25,10 +25,10 @@ it('binds an edit to both its selected file and the independent source Ref, then
         const [a, b] = ['a.txt', 'b.txt'].map(name => current.snapshot.views.find(view => view.name === name)!);
         expect(a.id).not.toBe(b.id);
         expect(current.presentation.tools.filter(tool => tool.name === operations.edit)).toHaveLength(1);
-        expect(await current.invoke(operations.edit, 'wrong-expected', { view_id: b.id, args: { expected: fileRef(a), text: 'must not land' } }))
+        expect(await current.invoke(operations.edit, 'wrong-expected', { view_id: b.id, args: { expected: fileAddress(a), text: 'must not land' }, refSlots: ['expected'] }))
             .toMatchObject({ status: 'completed', admitted: true, result: { success: false, error: { code: 'FILE_CHANGED' } } });
         expect(await readFile(join(f.folder, 'b.txt'), 'utf8')).toBe('Bravo');
-        const changed = await current.invoke(operations.edit, 'edit-b', { view_id: b.id, args: { expected: fileRef(b), text: fileRef(a) } });
+        const changed = await current.invoke(operations.edit, 'edit-b', { view_id: b.id, args: { expected: fileAddress(b), text: fileAddress(a) }, refSlots: ['expected', 'text'] });
         expect(changed).toMatchObject(completed);
         expect(await readFile(join(f.folder, 'a.txt'), 'utf8')).toBe('Alpha');
         expect(await readFile(join(f.folder, 'b.txt'), 'utf8')).toBe('Alpha');
@@ -40,7 +40,7 @@ it('binds an edit to both its selected file and the independent source Ref, then
             id: a.id, viewInstanceId: a.viewInstanceId, body: expect.stringContaining('External'),
         }));
         expect(current.turn.inspectRef(fileAddress(a), 'value')).toEqual({ status: 'ready', value: 'Alpha' });
-        expect(await current.invoke(operations.edit, 'conflict', { view_id: a.id, args: { expected: fileRef(a), text: 'must not land' } }))
+        expect(await current.invoke(operations.edit, 'conflict', { view_id: a.id, args: { expected: fileAddress(a), text: 'must not land' }, refSlots: ['expected'] }))
             .toMatchObject({ status: 'completed', admitted: true, result: { success: false, error: { code: 'FILE_CHANGED' } } });
         expect(await readFile(join(f.folder, 'a.txt'), 'utf8')).toBe('External');
         expect(await journal(f.folder, 'edits')).toEqual([{ name: 'b.txt', text: 'Alpha' }]);
@@ -67,7 +67,7 @@ it('uses layout only for future adoption, preserves independent close and never 
         const visible = await filesPreview(running);
         const left = visible.find(v => v.name === a)!, right = visible.find(v => v.name === b)!;
         const currentAddress = { app_id: filesApp, view_id: left.id };
-        const editInput = { view_id: left.id, args: { expected: fileRef(left), text: 'Edited through original Turn' } };
+        const editInput = { view_id: left.id, args: { expected: fileAddress(left), text: 'Edited through original Turn' }, refSlots: ['expected'] };
 
         expect(await first.executeTool!('system-collapse_view', { ...currentAddress, note: 'Return <A> & check' }, 'fold'))
             .toMatchObject({ outcomeStatus: 'succeeded' });
@@ -97,7 +97,7 @@ it('uses layout only for future adoption, preserves independent close and never 
             .toMatchObject({ outcomeStatus: 'rejected', error: { code: 'TOOL_UNAVAILABLE' } });
         expect(await folded.executeTool!('system-inspect_ref', { address: fileAddress(left), mode: 'value' }, 'refused-hidden-ref'))
             .toMatchObject({ error: { code: 'REF_NOT_VISIBLE' } });
-        expect(await folded.executeTool!(operations.edit, { view_id: right.id, args: { expected: fileRef(right), text: 'Sibling remains editable' } }, 'right'))
+        expect(await folded.executeTool!(operations.edit, { view_id: right.id, args: { expected: fileAddress(right), text: 'Sibling remains editable' }, refSlots: ['expected'] }, 'right'))
             .toMatchObject({ outcomeStatus: 'succeeded' });
 
         const closed = await folded.executeTool!('system-close_view', currentAddress, 'close-old');
@@ -131,7 +131,7 @@ it('surfaces the once-only write and clears projection health after an accepted 
         const a = current.snapshot.views.find(view => view.name === 'a.txt')!;
         const fault = join(f.folder, '.fail-file-view');
         await writeFile(fault, '');
-        const input = { view_id: a.id, args: { expected: fileRef(a), text: 'Once only' } };
+        const input = { view_id: a.id, args: { expected: fileAddress(a), text: 'Once only' }, refSlots: ['expected'] };
         const written = await current.invoke(operations.edit, 'original-write', input);
         expect(written).toMatchObject({ ...completed, result: { success: true, data: { saved: true, projection: 'SNAPSHOT_INVALID' } } });
         await watchUntil(() => f.desktop.listApps()[0]?.issue?.code === 'SNAPSHOT_INVALID');
@@ -260,11 +260,11 @@ it('sends the installed Files App pages and native tool schemas in an adopted re
         const preview = await filesPreview(running.app);
         const a = preview.find(view => view.name === 'a.txt')!, b = preview.find(view => view.name === 'b.txt')!;
         const edited = await step('edit-b', [
-            modelCall('edit-b', operations.edit, { view_id: b.id, args: { expected: fileRef(b), text: 'Bravo updated' } }),
+            modelCall('edit-b', operations.edit, { view_id: b.id, args: { expected: fileAddress(b), text: 'Bravo updated' }, refSlots: ['expected'] }),
         ]);
         const schema = edited.tools.filter(tool => tool.function.name === operations.edit).map(tool => tool.function.parameters);
         expect(schema).toHaveLength(1);
-        expect(schema[0]).toMatchObject({ required: ['view_id', 'args'], properties: {
+        expect(schema[0]).toMatchObject({ required: ['view_id', 'args', 'refSlots'], properties: {
             view_id: { type: 'string' }, args: { required: ['expected', 'text'] },
         } });
         expect(JSON.stringify(edited.messages)).toContain('# a.txt');

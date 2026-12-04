@@ -303,7 +303,7 @@ try {
     const planAddress = (current: DrivenSourceContext, name: string) => {
         const detail = views(current, planAppId).find(page => page.type === 'PlanDetail');
         assert.ok(detail);
-        return `$ref.${detail.appId}.${detail.id}.${name}`;
+        return `${detail.appId}.${detail.id}.${name}.id`;
     };
     const planningFacts: Record<string, unknown> = cases.planning = {};
     const unchanged = await waitFor(async () => database().catch(error => {
@@ -313,25 +313,23 @@ try {
     await context(async current => {
         assert.match(view(current, planAppId, 'PlanList', 'plan_list'), /No unfinished plans/);
         const createSchema = schema(current.tools, create);
-        assert.deepEqual(createSchema.required, ['args']);
+        assert.deepEqual(createSchema.required, ['args', 'refSlots']);
         const phases = createSchema.properties?.args?.properties?.phases;
         const phase = literal(literal(phases, 'array').items, 'object');
-        assert.match(literal(phases, 'string').description ?? '', /\$ref\.app_id\.view_id\.ref_id/);
         planningFacts.createSchema = phases;
         assert.deepEqual(phase.required, ['title']);
         assert.equal(phase.properties?.description?.type, 'string');
-        const tasks = phase.properties?.tasks;
-        assert.equal(tasks?.type, 'array');
-        assert.deepEqual(tasks.items?.required, ['title']);
-        assert.equal(tasks.items?.properties?.description?.type, 'string');
+        const task = literal(literal(phase.properties?.tasks, 'array').items, 'object');
+        assert.deepEqual(task.required, ['title']);
+        assert.equal(task.properties?.description?.type, 'string');
         assert.equal(phase.additionalProperties, false);
         assert.equal(phase.properties?.todos, undefined);
         assert.deepEqual(disabledRequest.definitions?.find(tool => tool.function.name === create)?.function.parameters.properties?.args?.properties?.phases,
             phases);
         for (const [label, phase, path] of [
-            ['malformedTasks', { title: 'Design', tasks: ['bad task'] }, '$.phases[0].tasks[0]'],
-            ['retiredTodos', { title: 'Design', todos: [{ title: 'Retired' }] }, '$.phases[0]'],
-            ['mixedTasksAndTodos', { title: 'Design', tasks: [{ title: 'Valid task' }], todos: [{ title: 'Retired' }] }, '$.phases[0]'],
+            ['malformedTasks', { title: 'Design', tasks: ['bad task'] }, '$.args.phases[0].tasks[0]'],
+            ['retiredTodos', { title: 'Design', todos: [{ title: 'Retired' }] }, '$.args.phases[0]'],
+            ['mixedTasksAndTodos', { title: 'Design', tasks: [{ title: 'Valid task' }], todos: [{ title: 'Retired' }] }, '$.args.phases[0]'],
         ] as const) {
             const reply = await invoke(current, create, { args: { title: label, phases: [phase] } });
             planningFacts[label] = reply;
@@ -362,27 +360,27 @@ try {
         assert.deepEqual(item.required, ['title']);
         assert.equal(item.properties?.description?.type, 'string');
         const plan = planAddress(current, 'plan_detail_current');
-        const reply = await invoke(current, addPhase, { args: { plan, title: 'Malformed phase', tasks: ['bad'] } });
+        const reply = await invoke(current, addPhase, { refSlots: ['plan_id'], args: { plan_id: plan, title: 'Malformed phase', tasks: ['bad'] } });
         planningFacts.malformedAddPhase = reply;
         assert.equal(reply.outcomeStatus, 'rejected');
         assert.equal(reply.error?.code, 'TOOL_INVALID_ARGS');
-        assert.ok(reply.error?.message.includes('$.tasks[0]'));
+        assert.ok(reply.error?.message.includes('$.args.tasks[0]'));
         assert.deepEqual(await database(), beforeAdd);
-        const missingTitle = await invoke(current, addPhase, { args: { plan, title: 'Missing title phase', tasks: [{ description: 'bad' }] } });
+        const missingTitle = await invoke(current, addPhase, { refSlots: ['plan_id'], args: { plan_id: plan, title: 'Missing title phase', tasks: [{ description: 'bad' }] } });
         planningFacts.missingTaskTitle = missingTitle;
         assert.equal(missingTitle.outcomeStatus, 'rejected');
         assert.equal(missingTitle.error?.code, 'TOOL_INVALID_ARGS');
-        assert.ok(missingTitle.error?.message.includes('$.tasks[0].title'));
+        assert.ok(missingTitle.error?.message.includes('$.args.tasks[0].title'));
         assert.deepEqual(await database(), beforeAdd);
-        assert.equal((await invoke(current, addPhase, { args: { plan, title: 'Added phase', tasks: [{ title: 'Added task' }] } })).outcomeStatus, 'succeeded');
+        assert.equal((await invoke(current, addPhase, { refSlots: ['plan_id'], args: { plan_id: plan, title: 'Added phase', tasks: [{ title: 'Added task' }] } })).outcomeStatus, 'succeeded');
     });
     await context(async current => {
-        const reply = await invoke(current, planAppId + '-PlanDetail-complete_phase', { args: { phase: planAddress(current, 'current_phase') } });
+        const reply = await invoke(current, planAppId + '-PlanDetail-complete_phase', { refSlots: ['phase_id'], args: { phase_id: planAddress(current, 'current_phase') } });
         assert.equal(reply.outcomeStatus, 'succeeded');
     }, current => planDetail(current).includes('Added phase'));
     await context(async current => {
         assert.match(planDetail(current), /\[Added task\]\(pending_tasks\[0\]\)/);
-        const reply = await invoke(current, planAppId + '-PlanDetail-complete_task', { args: { task: planAddress(current, 'pending_tasks[0]') } });
+        const reply = await invoke(current, planAppId + '-PlanDetail-complete_task', { refSlots: ['task_id'], args: { task_id: planAddress(current, 'pending_tasks[0]') } });
         assert.equal(reply.outcomeStatus, 'succeeded');
     }, current => planDetail(current).includes('[Added phase](current_phase)'));
     planningFacts.refCalls = ['Plan', 'Phase', 'Task'];

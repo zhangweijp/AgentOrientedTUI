@@ -106,7 +106,7 @@ export default createApp({
       }), ...Array.from(open, ([name, entry]) => {
         if (testTrace && existsSync(fault)) throw faultError;
         return File.frame(({ ref }) => {
-          const current = ref('text', entry.value, { scope: 'public', schema: text });
+          const current = ref('text', entry.value, { schema: text });
           return {
             key: name, name, body: '# ' + name + '\n\n' + entry.value + '\n\n' + current.link('Current text'),
             context: { name, version: entry.version, writable: entry.writable },

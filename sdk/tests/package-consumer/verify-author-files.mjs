@@ -194,8 +194,8 @@ try {
     assert.equal(stale.admitted, true);
     assert.equal(stale.issue.code, 'VIEW_INSTANCE_REVOKED');
 
-    completed(await opened.tool('edit', 'copy-a-to-b', { text: originalA }, b.id, [{ param: 'text' }]));
-    completed(await opened.tool('edit', 'copy-a-to-b', { text: originalA }, b.id, [{ param: 'text' }]));
+    completed(await opened.tool('edit', 'copy-a-to-b', { text: originalA }, b.id, ['text']));
+    completed(await opened.tool('edit', 'copy-a-to-b', { text: originalA }, b.id, ['text']));
     assert.equal(await readFile(pathB, 'utf8'), 'Original A');
     assert.equal(await readFile(pathA, 'utf8'), 'Original A');
     const outdated = completed(await opened.tool('edit', 'old-version', { text: 'Rejected write' }, b.id), false);
@@ -240,7 +240,7 @@ try {
     const opened = await openBoth(adopt);
     const b = named(opened.snapshot, 'B.txt');
     const expected = opened.ref(b.id, 'text');
-    const expectedSlot = [{ param: 'expected' }];
+    const expectedSlot = ['expected'];
     const encoding = await opened.tool('edit', 'malformed-text', { text: '\ud800', expected }, b.id, expectedSlot);
     assert.equal(encoding.status, 'rejected');
     assert.equal(encoding.admitted, false);

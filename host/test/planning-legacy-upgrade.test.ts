@@ -139,7 +139,7 @@ describe('planning-app upgrade through Host DesktopManager with AOTUI_DATA_DIR',
                 if (!openView) throw new Error('Expected receiving View for open_plan');
                 const invokeRes = await turn.invoke({ kind: 'tool', appId: observation.appId,
                     invocationId: 'open-legacy-plan', toolId: openTool.id, viewId: openView.id,
-                    args: { plan: 'planning_app.plan_list.unfinished_plans[0]' }, refSlots: [{ param: 'plan' }],
+                    args: { plan_id: 'planning_app.plan_list.unfinished_plans[0].id' }, refSlots: ['plan_id'],
                 });
                 expect(invokeRes).toMatchObject({ status: 'completed', result: { success: true } });
             } finally {

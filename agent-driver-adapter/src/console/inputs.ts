@@ -1,14 +1,14 @@
-import { checkWireJson, type Issue, type JsonValue, type PublicRefValue, type Turn } from '@aotui/core';
+import { checkWireJson, type Issue, type JsonValue, type RefValue, type Turn } from '@aotui/core';
 
-type InputPath = Omit<PublicRefValue, 'value'>;
+type InputPath = Omit<RefValue, 'value'>;
 type Tree = Record<string, JsonValue>;
 export type ConsoleInputs = Readonly<{ status: 'ready'; refs: Tree; paths: readonly InputPath[] }> |
     Readonly<{ status: 'rejected'; issue: Issue }>;
 
 export const consoleInputCapacity = { code: 'CONSOLE_INPUT_CAPACITY', message: 'Console inputs exceed the limit. Supply a smaller imports list.' };
 
-export function prepareConsoleInputs(turn: Pick<Turn, 'readPublicRefs'>, imports?: readonly string[]): ConsoleInputs {
-    const selected = turn.readPublicRefs(imports ?? []);
+export function prepareConsoleInputs(turn: Pick<Turn, 'readRefs'>, imports?: readonly string[]): ConsoleInputs {
+    const selected = turn.readRefs(imports ?? []);
     if (selected.status === 'rejected')
         return selected.issue.code === 'REF_READ_CAPACITY' ? { status: 'rejected', issue: consoleInputCapacity } : selected;
 

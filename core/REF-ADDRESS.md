@@ -1,6 +1,6 @@
 # Ref addresses and argument slots
 
-A Ref selects a read-only JSON value from the source adopted for a Turn. Explicit address inputs such as `turn.inspectRef`, `turn.readPublicRefs`, `system-inspect_ref.address`, Console `imports` and Console `ref(address)` use the bare address. The [Core conformance vectors](src/tool/ref-conformance-vectors.json) are also available as `@aotui/core/ref-conformance-vectors.json`.
+A Ref selects a read-only JSON value from the source adopted for a Turn. Explicit address inputs such as `turn.inspectRef`, `turn.readRefs`, `system-inspect_ref.address`, Console `imports` and Console `ref(address)` use the bare address. The [Core conformance vectors](src/tool/ref-conformance-vectors.json) are also available as `@aotui/core/ref-conformance-vectors.json`.
 
 ## Address syntax
 
@@ -24,20 +24,16 @@ bracket-key   = "[" json-string "]"
 
 The canonical path format uses `[n]` in decimal for integer segments and `.name` for matching ASCII property names. It writes every other string as a bracket containing a JSON string. The JSON representation escapes quotes, backslashes and U+0000 through U+001F, using the five standard short control escapes when applicable and lowercase hexadecimal for the remaining controls. Other characters are emitted verbatim. A formatted valid path round-trips when the resulting complete address fits the byte limit.
 
-Use brackets for non-ASCII keys, for example `notes.detail.selected["姓名"]`. An adopted Turn can inspect the original Schema for each selected Ref and read the values of selected public Refs after their source page or App closes. Passing a Ref to a handler also checks its declared scope, the original consumer grant and the target opening.
+Use brackets for non-ASCII keys, for example `notes.detail.selected["姓名"]`. An adopted Turn can inspect the original Schema for each selected Ref and read the frozen values of selected Refs after their source page or App closes. Passing a Ref to a handler also checks the original consumer grant and receiving page opening.
 
 ## Argument slots
 
-Core tool invocations provide business JSON in `args` and may provide `refSlots` to designate which values are bare addresses. For example, `args: { body: "notes.detail.content" }, refSlots: [{ param: "body" }]` replaces `body` with the selected Ref value. A slot's `param` is one complete own property name of `args`. Its optional `index` is a non-negative safe integer and selects a direct element of that parameter's array. Each slot must exist, carry a bare address, and be unique. A whole parameter slot and its element slots cannot coexist.
+Core receives the business JSON in `args`. Each string in `refSlots` marks the location of a bare Ref address. For example, `args: { invitation: { person: "contacts.list.people[0]" } }, refSlots: ["invitation.person"]` passes the selected contact. The first segment is a property name, written as an ASCII identifier or a JSON bracket key such as `[""]`. The remaining segments use the same dot and bracket grammar as source paths. A numeric segment selects an array index and a quoted segment selects an object key. Target length is bounded by the invocation budget. The source address has its own limits.
 
-- Unmarked arguments and expanded Ref values pass through verbatim, including strings that begin with `$ref.`.
-- A supplied nominal `refParam` requires a whole parameter slot with the matching nominal type. A whole source Ref carries its `refType` and a source path of one integer segment uses its explicitly declared `itemType`. Other paths carry no nominal type.
-- An array whose `items` are nominal `refParam` slots requires a separate Ref slot for each supplied element. Marking the entire array fails with `TOOL_INVALID_ARGS`.
+Paths must resolve to existing own elements in the original arguments. Identical paths and overlapping ancestor and descendant paths are rejected. Core sorts by typed segments, with indices in numeric order before strings in UTF-16 order. Omitted and empty slot lists are equivalent, as are reordered paths and equivalent target spellings. The unmodified addresses and other arguments remain part of the request fingerprint.
 
-For each selected address, Core checks syntax, the original grant for the receiving page, the source scope and any required nominal type before traversing the path. It validates the expanded values against the Tool's business Schema and charges the expansion budget for each use. Authorization sees `rawArgs`, `effectiveArgs` and sources in slot order. Slots are sorted by parameter in UTF-16 code unit order and then by numeric index. An omitted or empty slot list gives the same request fingerprint. Changing the slot list can conflict with an admitted request even when the effective values match.
+Core resolves against the frozen original Turn, checks the receiving mount's grant, and validates the final arguments against the Tool’s declared business Schema. The Host sees `rawArgs`, `effectiveArgs` and `refSources`. Each source has the parsed source `path` and the argument `targetPath`. Every occurrence counts toward the expansion budget. The receiver still has to be in the same opening when execution begins.
 
-Core Ref inspection and batch reads use `REF_INSPECTION_INVALID` for malformed addresses. Runtime's system input converter can reject an invalid inspect address earlier as `INVALID_SYSTEM_INPUT` at `$.address`. Scope, consumer grants and capacity have their own diagnostics.
+## Native and Console
 
-## Native Tool encoding
-
-A Native Tool encodes a Ref as `$ref.<bare-address>` in a top-level parameter or direct array element. The five-byte `$ref.` prefix is outside the bare address limit. A Native caller escapes a literal that begins with one or more `$` immediately followed by `ref.` by adding one leading `$`. Send `$$ref.x` for literal `$ref.x` and `$$$ref.x` for literal `$$ref.x`. The Native adapter decodes those positions before passing `args` and `refSlots` to Core. All explicit address inputs require the bare spelling.
+Native tools require `refSlots` in their generated schemas. Use `[]` for ordinary arguments. The Console replaces `ref(address)` markers inside `args` with addresses and sends the same slot list. Full imported values can be copied or used in calculations. Markers and tool bindings expire at the end of the Console run. All unmarked values and expanded data pass through verbatim.

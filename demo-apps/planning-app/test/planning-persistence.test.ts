@@ -128,7 +128,7 @@ async function planTools(desktop: IDesktop, running: RunningApp) {
     }
 }
 
-async function callTool(desktop: IDesktop, running: RunningApp, toolName: string, args: AppLaunchConfig, refSlots: readonly { param: string }[] = []) {
+async function callTool(desktop: IDesktop, running: RunningApp, toolName: string, args: AppLaunchConfig, refSlots: readonly string[] = []) {
     const { turn, tools, views } = await planTools(desktop, running);
     try {
         const tool = tools.find(item => item.name === toolName);
@@ -166,8 +166,8 @@ describe('planning-app self-managed sqlite persistence (Worker E2E)', () => {
             await waitForObservedText(firstDesktop, firstApp, 'Legacy Migration Plan');
 
             const openReceipt = await callTool(firstDesktop, firstApp, 'open_plan', {
-                plan: `${firstApp.appId}.plan_list.unfinished_plans[0]`,
-            }, [{ param: 'plan' }]);
+                plan_id: `${firstApp.appId}.plan_list.unfinished_plans[0].id`,
+            }, ['plan_id']);
             expect(openReceipt).toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
             await waitForObservedText(firstDesktop, firstApp, 'Legacy Task 1');
 
@@ -227,10 +227,10 @@ describe('planning-app self-managed sqlite persistence (Worker E2E)', () => {
             const detailBefore = before.views.find(view => view.id === 'plan_detail')!;
             expect(detailBefore.body).toContain('[Review](upcoming_phases[0])');
 
-            expect(await callTool(desktop, running, 'update_plan', { plan: `${listRef}.active_plan`, title: 'Release v2' }, [{ param: 'plan' }])).toMatchObject(success);
-            expect(await callTool(desktop, running, 'update_task', { task: `${detailRef}.pending_tasks[1]`, title: 'Ship' }, [{ param: 'task' }])).toMatchObject(success);
-            expect(await callTool(desktop, running, 'complete_task', { task: `${detailRef}.pending_tasks[1]` }, [{ param: 'task' }])).toMatchObject(success);
-            expect(await callTool(desktop, running, 'complete_phase', { phase: `${detailRef}.upcoming_phases[0]` }, [{ param: 'phase' }])).toMatchObject({
+            expect(await callTool(desktop, running, 'update_plan', { plan_id: `${listRef}.active_plan.id`, title: 'Release v2' }, ['plan_id'])).toMatchObject(success);
+            expect(await callTool(desktop, running, 'update_task', { task_id: `${detailRef}.pending_tasks[1].id`, title: 'Ship' }, ['task_id'])).toMatchObject(success);
+            expect(await callTool(desktop, running, 'complete_task', { task_id: `${detailRef}.pending_tasks[1].id` }, ['task_id'])).toMatchObject(success);
+            expect(await callTool(desktop, running, 'complete_phase', { phase_id: `${detailRef}.upcoming_phases[0].id` }, ['phase_id'])).toMatchObject({
                 ...success, result: { success: true, data: { tasksCompleted: 1 } },
             });
 

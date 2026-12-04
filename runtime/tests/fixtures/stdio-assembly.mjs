@@ -34,7 +34,7 @@ function instance(key) {
         let body = key, epoch = 1;
         const frame = () => ({ sourceEpoch: epoch,
             views: [{ id: 'file', type: 'File', viewInstanceId: 'm:1', name: viewName, body, tools: ['edit'], canClose: false }],
-            refs: [{ viewId: 'file', id: 'text', scope: 'public', valueSchema, value: body }],
+            refs: [{ viewId: 'file', id: 'text', valueSchema, value: body }],
         });
         return { send(request) {
             const reply = result => emit({ kind: 'reply', id: request.id, appId, instanceId, ...result });
@@ -91,7 +91,7 @@ function instance(key) {
     };
 }
 
-const hello = { protocol: 'aotui-stdio', majorVersion: 8 };
+const hello = { protocol: 'aotui-stdio', majorVersion: 9 };
 async function exercise(client, text) {
     if (mode === 'pure') {
         const unsupported = await client.request('initialize', { ...hello, capabilities: { required: ['standard-presentation'] } });

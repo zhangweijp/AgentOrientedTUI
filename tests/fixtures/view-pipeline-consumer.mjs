@@ -42,7 +42,7 @@ async function lowLevelProjection(viewName) {
             { type: 'Guide' }, { type: 'Note' },
             { type: 'Status', body: 'Open', refs: [] },
             { type: 'FileDetail', key: 'file', name: viewName, body: expectedBody, refs: [{
-                id: 'current', scope: 'protected', refType: 'File', valueSchema: fileSchema, value: { id: 'internal-file', text: raw },
+                id: 'current', valueSchema: fileSchema, value: { id: 'internal-file', text: raw },
             }] },
         ] }));
         assert.equal(prepared.ok, true);
@@ -117,7 +117,7 @@ export async function runViewPipeline(appURL, outputFile, resolutions = {}) {
             assert.equal(preview.status, 'previewed', JSON.stringify(preview));
             return preview.views.find(view => view.type === 'FileDetail');
         };
-        const selectFile = view => ({ view_id: view.id, args: { file: `$ref.pipeline.${view.id}.current` } });
+        const selectFile = view => ({ view_id: view.id, args: { file: `pipeline.${view.id}.current` }, refSlots: ['file'] });
         let current = await observe();
         const initial = current, initialOpening = await previewFile();
         const initialFile = message(current, initialOpening.id);

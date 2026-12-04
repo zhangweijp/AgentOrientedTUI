@@ -1,7 +1,7 @@
 import type { Issue } from '../errors.js';
 import type { AppID } from '../app/identity.js';
 
-export const SNAPSHOT_SCHEMA_VERSION = 11 as const;
+export const SNAPSHOT_SCHEMA_VERSION = 12 as const;
 
 type DeclaredTool = Readonly<{ name: string; description: string; inputSchema: JsonValue }>;
 export type MinimalViewType =
@@ -9,7 +9,6 @@ export type MinimalViewType =
     | Readonly<{ name: string; multiplicity: 'single'; id: string; contextual: boolean; hasClose: boolean; tools: readonly DeclaredTool[] }>
     | Readonly<{ name: string; multiplicity: 'multiple'; contextual: boolean; hasClose: boolean; tools: readonly DeclaredTool[] }>;
 export type ViewMultiplicity = 'single' | 'multiple';
-export type RefScope = 'private' | 'protected' | 'public';
 
 export function isInstanceName(value: unknown): value is string {
     return typeof value === 'string' && /[A-Za-z_]/.test(value) && !/[^A-Za-z0-9_]/.test(value);
@@ -61,9 +60,6 @@ export interface StoredRef {
     readonly id: string;
     readonly ownerViewId: string;
     readonly ownerViewInstanceId: string;
-    readonly refType?: string;
-    readonly itemType?: string;
-    readonly scope: RefScope;
     readonly valueSchema: JsonObject;
     readonly value: JsonValue;
 }

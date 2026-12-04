@@ -33,7 +33,7 @@ describe('one Runtime receiver for complete frames', () => {
         const receiver = new SemanticSnapshotReceiver(appId, instanceId);
         expect(receiver.accept(frame(1))).toMatchObject({ status: 'rejected', issue: { path: '$.viewTypes' } });
         expect(receiver.accept(frame(1), declarations)).toMatchObject({ status: 'rejected', issue: { path: '$.viewTypes' } });
-        expect(receiver.accept(frame(2), declarations)).toMatchObject({ status: 'published', snapshot: { schemaVersion: 11 } });
+        expect(receiver.accept(frame(2), declarations)).toMatchObject({ status: 'published', snapshot: { schemaVersion: 12 } });
         expect(receiver.accept(frame(2))).toMatchObject({ status: 'unchanged' });
         expect(receiver.accept(frame(3, 'next'), declarations)).toMatchObject({ status: 'rejected', issue: { path: '$.viewTypes' } });
         expect(receiver.accept(frame(3, 'next'))).toMatchObject({ status: 'rejected', issue: { path: '$.viewTypes' } });

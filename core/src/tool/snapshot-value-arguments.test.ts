@@ -3,38 +3,36 @@ import { createSnapshotCore } from '../snapshot/store.js';
 import { refKey, INVOCATION_INPUT_LIMITS, EXECUTION_ALLOCATION_LIMITS } from '../snapshot/snapshot-support.js';
 import { copyJson, copyWireJson, checkWireJson, utf8Size } from '../snapshot/json.js';
 import type { JsonObject, JsonValue, StoredRef } from '../snapshot/types.js';
-import type { RefSlot } from '../index.js';
 import { SNAPSHOT_SCHEMA_VERSION } from '../snapshot/types.js';
 import { compileToolParameters } from './tool-parameters.js';
-import { prepareViewTypeParameters, refSelectionKey, type SelectedRefGrant } from './snapshot-value-arguments.js';
+import { normalizeRefSlots, prepareViewTypeParameters, refSelectionKey, type SelectedRefGrant } from './snapshot-value-arguments.js';
 
 const body = { email: 'one@example.test', 'display.name': '原值', '0': null };
 const item = { type: 'object', properties: { email: { type: 'string' }, 'display.name': { type: 'string' }, '0': { type: 'null' } },
     required: ['email', 'display.name', '0'], additionalProperties: false };
-const contact = { 'x-aotui-ref-kind': 'Contact', 'x-aotui-ref-value': item };
 const number = { type: 'integer' };
 const string = { type: 'string' };
 const addr = (path: string) => 'app.list.' + path;
 function fixture() {
     const core = createSnapshotCore({ appId: 'app', instanceId: 'run' });
     const schema = compileToolParameters({ type: 'object', properties: {
-        ordinary: {}, items: { type: 'array', items: {} }, nominal: contact,
-        labels: { type: 'array', items: contact }, text: string, number,
+        ordinary: {}, items: { type: 'array', items: {} }, contact: item,
+        labels: { type: 'array', items: item }, text: string, number,
         sealed: { type: 'array', items: false, minItems: 2, prefixItems: [string, number] },
     }, additionalProperties: false });
     if (!schema.ok) throw Error(schema.issue.message);
     const contract = schema.contract;
     const tool = { id: JSON.stringify(['app', 'list', 'take']), name: 'take', viewType: 'list',
         multiplicity: 'single' as const, description: 'Select a value', inputSchema: contract.schema };
-    function ref(id: string, payload: JsonValue, valueSchema: JsonObject, extra: Partial<StoredRef> = {}): StoredRef {
-        return { id, ownerViewId: 'list', ownerViewInstanceId: 'm:1', refType: 'Contact', scope: 'protected',
-            value: payload, valueSchema, ...extra };
+    function ref(id: string, payload: JsonValue, valueSchema: JsonObject): StoredRef {
+        return { id, ownerViewId: 'list', ownerViewInstanceId: 'm:1',
+            value: payload, valueSchema };
     }
     function publish(sequence: number, value: typeof body) {
         const values = [
-            ref('people', [value], { type: 'array', items: item }, { refType: 'ContactList', itemType: 'Contact' }),
+            ref('people', [value], { type: 'array', items: item }),
             ref('plain', [value], { type: 'array', items: item }),
-            ref('number', 42, number), ref('secret', 'restricted', string, { scope: 'private' }),
+            ref('number', 42, number), ref('secret', 'restricted', string),
             ref('wideA', '字'.repeat(116_000), string), ref('wideB', '字'.repeat(116_000), string),
             ref('encoded', ['$ref.app.list.secret', '$$ref.keep'], { type: 'array', items: string }),
         ];
@@ -56,12 +54,14 @@ function fixture() {
     const findRef = vi.spyOn(refs, 'get');
     return {
         publish, original, core, findRef, grants, close() { held.hold.release(); core.lifecycle.dispose(); },
-        prepare(input: unknown, slots: readonly RefSlot[] = [], visibleRefs: readonly SelectedRefGrant[] = grants, viewInstanceId = 'm:1') {
+        prepare(input: unknown, slots: readonly string[] = [], visibleRefs: readonly SelectedRefGrant[] = grants, viewInstanceId = 'm:1') {
             const owned = copyJson(input, INVOCATION_INPUT_LIMITS) as Readonly<Record<string, JsonValue>>;
             const source = { snapshot: original, snapshotId: 'sample', refs: visibleRefs === grants ? refs : select(visibleRefs) };
+            const targets = normalizeRefSlots(slots, INVOCATION_INPUT_LIMITS.maxApproxBytes);
+            if (targets.status === 'rejected') return targets;
             return prepareViewTypeParameters(new Map([['app', source]]), {
                 appId: original.appId, instanceId: 'run', viewId: 'list', viewInstanceId,
-            }, contract, owned, slots);
+            }, contract, owned, targets.slots);
         },
     };
 }
@@ -71,19 +71,19 @@ it('keeps the whole slot and direct elements on the original Snapshot after an u
     try {
         f.publish(2, { ...body, email: 'new@example.test' });
         const result = f.prepare({ items: [addr('people[0].email'), 'literal', addr('people[0]["display.name"]'), addr('people[0]["0"]')],
-            nominal: addr('people[0]'), labels: [addr('people[0]')], sealed: [addr('people[0].email'), addr('number')] }, [
-            { param: 'sealed', index: 1 }, { param: 'items', index: 3 }, { param: 'nominal' }, { param: 'items', index: 0 },
-            { param: 'labels', index: 0 }, { param: 'items', index: 2 }, { param: 'sealed', index: 0 },
+            contact: addr('people[0]'), labels: [addr('people[0]')], sealed: [addr('people[0].email'), addr('number')] }, [
+            'sealed[1]', 'items[3]', 'contact', 'items[0]',
+            'labels[0]', 'items[2]', 'sealed[0]',
         ]);
         expect(result).toMatchObject({ status: 'prepared', effectiveArgs: {
-            items: [body.email, 'literal', body['display.name'], null], nominal: body, labels: [body], sealed: [body.email, 42],
+            items: [body.email, 'literal', body['display.name'], null], contact: body, labels: [body], sealed: [body.email, 42],
         } });
         if (result.status !== 'prepared') throw Error(result.issue.code);
-        expect(result.refSources.map(source => [source.param, source.index])).toEqual([
-            ['items', 0], ['items', 2], ['items', 3], ['labels', 0], ['nominal', undefined], ['sealed', 0], ['sealed', 1],
+        expect(result.refSources.map(source => source.targetPath)).toEqual([
+            ['contact'], ['items', 0], ['items', 2], ['items', 3], ['labels', 0], ['sealed', 0], ['sealed', 1],
         ]);
         expect(result.refSources.every(source => source.snapshotId === 'sample')).toBe(true);
-        expect(Object.isFrozen(result.effectiveArgs.nominal)).toBe(true);
+        expect(Object.isFrozen(result.effectiveArgs.contact)).toBe(true);
         expect(Object.isFrozen(result.effectiveArgs.items)).toBe(true);
         expect(f.core.store.inspect().activeHolds).toBe(1);
     } finally { f.close(); }
@@ -106,41 +106,35 @@ it('preserves every unmarked string and nested business value', () => {
 it('resolves only the explicitly selected slots and does not reinterpret expanded JSON', () => {
     const f = fixture();
     try {
-        const slot = { param: 'items', index: 1 };
+        const slot = 'items[1]';
         const result = f.prepare({ ordinary: '$ref.app.list.people', items: ['$$ref.x', addr('people[0].email')] }, [slot]);
         expect(result).toMatchObject({
             status: 'prepared', effectiveArgs: { ordinary: '$ref.app.list.people', items: ['$$ref.x', body.email] },
-            refSources: [{ ...slot, address: 'app.list.people[0].email', value: body.email }],
+            refSources: [{ targetPath: ['items', 1], address: 'app.list.people[0].email', value: body.email }],
         });
-        expect(f.prepare({ items: addr('encoded') }, [{ param: 'items' }])).toMatchObject({
+        expect(f.prepare({ items: addr('encoded') }, ['items'])).toMatchObject({
             status: 'prepared', effectiveArgs: { items: ['$ref.app.list.secret', '$$ref.keep'] },
-            refSources: [{ param: 'items', address: addr('encoded') }],
+            refSources: [{ targetPath: ['items'], address: addr('encoded') }],
         });
     } finally { f.close(); }
 });
 it.each([
-    [{ nominal: body }, [], 'TOOL_INVALID_ARGS'],
-    [{ nominal: addr('plain[0]') }, [{ param: 'nominal' }], 'REF_TYPE_MISMATCH'],
-    [{ nominal: [addr('people[0]')] }, [{ param: 'nominal', index: 0 }], 'TOOL_INVALID_ARGS'],
-    [{ nominal: addr('people[0].email') }, [{ param: 'nominal' }], 'REF_TYPE_MISMATCH'],
-    [{ labels: [addr('plain[0]')] }, [{ param: 'labels', index: 0 }], 'REF_TYPE_MISMATCH'],
-    [{ labels: [addr('people[0]'), body] }, [{ param: 'labels', index: 0 }], 'TOOL_INVALID_ARGS'],
-    [{ labels: addr('plain') }, [{ param: 'labels' }], 'TOOL_INVALID_ARGS'],
-    [{ labels: addr('people') }, [{ param: 'labels' }], 'TOOL_INVALID_ARGS'],
-    [{ text: addr('people[0]') }, [{ param: 'text' }], 'REF_VALUE_UNSUPPORTED'],
-    [{ text: addr('people[2].email') }, [{ param: 'text' }], 'REF_TARGET_UNSUPPORTED'],
-    [{ text: addr('people[0][0]') }, [{ param: 'text' }], 'REF_TARGET_UNSUPPORTED'],
-    [{ text: '$ref.' + addr('number') }, [{ param: 'text' }], 'TOOL_INVALID_ARGS'],
-    [{ text: addr('unlisted') }, [{ param: 'text' }], 'REF_NOT_VISIBLE'],
-    [{}, [{ param: 'missing' }], 'TOOL_INVALID_ARGS'],
-    [{ ordinary: 5 }, [{ param: 'ordinary' }], 'TOOL_INVALID_ARGS'],
-    [{ ordinary: addr('number') }, [{ param: 'ordinary', index: 0 }], 'TOOL_INVALID_ARGS'],
-    [{ items: [addr('number')] }, [{ param: 'items', index: 1 }], 'TOOL_INVALID_ARGS'],
-    [{ items: [addr('number')] }, [{ param: 'items', index: -1 }], 'TOOL_INVALID_ARGS'],
-    [{ items: [addr('number')] }, [{ param: 'items' }, { param: 'items', index: 0 }], 'TOOL_INVALID_ARGS'],
-    [{ text: addr('secret') }, [{ param: 'text' }, { param: 'text' }], 'TOOL_INVALID_ARGS'],
+    [{ contact: [addr('people[0]')] }, ['contact[0]'], 'TOOL_INVALID_ARGS'],
+    [{ contact: addr('people[0].email') }, ['contact'], 'REF_VALUE_UNSUPPORTED'],
+    [{ text: addr('people[0]') }, ['text'], 'REF_VALUE_UNSUPPORTED'],
+    [{ text: addr('people[2].email') }, ['text'], 'REF_TARGET_UNSUPPORTED'],
+    [{ text: addr('people[0][0]') }, ['text'], 'REF_TARGET_UNSUPPORTED'],
+    [{ text: '$ref.' + addr('number') }, ['text'], 'TOOL_INVALID_ARGS'],
+    [{ text: addr('unlisted') }, ['text'], 'REF_NOT_VISIBLE'],
+    [{}, ['missing'], 'TOOL_INVALID_ARGS'],
+    [{ ordinary: 5 }, ['ordinary'], 'TOOL_INVALID_ARGS'],
+    [{ ordinary: addr('number') }, ['ordinary[0]'], 'TOOL_INVALID_ARGS'],
+    [{ items: [addr('number')] }, ['items[1]'], 'TOOL_INVALID_ARGS'],
+    [{ items: [addr('number')] }, ['items[-1]'], 'TOOL_INVALID_ARGS'],
+    [{ items: [addr('number')] }, ['items', 'items[0]'], 'TOOL_INVALID_ARGS'],
+    [{ text: addr('secret') }, ['text', 'text'], 'TOOL_INVALID_ARGS'],
     [{ ordinary: addr('wideA'), items: Array(240).fill(addr('wideB')) }, [
-        { param: 'ordinary' }, ...Array.from({ length: 240 }, (_, index) => ({ param: 'items', index })),
+        'ordinary', ...Array.from({ length: 240 }, (_, index) => 'items[' + index + ']'),
     ], 'REF_ARGUMENT_BUDGET_EXCEEDED'],
 ] as const)('rejects unavailable or invalid parameters before dispatch %#', (input, slots, code) => {
     const f = fixture();
@@ -150,18 +144,16 @@ it.each([
 it('accepts a complete expanded input beyond the retired per-Ref derived quota', () => {
     const f = fixture();
     try {
-        const result = f.prepare({ ordinary: addr('wideA'), items: [addr('wideB')] }, [{ param: 'ordinary' }, { param: 'items', index: 0 }]);
+        const result = f.prepare({ ordinary: addr('wideA'), items: [addr('wideB')] }, ['ordinary', 'items[0]']);
         expect(result).toMatchObject({ status: 'prepared', effectiveArgs: { ordinary: '字'.repeat(116_000), items: ['字'.repeat(116_000)] } });
     } finally { f.close(); }
 });
-it('checks exact receiver identities for a private Ref and a Host allowlist', () => {
+it('checks exact receiver identities for a Host allowlist', () => {
     const f = fixture();
-    const slots = [{ param: 'text' }];
+    const slots = ['text'];
     try {
         expect(f.prepare({ text: addr('secret') }, slots)).toMatchObject({ status: 'prepared', effectiveArgs: { text: 'restricted' } });
-        expect(f.prepare({ text: addr('secret') }, slots, f.grants, 'another-mount')).toMatchObject({
-            status: 'rejected', issue: { code: 'TOOL_PERMISSION_DENIED' },
-        });
+        expect(f.prepare({ text: addr('secret') }, slots, f.grants, 'another-mount')).toMatchObject({ status: 'prepared' });
         const grant = { ...f.grants.find(ref => ref.refId === 'secret')!, consumers: [{
             appId: f.original.appId, instanceId: 'new-run', viewId: 'list', viewInstanceId: 'm:1',
         }] };
@@ -169,6 +161,42 @@ it('checks exact receiver identities for a private Ref and a Host allowlist', ()
 
     } finally { f.close(); }
 });
+it('expands nested selectors at each occurrence without changing a shared literal branch', () => {
+    const f = fixture();
+    const key = 'z'.repeat(4097);
+    const shared = { person: addr('people[0]'), amount: addr('number') };
+    const args = { ordinary: { first: shared, second: shared, '0': { '': addr('number') },
+        orders: [{ items: [0, 1, { product: addr('people[0].email') }] }],
+        matrix: [[0], [2, addr('number')]], ['a.b']: addr('number'), ['含"引号']: addr('number'), [key]: addr('number') } };
+    const slots = ['ordinary.first.person', 'ordinary.first.amount', 'ordinary["0"][""]',
+        'ordinary.orders[0].items[2].product', 'ordinary.matrix[1][1]', 'ordinary["a.b"]',
+        'ordinary[' + JSON.stringify('含"引号') + ']', 'ordinary.' + key];
+    try {
+        const result = f.prepare(args, slots);
+        expect(result).toMatchObject({ status: 'prepared', effectiveArgs: { ordinary: {
+            ...args.ordinary,
+            first: { person: body, amount: 42 }, second: shared, '0': { '': 42 },
+            orders: [{ items: [0, 1, { product: body.email }] }], matrix: [[0], [2, 42]],
+            'a.b': 42, ['含"引号']: 42, [key]: 42,
+        } } });
+        expect(args.ordinary.first).toBe(args.ordinary.second);
+        expect(shared).toEqual({ person: addr('people[0]'), amount: addr('number') });
+        if (result.status !== 'prepared') throw Error(result.issue.message);
+        expect(result.refSources.find(source => source.address.endsWith('.email'))).toMatchObject({
+            path: [0, 'email'], targetPath: ['ordinary', 'orders', 0, 'items', 2, 'product'],
+        });
+        for (const target of ['ordinary[0]', 'ordinary.matrix["1"]', 'ordinary.matrix[1][3]', '.ordinary', '[0]', '',
+            'ordinary.first.missing', 'ordinary.orders[01]']) {
+            expect(f.prepare(args, [target])).toMatchObject({ status: 'rejected', issue: { code: 'TOOL_INVALID_ARGS' } });
+        }
+        for (const paths of [
+            ['ordinary.first.person', 'ordinary.first', 'ordinary.first0'],
+            ['ordinary.first', 'ordinary.first0', 'ordinary["first"].person'],
+            ['ordinary.first.person', 'ordinary.first["person"]'],
+        ]) expect(f.prepare(args, paths)).toMatchObject({ status: 'rejected', issue: { code: 'TOOL_INVALID_ARGS' } });
+    } finally { f.close(); }
+});
+
 it('measures Command JSON wire bytes before allocating encoded data', () => {
     const raw = { '中文': '\\\"汉字\n'.repeat(500) + '😀\u001b\ufffe' };
     const bytes = utf8Size(JSON.stringify(raw));

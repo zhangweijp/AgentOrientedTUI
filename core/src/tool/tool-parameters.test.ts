@@ -448,26 +448,19 @@ describe('Shared JSON Schema 2020-12 contract vectors', () => {
     'evaluates value schema vector %s',
     (_name, vector) => {
       const result = compileValueSchema(vector.schema);
-      const nominal = compileToolParameters(schema({ item: {
-        'x-aotui-ref-kind': 'Item', 'x-aotui-ref-value': vector.schema,
-      } }));
       if (vector.expect !== 'valid') {
         const code = vector.expect === 'unsupported' ? 'PARAMETER_DECLARATION_UNSUPPORTED' : 'PARAMETER_DECLARATION_INVALID';
         expect(result).toMatchObject({ ok: false, issue: { code } });
-        expect(nominal).toMatchObject({ ok: false, issue: { code } });
         if (vector.issuePath) {
           expect(result).toMatchObject({ issue: { path: vector.issuePath } });
-          expect(nominal).toMatchObject({ issue: { path: '$.properties.item["x-aotui-ref-value"]' + vector.issuePath.slice(1) } });
         }
         return;
       }
       expect(result.ok).toBe(true);
       if (!result.ok) throw Error('Expected valid value vector');
-      const tool = contract(nominal);
       for (const [values, ok] of [[vector.validValues, true], [vector.invalidValues, false]] as const) {
         for (const value of values) {
           expect(result.validate(value) === undefined).toBe(ok);
-          expect(tool.validateResolvedInput({ item: value }).ok).toBe(ok);
         }
       }
     },

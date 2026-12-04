@@ -42,7 +42,7 @@ it('isolates real Worker samples and keeps original Ref and Context through a sa
                 const text = prefix + target;
                 const enabled = target === 'A';
                 return author.publish(() => [panel.frame({ body: 'Panel' }), ...(pageOpen ? [detail.frame(({ ref }) => {
-                    ref('value', text, { scope: enabled ? 'public' : 'private', schema: { type: 'string' } });
+                    ref('value', text, { schema: { type: 'string' } });
                     return { body: text, context: { target: text, enabled } };
                 })] : [])]);
             }
@@ -93,7 +93,7 @@ it('isolates real Worker samples and keeps original Ref and Context through a sa
                 body: 'one-B', viewInstanceId: original.viewInstanceId, canClose: false,
             });
             expect(updated.tools.map(tool => tool.name)).not.toContain('read');
-            expect(updated.refs).toMatchObject([{ refId: 'value', viewId: 'detail', scope: 'private' }]);
+            expect(updated.refs).toMatchObject([{ refId: 'value', viewId: 'detail' }]);
         }
 
         expect(await invoke(turn, snapshot, 'read', 'before-close')).toMatchObject({
@@ -105,7 +105,7 @@ it('isolates real Worker samples and keeps original Ref and Context through a sa
             status: 'completed', admitted: true, result: { success: true, data: { closed: 'one-A' } },
         });
         expect(await first.preview()).toMatchObject({ status: 'previewed', views: [{ id: 'panel' }] });
-        expect(await invoke(turn, snapshot, 'receive', 'copy-after-source-closed', { text: address }, undefined, [{ param: 'text' }])).toMatchObject({
+        expect(await invoke(turn, snapshot, 'receive', 'copy-after-source-closed', { text: address }, undefined, ['text'])).toMatchObject({
             status: 'completed', admitted: true, result: { success: true, data: { text: 'one-A' } },
         });
         expect(await invoke(turn, snapshot, 'reopen', 'reopen-A')).toMatchObject({

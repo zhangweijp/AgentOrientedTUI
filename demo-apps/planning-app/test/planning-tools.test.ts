@@ -64,7 +64,7 @@ describe('planning app type-level tool handlers', () => {
 
         expect(await list.close_plan.execute({})).toMatchObject({ success: false, error: { code: 'PLAN_NOT_ACTIVE' } });
         expect(closePlan).toHaveBeenCalledWith('plan-a');
-        expect(await detail.add_phase.execute({ plan: activePlan, title: 'Next' })).toMatchObject({ success: false });
+        expect(await detail.add_phase.execute({ plan_id: activePlan.id, title: 'Next' })).toMatchObject({ success: false });
         expect(getActivePlan).toHaveBeenCalledWith('plan-a');
         expect(addPhase).not.toHaveBeenCalled();
     });
@@ -87,10 +87,10 @@ describe('planning app type-level tool handlers', () => {
             completeTask,
         });
 
-        const stalePlan = await tools.add_phase.execute({ plan: previousPlan, title: 'Wrong plan' });
-        const stalePhase = await tools.delete_phase.execute({ phase: previousPlan.phases[0]! });
-        const staleCompletion = await tools.complete_phase.execute({ phase: previousPlan.phases[0]! });
-        const staleTask = await tools.complete_task.execute({ task: previousPlan.phases[0]!.tasks[0]! });
+        const stalePlan = await tools.add_phase.execute({ plan_id: previousPlan.id, title: 'Wrong plan' });
+        const stalePhase = await tools.delete_phase.execute({ phase_id: previousPlan.phases[0]!.id });
+        const staleCompletion = await tools.complete_phase.execute({ phase_id: previousPlan.phases[0]!.id });
+        const staleTask = await tools.complete_task.execute({ task_id: previousPlan.phases[0]!.tasks[0]!.id });
 
         expect(addPhase).not.toHaveBeenCalled();
         expect(deletePhase).not.toHaveBeenCalled();
@@ -102,7 +102,7 @@ describe('planning app type-level tool handlers', () => {
         expect(staleTask).toMatchObject({ success: false, error: { code: 'TASK_NOT_FOUND' } });
     });
 
-    it('accepts a resolved current Phase and rejects objects belonging to another Plan', async () => {
+    it('accepts a current phase ID and rejects IDs belonging to another plan', async () => {
         const activePlan = plan('plan-b', 'phase-b', 'task-b');
         const otherPlan = plan('plan-a', 'phase-a', 'task-a');
         const addTask = vi.fn(async () => ({}));
@@ -118,9 +118,9 @@ describe('planning app type-level tool handlers', () => {
             completeTask: vi.fn(async () => null),
         });
 
-        const wrongPhase = await tools.add_task.execute({ phase: otherPlan.phases[0]!, title: 'wrong' });
-        const acceptedTask = await tools.add_task.execute({ phase: activePlan.phases[0]!, title: 'right' });
-        const wrongTask = await tools.delete_task.execute({ task: otherPlan.phases[0]!.tasks[0]! });
+        const wrongPhase = await tools.add_task.execute({ phase_id: otherPlan.phases[0]!.id, title: 'wrong' });
+        const acceptedTask = await tools.add_task.execute({ phase_id: activePlan.phases[0]!.id, title: 'right' });
+        const wrongTask = await tools.delete_task.execute({ task_id: otherPlan.phases[0]!.tasks[0]!.id });
 
         expect(addTask).toHaveBeenCalledTimes(1);
         expect(addTask).toHaveBeenCalledWith('phase-b', 'right', undefined);
@@ -130,7 +130,7 @@ describe('planning app type-level tool handlers', () => {
         expect(wrongTask).toMatchObject({ success: false, error: { code: 'TASK_NOT_FOUND' } });
     });
 
-    it('rejects a resolved deleted or hidden Plan without invoking the delete callback', async () => {
+    it('rejects a deleted or hidden plan ID without invoking the delete callback', async () => {
         const deletePlan = vi.fn(async () => ({ deleted: true, selectionCleared: true }));
         const currentPlan = plan('current', 'phase', 'task');
         const hiddenCompletedPlan = plan('completed-plan', 'completed-phase', 'completed-task');
@@ -145,9 +145,9 @@ describe('planning app type-level tool handlers', () => {
             closePlan: vi.fn(),
         });
 
-        const stale = await tools.delete_plan.execute({ plan: plan('deleted-plan', 'gone-phase', 'gone-task') });
-        const hidden = await tools.delete_plan.execute({ plan: hiddenCompletedPlan });
-        const current = await tools.delete_plan.execute({ plan: currentPlan });
+        const stale = await tools.delete_plan.execute({ plan_id: 'deleted-plan' });
+        const hidden = await tools.delete_plan.execute({ plan_id: hiddenCompletedPlan.id });
+        const current = await tools.delete_plan.execute({ plan_id: currentPlan.id });
 
         expect(deletePlan).toHaveBeenCalledTimes(1);
         expect(deletePlan).toHaveBeenCalledWith('current');
@@ -156,7 +156,7 @@ describe('planning app type-level tool handlers', () => {
         expect(current).toMatchObject({ success: true });
     });
 
-    it('rejects a resolved child object after the active Plan has been closed', async () => {
+    it('rejects a child ID after the active Plan has been closed', async () => {
         const previousPlan = plan('previous', 'phase', 'task');
         const addTask = vi.fn(async () => ({}));
         const tools = await pageTools('detail', {
@@ -170,7 +170,7 @@ describe('planning app type-level tool handlers', () => {
             deleteTask: vi.fn(async () => ({})),
             completeTask: vi.fn(async () => null),
         });
-        const result = await tools.add_task.execute({ phase: previousPlan.phases[0]!, title: 'Must not be added' });
+        const result = await tools.add_task.execute({ phase_id: previousPlan.phases[0]!.id, title: 'Must not be added' });
         expect(addTask).not.toHaveBeenCalled();
         expect(result).toMatchObject({ success: false, error: { code: 'PLAN_NOT_ACTIVE' } });
     });
@@ -183,10 +183,10 @@ describe('planning app type-level tool handlers', () => {
             completePhase: async () => ({ title: 'Phase phase', phaseChanged: false, tasksCompleted: 1, projectionWarning }),
             completeTask: async () => ({ projectionWarning }),
         });
-        expect(await tools.complete_phase.execute({ phase: activePlan.phases[0]! })).toEqual({ success: true, data: {
+        expect(await tools.complete_phase.execute({ phase_id: activePlan.phases[0]!.id })).toEqual({ success: true, data: {
             message: 'Phase "Phase phase" was already complete. Completed 1 remaining task.', tasksCompleted: 1, projectionWarning,
         } });
-        expect(await tools.complete_task.execute({ task: activePlan.phases[0]!.tasks[0]! })).toEqual({ success: true, data: {
+        expect(await tools.complete_task.execute({ task_id: activePlan.phases[0]!.tasks[0]!.id })).toEqual({ success: true, data: {
             message: 'Task "Task task" completed.', projectionWarning,
         } });
     });
@@ -242,7 +242,7 @@ describe('planning app type-level tool handlers', () => {
             message: expect.stringContaining('Do not re-create'),
         } });
 
-        const deleteReceipt = await tools.delete_plan.execute({ plan: target });
+        const deleteReceipt = await tools.delete_plan.execute({ plan_id: target.id });
         expect(deleteReceipt).toMatchObject({
             success: true,
             data: {
@@ -253,7 +253,7 @@ describe('planning app type-level tool handlers', () => {
         });
         expect((deleteReceipt as { data: { selectionWarning: string } }).data.selectionWarning).toContain('deleted from disk');
 
-        const openReceipt = await tools.open_plan.execute({ plan: target });
+        const openReceipt = await tools.open_plan.execute({ plan_id: target.id });
         expect(openReceipt).toMatchObject({ success: false, error: { code: 'PLAN_SELECTION_SAVE_FAILED' } });
 
         const closeReceipt = await tools.close_plan.execute({});
@@ -284,9 +284,9 @@ describe('planning app type-level tool handlers', () => {
         });
 
         expect(await listTools.create_plan.execute({ title: 'Blocked' })).toMatchObject({ success: false, error: { code: 'PLANNING_DB_BUSY' } });
-        expect(await listTools.open_plan.execute({ plan: target })).toMatchObject({ success: false, error: { code: 'PLANNING_DB_BUSY' } });
+        expect(await listTools.open_plan.execute({ plan_id: target.id })).toMatchObject({ success: false, error: { code: 'PLANNING_DB_BUSY' } });
         expect(await listTools.close_plan.execute({})).toMatchObject({ success: false, error: { code: 'PLANNING_DB_BUSY' } });
-        expect(await detailTools.complete_phase.execute({ phase: target.phases[0]! })).toMatchObject({ success: false, error: { code: 'PLANNING_DB_BUSY' } });
-        expect(await detailTools.complete_task.execute({ task: target.phases[0]!.tasks[0]! })).toMatchObject({ success: false, error: { code: 'PLANNING_DB_BUSY' } });
+        expect(await detailTools.complete_phase.execute({ phase_id: target.phases[0]!.id })).toMatchObject({ success: false, error: { code: 'PLANNING_DB_BUSY' } });
+        expect(await detailTools.complete_task.execute({ task_id: target.phases[0]!.tasks[0]!.id })).toMatchObject({ success: false, error: { code: 'PLANNING_DB_BUSY' } });
     });
 });

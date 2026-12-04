@@ -194,7 +194,7 @@ cat file.txt
 
 `JY Chen` 是可读标签。
 
-`contacts[2]` 是页内标记，与外层 View 的 `app_id`、`view_id` 共同确定地址 `wechat.contacts.contacts[2]`。Native 工具参数用 `"$ref.wechat.contacts.contacts[2]"` 选择它，Console 用 `ref("wechat.contacts.contacts[2]")` 选择它。Console 的普通字符串原样传入。Native 顶层参数或直接数组元素若要传递以一个或多个 `$` 紧跟 `ref.` 开头的字面文本，需要再加一个前导 `$`。
+页内标记 `contacts[2]` 与外层 View 的 ID 组成裸地址 `wechat.contacts.contacts[2]`。Native 调用在业务参数内填写地址，再在 `refSlots` 标记该位置。Console 可在同一位置用 `ref("wechat.contacts.contacts[2]")`。
 
 这一步把“看见一个名字”变成了“绑定到一个真实对象”。
 
@@ -208,7 +208,8 @@ Agent 根据本轮 `Tools` 里 `wechat-ContactList-open_chat` 的参数说明，
 {
   "tool": "wechat-ContactList-open_chat",
   "arguments": {
-    "contact": "$ref.wechat.contacts.contacts[2]"
+    "args": { "contact": "wechat.contacts.contacts[2]" },
+    "refSlots": ["contact"]
   }
 }
 ```

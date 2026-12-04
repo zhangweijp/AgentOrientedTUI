@@ -13,7 +13,7 @@ const currentPlan: Plan = {
         id: 'phase-current-4',
         title: 'Current phase',
         status: 'pending',
-        tasks: [{ id: 'task-current-2', title: 'Current task', status: 'pending' }],
+        tasks: [{ id: 'task-current-2', title: 'Current task', description: 'Detail-only task description', status: 'pending' }],
     }],
 };
 
@@ -38,28 +38,35 @@ async function publishView(content: (ref: FrameRef) => string) {
     }
 }
 
-describe('Planning View object selection', () => {
-    it('shows complete Plan Refs and descriptions without internal IDs', async () => {
+describe('Planning View disclosures', () => {
+    it('publishes only plan summaries from the list', async () => {
         const { body: text, refs } = await publishView(ref => planListContent(ref, [currentPlan], currentPlan));
         expect(refs.map(item => item.id)).toEqual(['unfinished_plans', 'active_plan']);
 
         expect(text).toContain('[Current plan](active_plan)');
-        expect(refs[0]).toMatchObject({ scope: 'private', itemType: 'Plan', value: [currentPlan] });
-        expect(refs[1]).toMatchObject({ scope: 'private', refType: 'Plan', value: currentPlan });
+        const { id, title, description } = currentPlan;
+        expect(refs[0]!.value).toEqual([{ id, title, description }]);
+        expect(refs[1]!.value).toEqual({ id, title, description });
+        expect(JSON.stringify(refs)).not.toContain('Detail-only task description');
+        expect(refs[1]!.valueSchema).toMatchObject({ required: ['id', 'title', 'description'], additionalProperties: false });
         expect(text).toContain('[Current plan](unfinished_plans[0])');
         expect(text).toContain(currentPlan.description);
         expect(text).not.toContain(currentPlan.id);
     });
 
-    it('shows complete Plan, Phase and Task Refs without requiring business IDs', async () => {
+    it('publishes flat summaries with business IDs and task descriptions on the detail', async () => {
         const { body: text, refs } = await publishView(ref => planDetailContent(ref, currentPlan));
         const phase = currentPlan.phases[0]!;
 
         expect(text).toContain('[Current plan](plan_detail_current)');
         expect(text).toContain('[Current phase](current_phase)');
-        expect(refs.find(item => item.id === 'plan_detail_current')).toMatchObject({ scope: 'private', refType: 'Plan', value: currentPlan });
-        expect(refs.find(item => item.id === 'current_phase')).toMatchObject({ scope: 'private', refType: 'Phase', value: phase });
-        expect(refs.find(item => item.id === 'pending_tasks')).toMatchObject({ scope: 'private', itemType: 'Task', value: phase.tasks });
+        expect(refs.find(item => item.id === 'plan_detail_current')!.value).toEqual({
+            id: currentPlan.id, title: currentPlan.title, description: currentPlan.description,
+        });
+        expect(refs.find(item => item.id === 'current_phase')!.value).toEqual({
+            id: phase.id, title: phase.title, description: '', status: phase.status,
+        });
+        expect(refs.find(item => item.id === 'pending_tasks')!.value).toEqual(phase.tasks);
         expect(text).toContain('[Current task](pending_tasks[0])');
         expect(text).not.toContain(currentPlan.id);
         expect(text).not.toContain(phase.id);

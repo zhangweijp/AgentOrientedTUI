@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import examples from './app-protocol-v7-vectors.json' with { type: 'json' };
+import examples from './app-protocol-v8-vectors.json' with { type: 'json' };
 
 export default {
     app_name: 'protocol_baseline',

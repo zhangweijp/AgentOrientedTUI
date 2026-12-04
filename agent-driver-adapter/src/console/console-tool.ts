@@ -4,14 +4,14 @@ import type { PresentedRef } from '@aotui/runtime/adapters';
 import type { PendingAppReceipt } from '../semantic-aotui-driven-source.js';
 import { consoleDeclarations, RUN_CODE, type ConsoleToolDeclaration } from './declarations.js';
 import type { ScopedConsoleExecutor } from './node-process.js';
-import { copyWireJson, type RefSlot } from '@aotui/core';
+import { copyWireJson } from '@aotui/core';
 import { parseRefAddress } from '@aotui/core/host';
 import { record } from './program-wire.js';
 import { consoleInputCapacity, prepareConsoleInputs } from './inputs.js';
 
 export { RUN_CODE };
 export interface ConsoleRoutedCall { result: ToolResult; receipt?: Receipt; pending?: PendingAppReceipt; admitted?: boolean }
-type Dispatch = (name: string, args: Record<string, unknown>, slot: number, signal: AbortSignal, refSlots?: readonly RefSlot[]) => Promise<ConsoleRoutedCall>;
+type Dispatch = (name: string, args: Record<string, unknown>, slot: number, signal: AbortSignal, refSlots?: readonly string[]) => Promise<ConsoleRoutedCall>;
 
 const reject = (id: string, code: string, message: string): ToolResult =>
     ({ toolName: RUN_CODE, toolCallId: id, outcomeStatus: 'rejected', error: { code, message } });
@@ -24,7 +24,7 @@ export function consoleInputSchema() {
             code: { type: 'string' as const, minLength: 1,
                 description: 'JavaScript for the current scoped session. Top-level await is available.' },
             imports: { type: 'array' as const, items: { type: 'string' as const }, maxItems: maxImports,
-                description: 'Bare public Ref addresses to load into refs for this run. Defaults to an empty list.' },
+                description: 'Bare addresses of selected Refs to load into refs for this run. Defaults to an empty list.' },
             reset: { type: 'boolean' as const, description: 'Use false to keep the current scope or true to start an empty scope.' },
         },
     };
@@ -36,7 +36,7 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
     issues: readonly Readonly<{ tool: string; path: string }>[];
     tool: Tool;
     bindingsMessage: string;
-    execute(args: unknown, id: string, turn: Pick<Turn, 'readPublicRefs'>, signal: AbortSignal, dispatch: Dispatch,
+    execute(args: unknown, id: string, turn: Pick<Turn, 'readRefs'>, signal: AbortSignal, dispatch: Dispatch,
         remember: (locator: PendingAppReceipt, result: ToolResult) => void): Promise<ToolResult>;
 } {
     const sdk = consoleDeclarations(tools, refs);
@@ -48,7 +48,7 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
         'Read the Console bindings in this request for its refs and tools.',
         'Get tools again each run; saved tool handles expire. Set reset: true to start empty. A lost scope requires recreating local values.',
         'Use inspect(value) or console.log(value) for bounded output. Use only the declared App tools through tools[name](input). Business tools take { args } for single-view tools or { view_id, args } for multi-view tools.',
-        'Use imports to read selected public values with refs. By default no values are loaded. Pass ref("app.view.refId") only inside args on a business parameter or a direct array element. Ref markers expire at the end of the run. Plain strings keep every dollar sign.',
+        'Use imports to read selected values with refs. By default no values are loaded. You can read and compute with full imported JSON, or place ref("app.view.refId") at a position inside args. Ref markers expire at the end of the run.',
         'Only the tools already published in this request are callable. Check child receipts before retrying.',
         'A tool failure rejects with ToolCallError. Catch it to read toolName, code and message and continue.',
     ].join('\n');
@@ -59,7 +59,7 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
     ].join('\n');
     const calls = new Map<string, { readonly fingerprint: string; readonly result: Promise<ToolResult> }>();
 
-    async function run(code: string, imports: readonly string[], reset: boolean, callId: string, turn: Pick<Turn, 'readPublicRefs'>,
+    async function run(code: string, imports: readonly string[], reset: boolean, callId: string, turn: Pick<Turn, 'readRefs'>,
         signal: AbortSignal, dispatch: Dispatch, remember: (locator: PendingAppReceipt, result: ToolResult) => void): Promise<ToolResult> {
         const inputs = prepareConsoleInputs(turn, imports);
         if (inputs.status === 'rejected') return reject(callId, inputs.issue.code, inputs.issue.message);
@@ -68,7 +68,7 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
         const result = await executor({
             code, ...(reset ? { reset: true } : {}), names: sdk.names, ...(systemNames.length ? { systemNames } : {}), inputs, signal,
             recheck() {
-                const current = turn.readPublicRefs(imports);
+                const current = turn.readRefs(imports);
                 if (current.status === 'rejected' && current.issue.code === 'REF_READ_CAPACITY')
                     return consoleInputCapacity;
                 if (current.status === 'rejected') return current.issue;
@@ -97,7 +97,7 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
 
     return {
         bindingsMessage, names: bindings, issues: sdk.issues, tool: { description, inputSchema: jsonSchema(schema) },
-        execute(args: unknown, id: string, turn: Pick<Turn, 'readPublicRefs'>, signal: AbortSignal, dispatch: Dispatch,
+        execute(args: unknown, id: string, turn: Pick<Turn, 'readRefs'>, signal: AbortSignal, dispatch: Dispatch,
             remember: (locator: PendingAppReceipt, result: ToolResult) => void): Promise<ToolResult> {
             let input: Record<string, unknown>;
             try {

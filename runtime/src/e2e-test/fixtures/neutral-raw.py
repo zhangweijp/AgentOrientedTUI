@@ -9,7 +9,7 @@ from time import monotonic, sleep
 
 
 mode = sys.argv[1]
-vectors = json.loads((Path(__file__).resolve().parents[3] / "examples" / "app-protocol-v7-vectors.json").read_text())
+vectors = json.loads((Path(__file__).resolve().parents[3] / "examples" / "app-protocol-v8-vectors.json").read_text())
 identity = {}
 original = None
 
@@ -44,7 +44,7 @@ if mode == "c1-round-trip":
     schema["properties"] = {"value": {}}
     schema["required"] = ["value"]
 if mode in ("private-malformed", "private-capacity", "tool-pressure"):
-    frame["refs"] = [{"viewId": "work", "id": "text", "scope": "public", "valueSchema": {"type": "string"}, "value": "pre-fault-ref"}]
+    frame["refs"] = [{"viewId": "work", "id": "text", "valueSchema": {"type": "string"}, "value": "pre-fault-ref"}]
 if mode == "private-capacity":
     declarations[0]["staticText"] = "x" * (10 * 1024 * 1024)
 if mode == "tool-pressure":
@@ -93,7 +93,7 @@ for line in sys.stdin:
         if mode == "static-body":
             frame["views"][0]["body"] = declarations[0]["staticText"]
         elif mode == "static-ref":
-            frame["refs"] = [{"viewId": "guide", "id": "text", "scope": "public", "valueSchema": {"type": "string"}, "value": ""}]
+            frame["refs"] = [{"viewId": "guide", "id": "text", "valueSchema": {"type": "string"}, "value": ""}]
         elif mode == "wrong-static-id":
             frame["views"][0]["id"] = "wrong"
         elif mode == "wrong-type":

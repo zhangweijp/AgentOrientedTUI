@@ -3,7 +3,7 @@
  * See LICENSE.deepseek-harness. This transport carries only bounded JSON. */
 import type { Readable, Writable } from 'node:stream';
 
-export const VERSION = 7;
+export const VERSION = 8;
 const FRAME_BYTES = 192 * 1024;
 export const OUTPUT_BYTES = 8 * 1024;
 export const MAX_CALLS = 24;

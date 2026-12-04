@@ -101,7 +101,7 @@ it('loads real IDE pages, targets one FileDetail and writes only the selected fi
         expect(views(exactEdit.request).join('\n')).toContain(oldLiteral);
         expect(await readFile(b, 'utf8')).toBe('IDE Bravo\n' + newLiteral);
         const write = await app.invoke('FileDetail-write_file', 'write B only', { view_id: chosen.id, args: { content: 'IDE B updated' } });
-        expect(write.tool.schema.required).toEqual(['view_id', 'args']);
+        expect(write.tool.schema.required).toEqual(['view_id', 'args', 'refSlots']);
         expect(write.tool.schema.properties.args.required).toEqual(['content']);
         expect(views(write.request).join('\n')).toContain('IDE Alpha');
         expect(views(write.request).join('\n')).toContain('IDE Bravo');
@@ -125,7 +125,7 @@ it('creates a real persisted Planning record and presents its detail on the next
         expect(marker).toBeTruthy();
         expect(list).not.toContain('Available references');
         const viewId = /view_id="([^"]+)"/.exec(list)![1];
-        await app.invoke('PlanList-open_plan', 'open Planning from the local marker', { args: { plan: `$ref.${app.appId}.${viewId}.${marker![1]}` } });
+        await app.invoke('PlanList-open_plan', 'open Planning from the local marker', { args: { plan_id: `${app.appId}.${viewId}.${marker![1]}.id` }, refSlots: ['plan_id'] });
         expect((await readFile(join(app.folder, 'planning.sqlite'))).subarray(0, 15).toString()).toBe('SQLite format 3');
     } finally { await app.close(); }
 }, 20_000);

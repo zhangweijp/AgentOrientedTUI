@@ -1,9 +1,10 @@
 import { canonicalJson, copyJson, isSnapshotDataError, JsonCopyLimitError, measureJson, measureWireJson } from '../snapshot/json.js';
 import { originalViewContext } from '../snapshot/store.js';
 import { plainConfigObject } from '../snapshot/projection-limits.js';
-import { EXECUTION_ALLOCATION_LIMITS, INVOCATION_INPUT_LIMITS, REF_SOURCE_ESTIMATE_BYTES } from '../snapshot/snapshot-support.js';
+import { EXECUTION_ALLOCATION_LIMITS, INVOCATION_INPUT_LIMITS } from '../snapshot/snapshot-support.js';
 import type { AppIdentityReader, JsonObject, JsonValue, SnapshotHold, SnapshotStore } from '../snapshot/types.js';
 import { isAppId } from '../snapshot/types.js';
+import type { RefPath } from '../tool/ref-path.js';
 import { getCapturedToolParameters } from '../tool/tool-parameters.js';
 import { normalizeRefSlots, prepareViewTypeParameters, type SnapshotValueRefSource } from '../tool/snapshot-value-arguments.js';
 import { collectCleanup, createSnapshotOperations, noCleanupIssues, previewCommittedApp,
@@ -13,8 +14,11 @@ import { exactFields, jsonObject, mapExecutionFact, unknownOutcome, type Executi
 import type {
     AppInteractionPolicy, AppInteractionSource, CancellationSignal, ExecutionBinding, ExecutionResolver, InstanceInteraction,
     Invocation, InvocationContext, InvokeResult, Issue, Receipt, ReceiptAccess, ReceiptLocator,
-    ReceiptMetadata, RefSlot, WaitOptions,
+    ReceiptMetadata, WaitOptions,
 } from './app-interaction-types.js';
+
+type CapturedInvocation = Extract<Invocation, { kind: 'closeView' }> |
+    (Omit<Extract<Invocation, { kind: 'tool' }>, 'refSlots'> & Readonly<{ refSlots?: readonly RefPath[] }>);
 
 const requestLimits = INVOCATION_INPUT_LIMITS;
 const maxWorkBytes = 96 * 1024 * 1024;
@@ -44,10 +48,6 @@ class InteractionFailure {
     constructor(readonly issue: Issue) {}
 }
 function fail(value: Issue): never { throw new InteractionFailure(value); }
-/** Parameter preparation paths are relative to the business object, not the invocation. */
-function argumentIssue(value: Issue): Issue {
-    return value.path === undefined ? value : Object.freeze({ ...value, path: ('$.args' + value.path.slice(1)).slice(0, 512) });
-}
 function problem(error: unknown): Issue { return error instanceof InteractionFailure ? error.issue : internal; }
 function rejected(reason: Issue, invocationId?: string): InvokeResult {
     return Object.freeze({ status: 'rejected', admitted: false, issue: reason, ...(invocationId === undefined ? {} : { invocationId }) });
@@ -79,22 +79,14 @@ function capturedRequest(raw: unknown, admittedBytes: number): Invocation {
         if (data.kind === 'tool' && exactFields(data, [...fields, 'toolId', 'viewId', 'args',
             ...(Object.hasOwn(data, 'refSlots') ? ['refSlots'] : [])]) &&
             nonEmpty(data.toolId) && nonEmpty(data.viewId) && jsonObject(data.args)) {
-            let refSlots: readonly RefSlot[] = [];
             const slots = data.refSlots;
-            if (slots !== undefined) {
-                if (!Array.isArray(slots)) return invalidRequest('$.refSlots', 'Supply an array of Ref slots.');
-                for (const [index, slot] of slots.entries()) {
-                    if (!jsonObject(slot) || typeof slot.param !== 'string' ||
-                        !exactFields(slot, Object.hasOwn(slot, 'index') ? ['param', 'index'] : ['param']) ||
-                        (slot.index !== undefined && typeof slot.index !== 'number'))
-                        invalidRequest('$.refSlots[' + index + ']', 'Supply a Ref slot with a parameter name and optional numeric index.');
-                }
-                const normalized = normalizeRefSlots(slots as readonly RefSlot[]);
-                if (normalized.status === 'rejected') fail(argumentIssue(normalized.issue));
-                refSlots = normalized.slots;
+            if (slots !== undefined && !Array.isArray(slots)) return invalidRequest('$.refSlots', 'Supply an array of Ref slots.');
+            for (const [index, slot] of (slots ?? []).entries()) {
+                if (typeof slot !== 'string')
+                    return invalidRequest('$.refSlots[' + index + ']', 'Supply a string path relative to args.');
             }
             return Object.freeze({ ...common, kind: 'tool', toolId: data.toolId, viewId: data.viewId, args: data.args,
-                ...(refSlots.length ? { refSlots } : {}) });
+                ...(slots?.length ? { refSlots: slots as readonly string[] } : {}) });
         }
         if (data.kind === 'closeView' && exactFields(data, [...fields, 'viewId']) && nonEmpty(data.viewId))
             return Object.freeze({ ...common, kind: 'closeView', viewId: data.viewId });
@@ -383,7 +375,7 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
         }
     }
 
-    async function requestFingerprint(request: Invocation, wait: Wait): Promise<string | typeof interrupted> {
+    async function requestFingerprint(request: CapturedInvocation, wait: Wait): Promise<string | typeof interrupted> {
         // Account for the canonical string, UTF-8 buffer and native digest input before encoding.
         let size: number;
         try {
@@ -494,7 +486,9 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
     }
 
     async function invoke(raw: unknown, options: WaitOptions | undefined, turn: BoundTurn, app: SelectedApp): Promise<InvokeResult> {
-        let invocationId: string | undefined, release: (() => void) | undefined, releaseRequest: (() => void) | undefined;
+        let invocationId: string | undefined;
+        let release: (() => void) | undefined, releaseRequest: (() => void) | undefined;
+        let slotCharge = 0;
         try {
             let inputCharge: number;
             try {
@@ -504,8 +498,21 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
                 return fail(issue('INVOCATION_INVALID', 'Supply a complete JSON invocation.'));
             }
             releaseRequest = reserveWork(inputCharge);
-            const request = capturedRequest(raw, inputCharge);
-            invocationId = request.invocationId;
+            const captured = capturedRequest(raw, inputCharge);
+            invocationId = captured.invocationId;
+            let request: CapturedInvocation;
+            if (captured.kind === 'tool') {
+                const { refSlots, ...tool } = captured;
+                const normalized = refSlots && normalizeRefSlots(refSlots, maxWorkBytes - workBytes);
+                if (normalized?.status === 'rejected') fail(normalized.issue);
+                if (normalized) {
+                    // Normalization shares the request's work slot and quotes the
+                    // remaining allocation before reserving its captured paths.
+                    slotCharge = normalized.charge;
+                    workBytes += slotCharge;
+                }
+                request = normalized ? { ...tool, refSlots: normalized.slots } : tool;
+            } else request = captured;
             if (request.appId !== appId) fail(inactiveTurn);
             const wait = captureWait(options);
             // Preserve the fast refusal of a new request against an occupied or
@@ -543,14 +550,14 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
             const { source } = selection;
             const viewContext = originalViewContext(app.snapshot, source.receiver.viewId);
             let dispatchCharge = 0;
-            function checkOperation(input?: JsonObject) {
+            function checkOperation(input?: JsonObject, sourceCharge = 0) {
                 try {
                     // Each repeated Ref position is visited before materializing a full argument tree or validating the business Schema.
                     dispatchCharge = measureJson({ ...source.receiver, appId, instanceId,
                         viewType: source.kind === 'tool' ? source.tool.viewType : source.viewType,
                         operation: source.kind, ...(source.kind === 'tool' ? { tool: source.tool.name, input } : {}),
                         ...(viewContext === undefined ? {} : { context: viewContext }) }, EXECUTION_ALLOCATION_LIMITS);
-                    if (dispatchCharge > maxWorkBytes - workBytes) fail(capacity);
+                    if (dispatchCharge + sourceCharge > maxWorkBytes - workBytes) fail(capacity);
                     checkDispatch?.(source, input, viewContext);
                 } catch (error) {
                     if (error instanceof InteractionFailure) throw error;
@@ -559,19 +566,21 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
             }
             let effectiveArgs: JsonObject = EMPTY_ARGS;
             let refSources = EMPTY_REFS;
+            let sourceCharge = 0;
             const rawArgs = request.kind === 'tool' ? request.args : EMPTY_ARGS;
             if (request.kind === 'tool' && source.kind === 'tool') {
                 const contract = getCapturedToolParameters(source.tool.inputSchema);
                 if (!contract) return rejected(issue('TOOL_SCHEMA_UNAVAILABLE', 'The original Tool schema is unavailable.'), invocationId);
                 const receiver = { appId, instanceId, ...source.receiver };
                 const prepared = prepareViewTypeParameters(turn.apps, receiver, contract, rawArgs, request.refSlots, checkOperation);
-                if (prepared.status === 'rejected') fail(argumentIssue(prepared.issue));
+                if (prepared.status === 'rejected') fail(prepared.issue);
                 effectiveArgs = prepared.effectiveArgs;
                 refSources = prepared.refSources;
+                sourceCharge = prepared.sourceCharge;
             } else checkOperation();
             const context = { invocationId: request.invocationId, source, rawArgs, effectiveArgs, refSources };
             const decision = await permission('authorize', wait, signal => policy.authorize(Object.freeze({ ...context, signal })),
-                inputCharge + dispatchCharge + refSources.length * REF_SOURCE_ESTIMATE_BYTES);
+                inputCharge + dispatchCharge + sourceCharge);
             const concurrent = earlier();
             if (concurrent) return awaitReceipt(concurrent, wait, false);
             checkAdmission(turn, app, wait);
@@ -617,7 +626,7 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
                 }
                 if (entryCharge > maxRecordBytes - recordBytes) fail(capacity);
             }
-            const releaseDispatch = reserveWork(inputCharge + dispatchCharge + refSources.length * REF_SOURCE_ESTIMATE_BYTES);
+            const releaseDispatch = reserveWork(inputCharge + dispatchCharge + sourceCharge);
             const controller = new AbortController();
             const entry: Entry = { metadata, locator, turn: turn.identity, fingerprint, expiresAt: 0, bytes: 0, waiters: new Set(),
                 recordBytes: entryCharge };
@@ -632,8 +641,12 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
             const response = awaitReceipt(entry, wait, true);
             void execute(task, executeOriginal, Object.freeze({ ...context, signal: controller.signal }), viewContext);
             return response;
-        } catch (error) { return rejected(problem(error), invocationId); }
-        finally { if (release) releaseOwned(release); releaseRequest?.(); }
+        } catch (error) { return rejected(error instanceof JsonCopyLimitError ? capacity : problem(error), invocationId); }
+        finally {
+            if (release) releaseOwned(release);
+            workBytes -= slotCharge;
+            releaseRequest?.();
+        }
     }
 
     async function observe(signal: CancellationSignal): Promise<SampleResult> {

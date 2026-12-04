@@ -38,7 +38,7 @@ beforeAll(async () => {
     await writeFile(modulePath, `
 import { appendFileSync } from 'node:fs';
 import { isMainThread } from 'node:worker_threads';
-import { createApp, defineViewType, refParam } from ${JSON.stringify(sdk)};
+import { createApp, defineViewType } from ${JSON.stringify(sdk)};
 if (isMainThread) throw Error('App code was loaded by registration');
 export default createApp({ app_name: 'interaction_example', initialize(app) {
     const text = { type: 'string' };
@@ -54,14 +54,14 @@ export default createApp({ app_name: 'interaction_example', initialize(app) {
                 const frame = render();
                 return { success: frame.ok };
             } },
-        choose: { description: 'Choose a typed file', inputSchema: { type: 'object', properties: { selected: refParam('File', payload) }, required: ['selected'] },
+        choose: { description: 'Choose a typed file', inputSchema: { type: 'object', properties: { selected: payload }, required: ['selected'] },
             execute({ input, context }) { return { success: true, data: { original: context.name, selected: input.selected.name } }; } },
     }, onClose: { execute() { return { success: true }; } } });
     app.defineViewTypes([Guide, Detail]);
     let value = 'original';
     function render() {
         return app.publish(() => [Guide.frame(), Detail.frame(({ ref }) => {
-            ref('file', { name: value }, { refType: 'File', schema: payload, scope: 'public' });
+            ref('file', { name: value }, { schema: payload });
             return { body: value, context: { name: value } };
         })]);
     }
@@ -132,7 +132,7 @@ it.each([undefined, true, false])('preserves the fixed Host execution gate %s ov
             expect(context.messages.some(message => String(message.content).includes('view_id="detail"'))).toBe(true);
             expect(Boolean(context.tools[select])).toBe(toolsEnabled !== false);
             if (toolsEnabled !== false) {
-                expect(await context.executeTool?.(select, { args: { selected: '$ref.' + address(app) } }, 'typed'))
+                expect(await context.executeTool?.(select, { args: { selected: address(app) }, refSlots: ['selected'] }, 'typed'))
                     .toMatchObject({ outcomeStatus: 'succeeded', result: { original: 'original', selected: 'original' } });
                 expect(await context.executeTool?.(write, { args: { text: 'declined' } }, 'declined'))
                     .toMatchObject({ outcomeStatus: 'failed', error: { code: 'E_HANDLER_ERROR', message: 'Business declined' } });

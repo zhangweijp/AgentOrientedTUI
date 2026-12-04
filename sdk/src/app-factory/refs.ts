@@ -1,4 +1,4 @@
-import { canonicalJson, compileValueSchema, isRefId, isSnapshotDataError, SnapshotDataError, type RefScope } from '@aotui/core';
+import { canonicalJson, compileValueSchema, isRefId, isSnapshotDataError, SnapshotDataError } from '@aotui/core';
 import type { AppFrameRef } from '@aotui/core/producer';
 import type { FrameCopier } from './frames.js';
 import { exportSchema, schemaDeclarationError } from '../tools/schema-export.js';
@@ -7,9 +7,6 @@ import type { DeepReadonly } from '../tools/view-type-tool.js';
 import { dataFields, invalid } from './data-fields.js';
 
 interface RefOptions<Schema extends AuthorSchema> {
-    readonly scope: RefScope;
-    readonly refType?: string;
-    readonly itemType?: string;
     readonly schema: Schema;
 }
 
@@ -27,13 +24,7 @@ export interface FrameRef {
 
 export type FrameCallback<Output> = (scope: { readonly ref: FrameRef }) => Output;
 
-const reservedMarkerSyntax = /[\s\p{Cc}():\\<>]|&(?:#\d+|#[xX][\da-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/u;
-const optionFields = ['schema', 'scope', 'refType', 'itemType'];
-
-function validateNominalType(type: unknown, path: string): asserts type is string | undefined {
-    if (type !== undefined && (typeof type !== 'string' || !type || reservedMarkerSyntax.test(type)))
-        invalid(path, 'Ref type must be non-empty and contain no whitespace, control character or reserved Markdown marker syntax.');
-}
+const optionFields = ['schema'];
 
 function publicationSchema(frame: { previousSchema?: string }, id: string, schema: unknown): JsonSchemaObject {
     if (schema === undefined) invalid('Ref ' + id + '.schema', 'Declare a schema for every published Ref.');
@@ -94,22 +85,11 @@ export function collectFrameRefs(build: FrameCallback<unknown>, copy: FrameCopie
         // Reserve the ID before a Standard Schema exporter can reenter ref().
         frame.ids.add(id);
         try {
-            const { schema, scope, refType, itemType } = dataFields(options, optionFields, path + '.options');
-            validateNominalType(refType, path + '.refType');
-            validateNominalType(itemType, path + '.itemType');
-            if (scope !== 'private' && scope !== 'protected' && scope !== 'public')
-                invalid(path + '.scope', 'Declare Ref scope as private, protected or public.');
-            if (itemType !== undefined && !Array.isArray(value))
-                invalid(path + '.itemType', 'An itemType requires an array value.');
+            const { schema } = dataFields(options, optionFields, path + '.options');
             const captured = copy(value, path + '.value');
             const valueSchema = publicationSchema(frame, id, schema);
             const slot = frame.refs.length;
-            frame.refs.push(Object.freeze({
-                id, scope, valueSchema,
-                value: captured,
-                ...(refType === undefined ? {} : { refType }),
-                ...(itemType === undefined ? {} : { itemType }),
-            }));
+            frame.refs.push(Object.freeze({ id, valueSchema, value: captured }));
             return refLink(id, slot);
         } catch (error) {
             frame.ids.delete(id);

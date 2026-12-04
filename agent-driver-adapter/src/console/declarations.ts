@@ -34,7 +34,7 @@ function scalar(value: unknown, path: string): string {
     throw new UnsupportedSchema(path);
 }
 
-function schemaType(schema: unknown, path: string, untyped: string, position: 'root' | 'argument' | 'value' = 'value'): string {
+function schemaType(schema: unknown, path: string, untyped: string, position: 'root' | 'value' = 'value'): string {
     if (schema === undefined) return untyped;
     if (!object(schema)) throw new UnsupportedSchema(path);
     for (const name of Object.keys(schema)) if (!schemaKeys.has(name)) throw new UnsupportedSchema(field(path, name));
@@ -53,10 +53,10 @@ function schemaType(schema: unknown, path: string, untyped: string, position: 'r
             if (schema.items === false) {
                 const prefix = schema.prefixItems ?? [];
                 if (!Array.isArray(prefix) || prefix.length !== schema.minItems) throw new UnsupportedSchema(path + '.prefixItems');
-                base = 'readonly [' + prefix.map((item, index) => (position === 'argument' ? slotType(item, path + '.prefixItems[' + index + ']', false) : schemaType(item, path + '.prefixItems[' + index + ']', untyped))).join(', ') + ']';
+                base = 'readonly [' + prefix.map((item, index) => schemaType(item, path + '.prefixItems[' + index + ']', untyped)).join(', ') + ']';
             } else {
                 if (Object.hasOwn(schema, 'prefixItems')) throw new UnsupportedSchema(path + '.prefixItems');
-                base = 'ReadonlyArray<' + (position === 'argument' ? slotType(schema.items, path + '.items', false) : schemaType(schema.items, path + '.items', untyped)) + '>';
+                base = 'ReadonlyArray<' + schemaType(schema.items, path + '.items', untyped) + '>';
             }
             break;
         }
@@ -66,7 +66,7 @@ function schemaType(schema: unknown, path: string, untyped: string, position: 'r
             const required = new Set(Array.isArray(schema.required) ? schema.required : []);
             const entries = Object.entries(object(schema.properties) ? schema.properties : {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
             const fields = entries.map(([name, prop]) =>
-                'readonly ' + key(name) + (required.has(name) ? ': ' : '?: ') + (position === 'root' ? slotType(prop, field(path + '.properties', name), true) : schemaType(prop, field(path + '.properties', name), untyped)));
+                'readonly ' + key(name) + (required.has(name) ? ': ' : '?: ') + (position === 'root' ? slotType(prop, field(path + '.properties', name)) : schemaType(prop, field(path + '.properties', name), untyped)));
             const extra = 'Readonly<Record<string, ' + (schema.additionalProperties === false ? 'never' : position === 'root' ? 'BusinessArgument' : untyped) + '>>';
             base = fields.length ? '{ ' + fields.join('; ') + ' }' : extra;
             if (fields.length && schema.additionalProperties !== false) base += ' & ' + extra;
@@ -78,12 +78,9 @@ function schemaType(schema: unknown, path: string, untyped: string, position: 'r
     return types.length > 1 ? types.map(type => '(' + type + ')').join(' & ') : types[0] ?? untyped;
 }
 
-function slotType(schema: unknown, path: string, whole: boolean): string {
-    if (object(schema) && typeof schema['x-aotui-ref-kind'] === 'string') return 'RefArgument';
-    const literal = schemaType(schema, path, 'JsonValue', whole ? 'argument' : 'value');
-    if (whole && literal === 'JsonValue') return 'BusinessArgument';
-    if (object(schema) && object(schema.items) && typeof schema.items['x-aotui-ref-kind'] === 'string') return literal;
-    return whole ? 'Argument<' + literal + '>' : literal + ' | RefArgument';
+function slotType(schema: unknown, path: string): string {
+    const literal = schemaType(schema, path, 'JsonValue');
+    return literal === 'JsonValue' ? 'BusinessArgument' : 'Argument<' + literal + '>';
 }
 
 function inputType(tool: ConsoleToolDeclaration): string {
@@ -97,8 +94,7 @@ function inputType(tool: ConsoleToolDeclaration): string {
 type Branch = { children: Map<string, Branch>; schema?: unknown; leaf?: true };
 function refsType(refs: readonly PresentedRef[]): string {
     const root: Branch = { children: new Map() };
-    for (const { source: { appId }, ref: { viewId, refId, valueSchema, scope } } of refs) {
-        if (scope !== 'public') continue;
+    for (const { source: { appId }, ref: { viewId, refId, valueSchema } } of refs) {
         let branch = root;
         for (const segment of [appId, viewId, refId]) {
             const child: Branch = branch.children.get(segment) ?? { children: new Map() };
@@ -124,8 +120,8 @@ const types = [
     'type JsonValue = null | boolean | number | string | readonly JsonValue[] | { readonly [key: string]: JsonValue };',
     'declare const refArgument: unique symbol;',
     'type RefArgument = { readonly [refArgument]: true };',
-    'type Argument<T> = RefArgument | (T extends readonly unknown[] ? { readonly [I in keyof T]: T[I] | RefArgument } : T);',
-    'type BusinessArgument = Argument<JsonValue>;',
+    'type Argument<T> = RefArgument | (T extends object ? { readonly [I in keyof T]: Argument<T[I]> } : T);',
+    'type BusinessArgument = RefArgument | null | boolean | number | string | readonly BusinessArgument[] | { readonly [key: string]: BusinessArgument };',
     'declare function ref(address: string): RefArgument;',
     'type Imported<T> = T extends readonly (infer E)[] ? T | { readonly [i: number]: Imported<E> | undefined } : T extends object ? { readonly [K in keyof T]?: Imported<T[K]> } : T;',
     'declare function inspect(...values: unknown[]): void;',
@@ -142,19 +138,11 @@ export function consoleDeclarations(tools: readonly ConsoleToolDeclaration[], re
     const signatures: string[] = [];
     const issues: { tool: string; path: string }[] = [];
     for (const tool of [...tools].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
-        const { name, businessSchema } = tool;
+        const { name, description } = tool;
         if (name === RUN_CODE) continue;
         try {
             const args = inputType(tool);
-            const labels = Object.entries(businessSchema.properties ?? {}).flatMap(([param, value]) => {
-                if (!object(value)) return [];
-                const item = object(value.items) ? value.items['x-aotui-ref-kind'] : undefined;
-                const nominal = value['x-aotui-ref-kind'] ?? item;
-                return typeof nominal === 'string' ? [JSON.stringify(param) + (item ? ' elements' : '') +
-                    ' require ref(address) from a published ' + JSON.stringify(nominal) + '.'] : [];
-            });
-            if (tool.description) labels.unshift(tool.description);
-            if (labels.length) signatures.push('  /** ' + labels.join(' ').replaceAll('*/', '* /').replaceAll('\n', ' ') + ' */');
+            if (description) signatures.push('  /** ' + description.replaceAll('*/', '* /').replaceAll('\n', ' ') + ' */');
             signatures.push('  ' + key(name) + '(args: ' + args + '): Promise<unknown>;');
             names.push(name);
         } catch (error) {

@@ -133,7 +133,7 @@ async function exercise(label: string, sessionId: string, run: RunTurn) {
     assert.ok(a && b && a.id !== b.id);
     const ref = (viewId: string) => appId + '.' + viewId + '.text';
     const edit = (id: string, viewId: string, text: string) =>
-        modelCall(id, editTool, { view_id: viewId, args: { expected: '$ref.' + ref(viewId), text } });
+        modelCall(id, editTool, { view_id: viewId, args: { expected: ref(viewId), text }, refSlots: ['expected'] });
     function page(request: Request, viewId: string) {
         const found = modelViews(request.body.messages).filter(view => view.appId === appId && view.id === viewId);
         assert.equal(found.length, 1);
@@ -171,7 +171,7 @@ async function exercise(label: string, sessionId: string, run: RunTurn) {
     } } }) => tool.function);
     const edits = tools.filter((tool: { name: string }) => tool.name === editTool);
     assert.equal(edits.length, 1);
-    assert.deepEqual([...edits[0].parameters.required].sort(), ['args', 'view_id']);
+    assert.deepEqual([...edits[0].parameters.required].sort(), ['args', 'refSlots', 'view_id']);
     assert.deepEqual([...edits[0].parameters.properties.args.required].sort(), ['expected', 'text']);
     assert.ok(tools.some((tool: { name: string }) => tool.name === 'system-read_window_budget'));
     assert.equal(output(control, hiddenEdit).code, 'TOOL_UNAVAILABLE');

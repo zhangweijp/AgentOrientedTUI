@@ -22,7 +22,7 @@ class ProtocolError(RuntimeError):
 
 
 class RuntimeClient:
-    def __init__(self, executable, *, protocol="aotui-stdio", major_version=8, required=(), optional=(), default_timeout=None):
+    def __init__(self, executable, *, protocol="aotui-stdio", major_version=9, required=(), optional=(), default_timeout=None):
         required = tuple(required)
         self.process = subprocess.Popen([executable], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         text=True, encoding="utf-8")
@@ -402,10 +402,10 @@ def main():
             assert invoke(client, prepared, "system-inspect_ref", "inspect-b", address=address, mode="value") == {
                 "status": "ready", "value": "Bravo",
             }
-            batch = client.call("readPublicRefs", turnId=prepared[0], addresses=[address])
+            batch = client.call("readRefs", turnId=prepared[0], addresses=[address])
             assert batch["status"] == "ready" and [item["value"] for item in batch["refs"]] == ["Bravo"]
             receipt_id = invocation_id(client.desktop_id, prepared[0], "edit-b")
-            receipt = completed(invoke(client, prepared, edit, "edit-b", view_id=target["id"], args={"expected": "$ref." + address, "text": "Bravo updated"}))
+            receipt = completed(invoke(client, prepared, edit, "edit-b", view_id=target["id"], args={"expected": address, "text": "Bravo updated"}, refSlots=["expected"]))
             shown = prepare_turn(client, app)
             assert client.call("readReceipt", app=app["app"], invocationId=receipt_id) == receipt
             disk = {name: (folder / name).read_text(encoding="utf-8") for name in ("a.txt", "b.txt")}

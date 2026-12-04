@@ -4,10 +4,10 @@ import type { StoredRef } from '../snapshot/types.js';
 import { parseRefAddress } from '../tool/ref-parameters.js';
 import { readRefPath, type RefAddress, type RefPath } from '../tool/ref-path.js';
 import { grantedRefDescriptor, refSelectionKey, type RefArgumentSource } from '../tool/snapshot-value-arguments.js';
-import type { InspectRefMode, InspectRefResult, Issue, PublicRefValue, ReadPublicRefsResult } from './app-interaction-types.js';
+import type { InspectRefMode, InspectRefResult, Issue, RefValue, ReadRefsResult } from './app-interaction-types.js';
 
 const hidden: Issue = Object.freeze({ code: 'REF_NOT_VISIBLE', message: 'Choose a published Ref from a selected page in this turn.' });
-const capacity: Issue = Object.freeze({ code: 'REF_READ_CAPACITY', message: 'Public Ref reads exceed the JSON boundary. Supply fewer or smaller selections.' });
+const capacity: Issue = Object.freeze({ code: 'REF_READ_CAPACITY', message: 'Ref reads exceed the JSON boundary. Supply fewer or smaller selections.' });
 const rejected = (issue: Issue) => Object.freeze({ status: 'rejected' as const, issue: Object.freeze(issue) });
 const root: RefPath = Object.freeze([]);
 
@@ -27,10 +27,7 @@ function selectedRef(source: RefArgumentSource, { viewId, refId }: RefAddress) {
     return grant ? grantedRefDescriptor(source, grant) : undefined;
 }
 
-function publicValue(original: StoredRef, path: RefPath) {
-    if (original.scope !== 'public') return rejected({
-        code: 'REF_VALUE_PRIVATE', message: 'Only a visible public Ref can be read directly. Pass a private or protected address to an authorized page.',
-    });
+function readValue(original: StoredRef, path: RefPath) {
     const value = readRefPath(original.value, path);
     return value.found ? Object.freeze({ status: 'ready' as const, value: value.value }) : rejected(hidden);
 }
@@ -43,7 +40,7 @@ export function inspectTurnRef(sources: Sources, address: string, mode: InspectR
     const source = sources.get(parsed.appId);
     const original = source && selectedRef(source, parsed);
     if (!original) return rejected(hidden);
-    if (mode === 'value') return publicValue(original, parsed.path);
+    if (mode === 'value') return readValue(original, parsed.path);
     return Object.freeze({ status: 'ready' as const, schema: original.valueSchema, path: parsed.path });
 }
 
@@ -72,14 +69,13 @@ function captureAddresses(input: readonly string[]) {
     return requested;
 }
 
-export function readTurnPublicRefs(sources: Sources, addresses?: readonly string[]): ReadPublicRefsResult {
-    const refs: PublicRefValue[] = [];
+export function readTurnRefs(sources: Sources, addresses?: readonly string[]): ReadRefsResult {
+    const refs: RefValue[] = [];
     if (addresses === undefined) {
         for (const source of sources.values()) {
             for (const grant of source.refs.values()) {
                 const original = grantedRefDescriptor(source, grant);
                 if (!original) return rejected(hidden);
-                if (original.scope !== 'public') continue;
                 // Every result row consumes at least one JSON node.
                 if (refs.length >= REF_READ_RESULT_LIMITS.maxNodes) return rejected(capacity);
                 refs.push(Object.freeze({ appId: source.snapshot.appId, viewId: grant.viewId, refId: grant.refId, path: root, value: original.value }));
@@ -94,7 +90,7 @@ export function readTurnPublicRefs(sources: Sources, addresses?: readonly string
             if (!source) return rejected(hidden);
             const original = selectedRef(source, address);
             if (!original) return rejected(hidden);
-            const value = publicValue(original, address.path);
+            const value = readValue(original, address.path);
             if (value.status === 'rejected') return value;
             const key = JSON.stringify([address.appId, address.viewId, address.refId, ...address.path]);
             if (seen.has(key)) continue;

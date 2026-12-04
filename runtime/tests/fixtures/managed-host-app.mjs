@@ -1,4 +1,4 @@
-import { createApp, defineViewType, refParam } from '@aotui/sdk';
+import { createApp, defineViewType } from '@aotui/sdk';
 
 const string = { type: 'string' };
 const FileSchema = { type: 'object', properties: { filePath: string, text: string },
@@ -16,7 +16,7 @@ const fileDetail = edit => defineViewType()({ multiplicity: 'multiple', name: 'D
   },
   ref: {
     description: 'Inspect the displayed File Ref.',
-    inputSchema: { type: 'object', properties: { file: refParam('File', FileSchema) }, required: ['file'] },
+    inputSchema: { type: 'object', properties: { file: FileSchema }, required: ['file'] },
     async execute({ input, context }) {
       if (input.file.filePath !== context.filePath) return { success: false,
         error: { code: 'REF_WRONG_FILE', message: 'Select the displayed file.' } };
@@ -32,7 +32,7 @@ export default createApp({ app_name: 'interaction_example',
     defineViewTypes([Guide, FileDetail]);
     function publish() {
       const result = commit(() => [Guide.frame(), FileDetail.frame(({ ref }) => {
-        const file = ref('file', { filePath, text }, { scope: 'protected', refType: 'File', schema: FileSchema });
+        const file = ref('file', { filePath, text }, { schema: FileSchema });
         return {
           key: filePath, body: ['Open file: ' + filePath, file.link('Current file value'), text, 'Completed actions: ' + count].join('\n\n'),
           context: { filePath },

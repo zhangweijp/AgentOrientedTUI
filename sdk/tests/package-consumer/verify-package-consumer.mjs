@@ -120,13 +120,13 @@ if (!host) {
         tools: {
           pick: {
             description: 'Select one item.',
-            inputSchema: { type: 'object', properties: { item: actual.refParam('WorkItem', WorkItem) }, required: ['item'] },
+            inputSchema: { type: 'object', properties: { item: WorkItem }, required: ['item'] },
             execute: () => ({ success: true }),
           },
         },
       });
-      definedViewType = Board.tools.pick.inputSchema.properties.item['x-aotui-ref-kind'] === 'WorkItem' &&
-        !Object.hasOwn(Board.tools.pick.inputSchema.properties.item, 'type');
+      definedViewType = Board.tools.pick.inputSchema.properties.item.type === 'object' &&
+        !Object.hasOwn(Board.tools.pick.inputSchema.properties.item, 'x-aotui-ref-kind');
       const rejectedFrame = { code: 'SNAPSHOT_INVALID', path: '$.frame' };
       assert.throws(() => Board.frame({ body: 'Record', refs: [] }), rejectedFrame);
       assert.throws(() => Board.frame(() => ({ body: 'Record', refs: [] })), rejectedFrame);
@@ -152,7 +152,7 @@ if (!host) {
   } else {
     assert.equal(facts.load.definedViewType, true);
     assert.equal(facts.load.builtApp, true);
-    assert.deepEqual(facts.load.exports, ['createApp', 'defineViewType', 'refParam']);
+    assert.deepEqual(facts.load.exports, ['createApp', 'defineViewType']);
     await fs.copyFile(new URL('../../type-tests/canonical-declarations.ts', import.meta.url), path.join(output, 'canonical-declarations.ts'));
     await compile(`${profile}-canonical-declarations`, {
       lib: ['ES2022', 'DOM'], types: [], declaration: true, emitDeclarationOnly: true, outDir: './canonical-out',

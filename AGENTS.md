@@ -58,22 +58,17 @@
 
 ### Ref
 
-- Ref 表达当前观察中可选择的只读 JSON 值。数组值可以按整组或元素选择。永久业务身份由 App 管理。
-- 对已通过 Ref 呈现的业务对象，模型无需再抄写 `plan_id`、`phase_id`、`task_id` 等内部 ID。ID 可以留在 App 状态或 Ref payload 中，由 handler 使用。
-- 页面正文可使用局部标记，例如 `[设计](completed_phases[0])`。裸地址为 `app_id.view_id.ref_id` 加可选路径，带点号的键写成 `["display.name"]`。Native 业务字段或直接数组元素用 `"$ref.<地址>"` 请求传值，以一个或多个美元符号紧跟 `ref.` 开头的字面量多写一个 `$`。Console 用 `ref("裸地址")` 请求传值，普通 JSON 按原值传递。公开值可用 `run_code.imports` 显式导入，默认空集合。标记与工具绑定仅在本次 run 有效。`system-inspect_ref`、Core 的读取与显式槽位均使用裸地址。
-- 正文用 `[标签](id)` 或 `[标签](id[index])` 表达选择，App 与页面身份取自原 View 元数据。框架以实际选取及原授予决定访问范围，保留作者正文。
-- 点号路径使用 ASCII 标识符，中文等其他键用 JSON 方括号表示，例如 `["标题"]`。地址和解码后的键须为良构 Unicode。模型侧以字符串和说明呈现地址，Core 统一解析地址、校验可见范围、名义类型与解析后的业务值。[Ref 地址规范](core/REF-ADDRESS.md)
-- 顶层 `view_id` 选择执行页面，Ref 地址选择来源页及其 JSON 路径。`private` 限发布它的 View 实例使用，`protected` 限同一 App 实例使用，`public` 可以跨 App 使用。Runtime 根据本轮来源、声明范围及 Host 对接收挂载的许可判断能否传值。路径选择数据。
-- 普通参数接受字面值或获准路径上的兼容 JSON 值。显式 `refParam` 要求真实的已发布整项或通过 `itemType` 声明名义类型的数组元素。Ref 发布必须声明 Schema 并校验值。本轮可见的 Ref 可查看完整声明结构，只有可见的 `public` Ref 可由 Agent 直接读值。
-- Core 从 Turn 的原 Snapshot 按冻结 scope 和消费者授权解析 Ref 并校验业务值。源页或源 App 关闭后，原轮仍可检查获准的 Schema、直接读取获准的 public 值，或按原范围传参。执行端检查接收页的原打开身份与原可调用项，App 检查对象、归属、业务状态和当前权限。
-- Ref 供 Agent 选择只读值。业务更新与重新发布由 App 负责。Agent 自建变量的能力和协议另行设计。
+- Ref 表达 App 在本轮愿意披露的冻结 JSON。每项 Ref 必须声明值的 Schema。业务私有数据由 App 保存在私有状态或执行 Context。业务身份与归属由 App 管理。Planning 摘要提供 `id`，业务工具按声明接收普通字符串 `plan_id`、`phase_id` 或 `task_id`。
+- 正文可用 `[标签](id)` 或 `[标签](id[index])` 表达选择。加上原 View 的 App 与页 ID 得到裸地址 `app_id.view_id.ref_id` 和可选子路径。点号使用 ASCII 标识符，其他键用 JSON 方括号，例如 `["display.name"]`。地址和键须为良构 Unicode。[Ref 地址规范](core/REF-ADDRESS.md)
+- Native 将裸地址写在 `args` 的目标位置，外层 `refSlots` 列出相对路径，无引用写 `[]`。Console 在同一业务位置使用 `ref(address)`，本次运行自动生成槽位。Agent 也可导入完整 JSON 后读取和计算。未标记的值原样传递。工具绑定和 Ref 标记限当前程序。
+- 采用的原 Turn 决定可读取的 Ref 根。单读返回冻结值或原根 Schema 及请求路径。批读 `readRefs()` 读取全部已选根，`[]` 选取零项。源页或 App 关闭后，仍可按有效原 Turn 读取原值。跨页显式传值另核对 Host 对原接收打开的授权。Core 校验最终业务参数，App 核对当前业务状态、归属和权限。
 
 ### Snapshot、Turn、调用与收据
 
 - App 端同步捕获完整 Frame 并原子提交。Context 是复制并深冻结的 JSON，用于同次 `enabled`、`execute` 和 `onClose`。App 通过实例闭包使用活服务，并在执行时复核权限和业务版本。失败提交明确报告投影故障，由下一次完整提交恢复。
 - `desktop.beginTurn()` 同步创建一个 Preparing Turn。一次 `turn.observe(apps)` 结算各原实例的观察结果，提供同源的只读正文、Ref 与工具元数据。Runtime 持有原数据和执行依据。`preview()` 为纯预览。
-- Host 按最终请求和原实例选择 `views: [{viewId, toolIds}]`、`refs`、`closeViewIds`。标准 Host 从这份逐页工具选择生成 Native 与 PTC 的呈现，两条路由按同一份原轮授权派发。按入口为同一工具指定不同接收页的选择须在采用前拒绝。程序化调用以 `args` 承载 JSON，只有 `refSlots` 标记的业务字段或直接数组元素从原 Turn 解析。标准呈现的选择绑定原 Turn。`turn.adopt` 把同一 Turn 转为 Active，并原子替换上一次 Active。纯选择失败保留原准备和原 Active。`turn.release()` 同步释放逻辑槽位，Runtime 跟随实际结束归还迟到持有。Native、Console 和直接调用共享同一份采用选择。
-- Turn 保留当时的实际授权、冻结数据和执行目标。新派发须通过 Host 执行授权、目标 App 当前可执行状态和接收页打开身份检查。`readPublicRefs()` 读取本轮选定且获准直接读取的 public 值，显式空数组选取零项。整批必须符合原选取和大小边界。
+- Host 按最终请求和原实例选择 `views: [{viewId, toolIds}]`、`refs`、`closeViewIds`。标准 Host 从这份逐页工具选择生成 Native 与 PTC 的呈现，两条路由按同一份原轮授权派发。按入口为同一工具指定不同接收页的选择须在采用前拒绝。程序化调用以 `args` 承载 JSON，只有 `refSlots` 标记的业务参数位置从原 Turn 解析。标准呈现的选择绑定原 Turn。`turn.adopt` 把同一 Turn 转为 Active，并原子替换上一次 Active。纯选择失败保留原准备和原 Active。`turn.release()` 同步释放逻辑槽位，Runtime 跟随实际结束归还迟到持有。Native、Console 和直接调用共享同一份采用选择。
+- Turn 保留当时的实际授权、冻结数据和执行目标。新派发须通过 Host 执行授权、目标 App 当前可执行状态和接收页打开身份检查。`readRefs()` 读取本轮选定的冻结值，显式空数组选取零项。整批必须符合原选取和大小边界。
 - 单 App 实例同时只受理一个实际业务操作，另一 App 可独立工作。同一有效 Turn 重提相同 `invocationId` 与请求时，按读取授权等待或读取原记录。收据按 App 实例与 `invocationId` 查询。正文过期后，原有效 Turn 仍保留防重事实。
 - Host 负责一批普通模型 Tool Call 的调度与结果收集：同一原 App 实例按调用顺序串行派发，跨 App 独立操作可并行；统一反馈各调用的真实结果。Runtime 不感知模型批次、不提供隐式队列，保留 `INVOCATION_BUSY`。普通调用共享原 Turn，不因上一调用更新页面自动刷新原 Context、Ref 或资格；等待结束不等于实际执行结束。
 - `Receipt` 表示已受理终态，`completed` 记录实际业务返回，`rejected` 确认未进入 handler，`unknown` 表示结果不明。`pending` 表示已受理而等待结束，未受理的拒绝带 `admitted: false`，`unavailable` 表示无法读取结果。已派发调用继续持有原依据与资源，直至实际执行终结或退出。
@@ -102,14 +97,14 @@
 
 常见需求可由可选 helper、适配器或例子支持。只有跨应用通用、框架能够独立判断且属于框架所有权的责任，才进入必需内核路径。
 
-`@aotui/core` 是单包三入口。根入口提供共享身份、Schema、AppObservation、Turn 与 Receipt 合同。`/producer` 负责固定行为注册、完整同步提交和原 opening 的执行校验。`/host` 负责同源采样、历史持有、一次性采用、调用受理与收据读取。低级 Host 在一份 Turn 中明确选取正文、工具、Ref 和关闭资格。源 App 关闭后原轮仍能读取获准的 public 数据。调用方等待结束后，实际执行持有持续到确认终结。[可执行 Core 示例](core/examples/public-core.ts)
+`@aotui/core` 是单包三入口。根入口提供共享身份、Schema、AppObservation、Turn 与 Receipt 合同。`/producer` 负责固定行为注册、完整同步提交和原 opening 的执行校验。`/host` 负责同源采样、历史持有、一次性采用、调用受理与收据读取。低级 Host 在一份 Turn 中明确选取正文、工具、Ref 和关闭资格。源 App 关闭后原轮仍能读取获准的冻结数据。调用方等待结束后，实际执行持有持续到确认终结。[可执行 Core 示例](core/examples/public-core.ts)
 
 ### SDK：作者合同
 
 - 从纯 TypeScript 的 `@aotui/sdk` 根入口导入 `createApp` 和 `defineViewType`。App 从业务状态声明本次提交的全部页面。multiple 页面使用稳定的 `key`；single 页面可用显式 `key` 在固定路由上切换打开身份。给工厂传入 `app_name`，与 `package.json` 的 `aotui.app_name` 一致。`generate-aoapp` 从 `aotui` 读取 App 名及可选的 `whatItIs`、`whenToUse`，从包顶层读取标准的 `version`、`description`、`main` 和 `types`。
 - 在 `initialize(app)` 中一次调用 `app.defineViewTypes(...)`。无 Ref 的普通页用 `ViewType.frame({ body, name? })`，静态页用 `ViewType.frame()`。有 Ref 的普通页用 `ViewType.frame(({ ref }) => ...)` 同步构建正文，用 `ref(id, value, options)` 登记当帧的 Ref。`link(label)` 表达整项选择，数组的 `link(label, index)` 在同一回调内表达元素选择。普通页按 ViewType 声明提供 `context`。辅助函数可用 `FrameRef` 类型接收作用域内的 `ref`。
 - 用 `app.publish(builder)` 同步提交完整页面集合。检查 `PublishResult`，以健康首帧作为初始化成功条件。需要改变导航时，App 根据提交结果安装自己的新导航状态。
-- 参数值域使用 JSON。作者可声明普通 JSON Schema，或通过 Standard JSON Schema v1 的公开接口导出 draft-2020-12。Core 按 JSON Schema 2020-12 的受支持子集校验。Tool 参数根是对象，具名业务字段中的 `{}` 接受有界 JSON。Ref 值 Schema 和 `refParam` 值结构需要有明确的根形状，并校验实际值。Standard JSON Schema 可在完整 Tool 输入根、Ref 值和 `refParam` 值 Schema 处导出。作为普通子属性时先显式导出 JSON Schema。Provider 能否表达这一声明由 Host 选定的模式与适配器决定。Core 执行实际导出的约束，第三方回调中未导出的业务检查由 App 执行。
+- 参数值域使用 JSON。作者可声明普通 JSON Schema，或通过 Standard JSON Schema v1 的公开接口导出 draft-2020-12。Core 按 JSON Schema 2020-12 的受支持子集校验。Tool 参数根是对象，具名业务字段中的 `{}` 接受有界 JSON。Ref 值 Schema 需要有明确的根形状，并校验实际值。Standard JSON Schema 可在完整 Tool 输入根和 Ref 值 Schema 处导出。作为普通子属性时先显式导出 JSON Schema。Provider 能否表达这一声明由 Host 选定的模式与适配器决定。Core 执行实际导出的约束，第三方回调中未导出的业务检查由 App 执行。
 - 当前公共 Schema 不支持 `pattern` 关键字；声明期给出明确诊断。App 普通业务参数可以名为 `pattern`，业务格式验证仍归 App，不因同名而禁用。
 - 需要中途交互或取消的长耗时任务由 App 启动后台工作、提交真实运行状态并尽快返回启动收据，后续更新 View，必要时调用 `requestAttention()`，用普通 Tool 提供取消。不要让整个长任务占据 `execute()` 导致同 App 取消工具 Busy；启动、完成及取消请求、实际终止分别据实表达，后台任务及关闭清理由 App 负责。不设固定 handler 时长，也不新增框架任务系统。
 - 公共文档、类型、示例和错误提示构成同一作者合同。评价 SDK 要看 Agent 能否只靠公开入口生成正确 App、修复成本与私有 API 依赖，而非仅看代码行数。

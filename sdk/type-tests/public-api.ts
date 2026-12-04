@@ -59,14 +59,14 @@ const config: CreateAppConfig = {
 export const factory: TUIAppFactory = createApp(config);
 const managed: CoreFactory = factory;
 const receive = factory.connect(packet => { const json: JsonObject = packet; void json; });
-receive({ type: 'hello', protocol: 'aotui-app', major: 7 });
+receive({ type: 'hello', protocol: 'aotui-app', major: 8 });
 // @ts-expect-error The App module exports connect rather than a Runtime lifecycle injection.
 factory.initialize;
 void managed;
 
 const RecordSchema = { type: 'object', properties: { id: { type: 'string' }, labels: { type: 'array', items: { type: 'string' } } }, required: ['id', 'labels'] } as const;
-const recordOptions = { scope: 'protected', refType: 'Record', schema: RecordSchema } as const;
-const recordsOptions = { scope: 'protected', itemType: 'Record', schema: { type: 'array', items: RecordSchema } as const } as const;
+const recordOptions = { schema: RecordSchema } as const;
+const recordsOptions = { schema: { type: 'array', items: RecordSchema } as const } as const;
 const record = { id: 'file (draft).txt', labels: ['Ready'] } as const;
 const records = [record] as const;
 const tuple = [2, 'fixed'] as const;
@@ -88,14 +88,14 @@ export function checkFrameUnion(
 export function checkRefSourceTypes(ref: FrameRef, unknownValue: unknown, mixed: string | readonly number[]): string {
     const single = ref('current', record, recordOptions);
     const list = ref('records', records, recordsOptions);
-    const plain = ref('plain', tuple, { scope: 'private', schema: plainTuple });
-    const standard = ref('standard', tuple, { scope: 'public', schema: standardTuple });
-    const fixedTuple = ref('tuple', tuple, { scope: 'private', schema: { type: 'array', prefixItems: [{ type: 'number' }, { type: 'string', const: 'fixed' }], items: false, minItems: 2 } as const });
-    const optional = ref('optional', { id: 'a', note: null }, { scope: 'public', schema: standardRecord });
+    const plain = ref('plain', tuple, { schema: plainTuple });
+    const standard = ref('standard', tuple, { schema: standardTuple });
+    const fixedTuple = ref('tuple', tuple, { schema: { type: 'array', prefixItems: [{ type: 'number' }, { type: 'string', const: 'fixed' }], items: false, minItems: 2 } as const });
+    const optional = ref('optional', { id: 'a', note: null }, { schema: standardRecord });
     const broadSchema: JsonSchemaObject = { anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'number' } }] };
-    const ambiguous = ref('ambiguous', mixed, { scope: 'public', schema: broadSchema });
-    const knownArray = ref('known', [1, 2], { scope: 'public', schema: broadSchema });
-    ref('no_note', { id: 'a' }, { scope: 'public', schema: standardRecord });
+    const ambiguous = ref('ambiguous', mixed, { schema: broadSchema });
+    const knownArray = ref('known', [1, 2], { schema: broadSchema });
+    ref('no_note', { id: 'a' }, { schema: standardRecord });
     // @ts-expect-error Indexing requires a statically known array value.
     single.link('First', 0);
     // @ts-expect-error A union with a scalar cannot be indexed.
@@ -105,21 +105,21 @@ export function checkRefSourceTypes(ref: FrameRef, unknownValue: unknown, mixed:
     // @ts-expect-error Every published Ref requires a schema.
     ref('untyped', unknownValue, { scope: 'protected' });
     // @ts-expect-error Every published ArrayRef requires a schema.
-    ref('untyped_list', [unknownValue], { scope: 'protected', itemType: 'Data' });
+    ref('untyped_list', [unknownValue], { itemType: 'Data' });
     // @ts-expect-error Schema is mandatory and must have a supported declaration shape.
-    ref('schema_not_object', 'a', { scope: 'protected', schema: 'string' });
+    ref('schema_not_object', 'a', { schema: 'string' });
     // @ts-expect-error The value must match the concrete source schema.
     ref('wrong', { id: 3, labels: [] }, recordOptions);
     // @ts-expect-error The whole-array schema infers the type of its items.
     ref('wrong', [{ id: 'x', labels: [false] }], recordsOptions);
     // @ts-expect-error The Schema for an ArrayRef describes the whole array.
-    ref('wrong', records, { scope: 'protected', schema: RecordSchema });
+    ref('wrong', records, { schema: RecordSchema });
     // @ts-expect-error Plain tuple positions retain their individual constraints.
-    ref('wrong', ['2', 'fixed'], { scope: 'private', schema: plainTuple });
+    ref('wrong', ['2', 'fixed'], { schema: plainTuple });
     // @ts-expect-error Standard input retains its tuple positions.
-    ref('wrong', [2, 'other'], { scope: 'public', schema: standardTuple });
+    ref('wrong', [2, 'other'], { schema: standardTuple });
     // @ts-expect-error Standard input preserves required fields.
-    ref('wrong', { note: 'a' }, { scope: 'public', schema: standardRecord });
+    ref('wrong', { note: 'a' }, { schema: standardRecord });
     return [
         single.link('Current'), list.link('All'), list.link('First', 0), plain.link('Second', 1),
         standard.link('First', 0), fixedTuple.link('Second', 1), optional.link('Optional'),

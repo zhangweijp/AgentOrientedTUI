@@ -103,7 +103,7 @@ async function files(label, app, folder, refId, expectedArg) {
         success(await opened.close(a.id));
         assert.deepEqual(opened.turn.inspectRef(original, 'value'), { status: 'ready', value: 'Source A' });
         const request = opened.request('edit', { text: original, ...(expectedArg ? { expected: previousB } : {}) }, b.id,
-            [{ param: 'text' }, ...(expectedArg ? [{ param: 'expected' }] : [])]);
+            ['text', ...(expectedArg ? ['expected'] : [])]);
         const receipt = await opened.turn.invoke(request);
         success(receipt);
         assert.deepEqual(await opened.turn.invoke(request), receipt);

@@ -11,7 +11,7 @@ import sys
 
 
 PROTOCOL = "aotui-app"
-MAJOR = 7
+MAJOR = 8
 MAX_LINE_BYTES = 16 * 1024 * 1024
 MAX_FILE_READ_BYTES = 16 * 1024 * 1024
 MAX_TERMINAL_BYTES = 520 * 1024
@@ -30,7 +30,7 @@ VIEW_TYPES = [
     {"name": DIRECTORY, "id": DIRECTORY, "multiplicity": "single", "contextual": False, "hasClose": False, "tools": [
         tool("open_file", "Open a file by its name in the directory.", {"name": TEXT}),
         tool("reload_a", "Read A.txt again.", {}),
-        tool("disable_a", "Make A.txt read-only and restrict its Ref to its own page.", {}),
+        tool("disable_a", "Make A.txt read-only. Its current text remains available on its page.", {}),
     ]},
     {"name": "file", "multiplicity": "multiple", "contextual": True, "hasClose": True, "tools": [
         tool("edit", "Write exact text to the selected file.", {"text": TEXT}),
@@ -160,9 +160,6 @@ class FilesApp:
     def edit_enabled(self, name):
         return name != "A.txt" or self.a_writable
 
-    def scope(self, name):
-        return "public" if self.edit_enabled(name) else "private"
-
     def update(self, reason, issue=None):
         self.connection.send({"type": "update", "appId": self.app_id, "instanceId": self.instance_id,
                               "reason": reason,
@@ -183,13 +180,12 @@ class FilesApp:
                       "viewInstanceId": "m:1", "tools": list(TOOLS[DIRECTORY]), "canClose": False}]
             refs = []
             for page in files.values():
-                scope = self.scope(page.name)
                 body = f"{page.name}\n{page.text}\n[Content](content)"
                 tools = ["edit", "inspect_text"] if self.edit_enabled(page.name) else ["inspect_text"]
                 views.append({"id": page.view_id, "type": "file", "name": page.name, "body": body,
                               "viewInstanceId": page.mount, "tools": tools, "canClose": True,
                               "context": {"name": page.name, "version": page.version}})
-                refs.append({"viewId": page.view_id, "id": "content", "scope": scope,
+                refs.append({"viewId": page.view_id, "id": "content",
                              "valueSchema": TEXT, "value": page.text})
             epoch = 1 if self.frame is None else self.frame["sourceEpoch"] + 1
             frame = {"sourceEpoch": epoch, "views": views, "refs": refs}

@@ -1,5 +1,5 @@
 import type { AppID } from '../app/identity.js';
-import type { JsonObject, JsonValue, RefScope, StoredSnapshot, ToolDescriptor, ViewSnapshot, ViewToolReceiver } from '../snapshot/types.js';
+import type { JsonObject, JsonValue, StoredSnapshot, ToolDescriptor, ViewSnapshot, ViewToolReceiver } from '../snapshot/types.js';
 import type { RefPath } from '../tool/ref-path.js';
 import type { SnapshotValueRefSource } from '../tool/snapshot-value-arguments.js';
 import type { ViewToolInvocationTerminal } from '../tool/invocation-terminal.js';
@@ -19,9 +19,6 @@ export type RefIdentity = Readonly<{ viewId: string; refId: string }>;
 export type RefConsumer = AppIdentity & Readonly<{ viewId: string; viewInstanceId: string }>;
 export type RefGrant = RefIdentity & Readonly<{ consumers?: readonly RefConsumer[] }>;
 export interface RefDescriptor extends RefGrant {
-    readonly scope: RefScope;
-    readonly refType?: string;
-    readonly itemType?: string;
     readonly valueSchema: JsonObject;
 }
 
@@ -50,16 +47,15 @@ export interface TurnSelection {
 }
 export type AdoptTurnResult = Readonly<{ status: 'adopted'; cleanupIssues: readonly Issue[] }>
     | Readonly<{ status: 'rejected'; issue: Issue }>;
-export type RefSlot = Readonly<{ param: string; index?: number }>;
 export type Invocation = Readonly<{ invocationId: string; appId: AppID }> & (
-    | Readonly<{ kind: 'tool'; toolId: string; viewId: string; args: JsonObject; refSlots?: readonly RefSlot[] }>
+    | Readonly<{ kind: 'tool'; toolId: string; viewId: string; args: JsonObject; refSlots?: readonly string[] }>
     | Readonly<{ kind: 'closeView'; viewId: string }>
 );
 export type InspectRefMode = 'schema' | 'value';
 export type InspectRefResult = Readonly<{ status: 'ready'; schema: JsonObject; path: RefPath }>
     | Readonly<{ status: 'ready'; value: JsonValue }> | Readonly<{ status: 'rejected'; issue: Issue }>;
-export type PublicRefValue = Readonly<{ appId: AppID; viewId: string; refId: string; path: RefPath; value: JsonValue }>;
-export type ReadPublicRefsResult = Readonly<{ status: 'ready'; refs: readonly PublicRefValue[] }>
+export type RefValue = Readonly<{ appId: AppID; viewId: string; refId: string; path: RefPath; value: JsonValue }>;
+export type ReadRefsResult = Readonly<{ status: 'ready'; refs: readonly RefValue[] }>
     | Readonly<{ status: 'rejected'; issue: Issue }>;
 export interface Turn<App = InstanceInteraction> {
     readonly isCurrent: boolean;
@@ -69,7 +65,7 @@ export interface Turn<App = InstanceInteraction> {
     adopt(selection: TurnSelection): AdoptTurnResult;
     invoke(request: Invocation, options?: WaitOptions): Promise<InvokeResult>;
     inspectRef(address: string, mode: InspectRefMode): InspectRefResult;
-    readPublicRefs(addresses?: readonly string[]): ReadPublicRefsResult;
+    readRefs(addresses?: readonly string[]): ReadRefsResult;
     release(): readonly Issue[];
 }
 

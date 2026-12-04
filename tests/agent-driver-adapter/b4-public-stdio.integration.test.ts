@@ -67,7 +67,7 @@ function bridge() {
     };
 }
 
-const vectors = JSON.parse(readFileSync(join(examples, 'stdio-v8-vectors.json'), 'utf8'));
+const vectors = JSON.parse(readFileSync(join(examples, 'stdio-v9-vectors.json'), 'utf8'));
 const hello: { protocol: string; majorVersion: number } = vectors.initialize.params;
 const source = `
 import { createApp, defineViewType } from ${JSON.stringify(sdk)};
@@ -83,7 +83,7 @@ export default createApp({ app_name: 'narrow', initialize(app) {
         read: { description: 'Read', inputSchema: { type: 'object', properties: { value: string } },
             execute({ input }) { return { success: true, data: { value: input.value ?? '', calls: ++calls } }; } },
         bad: { description: 'Unsupported', inputSchema: { type: 'object', properties: {
-            choice: { type: 'array', items: string, anyOf: [{ const: ['fast'] }] },
+            choice: { type: 'array', items: string, description: 'x'.repeat(65300) },
         }, required: ['choice'] }, execute() { return { success: false, error: { code: 'BAD', message: 'Not scheduled' } }; } },
     }, onClose: { execute() { return { success: true, data: { calls: ++calls } }; } } });
     app.defineViewTypes([Guide, Detail]);
@@ -92,10 +92,10 @@ export default createApp({ app_name: 'narrow', initialize(app) {
         while (!existsSync(join(app.launchConfig.folder, 'cleanup-release'))) await setTimeout(5);
     } });
     const published = app.publish(() => [Guide.frame(), Detail.frame(({ ref }) => {
-        ref('data', 'alpha', { scope: 'public', refType: 'Text', schema: string });
-        ref('limited', 'secret', { scope: 'protected', schema: string });
-        ref('numbers', [1, 2], { scope: 'public', itemType: 'Score', schema: { type: 'array', items: number } });
-        if (app.launchConfig?.large) ref('large', 'x'.repeat(2_100_000), { scope: 'public', schema: string });
+        ref('data', 'alpha', { schema: string });
+        ref('limited', 'secret', { schema: string });
+        ref('numbers', [1, 2], { schema: { type: 'array', items: number } });
+        if (app.launchConfig?.large) ref('large', 'x'.repeat(2_100_000), { schema: string });
         return { body: 'Original <&> body' };
     })]);
     if (!published.ok) throw Error(published.issue.message);
@@ -125,8 +125,8 @@ function choose(sample: AppObservation): Selection {
     };
 }
 
-it('switches directly to major 8 and adopts exactly the selected native Tools, Ref and close actions', async () => {
-    const folder = await mkdtemp(join(consumer ?? tmpdir(), 'aotui-stdio-v8-'));
+it('switches directly to major 9 and adopts exactly the selected native Tools, Ref and close actions', async () => {
+    const folder = await mkdtemp(join(consumer ?? tmpdir(), 'aotui-stdio-v9-'));
     const client = bridge();
     const modulePath = join(folder, 'app.mjs');
     await writeFile(modulePath, source);
@@ -159,7 +159,7 @@ it('switches directly to major 8 and adopts exactly the selected native Tools, R
         expect(first).not.toHaveProperty('release');
         expect(first).not.toHaveProperty('snapshotId');
         expect(first.refs.find(ref => ref.refId === 'limited')).not.toHaveProperty('value');
-        expect(first.refs.find(ref => ref.refId === 'numbers')).toMatchObject({ itemType: 'Score' });
+        expect(first.refs.find(ref => ref.refId === 'numbers')).toMatchObject({ valueSchema: { type: 'array', items: { type: 'number' } } });
         expect(first.refs.find(ref => ref.refId === 'numbers')).not.toHaveProperty('refType');
         expect(await client.request('observe', { turnId: firstTurnId, app: app.app })).toMatchObject({ error: { code: 'INVALID_REQUEST' } });
         expect(await client.request('releaseTurn', { turn: firstTurnId })).toMatchObject({ error: { code: 'INVALID_REQUEST' } });
@@ -178,7 +178,7 @@ it('switches directly to major 8 and adopts exactly the selected native Tools, R
         const bad = first.tools.find(tool => tool.name === 'bad')!.id;
         const address = app.appId + '.detail.data';
         const limited = app.appId + '.detail.limited';
-        const invocation = { turnId: firstTurnId, kind: 'tool', appId: app.appId, viewId: 'detail', toolId: read, invocationId: 'read', args: { value: address }, refSlots: [{ param: 'value' }] };
+        const invocation = { turnId: firstTurnId, kind: 'tool', appId: app.appId, viewId: 'detail', toolId: read, invocationId: 'read', args: { value: address }, refSlots: ['value'] };
         const receipt = await client.call('invoke', invocation);
         expect(receipt).toMatchObject({ status: 'completed', admitted: true, appId: app.appId, instanceId: app.instanceId,
             invocationId: 'read', result: { success: true, data: { value: 'alpha', calls: 1 } } });
@@ -189,11 +189,11 @@ it('switches directly to major 8 and adopts exactly the selected native Tools, R
             .toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'TOOL_UNAVAILABLE' } });
         expect(await client.call('readReceipt', { app: app.app, invocationId: 'read' })).toEqual(receipt);
         expect(await client.call('readReceipt', { appId: app.appId, instanceId: app.instanceId, invocationId: 'read' })).toEqual(receipt);
-        expect(await client.call('readPublicRefs', { turnId: firstTurnId, addresses: [] })).toEqual({ status: 'ready', refs: [] });
-        expect(await client.call('readPublicRefs', { turnId: firstTurnId, addresses: [address, address] }))
+        expect(await client.call('readRefs', { turnId: firstTurnId, addresses: [] })).toEqual({ status: 'ready', refs: [] });
+        expect(await client.call('readRefs', { turnId: firstTurnId, addresses: [address, address] }))
             .toMatchObject({ status: 'ready', refs: [{ value: 'alpha' }] });
-        expect(await client.call('readPublicRefs', { turnId: firstTurnId, addresses: [limited] }))
-            .toMatchObject({ status: 'rejected', issue: { code: 'REF_VALUE_PRIVATE' } });
+        expect(await client.call('readRefs', { turnId: firstTurnId, addresses: [limited] }))
+            .toMatchObject({ status: 'ready', refs: [{ refId: 'limited' }] });
         expect(await client.call('inspectRef', { turnId: firstTurnId, address: limited, mode: 'schema' }))
             .toMatchObject({ status: 'ready', schema: { type: 'string' } });
         expect(await client.request('inspectRef', { turnId: firstTurnId, address, mode: 'value', extra: true }))
@@ -281,7 +281,7 @@ it('keeps frozen cross-App data across close waits and the original physical exi
         const address = sourceApp.appId + '.detail.data';
         expect(await client.call('inspectRef', { turnId, address, mode: 'value' })).toEqual({ status: 'ready', value: 'alpha' });
         const toolId = choose(writeSample).views.flatMap(view => view.toolIds)[0]!;
-        const forwarded = await client.call('invoke', { turnId, kind: 'tool', appId: receiver.appId, viewId: 'detail', toolId, invocationId: 'forward', args: { value: address }, refSlots:[{param:'value'}] });
+        const forwarded = await client.call('invoke', { turnId, kind: 'tool', appId: receiver.appId, viewId: 'detail', toolId, invocationId: 'forward', args: { value: address }, refSlots: ['value'] });
         expect(forwarded).toMatchObject({ status: 'completed', result: { data: { value: 'alpha' } } });
         const again = await client.call<App>('openApp', { installationId: 'source' });
         expect(again.instanceId).not.toBe(sourceApp.instanceId);
@@ -338,13 +338,13 @@ it('bounds the complete public Ref result while retaining each selected source',
         const observations = await observe(client, turnId, ...apps);
         const picked: Selection[] = observations.map(item => ({ ...choose(item), views: item.views.map(view => ({viewId:view.id,toolIds:[]})), refs: [{ viewId: 'detail', refId: 'large' }] }));
         expect(await client.call('adoptTurn', { turnId, selection: { apps: picked } })).toEqual({ status: 'adopted', turnId, cleanupIssues: [] });
-        const one = await client.call<{ status: string; refs: { value: string }[] }>('readPublicRefs',
+        const one = await client.call<{ status: string; refs: { value: string }[] }>('readRefs',
             { turnId, addresses: [addresses[0], addresses[0]] });
         expect(one.status).toBe('ready');
         expect(one.refs).toHaveLength(1);
         expect(one.refs[0]?.value).toHaveLength(2_100_000);
         for (const selection of [{}, { addresses }]) {
-            const rejected = await client.call('readPublicRefs', { turnId, ...selection });
+            const rejected = await client.call('readRefs', { turnId, ...selection });
             expect(rejected).toMatchObject({ status: 'rejected', issue: { code: 'REF_READ_CAPACITY' } });
             expect(rejected).not.toHaveProperty('refs');
         }
@@ -356,7 +356,7 @@ it('bounds the complete public Ref result while retaining each selected source',
     }
 }, 15000);
 
-it('preserves bounded startup diagnostics and actual cleanup reports over major 8', async () => {
+it('preserves bounded startup diagnostics and actual cleanup reports over major 9', async () => {
     const folder = await mkdtemp(join(consumer ?? tmpdir(), 'aotui-stdio-startup-'));
     const client = bridge();
     try {
@@ -436,7 +436,7 @@ export default createApp({ app_name: 'c1app', initialize(app) {
     } });
     app.defineViewTypes([Page]);
     const r = app.publish(() => [Page.frame(({ ref }) => {
-        ref('pub', 'hello', { scope: 'public', schema: { type: 'string' } });
+        ref('pub', 'hello', { schema: { type: 'string' } });
         return { body: 'Ready' };
     })]);
     if (!r.ok) throw new Error(r.issue.message);
@@ -444,7 +444,7 @@ export default createApp({ app_name: 'c1app', initialize(app) {
 `);
     try {
         // Initialize with exact numeric id 1.0 (accepted -> 1) and 1e2 (accepted -> 100)
-        sendRaw('{"id":1.0,"method":"initialize","params":{"protocol":"aotui-stdio","majorVersion":8}}');
+        sendRaw('{"id":1.0,"method":"initialize","params":{"protocol":"aotui-stdio","majorVersion":9}}');
         expect((await nextMatch(r => r.id === 1)).result).toEqual(vectors.initialize.result);
         sendRaw('{"id":1e2,"method":"desktop","params":{}}');
         expect((await nextMatch(r => r.id === 100)).result).toMatchObject({ id: expect.any(String) });

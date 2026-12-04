@@ -37,7 +37,7 @@ export default createApp({
         function publish() {
             const result = app.publish(() => [
                 Options.frame(({ ref }) => {
-                    const mode = ref('mode', 'fast', { scope: 'protected', schema: modeSchema });
+                    const mode = ref('mode', 'fast', { schema: modeSchema });
                     return { body: 'Preferred mode: ' + mode.link('fast') };
                 }),
                 Draft.frame({ body: content }),

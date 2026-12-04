@@ -4,7 +4,6 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { inspect as print } from 'node:util';
 import { createContext, runInContext } from 'node:vm';
-import type { RefSlot } from '@aotui/core';
 import { parseRefAddress } from '@aotui/core/host';
 import { ScopedReplScopes } from './scoped-repl.js';
 import { clipText, frame, MAX_CALLS, MAX_LOGS, OUTPUT_BYTES, readFrames, record, VERSION, writeFrame } from './program-wire.js';
@@ -87,13 +86,13 @@ function freezeRefs(value: unknown): void {
 /** Validate actual JSON and forbid passing a synthetic Ref branch as a business object. */
 function copyArguments(value: unknown, runId: number, isSystem: boolean) {
     let nodes = 0, bytes = 0;
-    const refSlots: RefSlot[] = [];
+    const refSlots: string[] = [];
     const seen = new WeakSet<object>();
     const bounded = (size: number) => {
         bytes += size;
         if (bytes > 128 * 1024) throw new TypeError('Tool arguments exceed the Console limit.');
     };
-    const walk = (item: unknown, depth: number, allowRefs: boolean, slot?: RefSlot): unknown => {
+    const walk = (item: unknown, depth: number, path?: (string | number)[]): unknown => {
         if (++nodes > 5_000 || depth > 32) throw new TypeError('Tool arguments exceed the Console limit.');
         if (typeof item === 'string') { bounded(Buffer.byteLength(item)); return item; }
         if (item === null || typeof item === 'boolean' || (typeof item === 'number' && Number.isFinite(item))) return item;
@@ -101,8 +100,13 @@ function copyArguments(value: unknown, runId: number, isSystem: boolean) {
         const marker = markers.get(item);
         if (marker) {
             if (marker.runId !== runId) throw new TypeError('This Ref marker belongs to an ended run. Call ref(address) again.');
-            if (!allowRefs || !slot) throw new TypeError('Use ref(address) on a business parameter or a direct array element.');
-            bounded(Buffer.byteLength(marker.address));
+            if (!path?.length) throw new TypeError('Use ref(address) inside the business args object.');
+            const slot = path.map((part, index) => {
+                if (typeof part === 'number') return '[' + part + ']';
+                if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(part)) return (index === 0 ? '' : '.') + part;
+                return '[' + JSON.stringify(part) + ']';
+            }).join('');
+            bounded(Buffer.byteLength(marker.address) + Buffer.byteLength(slot));
             refSlots.push(slot);
             return marker.address;
         }
@@ -120,17 +124,16 @@ function copyArguments(value: unknown, runId: number, isSystem: boolean) {
                 (array && (!/^(0|[1-9][0-9]*)$/.test(key) || Number(key) >= item.length)))
                 throw new TypeError('Tool arguments must have only JSON data properties.');
             bounded(Buffer.byteLength(key));
-            const child = allowRefs
-                ? (depth === 0 ? { param: key } : depth === 1 && array && slot ? { param: slot.param, index: Number(key) } : undefined)
-                : undefined;
-            result[key] = walk(fields[key]!.value, depth + 1, allowRefs, child);
+            path?.push(array ? Number(key) : key);
+            result[key] = walk(fields[key]!.value, depth + 1, path);
+            path?.pop();
         }
         seen.delete(item);
         return array ? Object.values(result) : result;
     };
     if (!record(value)) throw new TypeError('Supply a JSON object as Tool arguments.');
-    if (isSystem) return { args: walk(value, 0, false) };
-    if (markers.get(value)) throw new TypeError('Use ref(address) on a business parameter or a direct array element.');
+    if (isSystem) return { args: walk(value, 0) };
+    if (markers.get(value)) throw new TypeError('Use ref(address) inside the business args object.');
     if (partial.has(value)) throw new TypeError('Select leaves from a partial Ref, then build a business value explicitly.');
     if (!prototypes.has(Object.getPrototypeOf(value))) throw new TypeError('Tool arguments must be plain JSON objects or arrays.');
     seen.add(value);
@@ -144,9 +147,9 @@ function copyArguments(value: unknown, runId: number, isSystem: boolean) {
         bounded(Buffer.byteLength(key));
         const raw = fields[key]!.value;
         if (key === 'args' && record(raw) && !markers.get(raw)) {
-            envelope[key] = walk(raw, 0, true);
+            envelope[key] = walk(raw, 0, []);
         } else {
-            envelope[key] = walk(raw, 1, false);
+            envelope[key] = walk(raw, 1);
         }
     }
     seen.delete(value);

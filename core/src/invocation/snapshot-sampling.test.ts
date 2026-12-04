@@ -32,8 +32,8 @@ function fixture(options: Omit<SnapshotStoreOptions, 'appId' | 'instanceId'> & {
         const result = commitAppFrame(producer, registry, () => ({
             views: keys.slice(0, count).map((key, index) => ({
                 key, type: 'File', body: text, refs: [{
-                    id: 'text', scope: 'protected', value: { text: 'private-payload-' + text }, valueSchema,
-                    refType: 'FileText',
+                    id: 'text', value: { text: 'private-payload-' + text }, valueSchema,
+
                 }],
                 context: { index },
             })),
@@ -68,7 +68,7 @@ function fixture(options: Omit<SnapshotStoreOptions, 'appId' | 'instanceId'> & {
 }
 
 describe('Snapshot sampling and system project grants', () => {
-    it('exposes original safe metadata, grants in source order, and remembers the complete scope and consumers', () => {
+    it('exposes original safe metadata, grants in source order, and remembers the receiving-page grants', () => {
         const f = fixture();
         const consumers = [{ appId: 'app', instanceId: 'run', viewId: 'File_1', viewInstanceId: 'm:1' }];
         try {
@@ -80,7 +80,7 @@ describe('Snapshot sampling and system project grants', () => {
                 { id: 'File_1', body: 'before', canClose: true, toolIds: [expect.any(String), expect.any(String)] },
                 { id: 'File_2', body: 'before', canClose: false, toolIds: [expect.any(String)] },
             ]);
-            expect(snapshot.refs).toEqual([{ viewId: 'File_2', refId: 'text', refType: 'FileText', scope: 'protected', valueSchema, consumers }]);
+            expect(snapshot.refs).toEqual([{ viewId: 'File_2', refId: 'text', valueSchema, consumers }]);
             expect(snapshot.tools.map(tool => tool.name)).toEqual(['read', 'write']);
             expect(JSON.stringify(snapshot)).not.toMatch(/private-payload|healthySince|admissionSinceRevision|ownerViewId|eligibleViewIds/);
             consumers[0]!.viewId = 'tampered';

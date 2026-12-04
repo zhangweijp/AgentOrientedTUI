@@ -88,16 +88,6 @@ type JsonContext<C> = C extends readonly unknown[] ? never : JsonContextShape<C>
 export type ArgsOf<Definition> = Definition extends { readonly execute: (call: infer Call) => ToolReturn }
     ? Call extends { readonly input: infer Input } ? Input : never : never;
 
-export interface RefParameter<Schema extends AuthorSchema> {
-    readonly 'x-aotui-ref-kind': string;
-    readonly 'x-aotui-ref-value': Schema;
-}
-
-/** Declare an explicit Ref parameter. The handler receives its resolved read-only business value. */
-export function refParam<const Schema extends AuthorSchema>(refType: string, valueSchema: Schema): RefParameter<Schema> {
-    return Object.freeze({ 'x-aotui-ref-kind': refType, 'x-aotui-ref-value': valueSchema });
-}
-
 type ViewTypeDeclaration<M extends ViewMultiplicity> = {
     readonly name: string;
     readonly multiplicity: M;

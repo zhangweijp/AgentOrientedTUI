@@ -172,15 +172,13 @@ try {
             assert.equal(tool.id, originalTool.id);
             assert.equal(instanceId, observed.instanceId);
             assert.notEqual(invocationId, modelCallId);
-            const { view_id, args: businessArgs } = args;
+            const { view_id, args: businessArgs, refSlots = [] } = args;
             const expectedArgs = { ...businessArgs };
-            const refSlots = Object.hasOwn(expectedArgs, 'selected') ? [{ param: 'selected' }] : [];
-            if (refSlots.length) expectedArgs.selected = expectedArgs.selected.slice('$ref.'.length);
             const originalView = observed.views.find(view => view_id === undefined ? view.type === tool.viewType : view.id === view_id);
             assert.deepEqual(receiver, { viewId: originalView.id, viewInstanceId: originalView.viewInstanceId });
             assert.deepEqual({ ...rawArgs }, expectedArgs);
-            assert.deepEqual(refSources.map(({ param, address }) => ({ param, address })),
-                refSlots.map(({ param }) => ({ param, address: expectedArgs[param] })));
+            assert.deepEqual(refSources.map(({ targetPath, address }) => ({ targetPath, address })),
+                refSlots.map(param => ({ targetPath: [param], address: expectedArgs[param] })));
             assert.equal(observedIds.get(appId) ?? snapshotId, snapshotId, 'Every call to one App uses the same original observation');
             observedIds.set(appId, snapshotId);
             const result = await clients.get(appId).readReceipt(invocationId);
@@ -225,17 +223,17 @@ try {
     for (const [appId, observed] of previous) {
         const result = await prior.invoke({ kind: 'tool', appId, invocationId: 'prior-count',
             toolId: observed.tools.find(tool => tool.name === 'count').id, viewId: otherViewId,
-            args: { selected: appId + '.' + list + '.items[0]' }, refSlots: [{ param: 'selected' }] });
+            args: { selected: appId + '.' + list + '.items[0]' }, refSlots: ['selected'] });
         assert.equal(result.status, 'completed', 'Budget refusal preserved the previously adopted source');
         assert.equal(result.result.success, true);
     }
     assert.deepEqual(prior.release(), []);
     const scripts = name => [
         [name + '-reverse', name + '-Workspace-update', { args: { operation: 'reverse' } }],
-        [name + '-remember', name + '-Item-inspect', { view_id: otherViewId, args: { selected: '$ref.' + name + '.' + list + '.items[0]' } }],
+        [name + '-remember', name + '-Item-inspect', { view_id: otherViewId, args: { selected: name + '.' + list + '.items[0]' }, refSlots: ['selected'] }],
         [name + '-close', name + '-Workspace-update', { args: { operation: 'close' } }],
         [name + '-open', name + '-Workspace-update', { args: { operation: 'open' } }],
-        [name + '-stale', name + '-Item-inspect', { view_id: list, args: { selected: '$ref.' + name + '.' + otherViewId + '.selected' } }],
+        [name + '-stale', name + '-Item-inspect', { view_id: list, args: { selected: name + '.' + otherViewId + '.selected' }, refSlots: ['selected'] }],
     ];
     const calls = [...scripts(managed.name), ...scripts(local.name)];
     const before = await run('operate', calls);
@@ -270,7 +268,7 @@ try {
         assert.match(view(after, 'workspace_1')[0].content, /Inspections: 1[\s\S]*"selected":0/);
         const tools = after.requests[0].tools.filter(tool => tool.function.name === name + '-Item-inspect');
         assert.equal(tools.length, 1);
-        assert.deepEqual(tools[0].function.parameters.required, ['view_id', 'args']);
+        assert.deepEqual(tools[0].function.parameters.required, ['view_id', 'args', 'refSlots']);
     }
     assert.equal(receipts.length, 11);
     assert.equal(receipts.at(-1).result.status, 'completed');

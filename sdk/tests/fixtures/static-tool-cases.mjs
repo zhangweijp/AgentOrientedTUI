@@ -36,7 +36,7 @@ export function bindAuthor({
       pending.delete(message.id);
       resolve(message);
     });
-    receive({ type: 'hello', protocol: 'aotui-app', major: 7, capabilities: ['attention'], requires: [] });
+    receive({ type: 'hello', protocol: 'aotui-app', major: 8, capabilities: ['attention'], requires: [] });
     const initialized = requestNow('initialize', { ...identity, desktopId, name: factory.app_name, toolsEnabled: true,
       capabilities: ['attention'], ...(launchConfig === undefined ? {} : { config: launchConfig }) });
     expectStatus(initialized, 'ready');

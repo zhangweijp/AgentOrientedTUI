@@ -40,9 +40,9 @@ class MemoryTaskApp {
         for (const [index, id] of this.order.entries()) {
             const task = this.items.get(id)!;
             const refId = 'pending_' + index;
-            refs[refKey('task_list', 'm:1', refId)] = { valueSchema: { type: 'object' }, scope: 'protected',
+            refs[refKey('task_list', 'm:1', refId)] = { valueSchema: { type: 'object' },
                 id: refId, ownerViewId: 'task_list', ownerViewInstanceId: 'm:1',
-                refType: 'Task',
+
                 value: { id: task.id, revision: task.revision },
             };
             labels.push('[' + task.title + '](' + refId + ')');

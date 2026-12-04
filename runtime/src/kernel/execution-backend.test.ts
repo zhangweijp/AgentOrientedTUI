@@ -18,7 +18,7 @@ const frame: AppExecutionProjection = {
     sourceEpoch: 1,
     views: [{ id: 'file', type: 'File', name: 'File', viewInstanceId: 'm:1', body: 'Original file',
         tools: ['edit'], canClose: false }],
-    refs: [{ id: 'text', viewId: 'file', scope: 'public', valueSchema: { type: 'string' }, value: 'original' }],
+    refs: [{ id: 'text', viewId: 'file', valueSchema: { type: 'string' }, value: 'original' }],
 };
 type ReplyBody<T extends ExecutionReply = ExecutionReply> = T extends ExecutionReply
     ? Omit<T, 'kind' | 'id' | 'appId' | 'instanceId'> : never;
@@ -161,7 +161,7 @@ it.each([false, true])('keeps a dispatched operation and capacity occupied until
         const app = await desktop.openApp(installation);
         const { turn, snapshot } = await observe(desktop, app);
         const request: Invocation = { kind: 'tool', appId: app.appId, invocationId: 'edit-once', viewId: 'file',
-            toolId: snapshot.tools[0]!.id, args: { value: app.appId + '.file.text' }, refSlots: [{ param: 'value' }] };
+            toolId: snapshot.tools[0]!.id, args: { value: app.appId + '.file.text' }, refSlots: ['value'] };
         const pending = turn.invoke(request, { timeoutMs: 10 });
         const run = runs[0]!;
         const sent = await run.invoked.promise;

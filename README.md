@@ -198,7 +198,7 @@ The crucial step is not the label by itself, but the typed reference:
 
 `JY Chen` is the readable label.
 
-The page declares a `Contact[]`. Its local marker `contacts[2]` and the enclosing View’s IDs give the address `messaging.contacts.contacts[2]`. A Native Tool argument selects it with `"$ref.messaging.contacts.contacts[2]"`. Console code selects it with `ref("messaging.contacts.contacts[2]")`. Ordinary Console strings pass through verbatim. In a Native argument or direct array element, add one leading dollar sign to send literal text that starts with one or more dollar signs followed by `ref.`.
+The local marker `contacts[2]` and the enclosing View’s IDs give the bare address `messaging.contacts.contacts[2]`. Use it at the selected argument position and list that position in `refSlots`. Console code can use `ref("messaging.contacts.contacts[2]")` at the same position.
 
 That turns "seeing a name" into "binding to a concrete object."
 
@@ -212,7 +212,8 @@ The agent uses `messaging-ContactList-open_chat` from the current `Tools` list a
 {
   "tool": "messaging-ContactList-open_chat",
   "arguments": {
-    "contact": "$ref.messaging.contacts.contacts[2]"
+    "args": { "contact": "messaging.contacts.contacts[2]" },
+    "refSlots": ["contact"]
   }
 }
 ```

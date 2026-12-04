@@ -47,5 +47,4 @@ type JsonInput<Schema, Fallback = JsonValue> =
 
 export type SchemaInput<Schema> =
     Schema extends StandardJSONSchemaV1<infer Input, unknown> ? unknown extends Input ? JsonValue : Input :
-    Schema extends { readonly 'x-aotui-ref-kind': string; readonly 'x-aotui-ref-value': infer Value } ? SchemaInput<Value> :
     Schema extends { readonly anyOf: readonly (infer Branch)[] } ? JsonInput<Schema, unknown> & SchemaInput<Branch> : JsonInput<Schema>;

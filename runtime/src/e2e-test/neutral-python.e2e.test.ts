@@ -15,7 +15,7 @@ import type { AppExecutionRequest, ExecutionReply } from '../spi/runtime/executi
 
 const program = fileURLToPath(new URL('../../examples/python-files.py', import.meta.url));
 const raw = fileURLToPath(new URL('./fixtures/neutral-raw.py', import.meta.url));
-const vectors = JSON.parse(await readFile(new URL('../../examples/app-protocol-v7-vectors.json', import.meta.url), 'utf8'));
+const vectors = JSON.parse(await readFile(new URL('../../examples/app-protocol-v8-vectors.json', import.meta.url), 'utf8'));
 const completed = { status: 'completed', admitted: true, result: { success: true } };
 
 async function fileFolder() {
@@ -43,7 +43,7 @@ async function adopt(desktop: IDesktop, ...apps: RunningApp[]) {
     }
 }
 
-function invoke(turn: Turn<never>, snapshot: AppObservation, name: string, invocationId: string, args: JsonObject, viewId?: string, refSlots?: readonly {param: string}[]) {
+function invoke(turn: Turn<never>, snapshot: AppObservation, name: string, invocationId: string, args: JsonObject, viewId?: string, refSlots?: readonly string[]) {
     const tool = snapshot.tools.find(item => item.name === name);
     if (!tool) throw new Error('Missing ' + name);
     const resolvedViewId = viewId ?? snapshot.views.find(view => view.toolIds.includes(tool.id))?.id;
@@ -75,10 +75,10 @@ it('uses real Python file openings, original Ref grants, permission checks and f
         });
         expect(await turn.invoke({ kind: 'closeView', appId: app.appId, invocationId: 'close-a', viewId: a.id })).toMatchObject(completed);
         expect(turn.inspectRef(originalRef, 'value')).toEqual({ status: 'ready', value: 'Original A' });
-        const copied = await invoke(turn, both, 'edit', 'copy-a-to-b', { text: originalRef }, b.id, [{ param: 'text' }]);
+        const copied = await invoke(turn, both, 'edit', 'copy-a-to-b', { text: originalRef }, b.id, ['text']);
         expect(copied).toMatchObject({ ...completed, appId: app.appId, instanceId: app.instanceId, invocationId: 'copy-a-to-b' });
         expect(await desktop.readReceipt({ appId: app.appId, instanceId: app.instanceId, invocationId: 'copy-a-to-b' })).toEqual(copied);
-        expect(await invoke(turn, both, 'edit', 'copy-a-to-b', { text: originalRef }, b.id, [{ param: 'text' }])).toEqual(copied);
+        expect(await invoke(turn, both, 'edit', 'copy-a-to-b', { text: originalRef }, b.id, ['text'])).toEqual(copied);
         expect(await readFile(join(folder, 'B.txt'), 'utf8')).toBe('Original A');
         expect(await readFile(join(folder, 'A.txt'), 'utf8')).toBe('Original A');
 
@@ -134,7 +134,7 @@ it('separates a healthy Python Commit from transport admission and keeps the ori
         expect(await inspectObservation(desktop, app)).toMatchObject({ status: 'rejected', issue: { code: 'TRANSPORT_MESSAGE_TOO_LARGE' } });
         expect(turn.isCurrent).toBe(true);
         expect(turn.inspectRef(address, 'value')).toEqual({ status: 'ready', value: 'Original A' });
-        expect(await invoke(turn, small, 'inspect_text', 'read-original', { text: address }, opening.id, [{ param: 'text' }])).toMatchObject({
+        expect(await invoke(turn, small, 'inspect_text', 'read-original', { text: address }, opening.id, ['text'])).toMatchObject({
             ...completed, result: { success: true, data: { text: 'Original A' } },
         });
         expect(await turn.invoke({ kind: 'closeView', appId: app.appId, invocationId: 'close-original', viewId: opening.id }))
@@ -200,7 +200,7 @@ it('settles an unrepresentable result from a valid large Ref and accepts the nex
         });
         const tool = sample.tools.find(item => item.name === 'inspect_text')!;
         const result = await turn.invoke({ kind: 'tool', appId: app.appId, toolId: tool.id, invocationId: 'large-result',
-            viewId, args: { text: ref }, refSlots: [{ param: 'text' }] }, { timeoutMs: 1500 });
+            viewId, args: { text: ref }, refSlots: ['text'] }, { timeoutMs: 1500 });
         expect(result).toMatchObject({ admitted: true, status: 'unknown', issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
         expect(await app.readReceipt('large-result')).toEqual(result);
         expect(await invoke(turn, sample, 'edit', 'write-after', { text: 'still working' }, viewId)).toMatchObject(completed);

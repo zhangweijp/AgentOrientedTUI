@@ -98,11 +98,10 @@ export function projectSnapshot(source: StoredSnapshot, input: unknown, canExpos
     const close = selectIds(grant.closeViewIds, new Set(source.views.filter(view => view.canClose && selection.has(view.id)).map(view => view.id)),
         invalidProject, '$.closeViewIds');
     const projectedRefs = Object.values(source.refs).flatMap(ref => {
-        const { ownerViewId: viewId, id: refId, scope, refType, itemType, valueSchema } = ref;
+        const { ownerViewId: viewId, id: refId, valueSchema } = ref;
         const allowed = refs.get(refSelectionKey(viewId, refId));
         if (!allowed || !selection.has(viewId)) return [];
-        return [Object.freeze({ ...allowed, scope, valueSchema: valueSchema as SnapshotMetadata['refs'][number]['valueSchema'],
-            ...(refType === undefined ? {} : { refType }), ...(itemType === undefined ? {} : { itemType }) })];
+        return [Object.freeze({ ...allowed, valueSchema })];
     });
     if (projectedRefs.length !== refs.size) return invalidProject('$.refs');
     const exposeTools = canExposeTools === undefined || canExposeTools();

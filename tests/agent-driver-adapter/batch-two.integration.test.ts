@@ -11,7 +11,6 @@ const contactsModule = new URL('../../sdk/tests/fixtures/batch-three-contacts.ts
 const draftModule = new URL('../fixtures/phase-five-mail.mjs', import.meta.url).href;
 const tool = 'mail-draft-set_recipients';
 const to = 'contacts.list.emails';
-const nativeTo = '$ref.' + to;
 const project: AppInteractionPolicy['project'] = ({ source }) => ({
     refs: Object.values(source.refs).map(ref => ({ viewId: ref.ownerViewId, refId: ref.id })),
     views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
@@ -66,7 +65,7 @@ async function adopt(desktop: IDesktop, apps: readonly RunningApp[]) {
                 const receivers = snapshot.views.filter(view => view.toolIds.includes(tool.id));
                 expect(receivers).toHaveLength(1);
                 return { kind: 'tool' as const, appId: snapshot.appId, toolId: tool.id, viewId: receivers[0]!.id, invocationId, args,
-                    ...(args.to === undefined ? {} : { refSlots: [{ param: 'to' }] }) };
+                    ...(args.to === undefined ? {} : { refSlots: ['to'] }) };
             }
             throw new Error('No observed Tool ' + name);
         } };
@@ -80,7 +79,7 @@ it('sends the exact two-App selection, freezes public Ref values across a Provid
     try {
         const contacts = await f.desktop.openApp('contacts', { policy });
         const mail = await f.openDraft();
-        const request = await run.step('Capture both Apps', [modelCall('capture', tool, { args: { to: nativeTo } })], async () => {
+        const request = await run.step('Capture both Apps', [modelCall('capture', tool, { args: { to }, refSlots: ['to'] })], async () => {
             await setBook(f.folder, 'updated contacts', CHANGED);
             await watchUntil(async () => {
                 const next = await contacts.preview();
@@ -90,11 +89,11 @@ it('sends the exact two-App selection, freezes public Ref values across a Provid
         expect(userText(request.body).join('\n')).toContain('original contacts');
         expect(userText(request.body).join('\n')).not.toContain('updated contacts');
         expect(wireTools(request.body).find((entry: { name: string }) => entry.name === tool)?.schema)
-            .toMatchObject({ required: ['args'], additionalProperties: false,
+            .toMatchObject({ required: ['args', 'refSlots'], additionalProperties: false,
                 properties: { args: { required: ['to'], additionalProperties: false } } });
         expect(run.results.get('capture')).toMatchObject({ outcomeStatus: 'succeeded' });
         expect(f.tried).toMatchObject([{ rawArgs: { to }, effectiveArgs: { to: ORIGINAL },
-            source: { instanceId: mail.instanceId }, refSources: [{ appId: contacts.appId, scope: 'public', param: 'to' }] }]);
+            source: { instanceId: mail.instanceId }, refSources: [{ appId: contacts.appId, targetPath: ['to'] }] }]);
         const { invocationId } = f.tried[0]!;
         expect(invocationId).not.toBe('capture');
         const original = await mail.readReceipt(invocationId);
@@ -102,7 +101,7 @@ it('sends the exact two-App selection, freezes public Ref values across a Provid
         expect(f.tried[0]?.refSources[0]?.snapshotId).not.toBe(f.tried[0]?.source.snapshotId);
 
         source.setAppEnabled('contacts', false);
-        const targetOnly = await run.step('The source is disabled', [modelCall('denied', tool, { args: { to: nativeTo } })]);
+        const targetOnly = await run.step('The source is disabled', [modelCall('denied', tool, { args: { to }, refSlots: ['to'] })]);
         expect(userText(targetOnly.body).join('\n')).not.toContain('app_id="contacts"');
         expect(run.results.get('denied')).toMatchObject({ outcomeStatus: 'rejected', error: { code: 'REF_NOT_VISIBLE' } });
         expect(f.tried).toHaveLength(1);

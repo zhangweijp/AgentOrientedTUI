@@ -14,7 +14,7 @@ const typeId = JSON.stringify([appId, viewType, 'edit_file']);
 const refId = JSON.stringify([appId, viewType, 'read_ref']);
 const target = { viewId, viewInstanceId, bindingVersion: 4 };
 const ordinary = compileToolParameters({ type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'], additionalProperties: false });
-const snapshotValue = compileToolParameters({ type: 'object', properties: { file: { 'x-aotui-ref-kind': 'File', 'x-aotui-ref-value': { type: 'object' } } }, required: ['file'], additionalProperties: false });
+const snapshotValue = compileToolParameters({ type: 'object', properties: { file: { type: 'object' } }, required: ['file'], additionalProperties: false });
 if (!ordinary.ok || !snapshotValue.ok) throw new Error('Snapshot fixtures must compile');
 const declaredTools = [
     {name:'edit_file', description:'Edit an opened FileView', inputSchema:ordinary.contract.schema},
@@ -26,8 +26,8 @@ function draft() {
     return {
         schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId, instanceId, sourceEpoch: 1,
         views: [{ toolIds:[typeId,refId], canClose:false, id: viewId, viewInstanceId, type: viewType, name: 'file-a', body: '# Current file' }],
-        refs: { [refKey(viewId, viewInstanceId, 'file')]: { valueSchema: { type: 'object' }, scope: 'protected', id: 'file', ownerViewId: viewId,
-            ownerViewInstanceId: viewInstanceId, refType: 'File', value: { path: 'a.txt' } } },
+        refs: { [refKey(viewId, viewInstanceId, 'file')]: { valueSchema: { type: 'object' }, id: 'file', ownerViewId: viewId,
+            ownerViewInstanceId: viewInstanceId, value: { path: 'a.txt' } } },
         tools: {
             [typeId]: { multiplicity: 'multiple', id: typeId, name: 'edit_file', viewType,  description: 'Edit an opened FileView',
                 inputSchema: ordinary.contract.schema },
@@ -190,8 +190,8 @@ describe('Published Snapshot', () => {
             const input = draft();
             input.refs = {
                 [key]: { valueSchema: fixtureJsonSchema,
-                    scope: 'protected', id: 'count', ownerViewId: viewId, ownerViewInstanceId: viewInstanceId,
-                    refType: 'Number', value: payload as any,
+                    id: 'count', ownerViewId: viewId, ownerViewInstanceId: viewInstanceId,
+                    value: payload as any,
                     ...(valueSchema === undefined ? {} : { valueSchema: valueSchema as any }),
                 },
             };

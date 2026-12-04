@@ -507,7 +507,7 @@ export const SYSTEM_TOOLS = Object.freeze({
     'system-expand_view': systemTool('expandView', 'Expand a collapsed ordinary View when the model budget allows it.', viewFields),
     'system-close_view': systemTool('closeView', 'Ask an independently closable View to close, including when collapsed.', viewFields),
     'system-inspect_ref': Object.freeze({ name: DESKTOP_TOOL_NAMES.inspectRef,
-        description: 'Read a visible Ref’s declared schema or the original value of a public Ref.', inputSchema: inspectRefSchema }),
+        description: 'Read a visible Ref’s declared schema or original frozen value.', inputSchema: inspectRefSchema }),
     'system-read_window_budget': systemTool('readWindowBudget', 'Read one page of the window budget report for this conversation.',
         { report_id: { type: 'string' }, page: { type: 'integer', minimum: 1 } }),
 });

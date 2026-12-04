@@ -249,15 +249,11 @@ export function validateCapturedSnapshot(
         for (const [key, value] of refEntries) {
             const path = '$.refs[' + JSON.stringify(key) + ']';
             const ref = obj(value, path);
-            exact(ref, ['id', 'ownerViewId', 'ownerViewInstanceId', 'scope', 'value', 'valueSchema'], path, ['refType', 'itemType']);
+            exact(ref, ['id', 'ownerViewId', 'ownerViewInstanceId', 'value', 'valueSchema'], path);
             const id = ref.id;
             if (!isRefId(id)) fail(path + '.id', 'Ref ID must match [A-Za-z_][A-Za-z0-9_]*.');
             const owner = str(ref.ownerViewId, path + '.ownerViewId');
             const instanceId = str(ref.ownerViewInstanceId, path + '.ownerViewInstanceId');
-            if (Object.hasOwn(ref, 'refType')) str(ref.refType, path + '.refType');
-            if (Object.hasOwn(ref, 'itemType')) str(ref.itemType, path + '.itemType');
-            if (ref.scope !== 'private' && ref.scope !== 'protected' && ref.scope !== 'public')
-                fail(path + '.scope', 'Unknown Ref scope');
             if (key !== refKey(owner, instanceId, id)) fail(path, 'Ref key does not match its owning View mount');
             if (mounted.get(owner)?.instanceId !== instanceId || mounted.get(owner)?.static) fail(path, 'Ref requires an ordinary current View instance');
             // The validated IDs and the two separators are ASCII.
@@ -267,8 +263,6 @@ export function validateCapturedSnapshot(
                 fail(path + '.id', 'Ref entry ' + entry + ' in $.refs needs shorter App, View, or Ref IDs to fit a complete address within ' +
                     MAX_REF_ADDRESS_BYTES + ' UTF-8 bytes.');
             }
-            if (Object.hasOwn(ref, 'itemType') && !Array.isArray(ref.value))
-                fail(path + '.itemType', 'An itemType requires an array value');
             const schema = obj(ref.valueSchema, path + '.valueSchema');
             if (!previousRef || !sameJson(previousRef.schema, schema)) {
                 const compiled = compileValueSchema(schema);

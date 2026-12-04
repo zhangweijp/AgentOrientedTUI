@@ -1,9 +1,9 @@
-import { createApp, defineViewType, refParam, type ToolResult } from '@aotui/sdk';
+import { createApp, defineViewType, type ToolResult } from '@aotui/sdk';
 type Note = Readonly<{ id: string; title: string; text: string }>;
 
 const NoteSchema = { type: 'object', properties: { id: { type: 'string' }, title: { type: 'string' }, text: { type: 'string' } }, required: ['id', 'title', 'text'], additionalProperties: false } as const;
-const noteRefOptions = { scope: 'private', refType: 'Note', schema: NoteSchema } as const;
-const notesRefOptions = { scope: 'private', refType: 'NoteList', itemType: 'Note', schema: { type: 'array', items: NoteSchema } as const } as const;
+const noteRefOptions = { schema: NoteSchema } as const;
+const notesRefOptions = { schema: { type: 'array', items: NoteSchema } as const } as const;
 const RootType = defineViewType({ name: 'Root', staticText:
     '# Notes Example Application Instruction\n\nOpen Notes from Workspace and select Refs from the Detail page.' });
 
@@ -27,18 +27,18 @@ function defineNotesViewTypes(setOpened: (open: boolean) => ToolResult,
 
     const NoteDetailType = defineViewType({ multiplicity: 'multiple', name: 'NoteDetail', idPrefix: 'detail', tools: {
             inspect_note: { description: 'Inspect a Note Ref; read the result in Note Detail.',
-                inputSchema: { type: 'object', properties: { note: refParam('Note', NoteSchema) }, required: ['note'], additionalProperties: false } as const,
+                inputSchema: { type: 'object', properties: { note: NoteSchema }, required: ['note'], additionalProperties: false } as const,
                 execute: ({ input }) => inspect([input.note]),
             },
             inspect_notes: { description: 'Inspect one complete Note list Ref; read Note Detail.',
-                inputSchema: { type: 'object', properties: { notes: refParam('NoteList', { type: 'array', items: NoteSchema, maxItems: 50 }) }, required: ['notes'], additionalProperties: false } as const,
+                inputSchema: { type: 'object', properties: { notes: { type: 'array', items: NoteSchema, maxItems: 50 } }, required: ['notes'], additionalProperties: false } as const,
                 execute: ({ input }) => inspect(input.notes),
             },
             inspect_selection: { description: 'Inspect ordered Note Refs, optionally with a primary Note and whole list; read Note Detail.',
                 inputSchema: { type: 'object', properties: {
-          selected: { type: 'array', items: refParam('Note', NoteSchema), maxItems: 50 },
-          primary: refParam('Note', NoteSchema),
-          whole: refParam('NoteList', { type: 'array', items: NoteSchema, maxItems: 50 }),
+          selected: { type: 'array', items: NoteSchema, maxItems: 50 },
+          primary: NoteSchema,
+          whole: { type: 'array', items: NoteSchema, maxItems: 50 },
         }, required: ['selected'], additionalProperties: false } as const,
                 execute: ({ input: { selected, primary, whole } }) =>
                     inspect([...selected, ...(primary ? [primary] : []), ...(whole ?? [])]),

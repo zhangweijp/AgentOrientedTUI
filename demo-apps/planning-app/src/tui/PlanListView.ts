@@ -1,15 +1,15 @@
 import type { FrameRef } from '@aotui/sdk';
 import type { Plan } from '../types.js';
-import { PlanSchema } from './ref-schemas.js';
+import { PlanSchema, planSummary } from './ref-schemas.js';
 
 const PlanList = { type: 'array', items: PlanSchema } as const;
 
 export function planListContent(ref: FrameRef, plans: Plan[], activePlan: Plan | null): string {
     const unfinishedPlans = plans.filter(plan => !plan.phases.length || plan.phases.some(phase => phase.status !== 'completed'));
-    const unfinished = ref('unfinished_plans', unfinishedPlans, { scope: 'private', itemType: 'Plan', schema: PlanList });
+    const unfinished = ref('unfinished_plans', unfinishedPlans.map(planSummary), { schema: PlanList });
     let active = 'No active plan.';
     if (activePlan) {
-        const selected = ref('active_plan', activePlan, { scope: 'private', refType: 'Plan', schema: PlanSchema });
+        const selected = ref('active_plan', planSummary(activePlan), { schema: PlanSchema });
         active = '## Active Plan\n\n' + selected.link(activePlan.title);
     }
     return [

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { canonicalJson, copyJson, copyWireJson, isSnapshotDataError, SnapshotDataError, type AppID, type AppObservation, type InspectRefResult,
-    type InvokeResult, type Issue, type RefSlot, type Turn, type TurnSelection, type WaitOptions } from '@aotui/core';
+    type InvokeResult, type Issue, type Turn, type TurnSelection, type WaitOptions } from '@aotui/core';
 import { parseRefAddress } from '@aotui/core/host';
 import type { AppDiscoveryInfo, CloseWaitResult, IDesktop, RunningApp } from '../index.js';
 import { captureSystemInput, PRESENTATION_WIRE_LIMITS, SYSTEM_TOOLS, toolReceivers, type AppTarget,
@@ -30,7 +30,7 @@ export interface BoundPresentation {
     readonly turnScope: string;
     deriveInvocationId(callId: string, consoleSlot?: number): string;
     invokeNative(name: string, args: unknown, callId: string, options?: NativeInvocationOptions): Promise<StandardInvocationResult>;
-    invokePtc(name: string, args: unknown, refSlots: readonly RefSlot[] | undefined, callId: string, consoleSlot: number,
+    invokePtc(name: string, args: unknown, refSlots: readonly string[] | undefined, callId: string, consoleSlot: number,
         options?: WaitOptions): Promise<BusinessResult>;
 }
 
@@ -294,7 +294,7 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
         if (result.status === 'rejected' && !result.admitted && result.issue.code === 'TOOL_INVALID_ARGS' &&
             result.issue.path?.startsWith('$.args')) {
             const hint = encoding.kind === 'native'
-                ? ' To pass a Ref, use "$ref.app_id.view_id.ref_id" with the literal "$ref." prefix.'
+                ? ' To pass a Ref, put its bare address in args and list that position in refSlots.'
                 : ' To pass a Ref, use ref("app_id.view_id.ref_id").';
             return { kind: 'invocation', result: Object.freeze({ ...result, issue: Object.freeze({
                 ...result.issue, message: result.issue.message + hint,
@@ -412,7 +412,7 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
             { kind: 'windowTransition', action: 'collapseApp', target, note: collapseNote };
     }
 
-    async function invokePtc(name: string, args: unknown, refSlots: readonly RefSlot[] | undefined, callId: string, consoleSlot: number,
+    async function invokePtc(name: string, args: unknown, refSlots: readonly string[] | undefined, callId: string, consoleSlot: number,
         wait?: WaitOptions): Promise<BusinessResult> {
         if (!turn.isCurrent) return inactiveCall();
         if (!nonEmpty(callId) || !Number.isSafeInteger(consoleSlot) || consoleSlot < 1)

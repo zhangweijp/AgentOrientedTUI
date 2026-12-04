@@ -3,7 +3,7 @@ import { createFrameCopier } from '@aotui/core/producer';
 import { describe, expect, it } from 'vitest';
 import schemaContractVectors from '../../../core/src/tool/schema-contract-vectors.json' with { type: 'json' };
 import { exportSchema } from './schema-export.js';
-import { defineViewType, refParam } from './view-type-tool.js';
+import { defineViewType } from './view-type-tool.js';
 import { collectFrameRefs } from '../app-factory/refs.js';
 import type { JsonSchemaObject, StandardJSONSchemaV1 } from './schema-types.js';
 
@@ -51,7 +51,7 @@ describe('exportSchema', () => {
     expect(openRoot.contract.validateResolvedInput({ ...business, extra: 1 })).toMatchObject({ ok: true });
   });
 
-  it('locates an incompatible dialect, unsupported keywords, and a nominal value export', () => {
+  it('locates an incompatible dialect and unsupported keywords', () => {
     expect(() => exportSchema(standard({ $schema: 'http://json-schema.org/draft-07/schema#', type: 'integer' })))
       .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_UNSUPPORTED', path: '$.$schema' }));
     const view = defineViewType<object>();
@@ -59,8 +59,6 @@ describe('exportSchema', () => {
       tools: { submit: { description: 'test', inputSchema, execute: () => ({ success: true }) } } });
     expect(() => declaration(standard({ type: 'object', properties: { value: { type: 'string', pattern: '^abc' } } })))
       .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_UNSUPPORTED', path: '$.properties.value.pattern' }));
-    expect(() => declaration({ type: 'object', properties: { item: refParam('Doc', standard({ type: 'string', format: 'email' })) } }))
-      .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_UNSUPPORTED', path: '$.properties.item["x-aotui-ref-value"].format' }));
     expect(() => declaration({ type: 'object', oneOf: [{ type: 'object' }] }))
       .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_UNSUPPORTED', path: '$.oneOf' }));
     let getterCalls = 0;
@@ -70,13 +68,10 @@ describe('exportSchema', () => {
     expect(getterCalls).toBe(0);
   });
 
-  it('accepts an arbitrary JSON field and requires a declared shape for refParam', () => {
+  it('accepts an arbitrary JSON field and requires a declared shape for a published Ref', () => {
     const ordinary = compileToolParameters(exportSchema({ type: 'object', properties: { body: {} } }));
     expect(ordinary).toMatchObject({ ok: true, contract: { schema: { properties: { body: {} } } } });
-    const ref = compileToolParameters(exportSchema({ type: 'object', properties: { item: refParam('Item', {}) } }));
-    expect(ref).toMatchObject({ ok: false, issue: {
-      code: 'PARAMETER_DECLARATION_INVALID', path: '$.properties.item["x-aotui-ref-value"]',
-    } });
+    expect(compileValueSchema({})).toMatchObject({ ok: false, issue: { code: 'PARAMETER_DECLARATION_INVALID', path: '$' } });
   });
 
   it('preserves property and default data with tilde-prefixed names', () => {
@@ -87,7 +82,7 @@ describe('exportSchema', () => {
     expect(exportSchema(input)).toEqual(input);
   });
 
-  it('rejects hidden author-library fields as non-JSON and accepts the portable Ref structure', () => {
+  it('rejects hidden author-library fields as non-JSON and accepts a portable business structure', () => {
     const raw = { type: 'object', properties: { path: { type: 'string' } } };
     for (const key of ['~kind', '~refine', '~metadata']) {
       const rule = Object.defineProperty({ ...raw.properties.path }, key, { value: 'not part of JSON' });
@@ -98,8 +93,7 @@ describe('exportSchema', () => {
     const defaultValue = Object.defineProperty({}, '~kind', { value: 'String' });
     expect(() => exportSchema({ type: 'object', properties: { item: { default: defaultValue } } }))
       .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_INVALID', path: '$.properties.item.default.~kind' }));
-    const field = refParam('Note', { type: 'object' });
-    expect(Reflect.ownKeys(field)).toEqual(['x-aotui-ref-kind', 'x-aotui-ref-value']);
+    const field = { type: 'object' };
     const input = { type: 'object', properties: { item: field } };
     expect(compileToolParameters(exportSchema(input))).toMatchObject({ ok: true });
     const altered = Object.defineProperty({ ...field }, '~unsafe', { value: true });
@@ -260,24 +254,19 @@ describe('exportSchema', () => {
     (_name, vector) => {
       const exported = exportSchema(vector.schema);
       const compiled = compileValueSchema(exported);
-      const nominal = compileToolParameters(exportSchema({ type: 'object', properties: { item: refParam('Item', vector.schema) }, required: ['item'] }));
       if (vector.expect !== 'valid') {
         const code = vector.expect === 'unsupported' ? 'PARAMETER_DECLARATION_UNSUPPORTED' : 'PARAMETER_DECLARATION_INVALID';
         expect(compiled).toMatchObject({ ok: false, issue: { code } });
-        expect(nominal).toMatchObject({ ok: false, issue: { code } });
         if (vector.issuePath) {
           expect(compiled).toMatchObject({ issue: { path: vector.issuePath } });
-          expect(nominal).toMatchObject({ issue: { path: '$.properties.item["x-aotui-ref-value"]' + vector.issuePath.slice(1) } });
         }
         return;
       }
       expect(compiled.ok).toBe(true);
-      expect(nominal.ok).toBe(true);
-      if (!compiled.ok || !nominal.ok) throw new Error('Expected valid value schema vector');
+      if (!compiled.ok) throw new Error('Expected valid Ref value schema vector');
       for (const [values, ok] of [[vector.validValues, true], [vector.invalidValues, false]] as const) {
         for (const value of values) {
           expect(compiled.validate(value) === undefined).toBe(ok);
-          expect(nominal.contract.validateResolvedInput({ item: value }).ok).toBe(ok);
         }
       }
     },
@@ -288,9 +277,8 @@ it('checks Ref IDs and preserves the declared Schema while formatting simple loc
   const targets: string[] = [];
   const person = standard({ type: 'object', properties: { 'display.name': { type: 'string' } }, required: ['display.name'] }, targets);
   const payload = { 'display.name': '小梅' };
-  const options = { scope: 'protected', schema: person } as const;
-  const listOptions = { scope: 'protected', itemType: 'Person',
-    schema: standard({ type: 'array', items: { type: 'object' } }) } as const;
+  const options = { schema: person } as const;
+  const listOptions = { schema: standard({ type: 'array', items: { type: 'object' } }) } as const;
   const { refs: [captured, array, typed] } = collectFrameRefs(({ ref }) => {
     for (const id of ['2fa', 'items[0]', 'items.name', '$note', '名字']) {
       expect(() => ref(id, payload, options)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref ' + id }));
@@ -299,21 +287,21 @@ it('checks Ref IDs and preserves the declared Schema while formatting simple loc
     expect(published.link('小梅')).toBe('[小梅](_person2)');
     const list = ref('people', [payload], listOptions);
     expect(list.link('People')).toBe('[People](people)');
-    const typedRoot = ref('team', [payload], { ...listOptions, refType: 'People' });
+    const typedRoot = ref('team', [payload], { ...listOptions });
     expect(typedRoot.link('Team')).toBe('[Team](team)');
     expect(typedRoot.link('小梅', 0)).toBe('[小梅](team[0])');
-    expect(() => ref('person', payload, { ...options, itemType: 'Person' }))
-      .toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref person.itemType' }));
+    expect(() => ref('person', payload, { ...options, itemType: 'Person' } as typeof options))
+      .toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref person.options' }));
     expect(list.link('小梅', 0)).toBe('[小梅](people[0])');
     expect(list.link('First [note]\nNext', 0)).toBe('[First \\[note\\]&#10;Next](people[0])');
     expect(() => list.link('Missing', 1)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID' }));
   }, createFrameCopier());
   expect(targets).toEqual(['draft-2020-12']);
   expect(captured).toMatchObject({
-    id: '_person2', scope: 'protected', value: payload,
+    id: '_person2', value: payload,
     valueSchema: { type: 'object', properties: { 'display.name': { type: 'string' } } },
   });
   expect(captured).not.toHaveProperty('refType');
-  expect(array).toMatchObject({ id: 'people', scope: 'protected', itemType: 'Person' });
-  expect(typed).toMatchObject({ id: 'team', scope: 'protected', refType: 'People', itemType: 'Person' });
+  expect(array).toMatchObject({ id: 'people' });
+  expect(typed).toMatchObject({ id: 'team' });
 });

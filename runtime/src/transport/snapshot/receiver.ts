@@ -105,14 +105,13 @@ function frameData(raw: unknown, types: ReadonlyMap<string, ExecutionViewType>, 
     const refs: Record<string, unknown> = Object.create(null);
     for (const [index, rawRef] of array(frame.refs, '$.frame.refs').entries()) {
         const path = '$.frame.refs[' + index + ']';
-        const { viewId, id, scope, refType, itemType, valueSchema, value } =
-            record(rawRef, ['viewId', 'id', 'scope', 'valueSchema', 'value'], path, ['refType', 'itemType']);
+        const { viewId, id, valueSchema, value } =
+            record(rawRef, ['viewId', 'id', 'valueSchema', 'value'], path);
         const owner = typeof viewId === 'string' ? openings.get(viewId) : undefined;
         if (!owner || owner.static) invalid(path + '.viewId', 'A Ref requires an ordinary View in the complete frame');
         const key = JSON.stringify([viewId, owner.viewInstanceId, id]);
         if (Object.hasOwn(refs, key)) invalid(path + '.id', 'Duplicate Ref in App frame');
-        refs[key] = { id, ownerViewId: viewId, ownerViewInstanceId: owner.viewInstanceId, scope, valueSchema,
-            ...(refType === undefined ? {} : { refType }), ...(itemType === undefined ? {} : { itemType }),
+        refs[key] = { id, ownerViewId: viewId, ownerViewInstanceId: owner.viewInstanceId, valueSchema,
             value };
     }
     return { sourceEpoch, views, refs, tools, ...(Object.keys(viewContexts).length ? { viewContexts } : {}) };

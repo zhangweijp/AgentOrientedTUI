@@ -18,7 +18,7 @@ const { createApp, defineViewType } = await import(pathToFileURL(resolve(entry))
 const Page = defineViewType()({
     name: 'Page', multiplicity: 'multiple', onClose: { execute: () => ({ success: true }) },
 });
-const refOptions = { scope: 'private', schema: { type: 'array', items: { type: 'string' } } };
+const refOptions = { schema: { type: 'array', items: { type: 'string' } } };
 const appName = 'measure';
 const identity = { appId: appName, instanceId: 'instance' };
 let author;
@@ -29,7 +29,7 @@ const factory = createApp({ app_name: appName, initialize(app) {
     assert.equal(app.publish(() => []).ok, true);
 } });
 let hello;
-factory.connect(packet => { hello = packet; })({ type: 'hello', protocol: 'aotui-app', major: 7 });
+factory.connect(packet => { hello = packet; })({ type: 'hello', protocol: 'aotui-app', major: 8 });
 const receive = factory.connect(packet => deliver?.(packet));
 receive({ type: 'hello', protocol: hello.protocol, major: hello.major });
 async function request(type, fields) {

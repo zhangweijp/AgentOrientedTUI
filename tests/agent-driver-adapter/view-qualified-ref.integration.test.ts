@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { createRuntime } from '@aotui/runtime';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 
-it('selects same-name lists and elements by View through SDK, Worker and Source, preserving typed display and Turn lifetime', async () => {
+it('selects same-name lists and elements by View through SDK, Worker and Source, preserving original data and Turn lifetime', async () => {
     const data = await mkdtemp(join(tmpdir(), 'aotui-view-refs-'));
     const runtime = createRuntime({ worker: { timeoutMs: 5000, maxWorkers: 1 } });
     let source: SemanticAOTUIDrivenSource | undefined;
@@ -25,8 +25,8 @@ it('selects same-name lists and elements by View through SDK, Worker and Source,
         const observe = async () => {
             const context = await source!.getContext(); contexts.push(context); await context.adopt!(); return context;
         };
-        const call = (context: typeof contexts[number], type: string, name: string, input: Record<string, unknown>) =>
-            context.executeTool!(`refviews-${type}-${name}`, { ...(type === 'Guide' ? {} : { view_id: a }), args: input }, 'viewrefs-' + sequence++);
+        const call = (context: typeof contexts[number], type: string, name: string, input: Record<string, unknown>, refSlots: string[] = []) =>
+            context.executeTool!(`refviews-${type}-${name}`, { ...(type === 'Guide' ? {} : { view_id: a }), args: input, refSlots }, 'viewrefs-' + sequence++);
         let current = await observe(); const original = current;
         const messages = current.messages.map(message => String(message.content)).join('\n');
         expect(messages).toContain('[Design A](completed_phases[0])');
@@ -38,47 +38,45 @@ it('selects same-name lists and elements by View through SDK, Worker and Source,
         expect(await current.executeTool!('system-inspect_ref', { address, mode: 'schema' }, 'describe-list')).toMatchObject({
             outcomeStatus: 'succeeded', result: { schema: { type: 'array', items: { required: ['owner', 'title'] } }, path: [] },
         });
-        expect(await current.executeTool!('system-inspect_ref', { address, mode: 'value' }, 'deny-direct-read')).toMatchObject({
-            outcomeStatus: 'rejected', error: { code: 'REF_VALUE_PRIVATE' },
+        expect(await current.executeTool!('system-inspect_ref', { address, mode: 'value' }, 'read-list')).toMatchObject({
+            outcomeStatus: 'succeeded', result: { value: [{ owner: 'A' }] },
         });
         for (const [view, owner] of [[a, 'A'], [b, 'B']]) {
-            expect(await call(current, 'Phases', 'read_item', { phase: '$ref.refviews.' + view + '.completed_phases[0]' }))
+            expect(await call(current, 'Phases', 'read_item', { phase: 'refviews.' + view + '.completed_phases[0]' }, ['phase']))
                 .toMatchObject({ outcomeStatus: 'succeeded', result: { owner, readonly: true } });
-            expect(await call(current, 'Phases', 'read_list', { phases: '$ref.refviews.' + view + '.completed_phases' }))
+            expect(await call(current, 'Phases', 'read_list', { phases: 'refviews.' + view + '.completed_phases' }, ['phases']))
                 .toMatchObject({ outcomeStatus: 'succeeded', result: { owners: [owner], readonly: true } });
         }
         for (const [phase, code] of [['completed_phases[0]', 'TOOL_INVALID_ARGS'],
-            ['refviews.' + a + '.completed_phases[0]', 'TOOL_INVALID_ARGS'],
-            ['$ref.refviews.' + b + '.Phase:completed_phases[0]', 'TOOL_INVALID_ARGS']]) {
-            expect(await call(current, 'Phases', 'read_item', { phase }))
+            ['refviews.' + b + '.Phase:completed_phases[0]', 'TOOL_INVALID_ARGS']]) {
+            expect(await call(current, 'Phases', 'read_item', { phase }, ['phase']))
                 .toMatchObject({ outcomeStatus: 'rejected', error: { code } });
         }
         const unmarked = await call(current, 'Phases', 'read_item', { phase: 'refviews.' + a + '.completed_phases[0]' });
         expect(unmarked).toMatchObject({ outcomeStatus: 'rejected', error: {
             code: 'TOOL_INVALID_ARGS', message: expect.stringContaining('$.args.phase'),
         } });
-        expect(unmarked?.error?.message).toContain('not marked as a Ref');
-        expect(unmarked?.error?.message).toContain('literal "$ref." prefix');
-        expect(await call(current, 'Phases', 'read_item', { phase: '$ref.refviews.' + b + '.completed_phases[0].owner' }))
-            .toMatchObject({ outcomeStatus: 'rejected', error: { code: 'REF_TYPE_MISMATCH' } });
-        for (const phase of ['$ref.refviews.missing.completed_phases[0]', '$ref.refviews.Phases.completed_phases[0]']) {
-            expect(await call(current, 'Phases', 'read_item', { phase }))
+        expect(unmarked?.error?.message).toContain('refSlots');
+        expect(await call(current, 'Phases', 'read_item', { phase: 'refviews.' + b + '.completed_phases[0].owner' }, ['phase']))
+            .toMatchObject({ outcomeStatus: 'rejected', error: { code: 'REF_VALUE_UNSUPPORTED' } });
+        for (const phase of ['refviews.missing.completed_phases[0]', 'refviews.Phases.completed_phases[0]']) {
+            expect(await call(current, 'Phases', 'read_item', { phase }, ['phase']))
                 .toMatchObject({ outcomeStatus: 'rejected', error: { code: 'REF_NOT_VISIBLE' } });
         }
         expect(await call(current, 'Guide', 'update_b', {})).toMatchObject({ outcomeStatus: 'succeeded' });
-        expect(await call(original, 'Phases', 'read_item', { phase: '$ref.refviews.' + b + '.completed_phases[0]' }))
+        expect(await call(original, 'Phases', 'read_item', { phase: 'refviews.' + b + '.completed_phases[0]' }, ['phase']))
             .toMatchObject({ outcomeStatus: 'succeeded', result: { owner: 'B' } });
         current = await observe();
-        expect(await call(original, 'Phases', 'read_item', { phase: '$ref.refviews.' + b + '.completed_phases[0]' }))
+        expect(await call(original, 'Phases', 'read_item', { phase: 'refviews.' + b + '.completed_phases[0]' }, ['phase']))
             .toMatchObject({ outcomeStatus: 'rejected' });
-        expect(await call(current, 'Phases', 'read_item', { phase: '$ref.refviews.' + b + '.completed_phases[0]' }))
+        expect(await call(current, 'Phases', 'read_item', { phase: 'refviews.' + b + '.completed_phases[0]' }, ['phase']))
             .toMatchObject({ outcomeStatus: 'succeeded', result: { owner: 'B updated' } });
         expect(await call(current, 'Guide', 'close_b', {})).toMatchObject({ outcomeStatus: 'succeeded' });
         current = await observe();
         expect(current.tools['refviews-Phases-read_item']).toBeDefined();
-        expect(await call(current, 'Phases', 'read_item', { phase: '$ref.refviews.' + b + '.completed_phases[0]' }))
+        expect(await call(current, 'Phases', 'read_item', { phase: 'refviews.' + b + '.completed_phases[0]' }, ['phase']))
             .toMatchObject({ outcomeStatus: 'rejected', error: { code: 'REF_NOT_VISIBLE' } });
-        expect(await call(current, 'Phases', 'read_item', { phase: '$ref.refviews.' + a + '.completed_phases[0]' }))
+        expect(await call(current, 'Phases', 'read_item', { phase: 'refviews.' + a + '.completed_phases[0]' }, ['phase']))
             .toMatchObject({ outcomeStatus: 'succeeded', result: { owner: 'A' } });
     } finally {
         for (const context of contexts) await context.release?.();

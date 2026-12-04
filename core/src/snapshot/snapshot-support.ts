@@ -18,7 +18,6 @@ export function snapshotId(appId: string, instanceId: string, revision: number):
 export const SNAPSHOT_RECEIVE_LIMITS = Object.freeze({ ...LOCAL_JSON_LIMITS, maxApproxBytes: 48 * 1024 * 1024 });
 export const INVOCATION_INPUT_LIMITS = Object.freeze({ ...LOCAL_JSON_LIMITS, maxApproxBytes: 32 * 1024 * 1024 });
 export const EXECUTION_ALLOCATION_LIMITS = Object.freeze({ ...LOCAL_JSON_LIMITS, maxDepth: 164, maxApproxBytes: 48 * 1024 * 1024 });
-export const REF_SOURCE_ESTIMATE_BYTES = 256;
 const KiB = 1024;
 
 // Actual Schema compilation safety, not a field quota on a published Frame.

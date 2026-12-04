@@ -24,7 +24,7 @@ export default createApp({
                     execute: ({ input }) => open(input.name),
                 },
                 reload_a: { description: 'Read A.txt again.', execute: () => reload() },
-                disable_a: { description: 'Make A.txt read-only and restrict its Ref to its own page.', execute: () => disable() },
+                disable_a: { description: 'Make A.txt read-only. Its current text remains available on its page.', execute: () => disable() },
             },
         });
         const File = defineViewType<FileContext>()({
@@ -53,7 +53,7 @@ export default createApp({
             }), ...Array.from(state.files, ([name, file]) => {
                 const writable = name !== 'A.txt' || state.aWritable;
                 return File.frame(({ ref }) => {
-                    const content = ref('content', file.text, { scope: writable ? 'public' : 'private', schema: textSchema });
+                    const content = ref('content', file.text, { schema: textSchema });
                     return {
                         key: name, name, body: name + '\n' + file.text + '\n' + content.link('Content'),
                         context: { name, version: file.version, writable },

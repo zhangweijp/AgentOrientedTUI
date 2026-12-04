@@ -37,7 +37,7 @@ try {
         let receipt;
         try {
             await context.adopt();
-            receipt = await context.executeTool(inspect, { view_id: selectedViewId, args: { selected: `$ref.${appId}.${selectedViewId}.selected` } }, 'inspect-1');
+            receipt = await context.executeTool(inspect, { view_id: selectedViewId, args: { selected: `${appId}.${selectedViewId}.selected` }, refSlots: ['selected'] }, 'inspect-1');
             if (receipt.outcomeStatus !== 'succeeded') throw new Error(`Inspection failed: ${JSON.stringify(receipt)}`);
         } finally {
             await context.release();

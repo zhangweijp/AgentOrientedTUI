@@ -47,9 +47,9 @@ console.log(JSON.stringify(await runManagedHost(process.argv[2], process.env.AOT
     facts.standardHost = JSON.parse(managedOutput.stdout);
     const wireApp = path.join(folder, 'independent-v7');
     await fs.mkdir(wireApp);
-    await fs.copyFile(new URL('./fixtures/raw-app-v7.mjs', import.meta.url), path.join(wireApp, 'app.mjs'));
-    const vectors = JSON.parse(await fs.readFile(path.join(consumer, 'node_modules/@aotui/runtime/examples/app-protocol-v7-vectors.json'), 'utf8'));
-    await fs.writeFile(path.join(wireApp, 'app-protocol-v7-vectors.json'), JSON.stringify(vectors));
+    await fs.copyFile(new URL('./fixtures/raw-app-v8.mjs', import.meta.url), path.join(wireApp, 'app.mjs'));
+    const vectors = JSON.parse(await fs.readFile(path.join(consumer, 'node_modules/@aotui/runtime/examples/app-protocol-v8-vectors.json'), 'utf8'));
+    await fs.writeFile(path.join(wireApp, 'app-protocol-v8-vectors.json'), JSON.stringify(vectors));
     const wireRunner = path.join(folder, 'wire-runner.mjs');
     await fs.writeFile(wireRunner, `import assert from 'node:assert/strict';
 import { createRuntime } from '@aotui/runtime';
@@ -75,7 +75,7 @@ try {
  const closing = await app.beginClose().wait();
  assert.equal(closing.report.resourcesReleased, true);
  assert.equal(closing.report.appCleanup[0].status, 'completed');
- console.log(JSON.stringify({ protocol: 'aotui-app', major: 7, handlerEntries: result.result.result.data.entered, resourcesReleased: true }));
+ console.log(JSON.stringify({ protocol: 'aotui-app', major: 8, handlerEntries: result.result.result.data.entered, resourcesReleased: true }));
 } finally { assert.equal((await runtime.beginClose().completion).resourcesReleased, true); }
 `);
     const hostImports = path.join(folder, 'host-imports.mjs');
@@ -100,7 +100,7 @@ import { ideEntryForRoute } from '@agentina/aotui-ide';`;
     const ideTypeAssertions = `const ideFactory: TUIAppFactory = ideDefault;
 const ideConnect: TUIAppFactory['connect'] = ideFactory.connect;
 void [ideConnect, ideFactory];`;
-    await fs.writeFile(path.join(folder, 'sdk-types.ts'), `import { createApp, defineViewType, refParam, type ArgsOf, type AppLifecycleCallbacks, type FrameRef } from '@aotui/sdk';
+    await fs.writeFile(path.join(folder, 'sdk-types.ts'), `import { createApp, defineViewType, type ArgsOf, type AppLifecycleCallbacks, type FrameRef } from '@aotui/sdk';
 // @ts-expect-error Ref registration is scoped to the Frame callback.
 import { ref } from '@aotui/sdk';
 // @ts-expect-error One scoped declaration handles object and array Refs.
@@ -125,7 +125,7 @@ const Counter = defineViewType({ name: 'Counter', multiplicity: 'multiple', idPr
  },
  inspect_record: {
   description: 'Inspect the displayed record.',
-  inputSchema: { type: 'object', properties: { record: refParam('Record', RecordSchema) }, required: ['record'] },
+  inputSchema: { type: 'object', properties: { record: RecordSchema }, required: ['record'] },
   execute({ input }) {
    const id: string = input.record.id;
    // @ts-expect-error The resolved value is an object.
@@ -144,7 +144,7 @@ export type CounterRefArgs = ArgsOf<typeof Counter.tools.inspect_record>;
 const owner: AppLifecycleCallbacks = { async close() {} };
 ${refOnly ? '' : ideTypeAssertions}
 function recordLink(ref: FrameRef) {
- return ref('current_record', { id: 'record-1' }, { scope: 'protected', refType: 'Record', schema: RecordSchema }).link('Current record');
+ return ref('current_record', { id: 'record-1' }, { schema: RecordSchema }).link('Current record');
 }
 function rejectOldFrames(type: typeof Counter) {
  // @ts-expect-error Frame objects accept only page data.
@@ -196,7 +196,7 @@ export const findApp = (desktop: IDesktop, appId: AppID, instanceId: string) => 
     const witnessPath = path.join(folder, 'ref-witness.jsonl');
     await fs.writeFile(witnessPath, '', { flag: 'wx' });
     await fs.writeFile(toolAppPath, `import { appendFileSync } from 'node:fs';
-import { createApp, defineViewType, refParam } from '@aotui/sdk';
+import { createApp, defineViewType } from '@aotui/sdk';
 const string = { type: 'string' };
 const FileSchema = { type: 'object', properties: { filePath: string, content: string }, required: ['filePath', 'content'] };
 const filePath = '/open/a.txt';
@@ -228,7 +228,7 @@ export default createApp({
    },
    inspect_snapshot: {
     description: 'Inspect a complete File Ref.',
-    inputSchema: { type: 'object', properties: { record: refParam('File', FileSchema) }, required: ['record'] },
+    inputSchema: { type: 'object', properties: { record: FileSchema }, required: ['record'] },
     execute({ input }) {
      witness({ stage: 'handler-entry', name: 'inspect_snapshot' });
      witness({ stage: 'ref-payload', name: 'inspect_snapshot', payload: input.record, frozen: Object.isFrozen(input.record) });
@@ -240,7 +240,7 @@ export default createApp({
   app.registerLifecycle({ close() {} });
   function publish() {
    return app.publish(() => [Guide.frame(), File.frame(({ ref }) => {
-    const current = ref('current_file', { filePath, content }, { scope: 'protected', refType: 'File',
+    const current = ref('current_file', { filePath, content }, {
       schema: FileSchema });
     return { key: filePath, body: current.link('Current file') + '\\n\\n' + content, context: { filePath } };
    })]);
@@ -272,7 +272,7 @@ try {
  assert.equal(preview.status, 'previewed');
  const receiver = preview.views.find(view => view.type === 'FileDetail')?.id;
  assert.ok(receiver);
- const address = '$ref.' + appId + '.' + receiver + '.current_file';
+ const address = appId + '.' + receiver + '.current_file';
  assert.equal(appId, 'package_type_tool_consumer');
  source = new SemanticAOTUIDrivenSource(desktop, { includeInstruction: false, instruction: 'Isolated SDK and Runtime Ref consumer verification.' });
  async function captureReady() {
@@ -295,7 +295,7 @@ try {
  }
  context = await captureReady();
  const editName = toolName(context, 'edit_file'), refName = toolName(context, 'inspect_snapshot');
- const inspected = await context.executeTool(refName, { view_id: receiver, args: { record: address } }, 'snapshot-before-edit');
+ const inspected = await context.executeTool(refName, { view_id: receiver, args: { record: address }, refSlots: ['record'] }, 'snapshot-before-edit');
  assert.equal(inspected?.outcomeStatus, 'succeeded', JSON.stringify(inspected));
  assert.equal(inspected.result?.message, 'Snapshot inspected.');
  assert.ok(!JSON.stringify(inspected).includes('OLD_PACKAGE_VIEW_VALUE'));
@@ -317,7 +317,7 @@ try {
  const latest = context.messages.map(message => String(message.content)).join('\\n');
  assert.ok(latest.includes('NEW_PACKAGE_VIEW_VALUE'), 'A fresh Source context observes the updated FileDetail View');
  assert.ok(!latest.includes('OLD_PACKAGE_VIEW_VALUE'), 'The old FileDetail snapshot is not retained as current');
- const latestRef = await context.executeTool(toolName(context, 'inspect_snapshot'), { view_id: receiver, args: { record: address } }, 'snapshot-after-edit');
+ const latestRef = await context.executeTool(toolName(context, 'inspect_snapshot'), { view_id: receiver, args: { record: address }, refSlots: ['record'] }, 'snapshot-after-edit');
  assert.equal(latestRef?.outcomeStatus, 'succeeded', JSON.stringify(latestRef));
  assert.equal(latestRef.result?.message, 'Snapshot inspected.');
  assert.ok(!JSON.stringify(latestRef).includes('NEW_PACKAGE_VIEW_VALUE'));

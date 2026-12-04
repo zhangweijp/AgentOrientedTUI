@@ -32,7 +32,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { isMainThread, threadId } from 'node:worker_threads';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createApp, defineViewType, refParam } from ${JSON.stringify(sdk)};
+import { createApp, defineViewType } from ${JSON.stringify(sdk)};
 export default createApp({ app_name: ${JSON.stringify(name)}, async initialize(app) {
     if (isMainThread || 'document' in globalThis) throw Error('Expected plain Node Worker');
     const launch = app.launchConfig;
@@ -57,7 +57,7 @@ export default createApp({ app_name: ${JSON.stringify(name)}, async initialize(a
     const Guide = defineViewType({ name: 'Guide', staticText: '# File guide' });
     const Detail = defineViewType()({ name: 'Detail', multiplicity: 'multiple', tools: {
         edit: { description: 'Write text to the selected file', inputSchema: { type: 'object', properties: {
-                selected: refParam('File', File), text: Text,
+                selected: File, text: Text,
             }, required: ['selected', 'text'] }, enabled: ({ context }) => context.write,
             execute({ input, context }) {
                 if (input.selected.name !== context.name) return { success: false,
@@ -75,7 +75,7 @@ export default createApp({ app_name: ${JSON.stringify(name)}, async initialize(a
             if (mode === 'fault') throw Error('View projection failed');
             const entries = mode === 'close' ? [a] : [a, b];
             return [Guide.frame(), Index.frame({ body: 'File controls' }), ...entries.map(name => Detail.frame(({ ref }) => {
-                const selection = ref('selection', { name }, { refType: 'File', schema: File, scope: 'public' });
+                const selection = ref('selection', { name }, { schema: File });
                 return { key: name, name, body: readFileSync(path(name), 'utf8') + '\\n' + selection.link('Selected file'),
                     context: { name, write: mode !== 'disable' || name === 'A.txt' } };
             }))];
@@ -111,7 +111,7 @@ it('uses a packed SDK factory and stable native alias when the original receiver
         const b = metadataView.views.find(view => view.name === 'B.txt')!;
         const edit = running.appId + '-Detail-edit';
         const route = (viewId: string, text: string) => ({
-            view_id: viewId, args: { selected: '$ref.' + running.appId + '.' + viewId + '.selection', text },
+            view_id: viewId, args: { selected: running.appId + '.' + viewId + '.selection', text }, refSlots: ['selected'],
         });
         const prepare = async () => {
             const context = await source.getContext();
@@ -120,8 +120,8 @@ it('uses a packed SDK factory and stable native alias when the original receiver
         };
         const original = await prepare();
         const schema = original.tools[edit]!.inputSchema;
-        expect(schema).toMatchObject({ jsonSchema: { required: ['view_id', 'args'], properties: {
-            view_id: { type: 'string' }, args: { required: ['selected', 'text'], properties: { selected: { type: 'string' } } },
+        expect(schema).toMatchObject({ jsonSchema: { required: ['view_id', 'args', 'refSlots'], properties: {
+            view_id: { type: 'string' }, args: { required: ['selected', 'text'], properties: { selected: { anyOf: [{ type: 'object' }, { type: 'string' }] } } },
         } } });
         const rendered = original.messages.flatMap(item => viewBlocks(item.content));
         expect(rendered.some(item => item.includes('# File guide'))).toBe(true);
@@ -241,7 +241,7 @@ it.each(['shared', 'independent'] as const)('checks ViewType ownership through a
 import { defineViewType } from ${JSON.stringify(sdkName)};
 export const Guideline = defineViewType({ name: 'Guide', staticText: '# Shared declaration' });
 export function selectionLink(ref) {
-    return ref('item', 'Shared value', { schema: { type: 'string' }, scope: 'public' }).link('Shared item');
+    return ref('item', 'Shared value', { schema: { type: 'string' } }).link('Shared item');
 }
 `);
         const sideEffect = join(setup.folder, 'registered');
@@ -267,7 +267,7 @@ export default createApp({ app_name: 'cross_sdk', initialize(app) {
             { id: 'Selection', body: '[Shared item](item)' },
         ] });
         expect(await inspectObservation(desktop, app)).toMatchObject({ status: 'observed', observation: {
-            refs: [{ viewId: 'Selection', refId: 'item', scope: 'public' }],
+            refs: [{ viewId: 'Selection', refId: 'item' }],
         } });
     } finally {
         expect(await runtime.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });

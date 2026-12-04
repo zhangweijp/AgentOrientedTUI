@@ -1,5 +1,5 @@
 {
-  "version": "aotui-ref-conformance-03",
+  "version": "aotui-ref-conformance-04",
   "parseRefAddress": [
     {
       "name": "root_basic",
@@ -757,8 +757,6 @@
           "viewId": "editor",
           "viewInstanceId": "m:1",
           "id": "doc",
-          "scope": "protected",
-          "refType": "Document",
           "valueSchema": {
             "type": "object",
             "properties": {
@@ -768,7 +766,7 @@
               "count": {
                 "type": "integer"
               },
-              "姓名": {
+              "\u59d3\u540d": {
                 "type": "string"
               },
               "refLikeString": {
@@ -793,7 +791,7 @@
             "required": [
               "title",
               "count",
-              "姓名",
+              "\u59d3\u540d",
               "refLikeString",
               "escapedLikeString",
               "numericKeyObj"
@@ -803,7 +801,7 @@
           "value": {
             "title": "Spec Draft",
             "count": 7,
-            "姓名": "张三",
+            "\u59d3\u540d": "\u5f20\u4e09",
             "refLikeString": "$ref.app.editor.doc.title",
             "escapedLikeString": "$$ref.keep",
             "numericKeyObj": {
@@ -815,9 +813,6 @@
           "viewId": "editor",
           "viewInstanceId": "m:1",
           "id": "tasks",
-          "scope": "public",
-          "refType": "TaskList",
-          "itemType": "Task",
           "valueSchema": {
             "type": "array",
             "items": {
@@ -852,8 +847,6 @@
           "viewId": "editor",
           "viewInstanceId": "m:1",
           "id": "plainList",
-          "scope": "public",
-          "refType": "Task",
           "valueSchema": {
             "type": "array",
             "items": {
@@ -884,8 +877,6 @@
           "viewId": "sidebar",
           "viewInstanceId": "m:2",
           "id": "secret",
-          "scope": "private",
-          "refType": "Secret",
           "valueSchema": {
             "type": "object",
             "properties": {
@@ -906,8 +897,6 @@
           "viewId": "editor",
           "viewInstanceId": "m:1",
           "id": "unlisted",
-          "scope": "public",
-          "refType": "Hidden",
           "valueSchema": {
             "type": "string"
           },
@@ -933,78 +922,19 @@
         {
           "viewId": "sidebar",
           "viewInstanceId": "m:2",
-          "refId": "secret"
+          "refId": "secret",
+          "consumers": [
+            {
+              "appId": "app",
+              "instanceId": "inst-1",
+              "viewId": "sidebar",
+              "viewInstanceId": "m:2"
+            }
+          ]
         }
       ]
     },
     "cases": [
-      {
-        "name": "nominal_root_is_not_item_type",
-        "schema": {
-          "type": "object",
-          "properties": {
-            "item": {
-              "x-aotui-ref-kind": "Task",
-              "x-aotui-ref-value": {
-                "type": "array",
-                "items": {
-                  "type": "object"
-                }
-              }
-            }
-          },
-          "required": [
-            "item"
-          ]
-        },
-        "receiverViewId": "editor",
-        "receiverViewInstanceId": "m:1",
-        "args": {
-          "item": "app.editor.tasks"
-        },
-        "refSlots": [
-          {
-            "param": "item"
-          }
-        ],
-        "expected": {
-          "status": "rejected",
-          "code": "REF_TYPE_MISMATCH",
-          "path": "$.item"
-        }
-      },
-      {
-        "name": "nominal_item_is_not_root_type",
-        "schema": {
-          "type": "object",
-          "properties": {
-            "item": {
-              "x-aotui-ref-kind": "TaskList",
-              "x-aotui-ref-value": {
-                "type": "object"
-              }
-            }
-          },
-          "required": [
-            "item"
-          ]
-        },
-        "receiverViewId": "editor",
-        "receiverViewInstanceId": "m:1",
-        "args": {
-          "item": "app.editor.tasks[0]"
-        },
-        "refSlots": [
-          {
-            "param": "item"
-          }
-        ],
-        "expected": {
-          "status": "rejected",
-          "code": "REF_TYPE_MISMATCH",
-          "path": "$.item"
-        }
-      },
       {
         "name": "ordinary_non_ref_scalars_and_json_schema_ref_object_untouched",
         "schema": {
@@ -1118,22 +1048,22 @@
         "receiverViewId": "editor",
         "receiverViewInstanceId": "m:1",
         "args": {
-          "author": "app.editor.doc[\"姓名\"]"
+          "author": "app.editor.doc[\"\u59d3\u540d\"]"
         },
         "refSlots": [
-          {
-            "param": "author"
-          }
+          "author"
         ],
         "expected": {
           "status": "prepared",
           "effectiveArgs": {
-            "author": "张三"
+            "author": "\u5f20\u4e09"
           },
           "refSources": [
             {
-              "param": "author",
-              "address": "app.editor.doc[\"姓名\"]"
+              "targetPath": [
+                "author"
+              ],
+              "address": "app.editor.doc[\"\u59d3\u540d\"]"
             }
           ]
         }
@@ -1151,17 +1081,15 @@
         "receiverViewId": "editor",
         "receiverViewInstanceId": "m:1",
         "args": {
-          "author": "app.editor.doc.姓名"
+          "author": "app.editor.doc.\u59d3\u540d"
         },
         "refSlots": [
-          {
-            "param": "author"
-          }
+          "author"
         ],
         "expected": {
           "status": "rejected",
           "code": "TOOL_INVALID_ARGS",
-          "path": "$.author"
+          "path": "$.args.author"
         }
       },
       {
@@ -1180,14 +1108,12 @@
           "author": "app.editor.doc[\"\\ud800\"]"
         },
         "refSlots": [
-          {
-            "param": "author"
-          }
+          "author"
         ],
         "expected": {
           "status": "rejected",
           "code": "TOOL_INVALID_ARGS",
-          "path": "$.author"
+          "path": "$.args.author"
         }
       },
       {
@@ -1206,14 +1132,12 @@
           "title": "incomplete"
         },
         "refSlots": [
-          {
-            "param": "title"
-          }
+          "title"
         ],
         "expected": {
           "status": "rejected",
           "code": "TOOL_INVALID_ARGS",
-          "path": "$.title"
+          "path": "$.args.title"
         }
       },
       {
@@ -1239,10 +1163,7 @@
           ]
         },
         "refSlots": [
-          {
-            "param": "tags",
-            "index": 0
-          }
+          "tags[0]"
         ],
         "expected": {
           "status": "prepared",
@@ -1255,8 +1176,10 @@
           },
           "refSources": [
             {
-              "param": "tags",
-              "index": 0,
+              "targetPath": [
+                "tags",
+                0
+              ],
               "address": "app.editor.doc.title"
             }
           ]
@@ -1292,14 +1215,8 @@
           ]
         },
         "refSlots": [
-          {
-            "param": "pair",
-            "index": 0
-          },
-          {
-            "param": "pair",
-            "index": 1
-          }
+          "pair[0]",
+          "pair[1]"
         ],
         "expected": {
           "status": "prepared",
@@ -1311,13 +1228,17 @@
           },
           "refSources": [
             {
-              "param": "pair",
-              "index": 0,
+              "targetPath": [
+                "pair",
+                0
+              ],
               "address": "app.editor.doc.title"
             },
             {
-              "param": "pair",
-              "index": 1,
+              "targetPath": [
+                "pair",
+                1
+              ],
               "address": "app.editor.doc.count"
             }
           ]
@@ -1342,9 +1263,7 @@
           "extraLit": "$$ref.keep"
         },
         "refSlots": [
-          {
-            "param": "extraRef"
-          }
+          "extraRef"
         ],
         "expected": {
           "status": "prepared",
@@ -1355,7 +1274,9 @@
           },
           "refSources": [
             {
-              "param": "extraRef",
+              "targetPath": [
+                "extraRef"
+              ],
               "address": "app.editor.doc.title"
             }
           ]
@@ -1439,12 +1360,8 @@
           "e": "app.editor.doc.escapedLikeString"
         },
         "refSlots": [
-          {
-            "param": "r"
-          },
-          {
-            "param": "e"
-          }
+          "r",
+          "e"
         ],
         "expected": {
           "status": "prepared",
@@ -1454,11 +1371,15 @@
           },
           "refSources": [
             {
-              "param": "e",
+              "targetPath": [
+                "e"
+              ],
               "address": "app.editor.doc.escapedLikeString"
             },
             {
-              "param": "r",
+              "targetPath": [
+                "r"
+              ],
               "address": "app.editor.doc.refLikeString"
             }
           ]
@@ -1480,9 +1401,7 @@
           "val": "app.editor.doc.numericKeyObj[\"0\"]"
         },
         "refSlots": [
-          {
-            "param": "val"
-          }
+          "val"
         ],
         "expected": {
           "status": "prepared",
@@ -1491,7 +1410,9 @@
           },
           "refSources": [
             {
-              "param": "val",
+              "targetPath": [
+                "val"
+              ],
               "address": "app.editor.doc.numericKeyObj[\"0\"]"
             }
           ]
@@ -1513,14 +1434,12 @@
           "val": "app.editor.doc.numericKeyObj[0]"
         },
         "refSlots": [
-          {
-            "param": "val"
-          }
+          "val"
         ],
         "expected": {
           "status": "rejected",
           "code": "REF_TARGET_UNSUPPORTED",
-          "path": "$.val"
+          "path": "$.args.val"
         }
       },
       {
@@ -1552,14 +1471,12 @@
           "val": "app.editor.tasks[\"0\"]"
         },
         "refSlots": [
-          {
-            "param": "val"
-          }
+          "val"
         ],
         "expected": {
           "status": "rejected",
           "code": "REF_TARGET_UNSUPPORTED",
-          "path": "$.val"
+          "path": "$.args.val"
         }
       },
       {
@@ -1591,14 +1508,12 @@
           "val": "app.editor.tasks[9007199254740991]"
         },
         "refSlots": [
-          {
-            "param": "val"
-          }
+          "val"
         ],
         "expected": {
           "status": "rejected",
           "code": "REF_TARGET_UNSUPPORTED",
-          "path": "$.val"
+          "path": "$.args.val"
         }
       },
       {
@@ -1617,68 +1532,79 @@
           "val": "app.editor.doc.toString"
         },
         "refSlots": [
-          {
-            "param": "val"
-          }
+          "val"
         ],
         "expected": {
           "status": "rejected",
           "code": "REF_TARGET_UNSUPPORTED",
-          "path": "$.val"
+          "path": "$.args.val"
         }
       },
       {
-        "name": "nominal_ref_param_accepts_whole_ref_and_array_ref_element",
+        "name": "ordinary_slots_accepts_whole_ref_and_array_ref_element",
         "schema": {
           "type": "object",
           "properties": {
             "doc": {
-              "x-aotui-ref-kind": "Document",
-              "x-aotui-ref-value": {
-                "type": "object",
-                "properties": {
-                  "title": {
-                    "type": "string"
-                  },
-                  "count": {
-                    "type": "integer"
-                  },
-                  "姓名": {
-                    "type": "string"
-                  },
-                  "refLikeString": {
-                    "type": "string"
-                  },
-                  "escapedLikeString": {
-                    "type": "string"
-                  },
-                  "numericKeyObj": {
-                    "type": "object",
-                    "properties": {
-                      "0": {
-                        "type": "string"
-                      }
-                    },
-                    "required": [
-                      "0"
-                    ],
-                    "additionalProperties": false
-                  }
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string"
                 },
-                "required": [
-                  "title",
-                  "count",
-                  "姓名",
-                  "refLikeString",
-                  "escapedLikeString",
-                  "numericKeyObj"
-                ],
-                "additionalProperties": false
-              }
+                "count": {
+                  "type": "integer"
+                },
+                "\u59d3\u540d": {
+                  "type": "string"
+                },
+                "refLikeString": {
+                  "type": "string"
+                },
+                "escapedLikeString": {
+                  "type": "string"
+                },
+                "numericKeyObj": {
+                  "type": "object",
+                  "properties": {
+                    "0": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "0"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "title",
+                "count",
+                "\u59d3\u540d",
+                "refLikeString",
+                "escapedLikeString",
+                "numericKeyObj"
+              ],
+              "additionalProperties": false
             },
             "task": {
-              "x-aotui-ref-kind": "Task",
-              "x-aotui-ref-value": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "done": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "id",
+                "done"
+              ],
+              "additionalProperties": false
+            },
+            "allTasks": {
+              "type": "array",
+              "items": {
                 "type": "object",
                 "properties": {
                   "id": {
@@ -1694,28 +1620,6 @@
                 ],
                 "additionalProperties": false
               }
-            },
-            "allTasks": {
-              "x-aotui-ref-kind": "TaskList",
-              "x-aotui-ref-value": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "done": {
-                      "type": "boolean"
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "done"
-                  ],
-                  "additionalProperties": false
-                }
-              }
             }
           }
         },
@@ -1727,15 +1631,9 @@
           "allTasks": "app.editor.tasks"
         },
         "refSlots": [
-          {
-            "param": "doc"
-          },
-          {
-            "param": "task"
-          },
-          {
-            "param": "allTasks"
-          }
+          "doc",
+          "task",
+          "allTasks"
         ],
         "expected": {
           "status": "prepared",
@@ -1743,7 +1641,7 @@
             "doc": {
               "title": "Spec Draft",
               "count": 7,
-              "姓名": "张三",
+              "\u59d3\u540d": "\u5f20\u4e09",
               "refLikeString": "$ref.app.editor.doc.title",
               "escapedLikeString": "$$ref.keep",
               "numericKeyObj": {
@@ -1767,238 +1665,48 @@
           },
           "refSources": [
             {
-              "param": "allTasks",
+              "targetPath": [
+                "allTasks"
+              ],
               "address": "app.editor.tasks"
             },
             {
-              "param": "doc",
+              "targetPath": [
+                "doc"
+              ],
               "address": "app.editor.doc"
             },
             {
-              "param": "task",
+              "targetPath": [
+                "task"
+              ],
               "address": "app.editor.tasks[1]"
             }
           ]
         }
       },
       {
-        "name": "nominal_ref_param_requires_a_marked_slot",
-        "schema": {
-          "type": "object",
-          "properties": {
-            "task": {
-              "x-aotui-ref-kind": "Task",
-              "x-aotui-ref-value": {
-                "type": "object",
-                "properties": {
-                  "id": {
-                    "type": "string"
-                  },
-                  "done": {
-                    "type": "boolean"
-                  }
-                },
-                "required": [
-                  "id",
-                  "done"
-                ],
-                "additionalProperties": false
-              }
-            }
-          }
-        },
-        "receiverViewId": "editor",
-        "receiverViewInstanceId": "m:1",
-        "args": {
-          "task": "$$ref.app.editor.tasks[0]"
-        },
-        "expected": {
-          "status": "rejected",
-          "code": "TOOL_INVALID_ARGS",
-          "path": "$.task"
-        }
-      },
-      {
-        "name": "nominal_ref_param_rejects_unmarked_non_string_literal",
-        "schema": {
-          "type": "object",
-          "properties": {
-            "task": {
-              "x-aotui-ref-kind": "Task",
-              "x-aotui-ref-value": {
-                "type": "object",
-                "properties": {
-                  "id": {
-                    "type": "string"
-                  },
-                  "done": {
-                    "type": "boolean"
-                  }
-                },
-                "required": [
-                  "id",
-                  "done"
-                ],
-                "additionalProperties": false
-              }
-            }
-          }
-        },
-        "receiverViewId": "editor",
-        "receiverViewInstanceId": "m:1",
-        "args": {
-          "task": {
-            "id": "t1",
-            "done": false
-          }
-        },
-        "expected": {
-          "status": "rejected",
-          "code": "TOOL_INVALID_ARGS",
-          "path": "$.task"
-        }
-      },
-      {
-        "name": "nominal_ref_param_rejects_non_arrayref_element",
-        "schema": {
-          "type": "object",
-          "properties": {
-            "task": {
-              "x-aotui-ref-kind": "Task",
-              "x-aotui-ref-value": {
-                "type": "object",
-                "properties": {
-                  "id": {
-                    "type": "string"
-                  },
-                  "done": {
-                    "type": "boolean"
-                  }
-                },
-                "required": [
-                  "id",
-                  "done"
-                ],
-                "additionalProperties": false
-              }
-            }
-          }
-        },
-        "receiverViewId": "editor",
-        "receiverViewInstanceId": "m:1",
-        "args": {
-          "task": "app.editor.plainList[0]"
-        },
-        "refSlots": [
-          {
-            "param": "task"
-          }
-        ],
-        "expected": {
-          "status": "rejected",
-          "code": "REF_TYPE_MISMATCH",
-          "path": "$.task"
-        }
-      },
-      {
-        "name": "nominal_ref_param_rejects_arrayref_deeper_subpath",
-        "schema": {
-          "type": "object",
-          "properties": {
-            "taskId": {
-              "x-aotui-ref-kind": "Task",
-              "x-aotui-ref-value": {
-                "type": "string"
-              }
-            }
-          }
-        },
-        "receiverViewId": "editor",
-        "receiverViewInstanceId": "m:1",
-        "args": {
-          "taskId": "app.editor.tasks[0].id"
-        },
-        "refSlots": [
-          {
-            "param": "taskId"
-          }
-        ],
-        "expected": {
-          "status": "rejected",
-          "code": "REF_TYPE_MISMATCH",
-          "path": "$.taskId"
-        }
-      },
-      {
-        "name": "nominal_ref_param_items_rejects_single_scalar_ref_address",
+        "name": "ordinary_slots_items_accepts_array_of_element_addresses",
         "schema": {
           "type": "object",
           "properties": {
             "items": {
               "type": "array",
               "items": {
-                "x-aotui-ref-kind": "Task",
-                "x-aotui-ref-value": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "done": {
-                      "type": "boolean"
-                    }
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
                   },
-                  "required": [
-                    "id",
-                    "done"
-                  ],
-                  "additionalProperties": false
-                }
-              }
-            }
-          }
-        },
-        "receiverViewId": "editor",
-        "receiverViewInstanceId": "m:1",
-        "args": {
-          "items": "app.editor.tasks"
-        },
-        "refSlots": [
-          {
-            "param": "items"
-          }
-        ],
-        "expected": {
-          "status": "rejected",
-          "code": "TOOL_INVALID_ARGS",
-          "path": "$.items"
-        }
-      },
-      {
-        "name": "nominal_ref_param_items_accepts_array_of_element_addresses",
-        "schema": {
-          "type": "object",
-          "properties": {
-            "items": {
-              "type": "array",
-              "items": {
-                "x-aotui-ref-kind": "Task",
-                "x-aotui-ref-value": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "done": {
-                      "type": "boolean"
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "done"
-                  ],
-                  "additionalProperties": false
-                }
+                  "done": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "id",
+                  "done"
+                ],
+                "additionalProperties": false
               }
             }
           }
@@ -2012,14 +1720,8 @@
           ]
         },
         "refSlots": [
-          {
-            "param": "items",
-            "index": 0
-          },
-          {
-            "param": "items",
-            "index": 1
-          }
+          "items[0]",
+          "items[1]"
         ],
         "expected": {
           "status": "prepared",
@@ -2037,13 +1739,17 @@
           },
           "refSources": [
             {
-              "param": "items",
-              "index": 0,
+              "targetPath": [
+                "items",
+                0
+              ],
               "address": "app.editor.tasks[0]"
             },
             {
-              "param": "items",
-              "index": 1,
+              "targetPath": [
+                "items",
+                1
+              ],
               "address": "app.editor.tasks[1]"
             }
           ]
@@ -2065,18 +1771,16 @@
           "val": "app.editor.unlisted"
         },
         "refSlots": [
-          {
-            "param": "val"
-          }
+          "val"
         ],
         "expected": {
           "status": "rejected",
           "code": "REF_NOT_VISIBLE",
-          "path": "$.val"
+          "path": "$.args.val"
         }
       },
       {
-        "name": "private_ref_cross_view_rejected_permission_denied",
+        "name": "consumers_reject_another_view",
         "schema": {
           "type": "object",
           "properties": {
@@ -2091,18 +1795,16 @@
           "sec": "app.sidebar.secret.token"
         },
         "refSlots": [
-          {
-            "param": "sec"
-          }
+          "sec"
         ],
         "expected": {
           "status": "rejected",
-          "code": "TOOL_PERMISSION_DENIED",
-          "path": "$.sec"
+          "code": "REF_NOT_VISIBLE",
+          "path": "$.args.sec"
         }
       },
       {
-        "name": "private_ref_same_view_accepted",
+        "name": "consumers_allow_the_granted_view",
         "schema": {
           "type": "object",
           "properties": {
@@ -2117,9 +1819,7 @@
           "sec": "app.sidebar.secret.token"
         },
         "refSlots": [
-          {
-            "param": "sec"
-          }
+          "sec"
         ],
         "expected": {
           "status": "prepared",
@@ -2128,7 +1828,9 @@
           },
           "refSources": [
             {
-              "param": "sec",
+              "targetPath": [
+                "sec"
+              ],
               "address": "app.sidebar.secret.token"
             }
           ]
@@ -2150,14 +1852,12 @@
           "count": "app.editor.doc.title"
         },
         "refSlots": [
-          {
-            "param": "count"
-          }
+          "count"
         ],
         "expected": {
           "status": "rejected",
           "code": "REF_VALUE_UNSUPPORTED",
-          "path": "$.count"
+          "path": "$.args.count"
         }
       },
       {
@@ -2178,7 +1878,7 @@
         "expected": {
           "status": "rejected",
           "code": "TOOL_INVALID_ARGS",
-          "path": "$.count"
+          "path": "$.args.count"
         }
       },
       {
@@ -2200,7 +1900,7 @@
         "expected": {
           "status": "rejected",
           "code": "TOOL_INVALID_ARGS",
-          "path": "$"
+          "path": "$.args"
         }
       },
       {
@@ -2227,28 +1927,28 @@
         "receiverViewId": "editor",
         "receiverViewInstanceId": "m:1",
         "args": {
-          "view_id": "app.editor.doc[\"姓名\"]",
+          "view_id": "app.editor.doc[\"\u59d3\u540d\"]",
           "args": [
             "a"
           ]
         },
         "refSlots": [
-          {
-            "param": "view_id"
-          }
+          "view_id"
         ],
         "expected": {
           "status": "prepared",
           "effectiveArgs": {
-            "view_id": "张三",
+            "view_id": "\u5f20\u4e09",
             "args": [
               "a"
             ]
           },
           "refSources": [
             {
-              "param": "view_id",
-              "address": "app.editor.doc[\"姓名\"]"
+              "targetPath": [
+                "view_id"
+              ],
+              "address": "app.editor.doc[\"\u59d3\u540d\"]"
             }
           ]
         }
@@ -2275,86 +1975,16 @@
         "receiverViewInstanceId": "m:1",
         "args": {
           "first": "app.editor.unlisted",
-          "second": "app.editor.doc.姓名"
+          "second": "app.editor.doc.\u59d3\u540d"
         },
         "refSlots": [
-          {
-            "param": "first"
-          },
-          {
-            "param": "second"
-          }
+          "first",
+          "second"
         ],
         "expected": {
           "status": "rejected",
           "code": "REF_NOT_VISIBLE",
-          "path": "$.first"
-        }
-      },
-      {
-        "name": "nominal_kind_checked_before_missing_object_path",
-        "schema": {
-          "type": "object",
-          "properties": {
-            "item": {
-              "x-aotui-ref-kind": "Document",
-              "x-aotui-ref-value": {
-                "type": "object"
-              }
-            }
-          },
-          "required": [
-            "item"
-          ],
-          "additionalProperties": false
-        },
-        "receiverViewId": "editor",
-        "receiverViewInstanceId": "m:1",
-        "args": {
-          "item": "app.editor.doc.missing"
-        },
-        "refSlots": [
-          {
-            "param": "item"
-          }
-        ],
-        "expected": {
-          "status": "rejected",
-          "code": "REF_TYPE_MISMATCH",
-          "path": "$.item"
-        }
-      },
-      {
-        "name": "nominal_kind_checked_before_out_of_bounds_array_index",
-        "schema": {
-          "type": "object",
-          "properties": {
-            "item": {
-              "x-aotui-ref-kind": "Document",
-              "x-aotui-ref-value": {
-                "type": "object"
-              }
-            }
-          },
-          "required": [
-            "item"
-          ],
-          "additionalProperties": false
-        },
-        "receiverViewId": "editor",
-        "receiverViewInstanceId": "m:1",
-        "args": {
-          "item": "app.editor.tasks[999]"
-        },
-        "refSlots": [
-          {
-            "param": "item"
-          }
-        ],
-        "expected": {
-          "status": "rejected",
-          "code": "REF_TYPE_MISMATCH",
-          "path": "$.item"
+          "path": "$.args.first"
         }
       },
       {
@@ -2371,12 +2001,8 @@
           "": "app.editor.doc.title"
         },
         "refSlots": [
-          {
-            "param": "meta.version"
-          },
-          {
-            "param": ""
-          }
+          "[\"meta.version\"]",
+          "[\"\"]"
         ],
         "expected": {
           "status": "prepared",
@@ -2386,11 +2012,15 @@
           },
           "refSources": [
             {
-              "param": "",
+              "targetPath": [
+                ""
+              ],
               "address": "app.editor.doc.title"
             },
             {
-              "param": "meta.version",
+              "targetPath": [
+                "meta.version"
+              ],
               "address": "app.editor.doc.count"
             }
           ]
@@ -2409,14 +2039,12 @@
           "text": "$ref.app.editor.doc.title"
         },
         "refSlots": [
-          {
-            "param": "text"
-          }
+          "text"
         ],
         "expected": {
           "status": "rejected",
           "code": "TOOL_INVALID_ARGS",
-          "path": "$.text"
+          "path": "$.args.text"
         }
       },
       {
@@ -2432,17 +2060,13 @@
           "text": "app.editor.doc.title"
         },
         "refSlots": [
-          {
-            "param": "text"
-          },
-          {
-            "param": "text"
-          }
+          "text",
+          "text"
         ],
         "expected": {
           "status": "rejected",
           "code": "TOOL_INVALID_ARGS",
-          "path": "$.text"
+          "path": "$.args.text"
         }
       },
       {
@@ -2460,57 +2084,232 @@
           ]
         },
         "refSlots": [
-          {
-            "param": "array",
-            "index": 0
-          },
-          {
-            "param": "array"
-          }
+          "array[0]",
+          "array"
         ],
         "expected": {
           "status": "rejected",
           "code": "TOOL_INVALID_ARGS",
-          "path": "$.array[0]"
+          "path": "$.args.array[0]"
         }
       },
       {
-        "name": "nominal_items_require_marking_each_element",
         "schema": {
           "type": "object",
           "properties": {
-            "items": {
-              "type": "array",
-              "items": {
-                "x-aotui-ref-kind": "Task",
-                "x-aotui-ref-value": {
-                  "type": "object"
-                }
-              }
-            }
-          }
+            "invitation": {},
+            "matrix": {},
+            "0": {},
+            "": {}
+          },
+          "additionalProperties": false
         },
         "receiverViewId": "editor",
         "receiverViewInstanceId": "m:1",
         "args": {
-          "items": [
-            "app.editor.tasks[0]",
+          "invitation": {
+            "person": "app.editor.doc.title",
+            "unmarked": "$ref.literal"
+          },
+          "matrix": [
+            [
+              0
+            ],
+            [
+              1,
+              "app.editor.doc.title"
+            ]
+          ],
+          "0": {
+            "a.b": "app.editor.doc.title"
+          },
+          "": "app.editor.doc.title"
+        },
+        "name": "nested_slots_with_quoted_keys_and_matrix",
+        "refSlots": [
+          "invitation.person",
+          "matrix[1][1]",
+          "[\"0\"][\"a.b\"]",
+          "[\"\"]"
+        ],
+        "expected": {
+          "status": "prepared",
+          "effectiveArgs": {
+            "invitation": {
+              "person": "Spec Draft",
+              "unmarked": "$ref.literal"
+            },
+            "matrix": [
+              [
+                0
+              ],
+              [
+                1,
+                "Spec Draft"
+              ]
+            ],
+            "0": {
+              "a.b": "Spec Draft"
+            },
+            "": "Spec Draft"
+          },
+          "refSources": [
             {
-              "id": "t2",
-              "done": true
+              "targetPath": [
+                ""
+              ],
+              "address": "app.editor.doc.title"
+            },
+            {
+              "targetPath": [
+                "0",
+                "a.b"
+              ],
+              "address": "app.editor.doc.title"
+            },
+            {
+              "targetPath": [
+                "invitation",
+                "person"
+              ],
+              "address": "app.editor.doc.title"
+            },
+            {
+              "targetPath": [
+                "matrix",
+                1,
+                1
+              ],
+              "address": "app.editor.doc.title"
             }
           ]
+        }
+      },
+      {
+        "schema": {
+          "type": "object",
+          "properties": {
+            "invitation": {},
+            "matrix": {},
+            "0": {},
+            "": {}
+          },
+          "additionalProperties": false
         },
+        "receiverViewId": "editor",
+        "receiverViewInstanceId": "m:1",
+        "args": {
+          "invitation": {
+            "person": "app.editor.doc.title",
+            "unmarked": "$ref.literal"
+          },
+          "matrix": [
+            [
+              0
+            ],
+            [
+              1,
+              "app.editor.doc.title"
+            ]
+          ],
+          "0": {
+            "a.b": "app.editor.doc.title"
+          },
+          "": "app.editor.doc.title"
+        },
+        "name": "equivalent_target_spellings_duplicate",
         "refSlots": [
-          {
-            "param": "items",
-            "index": 0
-          }
+          "invitation.person",
+          "[\"invitation\"][\"person\"]"
         ],
         "expected": {
           "status": "rejected",
           "code": "TOOL_INVALID_ARGS",
-          "path": "$.items[1]"
+          "path": "$.args.invitation.person"
+        }
+      },
+      {
+        "schema": {
+          "type": "object",
+          "properties": {
+            "invitation": {},
+            "matrix": {},
+            "0": {},
+            "": {}
+          },
+          "additionalProperties": false
+        },
+        "receiverViewId": "editor",
+        "receiverViewInstanceId": "m:1",
+        "args": {
+          "invitation": {
+            "person": "app.editor.doc.title",
+            "unmarked": "$ref.literal"
+          },
+          "matrix": [
+            [
+              0
+            ],
+            [
+              1,
+              "app.editor.doc.title"
+            ]
+          ],
+          "0": {
+            "a.b": "app.editor.doc.title"
+          },
+          "": "app.editor.doc.title"
+        },
+        "name": "relative_path_cannot_begin_with_array_index",
+        "refSlots": [
+          "[0]"
+        ],
+        "expected": {
+          "status": "rejected",
+          "code": "TOOL_INVALID_ARGS",
+          "path": "$.refSlots[0]"
+        }
+      },
+      {
+        "schema": {
+          "type": "object",
+          "properties": {
+            "invitation": {},
+            "matrix": {},
+            "0": {},
+            "": {}
+          },
+          "additionalProperties": false
+        },
+        "receiverViewId": "editor",
+        "receiverViewInstanceId": "m:1",
+        "args": {
+          "invitation": {
+            "person": "app.editor.doc.title",
+            "unmarked": "$ref.literal"
+          },
+          "matrix": [
+            [
+              0
+            ],
+            [
+              1,
+              "app.editor.doc.title"
+            ]
+          ],
+          "0": {
+            "a.b": "app.editor.doc.title"
+          },
+          "": "app.editor.doc.title"
+        },
+        "name": "numeric_object_key_is_not_an_array_index",
+        "refSlots": [
+          "matrix[\"1\"][1]"
+        ],
+        "expected": {
+          "status": "rejected",
+          "code": "TOOL_INVALID_ARGS",
+          "path": "$.args.matrix[\"1\"][1]"
         }
       }
     ]
