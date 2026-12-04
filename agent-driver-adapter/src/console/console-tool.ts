@@ -48,7 +48,7 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
         'Read the Console bindings in this request for its refs and tools.',
         'Get tools again each run; saved tool handles expire. Set reset: true to start empty. A lost scope requires recreating local values.',
         'Use inspect(value) or console.log(value) for bounded output. Use only the declared App tools through tools[name](input). Business tools take { args } for single-view tools or { view_id, args } for multi-view tools.',
-        'Use imports to read selected values with refs. By default no values are loaded. You can read and compute with full imported JSON, or place ref("app.view.refId") at a position inside args. Ref markers expire at the end of the run.',
+        'Use imports to load frozen JSON into refs for this run. Importing "contacts.list.people" makes it available as refs.contacts.list.people. To pass a selected value directly, put ref("contacts.list.people[0]") at its position inside args. Ref markers expire at the end of the run.',
         'Only the tools already published in this request are callable. Check child receipts before retrying.',
         'A tool failure rejects with ToolCallError. Catch it to read toolName, code and message and continue.',
     ].join('\n');

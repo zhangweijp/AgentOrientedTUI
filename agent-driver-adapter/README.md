@@ -27,7 +27,7 @@ conversation history, await `driver.closeToolTurn()` before releasing the owning
 session. It stops new dispatches and delivers one Tool message for every call in
 the published assistant turn through `onToolResult`. Save that message to the
 original session, including during close, and return the save promise if needed.
-Runtime shutdown remains the host's separate responsibility. The Driver calls `context.adopt()` after the final model input check. The Source adopts the complete selection as one Desktop turn. The saved route uses that turn for all its App Tools. A `public` Ref can be used across Apps presented in the same request. On rejection the Driver reports an error and stops the send. The previous live selection keeps its eligibility. Manual consumers also call `context.adopt()`. For diagnostic rendering, use `RunningApp.preview()`.
+Runtime shutdown remains the host's separate responsibility. The Driver calls `context.adopt()` after the final model input check. The Source adopts the complete selection as one Desktop turn. The saved route uses that turn for all its App Tools. On rejection the Driver reports an error and stops the send. The previous live selection keeps its eligibility. Manual consumers also call `context.adopt()`. For diagnostic rendering, use `RunningApp.preview()`.
 
 The Source forwards `attention_requested` from a current, enabled App to the Driver and renders adopted attention notices in the current request's Projection metadata (ordered by event time, and noting when View bodies are unavailable during a `managementOnly` recovery turn). Page, projection health and App lifecycle notices can update an open Host preview without scheduling a model request. The next model request takes fresh observations.
 
@@ -107,7 +107,7 @@ writes. Recovering conversation history starts with an empty Console scope.
 
 Each run gets a new binding of `refs` and `tools` from the adopted request.
 Omitting `imports` or passing `[]` starts with an empty `refs` object.
-List bare addresses to load selected values for calculations. A failed Ref grant or batch size check rejects the program before it starts.
+List bare addresses to load selected values for calculations. Importing `contacts.list.people` makes its frozen value available as `refs.contacts.list.people`. A failed Ref grant or batch size check rejects the program before it starts.
 A saved copy can outlive its source App. Saved Tool handles and Ref markers expire at the end of their run. A reusable function can look up `tools[name]` when it
 is called in a new run. Output and pending callbacks are scoped to their own
 run. Use separate local names when saving copies of the Console bindings.

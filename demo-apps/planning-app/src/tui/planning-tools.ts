@@ -19,38 +19,38 @@ const planInput = { type: 'object', properties: {
 }, required: ['title'], additionalProperties: false } as const;
 
 const updatePlanInput = { type: 'object', properties: {
-    plan_id: { type: 'string', description: 'Plan ID from its published summary.' },
+    plan_id: { type: 'string', description: 'The id field of the published Plan summary.' },
     title: { type: 'string', description: 'New plan title' },
     description: { type: 'string', description: 'New plan description' },
 }, required: ['plan_id'], additionalProperties: false } as const;
 
 const targetPlanInput = { type: 'object', properties: {
-    plan_id: { type: 'string', description: 'Plan ID from its published summary.' },
+    plan_id: { type: 'string', description: 'The id field of the published Plan summary.' },
 }, required: ['plan_id'], additionalProperties: false } as const;
 
 const planDetailPhaseInput = { type: 'object', properties: {
-    phase_id: { type: 'string', description: 'Phase ID from its published summary.' },
+    phase_id: { type: 'string', description: 'The id field of the published Phase summary.' },
 }, required: ['phase_id'], additionalProperties: false } as const;
 
 const addPhaseInput = { type: 'object', properties: {
-    plan_id: { type: 'string', description: 'Plan ID from its published summary.' },
+    plan_id: { type: 'string', description: 'The id field of the published Plan summary.' },
     title: { type: 'string', description: 'Phase title' },
     description: { type: 'string', description: 'Optional phase description' },
     tasks: tasksInput,
 }, required: ['plan_id', 'title'], additionalProperties: false } as const;
 
 const addTaskInput = { type: 'object', properties: {
-    phase_id: { type: 'string', description: 'Phase ID from its published summary.' },
+    phase_id: { type: 'string', description: 'The id field of the published Phase summary.' },
     title: { type: 'string', description: 'Task title' },
     description: { type: 'string', description: 'Optional task description' },
 }, required: ['phase_id', 'title'], additionalProperties: false } as const;
 
 const planDetailTaskInput = { type: 'object', properties: {
-    task_id: { type: 'string', description: 'Task ID from its published summary.' },
+    task_id: { type: 'string', description: 'The id field of the published Task summary.' },
 }, required: ['task_id'], additionalProperties: false } as const;
 
 const updateTaskInput = { type: 'object', properties: {
-    task_id: { type: 'string', description: 'Task ID from its published summary.' },
+    task_id: { type: 'string', description: 'The id field of the published Task summary.' },
     title: { type: 'string', description: 'New task title' },
     description: { type: 'string', description: 'New task description' },
 }, required: ['task_id'], additionalProperties: false } as const;

@@ -129,7 +129,7 @@ This stack is opinionated. It is optimized for an agent-facing desktop runtime, 
 - **Electron in `host/`** keeps the product local-first. The host needs desktop integration, local persistence, app installation, and process-level control that a browser-only shell would make harder.
 - **Node.js + Worker Threads in `runtime/`** separate app execution from the host shell. That matters because apps are not just UI fragments here; they are active runtime participants that expose views, refs, and Tools to the agent.
 - **Vercel AI SDK and provider adapters in `agent-driver-v2/`** give the project one abstraction point for multi-model support, streaming, and tool-call execution. That keeps provider churn out of the rest of the runtime.
-- **Plain JSON Schema and Standard JSON Schema v1** let App authors declare typed business parameters and Refs without tying the SDK to one schema library. Core validates inputs against that contract and derives the model-facing JSON Schema.
+- **Plain JSON Schema and Standard JSON Schema v1** let App authors declare typed business parameters and Refs without tying the SDK to one schema library. Core validates business values. Runtime derives Native Tool schemas from the business declarations, and the Adapter derives Console bindings.
 
 ### Trade-Offs
 

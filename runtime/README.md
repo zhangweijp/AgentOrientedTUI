@@ -73,7 +73,7 @@ Runtime 把**低级机制入口**与**可选标准呈现层**严格分离：
 
 标准窗口操作返回原 App 或 View opening 的局部 `windowTransition`。Host 保存布局与备注。展开时先用新的 Preparing Turn 获取原实例的新授权页面并试算完整请求。在安装前，用最新布局状态重走原 Active 的窗口路由并复核自己的布局修订。成功安装才反馈成功。独立关页返回真实调用结果，`removal: "unconfirmed"` 表示等待下一次观察确认页面消失。`close_app` 返回真实关闭结算或等待状态。
 
-标准路由在采用时绑定登记身份，并在 `allowApp` 回调前后核对原登记。登记注销或被同一 `installationId` 的新登记取代时，旧路由返回 `APP_STATE_CHANGED`。Host 可用新的 Turn 采用新登记。应用只关闭而保留登记时，标准 `system-inspect_ref` 仍可检查原轮获准的公开快照。
+标准路由在采用时绑定登记身份，并在 `allowApp` 回调前后核对原登记。登记注销或被同一 `installationId` 的新登记取代时，旧路由返回 `APP_STATE_CHANGED`。Host 可用新的 Turn 采用新登记。应用只关闭而保留登记时，标准 `system-inspect_ref` 仍可读取原轮获准的 Ref 值或其根 Schema。
 
 Runtime 私有持有原观察的 Context，执行端检查它仍是同一次打开。业务角色、目标与最新外部状态由 App 复核。来源页或 App 关闭后，原有效 Turn 仍读取原冻结值，并按原消费者授权解析显式传值。检查获准 Ref 的 Schema 返回原根声明及所选路径。同轮可读本轮实际选中的 Ref。
 

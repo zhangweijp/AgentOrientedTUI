@@ -118,7 +118,7 @@
 - 按 App 隔离声明、命名和投影错误，保留健康 App 的工作能力；错误不能被静默丢弃或伪装成成功快照。
 - 关闭时停止接纳新工作，给已派发操作和 App 清理有限宽限期。到期后 Runtime 主动请求后端终止，未确认的派发结果记为 `unknown`。调用方的等待超时只结束本次等待。App 报告清理结果，资源所有者根据实际退出确认释放，Desktop 和 Runtime 汇总子级与各自承担的失败。
 - 运行实例、Desktop、Runtime 通过各自的 `beginClose()` 关闭。已结算的关闭若仍持有资源，可从原所有者或仍在关闭的上级重试释放，保留首次错误。冷重启由 Host 关闭后再打开，永久删除业务数据由 App 或 Host 单独处理。
-- 默认 Node Worker 提供可信 App 的线程和生命周期边界，OS 权限隔离由有相应能力的执行后端承担。Node App 的 `connect(send)` 与命令 App 共用 `aotui-app` major 7 纯数据协议。Host stdio major 8 提供纯语义与官方呈现两种装配，每条连接拥有专用 Runtime 的关闭责任。App 提交当前 Frame，Runtime 按需拉取并持有原观察与私有 Context。通道结束、实际退出与资源释放各有独立确认条件。 [Runtime README](runtime/README.md)
+- 默认 Node Worker 提供可信 App 的线程和生命周期边界，OS 权限隔离由有相应能力的执行后端承担。Node App 的 `connect(send)` 与命令 App 共用版本化的 `aotui-app` 纯数据协议。Host stdio 提供纯语义与官方呈现两种装配，每条连接拥有专用 Runtime 的关闭责任。App 提交当前 Frame，Runtime 按需拉取并持有原观察与私有 Context。通道结束、实际退出与资源释放各有独立确认条件。当前协议版本和初始化示例见 [Runtime README](runtime/README.md)。
 - `worker.maxWorkers` 限制实际占用的执行槽位，默认 `Number.POSITIVE_INFINITY`。执行槽位和模型请求预算各由自己的资源边界约束。
 - Worker 限额的完整策略留待讨论。保留真实计数、退出与清理，不新增配额平台、自动回收、队列或后台重试机制；暂停或切换话题不自动等于销毁 App。
 
