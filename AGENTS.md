@@ -69,7 +69,7 @@
 - `desktop.beginTurn()` 同步创建一个 Preparing Turn。每个 coordinator 同时持有一个未释放的正式 Turn。一次 `turn.observe(apps)` 结算各原实例的观察结果，提供同源的只读正文、Ref 与工具元数据。Runtime 持有原数据和执行依据。`preview()` 为纯预览。
 - Host 按最终请求和原实例选择 `views: [{viewId, toolIds}]`、`refs`、`closeViewIds`。标准 Host 从这份逐页工具选择生成 Native 与 PTC 的呈现，两条路由按同一份原轮授权派发。按入口为同一工具指定不同接收页的选择须在采用前拒绝。程序化调用以 `args` 承载 JSON，只有 `refSlots` 标记的业务参数位置从原 Turn 解析。标准呈现的选择绑定原 Turn。`turn.adopt` 把同一 Turn 转为 Active。纯选择失败可在同一 Preparing Turn 修正。释放原轮后才能开始下一轮。`turn.release()` 同步释放逻辑槽位，Runtime 跟随实际结束归还迟到持有。Native、Console 和直接调用共享同一份采用选择。
 - Turn 保留当时的实际授权、冻结数据和执行目标。新派发须通过 Host 执行授权、目标 App 当前可执行状态和接收页打开身份检查。`readRefs()` 读取本轮选定的冻结值，显式空数组选取零项。整批必须符合原选取和大小边界。
-- 单 App 实例同时只受理一个实际业务操作，另一 App 可独立工作。同一有效 Turn 重提相同 `invocationId` 与请求时，按读取授权等待或读取原记录。收据按 App 实例与 `invocationId` 查询。正文过期后，原有效 Turn 仍保留防重事实。
+- 单 App 实例同时只受理一个实际业务操作，另一 App 可独立工作。在同一有效 Turn 和 App 实例内，再次提交已受理的局部 `invocationId` 返回 `INVOCATION_ALREADY_ADMITTED`，收据正文过期后仍保留防重记录。用 `desktop.readReceipt({ appId, instanceId, turnId, invocationId })` 查询原收据，其中 `turnId` 取原 Turn 的 `id`。不同 Turn 可各自使用相同局部 ID。
 - Host 负责一批普通模型 Tool Call 的调度与结果收集：同一原 App 实例按调用顺序串行派发，跨 App 独立操作可并行；统一反馈各调用的真实结果。Runtime 不感知模型批次、不提供隐式队列，保留 `INVOCATION_BUSY`。普通调用共享原 Turn，不因上一调用更新页面自动刷新原 Context、Ref 或资格；等待结束不等于实际执行结束。
 - `Receipt` 表示已受理终态，`completed` 记录实际业务返回，`rejected` 确认未进入 handler，`unknown` 表示结果不明。`pending` 表示已受理而等待结束，未受理的拒绝带 `admitted: false`，`unavailable` 表示无法读取结果。已派发调用继续持有原依据与资源，直至实际执行终结或退出。
 - Tool 返回操作结果及恢复所需信息，View 呈现业务数据。业务写入成功而投影失败时，保留实际写入结果并报告投影故障。结果不明时，App 或 Host 按业务事实处理恢复。
@@ -119,8 +119,8 @@
 - 关闭时停止接纳新工作，给已派发操作和 App 清理有限宽限期。到期后 Runtime 主动请求后端终止，未确认的派发结果记为 `unknown`。调用方的等待超时只结束本次等待。App 报告清理结果，资源所有者根据实际退出确认释放，Desktop 和 Runtime 汇总子级与各自承担的失败。
 - 运行实例、Desktop、Runtime 通过各自的 `beginClose()` 关闭。已结算的关闭若仍持有资源，可从原所有者或仍在关闭的上级重试释放，保留首次错误。冷重启由 Host 关闭后再打开，永久删除业务数据由 App 或 Host 单独处理。
 - 默认 Node Worker 提供可信 App 的线程和生命周期边界，OS 权限隔离由有相应能力的执行后端承担。Node App 的 `connect(send)` 与命令 App 共用版本化的 `aotui-app` 纯数据协议。Host stdio 提供纯语义与官方呈现两种装配，每条连接拥有专用 Runtime 的关闭责任。App 提交当前 Frame，Runtime 按需拉取并持有原观察与私有 Context。通道结束、实际退出与资源释放各有独立确认条件。当前协议版本和初始化示例见 [Runtime README](runtime/README.md)。
-- `worker.maxWorkers` 限制实际占用的执行槽位，默认 `Number.POSITIVE_INFINITY`。执行槽位和模型请求预算各由自己的资源边界约束。
-- Worker 限额的完整策略留待讨论。保留真实计数、退出与清理，不新增配额平台、自动回收、队列或后台重试机制；暂停或切换话题不自动等于销毁 App。
+- `worker.maxWorkers` 限制同一 Runtime 的实际执行槽位，默认 16。该 Runtime 的所有 Desktop 及 Worker、Command、自定义执行后端共享这项上限。Host 可显式配置为正安全整数或 `Infinity`。执行槽位和模型请求预算各由自己的资源边界约束。
+- 启动时预留槽位。已启动执行体的槽位在后端确认实际退出后归还。不新增配额平台、自动回收、队列或后台重试机制。暂停或切换话题不自动等于销毁 App。
 
 ### 持久化：由 App 自管业务状态
 
