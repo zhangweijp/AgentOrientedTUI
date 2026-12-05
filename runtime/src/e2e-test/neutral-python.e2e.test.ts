@@ -105,7 +105,7 @@ it('uses real Python file openings, original Ref grants, permission checks and f
     }
 });
 
-it('separates a healthy Python Commit from transport admission and keeps the original Turn usable', async () => {
+it('rejects an oversized Python Frame before commit and keeps the original Turn usable', async () => {
     const folder = await fileFolder();
     const runtime = createRuntime({ worker: { timeoutMs: 5000 } });
     try {
@@ -133,7 +133,7 @@ it('separates a healthy Python Commit from transport admission and keeps the ori
 
         await writeFile(file, 'y'.repeat(9 * 1024 * 1024));
         expect(await invoke(turn, small, 'reload_a', 'untransportable-frame', {})).toMatchObject(completed);
-        expect(await app.preview()).toMatchObject({ status: 'rejected', issue: { code: 'TRANSPORT_MESSAGE_TOO_LARGE' } });
+        expect(await app.preview()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY', message: expect.stringContaining('10485760 UTF-8 bytes') } });
         expect(turn.isCurrent).toBe(true);
         expect(turn.inspectRef(address, 'value')).toEqual({ status: 'ready', value: 'Original A' });
         expect(await invoke(turn, small, 'inspect_text', 'read-original', { text: address }, opening.id, ['text'])).toMatchObject({

@@ -2,6 +2,7 @@ import type { Issue } from '../errors.js';
 import { isInstanceName, isRefId, isToolName, isViewTypeName, SNAPSHOT_SCHEMA_VERSION } from './types.js';
 import { canonicalJson, sameJson, copyJson, createJsonCopier, isSnapshotDataError, JsonCopyLimitError, measureWireJson, SnapshotDataError, type JsonCopyLimits } from './json.js';
 import { SNAPSHOT_RECEIVE_LIMITS, refKey } from './snapshot-support.js';
+import { checkAppWireProfile } from './app-wire-profile.js';
 import { MAX_REF_ADDRESS_BYTES } from '../tool/ref-path.js';
 import { compileCapturedToolParameters, compileValueSchema, diagnosticPath, getCapturedToolParameters, sealWireToolParameters } from '../tool/tool-parameters.js';
 import type { SnapshotDraftEnvelope, MinimalViewType } from './types.js';
@@ -108,15 +109,15 @@ function rejected(error: unknown, envelope?: SnapshotDraftEnvelope, input?: unkn
 }
 
 /** One bounded minimal declaration table, independent of active Tool visibility. */
-export function captureViewTypes(input: unknown, limits: JsonCopyLimits): readonly MinimalViewType[] {
+export function captureViewTypes(input: unknown, limits: JsonCopyLimits, wireProfile = false): readonly MinimalViewType[] {
     if (!Array.isArray(input)) fail('$.viewTypes', 'The first complete publication requires viewTypes');
+    if (wireProfile) checkAppWireProfile(input, 'viewTypes');
     let captured: JsonValue;
     try {
-        captured = copyJson(input, limits);
+        captured = copyJson(input, { ...limits, capacityLabel: 'Snapshot ViewType capture' });
     } catch (error) {
         if (error instanceof JsonCopyLimitError)
-            throw new SnapshotDataError('SNAPSHOT_CAPACITY', '$.viewTypes', 'ViewType declaration exceeds the frame data boundary: ' + error.message +
-                ' (maxDepth=' + limits.maxDepth + ', maxNodes=' + limits.maxNodes + ', maxApproxBytes=' + limits.maxApproxBytes + ')');
+            throw new SnapshotDataError('SNAPSHOT_CAPACITY', '$.viewTypes', error.message);
         if (isSnapshotDataError(error)) throw new SnapshotDataError('SNAPSHOT_INVALID', '$.viewTypes' + error.path.slice(1), error.message);
         throw error;
     }
@@ -180,6 +181,7 @@ export function captureViewTypes(input: unknown, limits: JsonCopyLimits): readon
             }
         }
     }
+    if (wireProfile) checkAppWireProfile(sealedTypes, 'viewTypes');
     return Object.freeze(sealedTypes);
 }
 
@@ -360,7 +362,7 @@ export function prepareSnapshotContent(
     const envelope = captureSnapshotDraftEnvelope(input);
     let copied: JsonValue, bytesOwned: number;
     try {
-        const copy = createJsonCopier(limits);
+        const copy = createJsonCopier({ ...limits, capacityLabel: 'Snapshot draft capture' });
         copied = copy(input);
         bytesOwned = copy.bytes();
     } catch (error) {
@@ -374,7 +376,7 @@ export function prepareSnapshotContent(
         const content = { schemaVersion, views, refs, tools };
         const canonicalBudget = Math.max(0, Math.floor((retainedBudget - bytesOwned) / 2));
         const wireLimits = { ...SNAPSHOT_RECEIVE_LIMITS,
-            maxCanonicalBytes: Math.min(canonicalBudget, SNAPSHOT_RECEIVE_LIMITS.maxApproxBytes) };
+            maxCanonicalBytes: Math.min(canonicalBudget, SNAPSHOT_RECEIVE_LIMITS.maxApproxBytes), capacityLabel: 'Snapshot canonical content' };
         const publicBytes = measureWireJson(content, wireLimits);
         // Reserve the canonical string before materializing it. UTF-8 length is an
         // upper bound on the number of code units, charged at two bytes per unit.

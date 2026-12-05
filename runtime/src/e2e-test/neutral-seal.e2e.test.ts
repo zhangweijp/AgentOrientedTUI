@@ -97,7 +97,7 @@ it.each(['malformed-open-projection', 'malformed-open-failure'] as const)(
 
 it.each([
     ['private-malformed', 'SNAPSHOT_SERIALIZATION_ERROR', '$.frame.views[1].context'],
-    ['private-capacity', 'SNAPSHOT_CAPACITY', '$.views[1].context'],
+    ['private-capacity', 'SNAPSHOT_CAPACITY', '$.frame.views[1].context'],
     ['tool-pressure', 'SNAPSHOT_CAPACITY', '$.frame.views[2].tools'],
 ] as const)('localizes real Command %s diagnostics after its business operation', async (mode, code, path) => {
     const runtime = createRuntime({ worker: { timeoutMs: 5000 } });

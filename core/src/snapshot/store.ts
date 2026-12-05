@@ -52,8 +52,8 @@ function issue(code: Issue['code'], message: string, path?: string): Issue {
         ...(path !== undefined ? { path: boundedDiagnosticText(typeof path === 'string' ? path : '', 512) } : {}),
     });
 }
-function capacity(label: string): never {
-    throw Object.assign(new Error('Snapshot capacity exceeded: ' + label), { code: 'SNAPSHOT_CAPACITY' });
+function capacity(label: string, limit: number, actual: number): never {
+    throw Object.assign(new Error('Snapshot capacity exceeded: ' + label + ' (limit ' + limit + ' bytes; required >= ' + actual + '); reduce identity size.'), { code: 'SNAPSHOT_CAPACITY' });
 }
 function nonNegativeInteger(value: number, label: string): void {
     if (!Number.isSafeInteger(value) || value < 0) {
@@ -91,8 +91,10 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
     for (const key of Object.keys(retention) as Array<keyof typeof retention>) {
         if (retention[key] > ceilings[key]) throw new RangeError(key + ' exceeds hard limit');
     }
-    if (appId.length + instanceId.length > retention.maxIdentityBytes ||
-        utf8Size(appId) + utf8Size(instanceId) > retention.maxIdentityBytes) capacity('maxIdentityBytes');
+    const identityUnits = appId.length + instanceId.length;
+    if (identityUnits > retention.maxIdentityBytes) capacity('maxIdentityBytes', retention.maxIdentityBytes, identityUnits);
+    const identityBytes = utf8Size(appId) + utf8Size(instanceId);
+    if (identityBytes > retention.maxIdentityBytes) capacity('maxIdentityBytes', retention.maxIdentityBytes, identityBytes);
     let identity: Readonly<{ appId: string; instanceId: string }> | undefined = { appId, instanceId };
     let status: SnapshotHealth | RejectionStatus = 'unready';
     let current: SnapshotEntry | undefined;
@@ -210,7 +212,7 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
                 const limits = { ...SNAPSHOT_RECEIVE_LIMITS, maxApproxBytes: Math.min(retention.maxCurrentBytes, SNAPSHOT_RECEIVE_LIMITS.maxApproxBytes) };
                 if (types === undefined) {
                     types = captureViewTypes(declarations, limits);
-                    declarationBytes = measureJson(types, limits);
+                    declarationBytes = measureJson(types, { ...limits, capacityLabel: 'Snapshot sealed ViewTypes' });
                 }
                 const frameBudget = retention.maxCurrentBytes - declarationBytes;
                 checked = prepareSnapshotContent(input, { ...limits, maxApproxBytes: Math.min(limits.maxApproxBytes, frameBudget) },
@@ -288,7 +290,7 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
             }
             if (heldBytes + activeHolds * 192 > maxHeldSnapshotBytes) {
                 // A later sample of the same commit can recheck the actual holds.
-                return rejectDraft(issue('SNAPSHOT_CAPACITY', 'Held snapshot budget prevents a safe commit'), 'retention-blocked');
+                return rejectDraft(issue('SNAPSHOT_CAPACITY', 'Held snapshot budget prevents a safe commit (limit ' + maxHeldSnapshotBytes + ' bytes; required ' + (heldBytes + activeHolds * 192) + '); release old observations or wait for actual execution leases.'), 'retention-blocked');
             }
             const snapshot = Object.freeze({
                 schemaVersion: SNAPSHOT_SCHEMA_VERSION,
@@ -356,7 +358,7 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
             const heldCurrentBytes = current && current.holds > 0 ? current.bytes : 0;
             if (heldBytes - heldCurrentBytes + historicalCharge + (activeHolds + 1) * handleBytes > maxHeldSnapshotBytes)
                 return Object.freeze({ status: 'rejected',
-                    issue: issue('SNAPSHOT_CAPACITY', 'No Runtime capacity for another Snapshot hold') });
+                    issue: issue('SNAPSHOT_CAPACITY', 'No Runtime capacity for another Snapshot hold (limit ' + maxHeldSnapshotBytes + ' bytes; required ' + (heldBytes - heldCurrentBytes + historicalCharge + (activeHolds + 1) * handleBytes) + '); release old observations or wait for actual execution leases.') });
             if (entry.holds === 0) heldBytes += entry.bytes;
             entry.holds++;
             activeHolds++;

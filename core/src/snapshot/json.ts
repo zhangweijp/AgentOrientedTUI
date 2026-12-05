@@ -155,6 +155,8 @@ export interface JsonCopyLimits {
     readonly maxNodes: number;
     readonly maxApproxBytes?: number;
     readonly nodeBytes?: number;
+    /** Optional resource label for an additive, quantitative capacity diagnostic. */
+    readonly capacityLabel?: string;
 }
 
 /**
@@ -241,18 +243,44 @@ function createJsonWalker(limits: JsonCopyLimits, clone: boolean, freeze = false
     const captured = capture?.record === false ? capture.roots : undefined;
     const wire = maxWireBytes !== undefined;
     const byteLimit = maxWireBytes ?? limits.maxApproxBytes ?? Number.MAX_SAFE_INTEGER;
+    function limitError(kind: 'bytes' | 'nodes' | 'depth', path: string, observed: number, reason?: string): never {
+        const label = reason ?? (kind === 'bytes' ? (wire ? 'Encoded JSON exceeds the byte limit' : 'Approximate input byte budget exceeded')
+            : kind === 'nodes' ? 'Node budget exceeded' : 'Depth budget exceeded');
+        const unit = kind === 'bytes' ? (wire ? 'UTF-8 bytes' : 'approximate bytes') : kind === 'nodes' ? 'nodes' : 'levels';
+        const limit = kind === 'bytes' ? byteLimit : kind === 'nodes' ? limits.maxNodes : limits.maxDepth;
+        throw new JsonCopyLimitError(kind, path.length > 4096 ? sanitizeDiagnosticText(path, 4096, '…') : path, limits.capacityLabel === undefined ? label : limits.capacityLabel + ': ' + label +
+            ' (limit ' + limit + ' ' + unit + '; required >= ' + observed + '); reduce data and retry.');
+    }
     function reserve(bytes: number, path: string): void {
         measuredBytes += bytes;
         if (measuredBytes > byteLimit) {
-            throw new JsonCopyLimitError('bytes', path, wire ? 'Encoded JSON exceeds the byte limit' : 'Approximate input byte budget exceeded');
+            limitError('bytes', path, measuredBytes);
         }
     }
     function reserveNodes(count: number, path: string): void {
         if (!wire) reserve(count * (limits.nodeBytes ?? 2), path);
         nodes += count;
         if (nodes > limits.maxNodes) {
-            throw new JsonCopyLimitError('nodes', path, 'Node budget exceeded');
+            limitError('nodes', path, nodes);
         }
+    }
+    function chargeString(value: string, path: string, key: boolean): void {
+        if (!wire) {
+            if (value.length > byteLimit) limitError('bytes', path, measuredBytes + value.length * 2 + (key ? 4 : 0),
+                key ? 'Object key exceeds byte budget' : 'String exceeds input byte budget');
+            reserve(value.length * 2 + (key ? 4 : 0), path);
+            if (!isWellFormedUnicode(value))
+                throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', path, key ? 'Expected well-formed Unicode object key' : 'Expected well-formed Unicode string');
+            return;
+        }
+        const overhead = key ? 3 : 2; // quotes and, for a key, colon
+        if (value.length + overhead > byteLimit - measuredBytes)
+            limitError('bytes', path, measuredBytes + value.length + overhead, value.length > byteLimit
+                ? key ? 'Object key exceeds byte budget' : 'String exceeds input byte budget' : undefined);
+        const bytes = stringBytes(value, true, byteLimit - measuredBytes - overhead,
+            () => limitError('bytes', path, byteLimit + 1),
+            () => { throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', path, key ? 'Expected well-formed Unicode object key' : 'Expected well-formed Unicode string'); });
+        reserve(bytes + overhead, path);
     }
     function walk(value: unknown, path: string, depth: number, cloneValue: boolean): JsonValue {
         const cost = cloneValue && captured && value !== null && typeof value === 'object' ? captured.get(value) : undefined;
@@ -265,16 +293,10 @@ function createJsonWalker(limits: JsonCopyLimits, clone: boolean, freeze = false
         if (measurement && depth > measurement.depth) measurement.depth = depth;
         reserveNodes(1, path);
         if (depth > limits.maxDepth) {
-            throw new JsonCopyLimitError('depth', path, 'Depth budget exceeded');
+            limitError('depth', path, depth);
         }
         if (typeof value === 'string') {
-            if (value.length > byteLimit) {
-                throw new JsonCopyLimitError('bytes', path, 'String exceeds input byte budget');
-            }
-            if (!isWellFormedUnicode(value)) {
-                throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', path, 'Expected well-formed Unicode string');
-            }
-            reserve(wire ? jsonStringBytes(value) : value.length * 2, path);
+            chargeString(value, path, false);
             return value;
         }
         if (value === null || typeof value === 'boolean') {
@@ -311,10 +333,10 @@ function createJsonWalker(limits: JsonCopyLimits, clone: boolean, freeze = false
             // input before enumerating/materializing its property descriptors.
             const length = array ? (value as unknown[]).length : 0;
             if (array && length > limits.maxNodes - nodes)
-                throw new JsonCopyLimitError('nodes', path, 'Node budget exceeded');
+                limitError('nodes', path, nodes + length);
             const keys = Reflect.ownKeys(value);
             if (keys.length - (array ? 1 : 0) > limits.maxNodes - nodes)
-                throw new JsonCopyLimitError('nodes', path, 'Node budget exceeded');
+                limitError('nodes', path, nodes + keys.length - (array ? 1 : 0));
             if (keys.some(key => typeof key !== 'string')) {
                 throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', path, 'Symbol properties are forbidden');
             }
@@ -338,14 +360,8 @@ function createJsonWalker(limits: JsonCopyLimits, clone: boolean, freeze = false
             if (wire) reserve(2 + Math.max(keys.length - 1, 0), path);
             const result: Record<string, JsonValue> | undefined = copyChildren ? Object.create(null) : undefined;
             for (const key of keys as string[]) {
-                if (key.length > byteLimit) {
-                    throw new JsonCopyLimitError('bytes', path, 'Object key exceeds byte budget');
-                }
-                if (!isWellFormedUnicode(key)) {
-                    throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', path, 'Expected well-formed Unicode object key');
-                }
                 const descriptor = Object.getOwnPropertyDescriptor(value, key);
-                reserve(wire ? jsonStringBytes(key) + 1 : key.length * 2 + 4, path);
+                chargeString(key, path, true);
                 const diagnosticKey = sanitizeDiagnosticText(key, 129, '…');
                 const fieldPath = path + '[' + JSON.stringify(diagnosticKey) + ']';
                 if (!descriptor || !descriptor.enumerable || !('value' in descriptor)) {
@@ -400,11 +416,8 @@ export function utf8Size(value: string): number {
     return stringBytes(value, false);
 }
 
-function jsonStringBytes(value: string): number {
-    return stringBytes(value, true) + 2;
-}
-
-function stringBytes(value: string, quoted: boolean): number {
+function stringBytes(value: string, quoted: boolean, budget = Infinity,
+    exceeded?: () => never, invalidUnicode?: () => never): number {
     let bytes = 0;
     for (let i = 0; i < value.length; i++) {
         const code = value.charCodeAt(i);
@@ -416,8 +429,10 @@ function stringBytes(value: string, quoted: boolean): number {
         else if (code >= 0xd800 && code <= 0xdfff) {
             const next = value.charCodeAt(i + 1);
             if (code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) { bytes += 4; i++; }
+            else if (invalidUnicode) invalidUnicode();
             else bytes += quoted ? 6 : 3;
         } else bytes += 3;
+        if (bytes > budget) exceeded?.();
     }
     return bytes;
 }

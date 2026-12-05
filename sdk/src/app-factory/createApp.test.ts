@@ -1014,7 +1014,7 @@ describe('TypeScript App factory', () => {
                 app.defineViewTypes([Page]);
                 const result = app.publish(() => {
                     const first = large();
-                    innerResult = publishInner(() => [large()]);
+                    innerResult = publishInner(() => [Page.frame({ body: 'Inner', context: { note: 'x'.repeat(9 * 1024 * 1024) } })]);
                     large();
                     return [first];
                 });

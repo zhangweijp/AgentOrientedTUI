@@ -1,5 +1,5 @@
 import { checkJsonLimits, checkWireJson, isSnapshotDataError, SnapshotDataError, type AppID, type Issue, type JsonObject, type JsonValue, type ToolDescriptor, type ViewSnapshot } from '@aotui/core';
-import { captureSnapshotDraftEnvelope, captureViewTypes, createHostedAppInteraction, createSnapshotCore, SNAPSHOT_SCHEMA_VERSION,
+import { captureSnapshotDraftEnvelope, captureViewTypes, checkAppWireProfile, publicFrameIssue, createHostedAppInteraction, createSnapshotCore, SNAPSHOT_SCHEMA_VERSION,
     type CommitResult, type SnapshotDraftEnvelope } from '@aotui/core/host';
 import { exact, invocationObject, isSourceEpoch, text, EXECUTION_MESSAGE_LIMITS, WORKER_MESSAGE_LIMITS } from '../worker-message-capture.js';
 import type { ExecutionViewType } from '../../spi/runtime/execution-backend.js';
@@ -24,7 +24,8 @@ function requiredText(value: JsonValue | undefined, path: string): string {
 }
 
 function frameData(raw: unknown, types: ReadonlyMap<string, ExecutionViewType>, appId: AppID) {
-    checkJsonLimits(raw, WORKER_MESSAGE_LIMITS);
+    checkAppWireProfile(raw, 'frame');
+    checkJsonLimits(raw, { ...WORKER_MESSAGE_LIMITS, capacityLabel: 'Receiver frame allocation' });
     const frame = record(raw, ['sourceEpoch', 'views', 'refs'], '$.frame');
     const { sourceEpoch } = frame;
     if (!isSourceEpoch(sourceEpoch))
@@ -35,7 +36,7 @@ function frameData(raw: unknown, types: ReadonlyMap<string, ExecutionViewType>, 
     const { maxApproxBytes, nodeBytes } = WORKER_MESSAGE_LIMITS;
     let remaining = maxApproxBytes;
     function toolCapacity(path: string): never {
-        throw new SnapshotDataError('SNAPSHOT_CAPACITY', path, 'Tool projection exceeds the receiver allocation budget');
+        throw new SnapshotDataError('SNAPSHOT_CAPACITY', path, 'Receiver tool index approximate byte budget exceeded (limit ' + maxApproxBytes + ' approximate bytes; required >= ' + Math.max(maxApproxBytes + 1, maxApproxBytes - remaining) + '); reduce enabled bindings and retry.');
     }
     function reserve(bytes: number, path: string): void {
         remaining -= bytes;
@@ -49,6 +50,9 @@ function frameData(raw: unknown, types: ReadonlyMap<string, ExecutionViewType>, 
         const id = requiredText(fields.id, path + '.id');
         const type = requiredText(fields.type, path + '.type');
         const viewInstanceId = requiredText(fields.viewInstanceId, path + '.viewInstanceId');
+        const mount = Number(viewInstanceId.slice(2));
+        if (!viewInstanceId.startsWith('m:') || !Number.isSafeInteger(mount) || mount <= 0 || 'm:' + mount !== viewInstanceId)
+            invalid(path + '.viewInstanceId', 'Expected a monotonic m: positive integer');
         const declaration = types.get(type);
         if (!declaration) invalid(path + '.type', 'Unknown sealed ViewType');
         const opening = { id, type, viewInstanceId };
@@ -84,9 +88,9 @@ function frameData(raw: unknown, types: ReadonlyMap<string, ExecutionViewType>, 
             reserve(2 * nodeBytes, toolPath);
             const route = [appId, type, shared.name];
             try {
-                checkWireJson(route, { ...EXECUTION_MESSAGE_LIMITS, maxCanonicalBytes: Math.floor(remaining / 2) });
+                checkWireJson(route, { ...EXECUTION_MESSAGE_LIMITS, maxCanonicalBytes: Math.floor(remaining / 2), capacityLabel: 'Receiver tool route' });
             } catch (error) {
-                if (isSnapshotDataError(error)) toolCapacity(toolPath);
+                if (isSnapshotDataError(error)) throw new SnapshotDataError('SNAPSHOT_CAPACITY', toolPath, error.message);
                 throw error;
             }
             const id = JSON.stringify(route);
@@ -156,12 +160,13 @@ export class SemanticSnapshotReceiver {
             if (epoch?.enumerable && 'value' in epoch && isSourceEpoch(epoch.value))
                 envelope = captureSnapshotDraftEnvelope({ appId: this.appId, instanceId: this.instanceId, sourceEpoch: epoch.value });
             if (this.types && declaration !== undefined) invalid('$.viewTypes', 'Open already sealed ViewTypes');
-            const first = this.types ? undefined : captureViewTypes(declaration, EXECUTION_MESSAGE_LIMITS);
+            const first = this.types ? undefined : captureViewTypes(declaration, EXECUTION_MESSAGE_LIMITS, true);
             const types = this.types ?? new Map(first!.map(type => [type.name, type]));
             const data = frameData(frame, types, this.appId);
             const draft = {
                 schemaVersion: SNAPSHOT_SCHEMA_VERSION, ...data, appId: this.appId, instanceId: this.instanceId,
             };
+            checkAppWireProfile(draft, 'draft');
             const result = this.core.committer.accept(draft, first);
             if (result.status !== 'rejected') this.types = types;
             return result;
@@ -172,7 +177,7 @@ export class SemanticSnapshotReceiver {
                 ? { code: error.code, path: contextIndex === undefined ? error.path : '$.frame.views[' + contextIndex + '].context',
                     message: error.message }
                 : { code: 'SNAPSHOT_INVALID', message: 'Invalid App execution frame' };
-            return this.core.committer.rejectPrepared(envelope, issue);
+            return this.core.committer.rejectPrepared(envelope, publicFrameIssue(issue));
         }
     }
 

@@ -46,7 +46,7 @@ if mode == "c1-round-trip":
 if mode in ("private-malformed", "private-capacity", "tool-pressure"):
     frame["refs"] = [{"viewId": "work", "id": "text", "valueSchema": {"type": "string"}, "value": "pre-fault-ref"}]
 if mode == "private-capacity":
-    declarations[0]["staticText"] = "x" * (10 * 1024 * 1024)
+    declarations[0]["staticText"] = "x" * (1024 * 1024)
 if mode == "tool-pressure":
     large_type = "A" * (400 * 1024)
     enabled_names = [f"tool_{index}" for index in range(62)]

@@ -13,6 +13,12 @@ import sys
 PROTOCOL = "aotui-app"
 MAJOR = 8
 MAX_LINE_BYTES = 16 * 1024 * 1024
+FRAME_BYTES = 10 * 1024 * 1024
+FRAME_NODES = 200_000
+FRAME_DEPTH = 128
+VIEW_TYPES_BYTES = 2 * 1024 * 1024
+VIEW_TYPES_NODES = 20_000
+VIEW_TYPES_DEPTH = 32
 MAX_FILE_READ_BYTES = 16 * 1024 * 1024
 MAX_TERMINAL_BYTES = 520 * 1024
 MAX_SEQUENCE = 2**53 - 1
@@ -48,27 +54,93 @@ class LineTooLarge(ValueError):
     pass
 
 
-def check_encoded_size(value, remaining):
-    # Count bounded fragments before allocating the complete encoded line.
-    if isinstance(value, str):
-        remaining -= 2
-        for offset in range(0, len(value), 4096):
-            remaining -= len(encode(value[offset:offset + 4096])) - 2
-            if remaining < 0:
-                raise LineTooLarge("App packet exceeded the JSONL transport limit.")
-    elif isinstance(value, dict):
-        remaining -= 2 + max(0, len(value) - 1) + len(value)
-        for key, item in value.items():
-            remaining = check_encoded_size(item, check_encoded_size(key, remaining))
-    elif isinstance(value, (list, tuple)):
-        remaining -= 2 + max(0, len(value) - 1)
-        for item in value:
-            remaining = check_encoded_size(item, remaining)
-    else:
-        remaining -= len(encode(value))
-    if remaining < 0:
-        raise LineTooLarge("App packet exceeded the JSONL transport limit.")
+def check_encoded_size(value, remaining, *, max_nodes=None, max_depth=None, label="App JSONL packet"):
+    """Charge the actual compact UTF-8 encoding, stopping at the first exceeded bound."""
+    limit, nodes = remaining, 0
+
+    def charge(size):
+        nonlocal remaining
+        remaining -= size
+        if remaining < 0:
+            raise LineTooLarge(f"{label}: limit {limit} UTF-8 bytes; required >= {limit - remaining}; reduce data and retry.")
+
+    def walk(item, depth):
+        nonlocal nodes
+        nodes += 1
+        if max_nodes is not None and nodes > max_nodes:
+            raise LineTooLarge(f"{label}: limit {max_nodes} nodes; required >= {nodes}; reduce data and retry.")
+        if max_depth is not None and depth > max_depth:
+            raise LineTooLarge(f"{label}: limit {max_depth} levels; required >= {depth}; flatten data and retry.")
+        if isinstance(item, str):
+            charge(2)
+            # Each code point needs at least one UTF-8 byte. Do not scan a
+            # string which is already known not to fit.
+            if len(item) > remaining:
+                charge(len(item))
+            for offset in range(0, len(item), 4096):
+                charge(len(encode(item[offset:offset + 4096])) - 2)
+        elif isinstance(item, dict):
+            charge(2 + max(0, len(item) - 1) + len(item))
+            if max_nodes is not None and nodes + len(item) > max_nodes:
+                raise LineTooLarge(f"{label}: limit {max_nodes} nodes; required >= {nodes + len(item)}; reduce data and retry.")
+            for key, child in item.items():
+                # Object keys contribute encoded bytes, not value nodes.
+                charge(2)
+                if len(key) > remaining:
+                    charge(len(key))
+                for offset in range(0, len(key), 4096):
+                    charge(len(encode(key[offset:offset + 4096])) - 2)
+                walk(child, depth + 1)
+        elif isinstance(item, (list, tuple)):
+            charge(2 + max(0, len(item) - 1))
+            if max_nodes is not None and nodes + len(item) > max_nodes:
+                raise LineTooLarge(f"{label}: limit {max_nodes} nodes; required >= {nodes + len(item)}; reduce data and retry.")
+            for child in item:
+                walk(child, depth + 1)
+        else:
+            charge(len(encode(item)))
+
+    walk(value, 0)
     return remaining
+
+
+def check_frame_profile(frame, view_types, app_id, instance_id):
+    """v8 default profile. This independent producer has already normalized its
+    fixed schema declarations. Charge the actual raw and expanded data shapes,
+    including each enabled route occurrence, before accepting an opening/epoch.
+    """
+    check_encoded_size(view_types, VIEW_TYPES_BYTES, max_nodes=VIEW_TYPES_NODES,
+                       max_depth=VIEW_TYPES_DEPTH, label="App wire viewTypes")
+    check_encoded_size(frame, FRAME_BYTES, max_nodes=FRAME_NODES, max_depth=FRAME_DEPTH, label="App wire frame")
+    types = {item["name"]: item for item in view_types}
+    tools, contexts, views, refs, openings = {}, {}, [], {}, {}
+    for view in frame["views"]:
+        view_id, mount = view["id"], view["viewInstanceId"]
+        openings[view_id] = mount
+        declaration = types[view["type"]]
+        if "staticText" in declaration:
+            views.append({**view, "name": view_id, "body": declaration["staticText"], "static": True,
+                          "toolIds": [], "canClose": False})
+            continue
+        enabled = []
+        by_name = {tool["name"]: tool for tool in declaration["tools"]}
+        for name in view["tools"]:
+            route = encode([app_id, view["type"], name]).decode("utf-8")
+            tools.setdefault(route, {"id": route, "viewType": view["type"], "multiplicity": declaration["multiplicity"],
+                                     **by_name[name]})
+            enabled.append(route)
+        if "context" in view:
+            contexts[view_id] = view["context"]
+        views.append({**{k: v for k, v in view.items() if k not in ("context", "tools")}, "toolIds": enabled})
+    for ref in frame["refs"]:
+        owner = ref["viewId"]
+        mount = openings[owner]
+        key = encode([owner, mount, ref["id"]]).decode("utf-8")
+        refs[key] = {**{k: v for k, v in ref.items() if k != "viewId"},
+                     "ownerViewId": owner, "ownerViewInstanceId": mount}
+    draft = {"schemaVersion": 12, "appId": app_id, "instanceId": instance_id, "sourceEpoch": frame["sourceEpoch"],
+             "views": views, "refs": refs, "tools": tools, **({"viewContexts": contexts} if contexts else {})}
+    check_encoded_size(draft, FRAME_BYTES, max_nodes=FRAME_NODES, max_depth=FRAME_DEPTH, label="App wire draft")
 
 
 class Connection:
@@ -191,6 +263,10 @@ class FilesApp:
             frame = {"sourceEpoch": epoch, "views": views, "refs": refs}
             issue = (problem("SNAPSHOT_CAPACITY", "The App exhausted its Commit sequence.") if epoch > MAX_SEQUENCE
                      else None)
+            if issue is None:
+                check_frame_profile(frame, VIEW_TYPES, self.app_id, self.instance_id)
+        except LineTooLarge as failure:
+            issue = problem("SNAPSHOT_CAPACITY", str(failure), "$.frame")
         except OSError:
             issue = problem("SNAPSHOT_INVALID", "Could not list the configured directory.")
         if issue is not None:
