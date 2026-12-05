@@ -144,6 +144,7 @@ function adopt(turn, observation) {
 }
 async function invoke(x, name, args, { view = 'workspace', status = 'succeeded', changes = true, observation, turn } = {}) {
     const ownsTurn = !turn;
+    let released = false;
     if (ownsTurn) ({ turn, observation } = await capture(x));
     try {
         if (ownsTurn) adopt(turn, observation);
@@ -157,10 +158,25 @@ async function invoke(x, name, args, { view = 'workspace', status = 'succeeded',
         const outcome = reply.status === 'completed' ? reply.result.success ? 'succeeded' : 'failed' : reply.status;
         facts.calls.push({ name, view, status: outcome, elapsedMs: performance.now() - started, reply });
         assert.equal(outcome, status, name + ': ' + JSON.stringify(reply));
-        if (changes && status === 'succeeded')
-            await eventuallyProjected(x, () => x.updates > before, name + ' published snapshot');
+        if (ownsTurn) {
+            released = true;
+            assert.deepEqual(turn.release(), []);
+        }
+        if (changes && status === 'succeeded') {
+            if (ownsTurn) {
+                await eventuallyProjected(x, () => x.updates > before, name + ' published snapshot');
+            } else {
+                await eventually(async () => {
+                    if (x.updates <= before) return false;
+                    const previewed = await x.app.preview();
+                    if (previewed.status !== 'previewed') return false;
+                    x.latest = { ...x.latest, views: previewed.views };
+                    return true;
+                }, name + ' published snapshot');
+            }
+        }
         return reply;
-    } finally { if (ownsTurn) assert.deepEqual(turn.release(), []); }
+    } finally { if (ownsTurn && !released) assert.deepEqual(turn.release(), []); }
 }
 async function close(x) {
     const report = await x.app.beginClose().completion;

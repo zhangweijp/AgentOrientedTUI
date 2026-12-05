@@ -183,7 +183,6 @@ app["run"](connection=MeasuredConnection())
         await refresh(route.map(snapshot => request(snapshot, 'open_file', `missing-${index}`, { name: 'missing.txt' })), false);
         calls.push(performance.now() - start);
     }
-    for (const [index, app] of apps.entries()) assert.deepEqual(await app.readReceipt({ turnId: turn.id, invocationId: 'replay' }), receipts[index]);
     const loaded = generation;
     await writeGeneration(++generation);
     if (ttlOption) await delay(Math.max(0, 60_150 - (performance.now() - settledAt)));
@@ -192,9 +191,6 @@ app["run"](connection=MeasuredConnection())
         assert.equal(repeated.status, 'rejected');
         assert.equal(repeated.admitted, false);
         assert.equal(repeated.issue.code, 'INVOCATION_ALREADY_ADMITTED');
-        const original = await apps[index].readReceipt({ turnId: turn.id, invocationId: 'replay' });
-        if (ttlOption) assert.equal(original.status, 'unavailable');
-        else assert.deepEqual(original, receipts[index]);
         checkBody(await apps[index].preview(), loaded);
         refBytes(addresses[index]);
     }

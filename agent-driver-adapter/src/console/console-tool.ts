@@ -1,7 +1,6 @@
 import { jsonSchema, type Tool, type ToolResult } from '@aotui/agent-driver-v2';
 import type { Receipt, Turn } from '@aotui/runtime';
 import type { PresentedRef } from '@aotui/runtime/adapters';
-import type { PendingAppReceipt } from '../semantic-aotui-driven-source.js';
 import { consoleDeclarations, RUN_CODE, type ConsoleToolDeclaration } from './declarations.js';
 import type { ScopedConsoleExecutor } from './node-process.js';
 import { copyWireJson } from '@aotui/core';
@@ -10,7 +9,7 @@ import { record } from './program-wire.js';
 import { consoleInputCapacity, prepareConsoleInputs, type ConsoleInputs } from './inputs.js';
 
 export { RUN_CODE };
-export interface ConsoleRoutedCall { result: ToolResult; receipt?: Receipt; pending?: PendingAppReceipt; admitted?: boolean }
+export interface ConsoleRoutedCall { result: ToolResult; receipt?: Receipt; pending?: true; admitted?: boolean }
 type Dispatch = (name: string, args: Record<string, unknown>, slot: number, signal: AbortSignal, refSlots?: readonly string[]) => Promise<ConsoleRoutedCall>;
 type ConsoleTurn = Pick<Turn, 'readRefs' | 'isCurrent'>;
 
@@ -37,8 +36,7 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
     issues: readonly Readonly<{ tool: string; path: string }>[];
     tool: Tool;
     bindingsMessage: string;
-    execute(args: unknown, id: string, turn: ConsoleTurn, signal: AbortSignal, dispatch: Dispatch,
-        remember: (locator: PendingAppReceipt, result: ToolResult) => void): Promise<ToolResult>;
+    execute(args: unknown, id: string, turn: ConsoleTurn, signal: AbortSignal, dispatch: Dispatch): Promise<ToolResult>;
 } {
     const sdk = consoleDeclarations(tools, refs);
     const bindings = new Set(sdk.names);
@@ -50,7 +48,7 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
         'Get tools again each run; saved tool handles expire. Set reset: true to start empty. A lost scope requires recreating local values.',
         'Use inspect(value) or console.log(value) for bounded output. Use only the declared App tools through tools[name](input). Business tools take { args } for single-view tools or { view_id, args } for multi-view tools.',
         'Use imports to load frozen JSON into refs for this run. Importing "contacts.list.people" makes it available as refs.contacts.list.people. To pass a selected value directly, put ref("contacts.list.people[0]") at its position inside args. Ref markers expire at the end of the run.',
-        'Only the tools already published in this request are callable. Check child receipts before retrying.',
+        'Only the tools already published in this request are callable. If a child call outcome is uncertain, inspect current App state or business records; do not retry blindly.',
         'A tool failure rejects with ToolCallError. Catch it to read toolName, code and message and continue.',
     ].join('\n');
     const bindingsMessage = [
@@ -61,10 +59,8 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
     const calls = new Set<string>();
 
     async function run(code: string, imports: readonly string[], reset: boolean, callId: string, turn: ConsoleTurn,
-        inputs: Extract<ConsoleInputs, { status: 'ready' }>, signal: AbortSignal, dispatch: Dispatch,
-        remember: (locator: PendingAppReceipt, result: ToolResult) => void): Promise<ToolResult> {
+        inputs: Extract<ConsoleInputs, { status: 'ready' }>, signal: AbortSignal, dispatch: Dispatch): Promise<ToolResult> {
         const subcalls: Array<{ invocationId: string; toolName: string; status: string; admitted?: boolean; code?: string }> = [];
-        const pending: PendingAppReceipt[] = [];
         const result = await executor({
             code, ...(reset ? { reset: true } : {}), names: sdk.names, ...(systemNames.length ? { systemNames } : {}), inputs, signal,
             recheck() {
@@ -78,7 +74,6 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
                 if (!bindings.has(name)) return reject(id, 'TOOL_NOT_AVAILABLE', 'Choose a Tool declared for this program.');
                 const called = await dispatch(name, args, slot, cancellation, refSlots);
                 const { result, receipt } = called;
-                if (called.pending) pending.push(called.pending);
                 subcalls.push({ invocationId: id, toolName: name, status: receipt?.status ?? (called.pending ? 'pending' : result.outcomeStatus ?? 'unknown'),
                     ...(called.admitted === undefined ? {} : { admitted: called.admitted }),
                     ...(result.error ? { code: result.error.code } : {}) });
@@ -86,19 +81,17 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
             },
         });
         const recovery = result.scope === 'lost'
-            ? ' All Console local variables and closures were lost. Recreate them in a fresh run and check original child receipts before repeating writes.' : '';
+            ? ' All Console local variables and closures were lost. Recreate them in a fresh run and inspect current App state or business records; if you cannot confirm whether prior writes took effect, do not repeat them blindly and ask the user if needed.' : '';
         const output: ToolResult = { toolName: RUN_CODE, toolCallId: callId, outcomeStatus: result.error ? 'failed' : 'succeeded',
             result: { output: result.output, ...(result.truncated ? { truncated: true } : {}),
                 ...(result.scope ? { scope: result.scope } : {}), subcalls },
             ...(result.error ? { error: { code: result.error.code, message: result.error.message + recovery } } : {}) };
-        for (const locator of pending) remember(locator, output);
         return output;
     }
 
     return {
         bindingsMessage, names: bindings, issues: sdk.issues, tool: { description, inputSchema: jsonSchema(schema) },
-        async execute(args: unknown, id: string, turn: ConsoleTurn, signal: AbortSignal, dispatch: Dispatch,
-            remember: (locator: PendingAppReceipt, result: ToolResult) => void): Promise<ToolResult> {
+        async execute(args: unknown, id: string, turn: ConsoleTurn, signal: AbortSignal, dispatch: Dispatch): Promise<ToolResult> {
             let input: Record<string, unknown>;
             try {
                 const captured = copyWireJson(args, consoleInputLimits);
@@ -119,7 +112,7 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
             function admissionIssue() {
                 if (!turn.isCurrent) return reject(id, 'TURN_NOT_ACTIVE', 'Use the currently adopted Desktop turn.');
                 if (calls.has(id)) return reject(id, 'CONSOLE_ALREADY_EXECUTED',
-                    'This Console call has already entered execution. Check its child receipts and App state.');
+                    'This Console call has already entered execution. Inspect current App state or business records; do not retry blindly.');
                 if (signal.aborted) return reject(id, 'CONSOLE_CANCELLED', 'Console execution was cancelled.');
                 if (calls.size >= 16) return reject(id, 'CONSOLE_CALL_CAPACITY', 'Prepare a new turn before running more programs.');
             }
@@ -131,7 +124,7 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
                 const changed = admissionIssue();
                 if (changed) return changed;
                 calls.add(id);
-                return await run(code, selected, reset === true, id, turn, inputs, signal, dispatch, remember);
+                return await run(code, selected, reset === true, id, turn, inputs, signal, dispatch);
             } catch { return reject(id, 'CONSOLE_UNAVAILABLE', 'The program environment could not be prepared.'); }
         },
     };

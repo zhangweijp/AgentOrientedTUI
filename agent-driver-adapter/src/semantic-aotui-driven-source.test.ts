@@ -80,7 +80,7 @@ function harness(installed = [app('one')], options: SemanticAOTUIDrivenSourceOpt
                 views: snapshots.get(appId)!.views.map(({ id, type, name, viewInstanceId, static: stable, body }) =>
                     ({ id, type, name, viewInstanceId, ...(stable ? { static: true as const } : {}), body })),
             })),
-            readReceipt: vi.fn(), release,
+            release,
             invoke: vi.fn(async (request: Invocation, _options?: WaitOptions): Promise<InvokeResult> => {
                 if (admitted.has(request.invocationId)) {
                     return { status: 'rejected', admitted: false, issue: {
@@ -170,7 +170,7 @@ function harness(installed = [app('one')], options: SemanticAOTUIDrivenSourceOpt
         getRunningApp: vi.fn((appId: string, instanceId: string) => {
             let probe = clients.find(entry => entry.appId === appId);
             if (!probe) { probe = { appId, client: clientFor(appId) }; clients.push(probe); }
-            return { status: 'ready', app: { preview: probe.client.preview, readReceipt: probe.client.readReceipt,
+            return { status: 'ready', app: { preview: probe.client.preview,
                 appId, instanceId, beginClose: () => ({ completion: desktop.beginAppClose(appId, instanceId) }) } };
         }),
     };
@@ -709,9 +709,8 @@ describe('SemanticAOTUIDrivenSource', () => {
         await context.release!(); h.source.dispose();
     });
 
-    it('passes native cancellation to the original App invocation and preserves its receipt locator', async () => {
-        const remember = vi.fn();
-        const h = harness(undefined, { onReceiptPending: remember }), context = await consume(h.source);
+    it('passes native cancellation to the original App invocation and surfaces pending as accepted without historical lookup', async () => {
+        const h = harness(), context = await consume(h.source);
         const name = findTool(context, '-multi_open_file'), signal = new AbortController().signal;
         expect(context.toolsSettlingOnAbort?.has(name)).toBe(true);
         expect(context.toolsSettlingOnAbort?.has('run_code')).toBe(true);
@@ -723,9 +722,9 @@ describe('SemanticAOTUIDrivenSource', () => {
         expect(request).toEqual({ kind: 'tool', appId: 'one', invocationId: expect.any(String), viewId: 'workspace', args: {}, toolId: 'tool' });
         expect(request.invocationId).not.toBe('original-native');
         expect(options?.signal).toBe(signal);
-        expect(result).toMatchObject({ outcomeStatus: 'accepted', toolCallId: 'original-native' });
-        expect(remember).toHaveBeenCalledWith({ appId: request.appId, instanceId: 'one-instance',
-            invocationId: request.invocationId, turnId, desktopId: h.desktop.id }, result, undefined);
+        expect(result).toMatchObject({ outcomeStatus: 'accepted', toolCallId: 'original-native',
+            error: { code: 'INVOCATION_PENDING' } });
+        expect(result?.error?.message).not.toMatch(/receipt|retry/i);
         await context.release!(); await h.source.dispose();
     });
 
@@ -831,7 +830,7 @@ describe('semantic receipt mapping', () => {
 
     it.each([
         [{ status: 'rejected', admitted: false }, 'rejected'],
-        [{ status: 'unavailable' }, 'unknown'],
+        [{ status: 'unavailable', admitted: true, turnId: 'test-turn', invocationId: 'call', appId: 'one' as AppID, instanceId: 'one-instance' }, 'unknown'],
         [{ status: 'unknown', admitted: true, turnId: 'test-turn', invocationId: 'call', appId: 'one' as AppID, instanceId: 'one-instance' }, 'unknown'],
         [{ status: 'rejected', admitted: true, turnId: 'test-turn', invocationId: 'call', appId: 'one' as AppID, instanceId: 'one-instance' }, 'rejected'],
     ] as const)('maps the actual admission/result status %j', async (shape, status) => {

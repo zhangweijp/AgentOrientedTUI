@@ -11,27 +11,31 @@ import fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { parentPort, workerData } from 'node:worker_threads';
 
-if (workerData.expectedTmpdir && tmpdir() !== workerData.expectedTmpdir) {
+const fixture = { ...workerData };
+for (const key of Object.keys(workerData)) {
+    if (!['port', 'modulePath', 'name', 'appId', 'instanceId'].includes(key)) delete workerData[key];
+}
+if (fixture.expectedTmpdir && tmpdir() !== fixture.expectedTmpdir) {
     throw new Error('Worker did not use its configured temporary directory.');
 }
 const origRename = fs.rename.bind(fs);
 fs.rename = async function (from, to) {
-    if (String(to) === workerData.sessionPath && workerData.mode === 'hang') {
+    if (String(to) === fixture.sessionPath && fixture.mode === 'hang') {
         parentPort.postMessage({ type: 'TEST_SESSION_RENAME_HANGING' });
         await new Promise(() => {});
     }
-    if (String(to) === workerData.sessionPath && workerData.mode === 'delay') {
+    if (String(to) === fixture.sessionPath && fixture.mode === 'delay') {
         parentPort.postMessage({ type: 'TEST_SESSION_RENAME_DELAYED' });
-        await new Promise(r => setTimeout(r, workerData.delayMs ?? 120));
+        await new Promise(r => setTimeout(r, fixture.delayMs ?? 120));
     }
-    if (String(to) === workerData.pauseToolReceiptPath) await new Promise(() => {});
-    if (workerData.mode === 'pause-path' && String(to) === workerData.targetPath) {
+    if (String(to) === fixture.pauseToolReceiptPath) await new Promise(() => {});
+    if (fixture.mode === 'pause-path' && String(to) === fixture.targetPath) {
         parentPort.postMessage({ type: 'TEST_RENAME_PAUSED' });
-        Atomics.wait(new Int32Array(workerData.releaseRename ?? new SharedArrayBuffer(4)), 0, 0);
+        Atomics.wait(new Int32Array(fixture.releaseRename ?? new SharedArrayBuffer(4)), 0, 0);
     }
     return origRename(from, to);
 };
-await import(workerData.entry);
+await import(fixture.entry);
 `);
 const workerEntry = pathToFileURL(path.join(modules, '@aotui/runtime/dist/worker-runtime/index.js')).href;
 const faultWorker = (workerData, started, env) => ({ script: delayRenameBootstrap, started,
@@ -69,7 +73,7 @@ async function settleAfterWorkerExit(app, pending, locator) {
     assert.equal(report.ok, false);
     assert.equal(app.worker.threadId, -1);
     assert.equal(report.resourcesReleased, true);
-    assert.ok(report.failures.some(issue => issue.code === 'WORKER_EXITED_UNEXPECTEDLY'));
+    assert.ok(report.failures.some(issue => issue.code === 'WORKER_EXITED_UNEXPECTEDLY' || issue.code === 'EXECUTION_CHANNEL_ENDED'), JSON.stringify(report.failures));
     assert.notEqual(report.appCleanup[0].status, 'completed');
     await finish(app);
     return { report, reply };
