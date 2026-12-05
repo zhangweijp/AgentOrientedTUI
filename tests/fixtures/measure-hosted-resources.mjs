@@ -9,9 +9,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createRuntime, readAppManifest } from '@aotui/runtime';
 import { projectDesktop } from '@aotui/runtime/adapters';
 
-const [profile = 'near-limit', ttlOption] = process.argv.slice(2);
+const [profile = 'near-limit'] = process.argv.slice(2);
 assert.ok(['baseline', 'near-limit'].includes(profile));
-assert.ok(ttlOption === undefined || ttlOption === '--wall-ttl');
 const fileBytes = profile === 'baseline' ? 1_250_000 : 4_190_000;
 const label = ['Node Worker', 'Python Command'];
 const mib = 1024 * 1024;
@@ -154,7 +153,7 @@ app["run"](connection=MeasuredConnection())
     originals.length = 0;
     const reload = id => [request(route[0], 'open_file', id, { name: 'A.txt' }), request(route[1], 'reload_a', id, {})];
     const replayRequests = reload('replay');
-    const receipts = await refresh(replayRequests);
+    await refresh(replayRequests);
     const settledAt = performance.now();
     const elapsed = () => round(performance.now() - settledAt);
     report('parallel-observe-and-release', { selectedBytes, idleMemory, elapsedMs: round(sampleTimes.reduce((a, b) => a + b, 0)),
@@ -185,7 +184,6 @@ app["run"](connection=MeasuredConnection())
     }
     const loaded = generation;
     await writeGeneration(++generation);
-    if (ttlOption) await delay(Math.max(0, 60_150 - (performance.now() - settledAt)));
     for (const [index, item] of replayRequests.entries()) {
         const repeated = await turn.invoke(item);
         assert.equal(repeated.status, 'rejected');
@@ -197,7 +195,7 @@ app["run"](connection=MeasuredConnection())
     // The same operation with a new ID must observe the new disk contents.
     await refresh(reload('new-invocation'));
     for (const app of apps) checkBody(await app.preview(), generation);
-    report('long-turn', { admissions: 2 * calls.length, oldReceiptBody: ttlOption ? 'expired' : 'present',
+    report('long-turn', { admissions: 2 * calls.length,
         elapsedMs: elapsed(), replayEntered: false, originalRefsIntact: true, cpuMs: cpuMs(callsCpu), latency: latency(calls), memory: memory() });
 
     assert.deepEqual(turn.release(), []);

@@ -26,7 +26,7 @@ it('fails closed on unknown named backends and failing custom backends without s
 
     let customStarts = 0;
     const runtime = createRuntime({
-        worker: { timeoutMs: 3_000, maxWorkers: 2 },
+        worker: { timeoutMs: 3_000, maxWorkers: 1 },
         executionBackends: {
             broken_sandbox: {
                 start() {
@@ -47,10 +47,12 @@ it('fails closed on unknown named backends and failing custom backends without s
         })).toThrow(expect.objectContaining({ code: 'EXECUTION_BACKEND_UNAVAILABLE' }));
         expect(desktop.listApps()).toEqual([]);
 
-        // 2. Registered custom backend whose start() throws must fail honestly and return capacity without falling back.
+        // 2. Registered custom backend whose start() throws must take precedence over modulePath,
+        // fail honestly without falling back to built-in Worker, and return its sole WorkerCapacity slot (maxWorkers: 1).
         desktop.registerApp({
             installationId: 'broken_backend_app',
             name: 'trusted_app',
+            modulePath: appPath,
             backend: 'broken_sandbox',
         });
         await expect(desktop.openApp('broken_backend_app')).rejects.toThrow();
@@ -161,6 +163,10 @@ it('prevents model openApp from rewriting trusted registration fields and hard-g
                 toolId: JSON.stringify([obs.observation.appId, 'Page', 'mutate']),
                 invocationId: 'denied-mutate', args: {},
             })).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'TOOL_UNAVAILABLE' } });
+            expect(await turn.invoke({
+                kind: 'closeView', appId: obs.observation.appId, viewId: 'page',
+                invocationId: 'denied-close',
+            })).toMatchObject({ status: 'rejected', admitted: false });
             await expect(readFile(writeMarker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
         } finally {
             expect(turn.release()).toEqual([]);

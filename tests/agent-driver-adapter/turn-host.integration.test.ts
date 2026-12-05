@@ -245,7 +245,8 @@ it('sends the installed Files App pages and native tool schemas in an adopted re
         } });
         expect(JSON.stringify(edited.messages)).toContain('# a.txt');
         expect(JSON.stringify(edited.messages)).toContain('# b.txt');
-        expect(results.get('edit-b')).toMatchObject({ outcomeStatus: 'succeeded' });
+        const editResult = results.get('edit-b');
+        expect(editResult).toMatchObject({ outcomeStatus: 'succeeded', toolCallId: 'edit-b', toolName: operations.edit, result: { success: true } });
         expect(lookup.invocationId).not.toEqual('edit-b');
         expect(lookup.turnId).toEqual(expect.any(String));
         const files = { 'a.txt': await readFile(join(f.folder, 'a.txt'), 'utf8'), 'b.txt': await readFile(join(f.folder, 'b.txt'), 'utf8') };
@@ -269,7 +270,7 @@ it('sends the installed Files App pages and native tool schemas in an adopted re
         expect(results.get('read-visible-b')).toMatchObject({ outcomeStatus: 'succeeded', result: { value: 'Bravo updated' } });
         const writes = await journal(f.folder, 'edits');
         expect(writes).toEqual([{ name: 'b.txt', text: 'Bravo updated' }]);
-        product = { requests: provider.requests, files, lookups: { 'edit-b': lookup }, writes };
+        product = { requests: provider.requests, files, toolResults: { 'edit-b': editResult }, lookups: { 'edit-b': lookup }, writes };
     } finally {
         await driver.closeToolTurn();
         driver.dispose();
