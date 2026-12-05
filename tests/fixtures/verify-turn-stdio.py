@@ -838,9 +838,19 @@ def compare(python, product):
                         (tool["function"] for tool in request["tools"]) if entry["name"].startswith("turn_files-")]
     assert product_business == business
     assert python["files"] == product["files"] == {"a.txt": "Alpha", "b.txt": "Bravo updated"}
-    assert product["receipts"]["edit-b"]["result"] == python["receipt"]["result"]
-    assert product["receipts"]["edit-b"]["status"] == python["receipt"]["status"] == "completed"
-    assert product["receipts"]["edit-b"]["admitted"] is python["receipt"]["admitted"] is True
+    # Compare the actual direct Core result with the ToolResult delivered to the
+    # Driver. Their invocation identities and result envelopes are different;
+    # neither side requires a historical receipt lookup.
+    direct = python["receipt"]
+    assert direct["status"] == "completed" and direct["admitted"] is True, direct
+    business_result = direct["result"]
+    assert business_result["success"] is True, business_result
+    delivered = product["toolResults"]["edit-b"]
+    assert delivered["toolCallId"] == "edit-b" and delivered["toolName"] == "turn_files-File-edit", delivered
+    assert delivered["outcomeStatus"] == "succeeded" and "error" not in delivered, delivered
+    data = business_result.get("data")
+    assert delivered["result"] == ({"success": True} if data is None else data), delivered
+    assert product["writes"] == [{"name": "b.txt", "text": "Bravo updated"}]
     assert product["shutdown"]["ok"] and product["shutdown"]["resourcesReleased"]
     assert python["closeReport"]["ok"] and python["closeReport"]["resourcesReleased"]
     return {"views": [id for id, _ in snapshot], "businessTools": [name for name, _, _ in business], "files": python["files"]}
