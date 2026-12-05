@@ -11,7 +11,6 @@ const mem = () => {
     return { rssMiB: +(rss / mib).toFixed(2), heapMiB: +(heapUsed / mib).toFixed(2) };
 };
 const report = (event, values) => console.log(JSON.stringify({ event, ...values }));
-const opt = process.argv[2];
 const identity = { appId: 'work', instanceId: 'turn-measure' };
 const core = createSnapshotCore(identity);
 
@@ -73,70 +72,45 @@ const cpu = process.cpuUsage();
 const start = performance.now();
 try {
     const first = await adopt();
-    if (opt === '--wall-ttl') {
-        const item = await first.invoke('wall-clock', 'small');
-        const settled = performance.now();
-        assert.equal(item.status, 'completed');
-        await delay(Math.max(0, 59_000 - (performance.now() - settled)));
-        assert.equal((await interaction.readReceipt({ turnId: first.turn.id, invocationId: 'wall-clock' })).status, 'completed');
-        const presentMs = performance.now() - settled;
-        await delay(Math.max(0, 60_080 - (performance.now() - settled)));
-        assert.equal((await interaction.readReceipt({ turnId: first.turn.id, invocationId: 'wall-clock' })).status, 'unavailable');
-        const replay = await first.invoke('wall-clock', 'small');
-        assert.equal(replay.status, 'rejected');
-        assert.equal(replay.admitted, false);
-        assert.equal(replay.issue.code, 'INVOCATION_ALREADY_ADMITTED');
-        assert.equal(executions, 1);
-        report('wall-ttl', { presentMs: Math.round(presentMs), expiredAtCheckMs: Math.round(performance.now() - settled),
-            records: interaction.inspect().receiptEntries, executions });
-    } else {
-        const latencies = [];
-        for (let i = 0; i < 1000; i++) {
-            const before = performance.now();
-            const text = Buffer.alloc(16 * 1024, 65 + i % 26).toString('ascii');
-            const result = await first.invoke('small-' + i, 'small', text);
-            assert.equal(result.status, 'completed');
-            latencies.push(performance.now() - before);
-        }
-        latencies.sort((a, b) => a - b);
-        report('long-active-turn', { calls: executions, records: interaction.inspect().receiptEntries,
-            p50Ms: +latencies[499].toFixed(3), p95Ms: +latencies[949].toFixed(3), memory: mem() });
-        for (let i = 0; i < 80; i++) assert.equal((await first.invoke('large-' + i, 'large')).status, 'completed');
-        const live = interaction.inspect();
-        assert.equal(live.receiptContents, 1080);
-        assert.equal(live.retiredReceiptBytes, 0);
-        assert.equal((await first.invoke('large-0', 'large')).issue.code, 'INVOCATION_ALREADY_ADMITTED');
-        assert.equal(executions, 1080);
-        report('active-receipt-bodies', { bodies: live.receiptContents, bytes: live.receiptBytes, memory: mem() });
-
-        assert.deepEqual(first.turn.release(), []);
-        const next = await adopt();
-        const history = interaction.inspect();
-        assert.ok(history.receiptBytes < live.receiptBytes && history.receiptBytes > 0);
-        assert.equal((await interaction.readReceipt({ turnId: first.turn.id, invocationId: 'large-0' })).status, 'unavailable');
-        assert.equal((await interaction.readReceipt({ turnId: first.turn.id, invocationId: 'large-79' })).status, 'completed');
-        assert.equal((await next.invoke('still-runs', 'small')).status, 'completed');
-        report('retired-receipt-bodies', { bodies: history.receiptContents, bytes: history.retiredReceiptBytes, memory: mem() });
-
-        const promise = next.invoke('in-flight', 'hold', undefined, { timeoutMs: 50 });
-        await entered.promise;
-        const afterWait = await promise;
-        assert.deepEqual([afterWait.status, afterWait.admitted, interaction.inspect().activeInvocations], ['pending', true, 1]);
-        control.reportUnknown();
-        assert.equal((await interaction.readReceipt({ turnId: next.turn.id, invocationId: 'in-flight' })).status, 'unknown');
-        const busy = await next.invoke('busy', 'small');
-        assert.deepEqual([busy.status, busy.admitted, busy.issue.code], ['rejected', false, 'INVOCATION_BUSY']);
-        assert.deepEqual(next.turn.release(), []);
-        const waiting = core.store.inspect();
-        assert.equal(waiting.activeHolds, 1);
-        report('unknown-real-work', { active: interaction.inspect().activeInvocations, holds: waiting.activeHolds, memory: mem() });
-        interaction.close();
-        assert.equal(interaction.inspect().activeInvocations, 1);
-        complete.resolve();
-        await interaction.whenClosed();
-        assert.equal(core.store.inspect().activeHolds, 0);
-        assert.equal(interaction.inspect().activeInvocations, 0);
+    const latencies = [];
+    for (let i = 0; i < 1000; i++) {
+        const before = performance.now();
+        const text = Buffer.alloc(16 * 1024, 65 + i % 26).toString('ascii');
+        const result = await first.invoke('small-' + i, 'small', text);
+        assert.equal(result.status, 'completed');
+        latencies.push(performance.now() - before);
     }
+    latencies.sort((a, b) => a - b);
+    report('long-active-turn', { calls: executions,
+        p50Ms: +latencies[499].toFixed(3), p95Ms: +latencies[949].toFixed(3), memory: mem() });
+    for (let i = 0; i < 80; i++) assert.equal((await first.invoke('large-' + i, 'large')).status, 'completed');
+    assert.equal((await first.invoke('large-0', 'large')).issue.code, 'INVOCATION_ALREADY_ADMITTED');
+    assert.equal(executions, 1080);
+    report('direct-results', { completed: executions, memory: mem() });
+
+    assert.deepEqual(first.turn.release(), []);
+    const next = await adopt();
+    assert.equal((await first.invoke('large-0', 'large')).issue.code, 'TURN_NOT_ACTIVE');
+    assert.equal((await next.invoke('still-runs', 'small')).status, 'completed');
+
+    const promise = next.invoke('in-flight', 'hold', undefined, { timeoutMs: 50 });
+    await entered.promise;
+    const afterWait = await promise;
+    assert.deepEqual([afterWait.status, afterWait.admitted, interaction.inspect().activeInvocations], ['pending', true, 1]);
+    control.reportUnknown();
+    assert.equal(interaction.inspect().activeInvocation.status, 'unknown');
+    const busy = await next.invoke('busy', 'small');
+    assert.deepEqual([busy.status, busy.admitted, busy.issue.code], ['rejected', false, 'INVOCATION_BUSY']);
+    assert.deepEqual(next.turn.release(), []);
+    const waiting = core.store.inspect();
+    assert.equal(waiting.activeHolds, 1);
+    report('unknown-real-work', { active: interaction.inspect().activeInvocations, holds: waiting.activeHolds, memory: mem() });
+    interaction.close();
+    assert.equal(interaction.inspect().activeInvocations, 1);
+    complete.resolve();
+    await interaction.whenClosed();
+    assert.equal(core.store.inspect().activeHolds, 0);
+    assert.equal(interaction.inspect().activeInvocations, 0);
 } finally {
     complete.resolve();
     assert.deepEqual(desktop.close(), []);
@@ -148,7 +122,7 @@ try {
 }
 await delay(0);
 const used = process.cpuUsage(cpu);
-report('released', { initial, final: mem(), entries: interaction.inspect().receiptEntries, actual: executions,
+report('released', { initial, final: mem(), actual: executions,
     holds: core.store.inspect().activeHolds, projectionClosed: !projection.healthy,
     elapsedMs: Math.round(performance.now() - start), cpuMs: Math.round((used.user + used.system) / 1000),
     maxRssKiB: process.resourceUsage().maxRSS });

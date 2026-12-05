@@ -356,7 +356,6 @@ it('uses the admitted record for explicit receipt lookup and explicit receipt re
         .toMatchObject(receiptIssue('INVOCATION_ALREADY_ADMITTED', false));
     expect(run.posts()).toHaveLength(1);
     expect(await run.entries()).toHaveLength(1);
-    expect(await run.host.interaction.readReceipt({ turnId: turn.id, invocationId: 'replay' })).toEqual(first);
 
 });
 
@@ -392,7 +391,6 @@ it('settles unknown on a correlated invalid terminal while keeping the work slot
         await run.unlock();
         await vi.waitFor(() => expect(run.delivered.some(event => Object.hasOwn(event, 'unexpected'))).toBe(true));
         expect(await work).toMatchObject({ status: 'unknown', admitted: true, invocationId: 'held', issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
-        expect(await run.host.interaction.readReceipt({ turnId: first.turn.id, invocationId: 'held' })).toMatchObject({ status: 'unknown', admitted: true, invocationId: 'held', issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
         expect(await next.turn.invoke(run.request(next.snapshot, 'still-busy', 'zero', {})))
             .toMatchObject(receiptIssue('INVOCATION_BUSY', false));
         expect(run.posts()).toHaveLength(1);

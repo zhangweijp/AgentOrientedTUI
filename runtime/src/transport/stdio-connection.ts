@@ -19,7 +19,7 @@ type Payload = { result: unknown } | { error: Issue };
 export type StdioNotifyMeta = Readonly<{ appId: string; instanceId: string; coalescable: boolean }>;
 type Frame = Readonly<{ line: string; bytes: number; response: boolean; signal?: StdioNotifyMeta; delivered: () => void }>;
 const controls = new Set(['releaseTurn', 'closeApp', 'shutdown']);
-const queries = new Set(['desktop', 'listApps', 'getRunningApp', 'preview', 'presentTurn', 'inspectRef', 'readRefs', 'readReceipt']);
+const queries = new Set(['desktop', 'listApps', 'getRunningApp', 'preview', 'presentTurn', 'inspectRef', 'readRefs']);
 const full = { code: 'REQUEST_CAPACITY', message: 'The connection has no capacity for another request.' };
 const responseFull = { code: 'RESPONSE_CAPACITY', message: 'The response exceeds the connection delivery budget.' };
 const invalid = { code: 'INVALID_REQUEST', message: 'Provide a string or exact safe integer request id.' };

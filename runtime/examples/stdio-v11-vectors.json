@@ -2,15 +2,15 @@
   "initialize": {
     "params": {
       "protocol": "aotui-stdio",
-      "majorVersion": 10
+      "majorVersion": 11
     },
     "result": {
       "protocol": "aotui-stdio",
-      "majorVersion": 10,
+      "majorVersion": 11,
       "capabilities": []
     }
   },
-  "unsupportedMajor": 8,
+  "unsupportedMajor": 10,
   "presentationCapability": {
     "required": "standard-presentation",
     "pureError": "PROTOCOL_UNSUPPORTED",
@@ -20,6 +20,7 @@
     ]
   },
   "retiredMethods": [
+    "readReceipt",
     "releaseSample",
     "readPublicRefs"
   ],

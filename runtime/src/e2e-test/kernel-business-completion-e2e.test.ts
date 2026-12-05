@@ -62,7 +62,7 @@ async function start() {
     }
 }
 
-it('preserves a real write and its receipt when synchronous projection fails, then repairs publication', async () => {
+it('preserves a real write and its direct result when synchronous projection fails, then repairs publication', async () => {
     const { runtime, desktop, app, folder } = await start();
     try {
         const { turn, snapshot } = await adopt(desktop, app);
@@ -75,13 +75,11 @@ it('preserves a real write and its receipt when synchronous projection fails, th
         } });
         const projection = { status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } };
         expect(await app.preview()).toMatchObject(projection);
-        expect(await app.readReceipt({ turnId: turn.id, invocationId: 'write-once' })).toEqual(saved);
         expect(await invoke(turn, snapshot, 'save', 'write-once')).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
         expect(await readFile(join(folder, 'saved'), 'utf8')).toBe('before\n');
 
         expect(await invoke(turn, snapshot, 'repair', 'repair')).toMatchObject({ status: 'completed', result: { success: true } });
         expect(await app.preview()).toMatchObject({ status: 'previewed', views: [{ body: 'before saved' }] });
-        expect(await app.readReceipt({ turnId: turn.id, invocationId: 'write-once' })).toEqual(saved);
         expect(turn.release()).toEqual([]);
     } finally {
         expect(await runtime.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
@@ -99,7 +97,6 @@ it.each(['tool', 'closeView'] as const)('joins an entered %s before cleanup and 
         expect(await invoke(turn, snapshot, 'work', 'overlap')).toMatchObject({
             status: 'rejected', admitted: false, issue: { code: 'INVOCATION_BUSY' },
         });
-        expect(await app.readReceipt({ turnId: turn.id, invocationId: 'entered' }, { timeoutMs: 30 })).toMatchObject({ status: 'pending', admitted: true });
 
         const closing = app.beginClose();
         expect(app.beginClose()).toBe(closing);

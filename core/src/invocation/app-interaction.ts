@@ -12,7 +12,7 @@ import { captureOperation, registerRequestSource, type BoundTurn, type SelectedA
 import { exactFields, jsonObject, mapExecutionFact, unknownOutcome, type ExecutionMapping } from './invocation-outcome.js';
 import type {
     AppInteractionSource, CancellationSignal, ExecutionBinding, ExecutionResolver, InstanceInteraction,
-    Invocation, InvocationContext, InvokeResult, Issue, Receipt, ReceiptAccess, ReceiptLocator, ReceiptLookup, WaitOptions,
+    Invocation, InvocationContext, InvokeResult, Issue, Receipt, ReceiptLocator, WaitOptions,
 } from './app-interaction-types.js';
 
 type CapturedInvocation = Extract<Invocation, { kind: 'closeView' }> |
@@ -22,9 +22,6 @@ const requestLimits = INVOCATION_INPUT_LIMITS;
 const maxWorkBytes = 96 * 1024 * 1024;
 const maxPendingWork = 128;
 const maxRecordBytes = 4 * 1024 * 1024;
-const maxReceiptBytes = 32 * 1024 * 1024;
-const receiptTtlMs = 60_000;
-const maxRetiredReceiptBytes = 16 * 1024 * 1024;
 const EMPTY_ARGS = Object.freeze({});
 const EMPTY_REFS: readonly SnapshotValueRefSource[] = Object.freeze([]);
 
@@ -32,14 +29,14 @@ function issue(code: string, message: string): Issue { return Object.freeze({ co
 const appUnavailable = issue('APP_INTERACTION_UNAVAILABLE', 'The original App instance is unavailable.');
 const stoppedSampling = issue('APP_STOPPED', 'The App stopped before returning the sample.');
 const resultUnavailable = Object.freeze({ status: 'unavailable' as const,
-    issue: issue('RESULT_UNAVAILABLE', 'The original receipt is unavailable.') });
+    issue: issue('RESULT_UNAVAILABLE', 'The result of the admitted invocation is unavailable.') });
 const internal = issue('INVOCATION_INTERNAL_ERROR', 'The App interaction could not be completed.');
 const inactiveTurn = issue('TURN_NOT_ACTIVE', 'Use the current adopted Desktop turn.');
 const busy = issue('INVOCATION_BUSY', 'This App already has work in flight.');
-const capacity = issue('INVOCATION_CAPACITY', 'The App has insufficient capacity for another outstanding request or receipt record.');
+const capacity = issue('INVOCATION_CAPACITY', 'The App has insufficient capacity for another outstanding request or admission record.');
 const dispatchCapacity = issue('REF_ARGUMENT_BUDGET_EXCEEDED', 'The complete operation exceeds available execution resources.');
 const alreadyAdmitted = issue('INVOCATION_ALREADY_ADMITTED',
-    'This invocation was already admitted in this Turn. Read its original receipt before deciding what to do next.');
+    'This invocation was already admitted in this Turn. Inspect the current App state or business records. Do not retry blindly if its effects cannot be confirmed.');
 const waitEndedBeforeAdmission = issue('INVOCATION_WAIT_ENDED', 'The wait ended before this invocation was admitted.');
 
 class InteractionFailure {
@@ -52,9 +49,8 @@ function rejected(reason: Issue, invocationId?: string): InvokeResult {
 }
 const observeRejected = (reason: Issue) => Object.freeze({ status: 'rejected' as const, issue: reason });
 const nonEmpty = (value: unknown): value is string => typeof value === 'string' && value.length > 0;
-// Any admitted ID fit inside the complete request JSON. The lookup can reject strings
-// above that bound before looking them up without encoding a second copy.
-const validLookupId = (value: unknown): value is string => nonEmpty(value) && value.length < requestLimits.maxApproxBytes;
+// Bound caller-supplied IDs before capturing the complete request JSON.
+const validInvocationId = (value: unknown): value is string => nonEmpty(value) && value.length < requestLimits.maxApproxBytes;
 
 function dataProperties(raw: unknown, required: readonly string[], optional: readonly string[] = []): Record<string, unknown> {
     const data = plainConfigObject(raw, [...required, ...optional], '$');
@@ -67,7 +63,7 @@ function captureEnvelope(raw: unknown): Record<string, unknown> & Pick<Invocatio
     try {
         data = dataProperties(raw, ['kind', 'appId', 'invocationId'], ['viewId', 'toolId', 'args', 'refSlots', 'input']);
     } catch { return fail(invalidRequest('$')); }
-    if (!validLookupId(data.invocationId) || !isAppId(data.appId)) return fail(invalidRequest('$'));
+    if (!validInvocationId(data.invocationId) || !isAppId(data.appId)) return fail(invalidRequest('$'));
     const { appId, invocationId, kind, viewId } = data;
     const base = ['kind', 'appId', 'invocationId', 'viewId'];
     if (kind === 'tool') {
@@ -107,7 +103,6 @@ function capturedRequest(envelope: ReturnType<typeof captureEnvelope>, admittedB
 }
 
 const monotonicMs = (): number => globalThis.performance.now();
-const defaultRetentionNow = (): number => Math.floor(globalThis.performance.now());
 
 type Wait = { readonly deadline?: number; readonly signal?: CancellationSignal };
 function isCancellationSignal(value: unknown): value is CancellationSignal {
@@ -185,22 +180,11 @@ function prepareFirstDelivery(wait: Wait, locator: ReceiptLocator) {
     };
 }
 
-interface TurnRecords {
-    readonly id: string;
-    readonly calls: Map<string, Entry | null>;
-    retired: boolean;
-}
-
 interface Entry {
     readonly locator: ReceiptLocator;
-    readonly bucket: TurnRecords;
     terminal?: Receipt['status'];
-    receipt?: Receipt;
-    expiresAt: number;
-    bytes: number;
 }
 
-const entryOverhead = 288;
 const markerCharge = (invocationId: string) => 96 + 2 * invocationId.length;
 const bucketCharge = (turnId: string) => 128 + 2 * turnId.length;
 
@@ -208,8 +192,6 @@ type LocalRetention = AppInteractionSource['execution'];
 type SampleProjection = (signal: CancellationSignal) => Promise<(Readonly<{ status: 'sampled'; hold: SnapshotHold; execution: ExecutionResolver }>) |
     Readonly<{ status: 'rejected'; issue: Issue }>>;
 type CommonConfig = Readonly<Omit<AppInteractionSource, 'execution'> & {
-    /** Receipt retention clock. Wait deadlines use the platform clock and timers. */
-    now?: () => number;
     canExposeTools?: () => boolean;
     checkDispatch?: (source: InvocationContext['source'], input: JsonObject | undefined, context: JsonObject | undefined) => void;
 }>;
@@ -218,11 +200,10 @@ type HostedConfig = LocalConfig |
     (CommonConfig & { readonly execution?: never; readonly sampleProjection: SampleProjection });
 
 function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, options: HostedConfig) {
-    const { appId, instanceId, retain, sampleProjection, canExposeTools, checkDispatch, now } = (() => {
+    const { appId, instanceId, retain, sampleProjection, canExposeTools, checkDispatch } = (() => {
         try {
-            const config = dataProperties(options, ['appId', 'instanceId'], ['execution', 'sampleProjection', 'now', 'canExposeTools', 'checkDispatch']);
+            const config = dataProperties(options, ['appId', 'instanceId'], ['execution', 'sampleProjection', 'canExposeTools', 'checkDispatch']);
             if (typeof store?.readAppIdentity !== 'function' || !isAppId(config.appId) || !nonEmpty(config.instanceId) ||
-                (config.now !== undefined && typeof config.now !== 'function') ||
                 (config.canExposeTools !== undefined && typeof config.canExposeTools !== 'function') ||
                 (config.checkDispatch !== undefined && typeof config.checkDispatch !== 'function') ||
                 Object.hasOwn(config, 'execution') === Object.hasOwn(config, 'sampleProjection')) throw new TypeError();
@@ -236,8 +217,7 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
                 sampleProjection = config.sampleProjection.bind(options);
             }
             return { appId: config.appId, instanceId: config.instanceId, retain, sampleProjection,
-                canExposeTools: config.canExposeTools?.bind(options), checkDispatch: config.checkDispatch?.bind(options),
-                now: config.now?.bind(options) ?? defaultRetentionNow };
+                canExposeTools: config.canExposeTools?.bind(options), checkDispatch: config.checkDispatch?.bind(options) };
         } catch { throw new TypeError('Invalid App interaction configuration'); }
     })();
 
@@ -245,15 +225,10 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
     let dispatchIssue: Issue | undefined;
     let cleanupIssue: Issue | undefined;
     const operations = createSnapshotOperations(store, appId, instanceId, () => !closed);
-    const records = new Map<string, TurnRecords>();
-    const expiring = new Set<Entry>();
-    const retired = new Set<Entry>();
+    const records = new Map<string, Set<string>>();
     const pendingTasks = new Set<AbortController>();
     let active: { entry: Entry; controller: AbortController; deliver?(receipt?: Receipt): void; release(): void } | undefined;
-    let receiptBytes = 0, retiredBytes = 0, lastNow = -1;
-    let workBytes = 0, pendingWork = 0, recordBytes = 0, receiptEntries = 0;
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    let scheduledExpiry: number | undefined;
+    let workBytes = 0, pendingWork = 0, recordBytes = 0;
     let finishClose: (() => void) | undefined;
     const closedCompletion = new Promise<void>(resolve => { finishClose = resolve; });
 
@@ -279,128 +254,29 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
         catch { cleanupIssue ??= issue('EXECUTION_RELEASE_FAILED', 'An execution hold could not be released.'); }
     }
 
-    function forget(bucket: TurnRecords, invocationId: string) {
-        const entry = bucket.calls.get(invocationId);
-        if (!bucket.calls.delete(invocationId)) return;
-        receiptEntries--;
-        recordBytes -= markerCharge(invocationId) + (entry ? entryOverhead : 0);
-        if (bucket.calls.size === 0) {
-            records.delete(bucket.id);
-            recordBytes -= bucketCharge(bucket.id);
-        }
-    }
-
-    function dropBody(entry: Entry) {
-        if (entry.receipt) {
-            expiring.delete(entry);
-            if (retired.delete(entry)) retiredBytes -= entry.bytes;
-            receiptBytes -= entry.bytes;
-            entry.bytes = 0;
-            entry.receipt = undefined;
-        }
-        if (entry === active?.entry) return;
-        const { bucket, locator: { invocationId } } = entry;
-        if (bucket.retired) forget(bucket, invocationId);
-        else if (bucket.calls.get(invocationId) === entry) {
-            bucket.calls.set(invocationId, null);
-            recordBytes -= entryOverhead;
-        }
-    }
-
-    function clock(): number | undefined {
-        try {
-            const time = now();
-            if (Number.isSafeInteger(time) && time >= 0 && time >= lastNow) {
-                lastNow = time;
-                return time;
-            }
-        } catch { /* A failing clock cannot establish a receipt retention deadline. */ }
-        return undefined;
-    }
-
-    function scheduleExpiry(time: number) {
-        if (closed) return;
-        const first = expiring.values().next().value;
-        const next = first?.expiresAt;
-        if (next === scheduledExpiry) return;
-        clearTimeout(timeout);
-        scheduledExpiry = next;
-        timeout = next === undefined ? undefined : setTimeout(() => {
-            timeout = undefined;
-            scheduledExpiry = undefined;
-            expire();
-        }, Math.max(0, next - time));
-        const handle: unknown = timeout;
-        if (handle && typeof handle === 'object' && 'unref' in handle && typeof handle.unref === 'function') handle.unref();
-    }
-
-    function expire(): number | undefined {
-        const time = clock();
-        if (time === undefined || closed) return time;
-        for (const entry of expiring) {
-            if (entry.expiresAt > time) break;
-            dropBody(entry);
-        }
-        scheduleExpiry(time);
-        return time;
-    }
-
-    function trimRetired() {
-        for (const entry of expiring) {
-            if (retiredBytes <= maxRetiredReceiptBytes) break;
-            if (retired.has(entry)) dropBody(entry);
-        }
-    }
-
     function retireTurn(turnId: string) {
         const bucket = records.get(turnId);
-        if (!bucket || bucket.retired) return;
-        bucket.retired = true;
-        for (const [invocationId, entry] of bucket.calls) {
-            if (!entry) forget(bucket, invocationId);
-            else if (entry.receipt) {
-                retired.add(entry);
-                retiredBytes += entry.bytes;
-            } else dropBody(entry);
-        }
-        trimRetired();
+        if (!bucket) return;
+        records.delete(turnId);
+        recordBytes -= bucketCharge(turnId);
+        for (const invocationId of bucket) recordBytes -= markerCharge(invocationId);
     }
 
     function finish(entry: Entry, outcome: ExecutionMapping) {
         if (entry.terminal !== undefined) return;
         entry.terminal = outcome.status;
-        const receipt = Object.freeze({ ...entry.locator, admitted: true as const, ...outcome });
+        if (active?.entry !== entry || !active.deliver) return;
         let live: Receipt | undefined;
         if (!closed) {
             try {
-                const bytes = measureJson(receipt, EXECUTION_ALLOCATION_LIMITS);
-                live = receipt;
-                const time = expire();
-                const validClock = !closed && time !== undefined && Number.isSafeInteger(time + receiptTtlMs);
-                if (validClock) {
-                    for (const previous of retired) {
-                        if (bytes <= maxReceiptBytes - receiptBytes) break;
-                        dropBody(previous);
-                    }
-                    if (bytes <= maxReceiptBytes - receiptBytes) {
-                        entry.receipt = receipt;
-                        entry.expiresAt = time + receiptTtlMs;
-                        entry.bytes = bytes;
-                        receiptBytes += bytes;
-                        expiring.add(entry);
-                        if (entry.bucket.retired) {
-                            retired.add(entry);
-                            retiredBytes += bytes;
-                            trimRetired();
-                        }
-                        scheduleExpiry(time);
-                    }
-                }
+                const result = Object.freeze({ ...entry.locator, admitted: true as const, ...outcome });
+                measureJson(result, EXECUTION_ALLOCATION_LIMITS);
+                live = result;
             } catch {
-                // Over-budget receipts cannot be delivered; retention failures never suppress an already-measured live receipt.
+                // An over-budget result cannot be delivered as a valid terminal.
             }
         }
-        if (active?.entry === entry) active.deliver?.(closed ? undefined : live);
+        active.deliver(live);
     }
 
     async function execute(task: NonNullable<typeof active>, handler: ExecutionBinding['execute'], context: InvocationContext, viewContext?: JsonObject) {
@@ -411,22 +287,8 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
         finally {
             releaseOwned(task.release);
             active = undefined;
-            if (!task.entry.receipt) dropBody(task.entry);
             settleClose();
         }
-    }
-
-    async function readReceipt(lookup: ReceiptLookup, options?: WaitOptions): Promise<ReceiptAccess> {
-        try {
-            if (closed) return resultUnavailable;
-            const { turnId, invocationId } = dataProperties(lookup, ['turnId', 'invocationId']);
-            if (!nonEmpty(turnId) || turnId.length > 128 || !validLookupId(invocationId)) return resultUnavailable;
-            const wait = captureWait(options);
-            expire();
-            if (waitEnded(wait) || closed) return resultUnavailable;
-            const entry = records.get(turnId)?.calls.get(invocationId);
-            return entry?.receipt ?? (entry && entry.terminal === undefined ? pending(entry.locator) : resultUnavailable);
-        } catch { return resultUnavailable; }
     }
 
     async function invoke(raw: unknown, options: WaitOptions | undefined, turn: BoundTurn, app: SelectedApp): Promise<InvokeResult> {
@@ -442,7 +304,7 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
                 const elapsed = wait && waitEnded(wait);
                 if (!turn.isCurrent() || turn.apps.get(appId) !== app || envelope.appId !== appId) fail(inactiveTurn);
                 if (closed) fail(appUnavailable);
-                if (records.get(turnId)?.calls.has(id)) fail(alreadyAdmitted);
+                if (records.get(turnId)?.has(id)) fail(alreadyAdmitted);
                 if (dispatchIssue) fail(dispatchIssue);
                 if (!app.isRetained()) fail(appUnavailable);
                 if (elapsed) fail(waitEndedBeforeAdmission);
@@ -450,9 +312,7 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
             }
             recheck();
             const wait = captureWait(options);
-            const time = expire();
             recheck(wait);
-            if (time === undefined) fail(issue('INVOCATION_CLOCK_INVALID', 'The App interaction clock is unavailable.'));
 
             let inputCharge: number;
             try {
@@ -535,25 +395,18 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
             const dispatchBytes = inputCharge + dispatchCharge + sourceCharge;
             if (pendingWork >= maxPendingWork || dispatchBytes > maxWorkBytes - workBytes) fail(capacity);
             const existingBucket = records.get(turnId);
-            const charge = markerCharge(id) + entryOverhead + (existingBucket ? 0 : bucketCharge(turnId));
-            if (charge > maxRecordBytes - recordBytes) {
-                for (const previous of retired) {
-                    dropBody(previous);
-                    if (charge <= maxRecordBytes - recordBytes) break;
-                }
-                if (charge > maxRecordBytes - recordBytes) fail(capacity);
-            }
+            const charge = markerCharge(id) + (existingBucket ? 0 : bucketCharge(turnId));
+            if (charge > maxRecordBytes - recordBytes) fail(capacity);
             const controller = new AbortController();
             const releaseDispatch = reserveWork(dispatchBytes);
-            const bucket: TurnRecords = existingBucket ?? { id: turnId, calls: new Map(), retired: false };
-            const entry: Entry = { locator, bucket, expiresAt: 0, bytes: 0 };
+            const bucket = existingBucket ?? new Set<string>();
+            const entry: Entry = { locator };
             const releaseBinding = release;
             const task: NonNullable<typeof active> = { entry, controller, deliver: delivery.deliver,
                 release() { try { releaseBinding(); } finally { releaseDispatch(); } } };
             release = undefined;
             records.set(turnId, bucket);
-            bucket.calls.set(id, entry);
-            receiptEntries++;
+            bucket.add(id);
             recordBytes += charge;
             active = task;
             delivery.attach(() => { task.deliver = undefined; });
@@ -607,7 +460,6 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
     function stats() {
         return Object.freeze({
             closed, activeInvocations: active ? 1 : 0,
-            receiptEntries, receiptContents: expiring.size, receiptBytes, retiredReceiptBytes: retiredBytes,
             ...(active ? { activeInvocation: Object.freeze({ ...active.entry.locator,
                 status: active.entry.terminal ?? 'pending' as const }) } : {}),
             ...(cleanupIssue ? { issue: cleanupIssue } : {}),
@@ -615,8 +467,7 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
     }
 
     const interaction: InstanceInteraction = Object.freeze({
-        readReceipt,
-        inspect() { expire(); return stats(); },
+        inspect: stats,
         async preview() {
             return operations.isLive() ? previewCommittedApp(store, appId, instanceId) : observeRejected(appUnavailable);
         },
@@ -627,16 +478,8 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
                     const issues = operations.close();
                     cleanupIssue ??= issues[0];
                 } finally {
-                    for (const bucket of records.values()) {
-                        bucket.retired = true;
-                        for (const [invocationId, entry] of bucket.calls) {
-                            if (entry) dropBody(entry);
-                            else forget(bucket, invocationId);
-                        }
-                    }
-                    clearTimeout(timeout);
-                    timeout = undefined;
-                    scheduledExpiry = undefined;
+                    records.clear();
+                    recordBytes = 0;
                     for (const controller of pendingTasks) controller.abort();
                     active?.controller.abort();
                     settleClose();

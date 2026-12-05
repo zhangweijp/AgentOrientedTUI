@@ -1,5 +1,5 @@
 import { sanitizeDiagnosticText, type CancellationSignal } from '@aotui/core';
-import type { AppID, AppLaunchConfig, CloseHandle, CloseReport, IDesktop, Invocation, Issue, ReceiptAccess,
+import type { AppID, AppLaunchConfig, CloseHandle, CloseReport, IDesktop, Invocation, Issue,
     RegisterAppOptions, RunningApp, Turn, TurnSelection, UpdateSignal } from './index.js';
 import type { StdioOptions } from './stdio-api.js';
 import { readRuntimeProtocolIssue } from './transport/initialization-error.js';
@@ -18,7 +18,7 @@ export interface StandardStdio {
 }
 
 const protocol = 'aotui-stdio';
-const majorVersion = 10;
+const majorVersion = 11;
 const outputEvents = 'output-events';
 const commandApps = 'command-apps';
 const standardPresentation = 'standard-presentation';
@@ -26,9 +26,6 @@ const standardPresentation = 'standard-presentation';
 type WireTurn = Readonly<{ id: string; turn: Turn<RunningApp> }>;
 const connectionClosing = { code: 'CONNECTION_CLOSING', message: 'This Runtime connection is closing.' };
 const inactiveTurn = { code: 'TURN_NOT_ACTIVE', message: 'Use the currently adopted Desktop turn.' };
-const receiptUnavailable: ReceiptAccess = { status: 'unavailable',
-    issue: { code: 'RESULT_UNAVAILABLE', message: 'The original receipt is unavailable.' } };
-
 const own = (value: unknown, key: string): unknown => {
     if (!value || typeof value !== 'object') return undefined;
     const field = Object.getOwnPropertyDescriptor(value, key);
@@ -242,20 +239,6 @@ export async function runStdioConnection(options: StdioOptions, standard?: Stand
         return preparing.turn.observe(handles.map(handle => runningApp(running.get(handle))));
     }
 
-    function readReceipt(params: RecordValue) {
-        only(params, ['app', 'appId', 'instanceId', 'turnId', 'invocationId', 'timeoutMs']);
-        const turnId = text(params, 'turnId');
-        const invocationId = text(params, 'invocationId');
-        const wait = connectionWait(params);
-        if (Object.hasOwn(params, 'app')) {
-            if (Object.hasOwn(params, 'appId') || Object.hasOwn(params, 'instanceId'))
-                error('INVALID_REQUEST', 'Choose either app, or appId and instanceId.');
-            const original = identity(text(params, 'app'));
-            return original ? desktop.readReceipt({ appId: original.appId, instanceId: original.instanceId, turnId, invocationId }, wait) : receiptUnavailable;
-        }
-        return desktop.readReceipt({ appId: text(params, 'appId') as AppID, instanceId: text(params, 'instanceId'), turnId, invocationId }, wait);
-    }
-
     async function dispatch(method: string, params: RecordValue): Promise<unknown> {
         if (closing && method !== 'shutdown') error(connectionClosing.code, connectionClosing.message);
         if (method === 'initialize') return initialize(params);
@@ -331,7 +314,6 @@ export async function runStdioConnection(options: StdioOptions, standard?: Stand
                 return current ? current.inspectRef(params.address, params.mode as 'schema' | 'value') :
                     { status: 'rejected', issue: inactiveTurn };
             }
-            case 'readReceipt': return readReceipt(params);
             case 'releaseTurn': {
                 only(params, ['turnId']);
                 const id = text(params, 'turnId');

@@ -55,7 +55,7 @@ function fixture(fields: Record<string, any> = { a: note(), b: note() }, require
     }
     const original = publish();
     const turns = createTurnCoordinator();
-    const client = createAppInteraction(core.store, { now: () => 0, appId: 'app', instanceId: 'run', execution: { retain() {
+    const client = createAppInteraction(core.store, { appId: 'app', instanceId: 'run', execution: { retain() {
         return { retainExecution: () => () => {}, release() {}, execution: {
             resolve: source => source.kind === 'tool' ? { execute: context => {
                 dispatches.push(context);
@@ -119,7 +119,7 @@ describe('sample adoption with object and array Refs', () => {
         expect(fresh.turn.adopt({ apps: [] })).toMatchObject({ status: 'adopted' });
         expect(await fresh.turn.invoke(f.request('empty-turn'))).toMatchObject({ status: 'rejected', admitted: false });
     });
-    it('switches the selected original refs only on adoption and keeps the first receipt readable', async () => {
+    it('switches the selected original refs only on adoption and does not reopen the first invocation', async () => {
         const f = fixture({ a: note(), b: list() }, ['a', 'b'], { a: notes[0], b: notes });
         const first = await f.observe(), old = f.adopt(first);
         f.publish({ a: notes[1], b: [notes[1]] });
@@ -129,8 +129,7 @@ describe('sample adoption with object and array Refs', () => {
         const current = f.adopt(await f.observe());
         expect(await old.invoke(f.request('stale'))).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'TURN_NOT_ACTIVE' } });
         expect(f.entries).toHaveLength(1);
-        expect(await f.client.readReceipt({ turnId: old.id, invocationId: 'before-adopt' })).toMatchObject({ status: 'completed', admitted: true });
-        expect(f.entries).toHaveLength(1); // A receipt remains readable; it does not execute again.
+        expect(f.entries).toHaveLength(1);
         expect(await current.invoke(f.request('current'))).toMatchObject({ status: 'completed', admitted: true });
         expect(f.entries[1]).toMatchObject({ a: notes[1], b: [notes[1]] });
         expect(first.turn.adopt({ apps: [f.selection(first.snapshot)] })).toMatchObject({ status: 'rejected' });

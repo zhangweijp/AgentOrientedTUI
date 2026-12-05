@@ -131,7 +131,6 @@ it.each([
         }
         expect(turn.inspectRef('seal.work.text', 'value')).toEqual({ status: 'ready', value: 'pre-fault-ref' });
         expect(await touch('write-once')).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
-        expect(await app.readReceipt({ turnId: turn.id, invocationId: 'write-once' })).toEqual(receipt);
         expect(await readFile(join(folder, 'writes'), 'utf8')).toBe('1');
         expect(await touch('repair')).toMatchObject({ status: 'completed', result: { success: true } });
         expect(await app.preview()).toMatchObject({ status: 'previewed', views: expect.arrayContaining([

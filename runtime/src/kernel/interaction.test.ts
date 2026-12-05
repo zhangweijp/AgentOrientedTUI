@@ -10,12 +10,7 @@ it('uses an explicit Desktop options object and does not create stale lifecycle 
     const desktop = await runtime.createDesktop({ id });
     try {
         expect(desktop.getRunningApp(createAppId('app'), 'run')).toMatchObject({ issue: { code: 'APP_INTERACTION_UNAVAILABLE' } });
-        const receipt = { appId: createAppId('app'), instanceId: 'run', turnId: 'original', invocationId: 'one' };
-        expect(await desktop.readReceipt(receipt)).toMatchObject({ status: 'unavailable' });
-        const getter = vi.fn(() => 'run');
-        expect(await desktop.readReceipt(Object.defineProperty(receipt, 'instanceId', { get: getter })))
-            .toMatchObject({ status: 'unavailable' });
-        expect(getter).not.toHaveBeenCalled();
+        expect(desktop).not.toHaveProperty('readReceipt');
     } finally { await runtime.beginClose().completion; }
 });
 
