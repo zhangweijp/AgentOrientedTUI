@@ -7,7 +7,7 @@ import { Window } from 'happy-dom';
 import { createRuntime } from '@aotui/runtime';
 import { projectDesktop } from '@aotui/runtime/adapters';
 import { createAppInteraction, createSnapshotCore, createTurnCoordinator } from '@aotui/core/host';
-import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator } from '@aotui/core/producer';
+import { AppProducer } from '@aotui/core/producer';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 
 const fileSchema = {
@@ -20,9 +20,9 @@ const expectedBody = '\n````text\n' + raw + '````\n';
 async function lowLevelProjection(viewName) {
     const identity = { appId: 'pipeline', instanceId: 'plain-run' };
     const core = createSnapshotCore(identity);
-    const registry = createViewOwnedTools(identity.appId, identity.instanceId);
-    const projection = new SemanticProjectionCoordinator({ identity: () => identity });
-    registry.defineViewTypes([
+
+    const projection = new AppProducer(identity.appId, identity.instanceId);
+    projection.defineViewTypes([
         { name: 'Guide', id: 'guide', staticText: '\nRead the current file.\n' },
         { name: 'Note', id: 'note', staticText: 'Other static guidance.' },
         { name: 'Status', id: 'status', multiplicity: 'single', contextual: false, tools: [] },
@@ -30,15 +30,12 @@ async function lowLevelProjection(viewName) {
             tools: ['update', 'inspect'].map(name => ({ name, description: name, inputSchema: { type: 'object', properties: {} }, execute() { return { success: true }; } })) },
     ]);
     const interaction = createAppInteraction(core.store, {
-        ...identity, policy: {
-            project: ({ source }) => ({ views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), refs: [{ viewId: 'file_a_4', refId: 'current' }], closeViewIds: [] }),
-            authorize: () => true, canReadReceipt: () => true,
-        },
+        ...identity,
         execution: { retain: () => ({ execution: { resolve: () => null }, retainExecution: () => () => {}, release() {} }) },
     });
     const desktop = createTurnCoordinator();
     try {
-        const prepared = commitAppFrame(projection, registry, () => ({ views: [
+        const prepared = projection.commit(() => ({ views: [
             { type: 'Guide' }, { type: 'Note' },
             { type: 'Status', body: 'Open', refs: [] },
             { type: 'FileDetail', key: 'file', name: viewName, body: expectedBody, refs: [{
@@ -46,7 +43,7 @@ async function lowLevelProjection(viewName) {
             }] },
         ] }));
         assert.equal(prepared.ok, true);
-        const published = projection.publishTo(core.committer, registry.viewTypes());
+        const published = projection.publishTo(core.committer, { includeViewTypes: true });
         assert.equal(published.status, 'published');
         const turn = desktop.beginTurn();
         try {
@@ -64,7 +61,7 @@ async function lowLevelProjection(viewName) {
     } finally {
         await desktop.close(); interaction.close(); await interaction.whenClosed();
         assert.equal(core.store.inspect().activeHolds, 0);
-        projection.close(); registry.dispose(); core.lifecycle.dispose();
+        projection.close(); core.lifecycle.dispose();
     }
 }
 
@@ -101,6 +98,7 @@ export async function runViewPipeline(appURL, outputFile, resolutions = {}) {
         const running = await desktop.openApp('pipeline');
         source = new SemanticAOTUIDrivenSource(desktop, { includeInstruction: false });
         async function observe() {
+            await held.at(-1)?.release?.();
             const context = await source.getContext();
             held.push(context);
             await context.adopt();

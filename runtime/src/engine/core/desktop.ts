@@ -1,11 +1,10 @@
-import { randomUUID } from 'node:crypto';
 import {
-    AOTUIError, type AppID, type DesktopID, type ReceiptAccess, type ReceiptLocator, type Turn, type WaitOptions,
+    AOTUIError, type AppID, type DesktopID, type ReceiptAccess, type ReceiptLocator, type ReceiptLookup, type Turn, type WaitOptions,
 } from '@aotui/core';
 import { createTurnCoordinator } from '@aotui/core/host';
 import type { UpdateSignal } from '../../spi/core/signals.js';
 import type {
-    AppDiscoveryInfo, CreateDesktopOptions, IDesktop, OpenAppOptions, RegisterAppOptions, RunningApp, RunningAppResult,
+    AppDiscoveryInfo, IDesktop, OpenAppOptions, RegisterAppOptions, RunningApp, RunningAppResult,
 } from '../../spi/runtime/kernel.interface.js';
 import type { CloseFailure, CloseHandle, CloseReport } from '../../spi/runtime/close.interface.js';
 import { appInteractionUnavailable } from '../../spi/runtime/app-interaction.interface.js';
@@ -19,7 +18,6 @@ import { SignalBus, type SignalListener } from './signal-bus.js';
 
 interface DesktopOptions {
     readonly workerCapacity?: WorkerCapacity;
-    readonly policyForApp?: CreateDesktopOptions['policyForApp'];
     readonly onResourcesReleased?: (desktop: Desktop) => void;
     readonly runtimeConfig?: RuntimeConfig;
 }
@@ -41,7 +39,7 @@ export class Desktop implements IDesktop {
 
     private readonly appManager: AppManager;
     private readonly runningApps = new WeakMap<AppWorkerHost, RunningApp>();
-    readonly #turnScopes = new WeakMap<Turn<never>, string>();
+    readonly #ownedTurns = new WeakSet<Turn<never>>();
     private readonly turns = createTurnCoordinator<RunningApp>(app => {
         if (this.isClosing || !app || typeof app !== 'object') return;
         const appId: unknown = Object.getOwnPropertyDescriptor(app, 'appId')?.value;
@@ -57,7 +55,7 @@ export class Desktop implements IDesktop {
         this.onResourcesReleased = options?.onResourcesReleased;
         this.appManager = new AppManager(this, {
             workerCapacity: options?.workerCapacity,
-            runtimeConfig, policyForApp: options?.policyForApp, onRelease: () => this.confirmRelease(),
+            runtimeConfig, onRelease: () => this.confirmRelease(),
         });
     }
 
@@ -91,8 +89,8 @@ export class Desktop implements IDesktop {
 
     async openApp(installationId: string, options?: OpenAppOptions): Promise<RunningApp> {
         this.assertActive();
-        const input = captureOptions(options, { policy: 'object', registrationId: 'string' });
-        const owner = await this.appManager.openApp(installationId, input?.policy, input?.registrationId);
+        const input = captureOptions(options, { registrationId: 'string' });
+        const owner = await this.appManager.openApp(installationId, input?.registrationId);
         const result = this.getRunningApp(owner.appId, owner.appInstanceId);
         if (result.status === 'rejected') throw closeError(result.issue.code);
         return result.app;
@@ -114,8 +112,9 @@ export class Desktop implements IDesktop {
             app = Object.freeze({
                 appId, instanceId,
                 preview: () => current() ? owner.preview() : Promise.resolve(appInteractionUnavailable()),
-                readReceipt: (invocationId: string, options?: WaitOptions) =>
-                    this.readReceipt({ appId, instanceId, invocationId }, options),
+                readReceipt: (lookup: ReceiptLookup, options?: WaitOptions) =>
+                    this.appManager.getOwner(appId) === owner && !owner.resourcesReleased
+                        ? owner.interaction.readReceipt(lookup, options) : Promise.resolve(receiptUnavailable),
                 beginClose: () => owner.beginClose(),
             });
             this.runningApps.set(owner, app);
@@ -133,21 +132,21 @@ export class Desktop implements IDesktop {
     beginTurn() {
         this.assertActive();
         const turn = this.turns.beginTurn();
-        this.#turnScopes.set(turn, randomUUID());
+        this.#ownedTurns.add(turn);
         return turn;
     }
 
-    getTurnScope(turn: Turn<never>): string | undefined {
-        return this.#turnScopes.get(turn);
+    ownsTurn(turn: Turn<never>): boolean {
+        return this.#ownedTurns.has(turn);
     }
 
     async readReceipt(locator: ReceiptLocator, options?: WaitOptions): Promise<ReceiptAccess> {
         try {
-            const target = captureOptions(locator, { appId: 'string', instanceId: 'string', invocationId: 'string' }, 'locator');
+            const target = captureOptions(locator, { appId: 'string', instanceId: 'string', turnId: 'string', invocationId: 'string' }, 'locator');
             if (target) {
                 const owner = this.appManager.getOwner(target.appId);
                 if (owner && owner.appInstanceId === target.instanceId && !owner.resourcesReleased)
-                    return owner.interaction.readReceipt(target.invocationId, options);
+                    return owner.interaction.readReceipt({ turnId: target.turnId, invocationId: target.invocationId }, options);
             }
         } catch { /* Invalid or inaccessible locators reveal the same receipt access fact. */ }
         return receiptUnavailable;
@@ -219,8 +218,9 @@ export class Desktop implements IDesktop {
             catch { this.recordCleanupFailure('signals', 'The Desktop signal subscriptions could not be released.'); }
         }
         this.closeState = 'settled';
+        try { this.confirmRelease(); }
+        catch { this.recordCleanupFailure('owner', 'The Desktop owner could not be notified of the release.'); }
         const report = this.inspectClose();
-        this.confirmRelease();
         return report;
     }
 
@@ -235,7 +235,7 @@ export class Desktop implements IDesktop {
         this.appManager.clearInactiveRegistrations();
         if (!this.resourcesReleased) return;
         const notify = this.onResourcesReleased;
-        this.onResourcesReleased = undefined;
         notify?.(this);
+        this.onResourcesReleased = undefined;
     }
 }

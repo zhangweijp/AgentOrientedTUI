@@ -43,11 +43,10 @@ const sum = (windows: readonly WindowCost[]) => windows.reduce((total, window) =
 export async function fitModelWindows(
     full: RenderedWindows,
     render: (presentation: WindowPresentation, notice?: BudgetNotice, includeReportTool?: boolean) => RenderedWindows,
-    previous: ReadonlyMap<string, { bodyBytes?: number; restoreBody?: true }>,
+    previous: ReadonlyMap<string, { bodyBytes?: number }>,
     measure: MeasureModelRequest,
     includeFeedback: boolean,
     locate: (report: WindowBudgetContent) => { id: string; check(): void; retain(): void },
-    requiredBodies?: ReadonlySet<string>,
 ): Promise<FittedModelRequest> {
     const original = await measure(full.context);
     if (original.estimated <= original.inputLimit) return { measurement: original };
@@ -57,8 +56,6 @@ export async function fitModelWindows(
     const fullCost = Object.hasOwn(full.context.tools, BUDGET_TOOL) ? original
         : await measure(render(fullLayout, undefined, true).context);
     const notice = { reportId: TRIAL_REPORT_ID, full: fullCost };
-    const keepBodies = new Set(requiredBodies);
-    for (const window of full.windows) if (previous.get(window.key)?.restoreBody) keepBodies.add(window.key);
     const candidates = full.windows.filter(window => {
         const old = previous.get(window.key)?.bodyBytes;
         return window.presentation === 'body' && (old === undefined || old < window.bytes);
@@ -108,11 +105,11 @@ export async function fitModelWindows(
         return { presentation, measurement, report: report(measurement), inline };
     };
     const selected = await fitWindowPresentation<Awaited<ReturnType<typeof attempt>> | { measurement: ModelInputMeasurement }>(
-        { measurement: fullCost }, replaceable, attempt, { keepBodies, requireBodies: requiredBodies !== undefined });
+        { measurement: fullCost }, replaceable, attempt);
     if (!('presentation' in selected)) return selected;
     const { presentation, measurement, report, inline } = selected;
-    if (requiredBodies || (!includeFeedback && measurement.estimated > measurement.inputLimit)) {
-        return { measurement, ...(includeFeedback ? { feedback: budgetPage({ id: notice.reportId, ...report }, 1, inline) } : {}) };
+    if (!includeFeedback && measurement.estimated > measurement.inputLimit) {
+        return { measurement };
     }
     const located = locate(report);
     const next = render(presentation, { ...notice, reportId: located.id });

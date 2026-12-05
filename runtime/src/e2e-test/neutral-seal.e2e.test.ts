@@ -121,23 +121,23 @@ it.each([
         const receipt = await touch('write-once');
         expect(receipt).toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
         const preview = await app.preview();
-        const observed = await inspectObservation(desktop, app);
         const issue = { code, path };
         expect(preview).toMatchObject({ status: 'rejected', issue });
-        expect(observed).toMatchObject({ status: 'rejected', issue });
         expect(desktop.listApps()).toMatchObject([{ status: 'running', issue }]);
         if (mode !== 'tool-pressure') {
-            const diagnostic = JSON.stringify([receipt, preview, observed, desktop.listApps()]);
+            const diagnostic = JSON.stringify([receipt, preview, desktop.listApps()]);
             expect(diagnostic).not.toContain('PRIVATE_CONTEXT_COMMAND_KEY');
             expect(diagnostic).not.toContain('PRIVATE_CONTEXT_COMMAND_VALUE');
         }
         expect(turn.inspectRef('seal.work.text', 'value')).toEqual({ status: 'ready', value: 'pre-fault-ref' });
-        expect(await touch('write-once')).toEqual(receipt);
+        expect(await touch('write-once')).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
+        expect(await app.readReceipt({ turnId: turn.id, invocationId: 'write-once' })).toEqual(receipt);
         expect(await readFile(join(folder, 'writes'), 'utf8')).toBe('1');
         expect(await touch('repair')).toMatchObject({ status: 'completed', result: { success: true } });
         expect(await app.preview()).toMatchObject({ status: 'previewed', views: expect.arrayContaining([
             expect.objectContaining({ id: 'work', viewInstanceId: 'm:2' }),
         ]) });
+        expect(turn.release()).toEqual([]);
         if (mode === 'tool-pressure') {
             const recovered = await inspectObservation(desktop, app);
             if (recovered.status !== 'observed') throw new Error(recovered.issue.message);
@@ -145,7 +145,6 @@ it.each([
             expect(view?.viewInstanceId).toBe('m:3');
             expect(view?.toolIds).toEqual([]);
         }
-        expect(turn.release()).toEqual([]);
     } finally {
         expect((await runtime.beginClose().completion).resourcesReleased).toBe(true);
         await rm(folder, { recursive: true, force: true });

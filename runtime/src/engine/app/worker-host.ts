@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { checkJsonLimits, checkWireJson, sanitizeDiagnosticText, type AppID, type AppLaunchConfig, type CancellationSignal, type DesktopID, type Issue, type JsonObject, type PreviewResult } from '@aotui/core';
-import type { AppInteractionPolicy, ExecutionFact, InstanceInteraction, InvocationContext, ExecutionResolver, SnapshotHold } from '@aotui/core/host';
+import type { ExecutionFact, InstanceInteraction, InvocationContext, ExecutionResolver, SnapshotHold } from '@aotui/core/host';
 import { startExecutionBackend, type ExecutionConnection, type TransportEvent } from '../../transport/execution-transport.js';
 import { executionStartupError } from '../../transport/initialization-error.js';
 import { localCommandBackend } from '../../transport/local-command-backend.js';
@@ -27,41 +27,34 @@ interface AppWorkerHostConfig {
     readonly toolsEnabled?: boolean;
     readonly workerCapacity?: WorkerCapacity;
     readonly runtimeConfig?: { readonly worker: WorkerConfig };
-    readonly policy?: AppInteractionPolicy;
     readonly emitUpdate?: (signal: UpdateSignal) => void;
-    readonly onRelease?: () => void;
+    readonly onRelease?: () => Issue | undefined;
 }
 
 type Hosted = ReturnType<SemanticSnapshotReceiver['interaction']>;
 type Sample = Readonly<{ status: 'sampled'; hold: SnapshotHold; execution: ExecutionResolver }>;
 type ControlResult = { ok: true; sample?: Sample } | { ok: false; issue: Issue; error?: Error };
 const maxOutstandingObserves = 4;
+const maxStartupEvents = 16;
+const maxCloseFailures = 16;
 type ControlKind = 'initialize' | 'open' | 'observe' | 'stop' | 'close';
 type PendingControl = {
     readonly kind: ControlKind;
     readonly observeSignal: CancellationSignal | undefined;
     readonly resolve: (result: ControlResult) => void;
     timer?: ReturnType<typeof setTimeout>;
+    detach?: () => void;
+    abandoned?: true;
     timedOut?: true;
 };
 type Business = Readonly<{
-    id: string; invocationId: string; resolve: (fact: ExecutionFact) => void;
+    id: string; turnId: string; invocationId: string; resolve: (fact: ExecutionFact) => void;
 }>;
 const unavailable = Object.freeze({ code: 'APP_STOPPED', message: 'The App execution is unavailable.' });
 const abandonedObservation = Object.freeze({ code: 'TURN_NOT_ACTIVE', message: 'Use the current adopted Desktop turn.' });
 const protocolInvalid = Object.freeze({ code: 'APP_PROTOCOL_INVALID', message: 'The App reply does not match its request.' });
 const unknown = Object.freeze({ code: 'RESULT_UNKNOWN', message: 'The execution ended without a confirmed business result.' });
 const sameIssue = (left: Issue, right: Issue) => left.code === right.code && left.message === right.message && left.path === right.path;
-
-const defaultPolicy: AppInteractionPolicy = {
-    project: ({ source }) => ({
-        views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
-        refs: Object.values(source.refs).map(({ ownerViewId: viewId, id: refId }) => ({ viewId, refId })),
-        closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
-    }),
-    authorize: () => true,
-    canReadReceipt: () => true,
-};
 
 function failure(error: unknown, fallback: Issue): Issue {
     try {
@@ -96,6 +89,10 @@ export class AppWorkerHost {
     private exited = false;
     private released = false;
     private releaseTask?: Promise<void>;
+    private interactionClosing = false;
+    private interactionReleased = false;
+    private receiverReleased = false;
+    private terminateAttempt?: () => void;
     private readonly releaseWaiters = new Set<() => void>();
 
     private readonly pending = new Map<string, PendingControl>();
@@ -108,12 +105,12 @@ export class AppWorkerHost {
     private settled?: CloseReport;
 
     constructor(private readonly options: AppWorkerHostConfig) {
-        const { appId, desktopId, instanceId, policy, toolsEnabled = true } = options;
+        const { appId, desktopId, instanceId, toolsEnabled = true } = options;
         this.identity = { appId, desktopId, instanceId };
         this.appInstanceId = instanceId;
         this.timeout = (options.runtimeConfig?.worker ?? WORKER_DEFAULTS).timeoutMs;
         this.receiver = new SemanticSnapshotReceiver(appId, instanceId);
-        const hosted = this.receiver.interaction(policy ?? defaultPolicy, signal => this.sample(signal), toolsEnabled, (source, input, context) => {
+        const hosted = this.receiver.interaction(signal => this.sample(signal), toolsEnabled, (source, input, context) => {
             const request = this.operation('00000000-0000-0000-0000-000000000000', source, input, context);
             const { appId, instanceId } = this.identity;
             if (this.options.command && !this.options.backend) {
@@ -135,7 +132,8 @@ export class AppWorkerHost {
     inspectClose(): CloseReport { return this.report(this.settled || this.released ? 'settled' : 'closing'); }
 
     private notify(reason: UpdateSignal['reason']) {
-        this.options.emitUpdate?.(Object.freeze({ ...this.identity, timestamp: Date.now(), reason }));
+        try { this.options.emitUpdate?.(Object.freeze({ ...this.identity, timestamp: Date.now(), reason })); }
+        catch { this.record({ code: 'APP_UPDATE_FAILED', message: 'Could not notify the App owner of an update.' }); }
     }
 
     private notifyProjectionChange(previous: Issue | undefined) {
@@ -152,12 +150,27 @@ export class AppWorkerHost {
             const { backend, command, appModulePath, name, installationId, config, toolsEnabled = true } = this.options;
             this.capacityRelease = this.options.workerCapacity?.reserve();
             const duringStart: TransportEvent[] = [];
+            const terminalDuringStart = new Set<string>();
+            let ordinaryDuringStart = 0;
+            let startupOverflow = false;
             this.connection = startExecutionBackend(backend ?? (command ? localCommandBackend((this.options.runtimeConfig?.worker ?? WORKER_DEFAULTS).commandMaxLineBytes) : nodeWorkerBackend), {
                 ...this.identity, installationId, name, toolsEnabled, timeoutMs: this.timeout,
                 ...(command ? { command } : {}), ...(appModulePath ? { modulePath: appModulePath } : {}),
                 ...(config === undefined ? {} : { config }),
-            }, event => { if (this.connection) this.receive(event); else duringStart.push(event); });
+            }, event => {
+                if (this.connection) { this.receive(event); return; }
+                if (event.kind === 'channelEnded' || event.kind === 'exited') {
+                    if (terminalDuringStart.has(event.kind)) return;
+                    terminalDuringStart.add(event.kind);
+                } else {
+                    if (ordinaryDuringStart >= maxStartupEvents) { startupOverflow = true; return; }
+                    ordinaryDuringStart++;
+                }
+                duringStart.push(event);
+            });
+            if (this.closing) this.connection.startup?.sealStartup();
             for (const event of duringStart) this.receive(event);
+            if (startupOverflow) throw { code: 'APP_STARTUP_CAPACITY', message: 'The backend emitted too many events before returning its handle.' };
             if (this.closing) throw unavailable;
             const ready = await this.request('initialize');
             if (!ready.ok) throw ready.error ?? ready.issue;
@@ -194,10 +207,15 @@ export class AppWorkerHost {
     private request(kind: ControlKind, observeSignal?: CancellationSignal): Promise<ControlResult> {
         if (!this.connection || this.closedChannel) return Promise.resolve({ ok: false, issue: unavailable });
         if (observeSignal?.aborted) return Promise.resolve({ ok: false, issue: abandonedObservation });
-        if (kind === 'observe' && [...this.pending.values()].filter(request => request.kind === 'observe').length >= maxOutstandingObserves)
-            return Promise.resolve({ ok: false, issue: {
-                code: 'SNAPSHOT_CAPACITY', message: 'The App has no receive capacity for an additional outstanding observation.',
-            } });
+        if (kind === 'observe') {
+            const outstanding = [...this.pending.values()].filter(request => request.kind === 'observe');
+            if (outstanding.length >= maxOutstandingObserves) {
+                const stalled = outstanding.some(request => request.timedOut);
+                return Promise.resolve({ ok: false, issue: stalled ?
+                    { code: 'APP_OBSERVE_STALLED', message: 'The App still owns timed-out observations. Close the App to recover its capacity.' } :
+                    { code: 'SNAPSHOT_CAPACITY', message: 'The App has no receive capacity for an additional outstanding observation.' } });
+            }
+        }
         const id = randomUUID();
         return new Promise(resolve => {
             const pending: PendingControl = { kind, observeSignal, resolve };
@@ -206,17 +224,34 @@ export class AppWorkerHost {
                 const issue = { code: 'APP_REQUEST_TIMEOUT', message: 'No reply was received for ' + kind + '.' };
                 if (kind === 'observe') {
                     pending.timedOut = true;
-                    pending.resolve({ ok: false, issue });
+                    this.abandon(pending, issue);
                 } else this.complete(id, { ok: false, issue });
             }, this.timeout);
+            if (observeSignal) {
+                const cancel = () => this.abandon(pending, abandonedObservation);
+                pending.detach = () => observeSignal.removeEventListener('abort', cancel);
+                observeSignal.addEventListener('abort', cancel, { once: true });
+                if (observeSignal.aborted || this.pending.get(id) !== pending || this.closing) {
+                    this.complete(id, { ok: false, issue: observeSignal.aborted ? abandonedObservation : unavailable });
+                    return;
+                }
+            }
             try {
                 if (kind === 'initialize') this.issuedInitialize = true;
                 this.connection!.transport.send({ kind, id });
             } catch (error) {
                 const issue = failure(error, { code: 'APP_REQUEST_SEND_FAILED', message: 'Could not send ' + kind + '.' });
-                this.complete(id, { ok: false, issue });
+                if (kind === 'observe' || kind === 'close') this.abandon(pending, issue);
+                else this.complete(id, { ok: false, issue });
             }
         });
+    }
+
+    private abandon(request: PendingControl, issue: Issue) {
+        request.abandoned = true;
+        request.detach?.();
+        request.detach = undefined;
+        request.resolve({ ok: false, issue });
     }
 
     private complete(id: string, result: ControlResult) {
@@ -224,6 +259,7 @@ export class AppWorkerHost {
         if (!request) return;
         this.pending.delete(id);
         clearTimeout(request.timer);
+        request.detach?.();
         request.resolve(result);
     }
 
@@ -239,7 +275,7 @@ export class AppWorkerHost {
             : { ...receiver, operation: 'closeView' };
     }
 
-    private invoke({ source, effectiveArgs, invocationId }: InvocationContext, context?: JsonObject): Promise<ExecutionFact> {
+    private invoke({ source, effectiveArgs, turnId, invocationId }: InvocationContext, context?: JsonObject): Promise<ExecutionFact> {
         if (!this.running || this.closedChannel || !this.connection)
             return Promise.resolve({ status: 'rejected', issue: unavailable });
         if (this.options.toolsEnabled === false)
@@ -248,7 +284,7 @@ export class AppWorkerHost {
         const id = randomUUID();
         const request = this.operation(id, source, effectiveArgs, context);
         return new Promise(resolve => {
-            this.business = { id, invocationId, resolve };
+            this.business = { id, turnId, invocationId, resolve };
             try { this.connection!.transport.send(request); }
             catch { this.control.reportUnknown(); }
         });
@@ -262,7 +298,7 @@ export class AppWorkerHost {
                 const reply = readExecutionReply(event);
                 if (reply?.appId !== this.identity.appId || reply.instanceId !== this.identity.instanceId) return;
                 if (reply.kind === 'reply') this.reply(reply);
-                else if (!this.failBusinessProtocol(reply.id)) this.complete(reply.id, { ok: false, issue: protocolInvalid });
+                else this.failReply(reply.id);
                 break;
             }
             case 'update': {
@@ -287,7 +323,8 @@ export class AppWorkerHost {
                 const errorDesc = Object.getOwnPropertyDescriptor(event, 'error');
                 if (!errorDesc) {
                     if (own('appId') === this.identity.appId && own('instanceId') === this.identity.instanceId) {
-                        if (!this.failBusinessProtocol(id)) this.complete(id, { ok: false, issue: protocolInvalid });
+                        const issue = captureExecutionIssue(own('issue'));
+                        this.failReply(id, issue, own('requestUncertain') === true);
                     }
                     return;
                 }
@@ -311,11 +348,18 @@ export class AppWorkerHost {
         }
     }
 
-    private failBusinessProtocol(id: string): boolean {
+    private failReply(id: string, issue: Issue = protocolInvalid, requestUncertain = false) {
+        if (this.failBusinessProtocol(id, issue)) return;
+        const pending = this.pending.get(id);
+        if (pending?.kind === 'close' || pending?.kind === 'observe' && requestUncertain) this.abandon(pending, issue);
+        else this.complete(id, { ok: false, issue });
+    }
+
+    private failBusinessProtocol(id: string, issue: Issue = protocolInvalid): boolean {
         if (this.business?.id !== id) return false;
-        this.record(protocolInvalid);
+        this.record(issue);
         this.control.reportUnknown();
-        if (this.inClose?.invocationId === this.business.invocationId && this.inClose.status === 'pending')
+        if (this.inClose?.turnId === this.business.turnId && this.inClose.invocationId === this.business.invocationId && this.inClose.status === 'pending')
             this.inClose = { ...this.inClose, status: 'unknown' };
         return true;
     }
@@ -329,13 +373,9 @@ export class AppWorkerHost {
         }
         const pending = this.pending.get(id);
         if (!pending) return;
-        if (pending.timedOut) {
-            this.pending.delete(id);
-            return;
-        }
         const { kind, observeSignal } = pending;
         // A late reply releases its pending slot without installing abandoned observations.
-        if (observeSignal?.aborted) {
+        if (kind === 'observe' && (pending.abandoned || observeSignal?.aborted)) {
             this.complete(id, { ok: false, issue: abandonedObservation });
             return;
         }
@@ -373,6 +413,7 @@ export class AppWorkerHost {
             }
         }
         this.complete(id, result);
+        if (kind === 'close' && this.cleanup.status !== 'pending') this.terminateAttempt?.();
         if (kind === 'observe') this.notifyProjectionChange(previous);
     }
 
@@ -380,7 +421,7 @@ export class AppWorkerHost {
         const business = this.business;
         if (!business) return;
         this.business = undefined;
-        if (this.inClose?.invocationId === business.invocationId && this.inClose.status === 'pending')
+        if (this.inClose?.turnId === business.turnId && this.inClose.invocationId === business.invocationId && this.inClose.status === 'pending')
             this.inClose = fact.status === 'unknown' ? { ...this.inClose, status: 'unknown' } : undefined;
         business.resolve(fact);
     }
@@ -400,11 +441,12 @@ export class AppWorkerHost {
         // The channel cannot give another result, but the business slot and
         // execution resources remain occupied until an actual exit.
         if (this.exited) this.finishBusiness({ status: 'unknown', issue: unknown });
+        else this.terminateAttempt?.();
     }
 
     private record(issue: Issue) {
         this.runtimeIssue ??= issue;
-        if (!this.failures.some(value => sameIssue(value, issue)))
+        if (this.failures.length < maxCloseFailures && !this.failures.some(value => sameIssue(value, issue)))
             this.failures.push({ ...issue, ...this.identity });
     }
 
@@ -419,9 +461,13 @@ export class AppWorkerHost {
             const active = this.control.readStats().activeInvocation;
             if (active && (active.status === 'pending' || active.status === 'unknown'))
                 this.inClose = { ...active, status: active.status, desktopId: this.identity.desktopId };
-            if (this.issuedInitialize && this.connection?.startup?.cleanupRequired !== false)
+            const startup = this.connection?.startup?.sealStartup();
+            if (this.issuedInitialize && startup !== 'not-dispatched')
                 this.cleanup = { status: 'pending' };
-            for (const id of this.pending.keys()) this.complete(id, { ok: false, issue: unavailable });
+            for (const [id, pending] of this.pending) {
+                if (pending.kind === 'observe') this.abandon(pending, unavailable);
+                else this.complete(id, { ok: false, issue: unavailable });
+            }
         }
         this.settled = undefined;
         const completion = Promise.resolve().then(() => this.closeAttempt(first));
@@ -448,6 +494,7 @@ export class AppWorkerHost {
                 completed = true;
                 clearTimeout(timer);
                 this.releaseWaiters.delete(finish);
+                if (this.terminateAttempt === terminate) this.terminateAttempt = undefined;
                 this.settled = this.report('settled');
                 resolve(this.settled);
             };
@@ -471,12 +518,13 @@ export class AppWorkerHost {
                 finish();
             }, this.timeout);
             this.releaseWaiters.add(finish);
+            this.terminateAttempt = terminate;
             if (this.released) { finish(); return; }
             if (!this.connection || this.exited) { this.returnResources(); return; }
-            if (!first) { terminate(); return; }
-            if (this.closedChannel) return;
-            const startup = this.connection.startup?.sealStartup();
-            if (startup === 'not-dispatched' || !this.issuedInitialize) { terminate(); return; }
+            if (!first || this.closedChannel || this.connection.startup?.cleanupRequired === false || !this.issuedInitialize) {
+                terminate();
+                return;
+            }
             void (async () => {
                 const stopped = await this.request('stop');
                 if (!stopped.ok) this.record(stopped.issue);
@@ -491,25 +539,36 @@ export class AppWorkerHost {
     }
 
     private returnResources() {
-        if (this.releaseTask || this.connection && !this.exited) return;
-        if (this.business) this.finishBusiness({ status: 'unknown', issue: unknown });
-        if (this.cleanup.status === 'pending') {
-            this.cleanup = { status: 'unknown', issue: { code: 'APP_CLEANUP_UNCONFIRMED', message: 'The App exited before reporting cleanup.' } };
-        }
-        this.capacityRelease?.();
-        this.capacityRelease = undefined;
+        if (this.released || this.releaseTask || this.connection && !this.exited) return;
         this.releaseTask = Promise.resolve().then(async () => {
-            this.interaction.close();
-            await this.interaction.whenClosed();
-            const issue = this.control.readStats().issue;
+            if (this.business) this.finishBusiness({ status: 'unknown', issue: unknown });
+            if (this.cleanup.status === 'pending') {
+                this.cleanup = { status: 'unknown', issue: { code: 'APP_CLEANUP_UNCONFIRMED', message: 'The App exited before reporting cleanup.' } };
+            }
+            this.capacityRelease?.();
+            this.capacityRelease = undefined;
+            if (!this.interactionClosing) {
+                this.interaction.close();
+                this.interactionClosing = true;
+            }
+            if (!this.interactionReleased) {
+                await this.interaction.whenClosed();
+                const issue = this.control.readStats().issue;
+                if (issue) this.record(issue);
+                this.interactionReleased = true;
+            }
+            if (!this.receiverReleased) {
+                this.receiver.dispose();
+                this.receiverReleased = true;
+            }
+            const issue = this.options.onRelease?.();
             if (issue) this.record(issue);
-            this.receiver.dispose();
             this.released = true;
-            // The Manager may now let a new App instance take the same installation.
-            this.options.onRelease?.();
-            for (const wake of this.releaseWaiters) wake();
         }).catch(error => this.record(failure(error, {
             code: 'APP_OWNER_RELEASE_FAILED', message: 'Could not finish releasing the App owner.',
-        })));
+        }))).finally(() => {
+            this.releaseTask = undefined;
+            for (const wake of this.releaseWaiters) wake();
+        });
     }
 }

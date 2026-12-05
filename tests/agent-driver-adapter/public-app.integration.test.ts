@@ -4,7 +4,6 @@ import { cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from '
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { AppInteractionPolicy } from '@aotui/runtime';
 import { inspectObservation } from '../fixtures/batch-two-support.mjs';
 
 const consumer = process.env.AOTUI_PACKAGE_CONSUMER_DIR;
@@ -28,7 +27,7 @@ async function appManifest(folder: string, name: string, source: string) {
 }
 
 const author = (name: string) => `
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, watch, writeFileSync } from 'node:fs';
 import { isMainThread, threadId } from 'node:worker_threads';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -83,16 +82,19 @@ export default createApp({ app_name: ${JSON.stringify(name)}, async initialize(a
     }
     const published = publish();
     if (!published.ok) throw Error(published.issue.message);
+    if (launch.hold) {
+        const watcher = watch(launch.folder, (_event, name) => {
+            if (name !== 'repair-signal' || mode !== 'fault') return;
+            mode = 'open';
+            publish();
+        });
+        app.registerLifecycle({ close: () => watcher.close() });
+    }
 } });
 `;
 
 const viewBlocks = (content: unknown) => typeof content === 'string'
     ? [...content.matchAll(/<view\b[^>]*>[\s\S]*?<\/view>/g)].map(match => match[0]) : [];
-const grants: AppInteractionPolicy['project'] = ({ source }) => ({
-    views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), refs: Object.values(source.refs).map(({ ownerViewId: viewId, id: refId }) => ({ viewId, refId })),
-    closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
-});
-
 it('uses a packed SDK factory and stable native alias when the original receiver selection changes', async () => {
     const setup = await fixture();
     const runtime = setup.createRuntime();
@@ -104,7 +106,7 @@ it('uses a packed SDK factory and stable native alias when the original receiver
         await writeFile(join(setup.folder, 'B.txt'), 'Original B');
         const { metadata, modulePath } = await setup.readAppManifest(setup.folder);
         desktop.registerApp({ installationId: 'files', name: metadata.app_name, modulePath, config: { folder: setup.folder } });
-        const running = await desktop.openApp('files', { policy: { project: grants, authorize: () => true, canReadReceipt: () => true } });
+        const running = await desktop.openApp('files');
         const metadataView = await running.preview();
         if (metadataView.status !== 'previewed') throw new Error(metadataView.issue.message);
         const a = metadataView.views.find(view => view.name === 'A.txt')!;
@@ -194,14 +196,15 @@ it('keeps an actual starting owner in the catalog and preserves the healthy peer
         expect(initial.tools['startup-Detail-edit']).toBeDefined();
         const run = (mode: string) => initial.executeTool?.(app.appId + '-Index-mode', { args: { mode } }, mode);
         expect(await run('fault')).toMatchObject({ outcomeStatus: 'succeeded', result: { issue: 'SNAPSHOT_INVALID' } });
-        expect(await inspectObservation(desktop, app)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
+        expect(await app.preview()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
+        await initial.release?.();
         const degraded = await source.getContext();
         expect(degraded.tools['startup-Detail-edit']).toBeUndefined();
         expect(degraded.tools['healthy-Detail-edit']).toBeDefined();
         expect(degraded.messages.some(message => String(message.content).includes('SNAPSHOT_INVALID'))).toBe(true);
         await degraded.release?.();
-        expect(await run('repair')).toMatchObject({ outcomeStatus: 'succeeded' });
-        await initial.release?.();
+        await writeFile(join(slow, 'repair-signal'), '');
+        await vi.waitFor(async () => expect(await app.preview()).toMatchObject({ status: 'previewed' }));
         const repaired = await source.getContext();
         expect(repaired.tools['startup-Detail-edit']).toBeDefined();
         expect(repaired.messages.some(message => String(message.content).includes('SNAPSHOT_INVALID'))).toBe(false);

@@ -21,5 +21,4 @@ export type {
     ModelInputMeasurement,
     MeasureModelRequest,
     FittedModelRequest,
-    ToolExecutionBudget,
 } from './core/interfaces.js';

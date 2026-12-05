@@ -36,7 +36,7 @@ const has = (value: JsonObject, key: string) => Object.hasOwn(value, key);
 class DeclarationError extends Error {
   constructor(readonly code: DeclarationCode, message: string, readonly path?: string) { super(message); }
 }
-function diagnosticPath(path: string): string {
+export function diagnosticPath(path: string): string {
   const safe = sanitizeDiagnosticText(path);
   if (safe.length <= 512) return safe;
   let headEnd = 256;
@@ -325,24 +325,20 @@ export function compileToolParameters(schema: unknown): ToolParameterCompileResu
 const capturedContracts = new WeakMap<JsonObject, { canonical: string; contract: ToolParameterContract }>();
 
 /**
- * Seal a wire Tool parameter schema on first capture.
- * Wire roots must explicitly declare type: 'object', properties, and boolean additionalProperties.
+ * Seal a captured Tool schema after the receiver has checked its canonical root.
  * Optional required sets and object keys are normalized once on seal; enum/prefixItems/arrays stay untouched.
  */
-export function sealWireToolParameters(schema: JsonObject): ToolParameterContract | null {
-  if (!object(schema) || schema.type !== 'object' || !has(schema, 'properties') || !object(schema.properties) ||
-    !has(schema, 'additionalProperties') || typeof schema.additionalProperties !== 'boolean') {
-    return null;
-  }
+export function sealWireToolParameters(schema: JsonObject): ToolParameterCompileResult {
   try {
     checkJsonLimits(schema, DECLARATION);
     checkWireJson(schema, DECLARATION);
     const compiled = finish(schema);
-    if (!compiled.ok) return null;
-    const normalized = compiled.contract.schema;
-    capturedContracts.set(normalized, { canonical: canonicalJson(normalized), contract: compiled.contract });
-    return compiled.contract;
-  } catch { return null; }
+    if (compiled.ok) {
+      const normalized = compiled.contract.schema;
+      capturedContracts.set(normalized, { canonical: canonicalJson(normalized), contract: compiled.contract });
+    }
+    return compiled;
+  } catch (error) { return Object.freeze({ ok: false, issue: declarationIssue(error) }); }
 }
 
 /** Only accept schemas from the Core's strict, immutable Snapshot capture. */

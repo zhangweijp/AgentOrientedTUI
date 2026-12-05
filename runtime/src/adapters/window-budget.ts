@@ -13,30 +13,22 @@ export async function fitWindowPresentation<T extends { readonly measurement: Wi
     full: T,
     candidates: readonly string[],
     measure: (presentation: WindowPresentation) => Promise<T>,
-    options?: { readonly keepBodies: ReadonlySet<string>; readonly requireBodies?: boolean },
 ): Promise<T> {
     const fits = ({ measurement }: T) => measurement.estimated <= measurement.inputLimit;
     if (fits(full)) return full;
 
-    const tryHints = async (eligible: readonly string[]): Promise<T> => {
-        if (!eligible.length) return full;
-        let hints = new Set(eligible);
+    if (candidates.length) {
+        let hints = new Set(candidates);
         let best = await measure({ hints, managementOnly: false });
-        if (!fits(best)) return best;
-        for (const id of eligible) {
-            const trial = new Set(hints);
-            trial.delete(id);
-            const result = await measure({ hints: trial, managementOnly: false });
-            if (fits(result)) { hints = trial; best = result; }
+        if (fits(best)) {
+            for (const id of candidates) {
+                const trial = new Set(hints);
+                trial.delete(id);
+                const result = await measure({ hints: trial, managementOnly: false });
+                if (fits(result)) { hints = trial; best = result; }
+            }
+            return best;
         }
-        return best;
-    };
-    const eligible = options ? candidates.filter(id => !options.keepBodies.has(id)) : candidates;
-    const preferred = await tryHints(eligible);
-    if (fits(preferred) || options?.requireBodies) return preferred;
-    if (eligible.length !== candidates.length) {
-        const fallback = await tryHints(candidates);
-        if (fits(fallback)) return fallback;
     }
     return measure({ hints: new Set(), managementOnly: true });
 }

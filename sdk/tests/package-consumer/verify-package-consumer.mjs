@@ -218,15 +218,49 @@ await compile('core', { lib: ['ES2022'], types: ['node'], outDir: './core-out' }
   ['public-core.ts', 'work-items-plain.ts']);
 
 await fs.writeFile(path.join(output, 'host-turn-contract.ts'), `
-import type { AppObservation, IDesktop, RunningApp, Turn } from '@aotui/runtime';
+import type { AppObservation, IDesktop, IKernel, RunningApp, Turn } from '@aotui/runtime';
+import { createAppInteraction, createHostedAppInteraction, createSnapshotCore } from '@aotui/core/host';
 // @ts-expect-error The per-sample owner is retired from Runtime.
 import type { AppSnapshot as RuntimeSnapshot } from '@aotui/runtime';
 // @ts-expect-error The per-sample owner is also retired from Core.
 import type { AppSnapshot as CoreSnapshot } from '@aotui/core';
+// @ts-expect-error Trusted Hosts select individual operations at adoption.
+import type { AppInteractionPolicy as RetiredPolicy } from '@aotui/core/host';
+
+export async function configure(kernel: IKernel) {
+  // @ts-expect-error Even an undefined policy factory is rejected at the Desktop boundary.
+  await kernel.createDesktop({ policyForApp: undefined });
+  const desktop = await kernel.createDesktop();
+  // @ts-expect-error Open options only carry the original registration.
+  await desktop.openApp('files', { policy: undefined });
+  const identity = { appId: 'files', instanceId: 'run' };
+  const { store } = createSnapshotCore(identity);
+  const config = { ...identity, canExposeTools: () => false,
+    execution: { retain: () => ({ execution: { resolve: () => null }, retainExecution: () => () => undefined, release() {} }) },
+  };
+  const interaction = createAppInteraction(store, config);
+  // @ts-expect-error A bound Core receipt lookup needs an original Turn.
+  await interaction.readReceipt('caller-local-id');
+  createHostedAppInteraction(store, config);
+  // @ts-expect-error Older settings cannot silently bypass checks at either Core boundary.
+  createAppInteraction(store, { ...config, policy: undefined });
+  // @ts-expect-error Hosted sampling has the same configuration boundary.
+  createHostedAppInteraction(store, { ...config, policy: undefined });
+}
 
 export async function useTurn(desktop: IDesktop, app: RunningApp) {
   const turn: Turn<RunningApp> = desktop.beginTurn();
   try {
+    const locator = { turnId: turn.id, invocationId: 'caller-local-id' };
+    await app.readReceipt(locator);
+    await desktop.readReceipt({ appId: app.appId, instanceId: app.instanceId, ...locator });
+    desktop.ownsTurn(turn);
+    // @ts-expect-error A previous three-field locator omits the original Turn.
+    await desktop.readReceipt({ appId: app.appId, instanceId: app.instanceId, invocationId: locator.invocationId });
+    // @ts-expect-error An ID string cannot identify a bound Runtime receipt.
+    await app.readReceipt(locator.invocationId);
+    // @ts-expect-error Runtime extends ownership through the original object.
+    desktop.getTurnScope(turn);
     // @ts-expect-error RunningApp provides previews, and only a Preparing Turn observes.
     await app.observe();
     const observed = await turn.observe([app]);

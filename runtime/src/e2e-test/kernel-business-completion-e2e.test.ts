@@ -1,7 +1,7 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { adopt, authorSdk, hostedNodeFixture, inspectObservation, invoke } from './__tests__/hosted-node-fixture.js';
+import { adopt, authorSdk, hostedNodeFixture, invoke } from './__tests__/hosted-node-fixture.js';
 
 let fixture: Awaited<ReturnType<typeof hostedNodeFixture>>;
 beforeAll(async () => { fixture = await hostedNodeFixture(); });
@@ -74,15 +74,14 @@ it('preserves a real write and its receipt when synchronous projection fails, th
             success: true, data: { saved: 'before', projection: 'SNAPSHOT_INVALID' },
         } });
         const projection = { status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } };
-        expect(await inspectObservation(desktop, app)).toMatchObject(projection);
         expect(await app.preview()).toMatchObject(projection);
-        expect(await app.readReceipt('write-once')).toEqual(saved);
-        expect(await invoke(turn, snapshot, 'save', 'write-once')).toEqual(saved);
+        expect(await app.readReceipt({ turnId: turn.id, invocationId: 'write-once' })).toEqual(saved);
+        expect(await invoke(turn, snapshot, 'save', 'write-once')).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
         expect(await readFile(join(folder, 'saved'), 'utf8')).toBe('before\n');
 
         expect(await invoke(turn, snapshot, 'repair', 'repair')).toMatchObject({ status: 'completed', result: { success: true } });
         expect(await app.preview()).toMatchObject({ status: 'previewed', views: [{ body: 'before saved' }] });
-        expect(await app.readReceipt('write-once')).toEqual(saved);
+        expect(await app.readReceipt({ turnId: turn.id, invocationId: 'write-once' })).toEqual(saved);
         expect(turn.release()).toEqual([]);
     } finally {
         expect(await runtime.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
@@ -100,14 +99,14 @@ it.each(['tool', 'closeView'] as const)('joins an entered %s before cleanup and 
         expect(await invoke(turn, snapshot, 'work', 'overlap')).toMatchObject({
             status: 'rejected', admitted: false, issue: { code: 'INVOCATION_BUSY' },
         });
-        expect(await app.readReceipt('entered', { timeoutMs: 30 })).toMatchObject({ status: 'pending', admitted: true });
+        expect(await app.readReceipt({ turnId: turn.id, invocationId: 'entered' }, { timeoutMs: 30 })).toMatchObject({ status: 'pending', admitted: true });
 
         const closing = app.beginClose();
         expect(app.beginClose()).toBe(closing);
         await expect.poll(() => readFile(join(folder, 'stopped')).then(() => true, () => false)).toBe(true);
         expect(await closing.wait({ timeoutMs: 30 })).toMatchObject({
             status: 'deadline', report: { state: 'closing', resourcesReleased: false,
-                unresolvedInvocations: [{ status: 'pending', invocationId: 'entered' }],
+                unresolvedInvocations: [{ status: 'pending', turnId: turn.id, invocationId: 'entered' }],
             },
         });
         expect(await invoke(turn, snapshot, 'work', 'after-stop')).toMatchObject({ status: 'rejected', admitted: false });

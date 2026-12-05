@@ -20,15 +20,6 @@ async function exercise(factory, launchConfig, run) {
   let first = true;
   const interaction = createAppInteraction(core.store, {
     ...identity,
-    policy: {
-      project: ({ source }) => ({
-        views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
-        refs: Object.values(source.refs).map(({ ownerViewId: viewId, id: refId }) => ({ viewId, refId })),
-        closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
-      }),
-      authorize: () => true,
-      canReadReceipt: () => true,
-    },
     execution: { retain() {
       const execution = { resolve: source => ({ execute({ effectiveArgs }, original) {
         return source.kind === 'closeView' ? local.closeView(source.viewType, source.receiver, original)
@@ -89,7 +80,7 @@ async function exercise(factory, launchConfig, run) {
 
   try {
     await local.open(factory);
-    return await run({ adopt, observe, readReceipt: invocationId => interaction.readReceipt(invocationId) });
+    return await run({ adopt, observe, readReceipt: interaction.readReceipt });
   } finally {
     assert.deepEqual(turns.close(), []);
     core.lifecycle.stop();
@@ -126,6 +117,7 @@ async function openBoth(adopt) {
   const invalid = completed(await root.tool('open_file', 'invalid-utf8', { name: 'invalid.txt' }), false);
   assert.equal(invalid.error.code, 'FILE_UNAVAILABLE');
   for (const name of ['A.txt', 'B.txt']) completed(await root.tool('open_file', 'open-' + name, { name }));
+  assert.deepEqual(root.turn.release(), []);
   const opened = await adopt();
   assert.equal(opened.snapshot.tools.filter(tool => tool.name === 'edit').length, 1);
   return opened;
@@ -143,6 +135,7 @@ try {
     const before = await adopt();
     assert.equal(before.snapshot.views[0].id, 'note');
     completed(await before.tool('edit', 'edit-note', { text: 'Reviewed' }));
+    assert.deepEqual(before.turn.release(), []);
     const after = await adopt();
     assert.equal(before.snapshot.views[0].body, 'Draft');
     assert.equal(after.snapshot.views[0].body, 'Reviewed');
@@ -171,7 +164,7 @@ try {
     return true;
   });
 
-  const files = await exercise(Files, { folder: root }, async ({ adopt }) => {
+  const files = await exercise(Files, { folder: root }, async ({ adopt, readReceipt }) => {
     const opened = await openBoth(adopt);
     const a = named(opened.snapshot, 'A.txt'), b = named(opened.snapshot, 'B.txt');
     assert.notEqual(a.id, b.id);
@@ -194,13 +187,18 @@ try {
     assert.equal(stale.admitted, true);
     assert.equal(stale.issue.code, 'VIEW_INSTANCE_REVOKED');
 
-    completed(await opened.tool('edit', 'copy-a-to-b', { text: originalA }, b.id, ['text']));
-    completed(await opened.tool('edit', 'copy-a-to-b', { text: originalA }, b.id, ['text']));
+    const copied = await opened.tool('edit', 'copy-a-to-b', { text: originalA }, b.id, ['text']);
+    completed(copied);
+    const duplicate = await opened.tool('edit', 'copy-a-to-b', { text: originalA }, b.id, ['text']);
+    assert.equal(duplicate.admitted, false);
+    assert.equal(duplicate.issue.code, 'INVOCATION_ALREADY_ADMITTED');
+    assert.deepEqual(await readReceipt({ turnId: opened.turn.id, invocationId: 'copy-a-to-b' }), copied);
     assert.equal(await readFile(pathB, 'utf8'), 'Original A');
     assert.equal(await readFile(pathA, 'utf8'), 'Original A');
     const outdated = completed(await opened.tool('edit', 'old-version', { text: 'Rejected write' }, b.id), false);
     assert.equal(outdated.error.code, 'FILE_CHANGED');
 
+    assert.deepEqual(opened.turn.release(), []);
     const current = await adopt();
     const external = join(root, 'replacement');
     await writeFile(external, 'Original A');
@@ -223,6 +221,7 @@ try {
     const aliasPath = join(root, 'alias-of-a.txt');
     await link(pathA, aliasPath);
     completed(await current.tool('open_file', 'open-hard-link', { name: 'alias-of-a.txt' }));
+    assert.deepEqual(current.turn.release(), []);
     const withAlias = await adopt();
     const alias = named(withAlias.snapshot, 'alias-of-a.txt');
     const shared = completed(await withAlias.tool('edit', 'rejected-hard-link', { text: 'Rejected write' }, alias.id), false);
@@ -253,6 +252,7 @@ try {
     assert.equal(await readFile(pathB, 'utf8'), 'Original A');
     await rm(aliasPath);
     completed(await opened.tool('open_file', 'refresh-original', { name: 'B.txt' }));
+    assert.deepEqual(opened.turn.release(), []);
     const ready = await adopt();
     const marker = join(root, '.fail-file-view');
     await writeFile(marker, '');
@@ -261,10 +261,11 @@ try {
     assert.equal(result.data.saved, true);
     assert.equal(result.data.projection, 'SNAPSHOT_INVALID');
     assert.equal(await readFile(pathB, 'utf8'), 'Saved despite render error');
+    assert.deepEqual(ready.turn.release(), []);
     const failed = await observe();
     assert.equal(failed.status, 'rejected');
     assert.equal(failed.issue.code, 'SNAPSHOT_INVALID');
-    assert.deepEqual(await readReceipt('write-then-fail'), receipt);
+    assert.deepEqual(await readReceipt({ turnId: ready.turn.id, invocationId: 'write-then-fail' }), receipt);
 
     await rm(marker);
     const deadline = Date.now() + 2_000;

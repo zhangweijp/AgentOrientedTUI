@@ -1,10 +1,10 @@
 import { MessageChannel, Worker } from 'node:worker_threads';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, expect, it } from 'vitest';
 import type { AppLaunchConfig } from '@aotui/core';
 import { createAppId, createDesktopId } from '../../spi/core/id-factory.js';
-import type { AppExecutionBackend, AppExecutionRequest, ExecutionReply } from '../../spi/runtime/execution-backend.js';
+import type { AppExecutionBackend, AppExecutionRequest } from '../../spi/runtime/execution-backend.js';
 import { authorSdk, executionHostFixture } from './__tests__/execution-host-fixture.js';
 
 let fixture: Awaited<ReturnType<typeof executionHostFixture>>;
@@ -22,51 +22,29 @@ async function startHost(source: string, launchConfig?: AppLaunchConfig) {
     return { ...app, host };
 }
 
-async function raw(source: string, fields: Readonly<Record<string, unknown>>) {
-    const app = await fixture.app(source);
+it.each([
+    { appId: 'invalid app' }, { instanceId: '' }, { name: 1 }, { modulePath: null }, { projectionLimits: {} },
+])('rejects invalid Worker bootstrap data before importing the factory %j', async fields => {
+    const { modulePath, folder } = await fixture.app(`
+        import { writeFileSync } from 'node:fs';
+        writeFileSync(new URL('./entered', import.meta.url), '');
+    `);
     const { port1, port2 } = new MessageChannel();
     const worker = new Worker(fixture.workerFile, {
-        workerData: { appId: identity.appId, instanceId: identity.instanceId, port: port2 }, transferList: [port2],
+        workerData: { appId: identity.appId, instanceId: identity.instanceId, name: 'factory', modulePath,
+            port: port2, ...fields },
+        transferList: [port2],
     });
-    const exit = new Promise<number>((resolve, reject) => {
-        worker.once('exit', resolve);
-        worker.once('error', reject);
-    });
-    void exit.catch(() => {});
+    const failed = new Promise(resolve => worker.once('error', resolve));
+    const exited = new Promise(resolve => worker.once('exit', resolve));
     try {
-        const messages: ExecutionReply[] = [];
-        port1.on('message', value => messages.push(value));
-        function request(id: string, kind: string, body: Readonly<Record<string, unknown>> = {}) {
-            port1.postMessage({ kind, id, appId: identity.appId, instanceId: identity.instanceId, ...body });
-            return vi.waitFor(() => {
-                const reply = messages.find(item => item.id === id);
-                expect(reply).toBeDefined();
-                return reply!;
-            }, { timeout: 2_000, interval: 5 });
-        }
-        const initial = await request('initialize', 'initialize', {
-            desktopId: identity.desktopId, modulePath: app.modulePath, name: 'factory',
-            toolsEnabled: true, ...fields,
-        });
-        const closed = await request('close', 'close');
-        return { initial, closed, exited: await exit };
+        await expect(failed).resolves.toMatchObject({ message: expect.stringContaining('bound App execution port') });
+        expect(await exited).not.toBe(0);
+        await expect(readFile(join(folder, 'entered'))).rejects.toHaveProperty('code', 'ENOENT');
     } finally {
         port1.close();
         await worker.terminate();
     }
-}
-
-it.each([
-    [{ appId: 'other_app' }, 'APP_INSTANCE_MISMATCH'],
-    [{ instanceId: 'other-run' }, 'APP_INSTANCE_MISMATCH'],
-    [{ toolsEnabled: 'true' }, 'WORKER_REQUEST_INVALID'],
-    [{ config: [] }, 'WORKER_REQUEST_INVALID'],
-    [{ projectionLimits: {} }, 'WORKER_REQUEST_INVALID'],
-])('rejects malformed or retired initialization inputs before import %j', async (fields, code) => {
-    const { initial, closed, exited } = await raw('throw new Error("must not import this fixture");', fields);
-    expect(initial).toMatchObject({ status: 'failed', issue: { code } });
-    expect(closed).toMatchObject({ status: 'done', cleanup: { status: 'not-required' } });
-    expect(exited).toBe(0);
 });
 
 it.each([

@@ -1,125 +1,76 @@
-import { MessagePort, workerData } from 'node:worker_threads';
+import { MessagePort, parentPort, workerData } from 'node:worker_threads';
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { checkJsonLimits, isInstanceName, readAppFactory, sanitizeDiagnosticText, type Issue, type JsonObject } from '@aotui/core';
-import { externalAppProtocol } from '../transport/external-app-protocol.js';
-import { type TransportEvent } from '../transport/execution-transport.js';
-import { WORKER_MESSAGE_LIMITS, invocationObject, text } from '../transport/worker-message-capture.js';
-import { createAppId } from '../spi/core/id-factory.js';
-import { captureWorkerRequest, type MainToWorkerMessage, type WorkerToMainMessage } from '../spi/worker-protocol/messages.js';
+import type { WorkerReport } from '../spi/worker-protocol/messages.js';
+import { failedExecutionReply, invocationObject, text, WORKER_MESSAGE_LIMITS } from '../transport/worker-message-capture.js';
 
 const boot: unknown = workerData;
-if (!boot || typeof boot !== 'object' || !('port' in boot) || !(boot.port instanceof MessagePort) ||
-    !('appId' in boot) || !isInstanceName(boot.appId) || !('instanceId' in boot) || !text(boot.instanceId))
-    throw new TypeError('The Worker requires a bound App execution port');
+if (!parentPort || !boot || typeof boot !== 'object' || !('port' in boot) || !(boot.port instanceof MessagePort) ||
+    !('modulePath' in boot) || !text(boot.modulePath) || !('name' in boot) || !text(boot.name) ||
+    !('appId' in boot) || !isInstanceName(boot.appId) || !('instanceId' in boot) || !text(boot.instanceId) ||
+    Object.keys(boot).length !== 5)
+    throw new TypeError('The Worker requires a bound App execution port and factory.');
 
-const port = boot.port;
-const identity = { appId: createAppId(boot.appId), instanceId: boot.instanceId };
-const stopped: Issue = { code: 'APP_STOPPED', message: 'The App is stopping' };
-let bridge: ReturnType<typeof externalAppProtocol> | undefined;
-let loadAttempted = false;
-let stopping = false;
-let closeId: string | undefined;
+const { port, modulePath, name, appId, instanceId } = boot;
+const control = parentPort;
+const deliveryIssue = { code: 'TRANSPORT_MESSAGE_TOO_LARGE', message: 'The reply could not be delivered on the bounded Worker channel.' };
+function report(value: WorkerReport) { control.postMessage(value); }
 
-function post(message: WorkerToMainMessage) {
-    checkJsonLimits(message, WORKER_MESSAGE_LIMITS);
-    port.postMessage(message);
-}
-function fail(id: string, issue: Issue) {
-    post({ kind: 'reply', ...identity, id, status: 'failed', issue });
-}
-function refuse(id: string, issue: Issue) {
-    post({ kind: 'reply', ...identity, id, status: 'tool', terminal: { status: 'rejected', issue } });
-}
-function diagnostic(error: unknown, fallback: Issue): Issue {
+function diagnostic(error: unknown): Issue {
+    const fallback = { code: 'E_INIT_FAILED', message: 'The Worker could not load and connect the App' };
     try {
         if (error && typeof error === 'object') {
-            const data = (key: string): unknown => Object.getOwnPropertyDescriptor(error, key)?.value;
-            const code = data('code'), message = data('message'), path = data('path');
+            const own = (key: string): unknown => Object.getOwnPropertyDescriptor(error, key)?.value;
+            const code = own('code'), message = own('message'), path = own('path');
             return { code: text(code) && code.length <= 128 ? sanitizeDiagnosticText(code) : fallback.code,
                 message: text(message) ? sanitizeDiagnosticText(message, 4096) : fallback.message,
                 ...(text(path) && path.length <= 2048 ? { path: sanitizeDiagnosticText(path) } : {}) };
         }
-    } catch { /* The original failure still needs an issue. */ }
+    } catch { /* A diagnostic must not prevent reporting the startup fault. */ }
     return fallback;
 }
 
-function forward(event: TransportEvent) {
-    if (event.kind === 'waitFailed') {
-        if (!('error' in event)) return post(event);
-        return fail(event.id, diagnostic(event.error,
-            { code: 'APP_PROTOCOL_INVALID', message: 'The App reply does not match its request.' }));
+function send(packet: JsonObject) {
+    try {
+        checkJsonLimits(packet, WORKER_MESSAGE_LIMITS);
+        port.postMessage(packet);
+    } catch {
+        const failed = failedExecutionReply(packet, 'type');
+        if (failed?.appId === appId && failed.instanceId === instanceId)
+            report({ kind: 'replyDeliveryFailed', id: failed.id, issue: deliveryIssue });
+        else if (invocationObject(packet) && Object.getOwnPropertyDescriptor(packet, 'type')?.value === 'hello')
+            report({ kind: 'startupFailed', issue: deliveryIssue });
     }
-    if (event.kind !== 'reply' && event.kind !== 'update') return;
-    try { post(event); }
-    catch (error) {
-        if (event.kind !== 'reply' || event.status !== 'done' || !event.frame) throw error;
-        fail(event.id, { code: 'TRANSPORT_MESSAGE_TOO_LARGE', message: 'The Frame exceeds the Worker message budget.' });
-        return;
-    }
-    if (event.kind === 'reply' && event.id === closeId && (event.status === 'failed' ||
-        event.status === 'done' && event.cleanup && !event.frame && !event.viewTypes)) queueMicrotask(() => port.close());
 }
 
-async function connect(message: Extract<MainToWorkerMessage, { kind: 'initialize' }>) {
-    const { id, modulePath, name, config, desktopId, toolsEnabled } = message;
-    if (stopping) return fail(id, stopped);
-    if (loadAttempted) return fail(id, { code: 'APP_INSTANCE_REUSE_UNSUPPORTED', message: 'A Worker loads one App instance' });
-    loadAttempted = true;
+async function load() {
+    let receive: (packet: JsonObject) => void;
     try {
         const module = await import(isAbsolute(modulePath) ? pathToFileURL(modulePath).href : modulePath);
-        if (stopping) return fail(id, stopped);
         const factory = readAppFactory(module.default);
         if (typeof factory === 'string')
-            return fail(id, { code: 'APP_INVALID_EXPORT', message: 'Export an App with app_name and connect(send).' });
+            throw { code: 'APP_INVALID_EXPORT', message: 'Export an App with app_name and connect(send).' };
         if (factory.app_name !== name)
-            return fail(id, { code: 'APP_IDENTITY_MISMATCH', message: 'The registered name differs from the App name', path: 'factory.app_name' });
-        let receiveApp: ((packet: JsonObject) => void) | undefined;
-        const connection = externalAppProtocol({ ...identity, desktopId, name, toolsEnabled, ...(config && { config }) },
-            packet => receiveApp!(packet), forward);
-        receiveApp = factory.connect(connection.receive);
-        if (typeof receiveApp !== 'function')
-            return fail(id, { code: 'APP_INVALID_EXPORT', message: 'connect(send) must synchronously return a receiving function.' });
-        bridge = connection;
-        bridge.send({ kind: 'initialize', id });
+            throw { code: 'APP_IDENTITY_MISMATCH', message: 'The registered name differs from the App name', path: 'factory.app_name' };
+        receive = factory.connect(send);
+        if (typeof receive !== 'function')
+            throw { code: 'APP_INVALID_EXPORT', message: 'connect(send) must synchronously return a receiving function.' };
     } catch (error) {
-        fail(id, diagnostic(error, { code: 'E_INIT_FAILED', message: 'The Worker could not load and connect the App' }));
+        report({ kind: 'startupFailed', issue: diagnostic(error) });
+        // The parent receives the startup fact before it closes the App channel.
+        port.on('message', () => undefined);
+        return;
     }
-}
-
-async function receive(input: unknown) {
-    if (!invocationObject(input) || !text(input.id) || !text(input.kind)) return;
-    const { id, kind } = input;
-    if (input.appId !== identity.appId || input.instanceId !== identity.instanceId) {
-        const issue = { code: 'APP_INSTANCE_MISMATCH', message: 'The request belongs to another App execution' };
-        return kind === 'invoke' ? refuse(id, issue) : fail(id, issue);
-    }
-    const message = captureWorkerRequest(input);
-    if (!message) {
-        const issue = { code: kind === 'invoke' ? 'E_INVALID_ARGS' : 'WORKER_REQUEST_INVALID', message: 'Expected a bounded Worker request' };
-        return kind === 'invoke' ? refuse(id, issue) : fail(id, issue);
-    }
-    if (message.kind === 'initialize') return connect(message);
-    if (message.kind === 'stop' || message.kind === 'close') {
-        stopping = true;
-        if (message.kind === 'close') closeId = id;
-        if (!bridge || bridge.sealStartup() === 'not-dispatched') {
-            if (message.kind === 'stop') return post({ kind: 'reply', ...identity, id, status: 'done' });
-            post({ kind: 'reply', ...identity, id, status: 'done', cleanup: { status: 'not-required' } });
-            queueMicrotask(() => port.close());
-            return;
+    port.on('message', (packet: unknown) => {
+        if (!invocationObject(packet)) return;
+        try { receive(packet); }
+        catch {
+            const issue = { code: 'APP_REQUEST_DELIVERY_FAILED', message: 'The App receiving function failed.' };
+            if (text(packet.id) && packet.id.length <= 256)
+                report({ kind: 'requestDeliveryFailed', id: packet.id, issue });
+            else if (packet.type === 'hello') report({ kind: 'startupFailed', issue });
         }
-    }
-    if (!bridge?.cleanupRequired) {
-        return message.kind === 'invoke'
-            ? refuse(id, { code: 'TOOL_EXECUTION_UNAVAILABLE', message: 'The App has not initialized' })
-            : fail(id, stopping ? stopped : { code: 'SNAPSHOT_UNAVAILABLE', message: 'The App has not initialized' });
-    }
-    // Private IPC includes routing identities. Only invoke carries them on the App protocol.
-    const { appId: _app, instanceId: _instance, ...request } = message;
-    bridge.send(request);
+    });
 }
-
-port.on('message', (packet: unknown) => {
-    void receive(packet).catch(() => port.close());
-});
+void load();

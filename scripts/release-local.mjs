@@ -27,6 +27,7 @@ for (const directory of [logs, artifacts]) fs.mkdirSync(directory);
 const packages = ['core', 'sdk', 'runtime', 'agent-driver-v2', 'agent-driver-adapter'];
 const lifecycleSpec = 'tests/agent-driver-adapter/runtime-lifecycle.integration.test.ts';
 const lifecycleSupport = 'tests/fixtures/batch-two-support.mjs';
+const lifecycleCommand = ['runtime/src/e2e-test/fixtures/neutral-raw.py', 'runtime/examples/app-protocol-v8-vectors.json'];
 const patchPath = 'patches/provider-utils-4.0.65.patch';
 const env = { ...process.env, CI: '1' };
 for (const key of Object.keys(env)) {
@@ -195,7 +196,7 @@ function build(name) {
                 assert.deepEqual(metadata.exports['./stdio'], { types: './dist/stdio-api.d.ts', import: './dist/stdio-api.js' });
                 const files = read(path.join(out, payload.file));
                 for (const file of ['dist/stdio.js', 'dist/stdio-api.js', 'dist/stdio-api.d.ts', 'dist/examples/files/app.mjs', 'examples/files/aoapp.json',
-                    'examples/python-host.py', 'examples/stdio-v9-vectors.json', 'examples/app-protocol-v8-vectors.json'])
+                    'examples/python-host.py', 'examples/stdio-v10-vectors.json', 'examples/app-protocol-v8-vectors.json'])
                     assert.ok(Object.hasOwn(files, file), 'Missing Runtime package file ' + file);
                 assert.ok(!Object.keys(files).some(file => /^dist\/cli(?:\/|[.-])/.test(file)));
             }
@@ -434,7 +435,7 @@ function consumers(profile) {
         stage(`${label}-w10`, () => run(`${label}-w10`, folder, process.execPath, [path.join(inputs, 'runtime/tests/verify-installed-contracts.mjs'), folder,
             path.join(report, 'w10.json'), 'ref-only'], data), blocked);
         stage(`${label}-lifecycle`, () => {
-            for (const file of [lifecycleSpec, lifecycleSupport]) {
+            for (const file of [lifecycleSpec, lifecycleSupport, ...lifecycleCommand]) {
                 fs.mkdirSync(path.dirname(path.join(folder, file)), { recursive: true });
                 copy(path.join(inputs, file), path.join(folder, file));
             }

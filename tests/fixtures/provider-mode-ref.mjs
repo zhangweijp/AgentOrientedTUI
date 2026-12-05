@@ -6,7 +6,7 @@ import { createProviderToolSchemaPolicy, jsonSchema } from '@aotui/agent-driver-
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import { createRuntime } from '@aotui/runtime';
 import { projectNativeToolSchema } from '@aotui/runtime/adapters';
-import { installFixture, journal, modelCall } from './batch-two-support.mjs';
+import { installFixture, journal, modelCall, observationSelection, trackProviderInvocations } from './batch-two-support.mjs';
 import { localModel, providerConfig, providerIds, sourceContext, wireTools } from './provider-mode-local.mjs';
 
 const draftName = 'reference_draft';
@@ -63,27 +63,40 @@ async function setup(folder, { explicit = false, includeConst = true } = {}) {
         revision: 'experiment', people: [], emails, numbers: [2, 7], score: 7,
     }));
     const runtime = createRuntime(), desktop = await runtime.createDesktop();
-    const granted = view => ({ viewId: view.ownerViewId, refId: view.id });
-    const authorizations = [];
-    const targetPolicy = { project: ({ source }) => ({
-        refs: Object.values(source.refs).map(granted),
-        views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds.filter(id => includeConst || source.tools[id].name !== fields.exact) })),
-        closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
-    }), authorize(invocation) { authorizations.push(invocation); return true; }, canReadReceipt: () => true };
-    const { running: draft } = await installFixture(desktop, draftName, draftName, options('provider-mode-values'), folder, targetPolicy);
+    const identify = trackProviderInvocations(desktop);
+    const { running: draft } = await installFixture(desktop, draftName, draftName, options('provider-mode-values'), folder);
     const without = await sampleMetadata(desktop, { draft });
-    const view = without[0].views.find(view => view.type === 'draft');
-    const receiver = { appId: draft.appId, instanceId: draft.instanceId, viewId: view.id, viewInstanceId: view.viewInstanceId };
-    const contactPolicy = { project: ({ source }) => ({
-        refs: Object.values(source.refs).map(view => ({ ...granted(view),
-            ...(explicit ? { consumers: [receiver] } : {}) })),
-        views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
-        closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
-    }), authorize: () => true, canReadReceipt: () => true };
-    const { running: contacts } = await installFixture(desktop, 'contacts', 'contacts', options('batch-three-contacts'), folder, contactPolicy);
+    const { running: contacts } = await installFixture(desktop, 'contacts', 'contacts', options('batch-three-contacts'), folder);
     const withContacts = await sampleMetadata(desktop, { draft, contacts });
+    if (!includeConst) {
+        for (const samples of [without, withContacts]) samples[0] = {
+            ...samples[0], tools: samples[0].tools.filter(tool => tool.name !== fields.exact),
+        };
+    }
+    let consumerGrant;
+    if (explicit) {
+        const turn = desktop.beginTurn();
+        try {
+            const batch = await turn.observe([draft, contacts]);
+            assert.equal(batch.status, 'observed');
+            assert.ok(batch.apps.every(result => result.status === 'observed'));
+            const [target, source] = batch.apps.map(result => result.observation);
+            const tool = target.tools.find(tool => tool.name === fields.count);
+            const view = target.views.find(view => view.toolIds.includes(tool.id));
+            const consumer = { appId: draft.appId, instanceId: draft.instanceId, viewId: view.id, viewInstanceId: view.viewInstanceId };
+            const from = observationSelection(source);
+            const refs = from.refs.map(ref => ({ ...ref, consumers: [consumer] }));
+            assert.equal(turn.adopt({ apps: [observationSelection(target), { ...from, refs }] }).status, 'adopted');
+            const receipt = await turn.invoke({ kind: 'tool', appId: draft.appId, toolId: tool.id, viewId: view.id,
+                invocationId: 'explicit-opening', args: { count: score }, refSlots: ['count'] });
+            assert.equal(receipt.status, 'completed');
+            assert.equal(receipt.result.success, true);
+            assert.deepEqual(JSON.parse(await readFile(join(folder, 'ref-draft.json'), 'utf8')), { field: 'count', value: 7 });
+            consumerGrant = { refs, receipt };
+        } finally { assert.deepEqual(turn.release(), []); }
+    }
     const source = new SemanticAOTUIDrivenSource(desktop);
-    return { without, withContacts, source, authorizations, readReceipt: id => draft.readReceipt(id), async close() {
+    return { without, withContacts, source, identify, consumerGrant, readReceipt: draft.readReceipt, async close() {
         await source.dispose();
         const shutdown = await runtime.beginClose().completion;
         assert.equal(shutdown.resourcesReleased, true);
@@ -105,7 +118,7 @@ export async function isolatedReplay(folder) {
                 const preamble = { role: 'user', region: 'static', timestamp: 0,
                     content: [{ type: 'text', text: 'Experiment transcript prefix. Keep this text fixed.\n'.repeat(400),
                         ...(id === 'anthropic' ? { providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } } } : {}) }] };
-                const { messages, tools } = base;
+                const { messages, tools: { [name('exact')]: _exact, ...tools } } = base;
                 let selected = before;
                 const run = await localModel(id, [sourceContext('fixed replay', async () =>
                     replaceFields({ messages: [preamble, ...messages], tools, preserveTools: true }, selected, 'count'))], { saveHistory: false });
@@ -129,7 +142,7 @@ export async function isolatedReplay(folder) {
 }
 
 export async function refStrategy(folder, strategy, explicit = false) {
-    const { without, withContacts, source, authorizations, readReceipt, close } = await setup(folder, { explicit });
+    const { without, withContacts, source, identify, consumerGrant, readReceipt, close } = await setup(folder, { explicit });
     const empty = schemasFor(without);
     const selected = schemasFor(withContacts);
     let projection = selected;
@@ -139,28 +152,26 @@ export async function refStrategy(folder, strategy, explicit = false) {
     })], { strict: false });
     const schema = field => selected[field].properties.args.properties[field];
     const grants = withContacts[1].refs;
-    assert.ok(grants.every(ref => explicit ? ref.consumers?.length === 1 : ref.consumers === undefined));
+    assert.ok(grants.every(ref => !Object.hasOwn(ref, 'consumers')));
     const disk = async () => JSON.parse(await readFile(join(folder, 'ref-draft.json'), 'utf8'));
     const writes = () => journal(folder, 'ref-writes');
     const expectWrite = async (id, field, input, expected = input, refSlots = []) => {
         const count = (await writes()).length;
-        const beforeAuthorization = authorizations.length;
-        await run.step(id, [modelCall(id, name(field), { args: { [field]: input }, refSlots })]);
+        let lookup;
+        await run.step(id, [modelCall(id, name(field), { args: { [field]: input }, refSlots })], () => {
+            lookup = identify(id);
+        });
         const result = run.results.get(id);
         assert.equal(result?.outcomeStatus, 'succeeded', id + ': ' + JSON.stringify(result));
         assert.equal(result.toolCallId, id);
         const value = await disk();
         assert.deepEqual(value, { field, value: expected });
         assert.equal((await writes()).length, count + 1);
-        assert.equal(authorizations.length, beforeAuthorization + 1);
-        const { invocationId, source: binding, rawArgs, effectiveArgs } = authorizations[beforeAuthorization];
-        assert.equal(binding.tool.name, fields[field]);
-        assert.deepEqual({ ...rawArgs }, { [field]: input });
-        assert.deepEqual({ ...effectiveArgs }, { [field]: expected });
+        const { turnId, invocationId } = lookup;
         assert.notEqual(invocationId, id);
         assert.ok(!JSON.stringify(result).includes(invocationId));
-        assert.equal((await readReceipt(id)).status, 'unavailable');
-        const original = await readReceipt(invocationId);
+        assert.equal((await readReceipt({ turnId, invocationId: id })).status, 'unavailable');
+        const original = await readReceipt(lookup);
         assert.equal(original.status, 'completed', JSON.stringify(original));
         assert.equal(original.admitted, true);
         assert.equal(original.invocationId, invocationId);
@@ -247,7 +258,7 @@ export async function refStrategy(folder, strategy, explicit = false) {
         assert.ok(Object.values(preflight.anthropic).every(issue => issue === null));
         const actualWrites = await writes();
         assert.ok(actualWrites.every(record => record.threadId > 0));
-        return { facts, preflight, selected, empty, grants, exactDisk: await disk(), writes: actualWrites,
+        return { facts, preflight, selected, empty, grants, consumerGrant, exactDisk: await disk(), writes: actualWrites,
             requests: run.requests, results: Object.fromEntries(run.results) };
     } finally { await run.close(); await close(); }
 }

@@ -91,7 +91,7 @@ npm pack
 
 固定 ID 和前缀默认取类型名。相邻成功提交里同一类型的同一个 `key` 延续原打开身份，重排页面也如此。成功省略页面后，再提交相同 `key` 会打开新实例。单页切换 `key` 时保留固定公开 ID，同时更换打开身份。常驻单页可省略 `key`。为可重命名且需要保留同一打开页的文件使用稳定的打开槽位作为 `key`。框架按原字符串精确匹配非空 `key`。需要 Agent 区分多个页面中的业务对象时，请在正文显示有意义的文件名或计划名，`name` 用作页面元数据。
 
-需要实例依据时使用 `defineViewType<FileContext>()({...})`，在每个 Frame 中传入 JSON 对象 `context`，例如文件名、版本和可写标志。`frame()` 返回前同步复制并深冻结 Context。具名 interface 和可选字段可以直接使用。类型检查会提示 Date、函数、bigint、Map、Set 等常见非 JSON 类型，运行时检查实际值。工具和关闭的 `enabled({ context })` 以及 `execute` 使用原提交依据。无 Context 的声明使用零参数 `enabled()` 和关闭回调，Tool 回调接收 `{ input }`。业务服务留在 App 实例闭包里，执行时复核当前对象、权限和版本。
+需要实例依据时使用 `defineViewType<FileContext>()({...})`，在每个 Frame 中传入 JSON 对象 `context`，例如文件名、版本和可写标志。`frame()` 返回前同步复制并深冻结 Context。具名 interface 和可选字段可以直接使用。类型检查会提示 Date、函数、bigint、Map、Set 等常见非 JSON 类型，运行时检查实际值。工具和关闭的 `enabled({ context })` 以及 `execute` 使用原提交依据。无 Context 的声明使用零参数 `enabled()` 和关闭回调，Tool 回调接收 `{ input }`。SDK 以普通函数调用初始化、构帧、启用、执行、关闭和诊断回调。回调可通过闭包或参数取得依赖。执行时复核当前对象、权限和版本。
 
 两种普通 ViewType 声明写法（有 Context 时注意中间的 `()`）：
 
@@ -145,7 +145,7 @@ Context 是 App 自有的 JSON 执行依据，不是 Tool Input Schema 或默认
 
 ## 声明业务参数和 Ref 值
 
-默认使用普通 JSON Schema，可用 `as const` 保留字面类型。完整公开规则、线协议要求及跨语言向量由 `@aotui/core` 的 Schema 小节维护（`core/README.md`、`@aotui/core/schema-contract-vectors.json`、`@aotui/core/ref-conformance-vectors.json`），TypeBox 仅为 Core 私有校验实现，作者无需安装。第三方库可使用 Standard JSON Schema v1 导出 draft-2020-12。缺少公开输入类型信息时，SDK 的输入类型是 `JsonValue`。工具输入根是带 `properties` 的对象，省略 `inputSchema` 时接受空对象。根字段 `additionalProperties` 缺省为 `false`（SDK 导出并规范化为显式布尔值），显式 `true` 允许附加属性。嵌套声明与 Ref 根保持自身规则。普通字段可用 `{}` 接受有界 JSON。`ArgsOf<typeof Type.tools.operation>` 可获取实际回调的只读输入类型。
+默认使用普通 JSON Schema，可用 `as const` 保留字面类型。完整公开规则、线协议要求及跨语言向量由 `@aotui/core` 的 Schema 小节维护（`core/README.md`、`@aotui/core/schema-contract-vectors.json`、`@aotui/core/ref-conformance-vectors.json`），TypeBox 仅为 Core 私有校验实现，作者无需安装。第三方库可使用 Standard JSON Schema v1 导出 draft-2020-12。缺少公开输入类型信息时，SDK 的输入类型是 `JsonValue`。工具输入根是带 `properties` 的对象，省略 `inputSchema` 时接受空对象。根字段 `additionalProperties` 缺省为 `false`（SDK 导出并规范化为显式布尔值），显式 `true` 允许附加属性。嵌套对象和 Ref 值声明在省略 `additionalProperties` 时接受额外 JSON 字段。普通字段可用 `{}` 接受有界 JSON。`ArgsOf<typeof Type.tools.operation>` 可获取实际回调的只读输入类型。
 
 框架支持对象、数组、固定元组、`enum`、`const`、`anyOf` 和常见范围约束。Standard Schema 可放在 Tool 输入根或 Ref 值的位置，作为普通子属性时先导出 JSON Schema。Schema 声明中使用 `pattern` 关键字会报错。App 可以使用同名普通业务字段，并自行校验格式。
 

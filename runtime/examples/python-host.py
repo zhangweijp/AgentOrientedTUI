@@ -22,7 +22,7 @@ class ProtocolError(RuntimeError):
 
 
 class RuntimeClient:
-    def __init__(self, executable, *, protocol="aotui-stdio", major_version=9, required=(), optional=(), default_timeout=None):
+    def __init__(self, executable, *, protocol="aotui-stdio", major_version=10, required=(), optional=(), default_timeout=None):
         required = tuple(required)
         self.process = subprocess.Popen([executable], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         text=True, encoding="utf-8")
@@ -309,7 +309,7 @@ def native_result(response):
     return response["result"] if "result" in response else response
 
 
-def apply_window_tool(client, app, prepared, tool_name, *, app_id, invocation_id, view_id=None, note="", fits=fits_example_request):
+def apply_window_tool(client, prepared, tool_name, *, app_id, invocation_id, view_id=None, note=""):
     turn, snapshot, _, _ = prepared
     args = {"app_id": app_id, **({"view_id": view_id} if view_id is not None else {})}
     if tool_name == "system-close_view":
@@ -338,31 +338,14 @@ def apply_window_tool(client, app, prepared, tool_name, *, app_id, invocation_id
     if proposed["kind"] != "windowTransition":
         return native_result(proposed)
     expand = proposed["action"].startswith("expand")
-    if expand:
-        expanded = dict(folded)
-        del expanded[key]
-        with turn_scope(client) as trial:
-            fresh = observe_app(client, trial, app)
-            if fresh["instanceId"] != instance or (key is not None and not any(view_key(view) == key for view in fresh["views"])):
-                return {"status": "rejected", "issue": {"code": "VIEW_INSTANCE_REVOKED"}}
-            candidate = present_app(client, trial, fresh, expanded)
-            required = {view["viewInstanceId"] for view in fresh["views"]
-                        if view_key(view) not in expanded and (key is None or key == view_key(view))}
-            bodies = {view["viewInstanceId"] for view in candidate.get("views", []) if view["kind"] == "body"}
-            if candidate["status"] != "ready" or not required <= bodies or not fits(candidate):
-                return {"status": "rejected", "issue": {"code": "WINDOW_EXPANSION_UNAVAILABLE"}}
-
     with client.layout_lock:
-        if revision != client.layout_revision:
+        if revision != client.layout_revision or client.current_turn != turn:
             return {"status": "rejected", "issue": {"code": "VIEW_STATE_CHANGED"}}
         installed = client.window_notes.setdefault(instance, {})
-        checked = propose(installed)
-        if checked["kind"] != "windowTransition":
-            return native_result(checked)
         if expand:
             del installed[key]
         else:
-            installed[key] = checked["note"]
+            installed[key] = proposed["note"]
         client.layout_revision += 1
     return {"status": "succeeded"}
 
@@ -382,7 +365,7 @@ def main():
     parser.add_argument("--bridge", default="./node_modules/.bin/aotui-stdio")
     parser.add_argument("--app", type=Path, default=Path(__file__).resolve().parent / "files")
     args = parser.parse_args()
-    with TemporaryDirectory(prefix="aotui-python-") as temp, RuntimeClient(args.bridge) as client:
+    with TemporaryDirectory(prefix="aotui-python-") as temp, RuntimeClient(args.bridge, required=["standard-presentation"]) as client:
         folder = Path(temp)
         for name, value in (("a.txt", "Alpha"), ("b.txt", "Bravo")):
             (folder / name).write_text(value, encoding="utf-8")
@@ -395,6 +378,7 @@ def main():
             assert all(tool["name"] != edit for tool in first[3])
             completed(invoke(client, first, open_file, "open-a", args={"name": "a.txt"}))
             completed(invoke(client, first, open_file, "open-b", args={"name": "b.txt"}))
+            assert client.call("releaseTurn", turnId=first[0]) == {"cleanupIssues": []}
             prepared = prepare_turn(client, app)
             assert sum(tool["name"] == edit for tool in prepared[3]) == 1
             target = next(view for view in prepared[1]["views"] if view["name"] == "b.txt")
@@ -406,8 +390,10 @@ def main():
             assert batch["status"] == "ready" and [item["value"] for item in batch["refs"]] == ["Bravo"]
             receipt_id = invocation_id(client.desktop_id, prepared[0], "edit-b")
             receipt = completed(invoke(client, prepared, edit, "edit-b", view_id=target["id"], args={"expected": address, "text": "Bravo updated"}, refSlots=["expected"]))
+            assert client.call("releaseTurn", turnId=prepared[0]) == {"cleanupIssues": []}
             shown = prepare_turn(client, app)
-            assert client.call("readReceipt", app=app["app"], invocationId=receipt_id) == receipt
+            assert receipt["turnId"] == prepared[0]
+            assert client.call("readReceipt", app=app["app"], turnId=prepared[0], invocationId=receipt_id) == receipt
             disk = {name: (folder / name).read_text(encoding="utf-8") for name in ("a.txt", "b.txt")}
             assert disk == {"a.txt": "Alpha", "b.txt": "Bravo updated"}
             assert sum("Bravo updated" in message["content"] for message in shown[2]) == 1

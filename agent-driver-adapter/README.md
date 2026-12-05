@@ -46,9 +46,9 @@ Use `refSlots: []` for literal arguments. The Console takes
 collects the paths automatically. Unmarked strings and imported data retain
 their contents. Core validates the expanded result against the App's declaration.
 
-When App access is enabled, the Source advertises `system-open_app` and `system-close_app` with required string `installation_id` and `app_id`, respectively. Choose the applicable ID from the current Context's Desktop list. Open accepts only an installation with no retained owner. Close uses the exact appId and instanceId captured by the Context, even while that owner is closing; it does not open a replacement. A settled close attempt with resourcesReleased=false is not a released installation. An ineligible target is rejected. `setAppsEnabled(false)` removes these App controls. Desktop previews show installation state for inspection. Context tools and their targets are scoped to the conversation.
+When App access is enabled, the Source advertises `system-open_app` and `system-close_app` with required string `installation_id` and `app_id`, respectively. Choose the applicable ID from the current Context's Desktop list. Choose an installation published as available to open. If that registration is already starting or running when the call arrives, open shares the original instance. A repeated call ID returns that instance while it is still running. Close uses the exact appId and instanceId captured by the Context, even while that owner is closing; it does not open a replacement. A settled close attempt with resourcesReleased=false is not a released installation. An ineligible target is rejected. `setAppsEnabled(false)` removes these App controls. Desktop previews show installation state for inspection. Context tools and their targets are scoped to the conversation.
 
-The Desktop directory also advertises App and View collapse and expansion, and independent close for Views with an App handler. View controls use `app_id` with `view_id`. Collapse can preserve an optional note. With the Driver's model budget enabled, the Source tests complete pages, selected hints, and management-only requests against the Provider's encoded input. An expansion must fit the selected View body, or the selected App's previously expanded child bodies and collapsed child notes. Other pages can keep their budget hints. Layout applies to the next adopted Turn. A page needs selected body content for its business tools and Refs. Management controls remain available where supported and close is selected independently. The original tool message can carry a budget report available through `system-read_window_budget` in the same conversation. The Source reuses the ID of an equivalent report while its original lifetime and authorization are valid, so the Driver can deduplicate unchanged requests.
+The Desktop directory also advertises App and View collapse and expansion, and independent close for Views with an App handler. View controls use `app_id` with `view_id`. Collapse can preserve an optional note. With the Driver's model budget enabled, the Source tests complete pages, selected hints, and management-only requests against the Provider's encoded input. Expansion updates the layout for the next Turn. The rest of the current Tool batch keeps the original selection. The next request includes bodies, hints or management controls according to its budget. A page needs selected body content for its business tools and Refs. Management controls remain available where supported and close is selected independently. The original tool message can carry a budget report available through `system-read_window_budget` in the same conversation. The Source reuses the ID of an equivalent report while its original lifetime and authorization are valid, so the Driver can deduplicate unchanged requests.
 
 App Tools always use `appId-viewType-toolName`. Names and standard schemas derive from the declared Tool and its multiplicity, not current mounts or Ref values. Use only names from the final request.
 
@@ -69,7 +69,7 @@ the Source directly can obtain the policy with `createProviderToolSchemaPolicy(c
 For a pending Runtime call, the Source reports `INVOCATION_PENDING` with the
 `accepted` outcome so the Agent can check the original operation before retrying.
 The trusted Host can supply `onReceiptPending(locator, result, subcallId?)` to
-retain the original Desktop, App, instance and invocation IDs in the owning
+retain the original Desktop, App, instance, Turn and invocation IDs in the owning
 session. The Driver supplies those execution result objects to
 `onToolResult(message, results)`. At save time, the topic Host associates each
 pending locator with the saved message ID and its tool call ID. A caller can
@@ -127,7 +127,9 @@ Add this Source to the Driver as usual. A custom Host can use the captured
 at its existing send and dispatch boundaries. Observe on every turn. Release
 the captured context on exit, including on failure. A supplied execution
 `AbortSignal` ends the current program and prevents undispatched child
-actions. The result records each child's original invocation. When
+actions. Each parent call ID can enter Console execution once per Turn, with
+capacity for 16 admitted programs. Use the original App child receipts to check
+the effects of a program. The result records each child's original invocation. When
 `onReceiptPending` receives a third argument, associate that child ID with the
 saved parent tool message and query the original Runtime receipt.
 
@@ -164,7 +166,7 @@ in `LICENSE.deepseek-harness`. The child bundles Acorn with its own MIT license.
 
 Import the Source from `@aotui/agent-driver-adapter`. The Source and Runtime stdio share the default instruction, View XML, Desktop directory, native tools and routes through `@aotui/runtime/adapters`. Instruction selection uses explicit text, an explicit instruction path, `AOTUI_SYSTEM_INSTRUCTION_PATH`, then the built-in default.
 
-Set the Desktop's default interaction policy at creation or supply an App's policy when opening it. The Source budgets layouts against observations and adopts the actual selection once. It releases all unused turns and reports cleanup issues through the optional `onCleanupIssues` callback. Native and Console calls use the same adopted Turn. Collapse notes are keyed by App instance and View opening.
+Use the App installation's `toolsEnabled` setting for read-only access. The Source budgets layouts against observations and adopts the actual selection once. It releases all unused turns and reports cleanup issues through the optional `onCleanupIssues` callback. Native and Console calls use the same adopted Turn. Collapse notes are keyed by App instance and View opening.
 
 The Source maintains the stable Static prefix for its conversation. It deduplicates complete messages in the active prefix and can retain text after a normal App close. When the Host compacts history, call `resetStaticPresentation()` to rebuild the prefix from the currently available Static pages. Disabling an installation removes its Static history from subsequent input together with its operation grants.
 

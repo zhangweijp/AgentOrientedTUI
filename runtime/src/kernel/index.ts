@@ -27,13 +27,13 @@ export class Kernel implements IKernel {
 
     async createDesktop(options?: CreateDesktopOptions): Promise<IDesktop> {
         this.assertActive();
-        const input = captureOptions(options, { id: 'string', policyForApp: 'function' });
+        const input = captureOptions(options, { id: 'string' });
         const id = input?.id ?? createDesktopId();
         this.assertActive();
         if (this.desktops.has(id)) throw closeError('DESKTOP_ALREADY_EXISTS');
 
         const desktop = new Desktop(id, {
-            runtimeConfig: this.config, workerCapacity: this.workerCapacity, policyForApp: input?.policyForApp,
+            runtimeConfig: this.config, workerCapacity: this.workerCapacity,
             onResourcesReleased: released => {
                 if (this.desktops.get(id) === released) this.desktops.delete(id);
             },

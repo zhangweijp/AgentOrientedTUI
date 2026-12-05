@@ -23,6 +23,7 @@ it('selects same-name lists and elements by View through SDK, Worker and Source,
         const b = first.views.find(view => view.name === 'plan_b')!.id;
         source = new SemanticAOTUIDrivenSource(desktop);
         const observe = async () => {
+            await contexts.at(-1)?.release?.();
             const context = await source!.getContext(); contexts.push(context); await context.adopt!(); return context;
         };
         const call = (context: typeof contexts[number], type: string, name: string, input: Record<string, unknown>, refSlots: string[] = []) =>

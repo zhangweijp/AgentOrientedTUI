@@ -78,8 +78,10 @@ try {
     invocationId: 'work-' + index, viewId: id, args: { selected }, refSlots: ['selected'] });
    assert.equal(result.status, 'completed', JSON.stringify(result));
    assert.equal(result.result.success, true);
+   const turnId = turn.id;
+   assert.deepEqual(turn.release(), []);
    const updated = await observe();
-   const original = await app.readReceipt('work-' + index);
+   const original = await app.readReceipt({ turnId, invocationId: 'work-' + index });
    assert.deepEqual(original, result);
    const workspace = updated.views.find(view => view.id === 'workspace_1').body;
    assert.deepEqual(JSON.parse(workspace.trim().split('\n').at(-1)).selected, expected);
@@ -107,20 +109,20 @@ const sdk = await import('@aotui/sdk');
   assert.deepEqual(await fs.readFile(new URL(primaryCore)), await fs.readFile(new URL(secondCore)));
   facts.coreCopies = [primaryCore, secondCore];
   const { SnapshotDataError } = await import(primaryCore);
-  const { SemanticProjectionCoordinator, commitAppFrame, createViewOwnedTools } = await import(primaryProducer);
+  const { AppProducer } = await import(primaryProducer);
   const { SnapshotDataError: CopyDataError } = await import(secondCore);
-  const projection = new SemanticProjectionCoordinator({ identity: () => ({ appId: 'copy_views', instanceId: 'diagnostic' }) });
+  const projection = new AppProducer('copy_views', 'diagnostic');
   const issue = { code: 'SNAPSHOT_SERIALIZATION_ERROR', path: '$.refs.example', message: 'Invalid Ref from the other Core' };
   const error = new CopyDataError(issue.code, issue.path, issue.message);
   assert.equal(error instanceof SnapshotDataError, false);
-  const pages = createViewOwnedTools('copy_views', 'diagnostic');
+
   let rejectedProjection;
   try {
-    rejectedProjection = commitAppFrame(projection, pages, () => { throw error; });
+    rejectedProjection = projection.commit(() => { throw error; });
     assert.deepEqual(rejectedProjection.issue, issue);
   } finally {
     projection.close();
-    pages.dispose();
+
   }
   facts.copyDiagnostic = rejectedProjection.issue;
   const copiesRuntime = createRuntime();
@@ -162,13 +164,11 @@ const sdk = await import('@aotui/sdk');
      const result = await turn.invoke(request);
      assert.equal(result.status, 'completed', JSON.stringify(result));
      assert.equal(result.result.success, true);
-     const probe = desktop.beginTurn();
-     try {
-      const [next] = await sample(probe, [app]);
-      assert.ok(next.views[0].body.includes('Selected ' + mode), 'Only this App receives its page value');
-      assert.equal(next.views[0].viewInstanceId, current.views[0].viewInstanceId);
-      facts.sdkCopies.push({ mode, appId, view: next.views[0], receipt: result });
-     } finally { assert.deepEqual(probe.release(), []); }
+     const next = await app.preview();
+     assert.equal(next.status, 'previewed', JSON.stringify(next));
+     assert.ok(next.views[0].body.includes('Selected ' + mode), 'Only this App receives its page value');
+     assert.equal(next.views[0].viewInstanceId, current.views[0].viewInstanceId);
+     facts.sdkCopies.push({ mode, appId, view: next.views[0], receipt: result });
     }
    } finally { assert.deepEqual(turn.release(), []); }
    facts.rejectedCopyDeclarations = [];
@@ -192,8 +192,7 @@ const sdk = await import('@aotui/sdk');
 
   const { SemanticAOTUIDrivenSource } = await import('@aotui/agent-driver-adapter');
   const runtime = createRuntime({ worker: { timeoutMs: 45000, maxWorkers: 2 } });
-  const held = [];
-  let source;
+  let source, current;
   try {
    const desktop = await runtime.createDesktop();
    const url = new URL('./full-out/file-app.js', import.meta.url);
@@ -206,7 +205,7 @@ const sdk = await import('@aotui/sdk');
     const end = Date.now()+15000;
     for (;;) {
      const c = await source.getContext();
-     if (ready(c)) { await c.adopt(); held.push(c); return c; }
+     if (ready(c)) { await c.adopt(); return c; }
      await c.release?.();
      if (Date.now()>end) throw Error('File App did not reach expected projection');
      await new Promise(r=>setTimeout(r,20));
@@ -216,13 +215,14 @@ const sdk = await import('@aotui/sdk');
     const result = await c.executeTool(name(c,app,tool), { view_id: viewId, args }, 'files-'+facts.calls.length);
     facts.calls.push({ app, tool, result }); return result;
    }
-   let current = await capture(c => ['file_demo','file_demo_1'].every(app=>c.tools[app+'-Workspace-open_file']));
+   current = await capture(c => ['file_demo','file_demo_1'].every(app=>c.tools[app+'-Workspace-open_file']));
    const catalog = views(current,'file_demo','root_1')[0]; assert.ok(catalog);
    assert.ok(catalog.includes('edit_file'));
    assert.ok(!catalog.includes('Edit an opened demo file and read its updated View.'));
    assert.ok(!catalog.includes('inputSchema') && !catalog.includes('additionalProperties'));
    assert.equal(Object.keys(current.tools).filter(n=>n.endsWith('-edit_file')).length,0);
    for (const [app, file] of [['file_demo','a.txt'],['file_demo','b.txt'],['file_demo_1','a.txt']]) assert.equal((await call(current,app,'open_file',{filePath:file})).outcomeStatus,'succeeded');
+   await current.release();
    current = await capture(c=>views(c,'file_demo').length===4 && c.tools['file_demo-FileDetail-edit_file'] && c.tools['file_demo_1-FileDetail-edit_file']);
    const observed = current;
    assert.equal(Object.keys(current.tools).filter(n=>n==='file_demo-FileDetail-edit_file').length,1);
@@ -231,27 +231,30 @@ const sdk = await import('@aotui/sdk');
    assert.equal((await call(current,'file_demo','close_file',{filePath:'b.txt'})).outcomeStatus,'succeeded');
    const denied = await call(current,'file_demo','edit_file',{content:'MUST_NOT_APPEAR'},'file_4');
    assert.equal(denied.outcomeStatus,'rejected');assert.equal(denied.error.code,'VIEW_INSTANCE_REVOKED');
+   await current.release();
    current = await capture(c=>views(c,'file_demo','file_3')[0]?.includes('UPDATED_A') && views(c,'file_demo','file_4').length===0);
    assert.ok(views(current,'file_demo_1','file_3')[0].includes('Initial A'));
    assert.ok(!views(current,'file_demo_1','file_3')[0].includes('UPDATED_A'));
    assert.equal(views(current,'file_demo','root_1')[0],catalog);
    assert.equal((await call(current,'file_demo','close_file',{filePath:'a.txt'})).outcomeStatus,'succeeded');
    const stale = await call(observed,'file_demo','edit_file',{content:'STALE'},'file_3');assert.equal(stale.outcomeStatus,'rejected');
+   await current.release();
    current = await capture(c=>!c.tools['file_demo-FileDetail-edit_file'] && views(c,'file_demo').length===2);
    assert.ok(current.tools['file_demo_1-FileDetail-edit_file'],'Other App still active');
    assert.equal((await call(current,'file_demo','open_file',{filePath:'a.txt'})).outcomeStatus,'succeeded');
+   await current.release();
    current = await capture(c=>!!c.tools['file_demo-FileDetail-edit_file']);
    assert.equal((await call(observed,'file_demo','edit_file',{content:'STALE_AGAIN'},'file_3')).outcomeStatus,'rejected');
    assert.equal(views(current,'file_demo','root_1')[0],catalog);
    facts.fileExample = true;
   } finally {
-   for (const c of held) await c.release?.();await source?.dispose();
+   await current?.release();
+   await source?.dispose();
    const report=await runtime.beginClose().completion;facts.reports.push(report);
    assert.equal(report.ok,true);assert.equal(report.resourcesReleased,true);
   }
   const refRuntime = createRuntime({ worker: { timeoutMs: 45000, maxWorkers: 1 } });
-  const refHeld = [];
-  let refSource;
+  let refSource, context;
   try {
    const desktop = await refRuntime.createDesktop();
    await openModule(desktop, 'notes_example', 'notes_example', new URL('./full-out/ref-app.js', import.meta.url));
@@ -261,15 +264,16 @@ const sdk = await import('@aotui/sdk');
     const end = Date.now() + 15000;
     for (;;) {
      const c = await refSource.getContext();
-     if (ready(c)) { await c.adopt(); refHeld.push(c); return c; }
+     if (ready(c)) { await c.adopt(); return c; }
      await c.release?.();
      if (Date.now() > end) throw Error('Ref App projection did not become visible');
      await new Promise(r => setTimeout(r, 20));
     }
    }
-   let context = await observe(c => c.tools['notes_example-Workspace-open_notes']);
+   context = await observe(c => c.tools['notes_example-Workspace-open_notes']);
    assert.ok(!context.tools['notes_example-NoteDetail-inspect_note']);
    assert.equal((await context.executeTool('notes_example-Workspace-open_notes', { view_id: 'workspace_2', args: {} }, 'notes-open')).outcomeStatus, 'succeeded');
+   await context.release();
    context = await observe(c => c.tools['notes_example-NoteDetail-inspect_note'] && c.tools['notes_example-NoteDetail-inspect_notes']);
    for (const ref of ['(current)', '(notes)', '(notes[0])']) assert.ok(text(context).includes(ref), ref);
    assert.doesNotMatch(text(context), /Available references|private current: Note|element type Note/);
@@ -285,6 +289,7 @@ const sdk = await import('@aotui/sdk');
     assert.equal(result.outcomeStatus, 'succeeded');
     assert.ok(!JSON.stringify(result).includes('First line'), 'Business content stays in the View');
     const detailView = c => c.messages.flatMap(m => typeof m.content === 'string' ? [...m.content.matchAll(/<view\b[^>]*>[\s\S]*?<\/view>/g)].map(match => match[0]) : []).find(block => block.startsWith('<view view_id="detail_3"'));
+    await context.release();
     context = await observe(c => Boolean(detailView(c)?.split('## Inspection')[1]?.includes(expected)));
     if (tool === 'inspect_selection' && args.selected.length) {
      const projection = detailView(context)?.split('## Inspection')[1];
@@ -303,12 +308,14 @@ const sdk = await import('@aotui/sdk');
    }
    const old = context;
    assert.equal((await context.executeTool('notes_example-Workspace-close_notes', { view_id: 'workspace_2', args: {} }, 'notes-close')).outcomeStatus, 'succeeded');
+   await context.release();
    context = await observe(c => !c.tools['notes_example-NoteDetail-inspect_note']);
    assert.equal((await old.executeTool('notes_example-NoteDetail-inspect_note', { view_id: 'detail_3', args: { note: 'notes_example.detail_3.current' }, refSlots: ['note'] }, 'closed-note')).outcomeStatus, 'rejected');
    assert.ok(!text(context).includes('(notes[0])'));
    facts.refExample = true;
   } finally {
-   for (const c of refHeld) await c.release?.(); await refSource?.dispose();
+   await context?.release();
+   await refSource?.dispose();
    const report = await refRuntime.beginClose().completion;
    facts.reports.push(report); assert.equal(report.ok, true); assert.equal(report.resourcesReleased, true);
   }

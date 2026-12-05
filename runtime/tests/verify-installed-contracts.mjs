@@ -45,7 +45,7 @@ console.log(JSON.stringify(await runManagedHost(process.argv[2], process.env.AOT
     const managedOutput = await run([managedRunner, hostApp],
         'independent TypeScript Host adopts the published candidate and executes Native values and Ref slots');
     facts.standardHost = JSON.parse(managedOutput.stdout);
-    const wireApp = path.join(folder, 'independent-v7');
+    const wireApp = path.join(folder, 'independent-v8');
     await fs.mkdir(wireApp);
     await fs.copyFile(new URL('./fixtures/raw-app-v8.mjs', import.meta.url), path.join(wireApp, 'app.mjs'));
     const vectors = JSON.parse(await fs.readFile(path.join(consumer, 'node_modules/@aotui/runtime/examples/app-protocol-v8-vectors.json'), 'utf8'));
@@ -70,7 +70,10 @@ try {
  assert.equal(result.kind, 'invocation');
  assert.equal(result.result.status, 'completed');
  assert.equal(result.result.result.data.entered, 1);
- assert.deepEqual(await bound.invokeNative(name, { args: {} }, 'call_0'), result);
+ const repeated = await bound.invokeNative(name, { args: {} }, 'call_0');
+ assert.equal(repeated.result.admitted, false);
+ assert.equal(repeated.result.issue.code, 'INVOCATION_ALREADY_ADMITTED');
+ assert.deepEqual(await app.readReceipt({ turnId: turn.id, invocationId: result.result.invocationId }), result.result);
  assert.deepEqual(turn.release(), []);
  const closing = await app.beginClose().wait();
  assert.equal(closing.report.resourcesReleased, true);
@@ -85,8 +88,8 @@ registerHooks({ resolve(specifier, context, next) {
     return next(specifier, context);
 } });`);
     const wireOutput = await run(['--import', hostImports, wireRunner, path.join(wireApp, 'app.mjs')],
-        'packaged Host and Worker run an independent v7 App with SDK and Producer imports disabled');
-    facts.v7Wire = JSON.parse(wireOutput.stdout);
+        'packaged Host and Worker run an independent v8 App with SDK and Producer imports disabled');
+    facts.v8Wire = JSON.parse(wireOutput.stdout);
     const bridgeFixture = path.join(folder, 'stdio-assembly.mjs');
     await fs.copyFile(new URL('./fixtures/stdio-assembly.mjs', import.meta.url), bridgeFixture);
     facts.stdio = {};

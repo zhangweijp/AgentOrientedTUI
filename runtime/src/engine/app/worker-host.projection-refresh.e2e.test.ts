@@ -139,7 +139,7 @@ async function openFixture(initialEmpty = false, contextPressure = false, toolPr
             };
         } },
     });
-    const desktop = createTurnCoordinator();
+    const desktop = createTurnCoordinator(), observer = createTurnCoordinator();
     await host.start();
     return {
         log, host, events, requests,
@@ -159,13 +159,13 @@ async function openFixture(initialEmpty = false, contextPressure = false, toolPr
             return candidate.turn;
         },
         async sample() {
-            const observed = await inspectObservation(desktop, host.interaction);
+            const observed = await inspectObservation(observer, host.interaction);
             if (observed.status === 'rejected') throw Error(JSON.stringify(observed.issue));
             return observed.observation;
         },
-        observe: () => inspectObservation(desktop, host.interaction),
+        observe: () => inspectObservation(observer, host.interaction),
         async finish() {
-            desktop.close();
+            desktop.close(); observer.close();
             expect(await host.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
         },
     };
@@ -184,12 +184,13 @@ it('keeps the original execution version even when the visible bytes are identic
     try {
         const original = await run.prepare(), first = original.snapshot, turn = run.adopt(original);
         expect(await invoke(turn, first, 'vary_context')).toMatchObject({ status: 'completed', result: { success: true } });
+        expect(await invoke(turn, first, 'read')).toMatchObject({ status: 'completed', result: { data: { version: 1 } } });
+        expect(turn.release()).toEqual([]);
         const updated = await run.prepare(), second = updated.snapshot;
         expect(second.views).toEqual(first.views);
         expect(updated.turn).not.toBe(turn);
         expect(second).not.toHaveProperty('id');
         expect(second).not.toHaveProperty('release');
-        expect(await invoke(turn, first, 'read')).toMatchObject({ status: 'completed', result: { data: { version: 1 } } });
         const next = run.adopt(updated);
         expect(await invoke(next, second, 'read', 'second-read')).toMatchObject({ status: 'completed', result: { data: { version: 2 } } });
     } finally { await run.finish(); }
@@ -205,7 +206,8 @@ it('reports an atomic projection failure after one real write, allowing repair a
         expect(await run.observe()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
         expect(turn.inspectRef('files.file.text', 'value')).toEqual({ status: 'ready', value: 'first' });
         expect(await invoke(turn, first, 'read')).toMatchObject({ status: 'completed', result: { data: { version: 1 } } });
-        expect(await invoke(turn, first, 'write')).toEqual(written);
+        expect(await invoke(turn, first, 'write')).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
+        expect(await run.host.interaction.readReceipt({ turnId: turn.id, invocationId: 'write' })).toEqual(written);
         expect(await invoke(turn, first, 'repair')).toMatchObject({ status: 'completed', result: { success: true } });
         expect(await readFile(run.log, 'utf8')).toBe('1');
         const repaired = await run.sample();
@@ -238,7 +240,8 @@ it.each([
         }
         expect(turn.inspectRef('files.file.text', 'value')).toEqual({ status: 'ready', value: 'first' });
         expect(await invoke(turn, first, 'read')).toMatchObject({ status: 'completed', result: { data: { version: 1 } } });
-        expect(await invoke(turn, first, 'write', 'context-write', { kind })).toEqual(receipt);
+        expect(await invoke(turn, first, 'write', 'context-write', { kind })).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
+        expect(await run.host.interaction.readReceipt({ turnId: turn.id, invocationId: 'context-write' })).toEqual(receipt);
         expect(await readFile(run.log, 'utf8')).toBe('1');
         expect(await invoke(turn, first, 'repair')).toMatchObject({ status: 'completed', result: { success: true } });
         const repaired = await run.sample();
@@ -258,7 +261,8 @@ it('guards derived Tool relationships on a real Worker without replacing the ado
         expect(await run.host.preview()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
         expect(turn.inspectRef('files.file.text', 'value')).toEqual({ status: 'ready', value: 'first' });
         expect(await invoke(turn, first, 'read')).toMatchObject({ status: 'completed', result: { data: { version: 1 } } });
-        expect(await write()).toEqual(receipt);
+        expect(await write()).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
+        expect(await run.host.interaction.readReceipt({ turnId: turn.id, invocationId: 'tool-pressure-write' })).toEqual(receipt);
         expect(await readFile(run.log, 'utf8')).toBe('1');
         expect(await invoke(turn, first, 'repair')).toMatchObject({ status: 'completed', result: { success: true } });
         const repaired = await run.sample();
@@ -274,9 +278,10 @@ it('delivers changed Ref values with the same body and retains original public v
         const original = await run.prepare(), first = original.snapshot, turn = run.adopt(original);
         const address = 'files.file.text';
         expect(await invoke(turn, first, 'vary_ref')).toMatchObject({ status: 'completed', result: { success: true } });
+        expect(turn.inspectRef(address, 'value')).toEqual({ status: 'ready', value: 'first' });
+        expect(turn.release()).toEqual([]);
         const updated = await run.prepare(), second = updated.snapshot;
         expect(second.views).toEqual(first.views);
-        expect(turn.inspectRef(address, 'value')).toEqual({ status: 'ready', value: 'first' });
         const next = run.adopt(updated);
         expect(next.inspectRef(address, 'value')).toEqual({ status: 'ready', value: 'updated' });
         expect(await next.invoke({ kind: 'closeView', appId, invocationId: 'close-one', viewId: 'file' }))

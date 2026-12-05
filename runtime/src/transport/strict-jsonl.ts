@@ -24,6 +24,14 @@ export interface StrictJsonlOptions {
 export type StrictJsonlResult =
     | Readonly<{ ok: true; value: unknown; id: string | number | null; nodes: number }>
     | Readonly<{ ok: false; kind: 'capacity' | 'syntax' | 'data' | 'request'; code: string; message: string; id: string | number | null; nodes: number }>;
+type ScannedJsonLine = Extract<StrictJsonlResult, { ok: false }> | Readonly<{
+    ok: true;
+    id: string | number | null;
+    nodes: number;
+    approxBytes: number;
+    method?: string;
+    parse(): unknown;
+}>;
 
 const utf8Fatal = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
@@ -190,6 +198,12 @@ interface ScanFailure {
  * and duplicate decoded object keys before JSON.parse ever allocates an object tree.
  */
 export function parseStrictJsonLine(line: Buffer, limits: StrictJsonlLimits, options: StrictJsonlOptions = {}): StrictJsonlResult {
+    const scan = scanStrictJsonLine(line, limits, options);
+    return scan.ok ? { ok: true, value: scan.parse(), id: scan.id, nodes: scan.nodes } : scan;
+}
+
+/** Allow a connection to reserve work before creating the parsed object tree. */
+export function scanStrictJsonLine(line: Buffer, limits: StrictJsonlLimits, options: StrictJsonlOptions = {}): ScannedJsonLine {
     const stdioMode = options.stdioMode === true;
     const checkValueDomain = options.checkValueDomain ?? stdioMode;
     const capacityCode = stdioMode ? 'REQUEST_CAPACITY' : 'APP_PROTOCOL_CAPACITY';
@@ -238,6 +252,7 @@ export function parseStrictJsonLine(line: Buffer, limits: StrictJsonlLimits, opt
     let topIdSeen = 0;
     let topIdValue: string | number | null = null;
     let topIdValid = false;
+    let method: string | undefined;
 
     function syntaxError(message = stdioMode ? 'Supply one UTF-8 JSON request per line.' : 'Invalid App command JSON-Lines packet.'): never {
         throw { kind: 'syntax', code: syntaxCode, message } satisfies ScanFailure;
@@ -353,6 +368,7 @@ export function parseStrictJsonLine(line: Buffer, limits: StrictJsonlLimits, opt
     const stack: Frame[] = [];
     let expectingValue = true;
     let currentKeyIsTopId = false;
+    let currentKeyIsTopMethod = false;
 
     const readObjectKey = (frame: Extract<Frame, { type: 'obj' }>): void => {
         skipWs();
@@ -368,6 +384,7 @@ export function parseStrictJsonLine(line: Buffer, limits: StrictJsonlLimits, opt
             topIdSeen++;
             currentKeyIsTopId = true;
         }
+        currentKeyIsTopMethod = frame.isTop && stdioMode && key === 'method';
         if (frame.keys.has(key)) {
             recordError(frame.isTop && stdioMode && key === 'id'
                 ? { kind: 'request', code: 'INVALID_REQUEST', message: 'Duplicate top-level request id.' }
@@ -390,7 +407,9 @@ export function parseStrictJsonLine(line: Buffer, limits: StrictJsonlLimits, opt
                 if (pos >= len) syntaxError();
                 const c = text.charCodeAt(pos);
                 const isTopId = currentKeyIsTopId;
+                const isTopMethod = currentKeyIsTopMethod;
                 currentKeyIsTopId = false;
+                currentKeyIsTopMethod = false;
 
                 if (c === 0x7b) {
                     if (stack.length + 1 > maxDepth) capacityError('JSON nesting depth budget exceeded.');
@@ -423,7 +442,7 @@ export function parseStrictJsonLine(line: Buffer, limits: StrictJsonlLimits, opt
                     }
                     continue;
                 } else if (c === 0x22) {
-                    const s = scanString(isTopId);
+                    const s = scanString(isTopId || isTopMethod);
                     chargeNode(s.rawLen * 2);
                     if (s.loneSurrogate) {
                         if (isTopId) topIdValid = false;
@@ -433,7 +452,7 @@ export function parseStrictJsonLine(line: Buffer, limits: StrictJsonlLimits, opt
                     } else if (isTopId) {
                         topIdValue = s.value;
                         topIdValid = true;
-                    }
+                    } else if (isTopMethod) method = s.value ?? undefined;
                     expectingValue = false;
                 } else if (c === 0x74) {
                     if (text.startsWith('true', pos)) { pos += 4; chargeNode(0); if (isTopId) topIdValid = false; expectingValue = false; }
@@ -529,7 +548,10 @@ export function parseStrictJsonLine(line: Buffer, limits: StrictJsonlLimits, opt
             nodes,
         };
     }
-    const value: unknown = JSON.parse(text);
-    if (hasNegativeZero) normalizeNegativeZero(value);
-    return { ok: true, value, id: correlatedId, nodes };
+    return { ok: true, id: correlatedId, nodes, approxBytes, ...(method === undefined ? {} : { method }),
+        parse() {
+            const value: unknown = JSON.parse(text);
+            if (hasNegativeZero) normalizeNegativeZero(value);
+            return value;
+        } };
 }

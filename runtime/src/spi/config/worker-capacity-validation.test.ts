@@ -14,5 +14,5 @@ it('accepts positive Infinity or positive safe integers at both entry points', a
         await capacity.close();
     }
     expect(defineRuntimeConfig().worker).toEqual(WORKER_DEFAULTS);
-    expect(defineRuntimeConfig().worker.maxWorkers).toBe(Number.POSITIVE_INFINITY);
+    expect(defineRuntimeConfig().worker.maxWorkers).toBe(16);
 });

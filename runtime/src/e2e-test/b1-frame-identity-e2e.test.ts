@@ -85,16 +85,9 @@ it('isolates real Worker samples and keeps original Ref and Context through a sa
         expect(await invoke(turn, snapshot, 'update', 'change')).toMatchObject({
             status: 'completed', admitted: true, result: { success: true },
         });
-        const update = await inspectObservation(left, first);
-        if (update.status !== 'observed') throw new Error(update.issue.message);
-        {
-            const updated = update.observation;
-            expect(updated.views.find(view => view.id === 'detail')).toMatchObject({
-                body: 'one-B', viewInstanceId: original.viewInstanceId, canClose: false,
-            });
-            expect(updated.tools.map(tool => tool.name)).not.toContain('read');
-            expect(updated.refs).toMatchObject([{ refId: 'value', viewId: 'detail' }]);
-        }
+        expect(await first.preview()).toMatchObject({ status: 'previewed', views: expect.arrayContaining([
+            expect.objectContaining({ id: 'detail', body: 'one-B', viewInstanceId: original.viewInstanceId }),
+        ]) });
 
         expect(await invoke(turn, snapshot, 'read', 'before-close')).toMatchObject({
             status: 'completed', admitted: true, result: { success: true, data: { target: 'one-A' } },
@@ -111,6 +104,14 @@ it('isolates real Worker samples and keeps original Ref and Context through a sa
         expect(await invoke(turn, snapshot, 'reopen', 'reopen-A')).toMatchObject({
             status: 'completed', admitted: true, result: { success: true },
         });
+        const rejected = { status: 'rejected', admitted: true, issue: { code: 'VIEW_INSTANCE_REVOKED' } };
+        expect(await invoke(turn, snapshot, 'read', 'old-tool')).toMatchObject(rejected);
+        expect(await closeView('old-close')).toMatchObject(rejected);
+        expect(turn.inspectRef(address, 'value')).toEqual({ status: 'ready', value: 'one-A' });
+        expect(await second.preview()).toMatchObject({ status: 'previewed',
+            views: [{ id: 'panel' }, { id: 'detail', body: 'two-A' }],
+        });
+        expect(turn.release()).toEqual([]);
         const reopened = await inspectObservation(left, first);
         if (reopened.status !== 'observed') throw new Error(reopened.issue.message);
         {
@@ -121,14 +122,6 @@ it('isolates real Worker samples and keeps original Ref and Context through a sa
             expect(reopened.observation).not.toHaveProperty('release');
         }
 
-        const rejected = { status: 'rejected', admitted: true, issue: { code: 'VIEW_INSTANCE_REVOKED' } };
-        expect(await invoke(turn, snapshot, 'read', 'old-tool')).toMatchObject(rejected);
-        expect(await closeView('old-close')).toMatchObject(rejected);
-        expect(turn.inspectRef(address, 'value')).toEqual({ status: 'ready', value: 'one-A' });
-        expect(await second.preview()).toMatchObject({ status: 'previewed',
-            views: [{ id: 'panel' }, { id: 'detail', body: 'two-A' }],
-        });
-        expect(turn.release()).toEqual([]);
     } finally {
         expect(await runtime.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
     }

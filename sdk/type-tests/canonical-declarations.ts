@@ -2,8 +2,8 @@ import { createApp, defineViewType, type ViewFrame, type ViewType } from '@aotui
 export const Guide = defineViewType({ name: 'Guide', staticText: 'Guide' });
 export const Panel = defineViewType({ name: 'Panel', multiplicity: 'single', tools: {
     refresh: { description: 'Refresh', execute({ input }) {
-        // @ts-expect-error Omitted schema has no business input fields.
-        input.other;
+        const empty: Readonly<Record<string, never>> = input;
+        void empty;
         return { success: true };
     } },
 } });

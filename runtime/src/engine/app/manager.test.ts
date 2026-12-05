@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DesktopID } from '@aotui/core';
-import type { AppInteractionPolicy } from '@aotui/core/host';
 import type { AppWorkerHost } from './worker-host.js';
 import { createCloseHandle, snapshotClose } from '../core/close-handle.js';
 
@@ -85,9 +84,6 @@ describe('App registration and owner admission', () => {
         registration.toolsEnabled = true;
         const start = manager.openApp(options.installationId);
         expect(manager.openApp(options.installationId)).toBe(start);
-        const policy: AppInteractionPolicy = { project: () => ({ refs: [], toolIds: [], closeViewIds: [] }),
-            authorize: () => true, canReadReceipt: () => true };
-        await expect(manager.openApp(options.installationId, policy)).rejects.toHaveProperty('code', 'APP_ALREADY_EXISTS');
         expect(active.owners).toHaveLength(1);
         const first = active.owners[0]!;
         expect(first.config).toMatchObject({ appId: 'notes', appModulePath: '/not-loaded.mjs',
@@ -97,7 +93,8 @@ describe('App registration and owner admission', () => {
         first.finishStart();
         const owner = await start;
         expect(manager.listApps()[0]).toMatchObject({ status: 'running', instanceId: owner.appInstanceId });
-        await expect(manager.openApp(options.installationId)).rejects.toHaveProperty('code', 'LIFECYCLE_CONFLICT');
+        await expect(manager.openApp(options.installationId)).resolves.toBe(owner);
+        expect(active.owners).toHaveLength(1);
 
         const closing = owner.beginClose();
         expect(manager.listApps()[0]).toMatchObject({ status: 'closing', instanceId: owner.appInstanceId });
@@ -132,31 +129,12 @@ describe('App registration and owner admission', () => {
         expect(manager.listApps()[0]).toMatchObject({ status: 'registered' });
     });
 
-    it('rejects an old registration after reentrant policy capture replaces it', async () => {
-        manager.registerApp(options);
-        const first = manager.listApps()[0]!;
-        const policy = new Proxy({ project: () => ({ views: [], refs: [], closeViewIds: [] }),
-            authorize: () => true, canReadReceipt: () => true }, {
-            ownKeys(target) {
-                manager.unregisterApp(options.installationId);
-                manager.registerApp(options);
-                return Reflect.ownKeys(target);
-            },
-        });
-        await expect(manager.openApp(options.installationId, policy, first.registrationId)).rejects.toHaveProperty('code', 'APP_STATE_CHANGED');
-        expect(active.owners).toHaveLength(0);
-        expect(manager.listApps()[0]?.registrationId).not.toBe(first.registrationId);
-    });
-
     it('permits unregister only after the reserved, running and closing Run returns', async () => {
-        manager = new AppManager({ id: 'dt_test' as DesktopID, emitSignal }, { policyForApp: () => {
-            expect(manager.listApps()[0]?.status).toBe('registered');
-            expect(() => manager.unregisterApp(options.installationId)).toThrow(expect.objectContaining({ code: 'LIFECYCLE_CONFLICT' }));
-            return { project: () => ({ views: [], refs: [], closeViewIds: [] }), authorize: () => true, canReadReceipt: () => true };
-        } });
         manager.registerApp(options);
         const first = manager.listApps()[0]!;
         const opening = manager.openApp(first.installationId);
+        expect(manager.listApps()[0]?.status).toBe('starting');
+        expect(() => manager.unregisterApp(first.installationId)).toThrow(expect.objectContaining({ code: 'LIFECYCLE_CONFLICT' }));
         const owner = active.owners[0]!;
         owner.finishStart();
         const running = await opening;
@@ -167,7 +145,7 @@ describe('App registration and owner admission', () => {
         expect((await close.completion).resourcesReleased).toBe(true);
         manager.unregisterApp(first.installationId);
         manager.registerApp(options);
-        await expect(manager.openApp(first.installationId, undefined, first.registrationId)).rejects.toHaveProperty('code', 'APP_STATE_CHANGED');
+        await expect(manager.openApp(first.installationId, first.registrationId)).rejects.toHaveProperty('code', 'APP_STATE_CHANGED');
         expect(active.owners).toHaveLength(1);
     });
 });

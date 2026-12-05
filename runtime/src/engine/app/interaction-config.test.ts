@@ -1,6 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import type { AppInteractionPolicy } from '@aotui/core/host';
-import { captureOptions, capturePolicy, registerAppFields } from './interaction-config.js';
+import { captureOptions, registerAppFields } from './interaction-config.js';
 import type { RegisterAppOptions } from '../../spi/runtime/kernel.interface.js';
 
 const options = { installationId: 'fixture', name: 'files', modulePath: '/test/files.mjs' };
@@ -59,31 +58,5 @@ it('rejects non-JSON launch config with a located error', () => {
     expect(() => captureOptions({ ...options, config }, registerAppFields)).toThrow(expect.objectContaining({
         code: 'CONFIG_INVALID', context: expect.objectContaining({ path: 'options.config["entry"]["hidden"]' }),
     }));
-    expect(getter).not.toHaveBeenCalled();
-});
-
-it('captures callable policies once without freezing their business service', async () => {
-    let allow = true;
-    const policy = { project: () => ({ refs: [], toolIds: [], closeViewIds: [] }),
-        authorize: () => allow, canReadReceipt: () => allow } satisfies AppInteractionPolicy;
-    const captured = capturePolicy(policy);
-    policy.canReadReceipt = () => false;
-    const signal = new AbortController().signal;
-    const receipt = { invocationId: 'call', appId: 'files' as Parameters<AppInteractionPolicy['canReadReceipt']>[0]['appId'],
-        instanceId: 'run', snapshotId: 'sample', operation: { kind: 'closeView', viewId: 'file', viewInstanceId: 'm:1' } } as const;
-    expect(await captured?.canReadReceipt(receipt, signal)).toBe(true);
-    allow = false;
-    expect(await captured?.canReadReceipt(receipt, signal)).toBe(false);
-    expect(Object.isFrozen(captured)).toBe(true);
-    expect(Object.isFrozen(policy)).toBe(false);
-});
-
-it('rejects non-functions and accessors in trusted policy without calling them', () => {
-    const getter = vi.fn(() => () => true);
-    const malformed = Object.defineProperty({ authorize: () => true, canReadReceipt: () => true },
-        'project', { get: getter, enumerable: true });
-    expect(() => capturePolicy(malformed as AppInteractionPolicy)).toThrow(expect.objectContaining({ code: 'APP_INTERACTION_POLICY_INVALID' }));
-    expect(() => capturePolicy({ project: () => ({ refs: [], toolIds: [], closeViewIds: [] }) } as AppInteractionPolicy))
-        .toThrow(expect.objectContaining({ code: 'APP_INTERACTION_POLICY_INVALID' }));
     expect(getter).not.toHaveBeenCalled();
 });

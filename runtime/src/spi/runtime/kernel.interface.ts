@@ -1,8 +1,7 @@
 import type {
     AppID, AppLaunchConfig, DesktopID, Issue, PreviewResult,
-    ReceiptAccess, ReceiptLocator, Turn, WaitOptions,
+    ReceiptAccess, ReceiptLocator, ReceiptLookup, Turn, WaitOptions,
 } from '@aotui/core';
-import type { AppInteractionPolicy } from '@aotui/core/host';
 import type { UpdateSignal } from '../core/signals.js';
 import type { CloseHandle } from './close.interface.js';
 
@@ -22,20 +21,11 @@ export type RegisterAppOptions = RegisterAppMetadata & (
     | Readonly<{ backend: string; modulePath?: never; command?: never }>
 );
 
-export interface AppPolicyTarget {
-    readonly desktopId: DesktopID;
-    readonly appId: AppID;
-    readonly installationId: string;
-    readonly name: string;
-}
-
 export interface CreateDesktopOptions {
     readonly id?: DesktopID;
-    readonly policyForApp?: (app: AppPolicyTarget) => AppInteractionPolicy;
 }
 
 export interface OpenAppOptions {
-    readonly policy?: AppInteractionPolicy;
     readonly registrationId?: string;
 }
 
@@ -46,7 +36,7 @@ interface AppIdentity {
 
 export interface RunningApp extends AppIdentity {
     preview(): Promise<PreviewResult>;
-    readReceipt(invocationId: string, options?: WaitOptions): Promise<ReceiptAccess>;
+    readReceipt(lookup: ReceiptLookup, options?: WaitOptions): Promise<ReceiptAccess>;
     beginClose(): CloseHandle;
 }
 
@@ -76,8 +66,8 @@ export interface IDesktop {
     listApps(): readonly AppDiscoveryInfo[];
     getRunningApp(appId: AppID, instanceId: string): RunningAppResult;
     beginTurn(): Turn<RunningApp>;
-    /** The opaque scope of a Turn created by this Desktop. */
-    getTurnScope(turn: Turn<never>): string | undefined;
+    /** Check the original object identity of a Turn created by this Desktop. */
+    ownsTurn(turn: Turn<never>): boolean;
     readReceipt(locator: ReceiptLocator, options?: WaitOptions): Promise<ReceiptAccess>;
     beginCloseApp(appId: AppID, instanceId: string): CloseHandle;
     beginClose(): CloseHandle;

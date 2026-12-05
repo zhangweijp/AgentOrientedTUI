@@ -2,7 +2,7 @@ import { expect, it } from 'vitest';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { completed, fileAddress, fileDesktop, filesApp, filesPreview, operations } from '../fixtures/phase-five-files.js';
-import { inspectObservation, journal, modelCall } from '../fixtures/batch-two-support.mjs';
+import { journal, modelCall } from '../fixtures/batch-two-support.mjs';
 import { INPUT, OUTPUT, wireCost } from '../fixtures/batch-four-support.mjs';
 import { localModel, sourceContext, userText, wireTools } from '../fixtures/provider-mode-local.mjs';
 
@@ -50,16 +50,16 @@ it('validates the actual budgeted Provider request and permits operations only f
         expect(run.results.get('expand-a')).toMatchObject({ outcomeStatus: 'succeeded' });
         expect(run.results.get('not-yet-a')).toMatchObject({ error: { code: 'VIEW_CLOSE_NOT_GRANTED' } });
 
-        const over = await run.step('The large expansion is rejected before changing its note', [
+        const over = await run.step('Record the large expansion for the next request', [
             action('expand-b', 'expand_view', b.id),
         ]);
         expect(page(over.body, a.id)).toMatch(/A new text[\s\S]*\[Current text\]\(text\)/);
         expect(page(over.body, b.id)).toContain('Return &lt;b&gt;');
-        expect(run.results.get('expand-b')).toMatchObject({ error: { code: 'WINDOW_EXPANSION_BUDGET_EXCEEDED' },
-            result: { estimated: expect.any(Number), inputLimit: INPUT } });
-        expect(run.results.get('expand-b').result.estimated).toBeGreaterThan(INPUT);
+        expect(run.results.get('expand-b')).toMatchObject({ outcomeStatus: 'succeeded' });
         expect((await filesPreview(running)).find(view => view.name === 'b.txt')).toMatchObject({ viewInstanceId: b.viewInstanceId });
-        await run.step('Close the folded page independently', [action('close-b', 'close_view', b.id)]);
+        const hinted = await run.step('Close the large page from its budget hint', [action('close-b', 'close_view', b.id)]);
+        expect(page(hinted.body, b.id)).toContain('body does not fit');
+        expect(page(hinted.body, b.id)).not.toMatch(/B-ORIGINAL|Return &lt;b&gt;/);
         expect(run.results.get('close-b')).toMatchObject({ outcomeStatus: 'succeeded', result: { removal: 'unconfirmed' } });
         expect((await filesPreview(running)).find(view => view.name === 'b.txt')).toBeUndefined();
         expect(await readFile(join(f.folder, 'b.txt'), 'utf8')).toBe(original);
@@ -79,16 +79,17 @@ it('keeps the original model Turn when a healthy Worker Commit exceeds receiver 
         const running = await f.desktop.openApp('files');
         const directory = await f.turn(running);
         expect(await directory.invoke(operations.open, 'a', { args: { name: 'a.txt' } })).toMatchObject(completed);
+        directory.turn.release();
         const original = await f.turn(running);
         const a = original.snapshot.views.find(view => view.name === 'a.txt')!;
         await writeFile(join(f.folder, 'b.txt'), 'too large '.repeat(1024 * 1024));
         expect(await original.invoke(operations.open, 'large', { args: { name: 'b.txt' } })).toMatchObject(completed);
-        for (const reading of [await running.preview(), await inspectObservation(f.desktop, running)])
-            expect(reading).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
+        expect(await running.preview()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
         expect(original.turn.isCurrent).toBe(true);
         expect(original.turn.inspectRef(fileAddress(a), 'value')).toEqual({ status: 'ready', value: 'Alpha' });
         await writeFile(join(f.folder, 'b.txt'), 'b'.repeat(4_600_000));
         expect(await original.invoke(operations.open, 'reload-b', { args: { name: 'b.txt' } })).toMatchObject(completed);
+        original.turn.release();
         const after = await f.turn(running);
         expect(after.presentation.views).toHaveLength(3);
         expect(after.snapshot.views.find(view => view.name === 'b.txt')?.body.length).toBeGreaterThan(4_600_000);

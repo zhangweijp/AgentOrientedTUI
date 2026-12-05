@@ -1,6 +1,6 @@
 import { SnapshotDataError, type AppObservation, type Invocation, type InvokeResult, type Issue, type Receipt, type ReceiptLocator, type RefDescriptor,
   type ToolParameterCompileResult, type ToolResult, type Turn, type ViewToolInvocationTerminal } from '@aotui/core';
-import { captureSnapshotPrepareIssue, commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator,
+import { captureSnapshotPrepareIssue, AppProducer,
   type SnapshotPrepareIssue } from '@aotui/core/producer';
 import { createSnapshotCore, type CommitResult, type ExecutionBinding, type InstanceInteraction,
   type SnapshotDraftEnvelope, type SnapshotStoreOptions } from '@aotui/core/host';
@@ -23,27 +23,36 @@ export function snapshotLifecycle() {
   core.lifecycle.dispose();
 }
 export function publishAppFrame() {
-  const projection = new SemanticProjectionCoordinator({ identity: () => identity });
-  const registry = createViewOwnedTools(identity.appId, identity.instanceId);
-  registry.defineViewTypes([{ name: 'Guide', staticText: 'Guide' }]);
-  const committed = commitAppFrame(projection, registry, () => ({ views: [{ type: 'Guide' }] }));
-  // @ts-expect-error The public coordinator cannot install caller-supplied snapshot identities.
-  projection.commit(() => ({ views: [], refs: [], tools: [], accept() {} }));
+  const projection = new AppProducer(identity.appId, identity.instanceId);
+
+  projection.defineViewTypes([{ name: 'Guide', staticText: 'Guide' }]);
+  const committed = projection.commit(() => ({ views: [{ type: 'Guide' }] }));
+  const core = createSnapshotCore(identity);
+  const observer = { recorded: 0, record(this: { recorded: number }, update: { epoch: number }) { this.recorded = update.epoch; } };
+  projection.subscribe(update => { observer.record(update); });
+  // @ts-expect-error The Producer calls subscribers without a receiver.
+  projection.subscribe(observer.record);
+  // @ts-expect-error A different Producer cannot supply the registry.
+  projection.commit(new AppProducer('other', 'limits-check'), () => ({ views: [] }));
+  // @ts-expect-error A different Producer cannot supply the registry for a query.
+  projection.readViewId(new AppProducer('other', 'limits-check'), 'Guide');
+  // @ts-expect-error First-frame declarations always come from this Producer.
+  projection.publishTo(core.committer, [{ name: 'Guide', id: 'Guide', staticText: 'External declaration' }]);
   // @ts-expect-error The raw preparation method is private at runtime too.
   projection.prepare({ views: [], refs: [], tools: [] });
   // @ts-expect-error There is no independent delivery confirmation or sequence.
   projection.confirmsPublication({});
-  // @ts-expect-error A registry cannot install openings independently of the frame.
-  registry.prepareFrame([]);
+  // @ts-expect-error Openings are installed only by committing a complete frame.
+  projection.prepareFrame([]);
   return committed.ok ? committed.viewId('Guide') : committed.issue;
 }
-export function publicSnapshotIssues(coordinator: SemanticProjectionCoordinator, envelope: SnapshotDraftEnvelope, diagnostic: Issue) {
+export function publicSnapshotIssues(coordinator: AppProducer, envelope: SnapshotDraftEnvelope, diagnostic: Issue) {
   const core = createSnapshotCore(defaultLimits);
   core.committer.rejectPrepared(envelope, diagnostic);
   core.committer.reportPrepareFailure({ ...envelope, issue: diagnostic });
 
-  const coordinatorIssue: NonNullable<SemanticProjectionCoordinator['failure']> = diagnostic;
-  type PublicationFailure = Extract<ReturnType<SemanticProjectionCoordinator['nextPublication']>, { failure: unknown }>;
+  const coordinatorIssue: NonNullable<AppProducer['failure']> = diagnostic;
+  type PublicationFailure = Extract<ReturnType<AppProducer['nextPublication']>, { failure: unknown }>;
   const publicationIssue: PublicationFailure['failure']['issue'] = diagnostic;
   type ValidationFailure = Extract<CommitResult, { status: 'rejected' }>;
   const frameIssue: ValidationFailure['issue'] = diagnostic;
@@ -67,7 +76,7 @@ export function declarationCategory(result: ToolParameterCompileResult) {
   const unreachable: never = code;
   return unreachable;
 }
-export const readOriginal = (client: InstanceInteraction, invocationId: string) => client.readReceipt(invocationId);
+export const readOriginal = (client: InstanceInteraction, turnId: string, invocationId: string) => client.readReceipt({ turnId, invocationId });
 export const invoke = (turn: Turn, request: Invocation) => turn.invoke(request);
 export function noInstanceBypass(client: InstanceInteraction, request: Invocation) {
   // @ts-expect-error An instance cannot independently adopt or invoke.

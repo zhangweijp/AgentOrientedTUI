@@ -113,7 +113,11 @@ export function captureExecutionReply(input: unknown, discriminator: Discriminat
 
 export function readExecutionReply(input: unknown, discriminator: Discriminator = 'kind') {
     const reply = captureExecutionReply(input, discriminator);
-    if (reply || !invocationObject(input)) return reply;
+    return reply ?? failedExecutionReply(input, discriminator);
+}
+
+export function failedExecutionReply(input: unknown, discriminator: Discriminator = 'kind') {
+    if (!invocationObject(input)) return;
     try {
         // A malformed or oversized reply can still be correlated to the original pending or business request.
         const field = (key: string): unknown => {

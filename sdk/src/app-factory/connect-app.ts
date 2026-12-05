@@ -4,7 +4,7 @@ import {
     type TUIAppFactory, type ViewToolInvocationTerminal,
 } from '@aotui/core';
 import {
-    captureSnapshotPrepareIssue, createViewOwnedTools, publicFrameIssue, SemanticProjectionCoordinator,
+    AppProducer, captureSnapshotPrepareIssue, publicFrameIssue,
     type ExecutionDiagnostic, type PreparedAppSnapshotDraft,
 } from '@aotui/core/producer';
 import type { AppAuthorContext } from './createApp.js';
@@ -13,9 +13,8 @@ import { ignoreNativePromiseRejection } from './frames.js';
 
 type Send = Parameters<TUIAppFactory['connect']>[0];
 type Identity = { appId: string; instanceId: string };
-type Registry = ReturnType<typeof createViewOwnedTools>;
 export type AuthorServices = Pick<AppAuthorContext, 'appId' | 'desktopId' | 'launchConfig' | 'signal' |
-    'registerLifecycle' | 'requestAttention'> & { projection: SemanticProjectionCoordinator; registry: Registry };
+    'registerLifecycle' | 'requestAttention'> & { producer: AppProducer };
 type Author = (services: AuthorServices) => Promise<void>;
 type Cleanup = { status: 'completed' | 'not-required' } | { status: 'failed'; issue: Issue };
 
@@ -169,7 +168,8 @@ function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: 
         try { ignoreNativePromiseRejection(observer(Object.freeze(record))); }
         catch { /* Local diagnostic observer errors never alter business outcomes or cleanup. */ }
     };
-    const registry = createViewOwnedTools(identity.appId, identity.instanceId, {
+    const producer = new AppProducer(identity.appId, identity.instanceId, {
+        signal,
         onDiagnostic: diagnostic => {
             const observer = diagnosticObserver;
             if (!observer) return;
@@ -177,7 +177,6 @@ function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: 
             catch { /* Local diagnostic observer errors never alter business outcomes or cleanup. */ }
         },
     });
-    const projection = new SemanticProjectionCoordinator({ identity: () => identity, isStopped: () => signal.aborted });
     let opening: Promise<void> | undefined;
     let opened = false;
     let closing: Promise<Cleanup> | undefined;
@@ -233,7 +232,7 @@ function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: 
             if (signal.aborted) return fail(id, stopped);
             try {
                 await runAuthor({
-                    appId: identity.appId as AppID, desktopId, signal, projection, registry,
+                    appId: identity.appId as AppID, desktopId, signal, producer,
                     ...(launchConfig === undefined ? {} : { launchConfig }),
                     registerLifecycle(callbacks) {
                         const { close, onDiagnostic } = dataFields(callbacks, ['close', 'onDiagnostic'], '$.lifecycle');
@@ -254,7 +253,7 @@ function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: 
                     },
                 });
             } catch (error) {
-                return fail(id, signal.aborted ? stopped : projection.failure ? captureSnapshotPrepareIssue(projection.failure) : diagnostic(error));
+                return fail(id, signal.aborted ? stopped : producer.failure ? captureSnapshotPrepareIssue(producer.failure) : diagnostic(error));
             }
             if (signal.aborted) return fail(id, stopped);
             sample(id, true);
@@ -263,13 +262,13 @@ function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: 
     }
 
     function sample(id: string, first = false) {
-        const publication = projection.nextPublication();
+        const publication = producer.nextPublication({ includeViewTypes: first });
         if ('failure' in publication) {
             const { sourceEpoch, issue } = publication.failure;
             const diagnostic = captureSnapshotPrepareIssue(issue);
             return first ? fail(id, diagnostic) : reply(id, { status: 'projection_failed', sourceEpoch, issue: { ...diagnostic } });
         }
-        const result = { status: 'done', frame: frameOf(publication.draft), ...(first ? { viewTypes: registry.viewTypes() } : {}) };
+        const result = { status: 'done', frame: frameOf(publication.draft), ...(publication.viewTypes === undefined ? {} : { viewTypes: publication.viewTypes }) };
         try { checkJsonLimits({ type: 'reply', id, ...identity, ...result }, limits); }
         catch (error) {
             if (!isSnapshotDataError(error)) throw error;
@@ -283,13 +282,13 @@ function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: 
     }
 
     function monitor() {
-        let issue = projection.failure;
-        let epoch = projection.token().epoch;
+        let issue = producer.failure;
+        let epoch = producer.token().epoch;
         const update = (fields: JsonObject) => {
             if (!signal.aborted) send({ type: 'update', ...identity, ...fields });
         };
-        unsubscribe = projection.subscribe(token => {
-            const nextIssue = projection.failure;
+        unsubscribe = producer.subscribe(token => {
+            const nextIssue = producer.failure;
             if (nextIssue !== issue) {
                 clearTimeout(updateTimer);
                 updateTimer = undefined;
@@ -328,8 +327,7 @@ function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: 
                     return { status: 'failed', issue: { code: 'APP_CLEANUP_FAILED', message: 'The App close callback failed.' } };
                 } finally {
                     diagnosticObserver = undefined;
-                    registry.dispose();
-                    projection.close();
+                    producer.close();
                 }
             });
             stop();
@@ -357,9 +355,9 @@ function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: 
             let terminal: ViewToolInvocationTerminal;
             try {
                 terminal = operation === 'tool' && typeof tool === 'string'
-                    ? await registry.invokeTypeTool({ id: JSON.stringify([identity.appId, viewType, tool]), viewType, name: tool },
+                    ? await producer.invokeTypeTool({ id: JSON.stringify([identity.appId, viewType, tool]), viewType, name: tool },
                         receiver, input, context)
-                    : await registry.closeView(viewType, receiver, context);
+                    : await producer.closeView(viewType, receiver, context);
             } catch (error) {
                 const phase = operation === 'tool' && typeof tool === 'string' ? 'tool' : 'closeView';
                 notifyDiagnostic(diagnosticObserver, {

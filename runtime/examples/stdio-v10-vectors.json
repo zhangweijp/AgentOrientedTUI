@@ -2,11 +2,11 @@
   "initialize": {
     "params": {
       "protocol": "aotui-stdio",
-      "majorVersion": 9
+      "majorVersion": 10
     },
     "result": {
       "protocol": "aotui-stdio",
-      "majorVersion": 9,
+      "majorVersion": 10,
       "capabilities": []
     }
   },

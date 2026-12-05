@@ -11,7 +11,7 @@ const grace = 1_000;
 const cleanupFailure = { code: 'APP_CLEANUP_FAILED', message: 'The callback failed.' };
 const stopFailure = { code: 'APP_STOP_FAILED', message: 'Could not confirm stop.' };
 
-function make(options: { failStop?: boolean; terminate?: () => Promise<void> } = {}) {
+function make(options: { failStop?: boolean; failCloseSend?: boolean; terminate?: () => Promise<void> } = {}) {
     const workerCapacity = new WorkerCapacity(1);
     const onRelease = vi.fn();
     const requests: AppExecutionRequest[] = [];
@@ -30,6 +30,7 @@ function make(options: { failStop?: boolean; terminate?: () => Promise<void> } =
                 if (request.kind === 'stop') emit(options.failStop
                     ? { ...base, status: 'failed', issue: stopFailure }
                     : { ...base, status: 'done' });
+                if (request.kind === 'close' && options.failCloseSend) throw Error('Close may have been delivered.');
             },
             terminate,
         };
@@ -121,6 +122,42 @@ it('keeps actual cleanup, a rejected termination, and a later physical exit sepa
     });
     expect(run.onRelease).toHaveBeenCalledOnce();
     expect(run.workerCapacity.getReport().total).toBe(0);
+});
+
+it('receives the original cleanup after close send throws and holds capacity until exit', async () => {
+    const run = make({ failCloseSend: true });
+    await run.host.start();
+    const close = run.host.beginClose();
+    await vi.waitFor(() => expect(close.inspect().failures).toMatchObject([{ code: 'APP_REQUEST_SEND_FAILED' }]));
+    expect(run.terminate).not.toHaveBeenCalled();
+    expect(close.inspect().appCleanup).toMatchObject([{ status: 'pending' }]);
+    run.event(run.cleanupReply({ status: 'completed' }));
+    expect(run.terminate).toHaveBeenCalledOnce();
+    expect(run.workerCapacity.getReport().total).toBe(1);
+    run.exit();
+    const report = await close.completion;
+    expect(report).toMatchObject({ resourcesReleased: true, appCleanup: [{ status: 'completed' }] });
+    expect(run.requests.filter(request => request.kind === 'close')).toHaveLength(1);
+});
+
+it.each([false, true])('settles on detach failure and retries only the unfinished release (%s persistent)', async persistent => {
+    const run = make();
+    run.onRelease.mockImplementationOnce(() => { throw new Error('first detach failure'); });
+    if (persistent) run.onRelease.mockImplementation(() => { throw new Error('still cannot detach'); });
+    await run.host.start();
+    const close = run.host.beginClose();
+    await vi.waitFor(() => expect(run.requests.at(-1)?.kind).toBe('close'));
+    run.event(run.cleanupReply({ status: 'completed' }));
+    run.exit();
+    const first = await close.completion;
+    expect(first).toMatchObject({ resourcesReleased: false, failures: [{ code: 'APP_OWNER_RELEASE_FAILED' }] });
+    expect(run.workerCapacity.getReport().total).toBe(0);
+    const next = await run.host.beginClose().completion;
+    expect(next.resourcesReleased).toBe(!persistent);
+    expect(close.inspect()).toBe(first);
+    expect(run.terminate).toHaveBeenCalledOnce();
+    expect(run.onRelease).toHaveBeenCalledTimes(2);
+    expect(run.requests.filter(request => request.kind === 'close')).toHaveLength(1);
 });
 
 it('keeps a termination rejection learned after grace out of the earlier report', async () => {

@@ -72,7 +72,7 @@ function descriptor(execute?: ai.Tool['execute']) {
     return Object.freeze(tool);
 }
 
-function turn(tool: ai.Tool, execute: NonNullable<ai.Tool['execute']>, llm: LLMConfig = config) {
+function turn(tool: ai.Tool, execute: NonNullable<ai.Tool['execute']>, llm: LLMConfig = config, peers: ContextDrivenSource[] = []) {
     const release = vi.fn();
     const executeTool = vi.fn(async (toolName: string, args: unknown, toolCallId: string) => ({
         toolName, toolCallId, result: await execute(args, { toolCallId, messages: [] }),
@@ -85,7 +85,7 @@ function turn(tool: ai.Tool, execute: NonNullable<ai.Tool['execute']>, llm: LLMC
         })),
     };
     const onAssistantMessage = vi.fn(), onToolResult = vi.fn(), onRunError = vi.fn();
-    const driver = new AgentDriverV2({ sources: [source], llm, onAssistantMessage, onToolResult, onRunError });
+    const driver = new AgentDriverV2({ sources: [source, ...peers], llm, onAssistantMessage, onToolResult, onRunError });
     drivers.push(driver);
     return { driver, source, executeTool, release, onAssistantMessage, onToolResult, onRunError };
 }
@@ -158,7 +158,7 @@ describe('Source tool execution owner', () => {
         await current.driver['run']();
 
         expect(execute).toHaveBeenCalledTimes(1);
-        expect(current.executeTool).toHaveBeenCalledExactlyOnceWith('counter', input, 'owner-call', undefined, expect.any(AbortSignal));
+        expect(current.executeTool).toHaveBeenCalledExactlyOnceWith('counter', input, 'owner-call', expect.any(AbortSignal));
         expect(current.onAssistantMessage).toHaveBeenCalledExactlyOnceWith(assistantMessage);
         expect(current.onToolResult).toHaveBeenCalledExactlyOnceWith({
             role: 'tool', content: [{ type: 'tool-result', toolCallId: 'owner-call', toolName: 'counter',
@@ -307,19 +307,25 @@ describe('Source tool execution owner', () => {
         await measuring.promise;
         try {
             await current.driver.closeToolTurn();
-            await work;
             expect(current.onToolResult).toHaveBeenCalledExactlyOnceWith({ role: 'tool', content: [
                 { type: 'tool-result', toolCallId: 'owner-call', toolName: 'counter', output: { type: 'json', value: { ok: true } } },
             ] }, expect.any(Array));
             expect(current.release).toHaveBeenCalledTimes(1);
         } finally { measured.resolve(); }
-        await vi.waitFor(() => expect(current.release).toHaveBeenCalledTimes(2));
+        await work;
+        expect(current.release).toHaveBeenCalledTimes(2);
         expect(retainFeedback).not.toHaveBeenCalled();
     });
 
     it('delivers one ordered batch while the feedback capture measures and releases its own preparation', async () => {
         const steps: string[] = [];
-        let writes = 0, captured = 0, currentCapture = 0;
+        let writes = 0, captured = 0, currentCapture = 0, peerCaptures = 0;
+        const peer: ContextDrivenSource = { name: 'peer', onUpdate: () => () => {}, async getContext() {
+            const id = ++peerCaptures;
+            if (id > 1) expect(currentCapture).toBe(0);
+            steps.push('peer-capture:' + id);
+            return { messages: [], tools: {}, release() { steps.push('peer-release:' + id); } };
+        } };
         const fetch = vi.fn(async (_url: string, init: RequestInit) => {
             expect(currentCapture).toBe(1);
             expect(JSON.parse(String(init.body)).tools.map((tool: { function: { name: string } }) => tool.function.name)).toEqual(['counter']);
@@ -340,7 +346,7 @@ describe('Source tool execution owner', () => {
         const current = turn(descriptor(execute), execute, { ...config,
             provider: { id: 'compatible-owner', baseURL: 'https://fixture.invalid/v1' },
             inputBudget: () => ({ contextWindow: 10_000, maxOutputTokens: 100 }),
-        });
+        }, [peer]);
         const capture = current.source.getContext;
         current.source.getContext = async () => {
             const original = await capture();
@@ -354,21 +360,22 @@ describe('Source tool execution owner', () => {
             }, async fitModelBudget(measure, feedback) {
                 if (!feedback) return { measurement: await measure(original) };
                 expect(writes).toBe(2);
-                expect(currentCapture).toBe(1);
+                expect(currentCapture).toBe(0);
                 steps.push('feedback:' + id);
                 const report = { report_id: 'measured' };
                 return { measurement: await measure(original, report), feedback: report };
             } };
         };
         current.onToolResult.mockImplementation(() => {
-            expect(currentCapture).toBe(1);
+            expect(currentCapture).toBe(0);
             steps.push('deliver');
         });
 
         await current.driver['run']();
 
         expect(fetch).toHaveBeenCalledOnce();
-        expect(steps).toEqual(['adopt:1', 'owner-call', 'next-call', 'feedback:2', 'release:2', 'deliver', 'release:1']);
+        expect(steps).toEqual(['peer-capture:1', 'adopt:1', 'owner-call', 'next-call', 'peer-release:1', 'release:1',
+            'peer-capture:2', 'feedback:2', 'peer-release:2', 'release:2', 'deliver']);
         expect(current.onToolResult).toHaveBeenCalledExactlyOnceWith({ role: 'tool', content: [
             { type: 'tool-result', toolCallId: 'owner-call', toolName: 'counter', output: { type: 'json', value: {
                 result: { writes: 1 }, window_budget: { report_id: 'measured' },
@@ -405,13 +412,48 @@ describe('Source tool execution owner', () => {
         try {
             await current.driver.closeToolTurn();
             expect(scratchReleased).toHaveBeenCalledOnce();
-            await work;
             expect(current.executeTool).toHaveBeenCalledOnce();
             expect(current.onToolResult).toHaveBeenCalledExactlyOnceWith({ role: 'tool', content: [
                 { type: 'tool-result', toolCallId: 'owner-call', toolName: 'counter', output: { type: 'json', value: { saved: true } } },
             ] }, expect.any(Array));
         } finally { proceed.resolve(); }
         await work;
+    });
+
+    it.each([false, true])('delivers a finished batch while its peer Context is returning (feedback=%s)', async feedback => {
+        controlledModel();
+        const started = barrier(), returnPeer = barrier();
+        const release = vi.fn(async () => { started.resolve(); await returnPeer.promise; });
+        const peer: ContextDrivenSource = {
+            name: 'peer', onUpdate: () => () => {},
+            getContext: vi.fn(async () => ({ messages: [], tools: {}, release })),
+        };
+        const execute = vi.fn(async () => ({ saved: true }));
+        const current = turn(descriptor(execute), execute, feedback
+            ? { ...config, inputBudget: () => ({ contextWindow: 110, maxOutputTokens: 10 }) }
+            : config, [peer]);
+        if (feedback) {
+            const capture = current.source.getContext;
+            const measurement = { method: 'utf8-bytes' as const, inputBytes: 1, safety: 0, estimated: 1, inputLimit: 100, outputReserved: 10 };
+            vi.spyOn(LLMClient.prototype, 'createInputMeasurement').mockResolvedValue(async () => measurement);
+            current.source.getContext = async () => ({ ...await capture(), fitModelBudget: async () => ({ measurement }) });
+        }
+        const work = current.driver['run']();
+        try {
+            await started.promise;
+            let closed = false;
+            const close = current.driver.closeToolTurn().then(() => { closed = true; });
+            await vi.waitFor(() => expect(closed).toBe(true));
+            await close;
+            expect(execute).toHaveBeenCalledOnce();
+            expect(current.onToolResult).toHaveBeenCalledOnce();
+            expect(release).toHaveBeenCalledOnce();
+            expect(peer.getContext).toHaveBeenCalledOnce();
+            expect(current.driver.getState()).toBe('executing');
+        } finally { returnPeer.resolve(); await work; }
+        expect(release).toHaveBeenCalledOnce();
+        expect(current.release).toHaveBeenCalledOnce();
+        expect(peer.getContext).toHaveBeenCalledOnce();
     });
 
     it('keeps a single effect and the existing unknown error mapping when execution throws', async () => {
@@ -423,7 +465,7 @@ describe('Source tool execution owner', () => {
         await current.driver['run']();
 
         expect(effects).toBe(1);
-        expect(current.executeTool).toHaveBeenCalledExactlyOnceWith('counter', input, 'owner-call', undefined, expect.any(AbortSignal));
+        expect(current.executeTool).toHaveBeenCalledExactlyOnceWith('counter', input, 'owner-call', expect.any(AbortSignal));
         expect(current.onAssistantMessage).toHaveBeenCalledExactlyOnceWith(assistantMessage);
         expect(current.onToolResult).toHaveBeenCalledExactlyOnceWith({
             role: 'tool', content: [{ type: 'tool-result', toolCallId: 'owner-call', toolName: 'counter',

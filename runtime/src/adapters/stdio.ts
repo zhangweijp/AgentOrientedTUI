@@ -9,7 +9,7 @@ import { DESKTOP_TOOL_NAMES } from './public-tool-name.js';
 import { adoptPresentation, type WindowState } from './standard-invocation.js';
 
 function present(desktop: IDesktop, turn: Turn<RunningApp>, id: string, params: RecordValue) {
-    only(params, ['turnId', 'apps', 'catalog', 'capabilities', 'entrances', 'compact', 'excludedTools']);
+    only(params, ['turnId', 'apps', 'catalog', 'capabilities', 'entrances', 'compact', 'includeInstruction', 'excludedTools']);
     if (!Array.isArray(params.apps)) error('INVALID_REQUEST', 'Provide apps as an array.');
     const caps = strings(params.capabilities, 'capabilities').map(key => {
         if (!Object.hasOwn(DESKTOP_TOOL_NAMES, key)) error('INVALID_REQUEST', 'Unknown Desktop capability.');
@@ -62,14 +62,15 @@ function present(desktop: IDesktop, turn: Turn<RunningApp>, id: string, params: 
     });
     const result = projectDesktop({ turn, apps: selected, catalog, capabilities: caps,
         entrances: params.entrances as readonly ToolEntrance[] | undefined,
-        compact: optionalBoolean(params, 'compact') === true,
+        compact: optionalBoolean(params, 'compact') === true, includeInstruction: optionalBoolean(params, 'includeInstruction'),
         excludedTools: params.excludedTools as Parameters<typeof projectDesktop>[0]['excludedTools'] });
     if (result.status === 'rejected') return { status: 'rejected', issues: result.issues, systemIssues: result.systemIssues };
     const adoption = { turnId: id, ...result.adoption };
     // Reserve the bridge fields for a subsequent adoption request before returning the candidate.
     if (Buffer.byteLength(JSON.stringify({ id: 0, method: 'adoptTurn', params: { turnId: id, presentation: adoption } })) > maxRequestBytes)
         return { status: 'rejected', issue: { code: 'TURN_SELECTION_INVALID', message: 'The candidate exceeds the stdio adoption request limit.' } };
-    return { status: 'ready', views: result.views, desktop: result.desktop, instruction: result.instruction, adoption,
+    return { status: 'ready', views: result.views, desktop: result.desktop,
+        ...(result.instruction === undefined ? {} : { instruction: result.instruction }), adoption,
         ptcTools: result.ptcTools, refs: result.refs,
         tools: result.tools.map(({ name, description, inputSchema: schema, route }) => ({
             name, description, schema, ...route,
@@ -86,9 +87,9 @@ const standard: StandardStdio = {
         const result = adoptPresentation(desktop, turn, { status: 'ready', turn,
             adoption: adoption as unknown as PresentationAdoption });
         if (result.status === 'rejected') return result;
-        return { status: 'adopted', cleanupIssues: result.cleanupIssues, async invokeNative(params) {
+        return { status: 'adopted', cleanupIssues: result.cleanupIssues, async invokeNative(params, signal) {
             const invoked = await result.invokeNative(text(params, 'name'), params.args, text(params, 'callId'), {
-                ...waitOptions(params), windowState: params.windowState as WindowState | undefined,
+                ...waitOptions(params), signal, windowState: params.windowState as WindowState | undefined,
             });
             if (invoked.kind !== 'openApp') return invoked;
             const { appId, instanceId } = invoked.result;

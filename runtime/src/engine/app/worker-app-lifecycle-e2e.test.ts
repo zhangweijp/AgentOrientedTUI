@@ -140,7 +140,7 @@ it('a Desktop joins actual App initialization and waits for one late-registered 
     }
 });
 
-it('shares the Tool across two pages, isolates App instances, and replays failed writes without entering again', async () => {
+it('shares the Tool across two pages, isolates App instances, and preserves receipts for failed writes without entering again', async () => {
     const { modulePath, folder } = await engine.app(`
         import { appendFileSync } from 'node:fs';
         import { createApp, defineViewType } from ${JSON.stringify(authorSdk)};
@@ -200,12 +200,14 @@ it('shares the Tool across two pages, isolates App instances, and replays failed
         const failed = await turn.invoke(save);
         expect(failed).toMatchObject({ status: 'completed', admitted: true, result: { success: false,
             error: { code: 'POST_WRITE_FAILED' }, data: { saved: true } } });
-        expect(await turn.invoke(save)).toEqual(failed);
+        expect(await turn.invoke(save)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
+        expect(await apps[0]!.readReceipt({ turnId: turn.id, invocationId: save.invocationId })).toEqual(failed);
         const throws = { ...save, invocationId: 'throw', viewId: first.views[1].id, args: { mode: 'throw' } };
         const unknown = await turn.invoke(throws);
         expect(unknown).toMatchObject({ status: 'unknown', admitted: true });
         expect(JSON.stringify(unknown)).not.toContain('private failure');
-        expect(await turn.invoke(throws)).toEqual(unknown);
+        expect(await turn.invoke(throws)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
+        expect(await apps[0]!.readReceipt({ turnId: turn.id, invocationId: throws.invocationId })).toEqual(unknown);
         await expect(turn.invoke({ ...save, appId: second.appId, toolId: second.tools[0].id, viewId: second.views[1].id,
             args: { mode: 'complete' } })).resolves.toMatchObject({ status: 'completed', admitted: true,
                 result: { success: true, data: { file: 'Beta.txt' } } });

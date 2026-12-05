@@ -9,7 +9,7 @@ import { AgentDriverV2, type AgentDriverV2Config, type MessageWithTimestamp, typ
 import {
     createRuntime, type AppExecutionBackend, type AppExecutionEvent, type AppExecutionProjection, type RunningApp,
 } from '@aotui/runtime';
-import { fixtureProvider, modelCall, observeOne, watchUntil } from '../fixtures/batch-two-support.mjs';
+import { fixtureProvider, modelCall, observeOne, trackProviderInvocations, watchUntil } from '../fixtures/batch-two-support.mjs';
 
 const inputSchema = {
     type: 'object', properties: { value: { type: 'string' } },
@@ -53,7 +53,7 @@ type ExecutionReply = Extract<AppExecutionEvent, { kind: 'reply' }>;
 type ReplyBody<T extends ExecutionReply = ExecutionReply> = T extends ExecutionReply
     ? Omit<T, 'kind' | 'id' | 'appId' | 'instanceId'> : never;
 
-function runtimeWithPeers(peers: Map<string, Peer>) {
+function runtimeWithPeers(peers: Map<string, Peer>, maxWorkers?: number) {
     const observed: string[] = [];
     const backend: AppExecutionBackend = {
         start({ installationId, appId, instanceId }, emit) {
@@ -94,7 +94,8 @@ function runtimeWithPeers(peers: Map<string, Peer>) {
             };
         },
     };
-    return { runtime: createRuntime({ executionBackends: { integration: backend } }), observed };
+    return { runtime: createRuntime({ executionBackends: { integration: backend },
+        ...(maxWorkers === undefined ? {} : { worker: { maxWorkers } }) }), observed };
 }
 
 async function writeEvidence(name: string, facts: unknown) {
@@ -125,6 +126,8 @@ it.each([
         expect(receiver).toBeDefined();
         expect(await turn.invoke({ kind: 'tool', appId: app.appId, toolId: snapshot.tools[0]!.id, viewId: receiver!.id,
             invocationId: 'fault', args: {} })).toMatchObject({ status: 'completed', result: { success: true } });
+        expect(turn.inspectRef('privacy.work.text', 'value')).toEqual({ status: 'ready', value: 'pre-fault-ref' });
+        expect(turn.release()).toEqual([]);
         const source = new SemanticAOTUIDrivenSource(desktop, { includeInstruction: false });
         try {
             const next = await source.getContext();
@@ -134,7 +137,6 @@ it.each([
                 expect(messages).toContain(path);
                 expect(messages).not.toContain('PRIVATE_CONTEXT_COMMAND_KEY');
                 expect(messages).not.toContain('PRIVATE_CONTEXT_COMMAND_VALUE');
-                expect(turn.inspectRef('privacy.work.text', 'value')).toEqual({ status: 'ready', value: 'pre-fault-ref' });
             } finally { await next.release?.(); }
         } finally { source.dispose(); }
         expect(turn.release()).toEqual([]);
@@ -222,6 +224,11 @@ it('sends frozen page A when it changes during B sampling and rejects only revok
         try {
             const prior = await source.getContext();
             await prior.adopt!();
+            if (change === 'release') {
+                expect(await prior.executeTool!('second_app-Workspace-run', { args: { value: 'prior' } }, 'retained-b'))
+                    .toMatchObject({ outcomeStatus: 'succeeded' });
+            }
+            await prior.release!();
             const watchTurn = vi.spyOn(desktop, 'beginTurn');
             observed.length = 0;
             let changes = 0;
@@ -248,8 +255,6 @@ it('sends frozen page A when it changes during B sampling and rejects only revok
             if (change === 'release') {
                 expect(provider.requests).toHaveLength(0);
                 expect(errors).toMatchObject([{ code: 'TURN_NOT_ACTIVE' }]);
-                expect(await prior.executeTool!('second_app-Workspace-run', { args: { value: 'prior' } }, 'retained-b'))
-                    .toMatchObject({ outcomeStatus: 'succeeded' });
                 expect(b.calls).toEqual(['prior']);
             } else {
                 expect(errors).toEqual([]);
@@ -288,12 +293,9 @@ it('executes and replays two legitimate Provider calls that reuse a request-loca
     const worker = peer('Workspace body');
     const { runtime } = runtimeWithPeers(new Map([['test', worker]]));
     const provider = await fixtureProvider();
-    const admitted: string[] = [];
-    const desktop = await runtime.createDesktop({ policyForApp: () => ({
-        project: ({ source }) => ({ views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), refs: [], closeViewIds: [] }),
-        authorize: ({ invocationId }) => { admitted.push(invocationId); return true; },
-        canReadReceipt: () => true,
-    }) });
+    const admitted: Array<{ turnId: string; invocationId: string }> = [];
+    const desktop = await runtime.createDesktop();
+    const identify = trackProviderInvocations(desktop);
     desktop.registerApp({ installationId: 'test', name: 'test_app', backend: 'integration' });
     const app = await desktop.openApp('test');
     const source = new SemanticAOTUIDrivenSource(desktop, { includeInstruction: false });
@@ -314,7 +316,9 @@ it('executes and replays two legitimate Provider calls that reuse a request-loca
         const rawId = 'request-local-1';
         for (const value of ['first', 'second']) {
             append({ role: 'user', content: value });
-            provider.replyNext({ label: value, calls: [modelCall(rawId, 'test_app-Workspace-run', { args: { value } })] });
+            provider.replyNext({ label: value, calls: [modelCall(rawId, 'test_app-Workspace-run', { args: { value } })],
+                beforeReply() { admitted.push(identify(rawId)); },
+            });
             await driver.trigger();
             await watchUntil(() => driver.getState() === 'idle' &&
                 (errors.length || provider.failures.length || provider.requests.some(request => request.label === value)));
@@ -324,10 +328,10 @@ it('executes and replays two legitimate Provider calls that reuse a request-loca
         expect(worker.calls).toEqual(['first', 'second']);
         expect(results).toMatchObject(['first', 'second'].map(value =>
             ({ toolCallId: rawId, outcomeStatus: 'succeeded', result: { value } })));
-        expect(new Set(admitted).size).toBe(2);
-        expect(admitted).not.toContain(rawId);
-        for (const [index, invocationId] of admitted.entries())
-            expect(await app.readReceipt(invocationId)).toMatchObject({ status: 'completed', admitted: true, result: { success: true,
+        expect(new Set(admitted.map(call => call.turnId)).size).toBe(2);
+        expect(admitted.map(call => call.invocationId)).not.toContain(rawId);
+        for (const [index, lookup] of admitted.entries())
+            expect(await app.readReceipt(lookup)).toMatchObject({ status: 'completed', admitted: true, result: { success: true,
                 data: { value: worker.calls[index] } } });
 
         append({ role: 'user', content: 'recap' });
@@ -355,7 +359,7 @@ it('executes and replays two legitimate Provider calls that reuse a request-loca
 it('uses the configured Host directory limit and adopts more than 128 actual sources', async () => {
     const maxApps = 150;
     const peers = new Map<string, Peer>();
-    const { runtime, observed } = runtimeWithPeers(peers);
+    const { runtime, observed } = runtimeWithPeers(peers, 256);
     const provider = await fixtureProvider();
     const desktop = await runtime.createDesktop();
     const issueClient = vi.spyOn(desktop, 'getRunningApp');

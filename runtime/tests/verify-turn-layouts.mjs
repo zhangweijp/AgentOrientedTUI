@@ -75,12 +75,13 @@ async function verifyPython(left, right, parent) {
         const native = await choose();
         const nativeCall = () => native.bound.invokeNative(name, { view_id: native.target, args: { text: native.source }, refSlots: ['text'] }, 'copy');
         const copied = complete((await nativeCall()).result);
-        assert.deepEqual((await nativeCall()).result, copied);
+        issue((await nativeCall()).result, 'INVOCATION_ALREADY_ADMITTED');
+        assert.deepEqual(await app.readReceipt({ turnId: native.turn.id, invocationId: copied.invocationId }), copied);
         assert.equal(await readFile(b, 'utf8'), 'Original A');
         native.turn.release();
         const ptc = await choose();
         const edited = complete((await ptc.bound.invokePtc(name, { view_id: ptc.target, args: { text: 'Written by PTC' } }, undefined, 'edit', 1)).result);
-        assert.deepEqual(await app.readReceipt(edited.invocationId), edited);
+        assert.deepEqual(await app.readReceipt({ turnId: edited.turnId, invocationId: edited.invocationId }), edited);
         assert.equal(await readFile(a, 'utf8'), 'Original A');
         assert.equal(await readFile(b, 'utf8'), 'Written by PTC');
         assert.deepEqual(ptc.turn.release(), []);
@@ -163,7 +164,7 @@ async function verify(layout) {
         } });
         assert.equal(bound?.status, 'adopted', JSON.stringify(outer));
         issue(outer, 'TURN_NOT_ACTIVE');
-        assert.equal(bound.turnScope, desktop.getTurnScope(turn));
+        assert.equal(bound.turnId, turn.id);
         issue(left.adapter.adoptPresentation(desktop, turn, plan), 'TURN_NOT_ACTIVE');
         const name = app.appId + '-Page-write';
         const source = app.appId + '.page.text';
@@ -171,17 +172,18 @@ async function verify(layout) {
         const call = () => bound.invokeNative(name, { args: { text: source }, refSlots: ['text'] }, 'copy');
         const native = await call();
         assert.equal(native.result?.status, 'completed', JSON.stringify(native));
-        assert.deepEqual(await call(), native);
+        issue((await call()).result, 'INVOCATION_ALREADY_ADMITTED');
         assert.equal(native.result.invocationId, bound.deriveInvocationId('copy'));
-        assert.deepEqual(await turn.invoke({ kind: 'tool', invocationId: native.result.invocationId, appId: app.appId,
-            toolId: tool.id, viewId: entry.observation.views[0].id, args: { text: source }, refSlots: ['text'] }), native.result);
-        assert.deepEqual(await app.readReceipt(native.result.invocationId), native.result);
+        issue(await turn.invoke({ kind: 'tool', invocationId: native.result.invocationId, appId: app.appId,
+            toolId: tool.id, viewId: entry.observation.views[0].id, args: { text: source }, refSlots: ['text'] }), 'INVOCATION_ALREADY_ADMITTED');
+        assert.deepEqual(await app.readReceipt({ turnId: native.result.turnId, invocationId: native.result.invocationId }), native.result);
         const ptc = slot => bound.invokePtc(name, { args: { text: 'Slot ' + slot } }, undefined, 'compose', slot);
         const one = await ptc(1), two = await ptc(2);
         assert.equal(one.result?.status, 'completed', JSON.stringify(one));
         assert.equal(two.result?.status, 'completed', JSON.stringify(two));
         assert.notEqual(one.result.invocationId, two.result.invocationId);
-        assert.deepEqual(await ptc(1), one);
+        issue((await ptc(1)).result, 'INVOCATION_ALREADY_ADMITTED');
+        assert.deepEqual(await app.readReceipt({ turnId: turn.id, invocationId: one.result.invocationId }), one.result);
         assert.equal(await readFile(a, 'utf8'), 'Original A');
         assert.equal(await readFile(b, 'utf8'), 'Original A\nSlot 1\nSlot 2\n');
         assert.deepEqual(turn.release(), []);

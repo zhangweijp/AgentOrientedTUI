@@ -1,6 +1,6 @@
 import { checkJsonLimits, checkWireJson, isSnapshotDataError, SnapshotDataError, type AppID, type Issue, type JsonObject, type JsonValue, type ToolDescriptor, type ViewSnapshot } from '@aotui/core';
 import { captureSnapshotDraftEnvelope, captureViewTypes, createHostedAppInteraction, createSnapshotCore, SNAPSHOT_SCHEMA_VERSION,
-    type AppInteractionPolicy, type CommitResult, type SnapshotDraftEnvelope } from '@aotui/core/host';
+    type CommitResult, type SnapshotDraftEnvelope } from '@aotui/core/host';
 import { exact, invocationObject, isSourceEpoch, text, EXECUTION_MESSAGE_LIMITS, WORKER_MESSAGE_LIMITS } from '../worker-message-capture.js';
 import type { ExecutionViewType } from '../../spi/runtime/execution-backend.js';
 
@@ -127,12 +127,12 @@ export class SemanticSnapshotReceiver {
         this.core = createSnapshotCore({ appId, instanceId });
     }
 
-    interaction(policy: AppInteractionPolicy, sampleProjection: SampleProjection, canExposeTools: boolean,
+    interaction(sampleProjection: SampleProjection, toolsEnabled: boolean,
         checkDispatch: NonNullable<HostOptions['checkDispatch']>) {
         if (this.attached) throw new Error('The App already owns an interaction source.');
         const hosted = createHostedAppInteraction(this.core.store, {
             appId: this.appId, instanceId: this.instanceId, ...(this.now === undefined ? {} : { now: this.now }),
-            policy, sampleProjection, checkDispatch, canExposeTools: () => canExposeTools,
+            sampleProjection, checkDispatch, canExposeTools: () => toolsEnabled,
         });
         this.attached = true;
         return hosted;

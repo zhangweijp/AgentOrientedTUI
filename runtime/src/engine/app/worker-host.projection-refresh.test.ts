@@ -124,7 +124,7 @@ it('tracks timed-out pulls as real work until their replies and rejects further 
             expect(turn.release()).toEqual([]);
         }
         const refused = turns.beginTurn();
-        expect(await observeOne(refused, host.interaction)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
+        expect(await observeOne(refused, host.interaction)).toMatchObject({ status: 'rejected', issue: { code: 'APP_OBSERVE_STALLED' } });
         expect(refused.release()).toEqual([]);
         expect(requests.filter(request => request.kind === 'observe')).toHaveLength(4);
         done(original[0]!.id, 2, 'discarded');

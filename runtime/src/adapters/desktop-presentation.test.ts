@@ -25,7 +25,6 @@ function appFixture(id: string) {
             inputSchema: { type: 'object', properties: { value: { type: 'integer' } }, required: ['value'], additionalProperties: false } }],
         refs: [{
             viewId: 'a_1', refId: 'number', valueSchema: { type: 'integer' },
-            consumers: [{ appId, instanceId, viewId: 'b_2', viewInstanceId: 'm:2' }],
         }],
     };
     const app = { appId, instanceId, installationId: id, registrationId: id + '-registration', name: id, status: 'running' } as const satisfies AppDiscoveryInfo;
@@ -40,36 +39,29 @@ const identityOf = ({ appId, instanceId }: AppObservation) => ({ appId, instance
 function bindApp(initial: FixtureApp) {
     const identity = identityOf(initial.snapshot);
     const core = createSnapshotCore(identity);
-    let source = initial.snapshot;
     let epoch = 0;
-    const policy = vi.fn(() => ({
-        refs: source.refs.map(({ viewId, refId, consumers }) => ({ viewId, refId, ...(consumers ? { consumers } : {}) })),
-        views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds.map(id => {
-            const tool = source.tools.find(entry => entry.id === id)!;
-            return JSON.stringify([source.appId, tool.viewType, tool.name]);
-        }) })),
-        closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
-    }));
+    const retain = vi.fn();
     const interaction = createAppInteraction(core.store, {
         ...identity,
-        policy: { project: policy, authorize: () => true, canReadReceipt: () => true },
-        execution: { retain: () => ({
-            execution: { resolve: () => ({ execute({ effectiveArgs }, original) {
-                return { status: 'completed', result: { success: true, data: { effectiveArgs, original: original ?? null } } };
-            } }) },
-            retainExecution: () => () => {}, release() {},
-        }) },
+        execution: { retain() {
+            retain();
+            return {
+                execution: { resolve: () => ({ execute({ effectiveArgs }, original) {
+                    return { status: 'completed', result: { success: true, data: { effectiveArgs, original: original ?? null } } };
+                } }) },
+                retainExecution: () => () => {}, release() {},
+            };
+        } },
     });
 
     function publish({ snapshot, refValue, context }: FixtureApp) {
-        source = snapshot;
-        const tools = source.tools.map(tool => {
+        const tools = snapshot.tools.map(tool => {
             const compiled = compileToolParameters(tool.inputSchema);
             if (!compiled.ok) throw new Error(JSON.stringify(compiled.issue));
-            return { ...tool, id: JSON.stringify([source.appId, tool.viewType, tool.name]), inputSchema: compiled.contract.schema };
+            return { ...tool, id: JSON.stringify([snapshot.appId, tool.viewType, tool.name]), inputSchema: compiled.contract.schema };
         });
-        const ids = new Map(source.tools.map((tool, index) => [tool.id, tools[index]!.id]));
-        const views = source.views.map(view => ({ ...view, toolIds: view.toolIds.map(id => ids.get(id)!) }));
+        const ids = new Map(snapshot.tools.map((tool, index) => [tool.id, tools[index]!.id]));
+        const views = snapshot.views.map(view => ({ ...view, toolIds: view.toolIds.map(id => ids.get(id)!) }));
         const types = [...new Set(views.map(view => view.type))].map((name): MinimalViewType => {
             const view = views.find(page => page.type === name)!;
             const single = tools.some(tool => tool.viewType === name && tool.multiplicity === 'single');
@@ -81,7 +73,7 @@ function bindApp(initial: FixtureApp) {
                 })),
             };
         });
-        const refs = Object.fromEntries(source.refs.map(({ refId: id, viewId, valueSchema }) => {
+        const refs = Object.fromEntries(snapshot.refs.map(({ refId: id, viewId, valueSchema }) => {
             const owner = views.find(view => view.id === viewId)!;
             const payload = refValue ?? (valueSchema.type === 'array' ? [] : valueSchema.type === 'string' ? 'Seven' : 7);
             return [JSON.stringify([viewId, owner.viewInstanceId, id]), {
@@ -97,7 +89,7 @@ function bindApp(initial: FixtureApp) {
     }
 
     publish(initial);
-    return { core, interaction, policy, publish, async close() {
+    return { core, interaction, retain, publish, async close() {
         interaction.close();
         await interaction.whenClosed();
         core.lifecycle.dispose();
@@ -260,11 +252,11 @@ describe('shared Desktop projection', () => {
             expect(restored.instruction).not.toContain('Available references');
             expect(restored.adoption.apps).toEqual([{
                 ...identityOf(snapshot), views: [{ viewId: 'a_1', toolIds: [toolId('notes')] }],
-                refs: [{ viewId: 'a_1', refId: 'number', consumers: original[0]?.refs[0]?.consumers }],
+                refs: [{ viewId: 'a_1', refId: 'number' }],
                 closeViewIds: ['a_1', 'b_2'],
             }]);
             expect(restored.turn).toBe(input.turn);
-            expect(sources[0]?.policy).toHaveBeenCalledTimes(1);
+            expect(sources[0]?.retain).toHaveBeenCalledTimes(1);
             expect(sources[0]?.core.store.inspect().activeHolds).toBe(1);
             expect(restored.tools.map(tool => tool.name)).toContain(DESKTOP_TOOL_NAMES.inspectRef);
             expect(nativeInvocation(restored, 'notes-File-write', { view_id: 'a_1', args: { value: 'notes.a_1.number' }, refSlots: ['value'] }, 'same'))
@@ -437,7 +429,7 @@ it('does not choose a winner when two sampled instances claim one App ID', async
         await expect(preparing.observe(sources.map(source => source.interaction))).resolves.toMatchObject({ status: 'rejected' });
         expect(() => projectDesktop({ turn: preparing, apps: [], catalog: [], capabilities: [] }))
             .toThrow(expect.objectContaining({ code: 'TURN_NOT_ACTIVE' }));
-        expect(sources.every(source => source.policy.mock.calls.length === 0)).toBe(true);
+        expect(sources.every(source => source.retain.mock.calls.length === 0)).toBe(true);
     } finally {
         coordinator.close();
         await Promise.all(sources.map(source => source.close()));
@@ -564,7 +556,7 @@ it('leaves authored links in place without generating a Ref directory or changin
     expect(markup).not.toContain('$ref.');
     expect(projection.refs.map(({ ref }) => ref.refId)).toEqual(['number']);
     expect(projection.adoption.apps[0]?.refs).toEqual([{
-        viewId: 'a_1', refId: 'number', consumers: snapshot.refs[0]!.consumers,
+        viewId: 'a_1', refId: 'number',
     }]);
 });
 
@@ -633,10 +625,10 @@ it('keeps plans bound to the original Turn when both observations have identical
     };
     const originalValue = 'before\u001b\0after';
     const source = bindApp({ snapshot, refValue: originalValue, context: { version: 1 } });
-    const desktop = createTurnCoordinator();
+    const desktop = createTurnCoordinator(), other = createTurnCoordinator();
     try {
-        const prepare = async () => {
-            const turn = desktop.beginTurn();
+        const prepare = async (coordinator = desktop) => {
+            const turn = coordinator.beginTurn();
             expect(await turn.observe([source.interaction])).toMatchObject({ status: 'observed', apps: [{ status: 'observed' }] });
             const plan = projectDesktop({ turn, apps: [identityOf(snapshot)], catalog: [{ app }], capabilities: ['inspectRef'] });
             return { turn, plan };
@@ -646,7 +638,7 @@ it('keeps plans bound to the original Turn when both observations have identical
         expect(first.turn.adopt(selectionFor(first.plan))).toMatchObject({ status: 'adopted' });
         const latestValue = 'later\u001b\0value';
         source.publish({ snapshot, refValue: latestValue, context: { version: 2 } });
-        const latest = await prepare();
+        const latest = await prepare(other);
         expect(latest.plan.adoption.apps).toEqual(first.plan.adoption.apps);
         expect(latest.plan.views).toEqual(first.plan.views);
         expect(latest.turn.adopt(selectionFor(first.plan))).toMatchObject({ status: 'rejected' });
@@ -668,7 +660,7 @@ it('keeps plans bound to the original Turn when both observations have identical
             result: { data: { effectiveArgs: { value: literal }, original: { version: 2 } } },
         });
     } finally {
-        desktop.close();
+        desktop.close(); other.close();
         expect(source.core.store.inspect().activeHolds).toBe(0);
         await source.close();
     }

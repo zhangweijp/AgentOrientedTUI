@@ -1,8 +1,8 @@
-import type { AppExecutionBackend, AppExecutionEvent, AppExecutionHandle, AppExecutionLaunch } from '../spi/runtime/execution-backend.js';
+import type { AppExecutionBackend, AppExecutionEvent, AppExecutionHandle, AppExecutionIssue, AppExecutionLaunch } from '../spi/runtime/execution-backend.js';
 
 export type TransportEvent = AppExecutionEvent
     | (Readonly<{ kind: 'waitFailed'; id: string }> &
-        (Readonly<{ error: Error }> | Readonly<{ appId: string; instanceId: string }>));
+        (Readonly<{ error: Error }> | Readonly<{ appId: string; instanceId: string; issue?: AppExecutionIssue; requestUncertain?: boolean }>));
 export type TransportEvents = (event: TransportEvent) => void;
 export const startupControl = Symbol('execution startup control');
 

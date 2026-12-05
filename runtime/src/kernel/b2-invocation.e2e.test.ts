@@ -127,16 +127,17 @@ it('uses the frozen close Context across a normal page update and replays the or
         expect(await f.app.preview()).toMatchObject({ status: 'previewed', views: [{ id: 'detail', viewInstanceId: id, body: 'B' }] });
         const close = original.close('close-once');
         const first = await original.turn.invoke(close);
-        expect(first).toMatchObject({ ...success, appId: f.app.appId, instanceId: f.app.instanceId, invocationId: 'close-once',
+        expect(first).toMatchObject({ ...success, appId: f.app.appId, instanceId: f.app.instanceId, turnId: original.turn.id, invocationId: 'close-once',
             result: { success: true, data: { label: 'A', order: ['B'] } } });
         expect(await f.app.preview()).toMatchObject({ status: 'previewed', views: [] });
-        expect(await original.turn.invoke(close)).toEqual(first);
+        expect(await original.turn.invoke(close)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
         expect(await original.turn.invoke(original.close('new-close'))).toMatchObject(revoked);
+        expect(original.turn.release()).toEqual([]);
         const retired = await adopt(f.desktop, f.app);
         expect(original.turn.isCurrent).toBe(false);
         expect(retired.snapshot.views).toEqual([]);
-        expect(await f.app.readReceipt('close-once')).toEqual(first);
-        expect(await f.desktop.readReceipt({ appId: f.app.appId, instanceId: f.app.instanceId, invocationId: 'close-once' })).toEqual(first);
+        expect(await f.app.readReceipt({ turnId: original.turn.id, invocationId: 'close-once' })).toEqual(first);
+        expect(await f.desktop.readReceipt({ appId: f.app.appId, instanceId: f.app.instanceId, turnId: original.turn.id, invocationId: 'close-once' })).toEqual(first);
     } finally { await f.dispose(); }
 }, 10_000);
 
@@ -151,6 +152,7 @@ it('rejects the original close after a replacement with the same single public I
         expect(preview.views[0]!.viewInstanceId).not.toBe(original.snapshot.views[0]!.viewInstanceId);
         expect(await original.turn.invoke(original.close('old-opening'))).toMatchObject(revoked);
         expect(await f.app.preview()).toEqual(preview);
+        expect(original.turn.release()).toEqual([]);
         const replacement = await adopt(f.desktop, f.app, true);
         expect(await original.turn.invoke(original.close('retired-turn'))).toMatchObject({
             status: 'rejected', admitted: false, issue: { code: 'TURN_NOT_ACTIVE' },
@@ -170,27 +172,32 @@ it('preserves one real invocation across wait cancellation, a new Turn and a lat
         const wait = original.turn.invoke(work, { signal: abort.signal });
         await vi.waitFor(() => expect(existsSync(f.entered)).toBe(true), { timeout: 3000 });
         const close = original.close('close-while-busy'), other = original.work('C');
-        const duplicate = original.turn.invoke(work);
+        const duplicate = original.turn.invoke(work, { timeoutMs: 20 });
         abort.abort();
         expect(await wait).toMatchObject({ status: 'pending', admitted: true, invocationId: 'A' });
-        expect(await f.app.readReceipt('A')).toMatchObject({ status: 'pending', admitted: true });
+        expect(await f.app.readReceipt({ turnId: original.turn.id, invocationId: 'A' })).toMatchObject({ status: 'pending', admitted: true });
         expect(await original.turn.invoke(close)).toMatchObject(busy);
         expect(await original.turn.invoke(other)).toMatchObject(busy);
+        expect(await duplicate).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
+        expect(original.turn.release()).toEqual([]);
         const next = await adopt(f.desktop, f.app);
         expect(original.turn.isCurrent).toBe(false);
         expect(await original.turn.invoke(work)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'TURN_NOT_ACTIVE' } });
-        expect(await next.turn.invoke(next.work('A'))).toMatchObject({ status: 'rejected', admitted: false,
-            issue: { code: 'INVOCATION_ID_CONFLICT' } });
+        expect(await next.turn.invoke(next.work('A'))).toMatchObject(busy);
         expect(await next.turn.invoke(other)).toMatchObject(busy);
         await writeFile(f.release, '');
-        const locator = { appId: f.app.appId, instanceId: f.app.instanceId, invocationId: 'A' };
-        const receipt = await duplicate;
-        expect(receipt).toMatchObject({ ...success, result: { success: true, data: { order: ['A'] } } });
+        const locator = { appId: f.app.appId, instanceId: f.app.instanceId, turnId: original.turn.id, invocationId: 'A' };
+        await vi.waitFor(async () =>
+            expect(await f.desktop.readReceipt(locator)).toMatchObject({ ...success, result: { success: true, data: { order: ['A'] } } }));
+        const receipt = await f.desktop.readReceipt(locator);
         expect(await f.desktop.readReceipt(locator)).toEqual(receipt);
+        const second = await next.turn.invoke(next.work('A'));
+        expect(second).toMatchObject({ ...success, turnId: next.turn.id, invocationId: 'A', result: { data: { order: ['A', 'A'] } } });
+        expect(await f.app.readReceipt({ turnId: next.turn.id, invocationId: 'A' })).toEqual(second);
         expect(await next.turn.invoke(other)).toMatchObject({ ...success,
-            result: { success: true, data: { order: ['A', 'C'] } } });
+            result: { success: true, data: { order: ['A', 'A', 'C'] } } });
         expect(await next.turn.invoke(close)).toMatchObject({ ...success,
-            result: { success: true, data: { order: ['A', 'C', 'B'] } } });
-        expect(await f.app.readReceipt('A')).toEqual(receipt);
+            result: { success: true, data: { order: ['A', 'A', 'C', 'B'] } } });
+        expect(await f.app.readReceipt({ turnId: original.turn.id, invocationId: 'A' })).toEqual(receipt);
     } finally { await f.dispose(); }
 }, 10_000);

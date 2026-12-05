@@ -22,7 +22,7 @@ export interface FrameRef {
     ): { readonly link: (label: string) => string };
 }
 
-export type FrameCallback<Output> = (scope: { readonly ref: FrameRef }) => Output;
+export type FrameCallback<Output> = (this: void, scope: { readonly ref: FrameRef }) => Output;
 
 const optionFields = ['schema'];
 

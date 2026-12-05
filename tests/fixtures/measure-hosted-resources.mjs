@@ -116,6 +116,22 @@ app["run"](connection=MeasuredConnection())
     turn = adopt(initial);
     await refresh(initial.snapshots.map(snapshot => request(snapshot, 'open_file', 'open', { name: 'A.txt' })));
 
+    release(turn);
+    turn = undefined;
+    for (let index = 0; index < 3; index++) release((await prepare(desktop, apps)).turn);
+    global.gc?.();
+    const idleMemory = memory();
+    const eventLoop = monitorEventLoopDelay({ resolution: 10 });
+    eventLoop.enable();
+    await delay(15);
+    const sampleCpu = process.cpuUsage(), sampleTimes = [];
+    for (let index = 0; index < 20; index++) {
+        const started = performance.now();
+        release((await prepare(desktop, apps)).turn);
+        sampleTimes.push(performance.now() - started);
+    }
+    eventLoop.disable();
+
     const prepared = await prepare(desktop, apps);
     const originals = prepared.snapshots;
     turn = adopt(prepared);
@@ -141,19 +157,6 @@ app["run"](connection=MeasuredConnection())
     const receipts = await refresh(replayRequests);
     const settledAt = performance.now();
     const elapsed = () => round(performance.now() - settledAt);
-    for (let index = 0; index < 3; index++) release((await prepare(desktop, apps)).turn);
-    global.gc?.();
-    const idleMemory = memory();
-    const eventLoop = monitorEventLoopDelay({ resolution: 10 });
-    eventLoop.enable();
-    await delay(15);
-    const sampleCpu = process.cpuUsage(), sampleTimes = [];
-    for (let index = 0; index < 20; index++) {
-        const started = performance.now();
-        release((await prepare(desktop, apps)).turn);
-        sampleTimes.push(performance.now() - started);
-    }
-    eventLoop.disable();
     report('parallel-observe-and-release', { selectedBytes, idleMemory, elapsedMs: round(sampleTimes.reduce((a, b) => a + b, 0)),
         cpuMs: cpuMs(sampleCpu), latency: latency(sampleTimes), eventLoopDelayP95Ms: round(eventLoop.percentile(95) / 1e6),
         eventLoopDelayMaxMs: round(eventLoop.max / 1e6), memory: memory() });
@@ -161,37 +164,18 @@ app["run"](connection=MeasuredConnection())
     const changes = [], changeCpu = process.cpuUsage();
     let generation = 0;
     const catalog = desktop.listApps().map(app => ({ app }));
-    let presentationBytes = 0;
     while (generation < 20) {
         const start = performance.now();
         await writeGeneration(++generation);
         await refresh(reload(`reload-${generation}`));
-        const candidate = await prepare(desktop, apps);
-        try {
-            assert.throws(() => desktop.beginTurn(), { code: 'TURN_PREPARING_EXISTS' });
-            for (const snapshot of candidate.snapshots) checkBody(snapshot, generation);
-            const planInput = { turn: candidate.turn, apps: apps.map(({ appId, instanceId }) => ({ appId, instanceId })),
-                catalog, capabilities: [] };
-            const compact = projectDesktop({ ...planInput, compact: true });
-            const full = projectDesktop(planInput);
-            assert.equal(full.status, 'ready');
-            assert.equal(compact.status, 'ready');
-            assert.equal(full.turn, candidate.turn);
-            assert.equal(compact.turn, candidate.turn);
-            assert.equal(full.views.some(view => view.content.includes(expectedPrefix(generation))), true);
-            presentationBytes = Buffer.byteLength(JSON.stringify(full.views));
-            assert.equal(turn.isCurrent, true);
-            addresses.forEach(refBytes);
-        } finally { release(candidate.turn); }
+        for (const app of apps) checkBody(await app.preview(), generation);
+        assert.throws(() => desktop.beginTurn(), { code: 'TURN_ACTIVE_EXISTS' });
+        addresses.forEach(refBytes);
         changes.push(performance.now() - start);
     }
-    const recovered = await prepare(desktop, apps);
-    try { for (const snapshot of recovered.snapshots) checkBody(snapshot, generation); }
-    finally { release(recovered.turn); }
-    assert.equal(turn.isCurrent, true);
     global.gc?.();
-    report('repeated-preparing-release', { generations: generation, presentationBytes, originalRefsIntact: true,
-        sameCommitsObservable: true, originalTurnActive: true, cpuMs: cpuMs(changeCpu), latency: latency(changes), memory: memory() });
+    report('repeated-preview', { generations: generation, originalRefsIntact: true,
+        originalTurnActive: true, cpuMs: cpuMs(changeCpu), latency: latency(changes), memory: memory() });
 
     const callsCpu = process.cpuUsage(), calls = [];
     for (let index = 0; index < 500; index++) {
@@ -199,18 +183,18 @@ app["run"](connection=MeasuredConnection())
         await refresh(route.map(snapshot => request(snapshot, 'open_file', `missing-${index}`, { name: 'missing.txt' })), false);
         calls.push(performance.now() - start);
     }
-    for (const [index, app] of apps.entries()) assert.deepEqual(await app.readReceipt('replay'), receipts[index]);
+    for (const [index, app] of apps.entries()) assert.deepEqual(await app.readReceipt({ turnId: turn.id, invocationId: 'replay' }), receipts[index]);
     const loaded = generation;
     await writeGeneration(++generation);
     if (ttlOption) await delay(Math.max(0, 60_150 - (performance.now() - settledAt)));
     for (const [index, item] of replayRequests.entries()) {
         const repeated = await turn.invoke(item);
-        if (ttlOption) {
-            assert.equal((await apps[index].readReceipt('replay')).status, 'unavailable');
-            assert.equal(repeated.status, 'unavailable');
-            assert.equal(repeated.admitted, true);
-            for (const field of ['appId', 'instanceId', 'invocationId']) assert.equal(repeated[field], receipts[index][field]);
-        } else assert.deepEqual(repeated, receipts[index]);
+        assert.equal(repeated.status, 'rejected');
+        assert.equal(repeated.admitted, false);
+        assert.equal(repeated.issue.code, 'INVOCATION_ALREADY_ADMITTED');
+        const original = await apps[index].readReceipt({ turnId: turn.id, invocationId: 'replay' });
+        if (ttlOption) assert.equal(original.status, 'unavailable');
+        else assert.deepEqual(original, receipts[index]);
         checkBody(await apps[index].preview(), loaded);
         refBytes(addresses[index]);
     }
@@ -222,6 +206,19 @@ app["run"](connection=MeasuredConnection())
 
     assert.deepEqual(turn.release(), []);
     assert.equal(turn.isCurrent, false);
+    turn = undefined;
+    const next = await prepare(desktop, apps);
+    try {
+        assert.throws(() => desktop.beginTurn(), { code: 'TURN_PREPARING_EXISTS' });
+        for (const snapshot of next.snapshots) checkBody(snapshot, generation);
+        const input = { turn: next.turn, apps: apps.map(({ appId, instanceId }) => ({ appId, instanceId })), catalog, capabilities: [] };
+        const full = projectDesktop(input);
+        const compact = projectDesktop({ ...input, compact: true });
+        assert.equal(full.status, 'ready');
+        assert.equal(compact.status, 'ready');
+        assert.equal(full.views.some(view => view.content.includes(expectedPrefix(generation))), true);
+        report('next-turn', { generation, presentationBytes: Buffer.byteLength(JSON.stringify(full.views)) });
+    } finally { release(next.turn); }
     const closed = await Promise.all(apps.map(app => app.beginClose().completion));
     for (const record of closed) assert.deepEqual([record.state, record.ok, record.resourcesReleased], ['settled', true, true]);
     assert.deepEqual(desktop.listApps().map(app => app.status), ['registered', 'registered']);

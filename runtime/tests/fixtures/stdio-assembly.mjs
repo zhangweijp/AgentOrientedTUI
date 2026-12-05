@@ -91,7 +91,7 @@ function instance(key) {
     };
 }
 
-const hello = { protocol: 'aotui-stdio', majorVersion: 9 };
+const hello = { protocol: 'aotui-stdio', majorVersion: 10 };
 async function exercise(client, text) {
     if (mode === 'pure') {
         const unsupported = await client.request('initialize', { ...hello, capabilities: { required: ['standard-presentation'] } });

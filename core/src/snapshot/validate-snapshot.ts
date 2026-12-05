@@ -3,7 +3,7 @@ import { isInstanceName, isRefId, isToolName, isViewTypeName, SNAPSHOT_SCHEMA_VE
 import { canonicalJson, sameJson, copyJson, createJsonCopier, isSnapshotDataError, JsonCopyLimitError, measureWireJson, SnapshotDataError, type JsonCopyLimits } from './json.js';
 import { SNAPSHOT_RECEIVE_LIMITS, refKey } from './snapshot-support.js';
 import { MAX_REF_ADDRESS_BYTES } from '../tool/ref-path.js';
-import { compileCapturedToolParameters, compileValueSchema, getCapturedToolParameters, sealWireToolParameters } from '../tool/tool-parameters.js';
+import { compileCapturedToolParameters, compileValueSchema, diagnosticPath, getCapturedToolParameters, sealWireToolParameters } from '../tool/tool-parameters.js';
 import type { SnapshotDraftEnvelope, MinimalViewType } from './types.js';
 import type {
     JsonValue, PreparedAppSnapshotDraft,
@@ -158,8 +158,12 @@ export function captureViewTypes(input: unknown, limits: JsonCopyLimits): readon
                 if (!Object.hasOwn(schema, 'additionalProperties') || typeof schema.additionalProperties !== 'boolean')
                     fail(toolPath + '.inputSchema.additionalProperties', 'Wire Tool inputSchema root must declare boolean additionalProperties');
                 const sealed = sealWireToolParameters(schema);
-                if (!sealed) fail(toolPath + '.inputSchema', 'Expected supported Tool parameter schema');
-                sealedTools.push(Object.freeze({ name, description, inputSchema: sealed.schema }));
+                if (!sealed.ok) {
+                    const { code, message, path: leaf } = sealed.issue;
+                    throw new SnapshotDataError(code === 'PARAMETER_DECLARATION_CAPACITY' ? 'TOOL_SCHEMA_CAPACITY' : code,
+                        diagnosticPath(toolPath + '.inputSchema' + leaf.slice(1)), message);
+                }
+                sealedTools.push(Object.freeze({ name, description, inputSchema: sealed.contract.schema }));
             }
             if (type.multiplicity === 'single') {
                 if (!isInstanceName(type.id) || fixedIds.has(type.id)) fail(path + '.id', 'Invalid or duplicate fixed View ID');

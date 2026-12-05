@@ -1,13 +1,6 @@
 import { expect, it, vi } from 'vitest';
-import type { AppInteractionPolicy } from '@aotui/core/host';
 import { createRuntime } from '../../index.js';
 import type { AppExecutionBackend } from '../../spi/runtime/execution-backend.js';
-
-const policy: AppInteractionPolicy = {
-    project: () => ({ toolIds: [], refs: [], closeViewIds: [] }),
-    authorize: () => true,
-    canReadReceipt: () => true,
-};
 
 const backend: AppExecutionBackend = {
     start({ appId, instanceId }, emit) {
@@ -39,29 +32,60 @@ it('captures an explicit custom source and does not inspect a supplied module pa
     } finally { await runtime.beginClose().completion; }
 });
 
-it('validates policy before backend start and coalesces only the same pending policy', async () => {
+it('rejects retired configuration fields before allocating a Desktop or launching an App', async () => {
     const start = vi.fn(backend.start);
-    const createPolicy = vi.fn(() => policy);
     const runtime = createRuntime({ executionBackends: { trusted: { start } } });
     try {
-        const desktop = await runtime.createDesktop({ policyForApp: createPolicy });
+        const id = 'dt_invalid_policy' as NonNullable<Parameters<typeof runtime.createDesktop>[0]>['id'];
+        const legacyFactory = vi.fn();
+        for (const policyForApp of [undefined, legacyFactory]) {
+            await expect(runtime.createDesktop({ id, policyForApp } as never))
+                .rejects.toMatchObject({ code: 'CONFIG_INVALID', context: { path: 'options.policyForApp' } });
+        }
+        expect(legacyFactory).not.toHaveBeenCalled();
+        const desktop = await runtime.createDesktop({ id });
         desktop.registerApp({ installationId: 'a', name: 'files', backend: 'trusted' });
-        await expect(desktop.openApp('a', { policy: { project: () => ({ toolIds: [], refs: [], closeViewIds: [] }) } as AppInteractionPolicy }))
-            .rejects.toHaveProperty('code', 'APP_INTERACTION_POLICY_INVALID');
+        const original = desktop.listApps()[0]!;
+        const getter = vi.fn();
+        for (const options of [{ policy: undefined }, { policy: {} },
+            Object.defineProperty({}, 'policy', { enumerable: true, get: getter })]) {
+            await expect(desktop.openApp('a', options as never))
+                .rejects.toMatchObject({ code: 'CONFIG_INVALID', context: { path: 'options.policy' } });
+        }
+        expect(getter).not.toHaveBeenCalled();
         expect(start).not.toHaveBeenCalled();
+        expect(desktop.listApps()).toEqual([original]);
 
-        const first = desktop.openApp('a', { policy });
-        const same = desktop.openApp('a', { policy });
-        await expect(desktop.openApp('a')).rejects.toHaveProperty('code', 'APP_ALREADY_EXISTS');
-        expect(await first).toBe(await same);
-        expect(createPolicy).not.toHaveBeenCalled();
+        const first = desktop.openApp('a', { registrationId: original.registrationId });
+        const shared = desktop.openApp('a');
+        expect(await first).toBe(await shared);
+        expect(start).toHaveBeenCalledOnce();
+        await expect(desktop.openApp('a')).resolves.toBe(await first);
         expect(start).toHaveBeenCalledOnce();
         await (await first).beginClose().completion;
-
-        const next = await desktop.openApp('a');
+        const next = await desktop.openApp('a', { registrationId: original.registrationId });
         expect(next.instanceId).not.toBe((await first).instanceId);
-        expect(createPolicy).toHaveBeenCalledExactlyOnceWith({ desktopId: desktop.id, appId: next.appId,
-            installationId: 'a', name: 'files' });
+    } finally { await runtime.beginClose().completion; }
+});
+
+it('rejects a replaced registration if options capture reenters the catalog', async () => {
+    const start = vi.fn(backend.start);
+    const runtime = createRuntime({ executionBackends: { trusted: { start } } });
+    try {
+        const desktop = await runtime.createDesktop();
+        const entry = { installationId: 'a', name: 'files', backend: 'trusted' };
+        desktop.registerApp(entry);
+        const original = desktop.listApps()[0]!;
+        const options = new Proxy({ registrationId: original.registrationId }, {
+            ownKeys(target) {
+                desktop.unregisterApp('a');
+                desktop.registerApp(entry);
+                return Reflect.ownKeys(target);
+            },
+        });
+        await expect(desktop.openApp('a', options)).rejects.toHaveProperty('code', 'APP_STATE_CHANGED');
+        expect(start).not.toHaveBeenCalled();
+        expect(desktop.listApps()[0]?.registrationId).not.toBe(original.registrationId);
     } finally { await runtime.beginClose().completion; }
 });
 
@@ -93,10 +117,14 @@ it('binds one observation to the original Desktop, Turn and running handle', asy
             expect(turn.adopt(selection)).toMatchObject({ status: 'adopted' });
             expect(turn.isCurrent).toBe(true);
             expect(turn.adopt(selection).status).toBe('rejected');
-            const next = desktop.beginTurn();
+            expect(() => desktop.beginTurn()).toThrow(expect.objectContaining({ code: 'TURN_ACTIVE_EXISTS' }));
             expect(await app.preview()).toMatchObject({ status: 'previewed' });
-            expect(next.release()).toEqual([]);
             expect(turn.isCurrent).toBe(true);
+            expect(turn.release()).toEqual([]);
+            const next = desktop.beginTurn();
+            expect(await next.observe([app])).toMatchObject({ status: 'observed' });
+            expect(turn.release()).toEqual([]);
+            expect(next.release()).toEqual([]);
         } finally { turn.release(); other.release(); }
     } finally { await runtime.beginClose().completion; }
 });

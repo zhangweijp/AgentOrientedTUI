@@ -3,7 +3,6 @@ import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import type { AppObservation, Invocation, InvokeResult, JsonObject, ToolResult } from '@aotui/core';
 import { inspectObservation, observeOne, selection } from '../../e2e-test/__tests__/hosted-node-fixture.js';
-import type { AppInteractionPolicy, InvocationContext } from '@aotui/core/host';
 import { createAppId, createDesktopId } from '../../spi/core/id-factory.js';
 import type { AppExecutionBackend, AppExecutionEvent, AppExecutionRequest } from '../../spi/runtime/execution-backend.js';
 import { authorSdk, executionHostFixture } from './__tests__/execution-host-fixture.js';
@@ -119,17 +118,11 @@ const appSource = `
     } });
 `;
 
-const project: AppInteractionPolicy['project'] = ({ source }) => ({
-    views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), refs: Object.values(source.refs).map(ref => ({ viewId: ref.ownerViewId, refId: ref.id })),
-    closeViewIds: source.views.filter(view => view.canClose).map(view => view.id),
-});
-
-async function start(options: { policy?: AppInteractionPolicy; toolsEnabled?: boolean; source?: string } = {}) {
+async function start(options: { toolsEnabled?: boolean; source?: string } = {}) {
     const app = await fixture.app(options.source ?? appSource);
     const sent: AppExecutionRequest[] = [];
     const delivered: AppExecutionEvent[] = [];
     const direct: AppExecutionEvent[] = [];
-    const authorized: InvocationContext[] = [];
     const wire: {
         transport?: ReturnType<AppExecutionBackend['start']>;
         changeRequest?: (request: ToolRequest) => ToolRequest | undefined;
@@ -158,7 +151,6 @@ async function start(options: { policy?: AppInteractionPolicy; toolsEnabled?: bo
     const host = new fixture.AppWorkerHost({
         appId, desktopId, instanceId: 'invoke-' + ++sequence, installationId: 'invoke', name: 'invocation',
         appModulePath: app.modulePath, config: { directory: app.folder }, toolsEnabled: options.toolsEnabled, backend,
-        policy: options.policy ?? { project, authorize(context) { authorized.push(context); return true; }, canReadReceipt: () => true },
         runtimeConfig: { worker: { timeoutMs: 3_000, maxWorkers: Number.POSITIVE_INFINITY } },
     });
     const turns = fixture.createTurnCoordinator();
@@ -206,7 +198,7 @@ async function start(options: { policy?: AppInteractionPolicy; toolsEnabled?: bo
         return { kind: 'tool', appId, invocationId, viewId, toolId, args: input };
     }
     const posts = () => sent.filter((item): item is ToolRequest => item.kind === 'invoke' && item.operation === 'tool');
-    return { host, wire, sent, direct, delivered, authorized, entries, change, sample, adopt, request, posts,
+    return { host, wire, sent, direct, delivered, entries, change, sample, adopt, request, posts,
         unlock: () => writeFile(join(app.folder, 'unlock'), '') };
 }
 
@@ -224,12 +216,11 @@ function deferred<T>() {
     return { promise, resolve };
 }
 
-it('carries the original validated business input from authorization into the actual handler', async () => {
+it('carries the original validated business input into the actual handler', async () => {
     const run = await start();
     const { snapshot, turn } = await run.adopt();
     const result = business(await turn.invoke(run.request(snapshot, 'find')));
     expect(result).toEqual({ success: true, data: { view: 'first', args: good } });
-    expect(run.authorized[0]).toMatchObject({ rawArgs: good, effectiveArgs: good });
     expect(run.posts()[0]).toMatchObject({ tool: 'find', viewType: 'Detail', input: good });
     expect(await run.entries()).toEqual([{
         name: 'find', context: { enabled: true, target: 'first' }, input: good, frozen: true, nestedFrozen: true,
@@ -238,7 +229,7 @@ it('carries the original validated business input from authorization into the ac
 });
 
 it.each(['enum', 'type', 'size', 'range', 'null', 'missing', 'extra', 'getter', 'bytes'] as const)(
-    'rejects invalid %s before authorization, dispatch or entry', async invalid => {
+    'rejects invalid %s before dispatch or entry', async invalid => {
         const run = await start();
         const { snapshot, turn } = await run.adopt();
         const input: Record<string, JsonObject[string]> = { ...good };
@@ -257,7 +248,6 @@ it.each(['enum', 'type', 'size', 'range', 'null', 'missing', 'extra', 'getter', 
         expect(await turn.invoke(run.request(snapshot, 'invalid', 'find', input))).toMatchObject({
             status: 'rejected', admitted: false,
         });
-        expect(run.authorized).toHaveLength(0);
         expect(run.posts()).toHaveLength(0);
         expect(await run.entries()).toHaveLength(0);
         expect(getter).not.toHaveBeenCalled();
@@ -271,7 +261,6 @@ it('keeps the real request node guard while accepting inputs above the old raw b
         .toEqual({ count: 12_000, allTrue: true });
     expect(await turn.invoke(run.request(snapshot, 'over', 'flags', { flags: Array<boolean>(2_000_001) })))
         .toMatchObject(receiptIssue('INVOCATION_CAPACITY', false));
-    expect(run.authorized).toHaveLength(1);
     expect(run.posts()).toHaveLength(1);
     expect(await run.entries()).toHaveLength(1);
 });
@@ -289,26 +278,33 @@ it('keeps valid own JSON names and enforces the empty default schema', async () 
     expect(await run.entries()).toHaveLength(2);
 });
 
-it('applies actual authorization denial before dispatch', async () => {
-    const run = await start({ policy: { project, authorize: () => false, canReadReceipt: () => true } });
-    const { snapshot, turn } = await run.adopt();
-    expect(await turn.invoke(run.request(snapshot, 'denied'))).toMatchObject(receiptIssue('INVOCATION_PERMISSION_DENIED', false));
-    expect(run.posts()).toHaveLength(0);
-    expect(await run.entries()).toHaveLength(0);
+it('rejects a Tool the Host did not select before dispatch', async () => {
+    const run = await start();
+    const turns = fixture.createTurnCoordinator();
+    try {
+        const turn = turns.beginTurn();
+        const observed = await observeOne(turn, run.host.interaction);
+        if (observed.status !== 'observed') throw Error(observed.issue.message);
+        const { observation: snapshot } = observed;
+        expect(turn.adopt({ apps: [{ ...selection(snapshot),
+            views: snapshot.views.map(view => ({ viewId: view.id, toolIds: [] })),
+        }] })).toMatchObject({ status: 'adopted' });
+        expect(await turn.invoke(run.request(snapshot, 'denied'))).toMatchObject(receiptIssue('TOOL_UNAVAILABLE', false));
+        expect(run.posts()).toHaveLength(0);
+        expect(await run.entries()).toHaveLength(0);
+    } finally { turns.close(); }
 });
 
 it.each(['disable', 'rebind', 'unmount'] as const)(
-    'uses the original sampled behavior and the actual opening after authorization overlaps %s', async action => {
-        const entered = deferred<void>();
-        const decision = deferred<boolean>();
-        const run = await start({ policy: {
-            project, authorize() { entered.resolve(); return decision.promise; }, canReadReceipt: () => true,
-        } });
+    'checks the original sampled behavior when an admitted transport request overlaps %s', async action => {
+        const run = await start();
         const { snapshot, turn } = await run.adopt();
-        const result = turn.invoke(run.request(snapshot, 'authorized'));
-        await entered.promise;
-        await run.change(action);
-        decision.resolve(true);
+        const held = deferred<ToolRequest>();
+        run.wire.changeRequest = request => { held.resolve(request); return undefined; };
+        const result = turn.invoke(run.request(snapshot, 'held-transport'));
+        const transportRequest = await held.promise;
+        try { await run.change(action); }
+        finally { run.wire.transport!.send(transportRequest); }
         if (action === 'disable') {
             expect(business(await result).data).toMatchObject({ view: 'first' });
             expect(await run.entries()).toHaveLength(1);
@@ -319,41 +315,14 @@ it.each(['disable', 'rebind', 'unmount'] as const)(
         expect(run.posts()).toHaveLength(1);
     });
 
-it('refuses admission when the original App closes during authorization', async () => {
-    const entered = deferred<void>();
-    const decision = deferred<boolean>();
-    let signal: InvocationContext['signal'] | undefined;
-    const run = await start({ policy: {
-        project, authorize(context) {
-            signal = context.signal;
-            entered.resolve();
-            return decision.promise;
-        }, canReadReceipt: () => true,
-    } });
+it('refuses new work against an adopted opening when the original App closes', async () => {
+    const run = await start();
     const { snapshot, turn } = await run.adopt();
-    const result = turn.invoke(run.request(snapshot, 'closing-authorization'));
-    await entered.promise;
     const close = run.host.beginClose();
-    try {
-        await vi.waitFor(() => expect(signal?.aborted).toBe(true));
-    } finally { decision.resolve(true); }
-    expect(await result).toMatchObject(receiptIssue('APP_INTERACTION_UNAVAILABLE', false));
+    expect(await turn.invoke(run.request(snapshot, 'after-close'))).toMatchObject(receiptIssue('APP_STOPPED', false));
     expect(run.posts()).toHaveLength(0);
     expect(await run.entries()).toHaveLength(0);
     await expect(close.completion).resolves.toMatchObject({ resourcesReleased: true });
-});
-
-it('rejects at actual Worker entry after the admitted transport request outlives its opening', async () => {
-    const run = await start();
-    const { snapshot, turn } = await run.adopt();
-    const held = deferred<ToolRequest>();
-    run.wire.changeRequest = request => { held.resolve(request); return undefined; };
-    const result = turn.invoke(run.request(snapshot, 'held-transport'));
-    const transportRequest = await held.promise;
-    await run.change('rebind');
-    run.wire.transport!.send(transportRequest);
-    expect(await result).toMatchObject(receiptIssue('VIEW_INSTANCE_REVOKED', true));
-    expect(await run.entries()).toHaveLength(0);
 });
 
 it('revalidates business parameters in the Worker after actual dispatch', async () => {
@@ -361,7 +330,6 @@ it('revalidates business parameters in the Worker after actual dispatch', async 
     const { snapshot, turn } = await run.adopt();
     run.wire.changeRequest = request => ({ ...request, input: { q: [], e: '1', items: ['a', 'b'] } });
     expect(await turn.invoke(run.request(snapshot, 'worker-revalidate'))).toMatchObject(receiptIssue('E_INVALID_ARGS', true));
-    expect(run.authorized).toHaveLength(1);
     expect(await run.entries()).toHaveLength(0);
 });
 
@@ -377,23 +345,19 @@ it.each(['business', 'throw', 'malformed', 'huge'] as const)('keeps the real adm
     expect(business(await turn.invoke(run.request(snapshot, 'next'))).success).toBe(true);
 });
 
-it('uses the admitted record for a same-ID replay and protects explicit receipt reads', async () => {
-    let canRead = true;
-    const policy = { project: vi.fn(project), authorize: vi.fn(() => true), canReadReceipt: vi.fn(() => canRead) };
-    const run = await start({ policy });
+it('uses the admitted record for explicit receipt lookup and explicit receipt reads', async () => {
+    const run = await start();
     const { snapshot, turn } = await run.adopt();
     const request = run.request(snapshot, 'replay');
     const first = await turn.invoke(request);
     expect(business(first)).toMatchObject({ success: true });
-    expect(await turn.invoke(request)).toEqual(first);
+    expect(await turn.invoke(request)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
     expect(await turn.invoke(run.request(snapshot, 'replay', 'find', good, 'second')))
-        .toMatchObject(receiptIssue('INVOCATION_ID_CONFLICT', false));
+        .toMatchObject(receiptIssue('INVOCATION_ALREADY_ADMITTED', false));
     expect(run.posts()).toHaveLength(1);
     expect(await run.entries()).toHaveLength(1);
-    expect(await run.host.interaction.readReceipt('replay')).toEqual(first);
-    canRead = false;
-    expect(await run.host.interaction.readReceipt('replay')).toMatchObject({ status: 'unavailable' });
-    for (const callback of Object.values(policy)) expect(callback.mock.contexts.every(context => context === policy)).toBe(true);
+    expect(await run.host.interaction.readReceipt({ turnId: turn.id, invocationId: 'replay' })).toEqual(first);
+
 });
 
 it('keeps a settled business failure separate from release and a new App instance', async () => {
@@ -419,6 +383,7 @@ it('settles unknown on a correlated invalid terminal while keeping the work slot
         await vi.waitFor(async () => expect(await run.entries()).toHaveLength(1));
         expect(await first.turn.invoke(run.request(first.snapshot, 'busy', 'zero', {})))
             .toMatchObject(receiptIssue('INVOCATION_BUSY', false));
+        expect(first.turn.release()).toEqual([]);
         const next = await run.adopt();
         expect(await next.turn.invoke(run.request(next.snapshot, 'busy-next', 'zero', {})))
             .toMatchObject(receiptIssue('INVOCATION_BUSY', false));
@@ -427,7 +392,7 @@ it('settles unknown on a correlated invalid terminal while keeping the work slot
         await run.unlock();
         await vi.waitFor(() => expect(run.delivered.some(event => Object.hasOwn(event, 'unexpected'))).toBe(true));
         expect(await work).toMatchObject({ status: 'unknown', admitted: true, invocationId: 'held', issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
-        expect(await run.host.interaction.readReceipt('held')).toMatchObject({ status: 'unknown', admitted: true, invocationId: 'held', issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
+        expect(await run.host.interaction.readReceipt({ turnId: first.turn.id, invocationId: 'held' })).toMatchObject({ status: 'unknown', admitted: true, invocationId: 'held', issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
         expect(await next.turn.invoke(run.request(next.snapshot, 'still-busy', 'zero', {})))
             .toMatchObject(receiptIssue('INVOCATION_BUSY', false));
         expect(run.posts()).toHaveLength(1);

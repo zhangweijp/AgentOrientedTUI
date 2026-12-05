@@ -24,13 +24,13 @@ export async function invoke(app: RunningApp, turn: Turn, toolId: string, viewId
         const receipt: Receipt = outcome;
         return receipt;
     }
-    if (outcome.status === 'unavailable' && outcome.admitted === true) return app.readReceipt(outcome.invocationId);
+    if (outcome.status === 'unavailable' && outcome.admitted === true) return app.readReceipt({ turnId: outcome.turnId, invocationId: outcome.invocationId });
     if (outcome.status === 'pending') {
         // @ts-expect-error Waiting ended without receiving a terminal Receipt.
         const terminal: Receipt = outcome;
         void terminal;
     }
-    return app.readReceipt(request.invocationId);
+    return app.readReceipt({ turnId: turn.id, invocationId: request.invocationId });
 }
 
 export function configured(backend: AppExecutionBackend) {

@@ -4,8 +4,7 @@ import { refKey, SNAPSHOT_RECEIVE_LIMITS } from './snapshot-support.js';
 import { prepareSnapshotContent } from './validate-snapshot.js';
 import { canonicalJson, measureJson, utf8Size } from './json.js';
 import { SNAPSHOT_SCHEMA_VERSION, type JsonValue } from './types.js';
-import { commitAppFrame, SemanticProjectionCoordinator } from '../projection/coordinator.js';
-import { createViewOwnedTools } from '../tool/view-owned-tools.js';
+import { AppProducer } from '../projection/coordinator.js';
 
 function draft(appId = 'a', instanceId = 'i', sourceEpoch = 1, value = 'old') {
     return { schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId, instanceId, sourceEpoch,
@@ -171,16 +170,16 @@ describe('W09-A Snapshot finite retention', () => {
 describe('Receiver acceptance failure is explicit and preserves held data', () => {
     it('resamples the same local commit after releasing predecessor bytes', () => {
         const core = createSnapshotCore({ ...identity, maxHeldSnapshotBytes: 512 });
-        const producer = new SemanticProjectionCoordinator({ identity: () => identity });
-        const registry = createViewOwnedTools(identity.appId, identity.instanceId);
-        registry.defineViewTypes([{ name: 'Detail', multiplicity: 'single', id: 'v', contextual: false, tools: [] }]);
-        const commit = (value: string) => commitAppFrame(producer, registry, () => ({
+        const producer = new AppProducer(identity.appId, identity.instanceId);
+
+        producer.defineViewTypes([{ name: 'Detail', multiplicity: 'single', id: 'v', contextual: false, tools: [] }]);
+        const commit = (value: string) => producer.commit(() => ({
             views: [{ type: 'Detail', body: value,
                 refs: [{ id: 'r', valueSchema: { type: 'object' }, value: { value } }] }],
         }));
         try {
             expect(commit('old').ok).toBe(true);
-            const initial = producer.publishTo(core.committer, declarations);
+            const initial = producer.publishTo(core.committer, { includeViewTypes: true });
             if (initial.status !== 'published') throw Error('Expected the first snapshot');
             const first = initial.snapshot;
             const hold = core.store.acquire(first.id);
@@ -217,7 +216,7 @@ describe('Receiver acceptance failure is explicit and preserves held data', () =
             expect(core.committer.accept(changed)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' } });
         } finally {
             producer.close();
-            registry.dispose();
+
             core.lifecycle.dispose();
         }
     });

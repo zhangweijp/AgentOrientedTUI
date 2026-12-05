@@ -4,7 +4,7 @@ import { performance } from 'node:perf_hooks';
 import { strict as assert } from 'node:assert';
 import { canonicalJson, utf8Size, copyWireJson } from '../../dist/index.js';
 import { createHostedAppInteraction, createSnapshotCore, createTurnCoordinator } from '../../dist/host.js';
-import { commitAppFrame, createViewOwnedTools, SemanticProjectionCoordinator } from '../../dist/producer.js';
+import { AppProducer } from '../../dist/producer.js';
 import { EXECUTION_ALLOCATION_LIMITS } from '../../dist/snapshot/snapshot-support.js';
 
 const MiB = 1024 * 1024;
@@ -14,10 +14,10 @@ const percentile = (values, q) => values.sort((a,b) => a-b)[Math.ceil(q * values
 
 function measure(label, pages, bodySize, refSize, contextSize, iterations = 20) {
     const identity = {appId:'measure', instanceId:label};
-    const registry = createViewOwnedTools(identity.appId, identity.instanceId);
-    const projection = new SemanticProjectionCoordinator({identity: () => identity});
+
+    const projection = new AppProducer(identity.appId, identity.instanceId);
     const receiver = createSnapshotCore(identity);
-    registry.defineViewTypes([
+    projection.defineViewTypes([
         {name:'View', multiplicity:'multiple', contextual:true, tools:[]},
         {name:'Plain', multiplicity:'multiple', contextual:false, tools:[]},
     ]);
@@ -30,15 +30,15 @@ function measure(label, pages, bodySize, refSize, contextSize, iterations = 20) 
     try {
         for (let i = 0; i < iterations + 3; i++) {
             const start = performance.now(), cpu = process.cpuUsage();
-            const result = commitAppFrame(projection, registry, () => ({
+            const result = projection.commit(() => ({
                 views: keys.map((key, index) => ({key, type:index === 0 ? 'View' : 'Plain', body:index === 0 ? body + i : '',
                     refs:index === 0 ? [{id:'value',scope:'public',value:payload,valueSchema:{type:'string'}}] : [],
                     ...(index === 0 ? {context} : {})}))
             }));
             assert.equal(result.ok, true, JSON.stringify(result));
-            const publication = projection.nextPublication();
+            const publication = projection.nextPublication({ includeViewTypes: i === 0 });
             assert.ok('draft' in publication);
-            const sampled = receiver.committer.accept(publication.draft, i === 0 ? registry.viewTypes() : undefined);
+            const sampled = receiver.committer.accept(publication.draft, i === { includeViewTypes: 0 });
             assert.equal(sampled.status, 'published', JSON.stringify(sampled.issue));
             const elapsed = performance.now() - start, used = process.cpuUsage(cpu);
             if (i >= 3) {
@@ -48,7 +48,7 @@ function measure(label, pages, bodySize, refSize, contextSize, iterations = 20) 
             }
             if (i === iterations + 2) frameBytes = utf8Size(canonicalJson(publication.draft));
         }
-    } finally { projection.close(); registry.dispose(); receiver.lifecycle.dispose(); }
+    } finally { projection.close(); receiver.lifecycle.dispose(); }
     global.gc?.();
     const after = process.memoryUsage();
     console.log(JSON.stringify({label, pages, bodySize, refSize, contextSize, iterations, frameBytes,
@@ -62,15 +62,8 @@ measure('large', 1202, MiB, 650 * 1024, 256 * 1024);
 
 measure('near-capacity', 300, 2 * MiB, MiB, 768 * 1024, 100);
 
-function sampledInteraction(identity, projection, registry, receiver) {
-    const { interaction } = createHostedAppInteraction(receiver.store, { ...identity, policy: {
-        project: ({ source }) => ({
-            refs: Object.values(source.refs).map(ref => ({ viewId: ref.ownerViewId, refId: ref.id })),
-            views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), closeViewIds: [],
-        }),
-        authorize: () => true,
-        canReadReceipt: () => true,
-    }, async sampleProjection() {
+function sampledInteraction(identity, projection, receiver) {
+    const { interaction } = createHostedAppInteraction(receiver.store, { ...identity, async sampleProjection() {
         assert.ok(projection.healthy);
         const latest = receiver.store.readLatest(identity.appId);
         assert.equal(latest.status, 'ready');
@@ -78,7 +71,7 @@ function sampledInteraction(identity, projection, registry, receiver) {
         assert.equal(acquired.status, 'acquired');
         return { status: 'sampled', hold: acquired.hold, execution: {
             resolve: source => source.kind === 'tool' ? {
-                execute: ({ effectiveArgs }, context) => registry.invokeTypeTool(source.tool, source.receiver, effectiveArgs, context),
+                execute: ({ effectiveArgs }, context) => projection.invokeTypeTool(source.tool, source.receiver, effectiveArgs, context),
             } : null,
         } };
     } });
@@ -119,19 +112,19 @@ function toolRequest(snapshot, invocationId, args = {}, refSlots) {
 // Distinct contents ensure that the test does not depend on V8 sharing one string.
 async function measureRetention(label, bodyBytes, refBytes, contextBytes, expectedLayer) {
     const identity = {appId:'measure', instanceId:label};
-    const registry = createViewOwnedTools(identity.appId, identity.instanceId);
-    const projection = new SemanticProjectionCoordinator({identity: () => identity});
+
+    const projection = new AppProducer(identity.appId, identity.instanceId);
     const receiver = createSnapshotCore(identity);
     const inputSchema = {type:'object',properties:{},additionalProperties:false};
-    registry.defineViewTypes([{name:'View',multiplicity:'single',id:'view',contextual:true,tools:[{
+    projection.defineViewTypes([{name:'View',multiplicity:'single',id:'view',contextual:true,tools:[{
         name:'read',description:'Read captured generation',inputSchema,
         execute:(_,ctx)=>({success:true,data:{generation:ctx.generation,length:ctx.data.length}}),
     }]}]);
-    const interaction = sampledInteraction(identity, projection, registry, receiver);
+    const interaction = sampledInteraction(identity, projection, receiver);
     const holds = [];
     const observations = [];
     let rejectedAt, rejection;
-    const commit = i => commitAppFrame(projection, registry, () => ({views:[{
+    const commit = i => projection.commit(() => ({views:[{
         type:'View',body:(String(i)+'b').repeat(Math.ceil(bodyBytes/(String(i).length+1))).slice(0,bodyBytes),
         context:{ generation:i, data:(String(i)+'c').repeat(Math.ceil(contextBytes/(String(i).length+1))).slice(0,contextBytes) },
         refs:[{id:'value',scope:'public',value:(String(i)+'r').repeat(Math.ceil(refBytes/(String(i).length+1))).slice(0,refBytes),valueSchema:{type:'string'}}],
@@ -141,9 +134,9 @@ async function measureRetention(label, bodyBytes, refBytes, contextBytes, expect
         for(let i=0;i<48;i++){
             const result=commit(i);
             if(!result.ok){rejectedAt=i; rejection={layer:'producer',issue:result.issue};break;}
-            const publication=projection.nextPublication();
+            const publication=projection.nextPublication({ includeViewTypes: i === 0 });
             assert.ok('draft' in publication);
-            const sampled=receiver.committer.accept(publication.draft,i===0?registry.viewTypes():undefined);
+            const sampled=receiver.committer.accept(publication.draft,publication.viewTypes);
             if (sampled.status === 'rejected') {
                 rejectedAt = i;
                 rejection = {layer:'receiver', issue:sampled.issue,
@@ -151,12 +144,12 @@ async function measureRetention(label, bodyBytes, refBytes, contextBytes, expect
                 break;
             }
             holds.push({ ...await interaction.sample(), storedId: sampled.snapshot.id });
-            if(i%4===3){global.gc?.();observations.push({holds:holds.length,memory:memory(),registry:registry.inspect(),store:receiver.store.inspect()});}
+            if(i%4===3){global.gc?.();observations.push({holds:holds.length,memory:memory(),projection:projection.token(),store:receiver.store.inspect()});}
         }
         assert.ok(rejection,'expected a real retention boundary');
         assert.equal(rejection.layer, expectedLayer);
         assert.equal(rejection.issue.code,'SNAPSHOT_CAPACITY');
-        global.gc?.(); const atBoundary={memory:memory(),registry:registry.inspect(),store:receiver.store.inspect()};
+        global.gc?.(); const atBoundary={memory:memory(),projection:projection.token(),store:receiver.store.inspect()};
         const count=holds.length;
         assert.equal(atBoundary.store.activeHolds, count);
         // Adopt each original sample once. Verify its own Context and Ref before releasing it.
@@ -187,9 +180,9 @@ async function measureRetention(label, bodyBytes, refBytes, contextBytes, expect
             assert.equal(sourceEpoch, rejection.sourceEpoch);
         }
         assert.equal(receiver.committer.accept(published.draft).status, 'published');
-        global.gc?.(); const afterRelease={memory:memory(),registry:registry.inspect(),store:receiver.store.inspect()};
+        global.gc?.(); const afterRelease={memory:memory(),projection:projection.token(),store:receiver.store.inspect()};
         assert.equal(afterRelease.store.activeHolds,0);assert.equal(afterRelease.store.heldSnapshots,0);
-        assert.equal(afterRelease.registry.views, 1);
+        assert.equal(projection.nextPublication().draft.views.length, 1);
         assert.ok(afterRelease.store.heldSnapshotBytes < atBoundary.store.heldSnapshotBytes);
         console.log(JSON.stringify({label,bodyBytes,refBytes,contextBytes,heldCount:count,rejectedAt,rejection,
             recovered:{sourceEpoch},
@@ -197,7 +190,7 @@ async function measureRetention(label, bodyBytes, refBytes, contextBytes, expect
     } finally {
         for (const { turn } of holds) turn.release();
         try { await interaction.close(); }
-        finally { projection.close(); registry.dispose(); receiver.lifecycle.dispose(); }
+        finally { projection.close(); receiver.lifecycle.dispose(); }
     }
 }
 await measureRetention('retained-context',128*1024,128*1024,1152*1024,'receiver');
@@ -209,25 +202,25 @@ console.log(JSON.stringify({label:'retained-snapshot-after-dispose',memory:memor
 
 async function measureExpansion(){
     const identity={appId:'measure',instanceId:'expand'};
-    const registry=createViewOwnedTools(identity.appId,identity.instanceId);
-    const projection=new SemanticProjectionCoordinator({identity:()=>identity});
+
+    const projection=new AppProducer(identity.appId, identity.instanceId);
     const receiver=createSnapshotCore(identity);
     const inputSchema={type:'object',properties:{values:{type:'array',items:{type:'string'}}},required:['values'],additionalProperties:false};
     let entered = 0;
-    registry.defineViewTypes([{name:'View',id:'view',multiplicity:'single',contextual:false,tools:[{
+    projection.defineViewTypes([{name:'View',id:'view',multiplicity:'single',contextual:false,tools:[{
         name:'read',description:'Read',inputSchema,execute(args) {
             entered++;
             return { success: true, data: { count: args.values.length } };
         },
     }]}]);
-    const interaction = sampledInteraction(identity, projection, registry, receiver);
+    const interaction = sampledInteraction(identity, projection, receiver);
     try{
         const value='字'.repeat(450000);
-        assert.equal(commitAppFrame(projection, registry, () => ({ views: [{
+        assert.equal(projection.commit(() => ({ views: [{
             type: 'View', body: 'payload', refs: [{ id: 'value', value, valueSchema: { type: 'string' } }],
         }] })).ok, true);
-        const pub=projection.nextPublication();assert.ok('draft' in pub);
-        const received=receiver.committer.accept(pub.draft,registry.viewTypes());assert.equal(received.status,'published');
+        const pub=projection.nextPublication({ includeViewTypes: true });assert.ok('draft' in pub);
+        const received=receiver.committer.accept(pub.draft,pub.viewTypes);assert.equal(received.status,'published');
         const sample = await interaction.sample();
         const { snapshot } = sample;
         const turn = interaction.adopt(sample);
@@ -252,7 +245,7 @@ async function measureExpansion(){
             before,after,afterGc:memory(),elapsedMs:round(performance.now()-start),cpuMs:round((()=>{const c=process.cpuUsage(cpu);return c.user+c.system})()/1000)}));
     } finally {
         try { await interaction.close(); }
-        finally { projection.close(); registry.dispose(); receiver.lifecycle.dispose(); }
+        finally { projection.close(); receiver.lifecycle.dispose(); }
     }
 }
 await measureExpansion();

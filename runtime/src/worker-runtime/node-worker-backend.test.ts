@@ -7,8 +7,8 @@ import { build } from 'esbuild';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { createRuntime } from '../index.js';
 import { createAppId, createDesktopId } from '../spi/core/id-factory.js';
-import type { AppExecutionBackend, AppExecutionEvent, AppExecutionRequest } from '../spi/runtime/execution-backend.js';
-import { captureWorkerRequest } from '../spi/worker-protocol/messages.js';
+import type { AppExecutionBackend, AppExecutionRequest } from '../spi/runtime/execution-backend.js';
+import type { TransportEvent } from '../transport/execution-transport.js';
 
 const runtime = fileURLToPath(new URL('../../', import.meta.url));
 const identity = { appId: createAppId('node_files'), instanceId: 'first-run' };
@@ -105,19 +105,19 @@ async function launch(options: { toolsEnabled?: boolean; leak?: boolean; failClo
     const directory = await mkdtemp(join(temp, 'instance-'));
     const modulePath = options.source === undefined ? join(temp, 'app.mjs') : join(directory, 'app.mjs');
     if (options.source !== undefined) await writeFile(modulePath, options.source);
-    const events: AppExecutionEvent[] = [];
+    const events: TransportEvent[] = [];
     const handle = backend.start({
         ...identity, desktopId: createDesktopId('desk'), installationId: 'test',
         name: 'node_files', modulePath: pathToFileURL(modulePath).href,
         config: { directory, leak: options.leak ?? false, failClose: options.failClose ?? false },
         toolsEnabled: options.toolsEnabled ?? true, timeoutMs: 3_000,
     }, event => events.push(event));
-    async function received<K extends AppExecutionEvent['kind']>(kind: K, id?: string) {
+    async function received<K extends TransportEvent['kind']>(kind: K, id?: string) {
         return vi.waitFor(() => {
             const event = events.find(candidate => candidate.kind === kind &&
                 (id === undefined || ('id' in candidate && candidate.id === id)));
             expect(event, kind + ' ' + (id ?? '')).toBeDefined();
-            return event as Extract<AppExecutionEvent, { kind: K }>;
+            return event as Extract<TransportEvent, { kind: K }>;
         }, { timeout: 3_000, interval: 5 });
     }
     function send(request: AppExecutionRequest) { handle.send(request); }
@@ -163,7 +163,7 @@ it('samples the real Worker only on request and binds old tools to their actual 
         expect(firstDetail).toBeDefined();
         expect(await run.request({ kind: 'observe', id: 'preview' })).not.toHaveProperty('viewTypes');
         expect(await run.request({ kind: 'observe', id: 'bad-observe', retain: true } as unknown as AppExecutionRequest))
-            .toMatchObject({ status: 'failed', issue: { code: 'WORKER_REQUEST_INVALID' } });
+            .toMatchObject({ status: 'failed', issue: { code: 'APP_PROTOCOL_INVALID' } });
         expect(await run.request({ kind: 'invoke', id: 'bad-legacy', ...run.opening('open'),
             operation: 'tool', tool: 'read', input: { n: 1 }, sampleId: 'legacy' } as unknown as AppExecutionRequest))
             .toMatchObject({ terminal: { status: 'rejected', issue: { code: 'E_INVALID_ARGS' } } });
@@ -290,22 +290,57 @@ it('admits data above the retired input quota and rejects a real Worker allocati
     } finally { await run.handle.terminate(); }
 });
 
-it('captures detached Worker data and rejects malformed or unsafe request shape', () => {
-    const sender = {
-        ...identity, kind: 'invoke', id: 'work', viewId: 'detail', viewInstanceId: 'm:2', viewType: 'Detail',
-        operation: 'tool', tool: 'size', context: {}, input: { lines: [{ text: '汉字\n' }] },
-    };
-    const received = structuredClone(sender);
-    const captured = captureWorkerRequest(received);
-    expect(captured).toEqual(sender);
-    expect(captured).not.toBe(received);
-    if (!captured || captured.kind !== 'invoke' || captured.operation !== 'tool') throw Error('Expected captured Tool');
-    expect(Object.isFrozen(captured.input.lines)).toBe(true);
-    expect(Object.isFrozen(sender.input.lines[0])).toBe(false);
-    expect(captureWorkerRequest({ ...sender, effectiveArgs: sender.input })).toBeUndefined();
-    expect(captureWorkerRequest({ ...sender, context: [] })).toBeUndefined();
-    expect(captureWorkerRequest({ ...sender, kind: 'VIEW_TOOL_INVOKE' })).toBeUndefined();
-    expect(captureWorkerRequest({ ...sender, input: { text: 'x'.repeat(WORKER_MESSAGE_LIMITS.maxApproxBytes + 1) } })).toBeUndefined();
+it('sends detached input and rejects an invalid outgoing context on the real Worker', async () => {
+    const run = await launch();
+    try {
+        await run.start();
+        const input = { text: '汉字\n' };
+        const measuring = run.invoke('work', 'open', 'size', input);
+        input.text = 'changed after send';
+        expect(await measuring).toMatchObject({ terminal: { status: 'completed', result: { data: { length: 3 } } } });
+        expect(await run.request({ kind: 'invoke', id: 'invalid-context', ...run.opening('open'),
+            operation: 'tool', tool: 'size', input, context: [] } as unknown as AppExecutionRequest))
+            .toMatchObject({ terminal: { status: 'rejected', issue: { code: 'E_INVALID_ARGS' } } });
+        await run.request({ kind: 'close', id: 'close' });
+        await run.received('exited');
+    } finally { await run.handle.terminate(); }
+});
+
+it('reports a correlated reply delivery failure outside the App channel and accepts the later terminal', async () => {
+    const run = await launch({ source: `
+        import { existsSync } from 'node:fs';
+        import { setTimeout } from 'node:timers/promises';
+        import { join } from 'node:path';
+        import app from ${JSON.stringify(pathToFileURL(join(temp, 'app.mjs')).href)};
+        export default { app_name: app.app_name, connect(send) {
+            let folder;
+            const receive = app.connect(packet => {
+                if (packet.type !== 'reply' || packet.status !== 'tool') return send(packet);
+                send({ ...packet, oversized: 'x'.repeat(${WORKER_MESSAGE_LIMITS.maxApproxBytes + 1}) });
+                void (async () => {
+                    while (!existsSync(join(folder, 'deliver'))) await setTimeout(5);
+                    send(packet);
+                })();
+            });
+            return packet => {
+                if (packet.type === 'initialize') folder = packet.config.directory;
+                receive(packet);
+            };
+        }};
+    ` });
+    try {
+        await run.start();
+        await writeFile(join(run.directory, 'finish'), '');
+        const business = run.invoke('held-delivery', 'open', 'held');
+        const failed = await run.received('waitFailed', 'held-delivery');
+        expect(failed).toMatchObject({ ...identity, issue: { code: 'TRANSPORT_MESSAGE_TOO_LARGE' } });
+        await expect(readFile(join(run.directory, 'terminal'), 'utf8')).resolves.toBe('');
+        expect(run.events.filter(event => event.kind === 'reply' && event.id === 'held-delivery')).toHaveLength(0);
+        await writeFile(join(run.directory, 'deliver'), '');
+        expect(await business).toMatchObject({ status: 'tool', terminal: { status: 'completed' } });
+        await run.request({ kind: 'close', id: 'close' });
+        await run.received('exited');
+    } finally { await run.handle.terminate(); }
 });
 
 it('keeps entered work across stop and joins its terminal before cleanup and exit', async () => {
@@ -356,7 +391,8 @@ it.each([
 ])('rejects an incompatible factory with %s and releases an uninitialized Worker', async (factory, code) => {
     const run = await launch({ source: 'export default ' + factory });
     try {
-        expect(await run.request({ kind: 'initialize', id: 'init' })).toMatchObject({ status: 'failed', issue: { code } });
+        run.send({ kind: 'initialize', id: 'init' });
+        expect(await run.received('waitFailed', 'init')).toMatchObject({ error: { code } });
         expect(await run.request({ kind: 'close', id: 'close' })).toMatchObject({ status: 'done', cleanup: { status: 'not-required' } });
         await run.received('exited');
     } finally { await run.handle.terminate(); }
@@ -418,3 +454,159 @@ it.each([false, true])('settles a stop during startup with author entry %s', asy
         else await expect(readFile(join(run.directory, 'entered'))).rejects.toHaveProperty('code', 'ENOENT');
     } finally { await run.handle.terminate(); }
 });
+
+it('frees observe slots immediately on Worker reply delivery failure and discards late replies for the failed ID', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'aotui-n1-worker-'));
+    const appPath = join(folder, 'oversized-observe.mjs');
+    await writeFile(appPath, `
+        export default {
+            app_name: 'raw_observe',
+            connect(send) {
+                let appId, instanceId;
+                let observes = 0;
+                const viewTypes = [{ name: 'Page', id: 'page', multiplicity: 'single', contextual: false, hasClose: false, tools: [] }];
+                const frame = (epoch, body) => ({
+                    sourceEpoch: epoch, refs: [],
+                    views: [{ id: 'page', type: 'Page', viewInstanceId: 'm:1', name: 'Page', body, tools: [], canClose: false }],
+                });
+                return packet => {
+                    if (packet.type === 'hello') return send({ type: 'hello', protocol: 'aotui-app', major: 8, capabilities: [], requires: [] });
+                    if (packet.type === 'initialize') {
+                        appId = packet.appId; instanceId = packet.instanceId;
+                        return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'ready' });
+                    }
+                    if (packet.type === 'open') {
+                        return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done', frame: frame(1, 'initial'), viewTypes });
+                    }
+                    if (packet.type === 'observe') {
+                        observes++;
+                        if (observes <= 4) {
+                            return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done',
+                                frame: frame(observes + 1, 'x'.repeat(${WORKER_MESSAGE_LIMITS.maxApproxBytes + 1})) });
+                        }
+                        if (observes === 5) {
+                            return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done', frame: frame(6, 'recovered-5') });
+                        }
+                        if (observes === 6) {
+                            send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done',
+                                frame: frame(7, 'x'.repeat(${WORKER_MESSAGE_LIMITS.maxApproxBytes + 1})) });
+                            // Deliberately send a late valid frame reusing the already-failed observe ID.
+                            setTimeout(() => {
+                                send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done',
+                                    frame: frame(99, 'stale-late-reply') });
+                            }, 15);
+                            return;
+                        }
+                        return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done', frame: frame(8, 'recovered-7') });
+                    }
+                    if (packet.type === 'stop') return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done' });
+                    if (packet.type === 'close') return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done', cleanup: { status: 'completed' } });
+                };
+            },
+        };
+    `, 'utf8');
+    const runtime = createRuntime({ worker: { timeoutMs: 1_000 }, executionBackends: { node: backend } });
+    try {
+        const desktop = await runtime.createDesktop();
+        desktop.registerApp({ installationId: 'raw', name: 'raw_observe', modulePath: appPath, backend: 'node' });
+        const app = await desktop.openApp('raw');
+
+        for (let i = 0; i < 4; i++) {
+            const turn = desktop.beginTurn();
+            try {
+                const observed = await turn.observe([app]);
+                expect(observed).toMatchObject({
+                    status: 'observed',
+                    apps: [{ status: 'rejected', issue: { code: 'TRANSPORT_MESSAGE_TOO_LARGE' } }],
+                });
+            } finally { expect(turn.release()).toEqual([]); }
+        }
+
+        // Wait past both the late reply (15ms) and the full worker.timeoutMs (1000ms) to confirm
+        // no stale timedOut slot remains and the late reply for the 4th observe ID was discarded.
+        await new Promise(resolve => setTimeout(resolve, 1_100));
+
+        const fifthTurn = desktop.beginTurn();
+        try {
+            const observed = await fifthTurn.observe([app]);
+            expect(observed).toMatchObject({
+                status: 'observed',
+                apps: [{ status: 'observed', observation: { views: [{ body: 'recovered-5' }] } }],
+            });
+        } finally { expect(fifthTurn.release()).toEqual([]); }
+
+        // 6th observe fails with oversized reply and emits a late valid reply for that same ID;
+        // the late reply must be discarded (never advancing epoch to 99 or installing stale-late-reply).
+        expect(await app.preview()).toMatchObject({ status: 'rejected', issue: { code: 'TRANSPORT_MESSAGE_TOO_LARGE' } });
+        await new Promise(resolve => setTimeout(resolve, 60));
+        expect(await app.preview()).toMatchObject({ status: 'previewed', views: [{ body: 'recovered-7' }] });
+    } finally {
+        expect(await runtime.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
+        await rm(folder, { recursive: true, force: true });
+    }
+}, 15_000);
+
+it('retains the four observe slots when Worker receive() throws on request delivery until late replies arrive', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'aotui-n1-req-'));
+    const appPath = join(folder, 'throw-receive.mjs');
+    await writeFile(appPath, `
+        export default {
+            app_name: 'throw_receive',
+            connect(send) {
+                let appId, instanceId;
+                let observes = 0;
+                const deferred = [];
+                const viewTypes = [{ name: 'Page', id: 'page', multiplicity: 'single', contextual: false, hasClose: false, tools: [] }];
+                const frame = (epoch, body) => ({
+                    sourceEpoch: epoch, refs: [],
+                    views: [{ id: 'page', type: 'Page', viewInstanceId: 'm:1', name: 'Page', body, tools: [], canClose: false }],
+                });
+                return packet => {
+                    if (packet.type === 'hello') return send({ type: 'hello', protocol: 'aotui-app', major: 8, capabilities: [], requires: [] });
+                    if (packet.type === 'initialize') {
+                        appId = packet.appId; instanceId = packet.instanceId;
+                        return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'ready' });
+                    }
+                    if (packet.type === 'open') {
+                        return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done', frame: frame(1, 'initial'), viewTypes });
+                    }
+                    if (packet.type === 'observe') {
+                        observes++;
+                        if (observes <= 4) {
+                            deferred.push(packet.id);
+                            if (observes === 4) {
+                                setTimeout(() => {
+                                    const id = deferred.shift();
+                                    if (id) send({ type: 'reply', id, appId, instanceId, status: 'done', frame: frame(2, 'late-ignored') });
+                                }, 120);
+                            }
+                            throw new Error('receive threw after queuing work');
+                        }
+                        return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done', frame: frame(3, 'fresh-5') });
+                    }
+                    if (packet.type === 'stop') return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done' });
+                    if (packet.type === 'close') return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done', cleanup: { status: 'completed' } });
+                };
+            },
+        };
+    `, 'utf8');
+    const runtime = createRuntime({ worker: { timeoutMs: 2_000 }, executionBackends: { node: backend } });
+    try {
+        const desktop = await runtime.createDesktop();
+        desktop.registerApp({ installationId: 'throw_req', name: 'throw_receive', modulePath: appPath, backend: 'node' });
+        const app = await desktop.openApp('throw_req');
+
+        for (let i = 0; i < 4; i++) {
+            expect(await app.preview()).toMatchObject({ status: 'rejected', issue: { code: 'APP_REQUEST_DELIVERY_FAILED' } });
+        }
+        // All 4 observe slots are still conservatively occupied because request delivery was uncertain.
+        expect(await app.preview()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
+
+        // Once one late reply arrives and frees a slot (without installing the abandoned frame), a fresh preview succeeds.
+        await new Promise(resolve => setTimeout(resolve, 180));
+        expect(await app.preview()).toMatchObject({ status: 'previewed', views: [{ body: 'fresh-5' }] });
+    } finally {
+        expect(await runtime.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
+        await rm(folder, { recursive: true, force: true });
+    }
+}, 15_000);

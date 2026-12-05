@@ -18,6 +18,6 @@ export type { RefPath } from './tool/ref-path.js';
 export type { PublishResult } from './projection/coordinator.js';
 export type {
     AdoptTurnResult, AppObservation, AppObserveResult, AppSelection, CancellationSignal, InspectRefMode, InspectRefResult, Invocation, InvokeResult,
-    ObserveResult, PreviewResult, RefValue, ReadRefsResult, Receipt, ReceiptAccess, ReceiptLocator,
+    ObserveResult, PreviewResult, RefValue, ReadRefsResult, Receipt, ReceiptAccess, ReceiptLocator, ReceiptLookup,
     RefConsumer, RefDescriptor, RefGrant, RefIdentity, Turn, TurnSelection, ViewGrant, WaitOptions,
 } from './invocation/app-interaction-types.js';

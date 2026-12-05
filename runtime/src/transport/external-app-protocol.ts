@@ -1,4 +1,4 @@
-import { APP_PROTOCOL as protocol, APP_PROTOCOL_MAJOR as major, checkJsonLimits, checkWireJson, sanitizeDiagnosticText, type JsonObject, type JsonValue } from '@aotui/core';
+import { APP_PROTOCOL as protocol, APP_PROTOCOL_MAJOR as major, checkJsonLimits, checkWireJson, isInstanceName, isViewTypeName, sanitizeDiagnosticText, type Issue, type JsonObject, type JsonValue } from '@aotui/core';
 import {
     captureExecutionUpdate, exact, EXECUTION_MESSAGE_LIMITS, invocationObject, readExecutionReply, text, WORKER_MESSAGE_LIMITS,
 } from './worker-message-capture.js';
@@ -9,6 +9,20 @@ import type { AppExecutionLaunch, AppExecutionRequest } from '../spi/runtime/exe
 const supported = ['attention'] as const;
 const names = (value: JsonValue | undefined): value is readonly string[] =>
     Array.isArray(value) && value.every(text) && new Set(value).size === value.length;
+
+function validRequest(packet: JsonObject): boolean {
+    if (!text(packet.id) || packet.id.length > 256) return false;
+    if (packet.type !== 'invoke') {
+        return (packet.type === 'open' || packet.type === 'observe' || packet.type === 'stop' || packet.type === 'close') &&
+            exact(packet, ['type', 'id']);
+    }
+    if (!isInstanceName(packet.viewId) || !text(packet.viewInstanceId) || !isViewTypeName(packet.viewType) ||
+        (Object.hasOwn(packet, 'context') && !invocationObject(packet.context))) return false;
+    const fields = ['type', 'id', 'appId', 'instanceId', 'viewId', 'viewInstanceId', 'viewType', 'operation'];
+    return packet.operation === 'tool' ?
+        exact(packet, [...fields, 'tool', 'input'], ['context']) && text(packet.tool) && invocationObject(packet.input) :
+        packet.operation === 'closeView' && exact(packet, fields, ['context']);
+}
 
 /** Both transports speak the App protocol. The execution owner correlates replies. */
 export function externalAppProtocol(
@@ -34,16 +48,43 @@ export function externalAppProtocol(
         return initializeAttempted ? 'cleanup-required' : 'not-dispatched';
     }
 
+    function startupFailed(issue: Issue) {
+        if (greeting === undefined) return;
+        const id = greeting;
+        sealStartup();
+        emit({ kind: 'waitFailed', id, error: Object.assign(new Error(issue.message), issue) });
+    }
+
+    function requestDeliveryFailed(id: string, issue: Issue) {
+        emit({ kind: 'waitFailed', ...identity, id, issue, requestUncertain: true });
+    }
+
+    function replyDeliveryFailed(id: string, issue: Issue) {
+        emit({ kind: 'waitFailed', ...identity, id, issue });
+    }
+
     function send(request: AppExecutionRequest): void {
         const { kind, id, ...details } = request;
         if (kind === 'initialize') {
-            if (startupSealed || greeting !== undefined || initializeAttempted)
+            if (!text(id) || id.length > 256 || Object.keys(details).length ||
+                startupSealed || greeting !== undefined || initializeAttempted)
                 throw new Error('The external App cannot start another handshake.');
             greeting = id;
             write({ type: 'hello', protocol, major, capabilities: supported, requires: [] });
             return;
         }
         const packet = { type: kind, id, ...(kind === 'invoke' ? identity : {}), ...details };
+        if (Object.hasOwn(details, 'type') || Object.hasOwn(details, 'appId') || Object.hasOwn(details, 'instanceId') ||
+            !validRequest(packet)) {
+            const issue = { code: kind === 'invoke' ? 'E_INVALID_ARGS' : 'APP_PROTOCOL_INVALID', message: 'Expected a bounded App request.' };
+            if (kind === 'invoke') emit({ kind: 'reply', id, ...identity, status: 'tool', terminal: { status: 'rejected', issue } });
+            else emit({ kind: 'reply', id, ...identity, status: 'failed', issue });
+            return;
+        }
+        if ((kind === 'stop' || kind === 'close') && sealStartup() === 'not-dispatched') {
+            emit({ kind: 'reply', id, ...identity, status: 'done', ...(kind === 'close' ? { cleanup: { status: 'not-required' } } : {}) });
+            return;
+        }
         try {
             checkPacket(packet);
         } catch (error) {
@@ -60,6 +101,7 @@ export function externalAppProtocol(
 
     function negotiate(id: string, packet: JsonObject): void {
         function fail(code: string, message: string, path: string): void {
+            sealStartup();
             emit({ kind: 'waitFailed', id, error: runtimeProtocolError({ code, message, path }) });
         }
         if (packet.type !== 'hello') {
@@ -93,6 +135,7 @@ export function externalAppProtocol(
             ...(config === undefined ? {} : { config }) };
         try {
             checkPacket(packetForInitialize);
+            if (startupSealed) return;
             // Even a thrown write can precede delivery of the initialize packet.
             initializeAttempted = true;
             write(packetForInitialize);
@@ -136,5 +179,6 @@ export function externalAppProtocol(
         throw new Error('Unknown external App protocol packet.');
     }
 
-    return { send, receive, sealStartup, get cleanupRequired() { return initializeAttempted; } };
+    return { send, receive, sealStartup, startupFailed, requestDeliveryFailed, replyDeliveryFailed,
+        get cleanupRequired() { return initializeAttempted; } };
 }

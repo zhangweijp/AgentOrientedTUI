@@ -73,9 +73,11 @@ it('edits real files across same-Desktop install, release, a partial uninstall a
             .toMatchObject({ kind: 'rejected', issue: { code: 'INVALID_APP_TARGET' } });
         expect(await before.binding.invokeNative('first-File-edit', { args: { text: 'before' } }, 'before'))
             .toMatchObject({ kind: 'invocation', result: { status: 'completed' } });
+        expect(before.turn.release()).toEqual([]);
         const opening = await standard(desktop, [keep]);
         const started = await opening.binding.invokeNative('system-open_app', { installation_id: 'second' }, 'open');
         if (started.kind !== 'openApp') throw new Error(JSON.stringify(started));
+        expect(opening.turn.release()).toEqual([]);
         const live = await standard(desktop, [keep, started.result]);
         expect(live.chosen.views.map(view => view.content)).toEqual(expect.arrayContaining([
             expect.stringContaining('view_name="文件 second"'),
@@ -85,11 +87,12 @@ it('edits real files across same-Desktop install, release, a partial uninstall a
             origin: pathToFileURL((await readAppManifest(b.directory)).modulePath).href,
         } } } });
         if (receipt.kind !== 'invocation' || receipt.result.status !== 'completed') throw new Error(JSON.stringify(receipt));
-        expect(await started.result.readReceipt(receipt.result.invocationId)).toEqual(receipt.result);
+        expect(await started.result.readReceipt({ turnId: receipt.result.turnId, invocationId: receipt.result.invocationId })).toEqual(receipt.result);
         expect(await manager.uninstallAppFromDesktop(desktop.id, 'second', registrationId))
             .toMatchObject({ status: 'failed', unregistered: false, issue: { code: 'LIFECYCLE_CONFLICT' } });
         const closed = await live.binding.invokeNative('system-close_app', { app_id: started.result.appId }, 'close');
         expect(closed).toMatchObject({ kind: 'closeApp', result: { report: { resourcesReleased: true } } });
+        expect(live.turn.release()).toEqual([]);
         const idle = await standard(desktop, [keep]);
         const deny = vi.spyOn(fs, 'rename').mockRejectedValueOnce(Object.assign(Error('test write denied'), { code: 'EACCES' }));
         try {
@@ -115,9 +118,11 @@ it('edits real files across same-Desktop install, release, a partial uninstall a
         expect(await fs.readFile(join(root, 'first.txt'), 'utf8')).toBe('before\nafter\n');
         expect(manager.getDesktop(desktop.id)).toBe(desktop);
 
+        expect(idle.turn.release()).toEqual([]);
         const next = await standard(desktop, [keep]);
         expect(await next.binding.invokeNative('system-open_app', { installation_id: 'second' }, 'new'))
             .toMatchObject({ kind: 'openApp' });
+        expect(next.turn.release()).toEqual([]);
         const modulePath = pathToFileURL((await readAppManifest(b.directory)).modulePath).href + '?edition=encoded#view';
         desktop.registerApp({ installationId: 'url', name: 'second', modulePath, config });
         const encoded = await desktop.openApp('url');

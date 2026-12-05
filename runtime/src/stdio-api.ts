@@ -7,6 +7,8 @@ type Notify = () => void;
 interface StdioInput {
     readonly readableEnded: boolean;
     readonly destroyed: boolean;
+    pause(): unknown;
+    resume(): unknown;
     on(event: 'data', listener: DataListener): void;
     on(event: 'error', listener: Notify): void;
     once(event: 'end' | 'close', listener: Notify): void;
@@ -18,9 +20,9 @@ interface StdioOutput {
     readonly writableEnded: boolean;
     readonly destroyed: boolean;
     write(line: string, done: (error?: Error | null) => void): boolean;
-    on(event: 'error', listener: Notify): void;
+    on(event: 'error' | 'drain', listener: Notify): void;
     once(event: 'close' | 'finish', listener: Notify): void;
-    off(event: 'error' | 'close' | 'finish', listener: Notify): void;
+    off(event: 'error' | 'close' | 'finish' | 'drain', listener: Notify): void;
 }
 
 export interface StdioOptions {

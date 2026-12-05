@@ -3,7 +3,7 @@ import type { AppExecutionBackend, AppExecutionIssue } from '../spi/runtime/exec
 import { startupControl, type TransportEvents } from './execution-transport.js';
 import { externalAppProtocol } from './external-app-protocol.js';
 import { parseStrictJsonLine } from './strict-jsonl.js';
-import { MAX_EXECUTION_MESSAGE_BYTES, WORKER_MESSAGE_LIMITS } from './worker-message-capture.js';
+import { MAX_EXECUTION_MESSAGE_BYTES, text, WORKER_MESSAGE_LIMITS } from './worker-message-capture.js';
 
 export function localCommandBackend(maxLineBytes = MAX_EXECUTION_MESSAGE_BYTES): AppExecutionBackend {
     return {
@@ -21,7 +21,13 @@ export function localCommandBackend(maxLineBytes = MAX_EXECUTION_MESSAGE_BYTES):
             const protocol = externalAppProtocol(launch, packet => {
                 if (ended || inputError || !child.stdin.writable)
                     throw inputError ?? new Error('The App command input channel is closed.');
-                child.stdin.write(JSON.stringify(packet) + '\n', 'utf8');
+                child.stdin.write(JSON.stringify(packet) + '\n', 'utf8', error => {
+                    if (!error || ended) return;
+                    inputError ??= error;
+                    const issue = { code: 'APP_REQUEST_SEND_FAILED', message: 'Could not deliver an App command request.' };
+                    if (packet.type === 'hello') protocol.startupFailed(issue);
+                    else if (text(packet.id)) protocol.requestDeliveryFailed(packet.id, issue);
+                });
             // The Runtime supplies its private transport callback to built-in backends.
             }, emit as TransportEvents, maxLineBytes);
 

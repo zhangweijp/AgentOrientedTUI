@@ -10,9 +10,9 @@ it('exposes shared validation, producer operations and trusted Host operations o
         'isInstanceName', 'isRefId', 'isSafeJsonNumber', 'isSnapshotDataError', 'isToolName', 'isToolResultData', 'isViewTypeName', 'sanitizeDiagnosticText', 'utf8Size',
     ].sort());
     expect(Object.keys(producer).sort()).toEqual([
-        'SemanticProjectionCoordinator',
-        'ViewToolContractError', 'captureSnapshotPrepareIssue', 'commitAppFrame',
-        'createFrameCopier', 'createViewOwnedTools', 'publicFrameIssue',
+        'AppProducer',
+        'ViewToolContractError', 'captureSnapshotPrepareIssue',
+        'createFrameCopier', 'publicFrameIssue',
     ].sort());
     expect(Object.keys(host).sort()).toEqual([
         'INVOCATION_INPUT_LIMITS', 'SNAPSHOT_SCHEMA_VERSION', 'captureViewTypes', 'captureSnapshotDraftEnvelope', 'createAppInteraction',
@@ -36,31 +36,27 @@ it('distinguishes stored metadata, terminal receipts, admission and waiting in t
 
 it('dispatches the original committed binding only through its adopted turn, then reads the flat receipt', async () => {
     const identity = { appId: 'app', instanceId: 'instance' };
-    const registry = producer.createViewOwnedTools(identity.appId, identity.instanceId);
-    const projection = new producer.SemanticProjectionCoordinator({ identity: () => identity });
+
+    const projection = new producer.AppProducer(identity.appId, identity.instanceId);
     const snapshots = host.createSnapshotCore(identity);
     let calls = 0;
-    registry.defineViewTypes([{ name: 'Detail', multiplicity: 'multiple', idPrefix: 'doc', contextual: true, tools: [
+    projection.defineViewTypes([{ name: 'Detail', multiplicity: 'multiple', idPrefix: 'doc', contextual: true, tools: [
         { name: 'read', description: 'Read', inputSchema: { type: 'object', properties: {} },
             execute(_args, context) { calls++; return { success: true, data: context }; } },
     ] }]);
-    const commit = producer.commitAppFrame(projection, registry, () => ({ views: [{
+    const commit = projection.commit(() => ({ views: [{
         type: 'Detail', key: 'document', body: 'Read document', context: { version: 19 },
         refs: [{ id: 'secret', valueSchema: { type: 'string' }, value: 'private content' }],
     }] }));
     expect(commit.ok).toBe(true);
-    expect(projection.publishTo(snapshots.committer, registry.viewTypes()).status).toBe('published');
+    expect(projection.publishTo(snapshots.committer, { includeViewTypes: true }).status).toBe('published');
     const interaction = host.createAppInteraction(snapshots.store, {
-        ...identity, policy: {
-            project: ({ source }) => ({ views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
-                refs: [{ viewId: 'doc_1', refId: 'secret' }], closeViewIds: [] }),
-            authorize: () => true, canReadReceipt: () => true,
-        }, execution: { retain({ sourceEpoch }) {
+        ...identity, execution: { retain({ sourceEpoch }) {
             expect(projection.token().epoch).toBe(sourceEpoch);
             return { retainExecution: () => () => {}, release() {}, execution: { resolve(source) { return {
                 async execute({ effectiveArgs }, original) {
                     if (source.kind !== 'tool') throw Error('Expected Tool');
-                    return registry.invokeTypeTool(source.tool, source.receiver, effectiveArgs, original);
+                    return projection.invokeTypeTool(source.tool, source.receiver, effectiveArgs, original);
                 },
             }; } } };
         } },
@@ -88,12 +84,12 @@ it('dispatches the original committed binding only through its adopted turn, the
         expect(turn.inspectRef('app.doc_1.secret', 'value')).toMatchObject({ status: 'ready' });
         const request: core.Invocation = { appId: snapshot.appId, kind: 'tool', toolId: snapshot.tools[0].id, viewId: id, invocationId: 'call', args: {} };
         const result = await turn.invoke(request);
-        expect(result).toEqual({ appId: 'app', instanceId: 'instance', invocationId: 'call', admitted: true,
+        expect(result).toEqual({ appId: 'app', instanceId: 'instance', turnId: turn.id, invocationId: 'call', admitted: true,
             status: 'completed', result: { success: true, data: { version: 19 } } });
-        expect(await turn.invoke(request)).toEqual(result);
+        expect(await turn.invoke(request)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
         expect(calls).toBe(1);
         expect(turn.release()).toEqual([]);
-        expect(await interaction.readReceipt('call')).toEqual(result);
+        expect(await interaction.readReceipt({ turnId: turn.id, invocationId: 'call' })).toEqual(result);
         expect(interaction).not.toHaveProperty('invoke');
         expect(interaction).not.toHaveProperty('adoptObservation');
         expect(snapshots.store).not.toHaveProperty('resolveRef');
@@ -102,6 +98,6 @@ it('dispatches the original committed binding only through its adopted turn, the
         desktop.close();
         interaction.close();
         await interaction.whenClosed();
-        projection.close(); registry.dispose(); snapshots.lifecycle.dispose();
+        projection.close(); snapshots.lifecycle.dispose();
     }
 });

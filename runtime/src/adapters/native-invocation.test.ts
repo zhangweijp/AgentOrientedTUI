@@ -3,7 +3,7 @@ import { expect, it } from 'vitest';
 import { createAppId } from '../spi/core/id-factory.js';
 import { routeBusinessInvocation } from './native-invocation.js';
 
-const { nativeRefEncoding } = JSON.parse(readFileSync(new URL('../../examples/stdio-v9-vectors.json', import.meta.url), 'utf8')) as {
+const { nativeRefEncoding } = JSON.parse(readFileSync(new URL('../../examples/stdio-v10-vectors.json', import.meta.url), 'utf8')) as {
     nativeRefEncoding: Array<{
         name: string;
         multiplicity?: 'single' | 'multiple';

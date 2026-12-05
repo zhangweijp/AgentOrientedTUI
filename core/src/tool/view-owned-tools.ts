@@ -7,17 +7,17 @@ import { isInstanceName, isToolName, isViewTypeName } from '../snapshot/types.js
 import { compileToolParameters, type ToolParameterContract } from './tool-parameters.js';
 import type { ViewToolInvocationTerminal } from './invocation-terminal.js';
 
-type Enabled = (context?: JsonObject) => boolean;
+type Enabled = (this: void, context?: JsonObject) => boolean;
 type Close = Readonly<{
     enabled?: Enabled;
-    execute: (context?: JsonObject) => ToolResult | Promise<ToolResult>;
+    execute: (this: void, context?: JsonObject) => ToolResult | Promise<ToolResult>;
 }>;
 interface AppTypeToolDefinition {
     readonly name: string;
     readonly description: string;
     readonly inputSchema: Readonly<Record<string, unknown>>;
     readonly enabled?: Enabled;
-    readonly execute: (args: JsonObject, context?: JsonObject) => ToolResult | Promise<ToolResult>;
+    readonly execute: (this: void, args: JsonObject, context?: JsonObject) => ToolResult | Promise<ToolResult>;
 }
 type Ordinary = Readonly<{ name: string; contextual: boolean; tools: readonly AppTypeToolDefinition[]; onClose?: Close }>;
 export type AppViewTypeDefinition = Readonly<{ name: string; id?: string; staticText: string }> |
@@ -41,7 +41,8 @@ export type ExecutionDiagnostic = Readonly<{
 }>;
 
 export interface ViewOwnedToolsOptions {
-    readonly onDiagnostic?: (diagnostic: ExecutionDiagnostic) => void;
+    readonly signal?: Readonly<{ aborted: boolean }>;
+    readonly onDiagnostic?: (this: void, diagnostic: ExecutionDiagnostic) => void;
 }
 
 type Tool = Readonly<{
@@ -97,7 +98,7 @@ type HandlerDiagnosticMeta = Readonly<{
 }>;
 
 function reportExecutionDiagnostic(
-    onDiagnostic: ((diagnostic: ExecutionDiagnostic) => void) | undefined,
+    onDiagnostic: ((this: void, diagnostic: ExecutionDiagnostic) => void) | undefined,
     details: Omit<ExecutionDiagnostic, 'cause'>,
     cause?: { readonly error: unknown },
 ): void {
@@ -117,7 +118,7 @@ function reportExecutionDiagnostic(
 async function executeHandler(
     call: () => ToolResult | Promise<ToolResult>,
     meta: HandlerDiagnosticMeta,
-    onDiagnostic?: (diagnostic: ExecutionDiagnostic) => void,
+    onDiagnostic?: (this: void, diagnostic: ExecutionDiagnostic) => void,
 ): Promise<ViewToolInvocationTerminal> {
     let result: unknown;
     try {
@@ -212,11 +213,12 @@ export function createViewOwnedTools(appId: string, appInstanceId: string, optio
     if (!nonEmpty(appId) || !nonEmpty(appInstanceId)) fail('VIEW_INVALID', 'App and instance IDs are required');
     let onDiagnostic: ViewOwnedToolsOptions['onDiagnostic'];
     if (options !== undefined) {
-        ownDataRecord(options, ['onDiagnostic'], '$.options');
+        ownDataRecord(options, ['signal', 'onDiagnostic'], '$.options');
         if (options.onDiagnostic !== undefined && typeof options.onDiagnostic !== 'function')
             fail('VIEW_INVALID', 'Expected an onDiagnostic callback');
         onDiagnostic = options.onDiagnostic;
     }
+    const signal = options?.signal;
     let disposed = false;
     let defining = false;
     let declared: ReadonlyMap<string, DeclaredType> | undefined;
@@ -422,6 +424,7 @@ export function createViewOwnedTools(appId: string, appInstanceId: string, optio
             let context: JsonObject | undefined;
             try { context = contextFor(definition.declaration, suppliedContext); }
             catch { return rejected('E_INVALID_ARGS', 'Invalid original View Context.'); }
+            if (signal?.aborted) return rejected('APP_STOPPED', 'The App is stopping.');
             if (!isOpening(receiver, viewType)) return rejected('VIEW_INSTANCE_REVOKED', 'The receiving View was closed or replaced.');
             const { execute } = definition.onClose;
             return executeHandler(
@@ -442,6 +445,7 @@ export function createViewOwnedTools(appId: string, appInstanceId: string, optio
             const validated = operation.contract.validateResolvedInput(args);
             if (!validated.ok)
                 return rejected('E_INVALID_ARGS', 'Expected only valid business arguments.');
+            if (signal?.aborted) return rejected('APP_STOPPED', 'The App is stopping.');
             if (!isOpening(receiver, tool.viewType)) return rejected('VIEW_INSTANCE_REVOKED', 'The receiving View was closed or replaced.');
             const { execute } = operation;
             return executeHandler(

@@ -3,13 +3,13 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { mock } from 'node:test';
-import { createRuntime, readAppManifest, type CreateDesktopOptions, type InvocationContext, type RunningApp } from '@aotui/runtime';
+import { createRuntime, readAppManifest, type RunningApp } from '@aotui/runtime';
 import { AgentDriverV2, type LLMConfig } from '@aotui/agent-driver-v2';
 import { AppCatalog } from '../src/app-distribution/app-catalog.js';
 import { DesktopManager } from '../src/core/desktop-manager.js';
 import type { GuiUpdateEvent, ModelUsageEvent } from '../src/types/session.js';
 import { modelViews } from './fixtures/model-views.js';
-import { fixtureProvider, journal, modelCall, watchUntil } from '../../tests/fixtures/batch-two-support.mjs';
+import { fixtureProvider, journal, modelCall, trackProviderInvocations, watchUntil } from '../../tests/fixtures/batch-two-support.mjs';
 import { A_NOTE, OUTPUT, wireCost } from '../../tests/fixtures/batch-four-support.mjs';
 
 const [consumer, evidence] = process.argv.slice(2);
@@ -45,30 +45,13 @@ const config = mock.method(Config, 'get', async () => ({
     im: { enabled: true }, experimental: { contextCompaction: { enabled: false } },
 }));
 const runtime = createRuntime();
-const authorizedEdits = new Map<string, InvocationContext[]>();
-const createRuntimeDesktop = runtime.createDesktop.bind(runtime);
-mock.method(runtime, 'createDesktop', (options?: CreateDesktopOptions) => {
-    assert.ok(options?.id);
-    const edited: InvocationContext[] = [];
-    authorizedEdits.set(options.id, edited);
-    return createRuntimeDesktop({ ...options, policyForApp: () => ({
-        project: ({ source }) => ({ views: source.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
-            refs: Object.values(source.refs).map(ref => ({ viewId: ref.ownerViewId, refId: ref.id })),
-            closeViewIds: source.views.filter(view => view.canClose).map(view => view.id) }),
-        authorize(context) {
-            if (context.source.kind === 'tool' && context.source.tool.name === 'edit') edited.push(context);
-            return true;
-        },
-        canReadReceipt: () => true,
-    }) });
-});
 const provider = await fixtureProvider({ captureRaw: true });
 const fixtureUsage = { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18,
     prompt_tokens_details: { cached_tokens: 4, vendor: { values: [false, 0, null] } },
     completion_tokens_details: { reasoning_tokens: 3, vendor: { values: [null, false, 0] } } };
 const llm: LLMConfig = { model: 'windows', provider: { id: 'windows', baseURL: provider.url }, apiKey: 'test-only',
     inputBudget: () => ({ contextWindow: hostInput + OUTPUT, maxOutputTokens: OUTPUT }) };
-const files = new Map<string, { folder: string; app: RunningApp }>();
+const files = new Map<string, { folder: string; app: RunningApp; identify: ReturnType<typeof trackProviderInvocations> }>();
 const catalog = new AppCatalog({ configPath: join(project, 'apps.json') });
 const desktops = new DesktopManager({ kernel: runtime, appCatalog: catalog });
 const createDesktop = desktops.createDesktop.bind(desktops);
@@ -81,7 +64,7 @@ mock.method(desktops, 'createDesktop', async (...[id, config]: Parameters<typeof
     assert.equal(entry?.status, 'running');
     const access = desktop.getRunningApp(entry.appId, entry.instanceId);
     assert.equal(access.status, 'ready');
-    files.set(desktop.id, { folder, app: access.app });
+    files.set(desktop.id, { folder, app: access.app, identify: trackProviderInvocations(desktop) });
     return desktop;
 });
 const messages = new MessageService();
@@ -109,7 +92,7 @@ const unsubscribeUsage = host.onModelUsage(event => reportedUsage.push(event));
 type SavedMessage = NonNullable<GuiUpdateEvent['message']>;
 type ModelCall = ReturnType<typeof modelCall>;
 type Request = (typeof provider.requests)[number];
-type RunTurn = (label: string, calls?: readonly ModelCall[]) => Promise<{ request: Request; saved?: SavedMessage }>;
+type RunTurn = (label: string, calls?: readonly ModelCall[], beforeReply?: () => void) => Promise<{ request: Request; saved?: SavedMessage }>;
 const facts: Record<string, unknown> = { modulePath: manifest.modulePath, hostInput, requests: provider.requests,
     fixtureUsage, reportedUsage, passed: false };
 
@@ -141,7 +124,10 @@ async function exercise(label: string, sessionId: string, run: RunTurn) {
     }
 
     const write = label + '-write-b';
-    const { request: both, saved } = await run(label + ' write', [edit(write, b.id, editedB)]);
+    let lookup = { turnId: '', invocationId: '' };
+    const { request: both, saved } = await run(label + ' write', [edit(write, b.id, editedB)], () => {
+        lookup = owner.identify(write);
+    });
     assert.ok(page(both, a.id).includes(originalA));
     assert.match(page(both, a.id), /view_name="a\.txt"/);
     assert.match(page(both, b.id), /view_name="b\.txt"/);
@@ -185,21 +171,13 @@ async function exercise(label: string, sessionId: string, run: RunTurn) {
     assert.match(page(restored, a.id), /Check A &lt;later&gt; &amp;/);
     assert.match(page(restored, b.id), /B-LATEST[\s\S]*\[Current text\]\(text\)/);
     assert.doesNotMatch(page(restored, b.id), /Available references/);
-    const authorized = authorizedEdits.get(sessionId);
-    assert.equal(authorized?.length, 1);
-    const [editAuthorization] = authorized;
-    const { invocationId } = editAuthorization;
-    assert.notEqual(invocationId, write);
-    assert.equal(editAuthorization.source.appId, appId);
-    assert.equal(editAuthorization.source.instanceId, owner.app.instanceId);
-    assert.deepEqual({ ...editAuthorization.rawArgs }, { text: editedB, expected: ref(b.id) });
-    assert.deepEqual({ ...editAuthorization.effectiveArgs }, { text: editedB, expected: originalB });
-    assert.ok(!inHistory.content.includes(invocationId));
-    assert.equal((await owner.app.readReceipt(write)).status, 'unavailable');
-    const receipt = await owner.app.readReceipt(invocationId);
+    assert.notEqual(lookup.invocationId, write);
+    assert.ok(!inHistory.content.includes(lookup.invocationId));
+    assert.equal((await owner.app.readReceipt({ turnId: lookup.turnId, invocationId: write })).status, 'unavailable');
+    const receipt = await owner.app.readReceipt(lookup);
     assert.equal(receipt.status, 'completed');
     const { result, ...original } = receipt;
-    assert.deepEqual(original, { appId, instanceId: owner.app.instanceId, invocationId, admitted: true, status: 'completed' });
+    assert.deepEqual(original, { appId, instanceId: owner.app.instanceId, ...lookup, admitted: true, status: 'completed' });
     assert.deepEqual({ ...result }, { success: true });
     const editsOnDisk = await journal(owner.folder, 'edits');
     assert.deepEqual(editsOnDisk, [{ name: 'b.txt', text: editedB }]);
@@ -222,9 +200,9 @@ try {
     });
     const ready = await topic.ensureSession(topicId);
     topic.pauseSession(topicId);
-    facts.topic = await exercise('topic', topicId, async (label, calls = []) => {
+    facts.topic = await exercise('topic', topicId, async (label, calls = [], beforeReply) => {
         const sequence = delivered.length;
-        provider.replyNext({ label, calls, usage: fixtureUsage });
+        provider.replyNext({ label, calls, usage: fixtureUsage, beforeReply });
         await topic.sendMessage(topicId, label);
         topic.resumeSession(topicId);
         const request = await watchUntil(() => provider.requests.find(request => request.label === label));
@@ -246,10 +224,10 @@ try {
         if (event.topicId === imId && event.message?.role === 'tool') { imDelivered.push(event.message); imDriver().pause(); }
     });
     try {
-        facts.im = await exercise('im', imId, async (label, calls = []) => {
+        facts.im = await exercise('im', imId, async (label, calls = [], beforeReply) => {
             const sequence = imDelivered.length;
             if (sequence > 0) unsubscribeFirstUsage();
-            provider.replyNext({ label, calls, usage: fixtureUsage });
+            provider.replyNext({ label, calls, usage: fixtureUsage, beforeReply });
             await host.sendIMMessage({ sessionKey: imId, agentId: 'windows', channel: 'test', chatType: 'direct',
                 peerId: 'budget-peer', body: label, messageId: label, senderId: 'budget-peer', chatId: 'test-chat',
                 timestamp: Date.now(), triggerAgent: false });

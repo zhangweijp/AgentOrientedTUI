@@ -1,4 +1,5 @@
 import type { Issue } from '../errors.js';
+import type { ViewToolInvocationTerminal } from '../tool/invocation-terminal.js';
 import { isSnapshotDataError, JsonCopyLimitError, SnapshotDataError, createFrameJsonCopiers, createJsonCopier,
     sanitizeDiagnosticText } from '../snapshot/json.js';
 import { LOCAL_JSON_LIMITS, publicFrameIssue, refKey } from '../snapshot/snapshot-support.js';
@@ -6,10 +7,11 @@ import {
     SNAPSHOT_SCHEMA_VERSION,
     type JsonObject, type JsonValue, type MinimalViewType, type PreparedAppSnapshotDraft,
     type StoredRef, type SnapshotCommitter,
-    type ToolDescriptor, type ViewSnapshot,
+    type ToolDescriptor, type ToolRoute, type ViewSnapshot, type ViewToolReceiver,
 } from '../snapshot/types.js';
 import { validateCapturedSnapshot } from '../snapshot/validate-snapshot.js';
-import { ignoreNativePromiseRejection, prepareMountedFrame, ViewToolContractError, type createViewOwnedTools } from '../tool/view-owned-tools.js';
+import { createViewOwnedTools, ignoreNativePromiseRejection, prepareMountedFrame, ViewToolContractError,
+    type AppViewTypeDefinition, type ViewOwnedToolsOptions } from '../tool/view-owned-tools.js';
 
 export interface AppFrameRef {
     readonly id: string;
@@ -28,6 +30,10 @@ export interface AppProjectionFrame {
 export type PublishResult = Readonly<{ ok: true; viewId(type: string, key?: string): string | undefined }> |
     Readonly<{ ok: false; issue: Issue; cause?: unknown }>;
 
+const stoppedInvocation: ViewToolInvocationTerminal = Object.freeze({
+    status: 'rejected', issue: Object.freeze({ code: 'APP_STOPPED', message: 'The App is stopping.' }),
+});
+
 type ViewIds = Map<string, Map<string | undefined, string>>;
 
 function success(ids: ViewIds): Extract<PublishResult, {ok: true}> {
@@ -37,10 +43,11 @@ function success(ids: ViewIds): Extract<PublishResult, {ok: true}> {
 function stoppedPublication(): Extract<PublishResult, {ok: false}> {
     return Object.freeze({ ok: false, issue: Object.freeze({ code: 'APP_STOPPED', message: 'App projection is stopped' }) });
 }
-export interface ProjectionSource {
-    identity(): { readonly appId: string; readonly instanceId: string };
-    isStopped?(): boolean;
-}
+export type AppProducerOptions = ViewOwnedToolsOptions;
+
+type PublicationOptions = Readonly<{ includeViewTypes?: boolean }>;
+type FrameBuilder = (this: void) => AppProjectionFrame;
+type FrameCapture = (this: void, build: FrameBuilder, copy: ReturnType<typeof createFrameCopier>) => AppProjectionFrame;
 
 /** Complete candidate with prospective identities from the View registry. */
 interface MountedFrame {
@@ -53,10 +60,9 @@ interface MountedFrame {
     readonly ids: ViewIds;
 }
 
-let commitLocalFrame: (projection: SemanticProjectionCoordinator, build: () => MountedFrame) => PublishResult;
-
 type ProjectionToken = Readonly<{ epoch: number; ready: boolean }>;
-type Publication = { draft: PreparedAppSnapshotDraft } |
+type ProjectionListener = (this: void, token: ProjectionToken) => void;
+type Publication = { draft: PreparedAppSnapshotDraft; viewTypes?: readonly MinimalViewType[] } |
     { failure: Parameters<SnapshotCommitter['reportPrepareFailure']>[0] };
 const asyncFunction = Object.getPrototypeOf(async function () {});
 
@@ -78,6 +84,16 @@ function failureIssue(error: unknown): Issue {
         }
     } catch { /* Diagnostic capture cannot replace the App's error. */ }
     return { code: 'SNAPSHOT_INVALID', path: '$.build', message: 'Semantic projection commit failed' };
+}
+
+function readPublicationOptions(options: PublicationOptions): boolean {
+    if (!options || typeof options !== 'object' || Reflect.ownKeys(options).some(key => key !== 'includeViewTypes'))
+        throw new TypeError('Expected publication options with includeViewTypes');
+    const field = Object.getOwnPropertyDescriptor(options, 'includeViewTypes');
+    if (field === undefined) return false;
+    if (!field.enumerable || !('value' in field) || typeof field.value !== 'boolean')
+        throw new TypeError('Expected a boolean includeViewTypes');
+    return field.value;
 }
 
 const closedError = () => Object.assign(new Error('Projection owner closed'), { code: 'PROJECTION_CLOSED' });
@@ -102,108 +118,103 @@ function frameCopier(copy: ReturnType<typeof createJsonCopier>) {
     }, { reserveNodes: copy.reserveNodes });
 }
 
-/** Stage live bindings with their View and Ref identities. Only a valid complete frame can install them. */
-export function commitAppFrame(projection: SemanticProjectionCoordinator, registry: ReturnType<typeof createViewOwnedTools>,
-    build: () => AppProjectionFrame,
-    capture?: (build: () => AppProjectionFrame, copy: ReturnType<typeof createFrameCopier>) => AppProjectionFrame): PublishResult {
-    return commitLocalFrame(projection, () => {
-        if (typeof build !== 'function' || Object.getPrototypeOf(build) === asyncFunction)
+function prepareAppFrame(registry: ReturnType<typeof createViewOwnedTools>, build: FrameBuilder, capture?: FrameCapture): MountedFrame {
+    if (typeof build !== 'function' || Object.getPrototypeOf(build) === asyncFunction)
+        throw new SnapshotDataError('SNAPSHOT_INVALID', '$.build', 'Projection builder must be synchronous');
+    const copiers = capture && createFrameJsonCopiers(LOCAL_JSON_LIMITS);
+    const frame = capture && copiers ? capture(build, frameCopier(copiers.capture)) : build();
+    const field = frame && Object.getOwnPropertyDescriptor(frame, 'views');
+    if (!field?.enumerable || !('value' in field) || ![Object.prototype, null].includes(Object.getPrototypeOf(frame)) ||
+        Reflect.ownKeys(frame).length !== 1 || !Array.isArray(field.value)) {
+        if (ignoreNativePromiseRejection(frame))
             throw new SnapshotDataError('SNAPSHOT_INVALID', '$.build', 'Projection builder must be synchronous');
-        const copiers = capture && createFrameJsonCopiers(LOCAL_JSON_LIMITS);
-        const frame = capture && copiers ? capture(build, frameCopier(copiers.capture)) : build();
-        const field = frame && Object.getOwnPropertyDescriptor(frame, 'views');
-        if (!field?.enumerable || !('value' in field) || ![Object.prototype, null].includes(Object.getPrototypeOf(frame)) ||
-            Reflect.ownKeys(frame).length !== 1 || !Array.isArray(field.value)) {
-            if (ignoreNativePromiseRejection(frame))
-                throw new SnapshotDataError('SNAPSHOT_INVALID', '$.build', 'Projection builder must be synchronous');
-            throw new SnapshotDataError('SNAPSHOT_INVALID', '$', 'Expected a complete View frame');
+        throw new SnapshotDataError('SNAPSHOT_INVALID', '$', 'Expected a complete View frame');
+    }
+    const views: readonly AppFrameView[] = field.value;
+    if (Object.getPrototypeOf(views) !== Array.prototype ||
+        views.length > LOCAL_JSON_LIMITS.maxNodes || Reflect.ownKeys(views).length !== views.length + 1)
+        throw new SnapshotDataError('SNAPSHOT_INVALID', '$.views', 'Expected a dense View array');
+    // Capture all author values before the first enabled callback, under one allocation guard.
+    const copy = frameCopier(copiers?.assemble ?? createJsonCopier(LOCAL_JSON_LIMITS));
+    const data = Array.from({ length: views.length }, (_, index) => {
+        const entry = Object.getOwnPropertyDescriptor(views, String(index));
+        if (!entry?.enumerable || !('value' in entry) || !entry.value || typeof entry.value !== 'object' ||
+            ![Object.prototype, null].includes(Object.getPrototypeOf(entry.value)))
+            throw new SnapshotDataError('SNAPSHOT_INVALID', '$.views[' + index + ']', 'Expected a plain View record');
+        const view: AppFrameView = Object.create(null);
+        const path = '$.views[' + index + ']';
+        const fields = new Map<string, unknown>();
+        for (const key of Reflect.ownKeys(entry.value)) {
+            const field = Object.getOwnPropertyDescriptor(entry.value, key);
+            if (!field?.enumerable || !('value' in field) || typeof key !== 'string' ||
+                !['key', 'type', 'name', 'body', 'refs', 'context'].includes(key))
+                throw new SnapshotDataError('SNAPSHOT_INVALID', path, 'Unexpected or non-data frame field');
+            fields.set(key, field.value);
         }
-        const views: readonly AppFrameView[] = field.value;
-        if (Object.getPrototypeOf(views) !== Array.prototype ||
-            views.length > LOCAL_JSON_LIMITS.maxNodes || Reflect.ownKeys(views).length !== views.length + 1)
-            throw new SnapshotDataError('SNAPSHOT_INVALID', '$.views', 'Expected a dense View array');
-        // Capture all author values before the first enabled callback, under one allocation guard.
-        const copy = frameCopier(copiers?.assemble ?? createJsonCopier(LOCAL_JSON_LIMITS));
-        const data = Array.from({ length: views.length }, (_, index) => {
-            const entry = Object.getOwnPropertyDescriptor(views, String(index));
-            if (!entry?.enumerable || !('value' in entry) || !entry.value || typeof entry.value !== 'object' ||
-                ![Object.prototype, null].includes(Object.getPrototypeOf(entry.value)))
-                throw new SnapshotDataError('SNAPSHOT_INVALID', '$.views[' + index + ']', 'Expected a plain View record');
-            const view: AppFrameView = Object.create(null);
-            const path = '$.views[' + index + ']';
-            const fields = new Map<string, unknown>();
-            for (const key of Reflect.ownKeys(entry.value)) {
-                const field = Object.getOwnPropertyDescriptor(entry.value, key);
-                if (!field?.enumerable || !('value' in field) || typeof key !== 'string' ||
-                    !['key', 'type', 'name', 'body', 'refs', 'context'].includes(key))
-                    throw new SnapshotDataError('SNAPSHOT_INVALID', path, 'Unexpected or non-data frame field');
-                fields.set(key, field.value);
-            }
-            for (const [key, field] of fields) {
-                const value = copy(field, path + '.' + key);
-                if (key === 'context' ? !value || typeof value !== 'object' || Array.isArray(value) :
-                    key !== 'refs' && typeof value !== 'string')
-                    throw new SnapshotDataError('SNAPSHOT_INVALID', path + '.' + key,
-                        key === 'context' ? 'Expected a JSON object' : 'Expected a string');
-                Object.defineProperty(view, key, { enumerable: true, value });
-            }
-            const { key, type, name, body, refs } = view;
-            const captured = Object.hasOwn(view, 'refs') ? refs : [];
-            if (!Array.isArray(captured))
-                throw new SnapshotDataError('SNAPSHOT_INVALID', '$.views[' + index + '].refs', 'Expected Ref array');
-            const refFields = ['id', 'value', 'valueSchema'];
-            for (const [offset, ref] of captured.entries()) {
-                const path = '$.views[' + index + '].refs[' + offset + ']';
-                if (!ref || typeof ref !== 'object' || Array.isArray(ref) ||
-                    refFields.some(key => !Object.hasOwn(ref, key)) ||
-                    Object.keys(ref).some(key => !refFields.includes(key)))
-                    throw new SnapshotDataError('SNAPSHOT_INVALID', path, 'Expected a complete Ref declaration');
-            }
-            return { view, key, type, name, body, refs: captured as readonly AppFrameRef[] };
-        });
-        const plan = prepareMountedFrame(registry, data.map(entry => entry.view), copy.reserveNodes);
-        const ids: ViewIds = new Map();
-        const contexts: Record<string, JsonObject> = Object.create(null);
-        for (const [i, view] of data.entries()) {
-            const { viewId, context } = plan.instances[i]!;
-            let entries = ids.get(view.type);
-            if (!entries) ids.set(view.type, entries = new Map());
-            entries.set(view.key, viewId);
-            if (context !== undefined) contexts[viewId] = context;
+        for (const [key, field] of fields) {
+            const value = copy(field, path + '.' + key);
+            if (key === 'context' ? !value || typeof value !== 'object' || Array.isArray(value) :
+                key !== 'refs' && typeof value !== 'string')
+                throw new SnapshotDataError('SNAPSHOT_INVALID', path + '.' + key,
+                    key === 'context' ? 'Expected a JSON object' : 'Expected a string');
+            Object.defineProperty(view, key, { enumerable: true, value });
         }
-        return {
-            ...(Object.keys(contexts).length === 0 ? {} : { viewContexts: Object.freeze(contexts) }),
-            ids,
-            views: data.map(({ type, name, body }, index) => {
-                const { viewId: id, viewInstanceId, toolIds, canClose, staticText } = plan.instances[index]!;
-                if (staticText !== undefined)
-                    return { id, type, viewInstanceId, name: id, body: staticText, static: true as const, canClose: false, toolIds };
-                if (typeof body !== 'string')
-                    throw new SnapshotDataError('SNAPSHOT_INVALID', '$.views[' + index + '].body', 'Expected a string body');
-                return { id, type, name: name === undefined ? id : name, body, viewInstanceId, toolIds, canClose };
-            }),
-            refs: data.flatMap(({ refs }, index) => {
-                const { viewId, viewInstanceId } = plan.instances[index]!;
-                return refs.map(ref => ({ ...ref, viewId, viewInstanceId }));
-            }),
-            tools: plan.tools,
-            viewTypes: registry.viewTypes(),
-            accept: () => {
-                try { plan.accept(); }
-                catch (error) {
-                    registry.dispose();
-                    throw error;
-                }
-            },
-        };
+        const { key, type, name, body, refs } = view;
+        const captured = Object.hasOwn(view, 'refs') ? refs : [];
+        if (!Array.isArray(captured))
+            throw new SnapshotDataError('SNAPSHOT_INVALID', '$.views[' + index + '].refs', 'Expected Ref array');
+        const refFields = ['id', 'value', 'valueSchema'];
+        for (const [offset, ref] of captured.entries()) {
+            const path = '$.views[' + index + '].refs[' + offset + ']';
+            if (!ref || typeof ref !== 'object' || Array.isArray(ref) ||
+                refFields.some(key => !Object.hasOwn(ref, key)) ||
+                Object.keys(ref).some(key => !refFields.includes(key)))
+                throw new SnapshotDataError('SNAPSHOT_INVALID', path, 'Expected a complete Ref declaration');
+        }
+        return { view, key, type, name, body, refs: captured as readonly AppFrameRef[] };
     });
+    const plan = prepareMountedFrame(registry, data.map(entry => entry.view), copy.reserveNodes);
+    const ids: ViewIds = new Map();
+    const contexts: Record<string, JsonObject> = Object.create(null);
+    for (const [i, view] of data.entries()) {
+        const { viewId, context } = plan.instances[i]!;
+        let entries = ids.get(view.type);
+        if (!entries) ids.set(view.type, entries = new Map());
+        entries.set(view.key, viewId);
+        if (context !== undefined) contexts[viewId] = context;
+    }
+    return {
+        ...(Object.keys(contexts).length === 0 ? {} : { viewContexts: Object.freeze(contexts) }),
+        ids,
+        views: data.map(({ type, name, body }, index) => {
+            const { viewId: id, viewInstanceId, toolIds, canClose, staticText } = plan.instances[index]!;
+            if (staticText !== undefined)
+                return { id, type, viewInstanceId, name: id, body: staticText, static: true as const, canClose: false, toolIds };
+            if (typeof body !== 'string')
+                throw new SnapshotDataError('SNAPSHOT_INVALID', '$.views[' + index + '].body', 'Expected a string body');
+            return { id, type, name: name === undefined ? id : name, body, viewInstanceId, toolIds, canClose };
+        }),
+        refs: data.flatMap(({ refs }, index) => {
+            const { viewId, viewInstanceId } = plan.instances[index]!;
+            return refs.map(ref => ({ ...ref, viewId, viewInstanceId }));
+        }),
+        tools: plan.tools,
+        viewTypes: registry.viewTypes(),
+        accept: () => {
+            try { plan.accept(); }
+            catch (error) {
+                registry.dispose();
+                throw error;
+            }
+        },
+    };
 }
 
-/** Validate and accept one complete frame. Core owns the published snapshot. */
-export class SemanticProjectionCoordinator {
-    static {
-        commitLocalFrame = (projection, build) => projection.#commit(build);
-    }
+/** Owns the declarations, opening identities, and frames of one App execution. */
+export class AppProducer {
+    readonly #identity: Readonly<{ appId: string; instanceId: string }>;
+    readonly #registry: ReturnType<typeof createViewOwnedTools>;
+    readonly #signal: AppProducerOptions['signal'];
 
     private epoch = 0;
     private committing = false;
@@ -213,15 +224,40 @@ export class SemanticProjectionCoordinator {
     private closed = false;
     private poisoned = false;
     private queuedNotice = false;
-    private readonly listeners = new Set<(token: ProjectionToken) => void>();
+    private readonly listeners = new Set<ProjectionListener>();
 
-    constructor(private readonly source: ProjectionSource) {}
-
-    readViewId(registry: ReturnType<typeof createViewOwnedTools>, type: string, key?: string): string | undefined {
-        if (this.healthy) return registry.readViewId(type, key);
+    constructor(appId: string, instanceId: string, { signal, onDiagnostic }: AppProducerOptions = {}) {
+        this.#identity = Object.freeze({ appId, instanceId });
+        this.#registry = createViewOwnedTools(appId, instanceId, {
+            ...(signal === undefined ? {} : { signal }), ...(onDiagnostic === undefined ? {} : { onDiagnostic }),
+        });
+        this.#signal = signal;
     }
 
-    assertWritable(): void {
+    defineViewTypes(definitions: readonly AppViewTypeDefinition[]): void {
+        this.#assertWritable();
+        this.#registry.defineViewTypes(definitions);
+    }
+
+    commit(build: FrameBuilder, capture?: FrameCapture): PublishResult {
+        return this.#commit(() => prepareAppFrame(this.#registry, build, capture));
+    }
+
+    readViewId(type: string, key?: string): string | undefined {
+        if (this.healthy) return this.#registry.readViewId(type, key);
+    }
+
+    invokeTypeTool(tool: ToolRoute, receiver: ViewToolReceiver, args: unknown, context?: JsonObject): Promise<ViewToolInvocationTerminal> {
+        if (this.stopped) return Promise.resolve(stoppedInvocation);
+        return this.#registry.invokeTypeTool(tool, receiver, args, context);
+    }
+
+    closeView(type: string, receiver: ViewToolReceiver, context?: JsonObject): Promise<ViewToolInvocationTerminal> {
+        if (this.stopped) return Promise.resolve(stoppedInvocation);
+        return this.#registry.closeView(type, receiver, context);
+    }
+
+    #assertWritable(): void {
         if (this.stopped) throw closedError();
         if (this.committing) {
             const error = new SnapshotDataError('SNAPSHOT_INVALID', '$', 'Projection bindings cannot change during preparation');
@@ -230,7 +266,7 @@ export class SemanticProjectionCoordinator {
         }
     }
 
-    private get stopped(): boolean { return this.closed || this.poisoned || this.source.isStopped?.() === true; }
+    private get stopped(): boolean { return this.closed || this.poisoned || this.#signal?.aborted === true; }
 
     #commit(build: () => MountedFrame): PublishResult {
         if (this.stopped) return stoppedPublication();
@@ -267,7 +303,7 @@ export class SemanticProjectionCoordinator {
             definitions[tool.id] = tool;
         }
         const candidate = Object.freeze({
-            schemaVersion: SNAPSHOT_SCHEMA_VERSION, ...this.source.identity(),
+            schemaVersion: SNAPSHOT_SCHEMA_VERSION, ...this.#identity,
             sourceEpoch: this.epoch + 1,
             views: Object.freeze(views.map(view => Object.freeze(view))),
             refs: Object.freeze(values), tools: Object.freeze(definitions),
@@ -307,17 +343,21 @@ export class SemanticProjectionCoordinator {
         return Object.freeze(failure);
     }
 
-    nextPublication(): Publication {
-        if (this.closed || this.source.isStopped?.() === true) throw closedError();
+    nextPublication(options?: PublicationOptions): Publication {
+        if (this.closed || this.#signal?.aborted === true) throw closedError();
         if (this.committing) throw new Error('Projection commit is still active');
-        if (!this.fault && this.#prepared) return { draft: this.#prepared };
-        return { failure: { ...this.source.identity(), sourceEpoch: this.epoch,
+        const includeViewTypes = options === undefined ? false : readPublicationOptions(options);
+        if (!this.fault && this.#prepared)
+            return { draft: this.#prepared, ...(includeViewTypes ? { viewTypes: this.#registry.viewTypes() } : {}) };
+        return { failure: { ...this.#identity, sourceEpoch: this.epoch,
             issue: this.fault ?? { code: 'SNAPSHOT_INVALID', message: 'Projection has no successful commit' } } };
     }
 
-    publishTo(committer: SnapshotCommitter, viewTypes?: readonly MinimalViewType[]) {
-        const publication = this.nextPublication();
-        return 'draft' in publication ? committer.accept(publication.draft, viewTypes) : committer.reportPrepareFailure(publication.failure);
+    publishTo(committer: SnapshotCommitter, options?: PublicationOptions) {
+        const publication = this.nextPublication(options);
+        return 'draft' in publication
+            ? committer.accept(publication.draft, publication.viewTypes)
+            : committer.reportPrepareFailure(publication.failure);
     }
 
     get failure(): Issue | undefined { return this.fault; }
@@ -325,6 +365,7 @@ export class SemanticProjectionCoordinator {
 
     close(): void {
         this.closed = true;
+        this.#registry.dispose();
         this.#prepared = undefined;
         this.fault = undefined;
         this.listeners.clear();
@@ -334,7 +375,7 @@ export class SemanticProjectionCoordinator {
         return Object.freeze({ epoch: this.epoch, ready: !this.closed && !this.committing });
     }
 
-    subscribe(listener: (token: ProjectionToken) => void): () => void {
+    subscribe(listener: ProjectionListener): () => void {
         this.listeners.add(listener);
         return () => this.listeners.delete(listener);
     }
