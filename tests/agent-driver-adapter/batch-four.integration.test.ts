@@ -73,7 +73,7 @@ it('validates the actual budgeted Provider request and permits operations only f
     }
 }, 25_000);
 
-it('keeps the original model Turn when a healthy Worker Commit exceeds receiver capacity', async () => {
+it('keeps the original model Turn when a Worker publication exceeds the wire profile', async () => {
     const f = await fileDesktop('initial');
     try {
         const running = await f.desktop.openApp('files');
@@ -83,7 +83,10 @@ it('keeps the original model Turn when a healthy Worker Commit exceeds receiver 
         const original = await f.turn(running);
         const a = original.snapshot.views.find(view => view.name === 'a.txt')!;
         await writeFile(join(f.folder, 'b.txt'), 'too large '.repeat(1024 * 1024));
-        expect(await original.invoke(operations.open, 'large', { args: { name: 'b.txt' } })).toMatchObject(completed);
+        const refused = await original.invoke(operations.open, 'large', { args: { name: 'b.txt' } });
+        expect(refused).toMatchObject({ status: 'completed', admitted: true, result: {
+            success: false, error: { code: 'SNAPSHOT_CAPACITY', message: expect.stringContaining('10485760') },
+        } });
         expect(await running.preview()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
         expect(original.turn.isCurrent).toBe(true);
         expect(original.turn.inspectRef(fileAddress(a), 'value')).toEqual({ status: 'ready', value: 'Alpha' });
@@ -93,6 +96,9 @@ it('keeps the original model Turn when a healthy Worker Commit exceeds receiver 
         const after = await f.turn(running);
         expect(after.presentation.views).toHaveLength(3);
         expect(after.snapshot.views.find(view => view.name === 'b.txt')?.body.length).toBeGreaterThan(4_600_000);
+        expect(after.snapshot.views.find(view => view.name === 'b.txt')?.viewInstanceId)
+            .toBe('m:' + (Number(a.viewInstanceId.slice(2)) + 1));
+        expect(await readFile(join(f.folder, 'b.txt'), 'utf8')).toBe('b'.repeat(4_600_000));
         expect(after.snapshot.views.find(view => view.name === 'a.txt')?.viewInstanceId).toBe(a.viewInstanceId);
         expect(after.presentation.views.map(view => view.content).join('\n')).not.toContain('does not fit');
         expect(await journal(f.folder, 'edits')).toEqual([]);
