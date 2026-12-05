@@ -1,4 +1,4 @@
-// Cross-language compact UTF-8 JSON metering verifier (Node / @aotui/core public API).
+// Cross-language compact UTF-8 JSON metering verifier (Node / @aotui/core + @aotui/runtime strict-jsonl).
 // Usage: node tests/fixtures/measure-capacity-vectors.mjs [--consumer <dir>]
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -13,10 +13,14 @@ const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
 const vectorsPath = fileURLToPath(new URL('./measure-capacity-vectors.json', import.meta.url));
 const vectors = JSON.parse(await readFile(vectorsPath, 'utf8'));
 
-async function resolvePkgExport(pkgName, subpath = '.') {
-    const pkgDir = consumerDir
+function pkgRootDir(pkgName) {
+    return consumerDir
         ? join(consumerDir, 'node_modules', ...pkgName.split('/'))
         : join(repoRoot, pkgName.replace('@aotui/', ''));
+}
+
+async function resolvePkgExport(pkgName, subpath = '.') {
+    const pkgDir = pkgRootDir(pkgName);
     const pkgJson = JSON.parse(await readFile(join(pkgDir, 'package.json'), 'utf8'));
     const entry = pkgJson.exports?.[subpath];
     const rel = typeof entry === 'string' ? entry : entry?.import ?? entry?.default;
@@ -25,10 +29,13 @@ async function resolvePkgExport(pkgName, subpath = '.') {
 }
 
 const coreUrl = await resolvePkgExport('@aotui/core', '.');
+const strictJsonlUrl = pathToFileURL(resolve(pkgRootDir('@aotui/runtime'), 'dist/transport/strict-jsonl.js')).href;
 const core = await import(coreUrl);
+const { parseStrictJsonLine } = await import(strictJsonlUrl);
 const { checkWireJson, checkJsonLimits, canonicalJson, isSafeJsonNumber } = core;
 
 const BIG = { maxDepth: 512, maxNodes: 100_000, maxCanonicalBytes: 16 * 1024 * 1024 };
+const STRICT_APP_LIMITS = { maxLineBytes: 16 * 1024 * 1024, maxDepth: 164, maxNodes: 1_048_576, maxApproxBytes: 48 * 1024 * 1024 };
 
 function measureApproxBytesExact(value, depth, nodes, nodeBytes = 48) {
     let lo = 0;
@@ -47,6 +54,7 @@ function measureApproxBytesExact(value, depth, nodes, nodeBytes = 48) {
     return lo;
 }
 
+// 1. Compact UTF-8 / node / depth exact boundary verification
 const compactResults = [];
 for (const item of vectors.compactVectors) {
     const { id, category, value, expectedBytes, expectedNodes, expectedDepth } = item;
@@ -88,6 +96,7 @@ for (const item of vectors.compactVectors) {
     });
 }
 
+// 2. Cross-language numeric fact calibration (explicitly separated from unified exact vectors)
 const numberResults = [];
 for (const item of vectors.crossLanguageNumberCases) {
     const parsed = JSON.parse(item.rawJson);
@@ -103,44 +112,60 @@ for (const item of vectors.crossLanguageNumberCases) {
         jsCanonical: serialized,
         jsBytes: actualBytes,
         pythonRawDumps: item.pythonRawDumps,
+        kind: item.id.startsWith('sci-small-') ? 'non-integer-float-variance' : 'normalizable-to-exact-integer',
     });
 }
 
+// 3. Raw JSONL line vs compact canonical bytes (verified against actual installed parseStrictJsonLine)
 const rawLineResults = [];
 for (const item of vectors.rawLineVsCanonicalCases) {
-    const rawBytes = Buffer.byteLength(item.rawLine, 'utf8');
-    assert.equal(rawBytes, item.expectedRawBytes, `${item.id}: raw bytes mismatch`);
-    const parsed = JSON.parse(item.rawLine);
-    const canonBytes = Buffer.byteLength(JSON.stringify(parsed), 'utf8');
+    const buf = Buffer.from(item.rawLine, 'utf8');
+    assert.equal(buf.length, item.expectedRawBytes, `${item.id}: raw bytes mismatch`);
+
+    const accepted = parseStrictJsonLine(buf, { ...STRICT_APP_LIMITS, maxLineBytes: buf.length }, { stdioMode: false, checkValueDomain: false });
+    assert.equal(accepted.ok, true, `${item.id}: expected parseStrictJsonLine to accept at exact raw byte limit`);
+
+    const rejectedNarrow = parseStrictJsonLine(buf, { ...STRICT_APP_LIMITS, maxLineBytes: buf.length - 1 }, { stdioMode: false, checkValueDomain: false });
+    assert.equal(rejectedNarrow.ok, false, `${item.id}: expected parseStrictJsonLine to reject below raw byte limit`);
+    assert.equal(rejectedNarrow.code, 'APP_PROTOCOL_CAPACITY');
+
+    const canonBytes = Buffer.byteLength(JSON.stringify(accepted.value), 'utf8');
     assert.equal(canonBytes, item.expectedCanonicalBytes, `${item.id}: canonical bytes mismatch`);
-    checkWireJson(parsed, { maxDepth: item.expectedDepth, maxNodes: item.expectedNodes, maxCanonicalBytes: canonBytes });
-    assert.throws(() => checkWireJson(parsed, { maxDepth: item.expectedDepth, maxNodes: item.expectedNodes, maxCanonicalBytes: canonBytes - 1 }));
+    checkWireJson(accepted.value, { maxDepth: item.expectedDepth, maxNodes: item.expectedNodes, maxCanonicalBytes: canonBytes });
+    assert.throws(() => checkWireJson(accepted.value, { maxDepth: item.expectedDepth, maxNodes: item.expectedNodes, maxCanonicalBytes: canonBytes - 1 }));
     rawLineResults.push({
         id: item.id,
-        rawLineBytes: rawBytes,
+        rawLineBytes: buf.length,
         canonicalBytes: canonBytes,
-        inflationRatio: +(rawBytes / canonBytes).toFixed(2),
+        inflationRatio: +(buf.length / canonBytes).toFixed(2),
+        narrowRawCapCode: rejectedNarrow.code,
     });
 }
 
+// 4. Invalid value rejection (actually calling Core checkWireJson AND Runtime parseStrictJsonLine)
 const invalidResults = [];
 for (const item of vectors.invalidCases) {
     if (item.kind === 'special_number') {
         const val = item.value === 'NaN' ? Number.NaN : item.value === 'Infinity' ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY;
         assert.equal(isSafeJsonNumber(val), false);
         assert.throws(() => checkWireJson(val, BIG));
-        invalidResults.push({ id: item.id, rejected: true });
+        invalidResults.push({ id: item.id, boundary: 'core-checkWireJson', rejected: true });
     } else if (item.kind === 'raw_json') {
         const val = Number(item.rawJson);
         assert.equal(isSafeJsonNumber(val), false);
         assert.throws(() => checkWireJson(val, BIG));
-        invalidResults.push({ id: item.id, rejected: true });
+        const parsed = parseStrictJsonLine(Buffer.from(item.rawJson, 'utf8'), STRICT_APP_LIMITS, { stdioMode: false, checkValueDomain: true });
+        assert.equal(parsed.ok, false);
+        invalidResults.push({ id: item.id, boundary: 'core-checkWireJson+runtime-strict-jsonl(checkValueDomain)', rejected: true, strictJsonlCode: parsed.code });
     } else if (item.kind === 'lone_surrogate') {
         const val = String.fromCharCode(item.codeUnit);
         assert.throws(() => checkWireJson(val, BIG));
-        invalidResults.push({ id: item.id, rejected: true });
+        invalidResults.push({ id: item.id, boundary: 'core-checkWireJson', rejected: true });
     } else if (item.kind === 'raw_jsonl') {
-        invalidResults.push({ id: item.id, rejected: 'transport-jsonl-boundary' });
+        const parsed = parseStrictJsonLine(Buffer.from(item.rawLine, 'utf8'), STRICT_APP_LIMITS, { stdioMode: false, checkValueDomain: false });
+        assert.equal(parsed.ok, false, `${item.id}: expected runtime strict-jsonl rejection`);
+        assert.equal(parsed.code, 'APP_PROTOCOL_INVALID', `${item.id}: got ${parsed.code}`);
+        invalidResults.push({ id: item.id, boundary: 'runtime-strict-jsonl', rejected: true, strictJsonlCode: parsed.code, message: parsed.message });
     }
 }
 
@@ -148,6 +173,7 @@ console.log(JSON.stringify({
     runner: 'node',
     nodeVersion: process.version,
     coreResolved: coreUrl,
+    strictJsonlResolved: strictJsonlUrl,
     status: 'ALL_PASSED',
     counts: {
         compactVectors: compactResults.length,

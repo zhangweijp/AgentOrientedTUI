@@ -1,7 +1,9 @@
 // Real single-app and multi-app workload capacity measurement for Backlog 12 (Wave 2 N2).
-// Exercises real aotui-ide, terminal-app, and planning-app Workers under normal, peak, and near-limit
-// workloads, reporting wire bytes, Store logical charge, latency/CPU, RSS/heap, and token costs separately.
-// Usage: node --expose-gc tests/fixtures/measure-capacity-workloads.mjs [--consumer <dir>]
+// Separates two independent passes so instrumentation NEVER contaminates latency/CPU/RSS:
+//   Pass 1 (benchmark, zero hook): clean observe/getContext latency, CPU, process stage memory, and presentation estimate.
+//   Pass 2 (inspect, test-only Receiver/Store wrapper): exact incoming rawFrame, first-frame viewTypes,
+//          and actual SnapshotStore.inspect() (currentBytes, heldSnapshotBytes, activeHolds) correlated by app/instance/epoch.
+// Usage: node --expose-gc tests/fixtures/measure-capacity-workloads.mjs [--consumer <dir>] [--mode both|benchmark|inspect]
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -11,12 +13,20 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const args = process.argv.slice(2);
 const consumerIdx = args.indexOf('--consumer');
 const consumerDir = consumerIdx >= 0 ? resolve(args[consumerIdx + 1]) : process.env.AOTUI_PACKAGE_CONSUMER_DIR;
+const modeIdx = args.indexOf('--mode');
+const mode = modeIdx >= 0 ? args[modeIdx + 1] : 'both';
+assert.ok(['both', 'benchmark', 'inspect'].includes(mode), `Invalid --mode: ${mode}`);
+
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
 
-async function resolvePkgExport(pkgName, subpath = '.') {
-    const pkgDir = consumerDir
+function pkgRootDir(pkgName) {
+    return consumerDir
         ? join(consumerDir, 'node_modules', ...pkgName.split('/'))
         : join(repoRoot, pkgName.replace('@aotui/', ''));
+}
+
+async function resolvePkgExport(pkgName, subpath = '.') {
+    const pkgDir = pkgRootDir(pkgName);
     const pkgJson = JSON.parse(await readFile(join(pkgDir, 'package.json'), 'utf8'));
     const entry = pkgJson.exports?.[subpath];
     const rel = typeof entry === 'string' ? entry : entry?.import ?? entry?.default;
@@ -28,20 +38,22 @@ const urls = {
     core: await resolvePkgExport('@aotui/core', '.'),
     runtime: await resolvePkgExport('@aotui/runtime', '.'),
     adapter: await resolvePkgExport('@aotui/agent-driver-adapter', '.'),
+    receiver: pathToFileURL(resolve(pkgRootDir('@aotui/runtime'), 'dist/transport/snapshot/receiver.js')).href,
 };
 
 const { createRuntime, readAppManifest } = await import(urls.runtime);
 const { SemanticAOTUIDrivenSource } = await import(urls.adapter);
+const { SemanticSnapshotReceiver } = await import(urls.receiver);
 
 const mib = 1024 * 1024;
 const round = (n, digits = 2) => +n.toFixed(digits);
 
-function memSnapshot() {
+function memStageSample() {
     const { rss, heapUsed } = process.memoryUsage();
     return {
         rssMiB: round(rss / mib),
         heapUsedMiB: round(heapUsed / mib),
-        maxRssKiB: process.resourceUsage().maxRSS,
+        processMaxRssKiB: process.resourceUsage().maxRSS,
     };
 }
 
@@ -104,7 +116,7 @@ function measureJsonMetrics(value) {
     return { compactUtf8Bytes, nodes, maxDepth, approxBytes48 };
 }
 
-function estimateTokens(messages, tools) {
+function estimatePresentationCost(messages, tools) {
     const serializedMessages = JSON.stringify(messages);
     const serializedTools = JSON.stringify(Object.entries(tools).map(([name, t]) => ({
         name,
@@ -113,13 +125,11 @@ function estimateTokens(messages, tools) {
     })));
     const messagesBytes = Buffer.byteLength(serializedMessages, 'utf8');
     const toolsBytes = Buffer.byteLength(serializedTools, 'utf8');
-    const inputBytes = messagesBytes + toolsBytes;
+    const totalBytes = messagesBytes + toolsBytes;
     const msgCount = messages.length;
     const toolCount = Object.keys(tools).length;
-    // Exact agent-driver-v2 llm-client.ts conservative utf8-bytes token formula
-    const safety = Math.max(256, Math.ceil(inputBytes * 0.05)) + 8 * (msgCount + toolCount);
-    const driverUtf8Conservative = inputBytes + safety;
-    // Heuristic BPE token estimate (ASCII ~4 bytes/tok, non-ASCII ~1.5 chars/tok)
+    const safety = Math.max(256, Math.ceil(totalBytes * 0.05)) + 8 * (msgCount + toolCount);
+    const utf8PlusSafetyUpperBound = totalBytes + safety;
     const combinedText = serializedMessages + serializedTools;
     let ascii = 0;
     let nonAscii = 0;
@@ -127,15 +137,16 @@ function estimateTokens(messages, tools) {
         if (combinedText.charCodeAt(i) < 0x80) ascii++;
         else nonAscii++;
     }
-    const approxBpeEstimate = Math.ceil(ascii / 4 + nonAscii / 1.5);
+    const heuristicBpeTokens = Math.ceil(ascii / 4 + nonAscii / 1.5);
     return {
-        presentationMessagesBytes: messagesBytes,
-        presentationToolsBytes: toolsBytes,
-        presentationTotalBytes: inputBytes,
+        messagesBytes,
+        toolsBytes,
+        totalBytes,
         messageCount: msgCount,
         toolCount,
-        driverUtf8ConservativeTokens: driverUtf8Conservative,
-        approxBpeTokens: approxBpeEstimate,
+        utf8PlusSafetyUpperBound,
+        heuristicBpeTokens,
+        note: 'Presentation-level estimate from SemanticAOTUIDrivenSource.getContext(); NOT an llm-client.ts Provider-encoded request measurement or exact model tokenizer count.',
     };
 }
 
@@ -186,76 +197,6 @@ async function invokeTool(desktop, app, toolName, args, viewId) {
         return res.result;
     } finally {
         assert.deepEqual(turn.release(), []);
-    }
-}
-
-async function measureDesktopState(desktop, apps, source) {
-    global.gc?.();
-    const cpuBefore = process.cpuUsage();
-
-    // 1. Measure raw Runtime observe()
-    const obsStart = performance.now();
-    const turn = desktop.beginTurn();
-    let perApp = [];
-    try {
-        const batch = await turn.observe(apps);
-        assert.equal(batch.status, 'observed');
-        const observeMs = round(performance.now() - obsStart, 2);
-        for (const item of batch.apps) {
-            assert.equal(item.status, 'observed', JSON.stringify(item));
-            const obs = item.observation;
-            const publicContent = { views: obs.views, refs: obs.refs, tools: obs.tools };
-            const m = measureJsonMetrics(publicContent);
-            // SnapshotStore logical charge = approxBytes48 + 2 * compactUtf8Bytes (canonicalBytes)
-            perApp.push({
-                appId: obs.appId,
-                viewsCount: obs.views.length,
-                refsCount: obs.refs.length,
-                toolsCount: obs.tools.length,
-                wireFrameBytes: m.compactUtf8Bytes,
-                wireNodes: m.nodes,
-                wireMaxDepth: m.maxDepth,
-                approxBytes48: m.approxBytes48,
-                storeCanonicalBytes: m.compactUtf8Bytes * 2,
-                storeLogicalCurrentBytesApprox: m.approxBytes48 + m.compactUtf8Bytes * 2,
-            });
-        }
-        assert.deepEqual(turn.release(), []);
-
-        // 2. Measure Adapter getContext() presentation & model token cost
-        const ctxStart = performance.now();
-        const ctx = await source.getContext();
-        let tokens;
-        try {
-            await ctx.adopt();
-            tokens = estimateTokens(ctx.messages, ctx.tools);
-        } finally {
-            await ctx.release();
-        }
-        const getContextMs = round(performance.now() - ctxStart, 2);
-        const cpuDelta = process.cpuUsage(cpuBefore);
-        const cpuMs = round((cpuDelta.user + cpuDelta.system) / 1000, 2);
-
-        return {
-            perApp,
-            totals: {
-                appsCount: perApp.length,
-                viewsCount: perApp.reduce((s, a) => s + a.viewsCount, 0),
-                wireFrameBytes: perApp.reduce((s, a) => s + a.wireFrameBytes, 0),
-                wireNodes: perApp.reduce((s, a) => s + a.wireNodes, 0),
-                maxWireDepth: Math.max(...perApp.map(a => a.wireMaxDepth)),
-                maxSingleAppWireBytes: Math.max(...perApp.map(a => a.wireFrameBytes)),
-                maxSingleAppStoreLogicalBytesApprox: Math.max(...perApp.map(a => a.storeLogicalCurrentBytesApprox)),
-                totalStoreLogicalBytesApprox: perApp.reduce((s, a) => s + a.storeLogicalCurrentBytesApprox, 0),
-            },
-            latency: { observeMs, getContextMs },
-            cpuMs,
-            memory: memSnapshot(),
-            tokens,
-        };
-    } catch (err) {
-        if (turn.isCurrent) turn.release();
-        throw err;
     }
 }
 
@@ -348,84 +289,319 @@ async function setupPlanning(desktop, folder, dataDir, planCount, phasesPerPlan,
     return app;
 }
 
-const scenarios = [];
-async function runScenario(id, group, tier, description, setupFn) {
-    const folder = await realpath(await mkdtemp(join(tmpdir(), `aotui-wl-${id}-`)));
-    const dataDir = join(folder, 'data');
-    await mkdir(dataDir, { recursive: true });
-    const runtime = createRuntime({ worker: { timeoutMs: 25_000, maxWorkers: 6 } });
-    let source;
-    try {
-        const desktop = await runtime.createDesktop();
-        const apps = await setupFn(desktop, folder, dataDir);
-        source = new SemanticAOTUIDrivenSource(desktop);
-        const metrics = await measureDesktopState(desktop, apps, source);
-        scenarios.push({ id, group, tier, description, ...metrics });
-    } finally {
-        await source?.dispose();
-        const closeReport = await runtime.beginClose().completion;
-        assert.equal(closeReport.resourcesReleased, true, `${id}: resources not released`);
-        await rm(folder, { recursive: true, force: true });
+const scenarioSpecs = [
+    {
+        id: 'ide-normal', group: 'single-ide', tier: 'normal',
+        description: 'IDE: 3 files (~4 KiB each)',
+        workloadRationale: 'Typical small editing session (3 open files).',
+        setup: async (d, f, data) => [await setupIde(d, f, data, 3, 4 * 1024, true)],
+    },
+    {
+        id: 'ide-peak', group: 'single-ide', tier: 'peak',
+        description: 'IDE: 16 files (~64 KiB each, ~1 MiB total)',
+        workloadRationale: 'Active multi-file refactor session approaching typical 256K-token model windows.',
+        setup: async (d, f, data) => [await setupIde(d, f, data, 16, 64 * 1024, true)],
+    },
+    {
+        id: 'ide-near-limit', group: 'single-ide', tier: 'near-limit',
+        description: 'IDE: 32 files (~240 KiB each, ~7.5 MiB total CJK+TS)',
+        workloadRationale: 'Near IDE internal 8 MiB projection ceiling (32 large CJK+TS files).',
+        setup: async (d, f, data) => [await setupIde(d, f, data, 32, 240 * 1024, true)],
+    },
+    {
+        id: 'terminal-normal', group: 'single-terminal', tier: 'normal',
+        description: 'Terminal: 1 terminal, 20 lines',
+        workloadRationale: 'Typical single-command shell output.',
+        setup: async (d, f, data) => [await setupTerminal(d, f, data, 1, 20, 0)],
+    },
+    {
+        id: 'terminal-peak', group: 'single-terminal', tier: 'peak',
+        description: 'Terminal: 4 terminals, 200 lines each, +150 tail',
+        workloadRationale: 'Selected high-activity parallel build/test terminal session.',
+        setup: async (d, f, data) => [await setupTerminal(d, f, data, 4, 200, 150)],
+    },
+    {
+        id: 'terminal-near-limit', group: 'single-terminal', tier: 'high-business-load',
+        description: 'Terminal: 8 terminals, 400 lines each, +350 tail',
+        workloadRationale: 'Selected heavy business workload (8 expanded terminals); NOT claimed to be a Runtime hard ceiling.',
+        setup: async (d, f, data) => [await setupTerminal(d, f, data, 8, 400, 350)],
+    },
+    {
+        id: 'planning-normal', group: 'single-planning', tier: 'normal',
+        description: 'Planning: 1 plan (2 phases x 2 tasks)',
+        workloadRationale: 'Typical active task plan.',
+        setup: async (d, f, data) => [await setupPlanning(d, f, data, 1, 2, 2)],
+    },
+    {
+        id: 'planning-peak', group: 'single-planning', tier: 'peak',
+        description: 'Planning: 5 plans (4 phases x 5 tasks each)',
+        workloadRationale: 'Multi-plan workspace with structured Refs and View contexts.',
+        setup: async (d, f, data) => [await setupPlanning(d, f, data, 5, 4, 5)],
+    },
+    {
+        id: 'planning-near-limit', group: 'single-planning', tier: 'high-business-load',
+        description: 'Planning: 10 plans (8 phases x 6 tasks each)',
+        workloadRationale: 'Selected heavy business workload (10 deep plans with Refs + contexts); NOT claimed to be a Runtime hard ceiling.',
+        setup: async (d, f, data) => [await setupPlanning(d, f, data, 10, 8, 6)],
+    },
+    {
+        id: 'multi-normal', group: 'multi-app', tier: 'normal',
+        description: 'Combined: IDE (3x4KiB) + Terminal (1x20L) + Planning (1 plan)',
+        workloadRationale: 'Typical 3-App Personal Desktop.',
+        setup: async (d, f, data) => [
+            await setupIde(d, f, data, 3, 4 * 1024, true),
+            await setupTerminal(d, f, data, 1, 20, 0),
+            await setupPlanning(d, f, data, 1, 2, 2),
+        ],
+    },
+    {
+        id: 'multi-peak', group: 'multi-app', tier: 'peak',
+        description: 'Combined: IDE (12x64KiB) + Terminal (4x200L) + Planning (5 plans)',
+        workloadRationale: 'Busy 3-App Personal Desktop.',
+        setup: async (d, f, data) => [
+            await setupIde(d, f, data, 12, 64 * 1024, true),
+            await setupTerminal(d, f, data, 4, 200, 150),
+            await setupPlanning(d, f, data, 5, 4, 5),
+        ],
+    },
+    {
+        id: 'multi-near-limit', group: 'multi-app', tier: 'near-limit',
+        description: 'Combined: IDE (24x180KiB) + Terminal (6x300L) + Planning (8 plans)',
+        workloadRationale: 'Heavy 3-App Personal Desktop near multi-megabyte single-turn projection.',
+        setup: async (d, f, data) => [
+            await setupIde(d, f, data, 24, 180 * 1024, true),
+            await setupTerminal(d, f, data, 6, 300, 250),
+            await setupPlanning(d, f, data, 8, 6, 5),
+        ],
+    },
+];
+
+// =============================================================================
+// Pass 1: Clean unhooked benchmark (latency, CPU, process stage memory, presentation estimate)
+// =============================================================================
+async function runBenchmarkPass() {
+    const out = [];
+    for (const spec of scenarioSpecs) {
+        const folder = await realpath(await mkdtemp(join(tmpdir(), `aotui-wl-bench-${spec.id}-`)));
+        const dataDir = join(folder, 'data');
+        await mkdir(dataDir, { recursive: true });
+        const runtime = createRuntime({ worker: { timeoutMs: 25_000, maxWorkers: 6 } });
+        let source;
+        try {
+            const desktop = await runtime.createDesktop();
+            const apps = await spec.setup(desktop, folder, dataDir);
+            source = new SemanticAOTUIDrivenSource(desktop);
+
+            global.gc?.();
+            const cpuBefore = process.cpuUsage();
+
+            const obsStart = performance.now();
+            const turn = desktop.beginTurn();
+            let observationViews = 0;
+            try {
+                const batch = await turn.observe(apps);
+                assert.equal(batch.status, 'observed');
+                for (const item of batch.apps) {
+                    assert.equal(item.status, 'observed');
+                    observationViews += item.observation.views.length;
+                }
+            } finally {
+                assert.deepEqual(turn.release(), []);
+            }
+            const observeMs = round(performance.now() - obsStart, 2);
+
+            const ctxStart = performance.now();
+            const ctx = await source.getContext();
+            let presentationEstimate;
+            try {
+                await ctx.adopt();
+                presentationEstimate = estimatePresentationCost(ctx.messages, ctx.tools);
+            } finally {
+                await ctx.release();
+            }
+            const getContextMs = round(performance.now() - ctxStart, 2);
+            const cpuDelta = process.cpuUsage(cpuBefore);
+            const cpuMs = round((cpuDelta.user + cpuDelta.system) / 1000, 2);
+
+            out.push({
+                id: spec.id,
+                group: spec.group,
+                tier: spec.tier,
+                description: spec.description,
+                workloadRationale: spec.workloadRationale,
+                appsCount: apps.length,
+                observationViews,
+                latency: { observeMs, getContextMs },
+                cpuMs,
+                processStageMemory: memStageSample(),
+                presentationEstimate,
+            });
+        } finally {
+            await source?.dispose();
+            const closeReport = await runtime.beginClose().completion;
+            assert.equal(closeReport.resourcesReleased, true, `${spec.id}: resources not released`);
+            await rm(folder, { recursive: true, force: true });
+        }
     }
+    return out;
 }
 
-// 1. Single-App: aotui-ide (normal / peak / near-limit)
-await runScenario('ide-normal', 'single-ide', 'normal', 'IDE: 3 files (~4 KiB each)', async (d, f, data) => [
-    await setupIde(d, f, data, 3, 4 * 1024, true),
-]);
-await runScenario('ide-peak', 'single-ide', 'peak', 'IDE: 16 files (~64 KiB each, ~1 MiB total)', async (d, f, data) => [
-    await setupIde(d, f, data, 16, 64 * 1024, true),
-]);
-await runScenario('ide-near-limit', 'single-ide', 'near-limit', 'IDE: 32 files (~240 KiB each, ~7.5 MiB total CJK+TS)', async (d, f, data) => [
-    await setupIde(d, f, data, 32, 240 * 1024, true),
-]);
+// =============================================================================
+// Pass 2: Test-only Receiver/Store inspection pass (true incoming Frame, viewTypes, Store.inspect())
+// =============================================================================
+async function runInspectPass() {
+    const origAccept = SemanticSnapshotReceiver.prototype.accept;
+    const captureByInstance = new Map();
+    let totalAcceptCalls = 0;
 
-// 2. Single-App: terminal-app (normal / peak / near-limit)
-await runScenario('terminal-normal', 'single-terminal', 'normal', 'Terminal: 1 terminal, 20 lines', async (d, f, data) => [
-    await setupTerminal(d, f, data, 1, 20, 0),
-]);
-await runScenario('terminal-peak', 'single-terminal', 'peak', 'Terminal: 4 terminals, 200 lines each, +150 tail', async (d, f, data) => [
-    await setupTerminal(d, f, data, 4, 200, 150),
-]);
-await runScenario('terminal-near-limit', 'single-terminal', 'near-limit', 'Terminal: 8 terminals, 400 lines each, +350 tail', async (d, f, data) => [
-    await setupTerminal(d, f, data, 8, 400, 350),
-]);
+    SemanticSnapshotReceiver.prototype.accept = function patchedAccept(frame, declaration) {
+        const result = origAccept.call(this, frame, declaration);
+        totalAcceptCalls++;
+        const key = `${this.appId}::${this.instanceId}`;
+        const prev = captureByInstance.get(key) ?? {
+            appId: this.appId,
+            instanceId: this.instanceId,
+            acceptCount: 0,
+            firstViewTypes: null,
+            latestFrame: null,
+            latestStoreInspect: null,
+        };
+        prev.acceptCount++;
+        if (declaration !== undefined) {
+            const vt = measureJsonMetrics(declaration);
+            prev.firstViewTypes = {
+                compactUtf8Bytes: vt.compactUtf8Bytes,
+                nodes: vt.nodes,
+                maxDepth: vt.maxDepth,
+                approxBytes48: vt.approxBytes48,
+                viewTypeCount: Array.isArray(declaration) ? declaration.length : 0,
+            };
+        }
+        const fm = measureJsonMetrics(frame);
+        const views = Array.isArray(frame?.views) ? frame.views : [];
+        const refs = Array.isArray(frame?.refs) ? frame.refs : [];
+        const contextualViews = views.filter(v => v && typeof v === 'object' && Object.hasOwn(v, 'context')).length;
+        const storeInspect = this.core.store.inspect();
+        prev.latestFrame = {
+            sourceEpoch: frame?.sourceEpoch ?? null,
+            commitStatus: result.status,
+            compactUtf8Bytes: fm.compactUtf8Bytes,
+            nodes: fm.nodes,
+            maxDepth: fm.maxDepth,
+            approxBytes48: fm.approxBytes48,
+            viewsCount: views.length,
+            contextualViewsCount: contextualViews,
+            refsCount: refs.length,
+        };
+        prev.latestStoreInspect = { ...storeInspect };
+        captureByInstance.set(key, prev);
+        return result;
+    };
 
-// 3. Single-App: planning-app (normal / peak / near-limit)
-await runScenario('planning-normal', 'single-planning', 'normal', 'Planning: 1 plan (2 phases x 2 tasks)', async (d, f, data) => [
-    await setupPlanning(d, f, data, 1, 2, 2),
-]);
-await runScenario('planning-peak', 'single-planning', 'peak', 'Planning: 5 plans (4 phases x 5 tasks each)', async (d, f, data) => [
-    await setupPlanning(d, f, data, 5, 4, 5),
-]);
-await runScenario('planning-near-limit', 'single-planning', 'near-limit', 'Planning: 10 plans (8 phases x 6 tasks each)', async (d, f, data) => [
-    await setupPlanning(d, f, data, 10, 8, 6),
-]);
+    const out = [];
+    try {
+        for (const spec of scenarioSpecs) {
+            captureByInstance.clear();
+            const folder = await realpath(await mkdtemp(join(tmpdir(), `aotui-wl-insp-${spec.id}-`)));
+            const dataDir = join(folder, 'data');
+            await mkdir(dataDir, { recursive: true });
+            const runtime = createRuntime({ worker: { timeoutMs: 25_000, maxWorkers: 6 } });
+            try {
+                const desktop = await runtime.createDesktop();
+                const apps = await spec.setup(desktop, folder, dataDir);
+                // Perform one final observe() + release() so every App's latest Frame has settled in Receiver/Store
+                const turn = desktop.beginTurn();
+                const perApp = [];
+                try {
+                    const batch = await turn.observe(apps);
+                    assert.equal(batch.status, 'observed');
+                    for (const item of batch.apps) {
+                        assert.equal(item.status, 'observed');
+                        const obs = item.observation;
+                        const key = `${obs.appId}::${obs.instanceId}`;
+                        const captured = captureByInstance.get(key);
+                        assert.ok(captured, `Missing Receiver capture for ${key}`);
+                        const obsPublic = measureJsonMetrics({ views: obs.views, refs: obs.refs, tools: obs.tools });
+                        perApp.push({
+                            appId: obs.appId,
+                            instanceId: obs.instanceId,
+                            acceptCount: captured.acceptCount,
+                            firstViewTypes: captured.firstViewTypes,
+                            latestRawFrame: captured.latestFrame,
+                            actualStoreInspect: captured.latestStoreInspect,
+                            // Kept strictly as diagnostic comparison against actual Receiver/Store measurements
+                            publicObservationDiagnostic: {
+                                compactUtf8Bytes: obsPublic.compactUtf8Bytes,
+                                nodes: obsPublic.nodes,
+                                maxDepth: obsPublic.maxDepth,
+                            },
+                        });
+                    }
+                } finally {
+                    assert.deepEqual(turn.release(), []);
+                }
 
-// 4. Multi-App Combined Personal Desktop (IDE + Terminal + Planning)
-await runScenario('multi-normal', 'multi-app', 'normal', 'Combined: IDE (3x4KiB) + Terminal (1x20L) + Planning (1 plan)', async (d, f, data) => [
-    await setupIde(d, f, data, 3, 4 * 1024, true),
-    await setupTerminal(d, f, data, 1, 20, 0),
-    await setupPlanning(d, f, data, 1, 2, 2),
-]);
-await runScenario('multi-peak', 'multi-app', 'peak', 'Combined: IDE (12x64KiB) + Terminal (4x200L) + Planning (5 plans)', async (d, f, data) => [
-    await setupIde(d, f, data, 12, 64 * 1024, true),
-    await setupTerminal(d, f, data, 4, 200, 150),
-    await setupPlanning(d, f, data, 5, 4, 5),
-]);
-await runScenario('multi-near-limit', 'multi-app', 'near-limit', 'Combined: IDE (24x180KiB) + Terminal (6x300L) + Planning (8 plans)', async (d, f, data) => [
-    await setupIde(d, f, data, 24, 180 * 1024, true),
-    await setupTerminal(d, f, data, 6, 300, 250),
-    await setupPlanning(d, f, data, 8, 6, 5),
-]);
+                out.push({
+                    id: spec.id,
+                    group: spec.group,
+                    tier: spec.tier,
+                    perApp,
+                    totals: {
+                        appsCount: perApp.length,
+                        viewsCount: perApp.reduce((s, a) => s + a.latestRawFrame.viewsCount, 0),
+                        contextualViewsCount: perApp.reduce((s, a) => s + a.latestRawFrame.contextualViewsCount, 0),
+                        refsCount: perApp.reduce((s, a) => s + a.latestRawFrame.refsCount, 0),
+                        rawFrameCompactUtf8Bytes: perApp.reduce((s, a) => s + a.latestRawFrame.compactUtf8Bytes, 0),
+                        maxSingleAppRawFrameBytes: Math.max(...perApp.map(a => a.latestRawFrame.compactUtf8Bytes)),
+                        rawFrameNodes: perApp.reduce((s, a) => s + a.latestRawFrame.nodes, 0),
+                        maxRawFrameDepth: Math.max(...perApp.map(a => a.latestRawFrame.maxDepth)),
+                        firstViewTypesCompactUtf8Bytes: perApp.reduce((s, a) => s + (a.firstViewTypes?.compactUtf8Bytes ?? 0), 0),
+                        maxSingleAppViewTypesBytes: Math.max(...perApp.map(a => a.firstViewTypes?.compactUtf8Bytes ?? 0)),
+                        actualStoreCurrentBytes: perApp.reduce((s, a) => s + a.actualStoreInspect.currentBytes, 0),
+                        maxSingleAppStoreCurrentBytes: Math.max(...perApp.map(a => a.actualStoreInspect.currentBytes)),
+                        totalActiveHoldsAtAccept: perApp.reduce((s, a) => s + a.actualStoreInspect.activeHolds, 0),
+                    },
+                });
+            } finally {
+                const closeReport = await runtime.beginClose().completion;
+                assert.equal(closeReport.resourcesReleased, true, `${spec.id}: resources not released`);
+                await rm(folder, { recursive: true, force: true });
+            }
+        }
+    } finally {
+        SemanticSnapshotReceiver.prototype.accept = origAccept;
+    }
+    return { totalAcceptCalls, scenarios: out };
+}
+
+const benchmark = (mode === 'both' || mode === 'benchmark') ? await runBenchmarkPass() : null;
+const inspection = (mode === 'both' || mode === 'inspect') ? await runInspectPass() : null;
+
+const mergedScenarios = scenarioSpecs.map((spec, idx) => ({
+    id: spec.id,
+    group: spec.group,
+    tier: spec.tier,
+    description: spec.description,
+    workloadRationale: spec.workloadRationale,
+    ...(benchmark ? { benchmark: benchmark[idx] } : {}),
+    ...(inspection ? { inspection: inspection.scenarios[idx] } : {}),
+}));
 
 console.log(JSON.stringify({
     probe: 'measure-capacity-workloads',
+    mode,
     nodeVersion: process.version,
     platform: process.platform,
     arch: process.arch,
     resolvedPackages: urls,
+    methodologyNotes: {
+        receiverBoundary: 'Inspection pass measures exact incoming compact JSON Frame and first-frame viewTypes at SemanticSnapshotReceiver.accept() plus actual SnapshotStore.inspect(); it is NOT a raw JSONL line or outer transport envelope measurement.',
+        benchmarkIsolation: 'Benchmark pass runs completely unhooked before the inspection pass so Receiver instrumentation never affects latency/CPU/RSS.',
+        memoryCaveat: 'Benchmark scenarios execute sequentially in one Node process; rssMiB and processMaxRssKiB are sequential process stage samples / high-water marks, not isolated per-scenario RSS peaks.',
+        postWave2RebaselineNote: 'Measurements on Gate 1 baseline (5e4d1b5f6) do not include Sol Wave 2 (03) in-flight hold removal; post-merge Gate 2 in-flight hold tests are tracked separately.',
+    },
     status: 'ALL_MEASURED',
-    count: scenarios.length,
-    scenarios,
+    count: mergedScenarios.length,
+    totalReceiverAcceptCalls: inspection?.totalAcceptCalls ?? 0,
+    scenarios: mergedScenarios,
 }, null, 2));
