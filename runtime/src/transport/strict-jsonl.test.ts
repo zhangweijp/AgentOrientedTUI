@@ -137,4 +137,33 @@ describe('LT-01 strict JSONL parser (Strategy A)', () => {
         expect(parseStrictJsonLine(overLine, { ...limits, maxLineBytes: 32 }, { stdioMode: true }))
             .toMatchObject({ ok: false, kind: 'capacity', code: 'REQUEST_CAPACITY', id: null });
     });
+
+    it('stops scanning long string values and object keys immediately upon exceeding maxApproxBytes and reports depth lower bound', () => {
+        const tight = { maxLineBytes: 1024 * 1024, maxDepth: 8, maxNodes: 1024, maxApproxBytes: 256, nodeBytes: 48 };
+        const longVal = Buffer.from(JSON.stringify({ body: 'x'.repeat(200_000) }), 'utf8');
+        const valRes = parseStrictJsonLine(longVal, tight, { stdioMode: false });
+        expect(valRes).toMatchObject({ ok: false, kind: 'capacity', code: 'APP_PROTOCOL_CAPACITY' });
+        if (!valRes.ok) {
+            const match = /stopped at >= (\d+) bytes/.exec(valRes.message);
+            expect(match).not.toBeNull();
+            // Must stop near the 256 B budget (<= 260 B), not scan all 200,000 chars (~400,108 B).
+            expect(Number(match![1])).toBeLessThanOrEqual(260);
+        }
+
+        const longKey = Buffer.from(`{"${'k'.repeat(200_000)}":1}`, 'utf8');
+        const keyRes = parseStrictJsonLine(longKey, tight, { stdioMode: false });
+        expect(keyRes).toMatchObject({ ok: false, kind: 'capacity', code: 'APP_PROTOCOL_CAPACITY' });
+        if (!keyRes.ok) {
+            const match = /stopped at >= (\d+) bytes/.exec(keyRes.message);
+            expect(match).not.toBeNull();
+            expect(Number(match![1])).toBeLessThanOrEqual(260);
+        }
+
+        const deep = Buffer.from('['.repeat(9) + '0' + ']'.repeat(9), 'utf8');
+        const deepRes = parseStrictJsonLine(deep, { ...tight, maxApproxBytes: 4096 }, { stdioMode: false });
+        expect(deepRes).toMatchObject({ ok: false, kind: 'capacity', code: 'APP_PROTOCOL_CAPACITY' });
+        if (!deepRes.ok) {
+            expect(deepRes.message).toContain('limit 8 levels; stopped at depth 9');
+        }
+    });
 });

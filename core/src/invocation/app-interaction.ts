@@ -35,6 +35,11 @@ const inactiveTurn = issue('TURN_NOT_ACTIVE', 'Use the current adopted Desktop t
 const busy = issue('INVOCATION_BUSY', 'This App already has work in flight.');
 const capacity = issue('INVOCATION_CAPACITY', 'The App has insufficient capacity for another outstanding request or admission record.');
 const dispatchCapacity = issue('REF_ARGUMENT_BUDGET_EXCEEDED', 'The complete operation exceeds available execution resources.');
+function limitDetail(error: JsonCopyLimitError, maxBytes: number, maxNodes: number, maxDepth: number, unit: string): string {
+    if (error.limit === 'bytes') return `${maxBytes} ${unit} limit (required >= ${maxBytes + 1} ${unit})`;
+    if (error.limit === 'nodes') return `${maxNodes} JSON node limit (required >= ${maxNodes + 1} nodes)`;
+    return `${maxDepth} JSON depth limit (required >= ${maxDepth + 1} levels)`;
+}
 const alreadyAdmitted = issue('INVOCATION_ALREADY_ADMITTED',
     'This invocation was already admitted in this Turn. Inspect the current App state or business records. Do not retry blindly if its effects cannot be confirmed.');
 const waitEndedBeforeAdmission = issue('INVOCATION_WAIT_ENDED', 'The wait ended before this invocation was admitted.');
@@ -332,10 +337,14 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
             recheck(wait);
 
             let inputCharge: number;
+            const inputByteCap = Math.min(requestLimits.maxApproxBytes, maxWorkBytes - workBytes);
             try {
-                inputCharge = measureJson(envelope, { ...requestLimits, maxApproxBytes: Math.min(requestLimits.maxApproxBytes, maxWorkBytes - workBytes) });
+                inputCharge = measureJson(envelope, { ...requestLimits, maxApproxBytes: inputByteCap });
             } catch (error) {
-                if (error instanceof JsonCopyLimitError) return fail(capacity);
+                if (error instanceof JsonCopyLimitError) {
+                    return fail(issue('INVOCATION_CAPACITY',
+                        `Invocation input exceeds the ${limitDetail(error, inputByteCap, requestLimits.maxNodes, requestLimits.maxDepth, 'approx B')}. Reduce invocation arguments or wait for in-flight work to finish.`));
+                }
                 return fail(issue('INVOCATION_INVALID', 'Supply a complete JSON invocation.'));
             }
             releaseRequest = reserveWork(inputCharge);
@@ -365,10 +374,22 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
                         viewType: source.kind === 'tool' ? source.tool.viewType : source.viewType,
                         operation: source.kind, ...(source.kind === 'tool' ? { tool: source.tool.name, input } : {}),
                         ...(viewContext === undefined ? {} : { context: viewContext }) }, EXECUTION_ALLOCATION_LIMITS);
-                    if (dispatchCharge + sourceCharge > maxWorkBytes - workBytes) fail(capacity);
+                    const needed = dispatchCharge + sourceCharge;
+                    const availableWork = maxWorkBytes - workBytes;
+                    if (needed > availableWork) {
+                        fail(issue('INVOCATION_CAPACITY',
+                            `Invocation work budget exceeded (${needed} approx B required, ${availableWork} approx B available of ${maxWorkBytes} approx B limit). Wait for in-flight work to settle or pass smaller arguments.`));
+                    }
                     checkDispatch?.(source, input, viewContext);
                 } catch (error) {
                     if (error instanceof InteractionFailure) throw error;
+                    if (error instanceof JsonCopyLimitError) {
+                        fail(issue('REF_ARGUMENT_BUDGET_EXCEEDED',
+                            `Complete dispatched operation exceeds the ${limitDetail(error, EXECUTION_ALLOCATION_LIMITS.maxApproxBytes, EXECUTION_ALLOCATION_LIMITS.maxNodes, EXECUTION_ALLOCATION_LIMITS.maxDepth, 'approx B')}. Pass smaller arguments or fewer Ref expansions.`));
+                    }
+                    if (isSnapshotDataError(error) && error.code === 'REF_ARGUMENT_BUDGET_EXCEEDED') {
+                        fail(issue('REF_ARGUMENT_BUDGET_EXCEEDED', error.message));
+                    }
                     fail(dispatchCapacity);
                 }
             }
@@ -410,10 +431,20 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
             if (delivery.aborted()) fail(waitEndedBeforeAdmission);
 
             const dispatchBytes = inputCharge + dispatchCharge + sourceCharge;
-            if (pendingWork >= maxPendingWork || dispatchBytes > maxWorkBytes - workBytes) fail(capacity);
+            if (pendingWork >= maxPendingWork) {
+                fail(issue('INVOCATION_CAPACITY',
+                    `Outstanding invocation work limit reached (${pendingWork}/${maxPendingWork}). Wait for in-flight operations to settle.`));
+            }
+            if (dispatchBytes > maxWorkBytes - workBytes) {
+                fail(issue('INVOCATION_CAPACITY',
+                    `Invocation work budget exceeded (${dispatchBytes} approx B required, ${maxWorkBytes - workBytes} approx B available of ${maxWorkBytes} approx B limit). Wait for in-flight work to settle or pass smaller arguments.`));
+            }
             const existingBucket = records.get(turnId);
             const charge = markerCharge(id) + (existingBucket ? 0 : bucketCharge(turnId));
-            if (charge > maxRecordBytes - recordBytes) fail(capacity);
+            if (charge > maxRecordBytes - recordBytes) {
+                fail(issue('INVOCATION_CAPACITY',
+                    `Turn admission marker budget exceeded (${charge} approx B required, ${maxRecordBytes - recordBytes} approx B available of ${maxRecordBytes} approx B limit). Release the current Turn to reclaim admission markers.`));
+            }
             const controller = new AbortController();
             const releaseDispatch = reserveWork(dispatchBytes);
             const bucket = existingBucket ?? new Set<string>();

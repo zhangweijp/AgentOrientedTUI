@@ -214,8 +214,8 @@ export function scanStrictJsonLine(line: Buffer, limits: StrictJsonlLimits, opti
         return {
             ok: false, kind: 'capacity', code: capacityCode,
             message: stdioMode
-                ? `A request may use at most ${limits.maxLineBytes} bytes of JSON.`
-                : `App command packet exceeds ${limits.maxLineBytes} bytes.`,
+                ? `A request may use at most ${limits.maxLineBytes} bytes of UTF-8 JSON (received ${line.length} bytes). Shrink or split the request.`
+                : `App command packet exceeds ${limits.maxLineBytes} bytes UTF-8 raw line limit (received ${line.length} bytes). Reduce payload size or raise worker.commandMaxLineBytes.`,
             id: null, nodes: 0,
         };
     }
@@ -276,13 +276,18 @@ export function scanStrictJsonLine(line: Buffer, limits: StrictJsonlLimits, opti
     const chargeNode = (extraBytes: number): void => {
         nodes++;
         approxBytes += nodeBytes + extraBytes;
-        if (nodes > maxNodes) capacityError('JSON node budget exceeded.');
-        if (approxBytes > maxApproxBytes) capacityError('JSON allocation byte budget exceeded.');
+        if (nodes > maxNodes) capacityError(`JSON node budget exceeded (limit ${maxNodes} nodes; stopped at ${nodes}). Reduce JSON element count.`);
+        if (approxBytes > maxApproxBytes) capacityError(`JSON allocation byte budget exceeded (limit ${maxApproxBytes} approx bytes; stopped at >= ${approxBytes} bytes). Reduce payload size or node density.`);
     };
 
-    const scanString = (needDecoded: boolean): { value: string | null; rawLen: number; loneSurrogate: boolean } => {
+    const scanString = (needDecoded: boolean, baseOverhead: number): { value: string | null; rawLen: number; loneSurrogate: boolean } => {
         pos++; // skip opening '"'
         const contentStart = pos;
+        const remainingBytes = maxApproxBytes - approxBytes - baseOverhead;
+        if (remainingBytes < 0) {
+            capacityError(`JSON allocation byte budget exceeded (limit ${maxApproxBytes} approx bytes; stopped at >= ${approxBytes + baseOverhead} bytes). Reduce payload size or node density.`);
+        }
+        const maxRawUnits = Math.floor(remainingBytes / 2);
         let out: string | null = null;
         let segStart = pos;
         let loneSurrogate = false;
@@ -295,6 +300,10 @@ export function scanStrictJsonLine(line: Buffer, limits: StrictJsonlLimits, opti
                 if (out === null) return { value: text.slice(contentStart, pos - 1), rawLen, loneSurrogate };
                 if (segStart < pos - 1) out += text.slice(segStart, pos - 1);
                 return { value: out, rawLen, loneSurrogate };
+            }
+            const usedUnits = pos - contentStart;
+            if (usedUnits >= maxRawUnits) {
+                capacityError(`JSON allocation byte budget exceeded (limit ${maxApproxBytes} approx bytes; stopped at >= ${approxBytes + baseOverhead + (usedUnits + 1) * 2} bytes). Reduce payload size or node density.`);
             }
             if (c < 0x20) syntaxError();
             if (c === 0x5c) {
@@ -373,9 +382,9 @@ export function scanStrictJsonLine(line: Buffer, limits: StrictJsonlLimits, opti
     const readObjectKey = (frame: Extract<Frame, { type: 'obj' }>): void => {
         skipWs();
         if (pos >= len || text.charCodeAt(pos) !== 0x22) syntaxError();
-        const k = scanString(true);
+        const k = scanString(true, 4);
         approxBytes += k.rawLen * 2 + 4;
-        if (approxBytes > maxApproxBytes) capacityError('JSON allocation byte budget exceeded.');
+        if (approxBytes > maxApproxBytes) capacityError(`JSON allocation byte budget exceeded (limit ${maxApproxBytes} approx bytes; stopped at >= ${approxBytes} bytes). Reduce payload size or node density.`);
         if (k.loneSurrogate && checkValueDomain) {
             recordError({ kind: 'data', code: dataCode, message: 'JSON object keys must be well-formed Unicode.' });
         }
@@ -412,7 +421,7 @@ export function scanStrictJsonLine(line: Buffer, limits: StrictJsonlLimits, opti
                 currentKeyIsTopMethod = false;
 
                 if (c === 0x7b) {
-                    if (stack.length + 1 > maxDepth) capacityError('JSON nesting depth budget exceeded.');
+                    if (stack.length + 1 > maxDepth) capacityError(`JSON nesting depth budget exceeded (limit ${maxDepth} levels; stopped at depth ${stack.length + 1}). Flatten nested JSON structures.`);
                     chargeNode(0);
                     if (isTopId) topIdValid = false;
                     pos++;
@@ -428,7 +437,7 @@ export function scanStrictJsonLine(line: Buffer, limits: StrictJsonlLimits, opti
                     }
                     continue;
                 } else if (c === 0x5b) {
-                    if (stack.length + 1 > maxDepth) capacityError('JSON nesting depth budget exceeded.');
+                    if (stack.length + 1 > maxDepth) capacityError(`JSON nesting depth budget exceeded (limit ${maxDepth} levels; stopped at depth ${stack.length + 1}). Flatten nested JSON structures.`);
                     chargeNode(0);
                     if (isTopId) topIdValid = false;
                     pos++;
@@ -442,7 +451,7 @@ export function scanStrictJsonLine(line: Buffer, limits: StrictJsonlLimits, opti
                     }
                     continue;
                 } else if (c === 0x22) {
-                    const s = scanString(isTopId || isTopMethod);
+                    const s = scanString(isTopId || isTopMethod, nodeBytes);
                     chargeNode(s.rawLen * 2);
                     if (s.loneSurrogate) {
                         if (isTopId) topIdValid = false;

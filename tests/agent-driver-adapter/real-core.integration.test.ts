@@ -107,7 +107,7 @@ async function writeEvidence(name: string, facts: unknown) {
 
 it.each([
     ['private-malformed', 'SNAPSHOT_SERIALIZATION_ERROR', '$.frame.views[1].context'],
-    ['private-capacity', 'SNAPSHOT_CAPACITY', '$.views[1].context'],
+    ['private-capacity', 'SNAPSHOT_CAPACITY', '$.frame.views[1].context'],
 ] as const)('keeps real %s Context diagnostics safe in Adapter messages and Desktop logs', async (mode, code, path) => {
     const folder = await mkdtemp(join(tmpdir(), 'aotui-adapter-context-'));
     const runtime = createRuntime({ worker: { timeoutMs: 5000 } });

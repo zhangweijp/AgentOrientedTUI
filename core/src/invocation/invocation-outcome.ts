@@ -53,12 +53,17 @@ export function mapExecutionResult(result: unknown, limits: Parameters<typeof co
         return { terminal: unknownOutcome, diagnostic: issue };
     } catch (error) {
         if (error instanceof JsonCopyLimitError) {
+            const detail = error.limit === 'bytes'
+                ? `ToolResult exceeds the ${limits.maxCanonicalBytes} B compact UTF-8 limit (required >= ${limits.maxCanonicalBytes + 1} B). Return smaller data or store large content in App Views.`
+                : error.limit === 'nodes'
+                    ? `ToolResult exceeds the ${limits.maxNodes} JSON node limit (required >= ${limits.maxNodes + 1} nodes). Return fewer or flatter JSON values.`
+                    : `ToolResult exceeds the ${limits.maxDepth} JSON nesting depth limit (required >= ${limits.maxDepth + 1} levels). Flatten the returned JSON structure.`;
             return {
                 terminal: unknownOutcome,
                 diagnostic: {
                     code: 'TOOL_RESULT_CAPACITY',
                     path: sanitizeDiagnosticText(error.path, 2048),
-                    message: sanitizeDiagnosticText(error.message, 2048),
+                    message: sanitizeDiagnosticText(detail, 2048),
                 },
             };
         }

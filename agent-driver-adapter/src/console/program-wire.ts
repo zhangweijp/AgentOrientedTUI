@@ -4,7 +4,7 @@
 import type { Readable, Writable } from 'node:stream';
 
 export const VERSION = 8;
-const FRAME_BYTES = 192 * 1024;
+export const FRAME_BYTES = 544 * 1024;
 export const OUTPUT_BYTES = 8 * 1024;
 export const MAX_CALLS = 24;
 export const MAX_LOGS = 128;
@@ -13,9 +13,16 @@ export function record(value: unknown): value is Record<string, unknown> {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+export class FrameLimitError extends Error {
+    constructor(readonly actualBytes: number, readonly limitBytes: number) {
+        super(`Console message exceeds the ${limitBytes} B frame byte limit (actual ${actualBytes} B).`);
+    }
+}
+
 export function frame(message: unknown): string {
     const data = JSON.stringify(message);
-    if (Buffer.byteLength(data) > FRAME_BYTES) throw new Error('Console message exceeds the byte limit.');
+    const bytes = Buffer.byteLength(data);
+    if (bytes > FRAME_BYTES) throw new FrameLimitError(bytes, FRAME_BYTES);
     return data + '\n';
 }
 

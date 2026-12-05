@@ -5,7 +5,7 @@ type Tree = Record<string, JsonValue>;
 export type ConsoleInputs = Readonly<{ status: 'ready'; refs: Tree; paths: readonly InputPath[] }> |
     Readonly<{ status: 'rejected'; issue: Issue }>;
 
-export const consoleInputCapacity = { code: 'CONSOLE_INPUT_CAPACITY', message: 'Console inputs exceed the limit. Supply a smaller imports list.' };
+export const consoleInputCapacity = { code: 'CONSOLE_INPUT_CAPACITY', message: 'Console inputs exceed the 128 KiB compact UTF-8 / 12,000 nodes / 40 depth limit. Supply a smaller imports list.' };
 
 export function prepareConsoleInputs(turn: Pick<Turn, 'readRefs'>, imports?: readonly string[]): ConsoleInputs {
     const selected = turn.readRefs(imports ?? []);

@@ -11,6 +11,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const args = process.argv.slice(2);
 const consumerIdx = args.indexOf('--consumer');
 const consumerDir = consumerIdx >= 0 ? resolve(args[consumerIdx + 1]) : process.env.AOTUI_PACKAGE_CONSUMER_DIR;
+const expectMode = args.includes('--baseline')
+    ? 'baseline'
+    : args.includes('--expect-n3')
+        ? 'n3'
+        : 'fixed';
+const expectN3Fixed = expectMode === 'n3' || expectMode === 'fixed';
+const expectS3Fixed = expectMode === 'fixed';
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
 
 function pkgRootDir(pkgName) {
@@ -143,15 +150,24 @@ try {
             }
             const diag = JSON.parse(await readFile(diagPath, 'utf8'));
             const afterPreview = await running.preview();
-            assert.equal(diag.publishOk, true, 'Expected Producer app.publish() to succeed under 96 MiB LOCAL_JSON_LIMITS');
-            assert.equal(afterPreview.status, 'rejected');
-            assert.equal(afterPreview.issue.code, 'TRANSPORT_MESSAGE_TOO_LARGE');
+            if (expectS3Fixed) {
+                assert.equal(diag.publishOk, false, 'Expected wire-profile app.publish() to reject 26M ASCII frame atomically before installing');
+                assert.equal(diag.issue?.code, 'SNAPSHOT_CAPACITY');
+                assert.equal(afterPreview.status, 'rejected');
+                assert.equal(afterPreview.issue.code, 'SNAPSHOT_CAPACITY');
+            } else {
+                assert.equal(diag.publishOk, true, 'Expected Producer app.publish() to succeed under 96 MiB LOCAL_JSON_LIMITS');
+                assert.equal(afterPreview.status, 'rejected');
+                assert.equal(afterPreview.issue.code, 'TRANSPORT_MESSAGE_TOO_LARGE');
+            }
             return {
-                inversionReproduced: true,
+                inversionReproduced: !expectS3Fixed,
+                fixedVerified: expectS3Fixed,
                 bodyChars: 26_000_000,
                 wireUtf8Bytes: 26_000_000,
                 approxBodyBytes: 52_000_000,
                 producerPublishOk: diag.publishOk,
+                producerIssue: diag.issue,
                 runtimePreviewStatus: afterPreview.status,
                 runtimePreviewIssue: afterPreview.issue,
             };
@@ -194,10 +210,18 @@ def handle_tool(pkt):
             desktop.registerApp({ installationId: 'ce1b_w', name: 'ce1b_w', modulePath: workerPath });
             desktop.registerApp({ installationId: 'ce1b_c', name: 'ce1b_c', command: ['python3', '-u', cmdPath] });
 
-            const wApp = await desktop.openApp('ce1b_w');
-            const wPreview = await wApp.preview();
-            assert.equal(wPreview.status, 'previewed');
-            assert.equal(wPreview.views[0].body.length, cjkChars);
+            let wPreview = null;
+            let workerError = null;
+            try {
+                const wApp = await desktop.openApp('ce1b_w');
+                wPreview = await wApp.preview();
+            } catch (err) {
+                workerError = {
+                    code: err?.code,
+                    causeCode: err?.cause?.code ?? err?.cause?.cause?.code,
+                    causeMessage: err?.cause?.message,
+                };
+            }
 
             let cmdError = null;
             try {
@@ -212,12 +236,22 @@ def handle_tool(pkt):
             assert.ok(cmdError, 'Expected Command App to fail on 5.6M CJK > 16 MiB raw line');
             assert.equal(cmdError.causeCode, 'APP_PROTOCOL_CAPACITY');
             assert.match(cmdError.causeMessage, /16777216/);
+            if (expectS3Fixed) {
+                assert.ok(workerError, 'Expected Worker wire-profile publish to reject 16.8M UTF-8 CJK (> 10 MiB) at open');
+                assert.equal(workerError.causeCode, 'SNAPSHOT_CAPACITY');
+                assert.match(workerError.causeMessage, /10485760|App wire (frame|draft)/);
+            } else {
+                assert.equal(wPreview?.status, 'previewed');
+                assert.equal(wPreview.views[0].body.length, cjkChars);
+            }
             return {
-                inversionReproduced: true,
+                inversionReproduced: !expectS3Fixed,
+                fixedVerified: expectS3Fixed,
                 cjkChars,
                 utf8BodyBytes: cjkChars * 3,
                 approxBodyBytes: cjkChars * 2,
-                workerPreviewStatus: wPreview.status,
+                workerPreviewStatus: wPreview?.status ?? 'open-rejected',
+                workerOpenError: workerError,
                 commandOpenError: cmdError,
             };
         } finally {
@@ -278,18 +312,27 @@ def handle_tool(pkt):
             }
             const diag = JSON.parse(await readFile(diagPath, 'utf8'));
             const afterPreview = await running.preview();
-            assert.equal(diag.publishOk, true);
-            assert.equal(afterPreview.status, 'rejected');
-            assert.equal(afterPreview.issue.code, 'SNAPSHOT_CAPACITY');
-            assert.equal(afterPreview.issue.path, '$["views"][0]["body"]');
+            if (expectS3Fixed) {
+                assert.equal(diag.publishOk, false, 'Expected wire-profile app.publish() to reject 25.5M UTF-8 CJK frame before reaching Store');
+                assert.equal(diag.issue?.code, 'SNAPSHOT_CAPACITY');
+                assert.equal(afterPreview.status, 'rejected');
+                assert.equal(afterPreview.issue.code, 'SNAPSHOT_CAPACITY');
+            } else {
+                assert.equal(diag.publishOk, true);
+                assert.equal(afterPreview.status, 'rejected');
+                assert.equal(afterPreview.issue.code, 'SNAPSHOT_CAPACITY');
+                assert.equal(afterPreview.issue.path, '$["views"][0]["body"]');
+            }
             return {
-                inversionReproduced: true,
+                inversionReproduced: !expectS3Fixed,
+                fixedVerified: expectS3Fixed,
                 cjkChars,
                 approxBodyBytes: cjkChars * 2,
                 wireUtf8Bytes: cjkChars * 3,
                 storeCanonicalChargeBytes: cjkChars * 6,
                 storeTotalLogicalBytesApprox: cjkChars * 8,
                 producerPublishOk: diag.publishOk,
+                producerIssue: diag.issue,
                 storePreviewStatus: afterPreview.status,
                 storePreviewIssue: afterPreview.issue,
             };
@@ -356,10 +399,15 @@ def handle_tool(pkt):
             assert.equal(smallPreview.status, 'previewed');
             assert.equal(smallPreview.views.find(v => v.id === 'guide').body.length, 1024);
 
-            // 2. Large first frame succeeds on Worker.
-            const wApp = await desktop.openApp('ce2b_w');
-            const wPreview = await wApp.preview();
-            assert.equal(wPreview.status, 'previewed');
+            // 2. Worker path: succeeds on baseline/n3, rejected consistently under S3 (4 MiB viewTypes > 2 MiB cap).
+            let wPreview = null;
+            let workerError = null;
+            try {
+                const wApp = await desktop.openApp('ce2b_w');
+                wPreview = await wApp.preview();
+            } catch (err) {
+                workerError = { code: err?.code, causeCode: err?.cause?.code ?? err?.cause?.cause?.code, causeMessage: err?.cause?.message };
+            }
 
             // 3. Same large first frame kills Command open packet at 16 MiB raw line.
             let cmdError = null;
@@ -371,14 +419,23 @@ def handle_tool(pkt):
             assert.ok(cmdError);
             assert.equal(cmdError.causeCode, 'APP_PROTOCOL_CAPACITY');
             assert.match(cmdError.causeMessage, /16777216/);
+            if (expectS3Fixed) {
+                assert.ok(workerError, 'Expected Worker to reject 4 MiB viewTypes (> 2 MiB cap) at open');
+                assert.equal(workerError.causeCode, 'SNAPSHOT_CAPACITY');
+                assert.match(workerError.causeMessage, /2097152|App wire viewTypes/);
+            } else {
+                assert.equal(wPreview?.status, 'previewed');
+            }
             return {
-                inversionReproduced: true,
+                inversionReproduced: !expectS3Fixed,
+                fixedVerified: expectS3Fixed,
                 smallControlPreviewStatus: smallPreview.status,
                 staticTextUtf8Bytes: staticChars,
                 frameBodyCjkChars: bodyCjk,
                 frameBodyUtf8Bytes: bodyCjk * 3,
                 combinedOpenWireBytesApprox: staticChars + bodyCjk * 3,
-                workerPreviewStatus: wPreview.status,
+                workerPreviewStatus: wPreview?.status ?? 'open-rejected',
+                workerOpenError: workerError,
                 commandOpenError: cmdError,
             };
         } finally {
@@ -457,9 +514,16 @@ def handle_tool(pkt):
             }
             const diag = JSON.parse(await readFile(diagPath, 'utf8'));
             const wPreview = await wApp.preview();
-            assert.equal(diag.publishOk, true);
-            assert.equal(wPreview.status, 'rejected');
-            assert.equal(wPreview.issue.code, 'TRANSPORT_MESSAGE_TOO_LARGE');
+            if (expectS3Fixed) {
+                assert.equal(diag.publishOk, false, 'Expected wire-profile app.publish() to reject 1.05M nodes (> 200,000 cap)');
+                assert.equal(diag.issue?.code, 'SNAPSHOT_CAPACITY');
+                assert.equal(wPreview.status, 'rejected');
+                assert.equal(wPreview.issue.code, 'SNAPSHOT_CAPACITY');
+            } else {
+                assert.equal(diag.publishOk, true);
+                assert.equal(wPreview.status, 'rejected');
+                assert.equal(wPreview.issue.code, 'TRANSPORT_MESSAGE_TOO_LARGE');
+            }
 
             let cmdError = null;
             try {
@@ -471,7 +535,8 @@ def handle_tool(pkt):
             assert.equal(cmdError.causeCode, 'APP_PROTOCOL_CAPACITY');
             assert.match(cmdError.causeMessage, /allocation|byte budget|node/i);
             return {
-                inversionReproduced: true,
+                inversionReproduced: !expectS3Fixed,
+                fixedVerified: expectS3Fixed,
                 emptyArrayElements: count,
                 compactUtf8WireBytesApprox: count * 3 + 2,
                 approxBytesAt48PerNode: (count + 1) * 48,
@@ -536,11 +601,8 @@ def handle_tool(pkt):
                 assert.equal(nativeRes.result.blob.length, payloadBytes);
 
                 const consoleRes = await ctx.executeTool('run_code', {
-                    code: `await tools[${JSON.stringify(toolName)}]({ args: { tag: "console" } });`,
+                    code: `const res = await tools[${JSON.stringify(toolName)}]({ args: { tag: "console" } }); console.log("LEN=" + res.blob.length);`,
                 }, 'call-console');
-                assert.equal(consoleRes.outcomeStatus, 'failed');
-                assert.equal(consoleRes.error.code, 'CONSOLE_PROGRAM_FAILED');
-                assert.match(consoleRes.error.message, /exceeds the Console limit/i);
                 const subcalls = consoleRes.result?.subcalls ?? [];
                 assert.equal(subcalls.length, 1);
                 assert.equal(subcalls[0].toolName, toolName);
@@ -548,12 +610,22 @@ def handle_tool(pkt):
                 assert.equal(subcalls[0].admitted, true);
                 const diskWrites = (await readFile(logPath, 'utf8')).trim().split('\n');
                 assert.deepEqual(diskWrites, ['native', 'console']);
+                if (expectN3Fixed) {
+                    assert.equal(consoleRes.outcomeStatus, 'succeeded', JSON.stringify(consoleRes));
+                    assert.ok(consoleRes.result.output.includes('LEN=' + payloadBytes), JSON.stringify(consoleRes.result.output));
+                } else {
+                    assert.equal(consoleRes.outcomeStatus, 'failed');
+                    assert.equal(consoleRes.error.code, 'CONSOLE_PROGRAM_FAILED');
+                    assert.match(consoleRes.error.message, /exceeds the Console limit/i);
+                }
                 return {
-                    inversionReproduced: true,
+                    inversionReproduced: !expectN3Fixed,
+                    fixedVerified: expectN3Fixed,
                     payloadBytes,
                     nativeOutcome: nativeRes.outcomeStatus,
                     nativeReturnedBytes: nativeRes.result.blob.length,
                     consoleOutcome: consoleRes.outcomeStatus,
+                    consoleOutput: consoleRes.result?.output,
                     consoleError: consoleRes.error,
                     consoleSubcalls: subcalls,
                     diskWrites,
@@ -620,6 +692,8 @@ def handle_tool(pkt):
                 assert.equal(blocked.status, 'rejected');
                 assert.equal(blocked.admitted, false);
                 assert.equal(blocked.issue.code, 'REF_ARGUMENT_BUDGET_EXCEEDED');
+                assert.match(blocked.issue.message, /4096 UTF-8 bytes/);
+                assert.match(blocked.issue.message, /required >= 4097/);
 
                 const ok = await t.invoke({
                     kind: 'tool', appId: obs.appId, viewId: 'page', toolId: tool.id,
@@ -637,7 +711,7 @@ def handle_tool(pkt):
                     commandMaxLineBytes: 4096,
                     rawArgsBytes: Buffer.byteLength(JSON.stringify({ a: addr, b: addr, c: addr, d: addr })),
                     expanded4xBytesApprox: 4 * refChunk.length,
-                    blockedResult: { status: blocked.status, admitted: blocked.admitted, code: blocked.issue.code },
+                    blockedResult: { status: blocked.status, admitted: blocked.admitted, code: blocked.issue.code, message: blocked.issue.message },
                     allowed3xStatus: ok.status,
                     handlerEntryCount: writes.length,
                     wirePacketIdBytes: writes[0].length,
@@ -750,11 +824,17 @@ def handle_tool(pkt):
             } catch (err) {
                 bigError = { code: err?.code, causeCode: err?.cause?.code ?? err?.cause?.cause?.code, causeMessage: err?.cause?.message };
             }
-            assert.ok(bigError, 'Expected 800x100 expanded routes to fail unloaded SnapshotStore');
+            assert.ok(bigError, 'Expected 800x100 expanded routes to fail');
             assert.equal(bigError.causeCode, 'SNAPSHOT_CAPACITY');
-            const sampleRouteBytes = Buffer.byteLength(JSON.stringify(['ce7_big', typeName, 't99']), 'utf8');
+            if (expectS3Fixed) {
+                assert.match(bigError.causeMessage, /App wire draft|10485760/);
+            }
+            const shortRouteBytes = Buffer.byteLength(JSON.stringify(['ce7_big', typeName, 't0']), 'utf8');
+            const longRouteBytes = Buffer.byteLength(JSON.stringify(['ce7_big', typeName, 't99']), 'utf8');
+            const exactToolIdsApproxBytes = 800 * (10 * shortRouteBytes * 2 + 90 * longRouteBytes * 2);
             return {
-                inversionReproduced: true,
+                inversionReproduced: !expectS3Fixed,
+                fixedVerified: expectS3Fixed,
                 smallControlPreviewStatus: smallPreview.status,
                 viewTypeNameBytes: typeName.length,
                 views: 800,
@@ -763,8 +843,10 @@ def handle_tool(pkt):
                 rawFrameBytes,
                 rawViewTypesBytes,
                 rawCombinedBytes: rawFrameBytes + rawViewTypesBytes,
-                sampleExpandedRouteBytes: sampleRouteBytes,
-                expandedToolIdsApproxFloorBytes: 80_000 * (sampleRouteBytes * 2),
+                minExpandedRouteBytes: shortRouteBytes,
+                maxExpandedRouteBytes: longRouteBytes,
+                expandedToolIdsApproxFloorBytes: 80_000 * (shortRouteBytes * 2),
+                expandedToolIdsApproxExactBytes: exactToolIdsApproxBytes,
                 commandOpenError: bigError,
             };
         } finally {
@@ -807,6 +889,7 @@ def handle_tool(pkt):
     const controls = results.filter(r => r.kind !== 'inversion');
     console.log(JSON.stringify({
         probe: 'measure-capacity-counterexamples',
+        expectMode,
         nodeVersion: process.version,
         platform: process.platform,
         arch: process.arch,

@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import type { Issue } from '@aotui/core';
 import type { ConsoleInputs } from './inputs.js';
 import type { ToolResult } from '@aotui/agent-driver-v2';
-import { clipText, frame, MAX_CALLS, MAX_LOGS, OUTPUT_BYTES, readFrames, record, VERSION, writeFrame } from './program-wire.js';
+import { clipText, frame, FRAME_BYTES, FrameLimitError, MAX_CALLS, MAX_LOGS, OUTPUT_BYTES, readFrames, record, VERSION, writeFrame } from './program-wire.js';
 
 interface ConsoleProgram {
     readonly code: string;
@@ -164,8 +164,9 @@ function openProgramProcess(options: NodeConsoleOptions) {
                             refs: program.inputs.refs, paths: program.inputs.paths.map(path => [path.appId, path.viewId, path.refId, ...path.path.map(String)]) };
                         let data: string;
                         try { data = frame(payload); }
-                        catch {
-                            skip({ code: 'CONSOLE_INPUT_CAPACITY', message: 'Console inputs exceed the transport limit. Use less code or a smaller imports list.' });
+                        catch (error) {
+                            const actual = error instanceof FrameLimitError ? ` (actual ${error.actualBytes} B)` : '';
+                            skip({ code: 'CONSOLE_INPUT_CAPACITY', message: `Console inputs exceed the ${FRAME_BYTES} B (544 KiB) UTF-8 Console transport frame limit${actual}. Use less code or a smaller imports list.` });
                             return;
                         }
                         sequence = run;
@@ -209,8 +210,11 @@ function openProgramProcess(options: NodeConsoleOptions) {
                                     : { type: 'result', run, id, value: result.result ?? null };
                                 let data: string;
                                 try { data = frame(response); }
-                                catch { data = frame({ type: 'result', run, id, error: { code: 'CONSOLE_TOOL_RESULT_CAPACITY',
-                                    message: 'The Tool result exceeds the Console limit. Inspect current App state or business records; do not retry blindly.' } }); }
+                                catch (error) {
+                                    const actual = error instanceof FrameLimitError ? ` (actual ${error.actualBytes} B)` : '';
+                                    data = frame({ type: 'result', run, id, error: { code: 'CONSOLE_TOOL_RESULT_CAPACITY',
+                                        message: `The Tool result exceeds the ${FRAME_BYTES} B (544 KiB) UTF-8 Console frame limit${actual}. Inspect current App state or business records; do not retry blindly.` } });
+                                }
                                 input.write(data);
                             }).catch(() => failed(protocolIssue));
                             return;
