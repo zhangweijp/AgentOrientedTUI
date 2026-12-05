@@ -185,6 +185,23 @@ interface Entry {
     terminal?: Receipt['status'];
 }
 
+interface ActiveInvocation {
+    entry: Entry;
+    controller: AbortController;
+    deliver?(receipt?: Receipt): void;
+    release(): void;
+}
+
+// Keep the admitted task's long-lived callbacks outside the invocation's
+// lexical environment: neither cleanup owns the selected App or Turn.
+function releaseExecution(releaseBinding: () => void, releaseDispatch: () => void): () => void {
+    return () => { try { releaseBinding(); } finally { releaseDispatch(); } };
+}
+
+function attachDelivery(task: ActiveInvocation, delivery: ReturnType<typeof prepareFirstDelivery>) {
+    delivery.attach(() => { task.deliver = undefined; });
+}
+
 const markerCharge = (invocationId: string) => 96 + 2 * invocationId.length;
 const bucketCharge = (turnId: string) => 128 + 2 * turnId.length;
 
@@ -227,7 +244,7 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
     const operations = createSnapshotOperations(store, appId, instanceId, () => !closed);
     const records = new Map<string, Set<string>>();
     const pendingTasks = new Set<AbortController>();
-    let active: { entry: Entry; controller: AbortController; deliver?(receipt?: Receipt): void; release(): void } | undefined;
+    let active: ActiveInvocation | undefined;
     let workBytes = 0, pendingWork = 0, recordBytes = 0;
     let finishClose: (() => void) | undefined;
     const closedCompletion = new Promise<void>(resolve => { finishClose = resolve; });
@@ -279,7 +296,7 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
         active.deliver(live);
     }
 
-    async function execute(task: NonNullable<typeof active>, handler: ExecutionBinding['execute'], context: InvocationContext, viewContext?: JsonObject) {
+    async function execute(task: ActiveInvocation, handler: ExecutionBinding['execute'], context: InvocationContext, viewContext?: JsonObject) {
         let result: ExecutionMapping;
         try { result = mapExecutionFact(await handler(context, viewContext)); }
         catch { result = unknownOutcome; }
@@ -401,15 +418,14 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
             const releaseDispatch = reserveWork(dispatchBytes);
             const bucket = existingBucket ?? new Set<string>();
             const entry: Entry = { locator };
-            const releaseBinding = release;
-            const task: NonNullable<typeof active> = { entry, controller, deliver: delivery.deliver,
-                release() { try { releaseBinding(); } finally { releaseDispatch(); } } };
+            const task: ActiveInvocation = { entry, controller, deliver: delivery.deliver,
+                release: releaseExecution(release, releaseDispatch) };
             release = undefined;
             records.set(turnId, bucket);
             bucket.add(id);
             recordBytes += charge;
             active = task;
-            delivery.attach(() => { task.deliver = undefined; });
+            attachDelivery(task, delivery);
             unboundDelivery = undefined;
             void execute(task, executeOriginal, Object.freeze({ ...context, signal: controller.signal }), viewContext);
             return delivery.result;

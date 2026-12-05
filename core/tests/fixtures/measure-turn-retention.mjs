@@ -103,7 +103,7 @@ try {
     assert.deepEqual([busy.status, busy.admitted, busy.issue.code], ['rejected', false, 'INVOCATION_BUSY']);
     assert.deepEqual(next.turn.release(), []);
     const waiting = core.store.inspect();
-    assert.equal(waiting.activeHolds, 1);
+    assert.equal(waiting.activeHolds, 0);
     report('unknown-real-work', { active: interaction.inspect().activeInvocations, holds: waiting.activeHolds, memory: mem() });
     interaction.close();
     assert.equal(interaction.inspect().activeInvocations, 1);
