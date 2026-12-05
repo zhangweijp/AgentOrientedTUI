@@ -1,11 +1,11 @@
 import {
-    APP_PROTOCOL, APP_PROTOCOL_MAJOR, checkJsonLimits, copyJson, isInstanceName, isSnapshotDataError, isToolName, isViewTypeName, sanitizeDiagnosticText, SnapshotDataError,
+    APP_PROTOCOL, APP_PROTOCOL_MAJOR, checkJsonLimits, checkWireJson, copyJson, isInstanceName, isSnapshotDataError, isToolName, isViewTypeName, sanitizeDiagnosticText, SnapshotDataError,
     type AppID, type AppLaunchConfig, type DesktopID, type Issue, type JsonObject, type JsonValue,
     type TUIAppFactory, type ViewToolInvocationTerminal,
 } from '@aotui/core';
 import {
-    AppProducer, captureSnapshotPrepareIssue, publicFrameIssue,
-    type ExecutionDiagnostic, type PreparedAppSnapshotDraft,
+    AppProducer, appWireFrame, APP_WIRE_REPLY_ENVELOPE_LIMITS, captureSnapshotPrepareIssue, publicFrameIssue,
+    type ExecutionDiagnostic,
 } from '@aotui/core/producer';
 import type { AppAuthorContext } from './createApp.js';
 import { dataFields, invalid } from './data-fields.js';
@@ -72,23 +72,6 @@ function diagnostic(error: unknown): Issue {
         }
     } catch { /* An author exception still needs a bounded diagnostic. */ }
     return fallback;
-}
-
-function frameOf(draft: PreparedAppSnapshotDraft): JsonObject {
-    return {
-        sourceEpoch: draft.sourceEpoch,
-        views: draft.views.map(view => {
-            const { id, type, viewInstanceId, name, body, toolIds, canClose } = view;
-            const opening = { id, type, viewInstanceId };
-            if (view.static) return opening;
-            const context = draft.viewContexts?.[id];
-            return { ...opening, name, body, tools: toolIds.map(key => draft.tools[key]!.name), canClose,
-                ...(context === undefined ? {} : { context }) };
-        }),
-        refs: Object.values(draft.refs).map(({ ownerViewId, id, valueSchema, value }) => ({
-            viewId: ownerViewId, id, valueSchema, value,
-        })),
-    };
 }
 
 export function connectApp(appName: string, send: Send, runAuthor: Author): Send {
@@ -170,6 +153,7 @@ function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: 
     };
     const producer = new AppProducer(identity.appId, identity.instanceId, {
         signal,
+        wireProfile: true,
         onDiagnostic: diagnostic => {
             const observer = diagnosticObserver;
             if (!observer) return;
@@ -268,11 +252,15 @@ function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: 
             const diagnostic = captureSnapshotPrepareIssue(issue);
             return first ? fail(id, diagnostic) : reply(id, { status: 'projection_failed', sourceEpoch, issue: { ...diagnostic } });
         }
-        const result = { status: 'done', frame: frameOf(publication.draft), ...(publication.viewTypes === undefined ? {} : { viewTypes: publication.viewTypes }) };
-        try { checkJsonLimits({ type: 'reply', id, ...identity, ...result }, limits); }
+        const result = { status: 'done', frame: appWireFrame(publication.draft), ...(publication.viewTypes === undefined ? {} : { viewTypes: publication.viewTypes }) };
+        try {
+            checkWireJson({ type: 'reply', id, ...identity, status: 'done' },
+                { ...APP_WIRE_REPLY_ENVELOPE_LIMITS, capacityLabel: 'App reply envelope' });
+            checkJsonLimits({ type: 'reply', id, ...identity, ...result }, { ...limits, capacityLabel: 'App reply allocation' });
+        }
         catch (error) {
             if (!isSnapshotDataError(error)) throw error;
-            return fail(id, { code: 'TRANSPORT_MESSAGE_TOO_LARGE', message: 'The current Frame exceeds the App message allocation budget.' });
+            return fail(id, { code: 'TRANSPORT_MESSAGE_TOO_LARGE', message: error.message });
         }
         if (first) {
             opened = true;

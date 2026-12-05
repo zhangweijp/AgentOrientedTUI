@@ -10,9 +10,9 @@ function frame(sourceEpoch: number, body = '', viewInstanceId = 'm:1') {
 }
 
 describe('one Runtime receiver for complete frames', () => {
-    it('rejects an invalid declaration name before materializing its oversized escaped Tool ID', () => {
+    it.each([false, true])('rejects an invalid declaration name before materializing its escaped Tool ID (oversize: %s)', oversized => {
         const receiver = new SemanticSnapshotReceiver(appId, instanceId);
-        const longName = 'tool' + '\0'.repeat(4_500_000);
+        const longName = 'tool' + '\0'.repeat(oversized ? 4_500_000 : 4);
         const stringify = vi.spyOn(JSON, 'stringify');
         try {
             const tool = { name: longName, description: 'A compact name with escaped code units',
@@ -23,7 +23,7 @@ describe('one Runtime receiver for complete frames', () => {
             const materialized = stringify.mock.calls.some(([input]) => Array.isArray(input) && input[2] === longName);
             expect(materialized).toBe(false);
             expect(refused).toMatchObject({ status: 'rejected', issue: {
-                code: 'SNAPSHOT_INVALID', path: '$.viewTypes[0].tools[0].name',
+                code: oversized ? 'SNAPSHOT_CAPACITY' : 'SNAPSHOT_INVALID', path: oversized ? '$.viewTypes[0]["tools"][0]["name"]' : '$.viewTypes[0].tools[0].name',
             } });
             expect(receiver.accept(frame(2), declarations)).toMatchObject({ status: 'published', snapshot: { revision: 1 } });
         } finally { stringify.mockRestore(); receiver.dispose(); }
@@ -95,6 +95,53 @@ describe('one Runtime receiver for complete frames', () => {
         });
         receiver.dispose();
     });
+
+    it('checks the normalized declaration domain independently of the raw declaration bytes', () => {
+        const receiver = new SemanticSnapshotReceiver(appId, instanceId);
+        const table = [{ ...declarations[0], tools: [{ name: 'read', description: '', inputSchema: {
+            type: 'object', properties: {}, additionalProperties: false,
+        } }] }];
+        // Seal adds required: [] to this actual wire schema. The raw table can fit
+        // exactly while its normalized table is too large.
+        const cap = 2 * 1024 * 1024;
+        const padding = cap - Buffer.byteLength(JSON.stringify(table));
+        table[0].tools[0].description = 'x'.repeat(padding);
+        try {
+            expect(Buffer.byteLength(JSON.stringify(table))).toBe(cap);
+            const refusal = receiver.accept(frame(1), table);
+            expect(refusal).toMatchObject({ status: 'rejected', issue: {
+                code: 'SNAPSHOT_CAPACITY', message: expect.stringContaining('limit 2097152 UTF-8 bytes'),
+            } });
+            table[0].tools[0].description = 'Read';
+            expect(receiver.accept(frame(2), table).status).toBe('published');
+        } finally { receiver.dispose(); }
+    });
+
+    it('preserves actual retained-frame charges and recovers the same blocked epoch after a real hold is released', () => {
+        const receiver = new SemanticSnapshotReceiver(appId, instanceId);
+        const holds: Array<{release(): void}> = [];
+        const large = 'x'.repeat(9 * 1024 * 1024);
+        try {
+            const first = receiver.accept(frame(1, large), declarations);
+            if (first.status === 'rejected') throw Error(first.issue.message);
+            const a = receiver.hold(first.snapshot.id);
+            if (a.status !== 'acquired') throw Error(a.issue.message);
+            holds.push(a.hold);
+            const second = receiver.accept(frame(2, large + 'b'));
+            if (second.status === 'rejected') throw Error(second.issue.message);
+            const b = receiver.hold(second.snapshot.id);
+            if (b.status !== 'acquired') throw Error(b.issue.message);
+            holds.push(b.hold);
+            const third = frame(3, 'replacement');
+            expect(receiver.accept(third)).toMatchObject({ status: 'rejected', issue: {
+                code: 'SNAPSHOT_CAPACITY', message: expect.stringMatching(/limit 33554432 bytes; required \d+/),
+            } });
+            a.hold.release();
+            const repaired = receiver.accept(third);
+            expect(repaired).toMatchObject({ status: 'published', snapshot: { revision: 3 } });
+            expect(receiver.accept(third)).toMatchObject({ status: 'unchanged', snapshot: repaired.status !== 'rejected' ? repaired.snapshot : undefined });
+        } finally { for (const hold of holds) hold.release(); receiver.dispose(); }
+    }, 15000);
 
     it('accepts large healthy data and keeps equal resampling stable across epoch digits', () => {
         const receiver = new SemanticSnapshotReceiver(appId, instanceId);

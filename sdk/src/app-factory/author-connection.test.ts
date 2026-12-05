@@ -139,7 +139,7 @@ describe('SDK author connection', () => {
         await channel.request('initialize', initialization);
         expect(await channel.request('open')).toMatchObject({ status: 'done' });
         try {
-            const body = 'x'.repeat(24 * 1024 * 1024 - 2048);
+            const body = 'x'.repeat(10 * 1024 * 1024 - 2048);
             expect(app.publish(() => [Panel.frame({ body })]).ok).toBe(true);
             const get = (id: string) => {
                 channel.receive({ type: 'observe', id });
@@ -147,7 +147,7 @@ describe('SDK author connection', () => {
             };
             const first = get('short-one');
             expect(first).toMatchObject({ status: 'done', frame: { sourceEpoch: 2 } });
-            expect(get('long'.repeat(1024))).toMatchObject({
+            expect(get('long'.repeat(140 * 1024))).toMatchObject({
                 status: 'failed', issue: { code: 'TRANSPORT_MESSAGE_TOO_LARGE' },
             });
             expect(get('short-two')).toMatchObject({ status: 'done', frame: first?.frame });

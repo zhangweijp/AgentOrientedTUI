@@ -35,10 +35,20 @@ function isSnapshotPrepareIssueCode(code: unknown): code is SnapshotPrepareIssue
 }
 
 export function publicFrameIssue(issue: Issue): Issue {
-    const path = /^(\$\.(?:frame|(?:frame\.)?views\[\d+\])\.context|\$\.viewContexts)(?:\.|\[|$)/.exec(issue.path ?? '')?.[1];
-    return path === undefined ? issue : {
+    const raw = issue.path ?? '';
+    const dot = /^(\$\.(?:frame|(?:frame\.)?views\[\d+\])\.context|\$\.viewContexts)(?:\.|\[|$)/.exec(raw)?.[1];
+    const bracket = /^(\$\.frame|\$)\["views"\]\[(\d+)\]\["context"\](?:\[|$)/.exec(raw);
+    const path = dot ?? (bracket ? bracket[1] + '.views[' + bracket[2] + '].context'
+        : /^\$\["viewContexts"\](?:\[|$)/.test(raw) ? '$.viewContexts' : undefined);
+    if (path === undefined) return issue;
+    const details = issue.code === 'SNAPSHOT_CAPACITY' || issue.code === 'SNAPSHOT_SERIALIZATION_ERROR'
+        ? /\(limit \d+ (?:UTF-8 bytes|approximate bytes|nodes|levels); required >= \d+\)/.exec(issue.message)?.[0]
+        : undefined;
+    return {
         code: isSnapshotPrepareIssueCode(issue.code) ? issue.code : 'SNAPSHOT_INVALID',
-        path, message: 'View Context could not be captured as bounded JSON data',
+        path, message: details ? (path === '$.viewContexts' ? 'App wire draft: ' : path.startsWith('$.frame.views[') ? 'App wire frame: ' : '') +
+            'View Context budget exceeded ' + details + '; reduce data and retry.'
+            : 'View Context could not be captured as bounded JSON data',
     };
 }
 
