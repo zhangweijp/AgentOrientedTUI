@@ -49,7 +49,7 @@ function assembly(topicId: string, instanceId: string) {
         },
     }] }]);
     const observe = vi.fn();
-    const { interaction: authority } = createHostedAppInteraction(core.store, { ...identity, now: Date.now,
+    const { interaction: authority } = createHostedAppInteraction(core.store, { ...identity,
         async sampleProjection() {
             observe();
             const latest = core.store.readLatest(identity.appId);

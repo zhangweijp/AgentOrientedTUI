@@ -222,6 +222,7 @@ try {
     assert.equal(editedPreview.filter(view => view.content.includes('export const answer = 43;')).length, 1);
     assert.ok(!editedPreview.some(view => view.content.includes('export const answer = 42;')));
     await invoke(edited, ideTool('read_loaded_diagnostics'), { view_id: firstDetail, args: {} });
+    release(edited);
     pass('editing replaces the current file projection with exactly one latest View');
 
     await call(ideTool('multi_open_file'), { args: { filePaths: [otherFile] } });
@@ -239,33 +240,33 @@ try {
     assert.equal(await fs.readFile(otherFile, 'utf8'), 'export const other = 200;\n');
     const stale = await invoke(edited, ideTool('read_loaded_diagnostics'), { view_id: firstDetail, args: {} }, 'rejected');
     assert.equal(stale.error?.code, 'SEMANTIC_CONTEXT_RELEASED');
-    release(edited);
+    release(twoFiles);
     const afterOtherEdit = await observe();
     assert.equal(fileDetail(afterOtherEdit, file).markup, fileDetail(twoFiles, file).markup,
         'The unrelated FileDetail XML-decoded Markdown is byte-for-byte unchanged');
     assert.ok(fileDetail(afterOtherEdit, otherFile).markup.includes('export const other = 200;'));
-    release(afterOtherEdit);
-    await invoke(twoFiles, ideTool('multi_close_file'), { args: { filePaths: [otherFile] } });
-    const closedFile = await invoke(twoFiles, ideTool('edit_file'),
+    await invoke(afterOtherEdit, ideTool('multi_close_file'), { args: { filePaths: [otherFile] } });
+    const closedFile = await invoke(afterOtherEdit, ideTool('edit_file'),
         { view_id: otherViewId, args: { oldString: 'other = 200', newString: 'other = 300' } }, 'rejected');
     assert.equal(closedFile.error?.code, 'VIEW_INSTANCE_REVOKED');
     assert.equal(await fs.readFile(otherFile, 'utf8'), 'export const other = 200;\n');
-    release(twoFiles);
+    release(afterOtherEdit);
     pass('one readable Tool routes two FileDetails correctly and rejects a closed target without retargeting');
 
     const lastOpen = await observe();
     await invoke(lastOpen, ideTool('multi_close_file'), { args: { filePaths: [file] } });
+    const revokedAfterClose = await invoke(lastOpen, ideTool('read_loaded_diagnostics'), { view_id: firstDetail, args: {} }, 'rejected');
+    assert.equal(revokedAfterClose.error?.code, 'VIEW_INSTANCE_REVOKED');
+    release(lastOpen);
     const closed = await observe();
     assert.ok(!content(closed).includes('export const answer = 43;'));
     assert.ok(!closed.tools[ideTool('edit_file')]);
     assert.equal(instruction(closed, 'system_ide'), ideInstruction);
     assert.ok(!(await preview())[0].views.some(view => view.content.includes('export const answer = 43;')));
     release(closed);
-    await invoke(lastOpen, ideTool('read_loaded_diagnostics'), { view_id: firstDetail, args: {} }, 'rejected');
     await call(ideTool('multi_open_file'), { args: { filePaths: [file] } });
     const staleAfterReopen = await invoke(lastOpen, ideTool('read_loaded_diagnostics'), { view_id: firstDetail, args: {} }, 'rejected');
     assert.equal(staleAfterReopen.error?.code, 'SEMANTIC_CONTEXT_RELEASED');
-    release(lastOpen);
     pass('closing/reopening a file revokes its old binding without rebinding it to the new View');
 
     const createdTerminal = await call(terminalTool('new_terminal_and_send_command'), { args: { command: "printf 'SEMANTIC_TERMINAL_OK\\n'" } });
@@ -278,6 +279,7 @@ try {
     assert.ok(currentTerminal?.markup.includes(project), 'Terminal starts in the selected project');
     const createdSecond = await invoke(terminal, terminalTool('new_terminal_and_send_command'), { args: { command: "printf 'SECOND_TERMINAL_OK\\n'" } });
     const secondId = (createdSecond.result as any).view_id;
+    release(terminal);
     const twoTerminals = await eventually(context => content(context).includes('SECOND_TERMINAL_OK') &&
         !!context.tools[terminalTool('send_command_to_exist_terminal')], 'second terminal completion');
     assert.equal(instruction(twoTerminals, 'terminal'), terminalInstruction);
@@ -295,7 +297,6 @@ try {
     await invoke(remainingTerminal, loadMore, { view_id: terminalId, args: { tail_lines: 10 } });
     await invoke(remainingTerminal, 'system-close_view', { app_id: 'terminal', view_id: terminalId });
     release(remainingTerminal);
-    release(terminal);
     const terminalsClosed = await eventually(context => !context.tools[loadMore], 'last Terminal closed');
     assert.equal(instruction(terminalsClosed, 'terminal'), terminalInstruction);
     assert.ok(!modelViews(terminalsClosed.messages).some(page => page.appId === 'terminal' && page.type === 'Terminal'));
@@ -344,17 +345,17 @@ try {
         .find(view => view.id === longRoute.view_id)?.content;
     assert.ok((await rawBody())?.includes(documentBody));
     await invoke(recovered, 'system-collapse_view', { ...longRoute, note: 'Read <document> next' });
+    release(recovered);
     const folded = await observe();
     assert.match(pages(folded)[0]!.markup, /Read &lt;document&gt; next/);
     assert.doesNotMatch(pages(folded)[0]!.markup, /Complete document tail/);
     assert.ok((await rawBody())?.includes(documentBody));
     await invoke(folded, 'system-expand_view', longRoute);
+    release(folded);
     const expandedPage = await observe();
     assert.ok(pages(expandedPage)[0]!.markup.includes(escapedDocument));
     assert.doesNotMatch(pages(expandedPage)[0]!.markup, /Read &lt;document&gt; next/);
     release(expandedPage);
-    release(folded);
-    release(recovered);
     pass('Files App reports a failed read, recovers, and preserves the entire original body through layout changes');
 
     const filesClosed = await call('system-close_app', { app_id: filesId });

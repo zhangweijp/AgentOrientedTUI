@@ -442,7 +442,7 @@ export async function claudeBackgroundFiles(folder) {
         const journal = await writes();
         assert.equal(journal.length, 0);
         return { requests: run.requests, beforeDiscovery, discovery: { searchId, definition },
-            firstB, replacement, rejected, original, disk, writes: journal, history: run.history };
+            firstB, replacement, rejected, lookup, disk, writes: journal, history: run.history };
     } finally {
         await run.close();
         await source.dispose();
