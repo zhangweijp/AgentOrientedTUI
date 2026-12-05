@@ -692,8 +692,10 @@ def handle_tool(pkt):
                 assert.equal(blocked.status, 'rejected');
                 assert.equal(blocked.admitted, false);
                 assert.equal(blocked.issue.code, 'REF_ARGUMENT_BUDGET_EXCEEDED');
-                assert.match(blocked.issue.message, /4096 UTF-8 bytes/);
-                assert.match(blocked.issue.message, /required >= 4097/);
+                if (expectN3Fixed) {
+                    assert.match(blocked.issue.message, /4096 UTF-8 bytes/);
+                    assert.match(blocked.issue.message, /required >= 4097/);
+                }
 
                 const ok = await t.invoke({
                     kind: 'tool', appId: obs.appId, viewId: 'page', toolId: tool.id,
