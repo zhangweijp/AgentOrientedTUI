@@ -277,6 +277,7 @@ AOTUI 为每个 Agent 构建**个人工作桌面**（类似员工使用分配给
 - **Runtime（含 Core 语义机制）**：仅启动可信登记的 App，严格绑定指定后端（命名后端不可用时直接 Fail-Closed 拒绝，绝不静默降级为内置 Worker/Command），维护 Turn / opening / Ref / `toolsEnabled` 交互资格与有界流控，并凭真实退出事件归还容量。Runtime 不承担组织 RBAC、文件/网络代理、凭据库或沙箱 DSL。
 - **OS / Execution Backend**：提供物理级身份、文件、网络、进程树与资源隔离。**逻辑 Desktop ID 不是 OS 安全边界**：内置 `nodeWorkerBackend` 为同进程 Worker 线程（默认获得 `process.env` 副本），内置 `localCommandBackend` 默认继承宿主 `process.env` 且仅承诺直接子进程与 stdio 通道退出（不冒充任意脱离进程组的子孙进程树已退出）。跨不互信 Agent 或运行不可信 App 时，应优先将整个个人桌面或目标 App 放入成熟 OS/容器/VM 并通过 `AppExecutionBackend` 接入。
 - **App / 业务服务**：负责领域权限、版本冲突、活业务状态持久化及自建业务子进程（如 `TerminalApp`）清理。`toolsEnabled: false` 是安装级业务工具/关页资格硬限制，不等同 OS 文件只读。
+- **默认 App Wire Profile 与窄部署边界**：默认 Wire Profile 下，单 App 原始入站 Frame 与展开后 Draft 均约束在 `10 MiB` 紧凑 UTF-8 / `200,000` 节点 / `128` 深度内，首帧 `viewTypes` 声明约束在 `2 MiB` / `20,000` 节点 / `32` 深度内，业务 `ToolResult` 约束在 `520 KiB`（与 PTC Console `544 KiB` 管道帧对称），空载 `SnapshotStore` 保持默认 `64 MiB`，独立非 wire 本地 Core 不受此传输上限束缚。若部署方显式调窄 `worker.commandMaxLineBytes`（默认 `16 MiB`，范围 `1 B ~ 64 MiB`），Command 通道有效单帧与派发上限同步收窄。
 
 ## 这套模型改变了什么
 

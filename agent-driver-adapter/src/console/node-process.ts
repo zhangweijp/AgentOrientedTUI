@@ -165,7 +165,7 @@ function openProgramProcess(options: NodeConsoleOptions) {
                         let data: string;
                         try { data = frame(payload); }
                         catch {
-                            skip({ code: 'CONSOLE_INPUT_CAPACITY', message: 'Console inputs exceed the transport limit. Use less code or a smaller imports list.' });
+                            skip({ code: 'CONSOLE_INPUT_CAPACITY', message: 'Console inputs exceed the 544 KiB UTF-8 Console transport frame limit. Use less code or a smaller imports list.' });
                             return;
                         }
                         sequence = run;
@@ -210,7 +210,7 @@ function openProgramProcess(options: NodeConsoleOptions) {
                                 let data: string;
                                 try { data = frame(response); }
                                 catch { data = frame({ type: 'result', run, id, error: { code: 'CONSOLE_TOOL_RESULT_CAPACITY',
-                                    message: 'The Tool result exceeds the Console limit. Inspect current App state or business records; do not retry blindly.' } }); }
+                                    message: 'The Tool result exceeds the 544 KiB UTF-8 Console frame limit. Inspect current App state or business records; do not retry blindly.' } }); }
                                 input.write(data);
                             }).catch(() => failed(protocolIssue));
                             return;

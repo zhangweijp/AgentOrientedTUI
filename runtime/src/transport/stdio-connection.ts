@@ -20,11 +20,9 @@ export type StdioNotifyMeta = Readonly<{ appId: string; instanceId: string; coal
 type Frame = Readonly<{ line: string; bytes: number; response: boolean; signal?: StdioNotifyMeta; delivered: () => void }>;
 const controls = new Set(['releaseTurn', 'closeApp', 'shutdown']);
 const queries = new Set(['desktop', 'listApps', 'getRunningApp', 'preview', 'presentTurn', 'inspectRef', 'readRefs']);
-const full = { code: 'REQUEST_CAPACITY', message: 'The connection has no capacity for another request.' };
-const responseFull = { code: 'RESPONSE_CAPACITY', message: 'The response exceeds the connection delivery budget.' };
 const invalid = { code: 'INVALID_REQUEST', message: 'Provide a string or exact safe integer request id.' };
 const duplicate = { code: 'REQUEST_ID_IN_USE', message: 'Provide a different id for each in-flight request.' };
-const tooLong = { code: 'REQUEST_CAPACITY', message: 'A request may use at most 1 MiB of JSON.' };
+const tooLong = { code: 'REQUEST_CAPACITY', message: `A request may use at most ${maxRequestBytes} bytes (1 MiB) of UTF-8 JSON. Shrink the request payload.` };
 const emptyBuffer = Buffer.alloc(0);
 
 function deferred() {
@@ -206,7 +204,8 @@ export function createStdioConnection(
         if (detached) return;
         if (enqueue({ id, ...payload }, true, delivered)) return;
         if (('error' in payload || method && queries.has(method)) &&
-            enqueue({ id, error: responseFull }, true, delivered)) return;
+            enqueue({ id, error: { code: 'RESPONSE_CAPACITY',
+                message: `The response exceeds the connection delivery budget (${limits.outputBytes} B output buffer / ${limits.outputFrames} frames). Drain output or request smaller data.` } }, true, delivered)) return;
         abort();
     }
 
@@ -262,7 +261,12 @@ export function createStdioConnection(
         oversized = false;
         length = 0;
         if (slot === 'refused' || !scan?.ok) {
-            const detail = fault ?? full;
+            const detail = fault ?? {
+                code: 'REQUEST_CAPACITY',
+                message: slots[eligible] >= limits[eligible]
+                    ? `The connection has no ${eligible} request slots available (${slots[eligible]}/${limits[eligible]}). Wait for in-flight requests to finish.`
+                    : `The connection ${eligible} request byte budget is exceeded (${work} approx B required, ${room} approx B available of ${eligible === 'control' ? limits.controlBytes : limits.requestBytes} B limit). Wait for in-flight requests to finish.`,
+            };
             deliverResponse(id, { error: { code: detail.code, message: detail.message } }, delivered);
         } else {
             const request = scan.parse();

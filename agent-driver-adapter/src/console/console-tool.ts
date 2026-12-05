@@ -114,7 +114,7 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
                 if (calls.has(id)) return reject(id, 'CONSOLE_ALREADY_EXECUTED',
                     'This Console call has already entered execution. Inspect current App state or business records; do not retry blindly.');
                 if (signal.aborted) return reject(id, 'CONSOLE_CANCELLED', 'Console execution was cancelled.');
-                if (calls.size >= 16) return reject(id, 'CONSOLE_CALL_CAPACITY', 'Prepare a new turn before running more programs.');
+                if (calls.size >= 16) return reject(id, 'CONSOLE_CALL_CAPACITY', 'Console program limit reached (16/16 calls per turn). Prepare a new turn before running more programs.');
             }
             try {
                 const blocked = admissionIssue();

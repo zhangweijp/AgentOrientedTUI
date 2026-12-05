@@ -131,7 +131,8 @@ export function prepareViewTypeParameters(
         const result = contract.validateResolvedInput(effective);
         if (result.ok) return Object.freeze({ status: 'prepared' as const, effectiveArgs: result.value, refSources: Object.freeze(refSources), sourceCharge });
         if (result.code === 'PARAMETER_INPUT_CAPACITY')
-            return rejected('REF_ARGUMENT_BUDGET_EXCEEDED', 'Combined business parameters exceed the call limit.', '$.args');
+            return rejected('REF_ARGUMENT_BUDGET_EXCEEDED',
+                `Combined business parameters exceed the ${EXECUTION_ALLOCATION_LIMITS.maxApproxBytes} approx B / ${EXECUTION_ALLOCATION_LIMITS.maxNodes} nodes / ${EXECUTION_ALLOCATION_LIMITS.maxDepth} depth execution limit. Pass smaller arguments or fewer Ref expansions.`, '$.args');
         const diagnostic = result.diagnostics[0];
         const path = diagnostic && fullParameterPath(diagnostic);
         const selectedRef = refSources.some(ref => {
@@ -142,8 +143,13 @@ export function prepareViewTypeParameters(
             diagnostic?.message ?? 'Effective parameters do not match the contract.',
             diagnostic?.path === undefined ? undefined : ('$.args' + diagnostic.path.slice(1)).slice(0, 512));
     } catch (error) {
-        if (error instanceof JsonCopyLimitError)
-            return rejected('REF_ARGUMENT_BUDGET_EXCEEDED', 'Combined business parameters exceed available execution resources.', '$.args');
+        if (error instanceof JsonCopyLimitError) {
+            const bound = error.limit === 'bytes' ? `${EXECUTION_ALLOCATION_LIMITS.maxApproxBytes} approx B`
+                : error.limit === 'nodes' ? `${EXECUTION_ALLOCATION_LIMITS.maxNodes} JSON nodes`
+                    : `${EXECUTION_ALLOCATION_LIMITS.maxDepth} JSON depth`;
+            return rejected('REF_ARGUMENT_BUDGET_EXCEEDED',
+                `Combined business parameters exceed the ${bound} execution limit (${error.message}). Pass smaller arguments or fewer Ref expansions.`, '$.args');
+        }
         if (!(error instanceof BindingIssue)) throw error;
         return rejected(error.code, error.message, error.path);
     }
