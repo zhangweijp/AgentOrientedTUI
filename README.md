@@ -268,6 +268,16 @@ The runtime and the app each own part of the interaction contract.
 - Core resolves Refs from the adopted Snapshot within its original grants, even if a source page has since closed. Dispatch requires authorization and checks that the receiving View is still the original opening. Core also validates resolved values against the declared Tool schema.
 - The app checks for conflicting external or concurrent changes and reports how to recover.
 - The Host budgets the complete model request, including Views, Tools, conversation history, and reserved output. Apps choose what to show on each page and can offer pagination.
+- Normal tool calls deliver their bounded direct result once to the caller; Runtime does not keep a generic historical result lookup cache after the wait ends or a response is lost.
+
+### Personal Desktop Trust & Isolation Boundary
+
+AOTUI models **one personal Desktop per Agent** (like an employee's workstation with approved Apps), with four orthogonal owners:
+
+- **Deployer / Trusted Host**: Provisions the Agent's workspace, approved App catalog, business identity, minimal credentials, network, execution backend, and deployment limits. The model cannot use `system-open_app` to rewrite `modulePath`, `command`, `backend`, or credentials.
+- **Runtime (and Core semantics)**: Launches only trusted registrations, binds each installation to its configured backend (failing closed when a named backend is unavailable—never silently falling back to built-in Worker/Command), enforces Turn / opening / Ref / `toolsEnabled` eligibility, and tracks real execution exit. Runtime is not an RBAC directory, file/network proxy, secret store, or sandbox DSL.
+- **OS / Execution Backend**: Enforces physical OS isolation (identity, filesystem, network, process tree, cgroups/VM). **A logical Desktop ID is not an OS security boundary.** Built-in `nodeWorkerBackend` runs in-process worker threads (receiving a copy of `process.env`); built-in `localCommandBackend` spawns child processes inheriting `process.env` and guarantees direct child process + stdio channel exit (not arbitrary detached descendant trees). For untrusted Apps or mutually untrusted Agents, isolate the whole personal Desktop or target App via a mature OS/container/VM `AppExecutionBackend`.
+- **App / Business Service**: Enforces domain authorization, optimistic concurrency, durable business state, and cleanup of its own business subprocesses (such as `TerminalApp`). `toolsEnabled: false` disables business tool/close eligibility; it is not OS filesystem read-only enforcement.
 
 ## What This Model Changes
 

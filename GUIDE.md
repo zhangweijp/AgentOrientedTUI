@@ -86,6 +86,11 @@ Use `pnpm -C <folder> …` for individual sibling packages. The root provides `p
 - `host/` handles the Electron shell, GUI, IPC, CLI, App distribution, and local services
 - `demo-apps/`: app behavior built on the shared stack
 
+### Personal Desktop Trust & Deployment Contract
+
+- **One personal Desktop per Agent**: Deployer / trusted Host owns the OS workspace, approved registrations, credentials, and backend choice; Runtime enforces registration binding (Fail-Closed on missing named `backend`, no silent downgrade), Turn / opening / Ref / `toolsEnabled` eligibility, and bounded execution lifecycle; App owns domain permissions, durable business state, and its own business subprocesses.
+- **Logical Desktop ≠ OS sandbox**: Built-in `nodeWorkerBackend` runs in-process worker threads (with a copy of `process.env`), and built-in `localCommandBackend` spawns child processes inheriting `process.env` with direct-child + stdio channel exit confirmation. Do not inject unrelated host secrets into a Desktop environment, and use a mature OS/container/VM `AppExecutionBackend` whenever untrusted code or multi-tenant isolation is required.
+
 ### Key Entry Points
 
 - Agent driver: `agent-driver-v2/src/core/agent-driver-v2.ts`, `agent-driver-v2/src/core/llm-client.ts`

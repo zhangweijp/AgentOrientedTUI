@@ -9,11 +9,15 @@ import { factsFile, facts, working, modules, apps, finish, start, fileView, view
 const bootstrap = path.join(working, 'permission-probe-worker.mjs');
 await fs.writeFile(bootstrap, `
 import { parentPort, workerData } from 'node:worker_threads';
+const fixture = { mode: workerData.mode, entry: workerData.entry };
+for (const key of Object.keys(workerData)) {
+    if (!['port', 'modulePath', 'name', 'appId', 'instanceId'].includes(key)) delete workerData[key];
+}
 const nativeKill = process.kill, counts = new Map();
 process.kill = function (target, signal) {
     if (target >= 0) return nativeKill.call(process, target, signal);
     const count = counts.get(target) ?? 0;
-    if (signal === 0 && (workerData.mode === 'persistent' || count < 3)) {
+    if (signal === 0 && (fixture.mode === 'persistent' || count < 3)) {
         counts.set(target, count + 1);
         parentPort.postMessage({ type: 'TEST_GROUP_PROBE', target, signal, injected: true, code: 'EPERM' });
         throw Object.assign(Error('fixture permission denial'), { code: 'EPERM' });
@@ -27,7 +31,7 @@ process.kill = function (target, signal) {
         throw error;
     }
 };
-await import(workerData.entry);
+await import(fixture.entry);
 `);
 facts.profile = 'w10-app-close-permission-v1';
 facts.probes = [];

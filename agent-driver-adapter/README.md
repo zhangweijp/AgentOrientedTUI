@@ -67,16 +67,13 @@ tool use the same grant. Layout trials share one observation. A Host calling
 the Source directly can obtain the policy with `createProviderToolSchemaPolicy(config)`.
 
 For a pending Runtime call, the Source reports `INVOCATION_PENDING` with the
-`accepted` outcome so the Agent can check the original operation before retrying.
-The trusted Host can supply `onReceiptPending(locator, result, subcallId?)` to
-retain the original Desktop, App, instance, Turn and invocation IDs in the owning
-session. The Driver supplies those execution result objects to
-`onToolResult(message, results)`. At save time, the topic Host associates each
-pending locator with the saved message ID and its tool call ID. A caller can
-then use `readAppReceipt(topicId, { messageId, toolCallId, subcallId? }, timeoutMs?)` on the
-topic session manager. The Host checks session ownership, App permission and
-the original instance before and after Runtime's `readReceipt`. An `unknown`
-receipt retains its original issue, such as `ACTION_OUTCOME_UNKNOWN`.
+`accepted` outcome, while Runtime keeps the original execution slot occupied until
+the real call settles or exits. A direct `unknown` or live `unavailable` outcome
+retains its original issue (such as `ACTION_OUTCOME_UNKNOWN`) and maps to `unknown`.
+Normal returned `ToolResult` messages remain in conversation history; after a wait
+ends or a response is lost, Runtime does not provide a generic historical result
+lookup by invocation ID—inspect the current App state or business records and do
+not retry blindly if you cannot confirm whether the operation took effect.
 
 ### Scoped Console
 
@@ -102,8 +99,9 @@ can use `createNodeScopedConsoleExecutor` for explicit Node or timeout settings.
 Give each live Source its own executor. The first authorized run starts the
 process. `reset: true` starts an empty scope before it runs the supplied code.
 After a timeout, cancellation or process exit that loses the scope, rebuild local
-values from the current request and check any original receipts before repeating
-writes. Recovering conversation history starts with an empty Console scope.
+values from the current request and inspect current App state or business records
+before deciding next steps; do not repeat writes unless you confirm they did not
+take effect. Recovering conversation history starts with an empty Console scope.
 
 Each run gets a new binding of `refs` and `tools` from the adopted request.
 Omitting `imports` or passing `[]` starts with an empty `refs` object.
@@ -128,10 +126,9 @@ at its existing send and dispatch boundaries. Observe on every turn. Release
 the captured context on exit, including on failure. A supplied execution
 `AbortSignal` ends the current program and prevents undispatched child
 actions. Each parent call ID can enter Console execution once per Turn, with
-capacity for 16 admitted programs. Use the original App child receipts to check
-the effects of a program. The result records each child's original invocation. When
-`onReceiptPending` receives a third argument, associate that child ID with the
-saved parent tool message and query the original Runtime receipt.
+capacity for 16 admitted programs. The result records each child's deterministic
+invocation ID and direct execution status; if any child outcome is pending or
+unknown, inspect the current App state or business records and do not retry blindly.
 
 To keep Console available for an Agent with no App access, keep the Source in
 the Driver and call `source.setAppsEnabled(false)`. Its `run_code` will have an

@@ -7,23 +7,17 @@ import { collapsedWindowText, escapeXmlText, DESKTOP_TOOL_NAMES as desktopToolNa
 import { isInstanceName, type Issue } from '@aotui/core';
 import type { ContextDrivenSource, DrivenSourceContext, MessageWithTimestamp, ToolResult } from '@aotui/agent-driver-v2';
 import type {
-    AppID, AppDiscoveryInfo, AppObservation, IDesktop, InvokeResult, ReceiptLocator, RunningApp, Turn, UpdateSignal, ViewSnapshot,
+    AppID, AppDiscoveryInfo, AppObservation, IDesktop, InvokeResult, RunningApp, Turn, UpdateSignal, ViewSnapshot,
 } from '@aotui/runtime';
 import { BUDGET_TOOL, budgetHint, budgetPage, fitModelWindows, type BudgetNotice, type RenderedWindows,
     type WindowBudgetContent, type WindowBudgetReport, type WindowCost } from './window-budget.js';
 import { createConsoleTool, consoleInputSchema, RUN_CODE, type ConsoleRoutedCall } from './console/console-tool.js';
 import { createNodeScopedConsoleExecutor, type ScopedConsoleExecutor } from './console/node-process.js';
 
-export interface PendingAppReceipt extends ReceiptLocator {
-    readonly desktopId: IDesktop['id'];
-}
-
 export interface SemanticAOTUIDrivenSourceOptions {
     includeInstruction?: boolean;
     instruction?: string;
     instructionPath?: string;
-    /** Delivers the original locator and the execution result it belongs to. */
-    onReceiptPending?: (locator: PendingAppReceipt, result: Readonly<ToolResult>, subcallId?: string) => void;
     /** Trusted Host override. The standard executor uses macOS Seatbelt. */
     consoleExecutor?: ScopedConsoleExecutor;
     maxApps?: number;
@@ -56,14 +50,14 @@ function dispatchFailure(name: string, callId: string, error: unknown): ToolResu
             message: error instanceof Error ? error.message : 'The App failed to start.' } };
     const lifecycle = name === desktopToolNames.open || name === desktopToolNames.close;
     return unavailable(name, callId, lifecycle ? 'APP_LIFECYCLE_UNKNOWN' : 'INVOCATION_RESULT_UNKNOWN',
-        'The operation outcome could not be confirmed. Check the original operation before retrying.', 'unknown');
+        'The operation outcome could not be confirmed.', 'unknown');
 }
 
 /** Keep Core receipts internal while returning Tool result data and actionable errors to the Driver. */
 function semanticToolResult(toolName: string, toolCallId: string, result: InvokeResult): ToolResult {
     if (result.status === 'pending') {
         return { toolName, toolCallId, outcomeStatus: 'accepted',
-            error: { code: 'INVOCATION_PENDING', message: 'The operation was accepted and may still be running. Check its original result before retrying.' } };
+            error: { code: 'INVOCATION_PENDING', message: 'The operation was accepted and may still be running.' } };
     }
     if (result.status !== 'completed') return unavailable(toolName, toolCallId, result.issue.code,
         result.issue.message + (result.issue.path ? ' At ' + result.issue.path + '.' : ''),
@@ -211,18 +205,9 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
 
     private routedResult(name: string, id: string, invoked: InvokeResult): ConsoleRoutedCall {
         const result = semanticToolResult(name, id, invoked);
-        if (invoked.status === 'pending') {
-            const { appId, instanceId, turnId, invocationId } = invoked;
-            return { result, admitted: true, pending: { desktopId: this.desktop.id, appId, instanceId, turnId, invocationId } };
-        }
+        if (invoked.status === 'pending') return { result, admitted: true, pending: true };
         if (invoked.status !== 'unavailable' && invoked.admitted) return { result, admitted: true, receipt: invoked };
         return invoked.admitted === undefined ? { result } : { result, admitted: invoked.admitted };
-    }
-
-    private reportPendingReceipt(locator: PendingAppReceipt, result: ToolResult, subcallId?: string): void {
-        if (this.disposed) return;
-        try { this.options.onReceiptPending?.(locator, result, subcallId); }
-        catch { /* Host bookkeeping cannot change the operation outcome. */ }
     }
 
     private runningApp(app: AppDiscoveryInfo) {
@@ -562,7 +547,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                                 catch (error) { return { result: dispatchFailure(child, id, error) }; }
                                 return invoked.kind === 'invocation' ? this.routedResult(child, id, invoked.result) :
                                     { result: unavailable(child, id, invoked.issue.code, invoked.issue.message), admitted: false };
-                            }, (locator, result) => this.reportPendingReceipt(locator, result, locator.invocationId));
+                            });
                         }
                         if (!Object.hasOwn(tools, name)) return;
                         if (name === BUDGET_TOOL && budgetTool) return this.readBudget(budgetTool, args, callId);
@@ -685,7 +670,6 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                         removal: answer.removal, data: called.result.result };
                     this.update();
                 }
-                if (called.pending) this.reportPendingReceipt(called.pending, called.result);
                 return called.result;
             }
             case 'inspectRef': {

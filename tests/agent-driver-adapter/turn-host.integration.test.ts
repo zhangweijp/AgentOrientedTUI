@@ -39,8 +39,7 @@ it('binds an edit to both its selected file and the independent source Ref, then
             .toMatchObject({ status: 'completed', admitted: true, result: { success: false, error: { code: 'FILE_CHANGED' } } });
         expect(await readFile(join(f.folder, 'a.txt'), 'utf8')).toBe('External');
         expect(await journal(f.folder, 'edits')).toEqual([{ name: 'b.txt', text: 'Alpha' }]);
-        expect(await f.desktop.readReceipt({ appId: running.appId, instanceId: running.instanceId, turnId: current.turn.id, invocationId: current.invocationId('edit-b') })).toEqual(changed);
-        expect(await running.readReceipt({ turnId: current.turn.id, invocationId: current.invocationId('edit-b') })).toEqual(changed);
+        expect(changed).toMatchObject({ ...completed, turnId: current.turn.id, invocationId: current.invocationId('edit-b') });
         expect(current.turn.release()).toEqual([]);
     } finally {
         expect(await f.close()).toMatchObject({ ok: true, resourcesReleased: true, unresolvedInvocations: [] });
@@ -147,7 +146,6 @@ it('surfaces the once-only write and clears projection health after an accepted 
         await rm(fault);
         await watchUntil(() => hinted);
         expect(f.desktop.listApps()[0]).toMatchObject({ status: 'running', issue: { code: 'SNAPSHOT_INVALID' } });
-        expect(await running.readReceipt({ turnId: current.turn.id, invocationId: current.invocationId('original-write') })).toEqual(written);
         expect(current.turn.release()).toEqual([]);
         const repaired = await f.turn(running);
         expect(f.desktop.listApps()[0]).not.toHaveProperty('issue');
@@ -160,24 +158,23 @@ it('surfaces the once-only write and clears projection health after an accepted 
     }
 }, 15_000);
 
-it('keeps receipts bound to the original Desktop and App after a real reopen', async () => {
+it('keeps execution identity bound to the original Desktop and App instance across a real reopen', async () => {
     const f = await fileDesktop();
     try {
         const first = await f.desktop.openApp('files');
         const allowed = await f.turn(first);
         const opened = await allowed.invoke(operations.open, 'allowed-first', { args: { name: 'a.txt' } });
-        expect(opened).toMatchObject(completed);
-        expect(await first.readReceipt({ turnId: allowed.turn.id, invocationId: allowed.invocationId('allowed-first') })).toEqual(opened);
-        const locator = { appId: first.appId, instanceId: first.instanceId, turnId: allowed.turn.id, invocationId: allowed.invocationId('allowed-first') };
+        expect(opened).toMatchObject({ ...completed, appId: first.appId, instanceId: first.instanceId,
+            turnId: allowed.turn.id, invocationId: allowed.invocationId('allowed-first') });
+        expect(await allowed.invoke(operations.open, 'allowed-first', { args: { name: 'a.txt' } }))
+            .toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
         const foreign = await f.createDesktop();
-        expect(await foreign.readReceipt(locator)).toMatchObject({ status: 'unavailable', issue: { code: 'RESULT_UNAVAILABLE' } });
+        expect(foreign.getRunningApp(first.appId, first.instanceId)).toMatchObject({ status: 'rejected' });
         expect(await first.beginClose().completion).toMatchObject({ resourcesReleased: true });
         const second = await f.desktop.openApp('files');
         expect(second.instanceId).not.toBe(first.instanceId);
         expect(f.desktop.getRunningApp(first.appId, first.instanceId)).toMatchObject({ status: 'rejected' });
         expect(allowed.turn.release()).toEqual([]);
-        expect(await second.readReceipt({ turnId: locator.turnId, invocationId: locator.invocationId })).toMatchObject({ status: 'unavailable' });
-        expect(await f.desktop.readReceipt(locator)).toMatchObject({ status: 'unavailable', issue: { code: 'RESULT_UNAVAILABLE' } });
         expect(await filesPreview(second)).toHaveLength(1);
     } finally {
         expect(await f.close()).toMatchObject({ ok: true, resourcesReleased: true });
@@ -248,11 +245,10 @@ it('sends the installed Files App pages and native tool schemas in an adopted re
         } });
         expect(JSON.stringify(edited.messages)).toContain('# a.txt');
         expect(JSON.stringify(edited.messages)).toContain('# b.txt');
-        expect(results.get('edit-b')).toMatchObject({ outcomeStatus: 'succeeded' });
+        const editResult = results.get('edit-b');
+        expect(editResult).toMatchObject({ outcomeStatus: 'succeeded', toolCallId: 'edit-b', toolName: operations.edit, result: { success: true } });
         expect(lookup.invocationId).not.toEqual('edit-b');
-        const receipt = await running.app.readReceipt(lookup);
-        expect(receipt).toMatchObject(completed);
-        expect(await f.desktop.readReceipt({ appId: owner.appId, instanceId: owner.instanceId, ...lookup })).toEqual(receipt);
+        expect(lookup.turnId).toEqual(expect.any(String));
         const files = { 'a.txt': await readFile(join(f.folder, 'a.txt'), 'utf8'), 'b.txt': await readFile(join(f.folder, 'b.txt'), 'utf8') };
         expect(files).toEqual({ 'a.txt': 'Alpha', 'b.txt': 'Bravo updated' });
 
@@ -274,7 +270,7 @@ it('sends the installed Files App pages and native tool schemas in an adopted re
         expect(results.get('read-visible-b')).toMatchObject({ outcomeStatus: 'succeeded', result: { value: 'Bravo updated' } });
         const writes = await journal(f.folder, 'edits');
         expect(writes).toEqual([{ name: 'b.txt', text: 'Bravo updated' }]);
-        product = { requests: provider.requests, files, receipts: { 'edit-b': receipt }, writes };
+        product = { requests: provider.requests, files, toolResults: { 'edit-b': editResult }, lookups: { 'edit-b': lookup }, writes };
     } finally {
         await driver.closeToolTurn();
         driver.dispose();

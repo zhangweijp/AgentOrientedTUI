@@ -407,11 +407,11 @@ describe('IM tool receipts continue through the real Host and Driver', () => {
       }
       expect(fixture.events.filter(event => event.kind === 'static-presentation-reset')).toHaveLength(scenario === 'compacted' ? 1 : 0);
       if (scenario === 'unknown') expect(receipt).toMatchObject({ content: [{ output: { type: 'error-json', value: {
-        code: 'E_EXECUTION_ERROR', retryable: false, message: expect.stringContaining('The Tool call may have had effects. Check the application View before retrying.'),
+        code: 'E_EXECUTION_ERROR', retryable: false, message: expect.stringContaining('The Tool call may have had effects. Inspect the current application state or business records; if you cannot confirm whether it took effect, do not retry blindly and ask the user if needed.'),
       } } }] });
       if (scenario === 'accepted') expect(receipt).toMatchObject({ content: [{ output: { type: 'error-json', value: {
         code: 'TOOL_RESULT_UNCONFIRMED', retryable: false, result: { job: 'controlled-job', state: 'pending' },
-        message: expect.stringContaining('The Tool call may have had effects. Check the application View before retrying.'),
+        message: expect.stringContaining('The Tool call may have had effects. Inspect the current application state or business records; if you cannot confirm whether it took effect, do not retry blindly and ask the user if needed.'),
       } } }] });
       if (scenario === 'failed') expect(receipt).toMatchObject({ content: [{ output: { type: 'error-json', value: { code: 'CONTROLLED_FAILURE', message: 'Controlled read failure' } } }] });
       if (scenario === 'success' || scenario === 'multi') {

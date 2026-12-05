@@ -70,4 +70,57 @@ describe('SessionManagerV3 tool receipt updates', () => {
         expect(notify).not.toHaveBeenCalled();
         expect(order).toEqual([]);
     });
+
+    it('isolates stale session callbacks after topic rebuild and persists closing tool results without scheduling new turns', () => {
+        const guiEvents: unknown[] = [];
+        manager.on('message', event => { guiEvents.push(event); });
+
+        const oldNotify = vi.fn();
+        const stubSource = (name: string, extra: Record<string, unknown> = {}) => ({
+            name,
+            getContext: vi.fn(),
+            onUpdate: vi.fn(() => () => {}),
+            ...extra,
+        });
+        const oldSources = {
+            systemPrompt: stubSource('system'),
+            aotui: stubSource('aotui', { resetStaticPresentation: vi.fn() }),
+            host: stubSource('host', { notifyNewMessage: oldNotify }),
+            skill: stubSource('skill'),
+            mcp: stubSource('mcp'),
+        };
+        const oldDriver = (manager as unknown as {
+            createAgentDriver(id: string, sources: unknown, config: unknown): { config: Record<string, (...args: unknown[]) => void> };
+        }).createAgentDriver(topicId, oldSources, { model: 'm', provider: { id: 'p' } });
+
+        (harness.sessions as Map<string, unknown>).set(topicId, {
+            topicId, sources: oldSources, closing: { started: Promise.resolve(), completion: Promise.resolve() },
+        });
+        oldDriver.config.onAssistantMessage?.({ role: 'assistant', content: 'stale-assistant' });
+        oldDriver.config.onTextDelta?.('stale-delta');
+        expect(messages.addMessage).not.toHaveBeenCalled();
+        expect(guiEvents).toEqual([]);
+
+        oldDriver.config.onToolResult?.(receipt, []);
+        expect(messages.addMessage).toHaveBeenCalledTimes(1);
+        expect(messages.addMessage).toHaveBeenCalledWith(topicId, receipt);
+        expect(oldNotify).not.toHaveBeenCalled();
+        expect(guiEvents).toEqual([]);
+
+        const newNotify = vi.fn();
+        const newSources = {
+            systemPrompt: { name: 'system' },
+            aotui: { name: 'aotui', resetStaticPresentation: vi.fn() },
+            host: { name: 'host', notifyNewMessage: newNotify },
+            skill: { name: 'skill' },
+            mcp: { name: 'mcp' },
+        };
+        (harness.sessions as Map<string, unknown>).set(topicId, { topicId, sources: newSources });
+        oldDriver.config.onAssistantMessage?.({ role: 'assistant', content: 'late-old-assistant' });
+        oldDriver.config.onToolResult?.(receipt, []);
+        oldDriver.config.onTextDelta?.('late-old-delta');
+        expect(messages.addMessage).toHaveBeenCalledTimes(1);
+        expect(newNotify).not.toHaveBeenCalled();
+        expect(guiEvents).toEqual([]);
+    });
 });

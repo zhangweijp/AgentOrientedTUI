@@ -210,7 +210,7 @@ function openProgramProcess(options: NodeConsoleOptions) {
                                 let data: string;
                                 try { data = frame(response); }
                                 catch { data = frame({ type: 'result', run, id, error: { code: 'CONSOLE_TOOL_RESULT_CAPACITY',
-                                    message: 'The Tool result exceeds the Console limit. Check the original receipt.' } }); }
+                                    message: 'The Tool result exceeds the Console limit. Inspect current App state or business records; do not retry blindly.' } }); }
                                 input.write(data);
                             }).catch(() => failed(protocolIssue));
                             return;

@@ -230,4 +230,79 @@ describe('HostManagerV2 Integration', () => {
         }));
         expect(onGuiUpdateSpy.mock.calls.map((call) => call[0].type)).toEqual(['assistant', 'tool', 'user']);
     });
+
+    it('resets IM AOTUI static presentation on fallback compaction via imAotuiSources and cleans up on disposeSources', async () => {
+        const mockDesktopManager = {
+            createDesktop: vi.fn(),
+            getDesktop: vi.fn(),
+            getAppsConfig: vi.fn().mockResolvedValue({}),
+        } as any;
+        const imSource = {
+            name: 'im-source',
+            maybeCompactByThreshold: vi.fn().mockResolvedValue({
+                compacted: true,
+                thresholdTokens: 3_200,
+                currentTokens: 4_000,
+                compactedMessageCount: 2,
+                cleanedToolResultCount: 1,
+                syntheticMessages: [{ role: 'assistant', content: 'Compacted summary' }],
+            }),
+            addMessage: vi.fn(),
+            notifyUpdate: vi.fn(),
+            getContext: vi.fn(),
+            onUpdate: vi.fn(() => () => {}),
+        };
+        imSessionManagerMock.ensureSession.mockResolvedValue({ source: imSource });
+        configGetMock.mockResolvedValue({
+            experimental: {
+                contextCompaction: {
+                    enabled: true,
+                    minMessages: 20,
+                    keepRecentMessages: 6,
+                    hardFallbackThresholdTokens: 3_200,
+                },
+            },
+            agents: {
+                list: [{ id: 'agent-main', modelId: 'openai:gpt-4o', prompt: 'IM test', enabledApps: [], enabledMCPs: [], enabledSkills: [] }],
+            },
+        });
+
+        await hostManager.initAgentDriver(mockDesktopManager);
+        vi.spyOn(hostManager.getLLMConfigService(), 'resolveLLMConfig').mockResolvedValue({
+            model: 'gpt-4o', provider: { id: 'openai' }, apiKey: 'test',
+        } as any);
+        vi.spyOn(hostManager.getLLMConfigService(), 'withModelInputBudget').mockImplementation(cfg => cfg);
+
+        const fakeDesktop = {
+            id: 'im-desk',
+            listApps: () => [],
+            output: { subscribe: vi.fn(), unsubscribe: vi.fn() },
+        } as any;
+        const created = await (hostManager as any).createIMAgentDriver({
+            sessionKey: 'agent:agent-main:feishu:direct:ou_compact',
+            agentId: 'agent-main',
+            desktop: fakeDesktop,
+            source: imSource,
+        });
+        const boundAotui = (hostManager as any).imAotuiSources.get(imSource);
+        expect(boundAotui).toBeDefined();
+        const resetSpy = vi.spyOn(boundAotui, 'resetStaticPresentation');
+
+        await hostManager.sendIMMessage({
+            sessionKey: 'agent:agent-main:feishu:direct:ou_compact',
+            agentId: 'agent-main',
+            channel: 'feishu',
+            chatType: 'direct',
+            peerId: 'ou_compact',
+            body: 'trigger fallback compaction',
+            messageId: 'om_compact_1',
+            senderId: 'ou_compact',
+            chatId: 'oc_compact',
+            timestamp: 2_000,
+        });
+        expect(resetSpy).toHaveBeenCalledTimes(1);
+
+        await created.disposeSources();
+        expect((hostManager as any).imAotuiSources.has(imSource)).toBe(false);
+    });
 });

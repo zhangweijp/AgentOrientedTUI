@@ -14,9 +14,9 @@
  * - **资源管理**: 空闲清理 + 并发限制，防止内存泄漏
  */
 
-import { AOTUIError, createDesktopId, type CloseHandle, type ReceiptAccess } from '@aotui/runtime';
+import { AOTUIError, createDesktopId, type CloseHandle } from '@aotui/runtime';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
-import { AgentDriverV2, ModelInputError, ProviderToolSchemaError, type LLMConfig, type ToolResult } from '@aotui/agent-driver-v2';
+import { AgentDriverV2, ModelInputError, ProviderToolSchemaError, type LLMConfig } from '@aotui/agent-driver-v2';
 import { classifyAgentRunError } from './agent-run-error.js';
 import type { ModelMessage } from 'ai';
 import { EventEmitter } from 'events';
@@ -34,7 +34,6 @@ import { projectService } from './project-service.js';
 import { isMcpItemKey, parseMcpServerItemKey, MCP_PERMISSION_RECONFIGURE } from '../shared/source-control-keys.js';
 import { Config } from '../config/config.js';
 import { applySourceControlsToSources, createSourceControlsFromAgent, normalizeSourceControlsSnapshot, type SourceControlsSnapshot } from './source-controls.js';
-import { PendingAppReceipts, type AppReceiptMessageQuery } from './pending-app-receipts.js';
 import { checkCloseTasks, checkDesktopClose, DesktopCloseError, rethrowAfterCleanup, rethrowAfterDesktopClose } from './desktop-close.js';
 import { isCompactionAnchor } from './compaction-receipt.js';
 
@@ -119,18 +118,6 @@ export class SessionManagerV3 extends EventEmitter {
         return session.llmConfig;
     }
 
-    async readAppReceipt(topicId: string, query: AppReceiptMessageQuery, timeoutMs?: number): Promise<ReceiptAccess> {
-        const session = this.sessions.get(topicId);
-        if (!session || session.closing) return { status: 'unavailable', issue: {
-            code: 'RECEIPT_LOCATOR_UNAVAILABLE', message: 'The owning topic session is unavailable.',
-        } };
-        return session.appReceipts.read(query, {
-            desktop: session.desktop,
-            isCurrent: () => this.sessions.get(topicId) === session && !session.closing,
-            isAppEnabled: installationId => session.sources.aotui.isAppEnabled(installationId),
-        }, timeoutMs);
-    }
-
     /**
      * 确保 Session 存在（幂等 + 并发去重）
      */
@@ -186,7 +173,6 @@ export class SessionManagerV3 extends EventEmitter {
 
         const desktop = await this.desktopManager.createDesktop(desktopId, appConfig);
         let sourceControls: TopicSourceControls | undefined;
-        let appReceipts: PendingAppReceipts | undefined;
         let aotuiSource: SemanticAOTUIDrivenSource | undefined;
         let agentDriver: AgentDriverV2 | undefined;
         let session: Session | undefined;
@@ -194,10 +180,8 @@ export class SessionManagerV3 extends EventEmitter {
             sourceControls = await this.getOrInitSourceControls(topicId, config);
             if (desktop.isClosing) throw new AOTUIError('DESKTOP_DISPOSED', { desktopId });
 
-            const receipts = appReceipts = new PendingAppReceipts();
             aotuiSource = new SemanticAOTUIDrivenSource(desktop, {
                 includeInstruction: true,
-                onReceiptPending: (locator, result, subcallId) => receipts.remember(locator, result, subcallId),
             });
             const sources: Session['sources'] = {
                 systemPrompt: new SystemPromptDrivenSource({ systemPrompt: effectiveSystemPrompt }),
@@ -210,13 +194,13 @@ export class SessionManagerV3 extends EventEmitter {
                 aotuiSource, mcpSource: sources.mcp, skillSource: sources.skill,
             });
             const sessionLLMConfig = this.llmConfigService.withModelInputBudget(effectiveLLMConfig);
-            agentDriver = this.createAgentDriver(topicId, sources, sessionLLMConfig, receipts);
+            agentDriver = this.createAgentDriver(topicId, sources, sessionLLMConfig);
             agentDriver.setSourceEnabled(sources.skill.name, controls.skill.enabled);
             agentDriver.setSourceEnabled(sources.mcp.name, controls.mcp.enabled);
             if (desktop.isClosing) throw new AOTUIError('DESKTOP_DISPOSED', { desktopId });
 
             const now = Date.now();
-            session = { topicId, desktop, agentDriver, llmConfig: sessionLLMConfig, sources, appReceipts: receipts,
+            session = { topicId, desktop, agentDriver, llmConfig: sessionLLMConfig, sources,
                 state: 'active', lastAccessTime: now };
             this.sessions.set(topicId, session);
             this.emit('message', { topicId, type: 'agent_state', state: 'idle' } satisfies GuiUpdateEvent);
@@ -234,15 +218,14 @@ export class SessionManagerV3 extends EventEmitter {
             if (sourceControls && this.sourceControlsByTopic.get(topicId) === sourceControls) {
                 this.sourceControlsByTopic.delete(topicId);
             }
-            appReceipts?.clear();
             return rethrowAfterDesktopClose(desktop, error, () => this.releaseSessionComponents(agentDriver, aotuiSource));
         }
     }
 
-    private createAgentDriver(topicId: string, sources: Session['sources'], config: LLMConfig, appReceipts: PendingAppReceipts): AgentDriverV2 {
+    private createAgentDriver(topicId: string, sources: Session['sources'], config: LLMConfig): AgentDriverV2 {
         const isCurrent = () => {
             const session = this.sessions.get(topicId);
-            return session?.appReceipts === appReceipts && !session.closing;
+            return session?.sources === sources && !session.closing;
         };
         const { model: modelId, provider: { id: providerId } } = config;
         return new AgentDriverV2({
@@ -251,10 +234,10 @@ export class SessionManagerV3 extends EventEmitter {
             onAssistantMessage: (message) => {
                 if (isCurrent()) this.handleMessage(topicId, 'assistant', message);
             },
-            onToolResult: (message, results) => {
+            onToolResult: (message) => {
                 const session = this.sessions.get(topicId);
-                if (session?.appReceipts === appReceipts)
-                    this.handleMessage(topicId, 'tool', message, results, !session.closing);
+                if (session?.sources === sources)
+                    this.handleMessage(topicId, 'tool', message, !session.closing);
             },
             onTextDelta: (delta) => {
                 if (!isCurrent()) return;
@@ -658,7 +641,6 @@ export class SessionManagerV3 extends EventEmitter {
         const completion = Promise.allSettled([local, desktop])
             .then(results => checkCloseTasks(results, 'TOPIC_SESSION_CLOSE_FAILED'))
             .finally(() => {
-                session.appReceipts.clear();
                 session.state = 'destroyed';
                 if (this.sessions.get(session.topicId) !== session) return;
                 this.sessions.delete(session.topicId);
@@ -787,17 +769,11 @@ export class SessionManagerV3 extends EventEmitter {
         topicId: string,
         type: 'assistant' | 'tool',
         message: ModelMessage,
-        toolResults?: readonly ToolResult[],
         publish = true,
     ): void {
         // 1. 保存到数据库
         const session = this.sessions.get(topicId);
-        let saved: ReturnType<MessageService['addMessage']> | undefined;
-        try {
-            saved = this.messageService.addMessage(topicId, message);
-        } finally {
-            if (toolResults) session?.appReceipts.associate(saved?.id, toolResults);
-        }
+        const saved = this.messageService.addMessage(topicId, message);
         if (!publish) return;
 
         // A persisted tool receipt is new conversation input, even when a read-only

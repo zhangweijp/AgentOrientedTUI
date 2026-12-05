@@ -12,5 +12,5 @@ The current Desktop and ordinary View pages (presented together in the current p
 - In a Native business Tool, put the bare Ref address at its intended position in \`args\` and list that position in \`refSlots\`. For example, \`{"args":{"invitation":{"person":"contacts.list.people[0]"}},"refSlots":["invitation.person"]}\`. Use \`refSlots: []\` when passing no Refs. All unmarked values pass through unchanged.
 - In \`run_code\`, use \`ref("contacts.list.people[0]")\` inside \`args\` to request the original value. To compute with the JSON, list bare addresses in \`imports\` and read the values from \`refs\`.
 - Use \`system-inspect_ref\` with a bare address. \`mode: "schema"\` returns the selected Ref's root schema and the requested path. \`mode: "value"\` reads the frozen value at that address. An explicit Ref may be passed to an authorized receiving page.
-- Read the tool result for what happened and the current pages for application state. If execution is uncertain, inspect the current state or follow recovery instructions before retrying.
+- Read the tool result for what happened and the current pages for application state. If execution is uncertain, inspect the current application state or business records; if you cannot confirm whether the operation took effect, do not retry blindly and ask the user if needed.
 `;
