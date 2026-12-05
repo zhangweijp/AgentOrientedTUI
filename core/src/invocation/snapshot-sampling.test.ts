@@ -159,6 +159,68 @@ describe('Snapshot sampling and Turn selections', () => {
 });
 
 describe('Sample and underlying data retention', () => {
+    it('keeps the Hosted execution independent of the sampled frame hold budget', () => {
+        const f = fixture({ maxHeldSnapshotBytes: 192 });
+        try {
+            const latest = f.core.store.readLatest(identity.appId);
+            if (latest.status !== 'ready') throw Error('Missing original frame');
+            const acquired = f.core.store.acquire(latest.snapshot.id);
+            if (acquired.status !== 'acquired') throw Error(acquired.issue.code);
+            const observed = f.operations.sample({ status: 'sampled', hold: acquired.hold, execution });
+            if (observed.status !== 'observed') throw Error(observed.issue.code);
+            const release = observed.owner.retainExecution();
+            expect(typeof release).toBe('function');
+            expect(f.core.store.inspect().activeHolds).toBe(1);
+            expect(observed.owner.release()).toEqual([]);
+            expect(observed.owner.retainExecution()).toBeUndefined();
+            expect(f.core.store.inspect().activeHolds).toBe(0);
+            if (typeof release === 'function') { release(); release(); }
+            expect(f.core.store.inspect().activeHolds).toBe(0);
+        } finally { f.dispose(); }
+    });
+
+    it('rejects a Hosted sample that no longer belongs to the Store, without acquiring another hold', () => {
+        const f = fixture();
+        try {
+            const latest = f.core.store.readLatest(identity.appId);
+            if (latest.status !== 'ready') throw Error('Missing original frame');
+            const acquired = f.core.store.acquire(latest.snapshot.id);
+            if (acquired.status !== 'acquired') throw Error(acquired.issue.code);
+            const observed = f.operations.sample({ status: 'sampled', hold: acquired.hold, execution });
+            if (observed.status !== 'observed') throw Error(observed.issue.code);
+            // An invalid custom sampler relinquishes a transferred hold behind the owner.
+            acquired.hold.release();
+            f.publish('replacement');
+            expect(f.core.store.getById(latest.snapshot.id).status).toBe('rejected');
+            expect(observed.owner.retainExecution()).toMatchObject({ issue: { code: 'SNAPSHOT_UNAVAILABLE' } });
+            expect(f.core.store.inspect().activeHolds).toBe(0);
+        } finally { f.dispose(); }
+    });
+
+    it('rechecks Hosted availability after a reentrant Store identity lookup', () => {
+        const f = fixture();
+        let duringLookup: (() => void) | undefined;
+        const operations = createSnapshotOperations({
+            ...f.core.store,
+            getById(id) {
+                const found = f.core.store.getById(id);
+                duringLookup?.();
+                return found;
+            },
+        }, identity.appId, identity.instanceId, () => true);
+        try {
+            const latest = f.core.store.readLatest(identity.appId);
+            if (latest.status !== 'ready') throw Error('Missing original frame');
+            const acquired = f.core.store.acquire(latest.snapshot.id);
+            if (acquired.status !== 'acquired') throw Error(acquired.issue.code);
+            const observed = operations.sample({ status: 'sampled', hold: acquired.hold, execution });
+            if (observed.status !== 'observed') throw Error(observed.issue.code);
+            duringLookup = () => { observed.owner.release(); };
+            expect(observed.owner.retainExecution()).toMatchObject({ issue: { code: 'SNAPSHOT_UNAVAILABLE' } });
+            expect(f.core.store.inspect().activeHolds).toBe(0);
+        } finally { operations.close(); f.dispose(); }
+    });
+
     it('rejects a resolver whose sample cannot be independently retained and drops its acquired data and execution', () => {
         const f = fixture();
         const release = vi.fn();
