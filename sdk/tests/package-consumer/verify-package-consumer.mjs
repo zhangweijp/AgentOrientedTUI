@@ -239,7 +239,7 @@ export async function configure(kernel: IKernel) {
     execution: { retain: () => ({ execution: { resolve: () => null }, retainExecution: () => () => undefined, release() {} }) },
   };
   const interaction = createAppInteraction(store, config);
-  // @ts-expect-error A bound Core receipt lookup needs an original Turn.
+  // @ts-expect-error Core has no historical receipt lookup.
   await interaction.readReceipt('caller-local-id');
   createHostedAppInteraction(store, config);
   // @ts-expect-error Older settings cannot silently bypass checks at either Core boundary.
@@ -252,13 +252,11 @@ export async function useTurn(desktop: IDesktop, app: RunningApp) {
   const turn: Turn<RunningApp> = desktop.beginTurn();
   try {
     const locator = { turnId: turn.id, invocationId: 'caller-local-id' };
+    // @ts-expect-error RunningApp has no historical receipt query.
     await app.readReceipt(locator);
+    // @ts-expect-error Desktop has no historical receipt query.
     await desktop.readReceipt({ appId: app.appId, instanceId: app.instanceId, ...locator });
     desktop.ownsTurn(turn);
-    // @ts-expect-error A previous three-field locator omits the original Turn.
-    await desktop.readReceipt({ appId: app.appId, instanceId: app.instanceId, invocationId: locator.invocationId });
-    // @ts-expect-error An ID string cannot identify a bound Runtime receipt.
-    await app.readReceipt(locator.invocationId);
     // @ts-expect-error Runtime extends ownership through the original object.
     desktop.getTurnScope(turn);
     // @ts-expect-error RunningApp provides previews, and only a Preparing Turn observes.

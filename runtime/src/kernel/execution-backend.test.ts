@@ -177,10 +177,6 @@ it.each([false, true])('keeps a dispatched operation and capacity occupied until
         if (tail) run.reply(sent, { status: 'tool', terminal: { status: 'completed', result: { success: true, data: { edits: 1 } } } });
         run.emit({ kind: 'channelEnded' });
         await vi.advanceTimersByTimeAsync(0);
-        const receipt = await app.readReceipt({ turnId: turn.id, invocationId: request.invocationId });
-        expect(receipt).toMatchObject({ admitted: true, status: tail ? 'completed' : 'unknown', invocationId: request.invocationId });
-        expect(await desktop.readReceipt({ appId: app.appId, instanceId: app.instanceId, turnId: turn.id, invocationId: request.invocationId })).toEqual(receipt);
-        expect(await desktop.readReceipt({ appId: app.appId, instanceId: 'wrong', turnId: turn.id, invocationId: request.invocationId })).toMatchObject({ status: 'unavailable' });
         expect(await app.preview()).toMatchObject({ status: 'rejected' });
         expect(run.messages.filter(message => message.kind === 'invoke')).toHaveLength(1);
         const secondInstallation = register(desktop, 'next');
@@ -188,11 +184,13 @@ it.each([false, true])('keeps a dispatched operation and capacity occupied until
             cause: { code: 'WORKER_CAPACITY_EXCEEDED' } });
         const handle = app.beginClose();
         expect(handle.inspect().resourcesReleased).toBe(false);
+        if (!tail) expect(handle.inspect().unresolvedInvocations).toMatchObject([
+            { invocationId: request.invocationId, turnId: turn.id, status: 'unknown' },
+        ]);
         expect(desktop.listApps()[0]).toMatchObject({ status: 'closing', instanceId: app.instanceId });
         run.exit();
         const closed = await handle.completion;
         expect(closed.resourcesReleased).toBe(true);
-        expect(await app.readReceipt({ turnId: turn.id, invocationId: request.invocationId })).toMatchObject({ status: 'unavailable' });
         expect((await desktop.openApp(secondInstallation)).instanceId).not.toBe(app.instanceId);
     } finally {
         for (const run of runs) run.exit();
@@ -424,7 +422,6 @@ it('preserves a late confirmed business result when the grace expires before the
         const result = { success: true, data: { saved: true } } as const;
         run.reply(wire, { status: 'tool', terminal: { status: 'completed', result } });
         expect(await settled).toMatchObject({ status: 'completed', admitted: true, result });
-        expect(await app.readReceipt({ turnId: turn.id, invocationId: request.invocationId })).toMatchObject({ status: 'completed', result });
         run.reply(closing, { status: 'done', cleanup: { status: 'completed' } });
         run.exit();
         await vi.advanceTimersByTimeAsync(0);

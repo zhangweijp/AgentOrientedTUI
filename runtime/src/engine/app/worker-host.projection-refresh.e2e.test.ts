@@ -207,7 +207,6 @@ it('reports an atomic projection failure after one real write, allowing repair a
         expect(turn.inspectRef('files.file.text', 'value')).toEqual({ status: 'ready', value: 'first' });
         expect(await invoke(turn, first, 'read')).toMatchObject({ status: 'completed', result: { data: { version: 1 } } });
         expect(await invoke(turn, first, 'write')).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
-        expect(await run.host.interaction.readReceipt({ turnId: turn.id, invocationId: 'write' })).toEqual(written);
         expect(await invoke(turn, first, 'repair')).toMatchObject({ status: 'completed', result: { success: true } });
         expect(await readFile(run.log, 'utf8')).toBe('1');
         const repaired = await run.sample();
@@ -241,7 +240,6 @@ it.each([
         expect(turn.inspectRef('files.file.text', 'value')).toEqual({ status: 'ready', value: 'first' });
         expect(await invoke(turn, first, 'read')).toMatchObject({ status: 'completed', result: { data: { version: 1 } } });
         expect(await invoke(turn, first, 'write', 'context-write', { kind })).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
-        expect(await run.host.interaction.readReceipt({ turnId: turn.id, invocationId: 'context-write' })).toEqual(receipt);
         expect(await readFile(run.log, 'utf8')).toBe('1');
         expect(await invoke(turn, first, 'repair')).toMatchObject({ status: 'completed', result: { success: true } });
         const repaired = await run.sample();
@@ -262,7 +260,6 @@ it('guards derived Tool relationships on a real Worker without replacing the ado
         expect(turn.inspectRef('files.file.text', 'value')).toEqual({ status: 'ready', value: 'first' });
         expect(await invoke(turn, first, 'read')).toMatchObject({ status: 'completed', result: { data: { version: 1 } } });
         expect(await write()).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
-        expect(await run.host.interaction.readReceipt({ turnId: turn.id, invocationId: 'tool-pressure-write' })).toEqual(receipt);
         expect(await readFile(run.log, 'utf8')).toBe('1');
         expect(await invoke(turn, first, 'repair')).toMatchObject({ status: 'completed', result: { success: true } });
         const repaired = await run.sample();

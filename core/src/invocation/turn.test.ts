@@ -216,7 +216,6 @@ describe('Original Turn ownership', () => {
             const result = await turn.invoke(app.invokeRef(snapshot, 'read', 'a.File.public'));
             expect(result).toMatchObject({ ...completed, result: { data: { text: 'a' } } });
             expect(turn.release()).toEqual([]);
-            expect(await app.instance.readReceipt({ turnId: turn.id, invocationId: 'read' })).toEqual(result);
             expect(app.holds()).toBe(0);
         } finally { turns.close(); await app.dispose(); }
     });

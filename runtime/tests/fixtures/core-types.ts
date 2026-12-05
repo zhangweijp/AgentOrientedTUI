@@ -76,6 +76,7 @@ export function declarationCategory(result: ToolParameterCompileResult) {
   const unreachable: never = code;
   return unreachable;
 }
+// @ts-expect-error Historical receipt lookup has been retired.
 export const readOriginal = (client: InstanceInteraction, turnId: string, invocationId: string) => client.readReceipt({ turnId, invocationId });
 export const invoke = (turn: Turn, request: Invocation) => turn.invoke(request);
 export function noInstanceBypass(client: InstanceInteraction, request: Invocation) {
@@ -96,11 +97,12 @@ export function inspectObservation(sample: AppObservation) {
   sample.id;
   return sample.instanceId;
 }
-export function readReceipt(receipt: Receipt) {
+export function readInvocationResult(receipt: Receipt) {
   if (receipt.status === 'completed') return receipt.result;
   return receipt.issue;
 }
 export function unavailableAccess(issue: Issue, locator: ReceiptLocator) {
+  // @ts-expect-error An unavailable direct result must identify the admitted operation.
   const hidden: InvokeResult = { status: 'unavailable', issue };
   const admitted: InvokeResult = { status: 'unavailable', issue, admitted: true, ...locator };
   // @ts-expect-error Confirmed admission requires its locator.

@@ -89,7 +89,6 @@ it('dispatches the original committed binding only through its adopted turn, the
         expect(await turn.invoke(request)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
         expect(calls).toBe(1);
         expect(turn.release()).toEqual([]);
-        expect(await interaction.readReceipt({ turnId: turn.id, invocationId: 'call' })).toEqual(result);
         expect(interaction).not.toHaveProperty('invoke');
         expect(interaction).not.toHaveProperty('adoptObservation');
         expect(snapshots.store).not.toHaveProperty('resolveRef');

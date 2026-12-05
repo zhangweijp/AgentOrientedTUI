@@ -270,7 +270,6 @@ it('binds the chosen candidate, shares per-page permissions across Native and PT
         expect(adoptPresentation(desktop, current, invalidAdoption)).toMatchObject({
             status: 'rejected', issue: { code: 'TURN_SELECTION_INVALID' },
         });
-        expect(await app.readReceipt({ turnId: receiptA.turnId, invocationId: receiptA.invocationId })).toEqual(receiptA);
         // The same Preparing Turn can still adopt a valid unified selection.
         const bound = adopted(desktop, current, bOnly);
         const edit = `${app.appId}-file-edit`;
@@ -288,7 +287,7 @@ it('binds the chosen candidate, shares per-page permissions across Native and PT
         const args = { view_id: viewB.id, args: { text: address }, refSlots: ['text'] };
         const locator = { appId: app.appId, instanceId: app.instanceId, turnId: current.id, invocationId: bound.deriveInvocationId('call_0') };
         const receipt = completed(await bound.invokeNative(edit, args, 'call_0'));
-        expect(await desktop.readReceipt(locator)).toEqual(receipt);
+        expect(receipt).toMatchObject(locator);
         expect(await bound.invokeNative(edit, args, 'call_0')).toMatchObject({ kind: 'invocation', result: { status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } } });
         expect(await bound.invokeNative(edit, { ...args, args: { text: 'different' } }, 'call_0')).toMatchObject({
             kind: 'invocation', result: { status: 'rejected', issue: { code: 'INVOCATION_ALREADY_ADMITTED' } },
@@ -304,7 +303,7 @@ it('binds the chosen candidate, shares per-page permissions across Native and PT
 
         // Refresh observation and verify PTC succeeds writing B.txt under the same B-only dual-entrance grant while A.txt remains denied on both entrances.
         expect(current.isCurrent).toBe(true);
-        expect(await desktop.readReceipt(locator)).toEqual(receipt);
+        expect(receipt).toMatchObject(locator);
         expect(current.release()).toEqual([]);
         const refreshed = await observation(desktop, app);
         const refB = refreshed.sample.views.find(view => view.name === 'B.txt')!;

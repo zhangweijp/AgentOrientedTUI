@@ -14,7 +14,7 @@ export { AOTUIError } from '@aotui/core';
 export type {
     AdoptTurnResult, AppID, AppLaunchConfig, AppObservation, AppObserveResult, AppSelection, DesktopID, ErrorCode, InspectRefMode, InspectRefResult,
     Invocation, InvokeResult, Issue, JsonObject, JsonValue, ObserveResult, PreviewResult, RefValue, ReadRefsResult,
-    Receipt, ReceiptAccess, ReceiptLocator, ReceiptLookup, RefConsumer, RefDescriptor, RefGrant, RefIdentity, RefPath, ToolDescriptor,
+    Receipt, ReceiptLocator, RefConsumer, RefDescriptor, RefGrant, RefIdentity, RefPath, ToolDescriptor,
     ToolError, ToolResult, Turn, TurnSelection, ViewGrant, ViewSnapshot, WaitOptions,
 } from '@aotui/core';
 export type { InvocationContext } from '@aotui/core/host';

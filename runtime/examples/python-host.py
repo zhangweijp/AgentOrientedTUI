@@ -22,7 +22,7 @@ class ProtocolError(RuntimeError):
 
 
 class RuntimeClient:
-    def __init__(self, executable, *, protocol="aotui-stdio", major_version=10, required=(), optional=(), default_timeout=None):
+    def __init__(self, executable, *, protocol="aotui-stdio", major_version=11, required=(), optional=(), default_timeout=None):
         required = tuple(required)
         self.process = subprocess.Popen([executable], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         text=True, encoding="utf-8")
@@ -393,7 +393,7 @@ def main():
             assert client.call("releaseTurn", turnId=prepared[0]) == {"cleanupIssues": []}
             shown = prepare_turn(client, app)
             assert receipt["turnId"] == prepared[0]
-            assert client.call("readReceipt", app=app["app"], turnId=prepared[0], invocationId=receipt_id) == receipt
+            assert receipt["invocationId"] == receipt_id
             disk = {name: (folder / name).read_text(encoding="utf-8") for name in ("a.txt", "b.txt")}
             assert disk == {"a.txt": "Alpha", "b.txt": "Bravo updated"}
             assert sum("Bravo updated" in message["content"] for message in shown[2]) == 1

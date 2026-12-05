@@ -58,7 +58,7 @@ def released(outcome):
 
 
 def verify_stream(example, executable, examples):
-    vectors = json.loads((examples / "stdio-v10-vectors.json").read_text(encoding="utf-8"))
+    vectors = json.loads((examples / "stdio-v11-vectors.json").read_text(encoding="utf-8"))
     required = {"id": 2, "method": "initialize", "params": vectors["initialize"]["params"]}
     wire = b'{"id":1,"method":"listApps"}\n' + json.dumps(required).encode() + b"\r\n"
     wire += b'\xff\n' + b'x' * (1024 * 1024 + 1) + b'\n{"id":3,"method":"desktop"}'
@@ -198,25 +198,19 @@ def verify_files(example, executable, consumer, fixtures):
                 "args": {"view_id": a["id"], "args": {"text": vectors["literal"], "wait": True}}}
         deferred = client.send("invokeNative", **held, timeoutMs=300)
         timed_value(lambda: (folder / "edit-entered").exists())
-        assert client.call("readReceipt", **locator)["status"] == "pending"
-        rejected(example, client, "INVALID_REQUEST", "readReceipt", app=app["app"],
-                 invocationId=locator["invocationId"])
+        rejected(example, client, "METHOD_NOT_FOUND", "readReceipt", **locator)
         assert_duplicate(example.native_result(client.call("invokeNative", **held)))
         busy = example.invoke(client, original, tool_name, "busy", view_id=b["id"], args={"text": "never"})
         assert busy["status"] == "rejected" and not busy["admitted"] and busy["issue"]["code"] == "INVOCATION_BUSY"
         pending = example.native_result(deferred.result(timeout=5))
         assert pending["status"] == "pending" and pending["admitted"]
         (folder / "edit-release").touch()
-        def finished():
-            receipt = client.call("readReceipt", **locator)
-            return receipt if receipt["status"] == "completed" else None
-        written = example.completed(timed_value(finished))
-        assert written["turnId"] == turn
-        assert written["result"]["data"]["saved"] == "A.txt"
-        assert a_file.read_text() == vectors["literal"] and b_file.read_text() == "Bravo"
+        assert pending["turnId"] == turn and pending["invocationId"] == locator["invocationId"]
+        timed_value(lambda: a_file.read_text() == vectors["literal"] and
+                    len((folder / "writes.jsonl").read_text().splitlines()) == 1)
+        assert b_file.read_text() == "Bravo"
         for text in (vectors["literal"], "changed retry"):
             assert_duplicate(example.invoke(client, original, tool_name, "held", view_id=a["id"], args={"text": text}))
-        assert client.call("readReceipt", **locator) == written
         assert len((folder / "writes.jsonl").read_text().splitlines()) == 1
 
         projector = module / "project.mjs"
@@ -305,9 +299,7 @@ def verify_files(example, executable, consumer, fixtures):
         assert closed["result"]["data"]["closed"] == "A.txt" and closed["removal"] == "unconfirmed"
         assert_duplicate(example.apply_window_tool(client, full, "system-close_view", app_id=app["appId"], view_id=a["id"],
                                                   invocation_id="close-a"))
-        assert client.call("readReceipt", app=app["app"], turnId=full[0], invocationId=closed["invocationId"]) == {
-            key: value for key, value in closed.items() if key != "removal"
-        }
+        assert closed["turnId"] == full[0]
         assert client.call("inspectRef", turnId=full[0], address=a_address, mode="value")["value"] == vectors["literal"]
         revoked = example.invoke(client, full, tool_name, "stale", view_id=a["id"], args={"text": "forbidden"})
         assert revoked["status"] == "rejected" and revoked["admitted"] and revoked["issue"]["code"] == "VIEW_INSTANCE_REVOKED"
@@ -320,7 +312,6 @@ def verify_files(example, executable, consumer, fixtures):
         assert failure["status"] == "rejected"
         assert failure["issue"]["code"] == written["result"]["data"]["projectionIssue"]
         assert_duplicate(example.invoke(client, full, tool_name, "projection-fails", view_id=b["id"], args={"text": "written once"}))
-        assert client.call("readReceipt", app=app["app"], turnId=full[0], invocationId=written["invocationId"]) == written
         (folder / "projection-fault").unlink()
         example.completed(example.invoke(client, full, f"{app['appId']}-File-refresh", "refresh", view_id=b["id"], args={}))
         assert client.call("releaseTurn", turnId=full[0]) == {"cleanupIssues": []}
@@ -452,11 +443,8 @@ def verify_chosen_routes(example, executable, consumer, fixtures):
             next_receipt = example.completed(invoke(second, left_name, call_id, view_id=left_a["id"], args={"text": "$$ref.kept"}))
             assert native["turnId"] == turn and next_receipt["turnId"] == next_turn and next_turn != turn
             assert next_receipt["invocationId"] != native["invocationId"]
-            assert client.call("readReceipt", app=alpha["app"], turnId=turn, invocationId=native["invocationId"]) == native
-            assert client.call("readReceipt", app=alpha["app"], turnId=next_turn,
-                               invocationId=next_receipt["invocationId"]) == next_receipt
-            assert client.call("readReceipt", app=alpha["app"], turnId=next_turn,
-                               invocationId=native["invocationId"])["status"] == "unavailable"
+            assert next_receipt["invocationId"] == example.invocation_id(client.desktop_id, next_turn, call_id)
+            assert native["invocationId"] == example.invocation_id(client.desktop_id, turn, call_id)
             assert (folders["alpha"] / "A.txt").read_text() == "$$ref.kept" and (folders["beta"] / "B.txt").read_text() == "$ref.literal"
             assert [len((folder / "writes.jsonl").read_text().splitlines()) for folder in folders.values()] == [2, 2]
         # Pure low-level Python Host chain (no presentTurn / invokeNative) + LT-06 inspectRef active vs expired parity.
@@ -484,7 +472,7 @@ def verify_chosen_routes(example, executable, consumer, fixtures):
                 viewId=low_left_a["id"], invocationId="low-cross-app",
                 args={"text": ref_for(low_right, low_right_a)}, refSlots=["text"],
             ))
-            assert client.call("readReceipt", app=alpha["app"], turnId=low_level, invocationId="low-cross-app") == low_receipt
+            assert low_receipt["turnId"] == low_level and low_receipt["invocationId"] == "low-cross-app"
             assert (folders["alpha"] / "A.txt").read_text() == "beta:A"
         assert client.call("inspectRef", turnId=low_level, address="not-valid", mode="value")["issue"]["code"] == "TURN_NOT_ACTIVE"
         assert released(client.call("shutdown"))["ok"]
@@ -600,8 +588,7 @@ def verify_command(example, executable, examples):
         assert client.call("inspectRef", turnId=plan[0], address=address, mode="value")["value"] == "Alpha"
         receipt = example.completed(example.invoke(client, plan, f"{app['appId']}-file-edit", "copy", view_id=b["id"], args={"text": address}, refSlots=["text"]))
         assert (folder / "A.txt").read_text() == (folder / "B.txt").read_text() == "Alpha"
-        assert client.call("readReceipt", appId=app["appId"], instanceId=app["instanceId"], turnId=plan[0],
-                           invocationId=example.invocation_id(client.desktop_id, plan[0], "copy")) == receipt
+        assert receipt["turnId"] == plan[0] and receipt["invocationId"] == example.invocation_id(client.desktop_id, plan[0], "copy")
         close = released(client.call("closeApp", appId=app["appId"], instanceId=app["instanceId"]))
         assert client.call("inspectRef", turnId=plan[0], address=address, mode="value")["value"] == "Alpha"
         return {"receipt": receipt, "closeReport": close, "schemaFailures": schema_failures,
@@ -851,9 +838,19 @@ def compare(python, product):
                         (tool["function"] for tool in request["tools"]) if entry["name"].startswith("turn_files-")]
     assert product_business == business
     assert python["files"] == product["files"] == {"a.txt": "Alpha", "b.txt": "Bravo updated"}
-    assert product["receipts"]["edit-b"]["result"] == python["receipt"]["result"]
-    assert product["receipts"]["edit-b"]["status"] == python["receipt"]["status"] == "completed"
-    assert product["receipts"]["edit-b"]["admitted"] is python["receipt"]["admitted"] is True
+    # Compare the actual direct Core result with the ToolResult delivered to the
+    # Driver. Their invocation identities and result envelopes are different;
+    # neither side requires a historical receipt lookup.
+    direct = python["receipt"]
+    assert direct["status"] == "completed" and direct["admitted"] is True, direct
+    business_result = direct["result"]
+    assert business_result["success"] is True, business_result
+    delivered = product["toolResults"]["edit-b"]
+    assert delivered["toolCallId"] == "edit-b" and delivered["toolName"] == "turn_files-File-edit", delivered
+    assert delivered["outcomeStatus"] == "succeeded" and "error" not in delivered, delivered
+    data = business_result.get("data")
+    assert delivered["result"] == ({"success": True} if data is None else data), delivered
+    assert product["writes"] == [{"name": "b.txt", "text": "Bravo updated"}]
     assert product["shutdown"]["ok"] and product["shutdown"]["resourcesReleased"]
     assert python["closeReport"]["ok"] and python["closeReport"]["resourcesReleased"]
     return {"views": [id for id, _ in snapshot], "businessTools": [name for name, _, _ in business], "files": python["files"]}

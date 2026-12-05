@@ -81,8 +81,8 @@ try {
    const turnId = turn.id;
    assert.deepEqual(turn.release(), []);
    const updated = await observe();
-   const original = await app.readReceipt({ turnId, invocationId: 'work-' + index });
-   assert.deepEqual(original, result);
+   assert.equal(result.turnId, turnId);
+   assert.equal(result.invocationId, 'work-' + index);
    const workspace = updated.views.find(view => view.id === 'workspace_1').body;
    assert.deepEqual(JSON.parse(workspace.trim().split('\n').at(-1)).selected, expected);
   }

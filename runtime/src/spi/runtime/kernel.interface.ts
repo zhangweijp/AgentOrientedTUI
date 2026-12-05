@@ -1,6 +1,6 @@
 import type {
     AppID, AppLaunchConfig, DesktopID, Issue, PreviewResult,
-    ReceiptAccess, ReceiptLocator, ReceiptLookup, Turn, WaitOptions,
+    Turn,
 } from '@aotui/core';
 import type { UpdateSignal } from '../core/signals.js';
 import type { CloseHandle } from './close.interface.js';
@@ -36,7 +36,6 @@ interface AppIdentity {
 
 export interface RunningApp extends AppIdentity {
     preview(): Promise<PreviewResult>;
-    readReceipt(lookup: ReceiptLookup, options?: WaitOptions): Promise<ReceiptAccess>;
     beginClose(): CloseHandle;
 }
 
@@ -68,7 +67,6 @@ export interface IDesktop {
     beginTurn(): Turn<RunningApp>;
     /** Check the original object identity of a Turn created by this Desktop. */
     ownsTurn(turn: Turn<never>): boolean;
-    readReceipt(locator: ReceiptLocator, options?: WaitOptions): Promise<ReceiptAccess>;
     beginCloseApp(appId: AppID, instanceId: string): CloseHandle;
     beginClose(): CloseHandle;
     readonly output: Readonly<{

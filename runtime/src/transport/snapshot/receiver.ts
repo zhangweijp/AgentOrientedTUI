@@ -123,7 +123,7 @@ export class SemanticSnapshotReceiver {
     private types?: ReadonlyMap<string, ExecutionViewType>;
     private attached = false;
 
-    constructor(private readonly appId: AppID, private readonly instanceId: string, private readonly now?: () => number) {
+    constructor(private readonly appId: AppID, private readonly instanceId: string) {
         this.core = createSnapshotCore({ appId, instanceId });
     }
 
@@ -131,7 +131,7 @@ export class SemanticSnapshotReceiver {
         checkDispatch: NonNullable<HostOptions['checkDispatch']>) {
         if (this.attached) throw new Error('The App already owns an interaction source.');
         const hosted = createHostedAppInteraction(this.core.store, {
-            appId: this.appId, instanceId: this.instanceId, ...(this.now === undefined ? {} : { now: this.now }),
+            appId: this.appId, instanceId: this.instanceId,
             sampleProjection, checkDispatch, canExposeTools: () => toolsEnabled,
         });
         this.attached = true;

@@ -145,8 +145,8 @@ try {
     check(duplicate.status === 'rejected' && !duplicate.admitted && duplicate.issue.code === 'INVOCATION_ALREADY_ADMITTED' &&
         changes.length === 2, 'Submitting the same admitted call must never execute twice');
     check(current.turn.release().length === 0, 'Releasing the turn failed');
-    check((await editor.interaction.readReceipt({ turnId: current.turn.id, invocationId: request.invocationId })).status === 'completed',
-        'The receipt must remain readable after turn release');
+    check((await current.turn.invoke(request)).status === 'rejected' && changes.length === 2,
+        'Retired Turns cannot dispatch again');
 } finally {
     const issues = desktop.close();
     await Promise.all([source.close(), editor.close()]);

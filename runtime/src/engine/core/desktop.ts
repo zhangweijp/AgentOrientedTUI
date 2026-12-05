@@ -1,5 +1,5 @@
 import {
-    AOTUIError, type AppID, type DesktopID, type ReceiptAccess, type ReceiptLocator, type ReceiptLookup, type Turn, type WaitOptions,
+    AOTUIError, type AppID, type DesktopID, type Turn,
 } from '@aotui/core';
 import { createTurnCoordinator } from '@aotui/core/host';
 import type { UpdateSignal } from '../../spi/core/signals.js';
@@ -21,11 +21,6 @@ interface DesktopOptions {
     readonly onResourcesReleased?: (desktop: Desktop) => void;
     readonly runtimeConfig?: RuntimeConfig;
 }
-
-const receiptUnavailable: ReceiptAccess = Object.freeze({
-    status: 'unavailable',
-    issue: Object.freeze({ code: 'RESULT_UNAVAILABLE', message: 'The original receipt is unavailable.' }),
-});
 
 export class Desktop implements IDesktop {
     private closeHandle?: CloseHandle;
@@ -112,9 +107,6 @@ export class Desktop implements IDesktop {
             app = Object.freeze({
                 appId, instanceId,
                 preview: () => current() ? owner.preview() : Promise.resolve(appInteractionUnavailable()),
-                readReceipt: (lookup: ReceiptLookup, options?: WaitOptions) =>
-                    this.appManager.getOwner(appId) === owner && !owner.resourcesReleased
-                        ? owner.interaction.readReceipt(lookup, options) : Promise.resolve(receiptUnavailable),
                 beginClose: () => owner.beginClose(),
             });
             this.runningApps.set(owner, app);
@@ -138,18 +130,6 @@ export class Desktop implements IDesktop {
 
     ownsTurn(turn: Turn<never>): boolean {
         return this.#ownedTurns.has(turn);
-    }
-
-    async readReceipt(locator: ReceiptLocator, options?: WaitOptions): Promise<ReceiptAccess> {
-        try {
-            const target = captureOptions(locator, { appId: 'string', instanceId: 'string', turnId: 'string', invocationId: 'string' }, 'locator');
-            if (target) {
-                const owner = this.appManager.getOwner(target.appId);
-                if (owner && owner.appInstanceId === target.instanceId && !owner.resourcesReleased)
-                    return owner.interaction.readReceipt({ turnId: target.turnId, invocationId: target.invocationId }, options);
-            }
-        } catch { /* Invalid or inaccessible locators reveal the same receipt access fact. */ }
-        return receiptUnavailable;
     }
 
     emitSignal(update: Pick<UpdateSignal, 'appId' | 'instanceId' | 'reason'>): void {
