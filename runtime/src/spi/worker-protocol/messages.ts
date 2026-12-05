@@ -12,4 +12,5 @@ export interface WorkerBoot {
 /** Worker control travels on parentPort. The transferred App port carries only App wire data. */
 export type WorkerReport =
     | Readonly<{ kind: 'startupFailed'; issue: AppExecutionIssue }>
-    | Readonly<{ kind: 'deliveryFailed'; id: string; issue: AppExecutionIssue }>;
+    | Readonly<{ kind: 'requestDeliveryFailed'; id: string; issue: AppExecutionIssue }>
+    | Readonly<{ kind: 'replyDeliveryFailed'; id: string; issue: AppExecutionIssue }>;

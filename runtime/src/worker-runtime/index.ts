@@ -38,7 +38,7 @@ function send(packet: JsonObject) {
     } catch {
         const failed = failedExecutionReply(packet, 'type');
         if (failed?.appId === appId && failed.instanceId === instanceId)
-            report({ kind: 'deliveryFailed', id: failed.id, issue: deliveryIssue });
+            report({ kind: 'replyDeliveryFailed', id: failed.id, issue: deliveryIssue });
         else if (invocationObject(packet) && Object.getOwnPropertyDescriptor(packet, 'type')?.value === 'hello')
             report({ kind: 'startupFailed', issue: deliveryIssue });
     }
@@ -68,7 +68,7 @@ async function load() {
         catch {
             const issue = { code: 'APP_REQUEST_DELIVERY_FAILED', message: 'The App receiving function failed.' };
             if (text(packet.id) && packet.id.length <= 256)
-                report({ kind: 'deliveryFailed', id: packet.id, issue });
+                report({ kind: 'requestDeliveryFailed', id: packet.id, issue });
             else if (packet.type === 'hello') report({ kind: 'startupFailed', issue });
         }
     });

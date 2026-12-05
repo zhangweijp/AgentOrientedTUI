@@ -16,7 +16,8 @@ export type StdioLimits = Readonly<Record<keyof typeof stdioLimits, number>>;
 type Id = string | number;
 type Slot = 'ordinary' | 'control' | 'refused';
 type Payload = { result: unknown } | { error: Issue };
-type Frame = Readonly<{ line: string; bytes: number; delivered: () => void }>;
+export type StdioNotifyMeta = Readonly<{ appId: string; instanceId: string; coalescable: boolean }>;
+type Frame = Readonly<{ line: string; bytes: number; response: boolean; signal?: StdioNotifyMeta; delivered: () => void }>;
 const controls = new Set(['releaseTurn', 'closeApp', 'shutdown']);
 const queries = new Set(['desktop', 'listApps', 'getRunningApp', 'preview', 'presentTurn', 'inspectRef', 'readRefs', 'readReceipt']);
 const full = { code: 'REQUEST_CAPACITY', message: 'The connection has no capacity for another request.' };
@@ -40,7 +41,6 @@ export function createStdioConnection(
     const cancellation = new AbortController();
     const inputClosed = deferred();
     const closed = deferred();
-    const abandoned = deferred();
     const requests = new Set<Id>();
     const slots = { ordinary: 0, refused: 0, control: 0 };
     let occupied = 0, requestBytes = 0, controlBytes = 0;
@@ -51,9 +51,12 @@ export function createStdioConnection(
     let tail: Buffer | undefined;
     let retryScheduled = false;
 
+    const reservedResponses = limits.ordinary + limits.refused + limits.control;
+    const maxNonResponses = Math.max(0, limits.outputFrames - reservedResponses);
     const queue: Frame[] = [];
     let writing: Frame | undefined;
     let queuedBytes = 0;
+    let nonResponseFrames = 0;
     let waitingDrain = false, drainCount = 0, writeScheduled = false;
     let progressTimer: ReturnType<typeof setTimeout> | undefined;
     let finalTimer: ReturnType<typeof setTimeout> | undefined;
@@ -100,12 +103,12 @@ export function createStdioConnection(
     function abort() {
         if (detached) return;
         cancellation.abort();
-        abandoned.resolve();
         seal();
         detach();
         writing = undefined;
         queue.length = 0;
         queuedBytes = 0;
+        nonResponseFrames = 0;
         requests.clear();
         closed.resolve();
     }
@@ -135,6 +138,7 @@ export function createStdioConnection(
                     if (cause) { abort(); return; }
                     writing = undefined;
                     queuedBytes -= frame.bytes;
+                    if (!frame.response) nonResponseFrames--;
                     frame.delivered();
                     updateProgress(true);
                     finishIfDrained();
@@ -154,9 +158,35 @@ export function createStdioConnection(
         scheduleWrite();
     }
 
-    function enqueue(value: unknown, delivered = () => {}): boolean {
-        if (detached || cancellation.signal.aborted || queue.length + Number(writing !== undefined) >= limits.outputFrames)
-            return false;
+    function findCoalescable(signal: StdioNotifyMeta): number {
+        for (let index = queue.length - 1; index >= 0; index--) {
+            const candidate = queue[index]!.signal;
+            if (!candidate || candidate.appId !== signal.appId || candidate.instanceId !== signal.instanceId) continue;
+            return candidate.coalescable ? index : -1;
+        }
+        return -1;
+    }
+
+    function enqueue(value: unknown, response: boolean, delivered = () => {}, signal?: StdioNotifyMeta): boolean {
+        if (detached || cancellation.signal.aborted) return false;
+        const replaceIndex = !response && signal?.coalescable ? findCoalescable(signal) : -1;
+        if (replaceIndex >= 0) {
+            const previous = queue[replaceIndex]!;
+            const available = limits.outputBytes - (queuedBytes - previous.bytes);
+            if (available <= 1) return false;
+            try {
+                checkWireJson(value, { ...WORKER_MESSAGE_LIMITS, maxCanonicalBytes: available - 1 });
+                const line = JSON.stringify(value) + '\n';
+                const bytes = Buffer.byteLength(line);
+                if (bytes > available) return false;
+                queuedBytes += bytes - previous.bytes;
+                queue[replaceIndex] = { line, bytes, response: false, signal, delivered };
+                scheduleWrite();
+                return true;
+            } catch { return false; }
+        }
+        if (queue.length + Number(writing !== undefined) >= limits.outputFrames) return false;
+        if (!response && nonResponseFrames >= maxNonResponses) return false;
         const available = limits.outputBytes - queuedBytes;
         if (available <= 1) return false;
         try {
@@ -165,7 +195,8 @@ export function createStdioConnection(
             const bytes = Buffer.byteLength(line);
             if (bytes > available) return false;
             queuedBytes += bytes;
-            queue.push({ line, bytes, delivered });
+            if (!response) nonResponseFrames++;
+            queue.push({ line, bytes, response, ...(signal === undefined ? {} : { signal }), delivered });
             scheduleWrite();
             return true;
         } catch { return false; }
@@ -173,9 +204,9 @@ export function createStdioConnection(
 
     function deliverResponse(id: Id | null, payload: Payload, delivered: () => void, method?: string) {
         if (detached) return;
-        if (enqueue({ id, ...payload }, delivered)) return;
+        if (enqueue({ id, ...payload }, true, delivered)) return;
         if (('error' in payload || method && queries.has(method)) &&
-            enqueue({ id, error: responseFull }, delivered)) return;
+            enqueue({ id, error: responseFull }, true, delivered)) return;
         abort();
     }
 
@@ -280,7 +311,7 @@ export function createStdioConnection(
     function read(value: Uint8Array) {
         if (sealed) return;
         if (!types.isUint8Array(value)) {
-            if (!enqueue({ id: null, error: { code: 'INVALID_DATA', message: 'Use a readable stream of raw UTF-8 bytes.' } })) abort();
+            if (!enqueue({ id: null, error: { code: 'INVALID_DATA', message: 'Use a readable stream of raw UTF-8 bytes.' } }, false)) abort();
             else seal();
             return;
         }
@@ -322,7 +353,6 @@ export function createStdioConnection(
         signal: cancellation.signal as CancellationSignal,
         inputClosed: inputClosed.promise,
         closed: closed.promise,
-        abandoned: abandoned.promise,
         start() {
             if (signal?.aborted || input.destroyed && !input.readableEnded || output.destroyed || output.writableEnded) abort();
             else if (input.readableEnded) eof();
@@ -332,8 +362,8 @@ export function createStdioConnection(
         },
         seal,
         abort,
-        notify(frame: unknown) {
-            if (!sealed && !enqueue(frame)) abort();
+        notify(frame: unknown, signal?: StdioNotifyMeta) {
+            if (!sealed && !enqueue(frame, false, () => {}, signal)) abort();
         },
     };
 }

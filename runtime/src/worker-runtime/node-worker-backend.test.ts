@@ -454,3 +454,159 @@ it.each([false, true])('settles a stop during startup with author entry %s', asy
         else await expect(readFile(join(run.directory, 'entered'))).rejects.toHaveProperty('code', 'ENOENT');
     } finally { await run.handle.terminate(); }
 });
+
+it('frees observe slots immediately on Worker reply delivery failure and discards late replies for the failed ID', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'aotui-n1-worker-'));
+    const appPath = join(folder, 'oversized-observe.mjs');
+    await writeFile(appPath, `
+        export default {
+            app_name: 'raw_observe',
+            connect(send) {
+                let appId, instanceId;
+                let observes = 0;
+                const viewTypes = [{ name: 'Page', id: 'page', multiplicity: 'single', contextual: false, hasClose: false, tools: [] }];
+                const frame = (epoch, body) => ({
+                    sourceEpoch: epoch, refs: [],
+                    views: [{ id: 'page', type: 'Page', viewInstanceId: 'm:1', name: 'Page', body, tools: [], canClose: false }],
+                });
+                return packet => {
+                    if (packet.type === 'hello') return send({ type: 'hello', protocol: 'aotui-app', major: 8, capabilities: [], requires: [] });
+                    if (packet.type === 'initialize') {
+                        appId = packet.appId; instanceId = packet.instanceId;
+                        return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'ready' });
+                    }
+                    if (packet.type === 'open') {
+                        return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done', frame: frame(1, 'initial'), viewTypes });
+                    }
+                    if (packet.type === 'observe') {
+                        observes++;
+                        if (observes <= 4) {
+                            return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done',
+                                frame: frame(observes + 1, 'x'.repeat(${WORKER_MESSAGE_LIMITS.maxApproxBytes + 1})) });
+                        }
+                        if (observes === 5) {
+                            return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done', frame: frame(6, 'recovered-5') });
+                        }
+                        if (observes === 6) {
+                            send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done',
+                                frame: frame(7, 'x'.repeat(${WORKER_MESSAGE_LIMITS.maxApproxBytes + 1})) });
+                            // Deliberately send a late valid frame reusing the already-failed observe ID.
+                            setTimeout(() => {
+                                send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done',
+                                    frame: frame(99, 'stale-late-reply') });
+                            }, 15);
+                            return;
+                        }
+                        return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done', frame: frame(8, 'recovered-7') });
+                    }
+                    if (packet.type === 'stop') return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done' });
+                    if (packet.type === 'close') return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done', cleanup: { status: 'completed' } });
+                };
+            },
+        };
+    `, 'utf8');
+    const runtime = createRuntime({ worker: { timeoutMs: 1_000 }, executionBackends: { node: backend } });
+    try {
+        const desktop = await runtime.createDesktop();
+        desktop.registerApp({ installationId: 'raw', name: 'raw_observe', modulePath: appPath, backend: 'node' });
+        const app = await desktop.openApp('raw');
+
+        for (let i = 0; i < 4; i++) {
+            const turn = desktop.beginTurn();
+            try {
+                const observed = await turn.observe([app]);
+                expect(observed).toMatchObject({
+                    status: 'observed',
+                    apps: [{ status: 'rejected', issue: { code: 'TRANSPORT_MESSAGE_TOO_LARGE' } }],
+                });
+            } finally { expect(turn.release()).toEqual([]); }
+        }
+
+        // Wait past both the late reply (15ms) and the full worker.timeoutMs (1000ms) to confirm
+        // no stale timedOut slot remains and the late reply for the 4th observe ID was discarded.
+        await new Promise(resolve => setTimeout(resolve, 1_100));
+
+        const fifthTurn = desktop.beginTurn();
+        try {
+            const observed = await fifthTurn.observe([app]);
+            expect(observed).toMatchObject({
+                status: 'observed',
+                apps: [{ status: 'observed', observation: { views: [{ body: 'recovered-5' }] } }],
+            });
+        } finally { expect(fifthTurn.release()).toEqual([]); }
+
+        // 6th observe fails with oversized reply and emits a late valid reply for that same ID;
+        // the late reply must be discarded (never advancing epoch to 99 or installing stale-late-reply).
+        expect(await app.preview()).toMatchObject({ status: 'rejected', issue: { code: 'TRANSPORT_MESSAGE_TOO_LARGE' } });
+        await new Promise(resolve => setTimeout(resolve, 60));
+        expect(await app.preview()).toMatchObject({ status: 'previewed', views: [{ body: 'recovered-7' }] });
+    } finally {
+        expect(await runtime.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
+        await rm(folder, { recursive: true, force: true });
+    }
+}, 15_000);
+
+it('retains the four observe slots when Worker receive() throws on request delivery until late replies arrive', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'aotui-n1-req-'));
+    const appPath = join(folder, 'throw-receive.mjs');
+    await writeFile(appPath, `
+        export default {
+            app_name: 'throw_receive',
+            connect(send) {
+                let appId, instanceId;
+                let observes = 0;
+                const deferred = [];
+                const viewTypes = [{ name: 'Page', id: 'page', multiplicity: 'single', contextual: false, hasClose: false, tools: [] }];
+                const frame = (epoch, body) => ({
+                    sourceEpoch: epoch, refs: [],
+                    views: [{ id: 'page', type: 'Page', viewInstanceId: 'm:1', name: 'Page', body, tools: [], canClose: false }],
+                });
+                return packet => {
+                    if (packet.type === 'hello') return send({ type: 'hello', protocol: 'aotui-app', major: 8, capabilities: [], requires: [] });
+                    if (packet.type === 'initialize') {
+                        appId = packet.appId; instanceId = packet.instanceId;
+                        return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'ready' });
+                    }
+                    if (packet.type === 'open') {
+                        return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done', frame: frame(1, 'initial'), viewTypes });
+                    }
+                    if (packet.type === 'observe') {
+                        observes++;
+                        if (observes <= 4) {
+                            deferred.push(packet.id);
+                            if (observes === 4) {
+                                setTimeout(() => {
+                                    const id = deferred.shift();
+                                    if (id) send({ type: 'reply', id, appId, instanceId, status: 'done', frame: frame(2, 'late-ignored') });
+                                }, 120);
+                            }
+                            throw new Error('receive threw after queuing work');
+                        }
+                        return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done', frame: frame(3, 'fresh-5') });
+                    }
+                    if (packet.type === 'stop') return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done' });
+                    if (packet.type === 'close') return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'done', cleanup: { status: 'completed' } });
+                };
+            },
+        };
+    `, 'utf8');
+    const runtime = createRuntime({ worker: { timeoutMs: 2_000 }, executionBackends: { node: backend } });
+    try {
+        const desktop = await runtime.createDesktop();
+        desktop.registerApp({ installationId: 'throw_req', name: 'throw_receive', modulePath: appPath, backend: 'node' });
+        const app = await desktop.openApp('throw_req');
+
+        for (let i = 0; i < 4; i++) {
+            expect(await app.preview()).toMatchObject({ status: 'rejected', issue: { code: 'APP_REQUEST_DELIVERY_FAILED' } });
+        }
+        // All 4 observe slots are still conservatively occupied because request delivery was uncertain.
+        expect(await app.preview()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
+
+        // Once one late reply arrives and frees a slot (without installing the abandoned frame), a fresh preview succeeds.
+        await new Promise(resolve => setTimeout(resolve, 180));
+        expect(await app.preview()).toMatchObject({ status: 'previewed', views: [{ body: 'fresh-5' }] });
+    } finally {
+        expect(await runtime.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
+        await rm(folder, { recursive: true, force: true });
+    }
+}, 15_000);

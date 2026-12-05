@@ -460,3 +460,30 @@ it('does not retain a receipt or arm expiry when the retention clock closes the 
         });
     } finally { await f.dispose(); }
 });
+
+it('delivers an already-settled terminal receipt when synchronous execution crosses timeoutMs before the timer fires', async () => {
+    let monotonic = 1_000;
+    const nowSpy = vi.spyOn(globalThis.performance, 'now').mockImplementation(() => monotonic);
+    const f = fixture('sync-over-deadline');
+    f.controls.execute = () => {
+        monotonic += 80;
+        return { status: 'completed', result: { success: true, data: { note: 'settled-before-timer' } } };
+    };
+    try {
+        const { turn, snapshot } = await f.observe();
+        const result = await turn.invoke(f.request(snapshot, 'sync-over-deadline'), { timeoutMs: 25 });
+        expect(result).toMatchObject({
+            status: 'completed',
+            admitted: true,
+            turnId: turn.id,
+            invocationId: 'sync-over-deadline',
+            result: { success: true, data: { note: 'settled-before-timer' } },
+        });
+        expect(f.entered).toEqual(['sync-over-deadline']);
+        expect(await f.interaction.readReceipt(lookup(turn, 'sync-over-deadline'))).toEqual(result);
+        expect(await f.interaction.readReceipt(lookup(turn, 'sync-over-deadline'), { timeoutMs: 0 })).toEqual(unavailable);
+    } finally {
+        nowSpy.mockRestore();
+        await f.dispose();
+    }
+});

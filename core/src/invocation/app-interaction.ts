@@ -137,7 +137,12 @@ function waitEnded(wait: Wait): boolean {
 const pending = (locator: ReceiptLocator) => Object.freeze({ ...locator, status: 'pending' as const, admitted: true as const });
 const admittedUnavailable = (locator: ReceiptLocator) => Object.freeze({ ...locator, admitted: true as const, ...resultUnavailable });
 
-/** Attach the caller's signal before admission, then register only a local waiter with the accepted execution. */
+/**
+ * Attach the caller's signal before admission, then register only a local waiter with the accepted execution.
+ * Pre-admission checks enforce monotonic deadlines strictly; once admitted, first delivery settles to whichever
+ * occurs first between wait termination (`pending`) and a bounded terminal `Receipt` (including synchronous
+ * execution that finishes before the macrotask timer fires).
+ */
 function prepareFirstDelivery(wait: Wait, locator: ReceiptLocator) {
     let resolve!: (result: InvokeResult) => void;
     const outcome = new Promise<InvokeResult>(done => { resolve = done; });

@@ -26,7 +26,7 @@ export function localCommandBackend(maxLineBytes = MAX_EXECUTION_MESSAGE_BYTES):
                     inputError ??= error;
                     const issue = { code: 'APP_REQUEST_SEND_FAILED', message: 'Could not deliver an App command request.' };
                     if (packet.type === 'hello') protocol.startupFailed(issue);
-                    else if (text(packet.id)) protocol.replyDeliveryFailed(packet.id, issue);
+                    else if (text(packet.id)) protocol.requestDeliveryFailed(packet.id, issue);
                 });
             // The Runtime supplies its private transport callback to built-in backends.
             }, emit as TransportEvents, maxLineBytes);

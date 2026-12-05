@@ -85,7 +85,7 @@ export class PendingAppReceipts {
         if (result.status !== 'unavailable' && (result.appId !== appId || result.instanceId !== instanceId ||
             result.turnId !== turnId || result.invocationId !== invocationId))
             return unavailable('RESULT_UNAVAILABLE', 'The original receipt is unavailable.');
-        if (result.status !== 'pending' && (result.status !== 'unavailable' || result.issue.code === 'RESULT_UNAVAILABLE'))
+        if (result.status !== 'pending' && result.status !== 'unavailable')
             this.locators.delete(key);
         return result;
     }

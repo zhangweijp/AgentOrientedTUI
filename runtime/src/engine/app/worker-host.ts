@@ -324,7 +324,7 @@ export class AppWorkerHost {
                 if (!errorDesc) {
                     if (own('appId') === this.identity.appId && own('instanceId') === this.identity.instanceId) {
                         const issue = captureExecutionIssue(own('issue'));
-                        this.failReply(id, issue, issue !== undefined);
+                        this.failReply(id, issue, own('requestUncertain') === true);
                     }
                     return;
                 }
@@ -348,10 +348,10 @@ export class AppWorkerHost {
         }
     }
 
-    private failReply(id: string, issue: Issue = protocolInvalid, transportFailure = false) {
+    private failReply(id: string, issue: Issue = protocolInvalid, requestUncertain = false) {
         if (this.failBusinessProtocol(id, issue)) return;
         const pending = this.pending.get(id);
-        if (pending?.kind === 'close' || pending?.kind === 'observe' && transportFailure) this.abandon(pending, issue);
+        if (pending?.kind === 'close' || pending?.kind === 'observe' && requestUncertain) this.abandon(pending, issue);
         else this.complete(id, { ok: false, issue });
     }
 

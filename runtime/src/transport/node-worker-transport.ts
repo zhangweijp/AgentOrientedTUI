@@ -67,7 +67,9 @@ export const nodeWorkerBackend: AppExecutionBackend = {
             const issue = captureExecutionIssue(message.issue);
             if (!issue) return;
             if (message.kind === 'startupFailed' && exact(message, ['kind', 'issue'])) protocol.startupFailed(issue);
-            if (message.kind === 'deliveryFailed' && exact(message, ['kind', 'id', 'issue']) && text(message.id) && message.id.length <= 256)
+            if (message.kind === 'requestDeliveryFailed' && exact(message, ['kind', 'id', 'issue']) && text(message.id) && message.id.length <= 256)
+                protocol.requestDeliveryFailed(message.id, issue);
+            if (message.kind === 'replyDeliveryFailed' && exact(message, ['kind', 'id', 'issue']) && text(message.id) && message.id.length <= 256)
                 protocol.replyDeliveryFailed(message.id, issue);
         });
         worker.on('error', () => {

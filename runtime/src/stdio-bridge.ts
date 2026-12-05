@@ -120,7 +120,11 @@ export async function runStdioConnection(options: StdioOptions, standard?: Stand
 
     function forwardOutput(signal: UpdateSignal) {
         if (closing || connection.signal.aborted) return;
-        if (subscribed.get(signal.instanceId) === signal.appId) connection.notify({ event: 'output', signal });
+        if (subscribed.get(signal.instanceId) === signal.appId) {
+            connection.notify({ event: 'output', signal }, {
+                appId: signal.appId, instanceId: signal.instanceId, coalescable: signal.reason === 'view_updated',
+            });
+        }
         if ((signal.reason === 'app_closed' || signal.reason === 'app_runtime_changed') && !identity(signal.instanceId))
             subscribed.delete(signal.instanceId);
     }
@@ -380,16 +384,7 @@ export async function runStdioConnection(options: StdioOptions, standard?: Stand
         if (!connection.signal.aborted) desktop.output.subscribe(forwardOutput);
         connection.start();
         await connection.inputClosed;
-        const handle = beginClose();
-        let report = await Promise.race([handle.completion, connection.abandoned]);
-        if (!report) {
-            let timer: ReturnType<typeof setTimeout> | undefined;
-            try {
-                report = await Promise.race([handle.completion, new Promise<CloseReport>(resolve => {
-                    timer = setTimeout(() => resolve(handle.inspect()), Math.min(limits.progressMs, limits.finalMs));
-                })]);
-            } finally { clearTimeout(timer); }
-        }
+        const report = await beginClose().completion;
         await connection.closed;
         return report;
     } catch (cause) {

@@ -55,6 +55,10 @@ export function externalAppProtocol(
         emit({ kind: 'waitFailed', id, error: Object.assign(new Error(issue.message), issue) });
     }
 
+    function requestDeliveryFailed(id: string, issue: Issue) {
+        emit({ kind: 'waitFailed', ...identity, id, issue, requestUncertain: true });
+    }
+
     function replyDeliveryFailed(id: string, issue: Issue) {
         emit({ kind: 'waitFailed', ...identity, id, issue });
     }
@@ -175,6 +179,6 @@ export function externalAppProtocol(
         throw new Error('Unknown external App protocol packet.');
     }
 
-    return { send, receive, sealStartup, startupFailed, replyDeliveryFailed,
+    return { send, receive, sealStartup, startupFailed, requestDeliveryFailed, replyDeliveryFailed,
         get cleanupRequired() { return initializeAttempted; } };
 }

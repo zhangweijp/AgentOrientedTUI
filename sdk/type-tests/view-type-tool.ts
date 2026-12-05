@@ -310,3 +310,17 @@ const invalidToolReceiver = {
 };
 // @ts-expect-error Tool handlers are called without a receiver.
 defineViewType({ name: 'InvalidThis', multiplicity: 'single', tools: { invalidToolReceiver } });
+
+defineViewType({
+    name: 'ShorthandReceiver',
+    multiplicity: 'single',
+    tools: {
+        inspect: {
+            description: 'Read without an implicit descriptor receiver',
+            execute() {
+                // @ts-expect-error Inline method shorthand receives this: void (TS2339).
+                return { success: true, data: { hasDescription: Boolean(this.description) } };
+            },
+        },
+    },
+});
