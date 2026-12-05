@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { checkJsonLimits, checkWireJson, sanitizeDiagnosticText, type AppID, type AppLaunchConfig, type CancellationSignal, type DesktopID, type Issue, type JsonObject, type PreviewResult } from '@aotui/core';
+import { checkJsonLimits, checkWireJson, isSnapshotDataError, sanitizeDiagnosticText, SnapshotDataError, type AppID, type AppLaunchConfig, type CancellationSignal, type DesktopID, type Issue, type JsonObject, type PreviewResult } from '@aotui/core';
 import type { ExecutionFact, InstanceInteraction, InvocationContext, ExecutionResolver, SnapshotHold } from '@aotui/core/host';
 import { startExecutionBackend, type ExecutionConnection, type TransportEvent } from '../../transport/execution-transport.js';
 import { executionStartupError } from '../../transport/initialization-error.js';
@@ -115,11 +115,40 @@ export class AppWorkerHost {
             const { appId, instanceId } = this.identity;
             if (this.options.command && !this.options.backend) {
                 const { kind, ...fields } = request;
-                checkWireJson({ type: kind, ...fields, appId, instanceId }, {
-                    ...EXECUTION_MESSAGE_LIMITS,
-                    maxCanonicalBytes: (this.options.runtimeConfig?.worker ?? WORKER_DEFAULTS).commandMaxLineBytes,
-                });
-            } else checkJsonLimits({ ...request, appId, instanceId }, WORKER_MESSAGE_LIMITS);
+                const maxLineBytes = (this.options.runtimeConfig?.worker ?? WORKER_DEFAULTS).commandMaxLineBytes;
+                try {
+                    checkWireJson({ type: kind, ...fields, appId, instanceId }, {
+                        ...EXECUTION_MESSAGE_LIMITS,
+                        maxCanonicalBytes: maxLineBytes,
+                    });
+                } catch (error) {
+                    if (isSnapshotDataError(error)) {
+                        const kindLimit = (error as { limit?: string }).limit;
+                        const detail = kindLimit === 'nodes'
+                            ? `Command dispatch packet exceeds ${EXECUTION_MESSAGE_LIMITS.maxNodes} JSON nodes limit (required >= ${EXECUTION_MESSAGE_LIMITS.maxNodes + 1} nodes). Pass smaller arguments or fewer Ref expansions.`
+                            : kindLimit === 'depth'
+                                ? `Command dispatch packet exceeds ${EXECUTION_MESSAGE_LIMITS.maxDepth} JSON depth limit (required >= ${EXECUTION_MESSAGE_LIMITS.maxDepth + 1} levels). Flatten arguments or Ref values.`
+                                : `Command dispatch packet exceeds ${maxLineBytes} UTF-8 bytes limit (required >= ${maxLineBytes + 1} bytes). Pass smaller arguments, fewer Ref expansions, or raise worker.commandMaxLineBytes.`;
+                        throw new SnapshotDataError('REF_ARGUMENT_BUDGET_EXCEEDED', error.path, detail);
+                    }
+                    throw error;
+                }
+            } else {
+                try {
+                    checkJsonLimits({ ...request, appId, instanceId }, WORKER_MESSAGE_LIMITS);
+                } catch (error) {
+                    if (isSnapshotDataError(error)) {
+                        const kindLimit = (error as { limit?: string }).limit;
+                        const detail = kindLimit === 'nodes'
+                            ? `Worker dispatch packet exceeds ${WORKER_MESSAGE_LIMITS.maxNodes} JSON nodes limit (required >= ${WORKER_MESSAGE_LIMITS.maxNodes + 1} nodes). Pass smaller arguments or fewer Ref expansions.`
+                            : kindLimit === 'depth'
+                                ? `Worker dispatch packet exceeds ${WORKER_MESSAGE_LIMITS.maxDepth} JSON depth limit (required >= ${WORKER_MESSAGE_LIMITS.maxDepth + 1} levels). Flatten arguments or Ref values.`
+                                : `Worker dispatch packet exceeds ${WORKER_MESSAGE_LIMITS.maxApproxBytes} approx B limit (required >= ${WORKER_MESSAGE_LIMITS.maxApproxBytes + 1} approx B). Pass smaller arguments or fewer Ref expansions.`;
+                        throw new SnapshotDataError('REF_ARGUMENT_BUDGET_EXCEEDED', error.path, detail);
+                    }
+                    throw error;
+                }
+            }
         });
         this.interaction = hosted.interaction;
         this.control = hosted.control;

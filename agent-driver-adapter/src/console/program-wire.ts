@@ -13,10 +13,16 @@ export function record(value: unknown): value is Record<string, unknown> {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+export class FrameLimitError extends Error {
+    constructor(readonly actualBytes: number, readonly limitBytes: number) {
+        super(`Console message exceeds the ${limitBytes} B frame byte limit (actual ${actualBytes} B).`);
+    }
+}
+
 export function frame(message: unknown): string {
     const data = JSON.stringify(message);
     const bytes = Buffer.byteLength(data);
-    if (bytes > FRAME_BYTES) throw new Error(`Console message exceeds the ${FRAME_BYTES} B frame byte limit (actual ${bytes} B).`);
+    if (bytes > FRAME_BYTES) throw new FrameLimitError(bytes, FRAME_BYTES);
     return data + '\n';
 }
 

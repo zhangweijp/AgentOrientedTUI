@@ -82,7 +82,7 @@ export default createApp({ app_name: 'files', initialize(app) {
         return { success: publish().ok, data: context };
     } } });
     const Guide = app.launchConfig.contextPressure === true
-        ? defineViewType({ name: 'Guide', staticText: 'x'.repeat(10 * 1024 * 1024) }) : undefined;
+        ? defineViewType({ name: 'Guide', staticText: 'x'.repeat(1024 * 1024) }) : undefined;
     const Product = app.launchConfig.toolPressure === true
         ? defineViewType({ name: 'Product', multiplicity: 'multiple', tools: Object.fromEntries(
             Array.from({ length: 1500 }, (_, index) => ['tool_' + index, {
@@ -223,16 +223,15 @@ it.each([
         const original = await run.prepare(), first = original.snapshot, turn = run.adopt(original);
         const receipt = await invoke(turn, first, 'write', 'context-write', { kind });
         expect(receipt).toMatchObject({ status: 'completed', admitted: true, result: { success: true, data: { saved: 1 } } });
-        if (kind === 'private-capacity') expect(receipt).not.toHaveProperty('result.data.issue');
-        else expect(receipt).toHaveProperty('result.data.issue', code);
+        expect(receipt).toHaveProperty('result.data.issue', code);
         const preview = await run.host.preview();
         const observed = await run.observe();
-        const issue = { code, path: kind === 'private-malformed' ? '$.frame.context' : '$.views[1].context' };
+        const issue = { code, path: kind === 'private-malformed' ? '$.frame.context' : '$.viewContexts' };
         expect(preview).toMatchObject({ status: 'rejected', issue });
         expect(observed).toMatchObject({ status: 'rejected', issue });
         expect(run.host.issue).toMatchObject(issue);
         const notifications = run.events.filter(event => event.kind === 'update' && event.reason === 'projection_failed');
-        if (kind === 'private-malformed') expect(notifications).toContainEqual(expect.objectContaining({ issue: expect.objectContaining(issue) }));
+        expect(notifications).toContainEqual(expect.objectContaining({ issue: expect.objectContaining(issue) }));
         for (const part of [receipt, preview, observed, run.host.issue, notifications]) {
             expect(JSON.stringify(part)).not.toContain('PRIVATE_CONTEXT_WORKER_KEY');
             expect(JSON.stringify(part)).not.toContain('PRIVATE_CONTEXT_WORKER_VALUE');

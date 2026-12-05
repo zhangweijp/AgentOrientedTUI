@@ -222,3 +222,196 @@ it('validates minimal public deployment configs strictly and preserves narrow co
         expect((await rt.beginClose().completion).resourcesReleased).toBe(true);
     }
 });
+
+it('enforces the exact 532,480 B (520 KiB) ToolResult boundary symmetrically in Native and PTC Console (532,480 ok, 532,481 admitted unknown)', async () => {
+    const folder = await realpath(await mkdtemp(join(tmpdir(), 'aotui-cap-exact520-')));
+    const writesPath = join(folder, 'writes.log');
+    const appPath = join(folder, 'app.mjs');
+    const LIMIT = 520 * 1024; // 532,480 B
+
+    // Exact 532,480 B CJK success fact: {"status":"completed","result":{"success":true,"data":{"s":"...","p":"..."}}}
+    const okShellBytes = Buffer.byteLength(JSON.stringify({ status: 'completed', result: { success: true, data: { s: '', p: '' } } }), 'utf8');
+    const okBudget = LIMIT - okShellBytes;
+    const okCjkCount = Math.floor(okBudget / 3);
+    const okPadCount = okBudget - okCjkCount * 3;
+    expect(Buffer.byteLength(JSON.stringify({
+        status: 'completed',
+        result: { success: true, data: { s: '汉'.repeat(okCjkCount), p: 'a'.repeat(okPadCount) } },
+    }), 'utf8')).toBe(LIMIT);
+
+    // Exact 532,480 B business error with quotes & newlines: {"status":"completed","result":{"success":false,"error":{"code":"E","message":"..."}}}
+    const errPrefix = 'line1\n"quoted"\n';
+    const errShellBytes = Buffer.byteLength(JSON.stringify({ status: 'completed', result: { success: false, error: { code: 'E', message: errPrefix } } }), 'utf8');
+    const errPadCount = LIMIT - errShellBytes;
+    expect(Buffer.byteLength(JSON.stringify({
+        status: 'completed',
+        result: { success: false, error: { code: 'E', message: errPrefix + 'b'.repeat(errPadCount) } },
+    }), 'utf8')).toBe(LIMIT);
+
+    await writeFile(appPath, `
+        import { appendFileSync } from 'node:fs';
+        import { createApp, defineViewType } from ${JSON.stringify(sdkUrl)};
+        export default createApp({
+            app_name: 'exact520',
+            initialize(app) {
+                const Page = defineViewType({
+                    name: 'Page', id: 'page', multiplicity: 'single',
+                    tools: {
+                        exact_ok: {
+                            description: 'Return exact 532,480 B CJK success',
+                            inputSchema: { type: 'object', properties: { extra: { type: 'number' } }, required: ['extra'], additionalProperties: false },
+                            execute({ input }) {
+                                appendFileSync(${JSON.stringify(writesPath)}, 'ok:' + input.extra + '\\n');
+                                return { success: true, data: { s: '汉'.repeat(${okCjkCount}), p: 'a'.repeat(${okPadCount} + input.extra) } };
+                            },
+                        },
+                        exact_err: {
+                            description: 'Return exact 532,480 B escaped business error',
+                            inputSchema: { type: 'object', properties: { extra: { type: 'number' } }, required: ['extra'], additionalProperties: false },
+                            execute({ input }) {
+                                appendFileSync(${JSON.stringify(writesPath)}, 'err:' + input.extra + '\\n');
+                                return { success: false, error: { code: 'E', message: ${JSON.stringify(errPrefix)} + 'b'.repeat(${errPadCount} + input.extra) } };
+                            },
+                        },
+                    },
+                });
+                app.defineViewTypes([Page]);
+                const first = app.publish(() => [Page.frame({ body: 'ready' })]);
+                if (!first.ok) throw new Error(first.issue.message);
+            },
+        });
+    `, 'utf8');
+
+    const runtime = createRuntime({ worker: { timeoutMs: 10_000 } });
+    let source: SemanticAOTUIDrivenSource | undefined;
+    try {
+        const desktop = await runtime.createDesktop();
+        desktop.registerApp({ installationId: 'exact520', name: 'exact520', modulePath: appPath });
+        await desktop.openApp('exact520');
+        source = new SemanticAOTUIDrivenSource(desktop);
+        const ctx = await source.getContext();
+        try {
+            await ctx.adopt();
+            const okTool = 'exact520-Page-exact_ok';
+            const errTool = 'exact520-Page-exact_err';
+
+            // 532,480 B CJK success: Native & Console both succeed
+            const nOk = await ctx.executeTool(okTool, { args: { extra: 0 } }, 'n-ok-0');
+            expect(nOk).toMatchObject({ outcomeStatus: 'succeeded' });
+            expect((nOk.result as { s: string }).s.length).toBe(okCjkCount);
+
+            const cOk = await ctx.executeTool('run_code', {
+                code: `const r = await tools[${JSON.stringify(okTool)}]({ args: { extra: 0 } }); console.log("OK=" + r.s.length);`,
+            }, 'c-ok-0');
+            expect(cOk).toMatchObject({ outcomeStatus: 'succeeded' });
+            expect((cOk.result as { output: string[] }).output).toContain('OK=' + okCjkCount);
+
+            // 532,480 B escaped business error: Native & Console both deliver cleanly
+            const nErr = await ctx.executeTool(errTool, { args: { extra: 0 } }, 'n-err-0');
+            expect(nErr).toMatchObject({ outcomeStatus: 'failed', error: { code: 'E' } });
+            expect(nErr.error?.message.length).toBe(errPrefix.length + errPadCount);
+
+            const cErr = await ctx.executeTool('run_code', {
+                code: `try { await tools[${JSON.stringify(errTool)}]({ args: { extra: 0 } }); } catch (e) { console.log("ERR=" + e.code + ":" + e.message.length); }`,
+            }, 'c-err-0');
+            expect(cErr).toMatchObject({ outcomeStatus: 'succeeded' });
+            expect((cErr.result as { output: string[] }).output).toContain(`ERR=E:${errPrefix.length + errPadCount}`);
+
+            // 532,481 B (+1 byte over 520 KiB): Native & Console both settle as admitted unknown (zero retry)
+            const nOver = await ctx.executeTool(okTool, { args: { extra: 1 } }, 'n-ok-1');
+            expect(nOver).toMatchObject({ outcomeStatus: 'unknown', error: { code: 'ACTION_OUTCOME_UNKNOWN' } });
+
+            const cOver = await ctx.executeTool('run_code', {
+                code: `try { await tools[${JSON.stringify(okTool)}]({ args: { extra: 1 } }); } catch (e) { console.log("OVER=" + e.code); }`,
+            }, 'c-ok-1');
+            expect(cOver).toMatchObject({ outcomeStatus: 'succeeded' });
+            expect((cOver.result as { output: string[] }).output).toContain('OVER=ACTION_OUTCOME_UNKNOWN');
+            expect((cOver.result as { subcalls: Array<{ status: string; admitted?: boolean }> }).subcalls).toEqual([
+                expect.objectContaining({ status: 'unknown', admitted: true }),
+            ]);
+
+            const writes = (await readFile(writesPath, 'utf8')).trim().split('\n');
+            expect(writes).toEqual(['ok:0', 'ok:0', 'err:0', 'err:0', 'ok:1', 'ok:1']);
+        } finally {
+            await ctx.release();
+        }
+    } finally {
+        await source?.dispose();
+        expect((await runtime.beginClose().completion).resourcesReleased).toBe(true);
+        await rm(folder, { recursive: true, force: true });
+    }
+}, 20_000);
+
+it('documents and enforces the narrower PTC Console 128 KiB literal input guard with zero side effect while Native accepts 132 KB', async () => {
+    const folder = await realpath(await mkdtemp(join(tmpdir(), 'aotui-cap-ptc-in-')));
+    const writesPath = join(folder, 'writes.log');
+    const appPath = join(folder, 'app.mjs');
+    await writeFile(appPath, `
+        import { appendFileSync } from 'node:fs';
+        import { createApp, defineViewType } from ${JSON.stringify(sdkUrl)};
+        export default createApp({
+            app_name: 'ptc_in',
+            initialize(app) {
+                const Page = defineViewType({
+                    name: 'Page', id: 'page', multiplicity: 'single',
+                    tools: {
+                        write_text: {
+                            description: 'Write text length',
+                            inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false },
+                            execute({ input }) {
+                                appendFileSync(${JSON.stringify(writesPath)}, String(input.text.length) + '\\n');
+                                return { success: true, data: { len: input.text.length } };
+                            },
+                        },
+                    },
+                });
+                app.defineViewTypes([Page]);
+                const first = app.publish(() => [Page.frame({ body: 'ready' })]);
+                if (!first.ok) throw new Error(first.issue.message);
+            },
+        });
+    `, 'utf8');
+
+    const runtime = createRuntime({ worker: { timeoutMs: 10_000 } });
+    let source: SemanticAOTUIDrivenSource | undefined;
+    try {
+        const desktop = await runtime.createDesktop();
+        desktop.registerApp({ installationId: 'ptc_in', name: 'ptc_in', modulePath: appPath });
+        await desktop.openApp('ptc_in');
+        source = new SemanticAOTUIDrivenSource(desktop);
+        const ctx = await source.getContext();
+        try {
+            await ctx.adopt();
+            const toolName = 'ptc_in-Page-write_text';
+
+            // 132,000 B ASCII literal succeeds on Native
+            const nativeRes = await ctx.executeTool(toolName, { args: { text: 'a'.repeat(132_000) } }, 'nat-132k');
+            expect(nativeRes).toMatchObject({ outcomeStatus: 'succeeded', result: { len: 132_000 } });
+
+            // Same 132,000 B literal rejected locally by PTC Console 128 KiB guard with quantitative message and zero subcall
+            const consoleOver = await ctx.executeTool('run_code', {
+                code: `await tools[${JSON.stringify(toolName)}]({ args: { text: "a".repeat(132_000) } });`,
+            }, 'con-132k');
+            expect(consoleOver).toMatchObject({ outcomeStatus: 'failed', error: { code: 'CONSOLE_PROGRAM_FAILED' } });
+            expect(consoleOver.error?.message).toContain('131072 B (128 KiB)');
+            expect(consoleOver.error?.message).toContain('ref(address)');
+            expect((consoleOver.result as { subcalls: unknown[] }).subcalls).toEqual([]);
+
+            // Subsequent small literal succeeds in Console
+            const consoleSmall = await ctx.executeTool('run_code', {
+                code: `const r = await tools[${JSON.stringify(toolName)}]({ args: { text: "hello" } }); console.log("LEN=" + r.len);`,
+            }, 'con-5');
+            expect(consoleSmall).toMatchObject({ outcomeStatus: 'succeeded' });
+            expect((consoleSmall.result as { output: string[] }).output).toContain('LEN=5');
+
+            const writes = (await readFile(writesPath, 'utf8')).trim().split('\n');
+            expect(writes).toEqual(['132000', '5']);
+        } finally {
+            await ctx.release();
+        }
+    } finally {
+        await source?.dispose();
+        expect((await runtime.beginClose().completion).resourcesReleased).toBe(true);
+        await rm(folder, { recursive: true, force: true });
+    }
+}, 20_000);

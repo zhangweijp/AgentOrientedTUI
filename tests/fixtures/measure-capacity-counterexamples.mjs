@@ -237,7 +237,9 @@ def handle_tool(pkt):
             assert.equal(cmdError.causeCode, 'APP_PROTOCOL_CAPACITY');
             assert.match(cmdError.causeMessage, /16777216/);
             if (expectS3Fixed) {
-                assert.ok(workerError || wPreview?.status === 'rejected', 'Expected Worker wire-profile publish to reject 16.8M UTF-8 CJK (> 10 MiB)');
+                assert.ok(workerError, 'Expected Worker wire-profile publish to reject 16.8M UTF-8 CJK (> 10 MiB) at open');
+                assert.equal(workerError.causeCode, 'SNAPSHOT_CAPACITY');
+                assert.match(workerError.causeMessage, /10485760|App wire (frame|draft)/);
             } else {
                 assert.equal(wPreview?.status, 'previewed');
                 assert.equal(wPreview.views[0].body.length, cjkChars);
@@ -418,7 +420,9 @@ def handle_tool(pkt):
             assert.equal(cmdError.causeCode, 'APP_PROTOCOL_CAPACITY');
             assert.match(cmdError.causeMessage, /16777216/);
             if (expectS3Fixed) {
-                assert.ok(workerError || wPreview?.status === 'rejected', 'Expected Worker to reject 4 MiB viewTypes (> 2 MiB cap)');
+                assert.ok(workerError, 'Expected Worker to reject 4 MiB viewTypes (> 2 MiB cap) at open');
+                assert.equal(workerError.causeCode, 'SNAPSHOT_CAPACITY');
+                assert.match(workerError.causeMessage, /2097152|App wire viewTypes/);
             } else {
                 assert.equal(wPreview?.status, 'previewed');
             }
@@ -531,7 +535,8 @@ def handle_tool(pkt):
             assert.equal(cmdError.causeCode, 'APP_PROTOCOL_CAPACITY');
             assert.match(cmdError.causeMessage, /allocation|byte budget|node/i);
             return {
-                inversionReproduced: true,
+                inversionReproduced: !expectS3Fixed,
+                fixedVerified: expectS3Fixed,
                 emptyArrayElements: count,
                 compactUtf8WireBytesApprox: count * 3 + 2,
                 approxBytesAt48PerNode: (count + 1) * 48,
@@ -687,6 +692,8 @@ def handle_tool(pkt):
                 assert.equal(blocked.status, 'rejected');
                 assert.equal(blocked.admitted, false);
                 assert.equal(blocked.issue.code, 'REF_ARGUMENT_BUDGET_EXCEEDED');
+                assert.match(blocked.issue.message, /4096 UTF-8 bytes/);
+                assert.match(blocked.issue.message, /required >= 4097/);
 
                 const ok = await t.invoke({
                     kind: 'tool', appId: obs.appId, viewId: 'page', toolId: tool.id,
@@ -704,7 +711,7 @@ def handle_tool(pkt):
                     commandMaxLineBytes: 4096,
                     rawArgsBytes: Buffer.byteLength(JSON.stringify({ a: addr, b: addr, c: addr, d: addr })),
                     expanded4xBytesApprox: 4 * refChunk.length,
-                    blockedResult: { status: blocked.status, admitted: blocked.admitted, code: blocked.issue.code },
+                    blockedResult: { status: blocked.status, admitted: blocked.admitted, code: blocked.issue.code, message: blocked.issue.message },
                     allowed3xStatus: ok.status,
                     handlerEntryCount: writes.length,
                     wirePacketIdBytes: writes[0].length,
@@ -817,11 +824,17 @@ def handle_tool(pkt):
             } catch (err) {
                 bigError = { code: err?.code, causeCode: err?.cause?.code ?? err?.cause?.cause?.code, causeMessage: err?.cause?.message };
             }
-            assert.ok(bigError, 'Expected 800x100 expanded routes to fail unloaded SnapshotStore');
+            assert.ok(bigError, 'Expected 800x100 expanded routes to fail');
             assert.equal(bigError.causeCode, 'SNAPSHOT_CAPACITY');
-            const sampleRouteBytes = Buffer.byteLength(JSON.stringify(['ce7_big', typeName, 't99']), 'utf8');
+            if (expectS3Fixed) {
+                assert.match(bigError.causeMessage, /App wire draft|10485760/);
+            }
+            const shortRouteBytes = Buffer.byteLength(JSON.stringify(['ce7_big', typeName, 't0']), 'utf8');
+            const longRouteBytes = Buffer.byteLength(JSON.stringify(['ce7_big', typeName, 't99']), 'utf8');
+            const exactToolIdsApproxBytes = 800 * (10 * shortRouteBytes * 2 + 90 * longRouteBytes * 2);
             return {
-                inversionReproduced: true,
+                inversionReproduced: !expectS3Fixed,
+                fixedVerified: expectS3Fixed,
                 smallControlPreviewStatus: smallPreview.status,
                 viewTypeNameBytes: typeName.length,
                 views: 800,
@@ -830,8 +843,10 @@ def handle_tool(pkt):
                 rawFrameBytes,
                 rawViewTypesBytes,
                 rawCombinedBytes: rawFrameBytes + rawViewTypesBytes,
-                sampleExpandedRouteBytes: sampleRouteBytes,
-                expandedToolIdsApproxFloorBytes: 80_000 * (sampleRouteBytes * 2),
+                minExpandedRouteBytes: shortRouteBytes,
+                maxExpandedRouteBytes: longRouteBytes,
+                expandedToolIdsApproxFloorBytes: 80_000 * (shortRouteBytes * 2),
+                expandedToolIdsApproxExactBytes: exactToolIdsApproxBytes,
                 commandOpenError: bigError,
             };
         } finally {

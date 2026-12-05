@@ -36,9 +36,9 @@ const busy = issue('INVOCATION_BUSY', 'This App already has work in flight.');
 const capacity = issue('INVOCATION_CAPACITY', 'The App has insufficient capacity for another outstanding request or admission record.');
 const dispatchCapacity = issue('REF_ARGUMENT_BUDGET_EXCEEDED', 'The complete operation exceeds available execution resources.');
 function limitDetail(error: JsonCopyLimitError, maxBytes: number, maxNodes: number, maxDepth: number, unit: string): string {
-    if (error.limit === 'bytes') return `${maxBytes} ${unit} limit (${error.message})`;
-    if (error.limit === 'nodes') return `${maxNodes} JSON node limit (${error.message})`;
-    return `${maxDepth} JSON depth limit (${error.message})`;
+    if (error.limit === 'bytes') return `${maxBytes} ${unit} limit (required >= ${maxBytes + 1} ${unit})`;
+    if (error.limit === 'nodes') return `${maxNodes} JSON node limit (required >= ${maxNodes + 1} nodes)`;
+    return `${maxDepth} JSON depth limit (required >= ${maxDepth + 1} levels)`;
 }
 const alreadyAdmitted = issue('INVOCATION_ALREADY_ADMITTED',
     'This invocation was already admitted in this Turn. Inspect the current App state or business records. Do not retry blindly if its effects cannot be confirmed.');
@@ -385,7 +385,10 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
                     if (error instanceof InteractionFailure) throw error;
                     if (error instanceof JsonCopyLimitError) {
                         fail(issue('REF_ARGUMENT_BUDGET_EXCEEDED',
-                            `Complete dispatched operation exceeds the ${error.limit} limit (${error.message}). Pass smaller arguments or fewer Ref expansions.`));
+                            `Complete dispatched operation exceeds the ${limitDetail(error, EXECUTION_ALLOCATION_LIMITS.maxApproxBytes, EXECUTION_ALLOCATION_LIMITS.maxNodes, EXECUTION_ALLOCATION_LIMITS.maxDepth, 'approx B')}. Pass smaller arguments or fewer Ref expansions.`));
+                    }
+                    if (isSnapshotDataError(error) && error.code === 'REF_ARGUMENT_BUDGET_EXCEEDED') {
+                        fail(issue('REF_ARGUMENT_BUDGET_EXCEEDED', error.message));
                     }
                     fail(dispatchCapacity);
                 }

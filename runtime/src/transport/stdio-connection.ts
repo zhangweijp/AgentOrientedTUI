@@ -22,7 +22,7 @@ const controls = new Set(['releaseTurn', 'closeApp', 'shutdown']);
 const queries = new Set(['desktop', 'listApps', 'getRunningApp', 'preview', 'presentTurn', 'inspectRef', 'readRefs']);
 const invalid = { code: 'INVALID_REQUEST', message: 'Provide a string or exact safe integer request id.' };
 const duplicate = { code: 'REQUEST_ID_IN_USE', message: 'Provide a different id for each in-flight request.' };
-const tooLong = { code: 'REQUEST_CAPACITY', message: `A request may use at most ${maxRequestBytes} bytes (1 MiB) of UTF-8 JSON. Shrink the request payload.` };
+const tooLong = (limit: number, observed: number) => ({ code: 'REQUEST_CAPACITY', message: `A request may use at most ${limit} bytes of UTF-8 JSON (received >= ${observed} bytes). Shrink the request payload.` });
 const emptyBuffer = Buffer.alloc(0);
 
 function deferred() {
@@ -45,7 +45,7 @@ export function createStdioConnection(
     let started = false, sealed = false, ended = false, detached = false;
 
     // At a paused line boundary, only the current line and a bounded detached suffix survive.
-    let partial = emptyBuffer, length = 0, oversized = false, lineReady = false;
+    let partial = emptyBuffer, length = 0, oversized = false, oversizedBytes = 0, oversizedLimit = 0, lineReady = false;
     let tail: Buffer | undefined;
     let retryScheduled = false;
 
@@ -203,9 +203,13 @@ export function createStdioConnection(
     function deliverResponse(id: Id | null, payload: Payload, delivered: () => void, method?: string) {
         if (detached) return;
         if (enqueue({ id, ...payload }, true, delivered)) return;
-        if (('error' in payload || method && queries.has(method)) &&
-            enqueue({ id, error: { code: 'RESPONSE_CAPACITY',
-                message: `The response exceeds the connection delivery budget (${limits.outputBytes} B output buffer / ${limits.outputFrames} frames). Drain output or request smaller data.` } }, true, delivered)) return;
+        if ('error' in payload || method && queries.has(method)) {
+            const activeFrames = queue.length + Number(writing !== undefined);
+            const reason = activeFrames >= limits.outputFrames
+                ? `The response exceeds the connection delivery frame queue (${activeFrames}/${limits.outputFrames} frames queued). Drain output or wait for responses to flush.`
+                : `The response exceeds the connection delivery byte budget (${limits.outputBytes - queuedBytes} B available of ${limits.outputBytes} B output buffer). Drain output or request smaller data.`;
+            if (enqueue({ id, error: { code: 'RESPONSE_CAPACITY', message: reason } }, true, delivered)) return;
+        }
         abort();
     }
 
@@ -245,7 +249,7 @@ export function createStdioConnection(
         const scan = oversized ? undefined :
             scanStrictJsonLine(partial.subarray(0, length), { ...WORKER_MESSAGE_LIMITS, maxLineBytes: maxRequestBytes }, { stdioMode: true });
         let id = scan?.id ?? null;
-        let fault: Issue | undefined = scan ? scan.ok ? id === null ? invalid : undefined : scan : tooLong;
+        let fault: Issue | undefined = scan ? scan.ok ? id === null ? invalid : undefined : scan : tooLong(oversizedLimit || Math.min(limits.inputBytes, maxRequestBytes), oversizedBytes);
         if (id !== null && requests.has(id)) {
             id = null;
             fault = duplicate;
@@ -259,6 +263,8 @@ export function createStdioConnection(
         const delivered = reserve(slot, id, slot === 'refused' ? 0 : work);
         lineReady = false;
         oversized = false;
+        oversizedBytes = 0;
+        oversizedLimit = 0;
         length = 0;
         if (slot === 'refused' || !scan?.ok) {
             const detail = fault ?? {
@@ -286,6 +292,8 @@ export function createStdioConnection(
             partial = emptyBuffer;
             length = 0;
             oversized = true;
+            oversizedBytes = total;
+            oversizedLimit = limit;
             return;
         }
         if (total > partial.length) {

@@ -8,13 +8,15 @@ import type { InspectRefMode, InspectRefResult, Issue, RefValue, ReadRefsResult 
 
 const hidden: Issue = Object.freeze({ code: 'REF_NOT_VISIBLE', message: 'Choose a published Ref from a selected page in this turn.' });
 const capacity: Issue = Object.freeze({ code: 'REF_READ_CAPACITY', message: 'Ref reads exceed the JSON boundary. Supply fewer or smaller selections.' });
-function refReadCapacity(scope: string, limits: { maxCanonicalBytes: number; maxNodes: number; maxDepth: number }, error?: unknown): Issue {
+function refReadCapacity(scope: string, limits: { maxCanonicalBytes: number; maxNodes: number; maxDepth: number }, error?: unknown, observed?: number): Issue {
     const kind = error instanceof JsonCopyLimitError ? error.limit : undefined;
-    const bound = kind === 'bytes' ? `${limits.maxCanonicalBytes} B compact UTF-8`
-        : kind === 'nodes' ? `${limits.maxNodes} JSON nodes`
-            : kind === 'depth' ? `${limits.maxDepth} JSON depth`
-                : `${limits.maxCanonicalBytes} B compact UTF-8 / ${limits.maxNodes} nodes / ${limits.maxDepth} depth`;
-    return Object.freeze({ code: 'REF_READ_CAPACITY', message: `${scope} exceeds the ${bound} limit. Supply fewer or smaller selections.` });
+    const bound = kind === 'bytes' ? `${limits.maxCanonicalBytes} B compact UTF-8 limit (required >= ${limits.maxCanonicalBytes + 1} B)`
+        : kind === 'nodes' ? `${limits.maxNodes} JSON node limit (required >= ${observed ?? limits.maxNodes + 1} nodes)`
+            : kind === 'depth' ? `${limits.maxDepth} JSON depth limit (required >= ${limits.maxDepth + 1} levels)`
+                : observed !== undefined
+                    ? `${limits.maxNodes} JSON node limit (received >= ${observed})`
+                    : `${limits.maxCanonicalBytes} B compact UTF-8 / ${limits.maxNodes} nodes / ${limits.maxDepth} depth limit`;
+    return Object.freeze({ code: 'REF_READ_CAPACITY', message: `${scope} exceeds the ${bound}. Supply fewer or smaller selections.` });
 }
 const rejected = (issue: Issue) => Object.freeze({ status: 'rejected' as const, issue: Object.freeze(issue) });
 const root: RefPath = Object.freeze([]);
@@ -59,7 +61,7 @@ function captureAddresses(input: readonly string[]) {
         if (!Array.isArray(input)) return invalidAddresses();
         const length: unknown = Object.getOwnPropertyDescriptor(input, 'length')?.value;
         if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 0) return invalidAddresses();
-        if (length >= REF_READ_ADDRESS_LIMITS.maxNodes) return rejected(refReadCapacity('Ref address list', REF_READ_ADDRESS_LIMITS));
+        if (length >= REF_READ_ADDRESS_LIMITS.maxNodes) return rejected(refReadCapacity('Ref address list', REF_READ_ADDRESS_LIMITS, undefined, length + 1));
         for (index = 0; index < length; index++) {
             const descriptor = Object.getOwnPropertyDescriptor(input, String(index));
             if (!descriptor?.enumerable || !('value' in descriptor) || typeof descriptor.value !== 'string') return invalidAddresses(index);
@@ -85,7 +87,7 @@ export function readTurnRefs(sources: Sources, addresses?: readonly string[]): R
                 const original = grantedRefDescriptor(source, grant);
                 if (!original) return rejected(hidden);
                 // Every result row consumes at least one JSON node.
-                if (refs.length >= REF_READ_RESULT_LIMITS.maxNodes) return rejected(refReadCapacity('Ref read result', REF_READ_RESULT_LIMITS));
+                if (refs.length >= REF_READ_RESULT_LIMITS.maxNodes) return rejected(refReadCapacity('Ref read result', REF_READ_RESULT_LIMITS, undefined, refs.length + 1));
                 refs.push(Object.freeze({ appId: source.snapshot.appId, viewId: grant.viewId, refId: grant.refId, path: root, value: original.value }));
             }
         }

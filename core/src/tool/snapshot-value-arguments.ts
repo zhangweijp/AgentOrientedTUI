@@ -144,11 +144,14 @@ export function prepareViewTypeParameters(
             diagnostic?.path === undefined ? undefined : ('$.args' + diagnostic.path.slice(1)).slice(0, 512));
     } catch (error) {
         if (error instanceof JsonCopyLimitError) {
-            const bound = error.limit === 'bytes' ? `${EXECUTION_ALLOCATION_LIMITS.maxApproxBytes} approx B`
-                : error.limit === 'nodes' ? `${EXECUTION_ALLOCATION_LIMITS.maxNodes} JSON nodes`
-                    : `${EXECUTION_ALLOCATION_LIMITS.maxDepth} JSON depth`;
+            const used = EXECUTION_ALLOCATION_LIMITS.maxApproxBytes - remainingExpansion;
+            const detail = error.limit === 'bytes'
+                ? `${EXECUTION_ALLOCATION_LIMITS.maxApproxBytes} approx B execution limit (used ${used} approx B, remaining ${remainingExpansion} approx B; required >= ${EXECUTION_ALLOCATION_LIMITS.maxApproxBytes + 1} approx B)`
+                : error.limit === 'nodes'
+                    ? `${EXECUTION_ALLOCATION_LIMITS.maxNodes} JSON node execution limit (required >= ${EXECUTION_ALLOCATION_LIMITS.maxNodes + 1} nodes)`
+                    : `${EXECUTION_ALLOCATION_LIMITS.maxDepth} JSON depth execution limit (required >= ${EXECUTION_ALLOCATION_LIMITS.maxDepth + 1} levels)`;
             return rejected('REF_ARGUMENT_BUDGET_EXCEEDED',
-                `Combined business parameters exceed the ${bound} execution limit (${error.message}). Pass smaller arguments or fewer Ref expansions.`, '$.args');
+                `Combined business parameters exceed the ${detail}. Pass smaller arguments or fewer Ref expansions.`, '$.args');
         }
         if (!(error instanceof BindingIssue)) throw error;
         return rejected(error.code, error.message, error.path);
