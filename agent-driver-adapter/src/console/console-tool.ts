@@ -11,7 +11,7 @@ import { consoleInputCapacity, prepareConsoleInputs, type ConsoleInputs } from '
 
 export { RUN_CODE };
 export interface ConsoleRoutedCall { result: ToolResult; receipt?: Receipt; pending?: PendingAppReceipt; admitted?: boolean }
-type Dispatch = (name: string, args: Record<string, unknown>, slot: number, signal: AbortSignal, refSlots?: readonly string[]) => Promise<ConsoleRoutedCall>;
+type Dispatch = (name: string, args: Record<string, unknown>, slot: number, signal: AbortSignal) => Promise<ConsoleRoutedCall>;
 type ConsoleTurn = Pick<Turn, 'readRefs' | 'isCurrent'>;
 
 const reject = (id: string, code: string, message: string): ToolResult =>
@@ -42,14 +42,13 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
 } {
     const sdk = consoleDeclarations(tools, refs);
     const bindings = new Set(sdk.names);
-    const systemNames = tools.filter(tool => tool.system && bindings.has(tool.name)).map(tool => tool.name);
     const schema = consoleInputSchema();
     const description = [
         'Run JavaScript in this live Agent’s isolated scoped Console. Top-level await, variables and functions are supported. Each call runs only its new code. A declaration shadows an old name while existing closures retain their bindings.',
         'Read the Console bindings in this request for its refs and tools.',
         'Get tools again each run; saved tool handles expire. Set reset: true to start empty. A lost scope requires recreating local values.',
         'Use inspect(value) or console.log(value) for bounded output. Use only the declared App tools through tools[name](input). Business tools take { args } for single-view tools or { view_id, args } for multi-view tools.',
-        'Use imports to load frozen JSON into refs for this run. Importing "contacts.list.people" makes it available as refs.contacts.list.people. To pass a selected value directly, put ref("contacts.list.people[0]") at its position inside args. Ref markers expire at the end of the run.',
+        'List bare addresses in imports to load frozen JSON into refs. For example, import "contacts.list.people", then pass refs.contacts.list.people[0] directly inside args. Imported values are ordinary JSON; save, compute with, or reuse them across runs. Only new reads need a current Ref grant.',
         'Only the tools already published in this request are callable. Check child receipts before retrying.',
         'A tool failure rejects with ToolCallError. Catch it to read toolName, code and message and continue.',
     ].join('\n');
@@ -66,17 +65,17 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
         const subcalls: Array<{ invocationId: string; toolName: string; status: string; admitted?: boolean; code?: string }> = [];
         const pending: PendingAppReceipt[] = [];
         const result = await executor({
-            code, ...(reset ? { reset: true } : {}), names: sdk.names, ...(systemNames.length ? { systemNames } : {}), inputs, signal,
+            code, ...(reset ? { reset: true } : {}), names: sdk.names, inputs, signal,
             recheck() {
                 const current = turn.readRefs(imports);
                 if (current.status === 'rejected' && current.issue.code === 'REF_READ_CAPACITY')
                     return consoleInputCapacity;
                 if (current.status === 'rejected') return current.issue;
             },
-            async invoke(name, args, slot, cancellation, refSlots) {
+            async invoke(name, args, slot, cancellation) {
                 const id = identifyInvocation(callId, slot);
                 if (!bindings.has(name)) return reject(id, 'TOOL_NOT_AVAILABLE', 'Choose a Tool declared for this program.');
-                const called = await dispatch(name, args, slot, cancellation, refSlots);
+                const called = await dispatch(name, args, slot, cancellation);
                 const { result, receipt } = called;
                 if (called.pending) pending.push(called.pending);
                 subcalls.push({ invocationId: id, toolName: name, status: receipt?.status ?? (called.pending ? 'pending' : result.outcomeStatus ?? 'unknown'),

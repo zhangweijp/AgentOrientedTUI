@@ -10,7 +10,7 @@ type Compiled = { declarations: ReadonlyMap<string, Kind>; getters: readonly (()
 const prefix = '__$binding_';
 const valuesName = prefix + 'vals';
 const gettersName = prefix + 'getters';
-const runBindings = new Set(['refs', 'ref', 'tools', 'inspect', 'console', 'ToolCallError']);
+const runBindings = new Set(['refs', 'tools', 'inspect', 'console', 'ToolCallError']);
 
 function bindingNames(pattern: Pattern, visit: (identifier: Identifier) => void): void {
     switch (pattern.type) {

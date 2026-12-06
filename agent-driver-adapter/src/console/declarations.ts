@@ -34,7 +34,7 @@ function scalar(value: unknown, path: string): string {
     throw new UnsupportedSchema(path);
 }
 
-function schemaType(schema: unknown, path: string, untyped: string, position: 'root' | 'value' = 'value'): string {
+function schemaType(schema: unknown, path: string, untyped: string): string {
     if (schema === undefined) return untyped;
     if (!object(schema)) throw new UnsupportedSchema(path);
     for (const name of Object.keys(schema)) if (!schemaKeys.has(name)) throw new UnsupportedSchema(field(path, name));
@@ -42,7 +42,7 @@ function schemaType(schema: unknown, path: string, untyped: string, position: 'r
     if (Object.hasOwn(schema, 'const')) constraints.push(scalar(schema.const, path + '.const'));
     if (Array.isArray(schema.enum)) constraints.push(schema.enum.map((value, index) => scalar(value, path + '.enum[' + index + ']')).join(' | '));
     if (Array.isArray(schema.anyOf)) {
-        constraints.push(schema.anyOf.map((branch, index) => schemaType(branch, path + '.anyOf[' + index + ']', untyped, position)).join(' | '));
+        constraints.push(schema.anyOf.map((branch, index) => schemaType(branch, path + '.anyOf[' + index + ']', untyped)).join(' | '));
     }
     let base: string | undefined;
     switch (schema.type) {
@@ -66,8 +66,8 @@ function schemaType(schema: unknown, path: string, untyped: string, position: 'r
             const required = new Set(Array.isArray(schema.required) ? schema.required : []);
             const entries = Object.entries(object(schema.properties) ? schema.properties : {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
             const fields = entries.map(([name, prop]) =>
-                'readonly ' + key(name) + (required.has(name) ? ': ' : '?: ') + (position === 'root' ? slotType(prop, field(path + '.properties', name)) : schemaType(prop, field(path + '.properties', name), untyped)));
-            const extra = 'Readonly<Record<string, ' + (schema.additionalProperties === false ? 'never' : position === 'root' ? 'BusinessArgument' : untyped) + '>>';
+                'readonly ' + key(name) + (required.has(name) ? ': ' : '?: ') + schemaType(prop, field(path + '.properties', name), untyped));
+            const extra = 'Readonly<Record<string, ' + (schema.additionalProperties === false ? 'never' : untyped) + '>>';
             base = fields.length ? '{ ' + fields.join('; ') + ' }' : extra;
             if (fields.length && schema.additionalProperties !== false) base += ' & ' + extra;
             break;
@@ -78,15 +78,10 @@ function schemaType(schema: unknown, path: string, untyped: string, position: 'r
     return types.length > 1 ? types.map(type => '(' + type + ')').join(' & ') : types[0] ?? untyped;
 }
 
-function slotType(schema: unknown, path: string): string {
-    const literal = schemaType(schema, path, 'JsonValue');
-    return literal === 'JsonValue' ? 'BusinessArgument' : 'Argument<' + literal + '>';
-}
-
 function inputType(tool: ConsoleToolDeclaration): string {
     const schema = tool.businessSchema;
     if (tool.system) return schemaType(schema, '$', 'JsonValue');
-    const business = schemaType(schema, '$', 'JsonValue', 'root');
+    const business = schemaType(schema, '$', 'JsonValue');
     if (tool.multiplicity === 'single') return '{ readonly args: ' + business + ' }';
     return '{ readonly view_id: string; readonly args: ' + business + ' }';
 }
@@ -118,11 +113,6 @@ function refsType(refs: readonly PresentedRef[]): string {
 export const RUN_CODE = 'run_code';
 const types = [
     'type JsonValue = null | boolean | number | string | readonly JsonValue[] | { readonly [key: string]: JsonValue };',
-    'declare const refArgument: unique symbol;',
-    'type RefArgument = { readonly [refArgument]: true };',
-    'type Argument<T> = RefArgument | (T extends object ? { readonly [I in keyof T]: Argument<T[I]> } : T);',
-    'type BusinessArgument = RefArgument | null | boolean | number | string | readonly BusinessArgument[] | { readonly [key: string]: BusinessArgument };',
-    'declare function ref(address: string): RefArgument;',
     'type Imported<T> = T extends readonly (infer E)[] ? T | { readonly [i: number]: Imported<E> | undefined } : T extends object ? { readonly [K in keyof T]?: Imported<T[K]> } : T;',
     'declare function inspect(...values: unknown[]): void;',
     'declare class ToolCallError extends Error {',

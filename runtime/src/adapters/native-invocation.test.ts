@@ -20,9 +20,9 @@ it.each(nativeRefEncoding)('decodes Native wire envelope for $name', ({ multipli
     expect(routeBusinessInvocation(route, wire, 'call', { kind: 'native' })).toEqual({ status: 'ready', invocation: {
         kind: 'tool', appId, toolId: 'edit', viewId, invocationId: 'call', args, ...(refSlots ? { refSlots } : {}),
     } });
-    const { refSlots: slots, ...input } = wire;
-    expect(routeBusinessInvocation(route, input, 'call', { kind: 'ptc', refSlots: slots })).toEqual({ status: 'ready', invocation: {
-        kind: 'tool', appId, toolId: 'edit', viewId, invocationId: 'call', args: wire.args, ...(refSlots ? { refSlots } : {}),
+    const { refSlots: _slots, ...input } = wire;
+    expect(routeBusinessInvocation(route, input, 'call', { kind: 'ptc' })).toEqual({ status: 'ready', invocation: {
+        kind: 'tool', appId, toolId: 'edit', viewId, invocationId: 'call', args: wire.args,
     } });
 });
 

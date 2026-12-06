@@ -4,7 +4,6 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { inspect as print } from 'node:util';
 import { createContext, runInContext } from 'node:vm';
-import { parseRefAddress } from '@aotui/core/host';
 import { ScopedReplScopes } from './scoped-repl.js';
 import { clipText, frame, MAX_CALLS, MAX_LOGS, OUTPUT_BYTES, readFrames, record, VERSION, writeFrame } from './program-wire.js';
 
@@ -19,8 +18,6 @@ class ToolCallError extends ProgramError {
 }
 const empty = Object.freeze(Object.create(null) as Record<string, unknown>);
 const noTools = Object.freeze(Object.create(null) as Run['tools']);
-const partial = new WeakSet<object>();
-const markers = new WeakMap<object, { runId: number; address: string }>();
 const prototypes = new Set<object | null>([null, Object.prototype, Array.prototype,
     runInContext('Object.prototype', context), runInContext('Array.prototype', context)]);
 type Pending = { resolve(value: unknown): void; reject(code: string, message: string): void };
@@ -59,19 +56,10 @@ function log(...values: unknown[]): void {
     }
 }
 const console = Object.freeze({ log, info: log, warn: log, error: log, debug: log });
-function ref(address: unknown): object {
-    const run = executing.getStore();
-    if (!run || run !== active) throw new TypeError('Create a Ref in the current Console run.');
-    if (typeof address !== 'string' || !parseRefAddress(address)) throw new TypeError('Supply a bare Ref address.');
-    const marker: object = Object.freeze(Object.create(null));
-    markers.set(marker, { runId: run.id, address });
-    return marker;
-}
 Object.defineProperties(context, {
     ToolCallError: { value: ToolCallError },
     inspect: { value: log },
     console: { value: console },
-    ref: { value: ref },
     refs: { get: () => executing.getStore() === active ? active?.refs ?? empty : empty },
     tools: { get: () => executing.getStore() === active ? active?.tools ?? noTools : noTools },
 });
@@ -83,34 +71,19 @@ function freezeRefs(value: unknown): void {
     Object.freeze(value);
 }
 
-/** Validate actual JSON and forbid passing a synthetic Ref branch as a business object. */
-function copyArguments(value: unknown, runId: number, isSystem: boolean) {
+/** Capture bounded plain JSON; imported data is no different from any other value. */
+function copyArguments(value: unknown) {
     let nodes = 0, bytes = 0;
-    const refSlots: string[] = [];
     const seen = new WeakSet<object>();
     const bounded = (size: number) => {
         bytes += size;
         if (bytes > 128 * 1024) throw new TypeError('Tool arguments exceed the Console limit.');
     };
-    const walk = (item: unknown, depth: number, path?: (string | number)[]): unknown => {
+    const walk = (item: unknown, depth: number): unknown => {
         if (++nodes > 5_000 || depth > 32) throw new TypeError('Tool arguments exceed the Console limit.');
         if (typeof item === 'string') { bounded(Buffer.byteLength(item)); return item; }
         if (item === null || typeof item === 'boolean' || (typeof item === 'number' && Number.isFinite(item))) return item;
         if (!item || typeof item !== 'object' || seen.has(item)) throw new TypeError('Tool arguments must be JSON values.');
-        const marker = markers.get(item);
-        if (marker) {
-            if (marker.runId !== runId) throw new TypeError('This Ref marker belongs to an ended run. Call ref(address) again.');
-            if (!path?.length) throw new TypeError('Use ref(address) inside the business args object.');
-            const slot = path.map((part, index) => {
-                if (typeof part === 'number') return '[' + part + ']';
-                if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(part)) return (index === 0 ? '' : '.') + part;
-                return '[' + JSON.stringify(part) + ']';
-            }).join('');
-            bounded(Buffer.byteLength(marker.address) + Buffer.byteLength(slot));
-            refSlots.push(slot);
-            return marker.address;
-        }
-        if (partial.has(item)) throw new TypeError('Select leaves from a partial Ref, then build a business value explicitly.');
         if (!prototypes.has(Object.getPrototypeOf(item))) throw new TypeError('Tool arguments must be plain JSON objects or arrays.');
         seen.add(item);
         const fields = Object.getOwnPropertyDescriptors(item);
@@ -124,36 +97,15 @@ function copyArguments(value: unknown, runId: number, isSystem: boolean) {
                 (array && (!/^(0|[1-9][0-9]*)$/.test(key) || Number(key) >= item.length)))
                 throw new TypeError('Tool arguments must have only JSON data properties.');
             bounded(Buffer.byteLength(key));
-            path?.push(array ? Number(key) : key);
-            result[key] = walk(fields[key]!.value, depth + 1, path);
-            path?.pop();
+            const child = fields[key]!.value;
+            // Count business nesting from args, as before; the outer routing envelope is not a business level.
+            result[key] = walk(child, item === value && key === 'args' && record(child) ? 0 : depth + 1);
         }
         seen.delete(item);
         return array ? Object.values(result) : result;
     };
     if (!record(value)) throw new TypeError('Supply a JSON object as Tool arguments.');
-    if (isSystem) return { args: walk(value, 0) };
-    if (markers.get(value)) throw new TypeError('Use ref(address) inside the business args object.');
-    if (partial.has(value)) throw new TypeError('Select leaves from a partial Ref, then build a business value explicitly.');
-    if (!prototypes.has(Object.getPrototypeOf(value))) throw new TypeError('Tool arguments must be plain JSON objects or arrays.');
-    seen.add(value);
-    const fields = Object.getOwnPropertyDescriptors(value);
-    const keys = Reflect.ownKeys(fields);
-    const envelope: Record<string, unknown> = Object.create(null);
-    nodes++;
-    for (const key of keys) {
-        if (typeof key !== 'string' || !fields[key]?.enumerable || !('value' in fields[key]!))
-            throw new TypeError('Tool arguments must have only JSON data properties.');
-        bounded(Buffer.byteLength(key));
-        const raw = fields[key]!.value;
-        if (key === 'args' && record(raw) && !markers.get(raw)) {
-            envelope[key] = walk(raw, 0, []);
-        } else {
-            envelope[key] = walk(raw, 1);
-        }
-    }
-    seen.delete(value);
-    return { args: envelope, ...(refSlots.length ? { refSlots } : {}) };
+    return walk(value, 0);
 }
 
 function programFailure(error: unknown) {
@@ -164,37 +116,20 @@ function programFailure(error: unknown) {
 }
 
 function begin(id: number, program: Record<string, unknown>): void {
-    if (typeof program.code !== 'string' || !Array.isArray(program.names) || !record(program.refs) || !Array.isArray(program.paths) ||
-        (program.systemNames !== undefined && !Array.isArray(program.systemNames)))
+    if (typeof program.code !== 'string' || !Array.isArray(program.names) || !record(program.refs))
         throw new Error('Invalid Console initialization.');
-    const systemNames = new Set<string>();
-    for (const systemName of program.systemNames ?? []) {
-        if (typeof systemName !== 'string') throw new Error('Invalid Console system Tool name.');
-        systemNames.add(systemName);
-    }
     const refs = program.refs;
-    partial.add(refs);
-    for (const path of program.paths) {
-        if (!Array.isArray(path)) throw new Error('Invalid Console Ref path.');
-        let branch = refs;
-        for (const segment of path.slice(0, -1)) {
-            if (typeof segment !== 'string' || !record(branch[segment])) throw new Error('Invalid Console Ref branch.');
-            branch = branch[segment] as Record<string, unknown>;
-            partial.add(branch);
-        }
-    }
     freezeRefs(refs);
     const tools = Object.create(null) as Run['tools'];
     const run: Run = { id, refs, tools, calls: new Map(), sent: 0, bytes: 0, logs: 0, truncated: false };
     for (const name of program.names) {
         if (typeof name !== 'string') throw new Error('Invalid Console Tool name.');
-        const isSystem = systemNames.has(name);
         tools[name] = async args => {
             if (run !== active || executing.getStore() !== run) throw new ToolCallError(name, 'CONSOLE_TOOL_SCOPE_ENDED', stale);
             if (run.sent >= MAX_CALLS) throw new Error('Console Tool call limit reached.');
-            const detached = copyArguments(args, run.id, isSystem);
+            const detached = copyArguments(args);
             const id = run.sent + 1;
-            const message = frame({ type: 'invoke', run: run.id, id, name, ...detached });
+            const message = frame({ type: 'invoke', run: run.id, id, name, args: detached });
             run.sent = id;
             return new Promise((resolve, reject) => {
                 run.calls.set(id, { resolve, reject: (code, message) => reject(new ToolCallError(name, code, message)) });

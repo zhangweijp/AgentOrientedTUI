@@ -17,7 +17,7 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
     [null, Object.prototype].includes(Object.getPrototypeOf(value));
 
 export function routeBusinessInvocation(route: BusinessReceivers | undefined, input: unknown, invocationId: string,
-    encoding: { kind: 'native' } | { kind: 'ptc'; refSlots?: readonly string[] }):
+    encoding: { kind: 'native' | 'ptc' }):
     { status: 'ready'; invocation: Extract<Invocation, { kind: 'tool' }> } | { status: 'rejected'; issue: Issue } {
     const reject = (code: string, message: string, path?: string) =>
         ({ status: 'rejected' as const, issue: { code, message, ...(path === undefined ? {} : { path }) } });
@@ -58,7 +58,7 @@ export function routeBusinessInvocation(route: BusinessReceivers | undefined, in
             return reject('TOOL_INVALID_ARGS', 'Supply business parameters as a plain JSON object in args.', '$.args');
 
         const slotField = Object.hasOwn(fields, 'refSlots') ? fields.refSlots : undefined;
-        let slots = encoding.kind === 'ptc' ? encoding.refSlots : undefined;
+        let slots: readonly string[] | undefined;
         if (slotField) {
             if (!slotField.enumerable || !Object.hasOwn(slotField, 'value') || !Array.isArray(slotField.value))
                 return reject('TOOL_INVALID_ARGS', 'Supply relative paths as an array of strings.', '$.refSlots');

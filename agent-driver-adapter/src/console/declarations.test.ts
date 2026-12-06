@@ -25,14 +25,15 @@ const name = 'workspace-Editor-save';
 const json = <T>(value: T): T => JSON.parse(JSON.stringify(value));
 const declaration = (businessSchema: Schema) => consoleDeclarations([{ name, businessSchema, multiplicity: 'multiple' }], []);
 
-it('derives nested Ref-capable inputs and ordinary values from a JSON business contract', () => {
+it('derives nested plain JSON inputs from a JSON business contract', () => {
     const original = declaration(business);
     expect(declaration(json(business))).toEqual(original);
     expect(original.names).toEqual([name]);
     expect(original.issues).toEqual([]);
-    expect(original.declaration).toContain('readonly item: Argument<string>');
-    expect(original.declaration).toContain('readonly parts: Argument<ReadonlyArray<{ readonly name: string }>>');
-    expect(original.declaration).toContain('readonly ordinary: Argument<string>');
+    expect(original.declaration).not.toMatch(/RefArgument|declare function ref\(/);
+    expect(original.declaration).toContain('readonly item: string');
+    expect(original.declaration).toContain('readonly parts: ReadonlyArray<{ readonly name: string }>');
+    expect(original.declaration).toContain('readonly ordinary: string');
     const schema = { ...business, properties: { ...business.properties as Schema, ordinary: {type:'string',pattern:'^x'} } };
     expect(declaration(schema).issues).toMatchObject([{ tool: name, path: '$.properties.ordinary.pattern' }]);
 });
@@ -43,17 +44,18 @@ it('strictly compiles actual generated declarations and rejects each illegal inp
     const options = { target: 'ES2022', module: 'ESNext', lib: ['ES2022'], types: [],
         strict: true, exactOptionalPropertyTypes: true, skipLibCheck: false, noEmit: true };
     const positive = [
-        'tools["workspace-Editor-save"]({ view_id: "editor_1", args: { choices: [ref("workspace.editor_1.fast")], item: ref("workspace.editor_1.fast"), parts: [{ name: ref("workspace.editor_1.fast") }, { name: "literal" }], ordinary: "$HOME" } });',
-        'tools["workspace-Editor-save"]({ view_id: "editor_1", args: { choices: ref("workspace.editor_1.all"), item: "literal", parts: [], ordinary: "plain" } });',
+        'tools["workspace-Editor-save"]({ view_id: "editor_1", args: { choices: ["fast"], item: "fast", parts: [{ name: "fast" }, { name: "literal" }], ordinary: "$HOME" } });',
+        'tools["workspace-Editor-save"]({ view_id: "editor_1", args: { choices: ["fast"], item: "literal", parts: [], ordinary: "plain" } });',
     ];
     const negative = [
-        'tools["workspace-Editor-save"]({ args: { choices: ["fast"], item: ref("workspace.editor_1.x"), parts: [], ordinary: "plain" } });',
-        'tools["workspace-Editor-save"]({ view_id: ref("workspace.editor_1.x"), args: { choices: ["fast"], item: ref("workspace.editor_1.x"), parts: [], ordinary: "plain" } });',
-        'tools["workspace-Editor-save"]({ view_id: "editor_1", choices: ["fast"], item: ref("workspace.editor_1.x"), parts: [], ordinary: "plain" });',
-        'tools["workspace-Editor-save"]({ view_id: "editor_1", args: { choices: [true], item: ref("workspace.editor_1.x"), parts: [], ordinary: "plain" } });',
+        'ref("workspace.editor_1.fast");',
+        'tools["workspace-Editor-save"]({ args: { choices: ["fast"], item: "literal", parts: [], ordinary: "plain" } });',
+        'tools["workspace-Editor-save"]({ view_id: 42, args: { choices: ["fast"], item: "literal", parts: [], ordinary: "plain" } });',
+        'tools["workspace-Editor-save"]({ view_id: "editor_1", choices: ["fast"], item: "literal", parts: [], ordinary: "plain" });',
+        'tools["workspace-Editor-save"]({ view_id: "editor_1", args: { choices: [true], item: "literal", parts: [], ordinary: "plain" } });',
         'tools["workspace-Editor-save"]({ view_id: "editor_1", args: { choices: ["fast"], item: 4, parts: [], ordinary: "plain" } });',
-        'tools["workspace-Editor-save"]({ view_id: "editor_1", args: { choices: ["fast"], item: ref("workspace.editor_1.x"), parts: "$ref.x", ordinary: "plain" } });',
-        'tools["workspace-Editor-save"]({ view_id: "editor_1", args: { choices: ["fast"], item: ref("workspace.editor_1.x"), parts: [], ordinary: "plain", optional: undefined } });',
+        'tools["workspace-Editor-save"]({ view_id: "editor_1", args: { choices: ["fast"], item: "literal", parts: "$ref.x", ordinary: "plain" } });',
+        'tools["workspace-Editor-save"]({ view_id: "editor_1", args: { choices: ["fast"], item: "literal", parts: [], ordinary: "plain", optional: undefined } });',
     ];
     try {
         writeFileSync(config, JSON.stringify({ compilerOptions: options, files: ['case.ts'] }));
@@ -101,13 +103,13 @@ it('separates outer routing from business view_id, args, and refSlots in both si
     const options = { target: 'ES2022', module: 'ESNext', lib: ['ES2022'], types: [],
         strict: true, exactOptionalPropertyTypes: true, skipLibCheck: false, noEmit: true };
     const positive = [
-        'tools["app-Page-edit"]({ view_id: "page_1", args: { view_id: ref("app.page_1.id"), args: "payload", refSlots: [ref("app.page_1.slot")] } });',
-        'tools["app-Root-save"]({ args: { view_id: "business-id", args: ref("app.root.arg"), refSlots: ["a"] } });',
+        'tools["app-Page-edit"]({ view_id: "page_1", args: { view_id: "business-id", args: "payload", refSlots: ["a"] } });',
+        'tools["app-Root-save"]({ args: { view_id: "business-id", args: "payload", refSlots: ["a"] } });',
         'tools["system-inspect_ref"]({ address: "app.page_1.id", mode: "schema" });',
     ];
     const negative = [
         'tools["app-Page-edit"]({ view_id: "page_1", args: { view_id: "b", args: "a", refSlots: [] }, refSlots: [] });',
-        'tools["app-Page-edit"]({ view_id: ref("app.page_1.id"), args: { view_id: "b", args: "a", refSlots: [] } });',
+        'tools["app-Page-edit"]({ view_id: 42, args: { view_id: "b", args: "a", refSlots: [] } });',
         'tools["app-Root-save"]({ view_id: "root", args: { view_id: "b", args: "a", refSlots: [] } });',
         'tools["system-inspect_ref"]({ args: { address: "app.page_1.id", mode: "schema" } });',
     ];

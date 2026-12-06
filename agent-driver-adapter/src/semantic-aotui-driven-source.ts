@@ -550,15 +550,14 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                         const bound = binding!;
                         if (name === RUN_CODE && consoleTool) {
                             const cancellation = signal ? AbortSignal.any([signal, consoleLifetime.signal]) : consoleLifetime.signal;
-                            return consoleTool.execute(args, callId, active, cancellation, async (child, input, slot, childSignal, refSlots) => {
+                            return consoleTool.execute(args, callId, active, cancellation, async (child, input, slot, childSignal) => {
                                 const id = bound.deriveInvocationId(callId, slot);
                                 if (child === INSPECT_REF && inspectTool) {
-                                    if (refSlots?.length) return { result: unavailable(child, id, 'REF_INSPECTION_INVALID', 'Supply a literal bare address.') };
                                     return { result: await this.nativeResult(bound, projected.adoption, active, inspectTool,
                                         input, id, childSignal) };
                                 }
                                 let invoked;
-                                try { invoked = await bound.invokePtc(child, input, refSlots, callId, slot, { signal: childSignal }); }
+                                try { invoked = await bound.invokePtc(child, input, callId, slot, { signal: childSignal }); }
                                 catch (error) { return { result: dispatchFailure(child, id, error) }; }
                                 return invoked.kind === 'invocation' ? this.routedResult(child, id, invoked.result) :
                                     { result: unavailable(child, id, invoked.issue.code, invoked.issue.message), admitted: false };

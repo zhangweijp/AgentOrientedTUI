@@ -80,7 +80,7 @@ async function verifyPython(left, right, parent) {
         assert.equal(await readFile(b, 'utf8'), 'Original A');
         native.turn.release();
         const ptc = await choose();
-        const edited = complete((await ptc.bound.invokePtc(name, { view_id: ptc.target, args: { text: 'Written by PTC' } }, undefined, 'edit', 1)).result);
+        const edited = complete((await ptc.bound.invokePtc(name, { view_id: ptc.target, args: { text: 'Written by PTC' } }, 'edit', 1)).result);
         assert.deepEqual(await app.readReceipt({ turnId: edited.turnId, invocationId: edited.invocationId }), edited);
         assert.equal(await readFile(a, 'utf8'), 'Original A');
         assert.equal(await readFile(b, 'utf8'), 'Written by PTC');
@@ -177,7 +177,7 @@ async function verify(layout) {
         issue(await turn.invoke({ kind: 'tool', invocationId: native.result.invocationId, appId: app.appId,
             toolId: tool.id, viewId: entry.observation.views[0].id, args: { text: source }, refSlots: ['text'] }), 'INVOCATION_ALREADY_ADMITTED');
         assert.deepEqual(await app.readReceipt({ turnId: native.result.turnId, invocationId: native.result.invocationId }), native.result);
-        const ptc = slot => bound.invokePtc(name, { args: { text: 'Slot ' + slot } }, undefined, 'compose', slot);
+        const ptc = slot => bound.invokePtc(name, { args: { text: 'Slot ' + slot } }, 'compose', slot);
         const one = await ptc(1), two = await ptc(2);
         assert.equal(one.result?.status, 'completed', JSON.stringify(one));
         assert.equal(two.result?.status, 'completed', JSON.stringify(two));

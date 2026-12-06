@@ -60,14 +60,14 @@
 
 - Ref 表达 App 在本轮愿意披露的冻结 JSON。每项 Ref 必须声明值的 Schema。业务私有数据由 App 保存在私有状态或执行 Context。业务身份与归属由 App 管理。Planning 摘要提供 `id`，业务工具按声明接收普通字符串 `plan_id`、`phase_id` 或 `task_id`。
 - 正文可用 `[标签](id)` 或 `[标签](id[index])` 表达选择。加上原 View 的 App 与页 ID 得到裸地址 `app_id.view_id.ref_id` 和可选子路径。点号使用 ASCII 标识符，其他键用 JSON 方括号，例如 `["display.name"]`。地址和键须为良构 Unicode。[Ref 地址规范](core/REF-ADDRESS.md)
-- Native 将裸地址写在 `args` 的目标位置，外层 `refSlots` 列出相对路径，无引用写 `[]`。Console 在同一业务位置使用 `ref(address)`，本次运行自动生成槽位。Agent 也可导入完整 JSON 后读取和计算。未标记的值原样传递。工具绑定和 Ref 标记限当前程序。
+- Native 将裸地址写在 `args` 的目标位置，外层 `refSlots` 列出相对路径，无引用写 `[]`。Console 通过 `imports` 读取原轮授权的冻结 JSON，用 `refs.app_id.view_id.ref_id` 等普通属性访问直接传递业务值。数据可保存、计算、跨程序使用；仅工具绑定限当前程序。Console 不生成 `refSlots`，Native 未标记的值仍原样传递。
 - 采用的原 Turn 决定可读取的 Ref 根。单读返回冻结值或原根 Schema 及请求路径。批读 `readRefs()` 读取全部已选根，`[]` 选取零项。源页或 App 关闭后，仍可按有效原 Turn 读取原值。跨页显式传值另核对 Host 对原接收打开的授权。Core 校验最终业务参数，App 核对当前业务状态、归属和权限。
 
 ### Snapshot、Turn、调用与收据
 
 - App 端同步捕获完整 Frame 并原子提交。Context 是复制并深冻结的 JSON，用于同次 `enabled`、`execute` 和 `onClose`。App 通过实例闭包使用活服务，并在执行时复核权限和业务版本。失败提交明确报告投影故障，由下一次完整提交恢复。
 - `desktop.beginTurn()` 同步创建一个 Preparing Turn。每个 coordinator 同时持有一个未释放的正式 Turn。一次 `turn.observe(apps)` 结算各原实例的观察结果，提供同源的只读正文、Ref 与工具元数据。Runtime 持有原数据和执行依据。`preview()` 为纯预览。
-- Host 按最终请求和原实例选择 `views: [{viewId, toolIds}]`、`refs`、`closeViewIds`。标准 Host 从这份逐页工具选择生成 Native 与 PTC 的呈现，两条路由按同一份原轮授权派发。按入口为同一工具指定不同接收页的选择须在采用前拒绝。程序化调用以 `args` 承载 JSON，只有 `refSlots` 标记的业务参数位置从原 Turn 解析。标准呈现的选择绑定原 Turn。`turn.adopt` 把同一 Turn 转为 Active。纯选择失败可在同一 Preparing Turn 修正。释放原轮后才能开始下一轮。`turn.release()` 同步释放逻辑槽位，Runtime 跟随实际结束归还迟到持有。Native、Console 和直接调用共享同一份采用选择。
+- Host 按最终请求和原实例选择 `views: [{viewId, toolIds}]`、`refs`、`closeViewIds`。标准 Host 从这份逐页工具选择生成 Native 与 PTC 的呈现，两条路由按同一份原轮授权派发。按入口为同一工具指定不同接收页的选择须在采用前拒绝。程序化调用以 `args` 承载普通业务 JSON。低级调用与 Native 的 `refSlots` 标记位置从原 Turn 解析；Console 在导入时读取原 Turn 数据，之后只传普通值。标准呈现的选择绑定原 Turn。`turn.adopt` 把同一 Turn 转为 Active。纯选择失败可在同一 Preparing Turn 修正。释放原轮后才能开始下一轮。`turn.release()` 同步释放逻辑槽位，Runtime 跟随实际结束归还迟到持有。Native、Console 和直接调用共享同一份采用选择。
 - Turn 保留当时的实际授权、冻结数据和执行目标。新派发须通过 Host 执行授权、目标 App 当前可执行状态和接收页打开身份检查。`readRefs()` 读取本轮选定的冻结值，显式空数组选取零项。整批必须符合原选取和大小边界。
 - 单 App 实例同时只受理一个实际业务操作，另一 App 可独立工作。在同一有效 Turn 和 App 实例内，再次提交已受理的局部 `invocationId` 返回 `INVOCATION_ALREADY_ADMITTED`，收据正文过期后仍保留防重记录。用 `desktop.readReceipt({ appId, instanceId, turnId, invocationId })` 查询原收据，其中 `turnId` 取原 Turn 的 `id`。不同 Turn 可各自使用相同局部 ID。
 - Host 负责一批普通模型 Tool Call 的调度与结果收集：同一原 App 实例按调用顺序串行派发，跨 App 独立操作可并行；统一反馈各调用的真实结果。Runtime 不感知模型批次、不提供隐式队列，保留 `INVOCATION_BUSY`。普通调用共享原 Turn，不因上一调用更新页面自动刷新原 Context、Ref 或资格；等待结束不等于实际执行结束。

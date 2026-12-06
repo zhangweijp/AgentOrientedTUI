@@ -69,7 +69,7 @@ Runtime 把**低级机制入口**与**可选标准呈现层**严格分离：
 
 在 `finally` 调用 `turn.release()`。释放立即归还 Preparing 槽位，Runtime 负责晚到结果与实际资源归还。已经进入的业务继续按真实执行合同结算。
 
-标准绑定通过 `invokeNative(name, args, callId, options?)` 执行原请求的 Native 调用和系统操作。Native 和 PTC 业务工具将参数放入 `args`。multiple 工具在信封上用 `view_id` 选页。Native 用 `refSlots` 列出 `args` 中存放裸 Ref 地址的位置。生成的信封要求该字段，无引用写 `[]`。例如 `{args: { invitation: { person: "contacts.list.people[0]" } }, refSlots: ["invitation.person"]}`。低级 `turn.invoke` 接收相同的 `args`、可省略的字符串路径列表和原接收页 `viewId`。`inspectRef` 和 `readRefs` 也使用裸地址。可信外部 PTC 集成从 `ptcTools` 取原业务 Schema，按 `adoption` 中同一份逐页 `toolIds` 限制接收者并提交显式槽位。内置 Console 使用绑定的 `invokePtc`。双入口共享同一份逐页接收集合，单入口轮次拒绝未启用通道的调用。
+标准绑定通过 `invokeNative(name, args, callId, options?)` 执行原请求的 Native 调用和系统操作。Native 和 PTC 业务工具将参数放入 `args`。multiple 工具在信封上用 `view_id` 选页。Native 用 `refSlots` 列出 `args` 中存放裸 Ref 地址的位置。生成的信封要求该字段，无引用写 `[]`。例如 `{args: { invitation: { person: "contacts.list.people[0]" } }, refSlots: ["invitation.person"]}`。低级 `turn.invoke` 接收相同的 `args`、可省略的字符串路径列表和原接收页 `viewId`。`inspectRef` 和 `readRefs` 也使用裸地址。PTC 集成从 `ptcTools` 取原业务 Schema，按 `adoption` 中同一份逐页 `toolIds` 限制接收者；通过 `readRefs` 读取选中的冻结 JSON 后，使用 `invokePtc(name, args, callId, consoleSlot, options?)` 传递普通业务值，不提交槽位。内置 Console 的 `imports` 即完成原轮 Ref 读取。双入口共享同一份逐页接收集合，单入口轮次拒绝未启用通道的调用。
 
 标准窗口操作核对原 App 实例、View opening 和布局后返回 `windowTransition`。Host 复核布局修订并保存展开或折叠状态。当前批次继续使用原 Turn 的选择，下一次请求按预算决定正文、提示或管理目录。独立关页返回真实调用结果，`removal: "unconfirmed"` 表示等待下一次观察确认页面消失。`close_app` 返回真实关闭结算或等待状态。
 

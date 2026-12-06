@@ -18,7 +18,7 @@ async function installedConsole() {
 }
 
 const program = (code: string, overrides: Partial<ConsoleProgram> = {}): ConsoleProgram => ({
-    code, names: [], inputs: { status: 'ready', refs: {}, paths: [] },
+    code, names: [], inputs: { status: 'ready', refs: {} },
     signal: new AbortController().signal, recheck() { return undefined; },
     async invoke() { throw Error('No Tool registered'); },
     ...overrides,

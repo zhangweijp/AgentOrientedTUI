@@ -30,7 +30,7 @@ export interface BoundPresentation {
     readonly turnId: string;
     deriveInvocationId(callId: string, consoleSlot?: number): string;
     invokeNative(name: string, args: unknown, callId: string, options?: NativeInvocationOptions): Promise<StandardInvocationResult>;
-    invokePtc(name: string, args: unknown, refSlots: readonly string[] | undefined, callId: string, consoleSlot: number,
+    invokePtc(name: string, args: unknown, callId: string, consoleSlot: number,
         options?: WaitOptions): Promise<BusinessResult>;
 }
 
@@ -325,7 +325,7 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
             result.issue.path?.startsWith('$.args')) {
             const hint = encoding.kind === 'native'
                 ? ' To pass a Ref, put its bare address in args and list that position in refSlots.'
-                : ' To pass a Ref, use ref("app_id.view_id.ref_id").';
+                : ' Import the selected Ref in run_code and pass its JSON value from refs directly.';
             return { kind: 'invocation', result: Object.freeze({ ...result, issue: Object.freeze({
                 ...result.issue, message: result.issue.message + hint,
             }) }) };
@@ -439,13 +439,13 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
             { kind: 'windowTransition', action: 'collapseApp', target, note: collapseNote };
     }
 
-    async function invokePtc(name: string, args: unknown, refSlots: readonly string[] | undefined, callId: string, consoleSlot: number,
+    async function invokePtc(name: string, args: unknown, callId: string, consoleSlot: number,
         wait?: WaitOptions): Promise<BusinessResult> {
         if (!turn.isCurrent) return inactiveCall();
         if (!nonEmpty(callId) || !Number.isSafeInteger(consoleSlot) || consoleSlot < 1)
             return reject('INVOCATION_INVALID', 'Supply the parent callId and a positive Console child slot.');
         return invokeBusiness(entrances.has('ptc') ? business.get(name) : undefined, args,
-            deriveInvocationId(callId, consoleSlot), { kind: 'ptc', refSlots }, wait);
+            deriveInvocationId(callId, consoleSlot), { kind: 'ptc' }, wait);
     }
 
     const adopted = turn.adopt(prepared.selection);

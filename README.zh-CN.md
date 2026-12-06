@@ -194,7 +194,7 @@ cat file.txt
 
 `JY Chen` 是可读标签。
 
-页内标记 `contacts[2]` 与外层 View 的 ID 组成裸地址 `wechat.contacts.contacts[2]`。Native 调用在业务参数内填写地址，再在 `refSlots` 标记该位置。Console 可在同一位置用 `ref("wechat.contacts.contacts[2]")`。
+页内标记 `contacts[2]` 与外层 View 的 ID 组成裸地址 `wechat.contacts.contacts[2]`。Native 调用在业务参数内填写地址，再在 `refSlots` 标记该位置。Console 在 `imports` 中列出 `wechat.contacts.contacts`，直接使用 `refs.wechat.contacts.contacts[2]` 作为普通业务值。
 
 这一步把“看见一个名字”变成了“绑定到一个真实对象”。
 

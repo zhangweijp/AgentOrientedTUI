@@ -198,7 +198,7 @@ The crucial step is not the label by itself, but the typed reference:
 
 `JY Chen` is the readable label.
 
-The local marker `contacts[2]` and the enclosing View’s IDs give the bare address `messaging.contacts.contacts[2]`. Use it at the selected argument position and list that position in `refSlots`. Console code can use `ref("messaging.contacts.contacts[2]")` at the same position.
+The local marker `contacts[2]` and the enclosing View’s IDs give the bare address `messaging.contacts.contacts[2]`. Use it at the selected argument position and list that position in `refSlots`. Console code imports `messaging.contacts.contacts` and passes `refs.messaging.contacts.contacts[2]` directly as an ordinary value.
 
 That turns "seeing a name" into "binding to a concrete object."
 

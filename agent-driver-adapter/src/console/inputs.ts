@@ -2,7 +2,7 @@ import { checkWireJson, type Issue, type JsonValue, type RefValue, type Turn } f
 
 type InputPath = Omit<RefValue, 'value'>;
 type Tree = Record<string, JsonValue>;
-export type ConsoleInputs = Readonly<{ status: 'ready'; refs: Tree; paths: readonly InputPath[] }> |
+export type ConsoleInputs = Readonly<{ status: 'ready'; refs: Tree }> |
     Readonly<{ status: 'rejected'; issue: Issue }>;
 
 export const consoleInputCapacity = { code: 'CONSOLE_INPUT_CAPACITY', message: 'Console inputs exceed the limit. Supply a smaller imports list.' };
@@ -25,7 +25,7 @@ export function prepareConsoleInputs(turn: Pick<Turn, 'readRefs'>, imports?: rea
         for (const key of keys) node = (node[key] ??= Object.create(null)) as Tree;
         node[leaf] = value;
     }
-    const result = { status: 'ready' as const, refs, paths };
+    const result = { status: 'ready' as const, refs };
     try {
         checkWireJson(result, { maxDepth: 40, maxNodes: 12_000, maxCanonicalBytes: 128 * 1024 }, true);
         return result;

@@ -161,9 +161,10 @@ async function consoleMatrix(parent, child) {
     try {
         const nested = parent === 'new';
         const code = nested
-            ? 'inspect(await tools.edit({args:{person:{name:ref("origin.page.name")}}}));'
+            ? 'inspect(await tools.edit({args:{person:{name:refs.origin.page.name}}}));'
             : 'inspect(await tools.edit({args:{name:ref("origin.page.name")}}));';
-        result = await executor({ code, names: ['edit'], inputs: { status: 'ready', refs: {}, paths: [] },
+        result = await executor({ code, names: ['edit'], inputs: nested ? { status: 'ready', refs: { origin: { page: { name: 'original value' } } } }
+            : { status: 'ready', refs: {}, paths: [] },
             signal: new AbortController().signal, recheck() {},
             async invoke(name, args, id, signal, refSlots) {
                 calls.push({ name, args, refSlots });
@@ -173,7 +174,7 @@ async function consoleMatrix(parent, child) {
         if (compatible(parent, child)) {
             assert.equal(result.error, undefined, JSON.stringify(result));
             assert.deepEqual(calls, nested
-                ? [{ name: 'edit', args: { args: { person: { name: 'origin.page.name' } } }, refSlots: ['person.name'] }]
+                ? [{ name: 'edit', args: { args: { person: { name: 'original value' } } }, refSlots: undefined }]
                 : [{ name: 'edit', args: { args: { name: 'origin.page.name' } }, refSlots: [{ param: 'name' }] }]);
         } else {
             assert.equal(result.error?.code, 'CONSOLE_ENVIRONMENT_UNAVAILABLE', JSON.stringify(result));

@@ -186,8 +186,9 @@ export default createApp({
             const bindingsMatch = String(projections[0]!.content).match(/<console_bindings>\n([\s\S]*?)\n<\/console_bindings>/);
             expect(bindingsMatch).not.toBeNull();
             const declaration = bindingsMatch![1]!.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
-            expect(declaration).toContain('readonly item: Argument<');
-            expect(declaration).toContain('readonly body: BusinessArgument');
+            expect(declaration).toContain('readonly item: {');
+            expect(declaration).not.toContain('RefArgument');
+            expect(declaration).toContain('readonly body: JsonValue');
             expect(declaration).toContain('work_item');
 
             const rejectedNative = await current.executeTool!(appId + '-Board-assign', {
@@ -241,7 +242,7 @@ try {
     literalError = { code: error?.code, message: error?.message };
 }
 const inline = await tools[${JSON.stringify(appId + '-Board-assign')}]({ view_id: 'board_1', args: { item: refs.${appId}.board_1.work_item, note: 'inline-console' } });
-const ok = await tools[${JSON.stringify(appId + '-Board-assign')}]({ view_id: 'board_1', args: { item: ref(${JSON.stringify(appId + '.board_1.work_item')}), note: 'via-console' } });
+const ok = await tools[${JSON.stringify(appId + '-Board-assign')}]({ view_id: 'board_1', args: { item: { ...refs.${appId}.board_1.work_item }, note: 'via-console' } });
 const roundTrips = [];
 for (const body of ${JSON.stringify(values)}) {
     roundTrips.push(await tools[${JSON.stringify(toolName)}]({ view_id: 'board_1', args: { body, values: [body, null], nested: { payload: body } } }));
@@ -254,7 +255,7 @@ console.log(JSON.stringify({ literalError, inline, ok, roundTrips }));
             expect(await current.executeTool!('run_code', consoleInput, 'console-ok'))
                 .toMatchObject({ outcomeStatus: 'rejected', error: { code: 'CONSOLE_ALREADY_EXECUTED' } });
             const parsedOutput = JSON.parse(String((consoleResult!.result as { output: string[] }).output[0]));
-            expect(parsedOutput.literalError).toMatchObject({ code: 'TOOL_INVALID_ARGS', message: expect.stringContaining('ref("app_id.view_id.ref_id")') });
+            expect(parsedOutput.literalError).toMatchObject({ code: 'TOOL_INVALID_ARGS', message: expect.stringContaining('pass its JSON value from refs directly') });
             expect(parsedOutput.literalError.message).toContain('$.args.item');
             expect(parsedOutput.inline).toMatchObject({ received: workItem, calls: 2 });
             expect(parsedOutput.ok).toEqual({
@@ -290,11 +291,11 @@ console.log(JSON.stringify({ literalError, inline, ok, roundTrips }));
             expect(validChoice).toMatchObject({ outcomeStatus: 'succeeded', result: {
                 calls: 1, hasDefault: false, input: { choices: ['fast'], literal_const: originals[0], tuple: originals.slice(0, 3), escaped: originals, nested: { literal: '$ref.x' } },
             } });
-            const consoleChoice = await current.executeTool!('run_code', { code: `
+            const consoleChoice = await current.executeTool!('run_code', { imports: [fast, turbo], code: `
 let rejected;
-try { await tools[${JSON.stringify(choiceName)}]({ view_id: 'board_1', args: { choices: [ref(${JSON.stringify(turbo)})] } }); }
+try { await tools[${JSON.stringify(choiceName)}]({ view_id: 'board_1', args: { choices: [refs.${appId}.board_1.turbo] } }); }
 catch (error) { rejected = { code: error.code, message: error.message }; }
-const ok = await tools[${JSON.stringify(choiceName)}]({ view_id: 'board_1', args: { ...${JSON.stringify({ literal_const: originals[0], tuple: originals.slice(0, 3), escaped: originals, nested: { literal: '$ref.x' } })}, choices: [ref(${JSON.stringify(fast)})] } });
+const ok = await tools[${JSON.stringify(choiceName)}]({ view_id: 'board_1', args: { ...${JSON.stringify({ literal_const: originals[0], tuple: originals.slice(0, 3), escaped: originals, nested: { literal: '$ref.x' } })}, choices: [refs.${appId}.board_1.fast] } });
 console.log(JSON.stringify({ rejected, ok }));
 ` }, 'choice-console');
             expect(consoleChoice).toMatchObject({ outcomeStatus: 'succeeded' });
@@ -342,12 +343,20 @@ for (const value of ${JSON.stringify(originals)}) {
                 const refused = await current.executeTool!(assign, { view_id: 'board_1', args: { item }, refSlots: ['item'] }, id);
                 expect(refused, JSON.stringify({ id, refused })).toMatchObject({ outcomeStatus: 'rejected', error: { code } });
             }
-            const denied = await current.executeTool!('run_code', { code:
-                'const codes = []; for (const item of ' + JSON.stringify(refusals.map(entry => entry[1])) + ') {'
-                + 'try { await tools[' + JSON.stringify(assign) + ']({ view_id: "board_1", args: { item: ref(item) } }); }'
-                + 'catch (error) { codes.push(error.code ?? error.message); }} console.log(JSON.stringify(codes));' }, 'ref-checks');
-            expect(denied).toMatchObject({ outcomeStatus: 'succeeded' });
-            expect(JSON.parse(String((denied!.result as { output: string[] }).output[0]))).toEqual(['Supply a bare Ref address.', 'REF_VALUE_UNSUPPORTED', 'REF_NOT_VISIBLE']);
+            for (const [id, item, code] of [
+                ['bad-import', 'incomplete', 'CONSOLE_INVALID_INPUT'],
+                ['missing-import', 'absent.board_1.work_item', 'REF_NOT_VISIBLE'],
+            ] as const) {
+                expect(await current.executeTool!('run_code', { imports: [item], code: 'inspect("must not run");' }, id))
+                    .toMatchObject({ outcomeStatus: 'rejected', error: { code } });
+            }
+            const denied = await current.executeTool!('run_code', {
+                imports: [appId + '.board_1.fast'],
+                code: 'try { await tools[' + JSON.stringify(assign) + ']({ view_id: "board_1", args: { item: refs.' + appId + '.board_1.fast } }); }'
+                    + 'catch (error) { inspect(error.code); }',
+            }, 'ref-checks');
+            expect(denied).toMatchObject({ outcomeStatus: 'succeeded', result: { output: ['TOOL_INVALID_ARGS'],
+                subcalls: [{ status: 'rejected', admitted: false, code: 'TOOL_INVALID_ARGS' }] } });
             expect(await current.executeTool!(assign, { view_id: 'board_1', args: { item: appId + '.board_1.work_item' }, refSlots: ['item'] }, 'after-ref-checks'))
                 .toMatchObject({ outcomeStatus: 'succeeded', result: { calls: 1, received: workItem } });
         } finally {
@@ -566,7 +575,8 @@ export default createApp({app_name:'narrow',initialize(app){
                 expect(excludedCheck).toMatchObject({ outcomeStatus: 'succeeded', result: { output: ['undefined'], subcalls: [] } });
                 if (mode !== 'all-filtered') {
                     const byConsole = await modelContext!.executeTool!('run_code', {
-                        code: 'inspect((await tools["narrow-Detail-read"]({ args: { number: ref("narrow.detail.value") } })).version);',
+                        imports: [ref],
+                        code: 'inspect((await tools["narrow-Detail-read"]({ args: { number: refs.narrow.detail.value } })).version);',
                     }, 'ptc-shared');
                     if (mode === 'receiver-closed') {
                         expect(byConsole).toMatchObject({ result: { subcalls: [{ status: 'rejected', code: 'VIEW_INSTANCE_REVOKED' }] } });
@@ -589,7 +599,8 @@ export default createApp({app_name:'narrow',initialize(app){
                 }
                 expect(result).toMatchObject({ outcomeStatus: 'succeeded', result: { number: 1, version: 1 } });
                 const console = await modelContext!.executeTool!('run_code', {
-                    code: 'inspect(typeof tools["narrow-Detail-excluded"]); inspect((await tools["narrow-Detail-read"]({ args: { number: ref("narrow.detail.value") } })).version);',
+                    imports: [ref],
+                    code: 'inspect(typeof tools["narrow-Detail-excluded"]); inspect((await tools["narrow-Detail-read"]({ args: { number: refs.narrow.detail.value } })).version);',
                 }, 'console-frozen');
                 expect(console, JSON.stringify(console)).toMatchObject({ outcomeStatus: 'succeeded',
                     result: { output: ['undefined', '1'], scope: 'retained',

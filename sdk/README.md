@@ -169,4 +169,4 @@ Contacts.frame(({ ref }) => {
 
 若 App ID 为 `contacts`，`contacts.list.people` 选择整个数组，`contacts.list.people[0]` 选择首项，`contacts.list.people[0].email` 选择邮箱。用 `["display.name"]` 选择带点号的键。为 Tool 声明最终业务参数的 Schema，Core 用它校验字面量和引用展开后的数据。
 
-Native 在 `args` 的目标位置填写裸地址，再在外层的 `refSlots` 列出目标路径。例如把首项传给 `invitation.person` 时写 `{"args":{"invitation":{"person":"contacts.list.people[0]"}},"refSlots":["invitation.person"]}`。没有引用时写 `refSlots: []`。Console 可以在同一业务位置使用 `ref("contacts.list.people[0]")`，也可以读取完整导入数组进行计算。所有未标记的值原样传递。[SDK 声明](dist/index.d.ts)
+Native 在 `args` 的目标位置填写裸地址，再在外层的 `refSlots` 列出目标路径。例如把首项传给 `invitation.person` 时写 `{"args":{"invitation":{"person":"contacts.list.people[0]"}},"refSlots":["invitation.person"]}`。没有引用时写 `refSlots: []`。Console 在 `imports` 中列出 `contacts.list.people`，然后直接将 `refs.contacts.list.people[0]` 作为普通业务值传入，也可以保存、组合和计算已导入的数据。Native 未标记的值原样传递。[SDK 声明](dist/index.d.ts)

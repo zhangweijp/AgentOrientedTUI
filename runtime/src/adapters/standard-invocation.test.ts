@@ -279,7 +279,7 @@ it('binds the chosen candidate, shares per-page permissions across Native and PT
         expect(await bound.invokeNative(edit, { view_id: viewA.id, args: { text: 'forbidden-native' } }, 'wrong-native')).toMatchObject({
             kind: 'rejected', issue: { code: 'TOOL_UNAVAILABLE' },
         });
-        expect(await bound.invokePtc(edit, { view_id: viewA.id, args: { text: 'forbidden-ptc' } }, undefined, 'wrong-console', 1)).toMatchObject({
+        expect(await bound.invokePtc(edit, { view_id: viewA.id, args: { text: 'forbidden-ptc' } }, 'wrong-console', 1)).toMatchObject({
             kind: 'rejected', issue: { code: 'TOOL_UNAVAILABLE' },
         });
         expect(await readFile(join(folder, 'A.txt'), 'utf8')).toBe('Alpha');
@@ -296,7 +296,7 @@ it('binds the chosen candidate, shares per-page permissions across Native and PT
         expect(await readFile(join(folder, 'B.txt'), 'utf8')).toBe('Alpha');
 
         // In the same Turn, PTC is also authorized on B.txt (reaches handler, which honestly detects stale file version) while A.txt stays denied.
-        expect(await bound.invokePtc(edit, { view_id: viewB.id, args: { text: '$ref.literal' } }, undefined, 'call_0', 1)).toMatchObject({
+        expect(await bound.invokePtc(edit, { view_id: viewB.id, args: { text: '$ref.literal' } }, 'call_0', 1)).toMatchObject({
             kind: 'invocation', result: { status: 'completed', admitted: true, result: { success: false } },
         });
         expect(await readFile(join(folder, 'A.txt'), 'utf8')).toBe('Alpha');
@@ -325,10 +325,10 @@ it('binds the chosen candidate, shares per-page permissions across Native and PT
         expect(await refreshedBound.invokeNative(edit, { view_id: refA.id, args: { text: 'no' } }, 'a-native')).toMatchObject({
             kind: 'rejected', issue: { code: 'TOOL_UNAVAILABLE' },
         });
-        expect(await refreshedBound.invokePtc(edit, { view_id: refA.id, args: { text: 'no' } }, undefined, 'a-ptc', 1)).toMatchObject({
+        expect(await refreshedBound.invokePtc(edit, { view_id: refA.id, args: { text: 'no' } }, 'a-ptc', 1)).toMatchObject({
             kind: 'rejected', issue: { code: 'TOOL_UNAVAILABLE' },
         });
-        completed(await refreshedBound.invokePtc(edit, { view_id: refB.id, args: { text: '$ref.literal' } }, undefined, 'call_0', 1));
+        completed(await refreshedBound.invokePtc(edit, { view_id: refB.id, args: { text: '$ref.literal' } }, 'call_0', 1));
         expect(await readFile(join(folder, 'A.txt'), 'utf8')).toBe('Alpha');
         expect(await readFile(join(folder, 'B.txt'), 'utf8')).toBe('$ref.literal');
 
@@ -339,7 +339,7 @@ it('binds the chosen candidate, shares per-page permissions across Native and PT
         expect(adoptPresentation(desktop, next.turn, targetPlan, { allowApp: () => false })).toMatchObject({ status: 'rejected' });
         expect(next.turn.isCurrent).toBe(false);
         const latest = adopted(desktop, next.turn, targetPlan);
-        expect(await latest.invokePtc(edit, { view_id: viewB.id, args: { text: 'no-ptc' } }, undefined, 'ptc-disabled', 1)).toMatchObject({
+        expect(await latest.invokePtc(edit, { view_id: viewB.id, args: { text: 'no-ptc' } }, 'ptc-disabled', 1)).toMatchObject({
             kind: 'rejected', issue: { code: 'TOOL_UNAVAILABLE' },
         });
         next.turn.release();
@@ -351,7 +351,7 @@ it('binds the chosen candidate, shares per-page permissions across Native and PT
         expect(await ptcBound.invokeNative(edit, { view_id: viewB.id, args: { text: 'no-native' } }, 'native-disabled')).toMatchObject({
             kind: 'rejected', issue: { code: 'TOOL_UNAVAILABLE' },
         });
-        completed(await ptcBound.invokePtc(edit, { view_id: viewB.id, args: { text: 'ptc-only-ok' } }, undefined, 'ptc-ok', 1));
+        completed(await ptcBound.invokePtc(edit, { view_id: viewB.id, args: { text: 'ptc-only-ok' } }, 'ptc-ok', 1));
         expect(await readFile(join(folder, 'B.txt'), 'utf8')).toBe('ptc-only-ok');
         expect(await readFile(join(folder, 'A.txt'), 'utf8')).toBe('Alpha');
         ptcOnlyObs.turn.release();

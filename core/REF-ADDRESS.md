@@ -1,6 +1,6 @@
 # Ref addresses and argument slots
 
-A Ref selects a read-only JSON value from the source adopted for a Turn. Explicit address inputs such as `turn.inspectRef`, `turn.readRefs`, `system-inspect_ref.address`, Console `imports` and Console `ref(address)` use the bare address. The [Core conformance vectors](src/tool/ref-conformance-vectors.json) are also available as `@aotui/core/ref-conformance-vectors.json`.
+A Ref selects a read-only JSON value from the source adopted for a Turn. Explicit address inputs such as `turn.inspectRef`, `turn.readRefs`, `system-inspect_ref.address`, and Console `imports` use the bare address. The [Core conformance vectors](src/tool/ref-conformance-vectors.json) are also available as `@aotui/core/ref-conformance-vectors.json`.
 
 ## Address syntax
 
@@ -36,4 +36,4 @@ Core resolves against the frozen original Turn, checks the receiving mount's gra
 
 ## Native and Console
 
-Native tools require `refSlots` in their generated schemas. Use `[]` for ordinary arguments. The Console replaces `ref(address)` markers inside `args` with addresses and sends the same slot list. Full imported values can be copied or used in calculations. Markers and tool bindings expire at the end of the Console run. All unmarked values and expanded data pass through verbatim.
+Native tools require `refSlots` in their generated schemas. Use `[]` for ordinary arguments. Console reads selected frozen JSON through `imports`, for example `contacts.list.people`, and passes ordinary values such as `refs.contacts.list.people[0]` directly in business arguments. Saved imported values may be reused across runs; only Tool bindings expire at the end of the run. Native unmarked values and expanded data pass through verbatim.

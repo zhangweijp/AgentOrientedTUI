@@ -67,7 +67,7 @@ export async function runManagedHost(localPath: string, dataDirectory: string) {
             }
             const consoleTool = plan.ptcTools.find(tool => tool.appId === secondary.appId && tool.name.endsWith('-ordinary'));
             if (!consoleTool) throw Error('PTC Tool unavailable');
-            const called = await adopted.invokePtc(consoleTool.name, { view_id: otherView.id, args: { text: '$ref.literal' } }, undefined, 'example-0', 1);
+            const called = await adopted.invokePtc(consoleTool.name, { view_id: otherView.id, args: { text: '$ref.literal' } }, 'example-0', 1);
             if (called.kind !== 'invocation' || called.result.status !== 'completed' || !called.result.result.success)
                 throw Error(JSON.stringify(called));
             if (called.result.instanceId !== secondary.instanceId || called.result.invocationId !== adopted.deriveInvocationId('example-0', 1))

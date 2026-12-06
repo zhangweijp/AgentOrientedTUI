@@ -12,11 +12,10 @@ interface ConsoleProgram {
     readonly code: string;
     readonly reset?: true;
     readonly names: readonly string[];
-    readonly systemNames?: readonly string[];
     readonly inputs: Extract<ConsoleInputs, { status: 'ready' }>;
     readonly signal: AbortSignal;
     recheck(): Issue | undefined | Promise<Issue | undefined>;
-    invoke(name: string, args: Record<string, unknown>, slot: number, signal: AbortSignal, refSlots?: readonly string[]): Promise<ToolResult>;
+    invoke(name: string, args: Record<string, unknown>, slot: number, signal: AbortSignal): Promise<ToolResult>;
 }
 
 interface ConsoleProcessResult {
@@ -160,8 +159,7 @@ function openProgramProcess(options: NodeConsoleOptions) {
                     prepare() {
                         if (life.stage !== 'ready') return;
                         const payload = { type: 'run', version: VERSION, run, code: program.code, names: program.names,
-                            ...(program.systemNames?.length ? { systemNames: program.systemNames } : {}),
-                            refs: program.inputs.refs, paths: program.inputs.paths.map(path => [path.appId, path.viewId, path.refId, ...path.path.map(String)]) };
+                            refs: program.inputs.refs };
                         let data: string;
                         try { data = frame(payload); }
                         catch {
@@ -195,14 +193,11 @@ function openProgramProcess(options: NodeConsoleOptions) {
                         }
                         if (life.stage === 'running' && message.type === 'invoke' && received < MAX_CALLS && message.id === received + 1 &&
                             typeof message.name === 'string' && names.has(message.name) && record(message.args) &&
-                            Object.keys(message).every(key => ['type', 'run', 'id', 'name', 'args', 'refSlots'].includes(key)) &&
-                            (message.refSlots === undefined || (Array.isArray(message.refSlots) &&
-                                message.refSlots.every(slot => typeof slot === 'string')))) {
+                            Object.keys(message).every(key => ['type', 'run', 'id', 'name', 'args'].includes(key))) {
                             const id = ++received;
                             const { name, args } = message;
-                            const refSlots = message.refSlots as readonly string[] | undefined;
                             tail = tail.then(async () => {
-                                const result = await program.invoke(name, args, id, controller.signal, refSlots);
+                                const result = await program.invoke(name, args, id, controller.signal);
                                 if (controller.signal.aborted) return;
                                 const response = result.error
                                     ? { type: 'result', run, id, error: result.error }

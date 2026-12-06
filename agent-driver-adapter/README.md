@@ -41,10 +41,11 @@ receive the target page's `view_id` on the call envelope.
 
 Native calls put the bare address in the business value and mark its location
 in `refSlots`. For example, pass `{"args":{"invitation":{"person":"contacts.list.people[0]"}},"refSlots":["invitation.person"]}`.
-Use `refSlots: []` for literal arguments. The Console takes
-`ref("contacts.list.people[0]")` at the same position inside `args` and
-collects the paths automatically. Unmarked strings and imported data retain
-their contents. Core validates the expanded result against the App's declaration.
+Use `refSlots: []` for literal Native arguments. In Console, list
+`contacts.list.people` in `imports`, then pass `refs.contacts.list.people[0]`
+directly in the business arguments. Imported data is ordinary JSON, not a
+special argument object. Core validates the final business value against the
+App's declaration.
 
 When App access is enabled, the Source advertises `system-open_app` and `system-close_app` with required string `installation_id` and `app_id`, respectively. Choose the applicable ID from the current Context's Desktop list. Choose an installation published as available to open. If that registration is already starting or running when the call arrives, open shares the original instance. A repeated call ID returns that instance while it is still running. Close uses the exact appId and instanceId captured by the Context, even while that owner is closing; it does not open a replacement. A settled close attempt with resourcesReleased=false is not a released installation. An ineligible target is rejected. `setAppsEnabled(false)` removes these App controls. Desktop previews show installation state for inspection. Context tools and their targets are scoped to the conversation.
 
@@ -55,8 +56,10 @@ App Tools always use `appId-viewType-toolName`. Names and standard schemas deriv
 The Source presents Runtime observations as Driver messages and callable tools, and maps
 invocation results for the Driver. It builds native schemas and Console
 signatures from the selected pages and their original business declarations.
-Both routes use the same Runtime entry for Ref resolution, binding, authorization
-and parameter validation. Apps own business state and permissions.
+Both routes use the same Runtime entry for binding, authorization and business
+parameter validation. Native resolves marked slots at invocation; Console reads
+selected Ref values at import and passes JSON directly. Apps own business state
+and permissions.
 
 The Driver checks the Native tools against the selected Provider's schema policy.
 The Console derives its declarations from the App's business schemas. When both
@@ -108,7 +111,9 @@ writes. Recovering conversation history starts with an empty Console scope.
 Each run gets a new binding of `refs` and `tools` from the adopted request.
 Omitting `imports` or passing `[]` starts with an empty `refs` object.
 List bare addresses to load selected values for calculations. Importing `contacts.list.people` makes its frozen value available as `refs.contacts.list.people`. A failed Ref grant or batch size check rejects the program before it starts.
-A saved copy can outlive its source App. Saved Tool handles and Ref markers expire at the end of their run. A reusable function can look up `tools[name]` when it
+Imported values saved in local variables can outlive their source App or Turn.
+A partial import contains only the selected paths, not unseen sibling values.
+Saved Tool handles expire at the end of their run. A reusable function can look up `tools[name]` when it
 is called in a new run. Output and pending callbacks are scoped to their own
 run. Use separate local names when saving copies of the Console bindings.
 Window recovery turns contain only their management Tools.
