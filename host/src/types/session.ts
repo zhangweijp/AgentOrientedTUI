@@ -18,7 +18,6 @@ import type { SkillDrivenSource } from '../skills/skill-driven-source.js';
 import type { McpDrivenSource } from '../mcp/source.js';
 import type { ModelMessage } from 'ai';
 import type { DisplayMessage } from '../types.js';
-import type { PendingAppReceipts } from '../core/pending-app-receipts.js';
 
 export interface ModelUsageEvent {
     readonly kind: 'topic' | 'im';
@@ -63,7 +62,6 @@ export interface Session {
         skill: SkillDrivenSource;
         mcp: McpDrivenSource;
     };
-    appReceipts: PendingAppReceipts;
     closing?: { started: Promise<CloseHandle>; completion: Promise<void> };
 
     /** Session 状态 */

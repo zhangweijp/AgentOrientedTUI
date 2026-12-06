@@ -88,8 +88,6 @@ it('sends the exact two-App selection, freezes public Ref values across a Provid
                 properties: { args: { required: ['to'], additionalProperties: false } } });
         expect(run.results.get('capture')).toMatchObject({ outcomeStatus: 'succeeded' });
         expect(lookup.invocationId).not.toBe('capture');
-        const original = await mail.readReceipt(lookup);
-        expect(original).toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
 
         source.setAppEnabled('contacts', false);
         const targetOnly = await run.step('The source is disabled', [modelCall('denied', tool, { args: { to }, refSlots: ['to'] })]);
@@ -97,7 +95,6 @@ it('sends the exact two-App selection, freezes public Ref values across a Provid
         expect(run.results.get('denied')).toMatchObject({ outcomeStatus: 'rejected', error: { code: 'REF_NOT_VISIBLE' } });
         expect(await journal(f.folder, 'draft-writes')).toEqual(await journal(f.folder, 'draft-handler'));
         expect(await journal(f.folder, 'draft-writes')).toMatchObject([{ to: ORIGINAL, threadId: expect.any(Number) }]);
-        expect(await f.desktop.readReceipt({ appId: mail.appId, instanceId: mail.instanceId, ...lookup })).toEqual(original);
     } finally {
         await run.close();
         await source.dispose();
@@ -105,7 +102,7 @@ it('sends the exact two-App selection, freezes public Ref values across a Provid
     }
 }, 20_000);
 
-it('holds a closed origin and one admitted late write, then resolves the same original receipt without retry', async () => {
+it('holds a closed origin and one admitted late write, settles the real execution once without retry', async () => {
     const f = await world();
     try {
         const contacts = await f.desktop.openApp('contacts');
@@ -123,8 +120,6 @@ it('holds a closed origin and one admitted late write, then resolves the same or
         expect(await original.turn.invoke(original.request(tool, 'duplicate', { to }))).toMatchObject({
             status: 'rejected', admitted: false, issue: { code: 'INVOCATION_BUSY' },
         });
-        expect(await f.desktop.readReceipt({ appId: mail.appId, instanceId: mail.instanceId, turnId: original.turn.id, invocationId: 'late' }))
-            .toMatchObject({ status: 'pending', admitted: true });
         expect(await journal(f.folder, 'draft-writes')).toEqual([]);
 
         expect(original.turn.release()).toEqual([]);
@@ -132,12 +127,7 @@ it('holds a closed origin and one admitted late write, then resolves the same or
         expect(original.turn.isCurrent).toBe(false);
         expect(next.turn.inspectRef(to, 'value')).toMatchObject({ status: 'rejected', issue: { code: 'REF_NOT_VISIBLE' } });
         await rm(park);
-        const late = await watchUntil(async () => {
-            const receipt = await mail.readReceipt({ turnId: original.turn.id, invocationId: 'late' });
-            return receipt.status !== 'pending' && receipt;
-        });
-        expect(late).toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
-        expect(await mail.readReceipt({ turnId: original.turn.id, invocationId: 'late' })).toEqual(late);
+        await watchUntil(async () => (await journal(f.folder, 'draft-writes')).length === 1);
         expect(await journal(f.folder, 'draft-handler')).toEqual(await journal(f.folder, 'draft-writes'));
         expect(await journal(f.folder, 'draft-writes')).toMatchObject([{ to: ORIGINAL, threadId: expect.any(Number) }]);
         expect(next.turn.release()).toEqual([]);

@@ -53,8 +53,6 @@ it('preserves authored Markdown and visibly escapes control characters on the ac
         expect(run.history.flatMap(({ role, content }: { role: string; content: unknown }) => role === 'tool' ? [content] : [])).toContainEqual(
             expect.arrayContaining([expect.objectContaining({ toolCallId: 'save-original', output: { type: 'json', value: { success: true } } })]));
         expect(lookup.invocationId).not.toBe('save-original');
-        const original = await running.readReceipt(lookup);
-        expect(original).toMatchObject(completed);
         expect(await readFile(join(f.folder, 'b.txt'), 'utf8')).toBe(invalid);
         expect((await filesPreview(running)).find(view => view.id === selected.id)?.body).toContain(invalid);
         const escaped = await run.step('Read the visibly escaped text and the exact data reference', [
@@ -74,7 +72,6 @@ it('preserves authored Markdown and visibly escapes control characters on the ac
         expect(pageText(after.body)).toContain('Markdown recovery&#13;');
         expect(pageText(after.body)).not.toContain('raw control');
         expect((await filesPreview(running)).find(view => view.id === selected.id)?.viewInstanceId).toBe(selected.viewInstanceId);
-        expect(await running.readReceipt(lookup)).toEqual(original);
         expect(await journal(f.folder, 'edits')).toEqual([{ name: 'b.txt', text: invalid }]);
     } finally {
         await window.happyDOM.close();

@@ -1,6 +1,6 @@
 import { createRuntime, type AppExecutionBackend, type IDesktop, type Invocation, type RunningApp,
     type RuntimeConfigInput, type Turn } from '@aotui/runtime';
-import type { Receipt, ReceiptAccess } from '@aotui/core';
+import type { Receipt, InvokeResult } from '@aotui/core';
 import { adoptPresentation, projectDesktop, runStandardStdio, type BoundPresentation, type StandardInvocationResult } from '@aotui/runtime/adapters';
 import { runStdio, type StdioOptions } from '@aotui/runtime/stdio';
 
@@ -17,20 +17,19 @@ export function register(desktop: IDesktop, modulePath: string): void {
     desktop.createCandidateScope();
 }
 
-export async function invoke(app: RunningApp, turn: Turn, toolId: string, viewId: string): Promise<ReceiptAccess> {
+export async function invoke(app: RunningApp, turn: Turn, toolId: string, viewId: string): Promise<InvokeResult> {
     const request: Invocation = { kind: 'tool', appId: app.appId, invocationId: 'edit-1', toolId, viewId, args: {} };
     const outcome = await turn.invoke(request, { timeoutMs: 100 });
     if (outcome.status === 'completed') {
         const receipt: Receipt = outcome;
         return receipt;
     }
-    if (outcome.status === 'unavailable' && outcome.admitted === true) return app.readReceipt({ turnId: outcome.turnId, invocationId: outcome.invocationId });
     if (outcome.status === 'pending') {
         // @ts-expect-error Waiting ended without receiving a terminal Receipt.
         const terminal: Receipt = outcome;
         void terminal;
     }
-    return app.readReceipt({ turnId: turn.id, invocationId: request.invocationId });
+    return outcome;
 }
 
 export function configured(backend: AppExecutionBackend) {

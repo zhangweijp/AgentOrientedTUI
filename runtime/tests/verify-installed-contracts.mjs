@@ -73,7 +73,6 @@ try {
  const repeated = await bound.invokeNative(name, { args: {} }, 'call_0');
  assert.equal(repeated.result.admitted, false);
  assert.equal(repeated.result.issue.code, 'INVOCATION_ALREADY_ADMITTED');
- assert.deepEqual(await app.readReceipt({ turnId: turn.id, invocationId: result.result.invocationId }), result.result);
  assert.deepEqual(turn.release(), []);
  const closing = await app.beginClose().wait();
  assert.equal(closing.report.resourcesReleased, true);

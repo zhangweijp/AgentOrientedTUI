@@ -97,7 +97,7 @@ it.each(['malformed-open-projection', 'malformed-open-failure'] as const)(
 
 it.each([
     ['private-malformed', 'SNAPSHOT_SERIALIZATION_ERROR', '$.frame.views[1].context'],
-    ['private-capacity', 'SNAPSHOT_CAPACITY', '$.views[1].context'],
+    ['private-capacity', 'SNAPSHOT_CAPACITY', '$.frame.views[1].context'],
     ['tool-pressure', 'SNAPSHOT_CAPACITY', '$.frame.views[2].tools'],
 ] as const)('localizes real Command %s diagnostics after its business operation', async (mode, code, path) => {
     const runtime = createRuntime({ worker: { timeoutMs: 5000 } });
@@ -131,7 +131,6 @@ it.each([
         }
         expect(turn.inspectRef('seal.work.text', 'value')).toEqual({ status: 'ready', value: 'pre-fault-ref' });
         expect(await touch('write-once')).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
-        expect(await app.readReceipt({ turnId: turn.id, invocationId: 'write-once' })).toEqual(receipt);
         expect(await readFile(join(folder, 'writes'), 'utf8')).toBe('1');
         expect(await touch('repair')).toMatchObject({ status: 'completed', result: { success: true } });
         expect(await app.preview()).toMatchObject({ status: 'previewed', views: expect.arrayContaining([

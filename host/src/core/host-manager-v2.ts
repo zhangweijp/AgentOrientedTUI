@@ -33,8 +33,6 @@ import { deleteIMSession, upsertIMSession } from '../im/session-store.js';
 import { Config } from '../config/config.js';
 import { checkCloseTasks } from './desktop-close.js';
 import { isCompactionAnchor } from './compaction-receipt.js';
-import { PendingAppReceipts, type AppReceiptMessageQuery } from './pending-app-receipts.js';
-import type { ReceiptAccess } from '@aotui/runtime';
 import {
     applySourceControlsToSources,
     createSourceControlsFromAgent,
@@ -53,7 +51,7 @@ export class HostManagerV2 {
     private llmConfigService: LLMConfigService;
     private imRuntimeProvider: (() => unknown) | null = null;
     private readonly imMessageIds = new WeakMap<MessageWithTimestamp, string>();
-    private readonly imAppReceipts = new WeakMap<object, { receipts: PendingAppReceipts; source: SemanticAOTUIDrivenSource }>();
+    private readonly imAotuiSources = new WeakMap<object, SemanticAOTUIDrivenSource>();
 
     private desktopManager: import('./desktop-manager.js').DesktopManager | null = null;
 
@@ -147,7 +145,7 @@ export class HostManagerV2 {
             modelHint: compactionPolicy.modelHint,
         });
         if (fallbackCompaction.compacted) {
-            this.imAppReceipts.get(session.source)?.source.resetStaticPresentation();
+            this.imAotuiSources.get(session.source)?.resetStaticPresentation();
             for (const syntheticMessage of fallbackCompaction.syntheticMessages) {
                 this.emitGuiUpdate({
                     topicId: message.sessionKey,
@@ -234,16 +232,6 @@ export class HostManagerV2 {
         };
         this.events.on('model-usage', observe);
         return () => this.events.off('model-usage', observe);
-    }
-
-    readIMAppReceipt(sessionKey: string, query: AppReceiptMessageQuery, timeoutMs?: number): Promise<ReceiptAccess> {
-        const session = this.imSessionManager?.getSession(sessionKey);
-        const binding = session && this.imAppReceipts.get(session.source);
-        if (!session || !binding) return Promise.resolve({ status: 'unavailable', issue: { code: 'RECEIPT_LOCATOR_UNAVAILABLE',
-            message: 'The owning IM session is unavailable.' } });
-        return binding.receipts.read(query, { desktop: session.desktop,
-            isCurrent: () => this.imSessionManager?.getSession(sessionKey) === session,
-            isAppEnabled: installationId => binding.source.isAppEnabled(installationId) }, timeoutMs);
     }
 
     setIMRuntimeProvider(provider: (() => unknown) | null): void {
@@ -365,10 +353,8 @@ export class HostManagerV2 {
         const systemPromptSource = new SystemPromptDrivenSource({
             systemPrompt,
         });
-        const receipts = new PendingAppReceipts();
         const aotuiSource = new SemanticAOTUIDrivenSource(input.desktop, {
             includeInstruction: true,
-            onReceiptPending: (locator, result, subcallId) => receipts.remember(locator, result, subcallId),
         });
         const skillDrivenSource = new SkillDrivenSource();
         const mcpDrivenSource = new McpDrivenSource(new Set(sourceControls.mcp.allowedServers));
@@ -397,11 +383,10 @@ export class HostManagerV2 {
                     message,
                 });
             },
-            onToolResult: (message, results) => {
+            onToolResult: (message) => {
                 const available = isCurrent();
                 if (!available && !this.imSessionManager?.ownsSource(input.sessionKey, input.source)) return;
-                const saved = input.source.addMessage(message);
-                if (results) receipts.associate(this.imMessageIds.get(saved), results);
+                input.source.addMessage(message);
                 if (!available) return;
                 if (isCompactionAnchor(message)) aotuiSource.resetStaticPresentation();
                 if (!agentDriver.hasPendingUpdate()) {
@@ -446,7 +431,7 @@ export class HostManagerV2 {
             },
         });
 
-        this.imAppReceipts.set(input.source, { receipts, source: aotuiSource });
+        this.imAotuiSources.set(input.source, aotuiSource);
         return {
             agentDriver,
             sourceControls,
@@ -455,8 +440,7 @@ export class HostManagerV2 {
                     const closed = await Promise.allSettled([agentDriver.closeToolTurn(), aotuiSource.dispose()]);
                     checkCloseTasks(closed, 'IM_SESSION_COMPONENT_CLEANUP_FAILED');
                 } finally {
-                    this.imAppReceipts.delete(input.source);
-                    receipts.clear();
+                    this.imAotuiSources.delete(input.source);
                 }
             },
         };

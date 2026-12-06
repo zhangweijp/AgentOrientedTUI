@@ -63,7 +63,7 @@ export function localCommandBackend(maxLineBytes = MAX_EXECUTION_MESSAGE_BYTES):
                     const last = newline < 0 ? chunk.length : newline;
                     bytes += last - start;
                     if (bytes > maxLineBytes) {
-                        protocolError(`App command packet exceeds ${maxLineBytes} bytes.`, 'APP_PROTOCOL_CAPACITY');
+                        protocolError(`App command packet exceeds ${maxLineBytes} bytes (received >= ${bytes} raw bytes); reduce the JSONL packet or use a compatible configured line limit.`, 'APP_PROTOCOL_CAPACITY');
                         return;
                     }
                     if (last > start) parts.push(chunk.subarray(start, last));

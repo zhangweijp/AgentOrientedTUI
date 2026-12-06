@@ -87,7 +87,8 @@ it('edits real files across same-Desktop install, release, a partial uninstall a
             origin: pathToFileURL((await readAppManifest(b.directory)).modulePath).href,
         } } } });
         if (receipt.kind !== 'invocation' || receipt.result.status !== 'completed') throw new Error(JSON.stringify(receipt));
-        expect(await started.result.readReceipt({ turnId: receipt.result.turnId, invocationId: receipt.result.invocationId })).toEqual(receipt.result);
+        expect(await live.binding.invokeNative('second-File-edit', { args: { text: 'written once' } }, 'edit'))
+            .toMatchObject({ kind: 'invocation', result: { status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } } });
         expect(await manager.uninstallAppFromDesktop(desktop.id, 'second', registrationId))
             .toMatchObject({ status: 'failed', unregistered: false, issue: { code: 'LIFECYCLE_CONFLICT' } });
         const closed = await live.binding.invokeNative('system-close_app', { app_id: started.result.appId }, 'close');

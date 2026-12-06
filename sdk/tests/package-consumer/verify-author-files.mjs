@@ -80,7 +80,7 @@ async function exercise(factory, launchConfig, run) {
 
   try {
     await local.open(factory);
-    return await run({ adopt, observe, readReceipt: interaction.readReceipt });
+    return await run({ adopt, observe });
   } finally {
     assert.deepEqual(turns.close(), []);
     core.lifecycle.stop();
@@ -164,7 +164,7 @@ try {
     return true;
   });
 
-  const files = await exercise(Files, { folder: root }, async ({ adopt, readReceipt }) => {
+  const files = await exercise(Files, { folder: root }, async ({ adopt }) => {
     const opened = await openBoth(adopt);
     const a = named(opened.snapshot, 'A.txt'), b = named(opened.snapshot, 'B.txt');
     assert.notEqual(a.id, b.id);
@@ -192,7 +192,6 @@ try {
     const duplicate = await opened.tool('edit', 'copy-a-to-b', { text: originalA }, b.id, ['text']);
     assert.equal(duplicate.admitted, false);
     assert.equal(duplicate.issue.code, 'INVOCATION_ALREADY_ADMITTED');
-    assert.deepEqual(await readReceipt({ turnId: opened.turn.id, invocationId: 'copy-a-to-b' }), copied);
     assert.equal(await readFile(pathB, 'utf8'), 'Original A');
     assert.equal(await readFile(pathA, 'utf8'), 'Original A');
     const outdated = completed(await opened.tool('edit', 'old-version', { text: 'Rejected write' }, b.id), false);
@@ -235,7 +234,7 @@ try {
       encoding: encoding.issue.code, shared: shared.error.code, writes: writes.length };
   });
 
-  const failure = await exercise(FaultFiles, { folder: root, traceProjection: true }, async ({ adopt, observe, readReceipt }) => {
+  const failure = await exercise(FaultFiles, { folder: root, traceProjection: true }, async ({ adopt, observe }) => {
     const opened = await openBoth(adopt);
     const b = named(opened.snapshot, 'B.txt');
     const expected = opened.ref(b.id, 'text');
@@ -265,7 +264,6 @@ try {
     const failed = await observe();
     assert.equal(failed.status, 'rejected');
     assert.equal(failed.issue.code, 'SNAPSHOT_INVALID');
-    assert.deepEqual(await readReceipt({ turnId: ready.turn.id, invocationId: 'write-then-fail' }), receipt);
 
     await rm(marker);
     const deadline = Date.now() + 2_000;

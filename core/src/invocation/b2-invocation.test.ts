@@ -15,13 +15,11 @@ const success = (text = 'entered'): ExecutionFact => ({
 });
 const busy = { status: 'rejected', admitted: false, issue: { code: 'INVOCATION_BUSY' } };
 const completed = { status: 'completed', admitted: true, result: { success: true } };
-const unavailable = { status: 'unavailable', issue: { code: 'RESULT_UNAVAILABLE', message: 'The original receipt is unavailable.' } };
 
 const duplicate = { status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } };
 const lookup = (turn: Turn, invocationId: string) => ({ turnId: turn.id, invocationId });
 
 function fixture(instanceId = 'run') {
-    let time = 10;
     const identity = { appId: 'app', instanceId };
     const core = createSnapshotCore(identity);
 
@@ -38,13 +36,12 @@ function fixture(instanceId = 'run') {
 
     const controls = {
         execute: (_context: InvocationContext): ExecutionFact | Promise<ExecutionFact> => success(),
-        now: () => time,
         checkDispatch: () => {},
     };
     const entered: string[] = [];
     const turns = createTurnCoordinator();
     const { interaction, control } = createHostedAppInteraction(core.store, {
-        ...identity, now: () => controls.now(), checkDispatch: () => controls.checkDispatch(),
+        ...identity, checkDispatch: () => controls.checkDispatch(),
         execution: {
             retain({ sourceEpoch }) {
                 if (sourceEpoch !== projection.token().epoch) throw Error('Wrong source epoch');
@@ -80,8 +77,7 @@ function fixture(instanceId = 'run') {
 
         core.lifecycle.dispose();
     }
-    return { core, observe, request, close, interaction, control, controls, entered, dispose,
-        setTime(value: number) { time = value; } };
+    return { core, observe, request, close, interaction, control, controls, entered, dispose };
 }
 
 it('admits one actual Tool or close per App and immediately refuses other IDs', async () => {
@@ -94,26 +90,24 @@ it('admits one actual Tool or close per App and immediately refuses other IDs', 
         await started.promise;
         expect(await turn.invoke(req, { timeoutMs: 0 })).toMatchObject(duplicate);
         expect(await turn.invoke({ ...req, args: null } as never)).toMatchObject(duplicate);
-        expect(await f.interaction.readReceipt(lookup(turn, 'a'))).toEqual({
-            status: 'pending', admitted: true, appId: snapshot.appId, instanceId: snapshot.instanceId, turnId: turn.id, invocationId: 'a',
+        expect(f.interaction.inspect().activeInvocation).toEqual({
+            status: 'pending', appId: snapshot.appId, instanceId: snapshot.instanceId, turnId: turn.id, invocationId: 'a',
         });
         expect(await turn.invoke(f.close(snapshot, 'b'))).toMatchObject(busy);
         expect(await turn.invoke(f.request(snapshot, 'c'))).toMatchObject(busy);
-        expect(await f.interaction.readReceipt(lookup(turn, 'b'))).toEqual(unavailable);
-        expect(f.interaction.inspect()).toMatchObject({ activeInvocations: 1, receiptEntries: 1, receiptContents: 0 });
+        expect(f.interaction.inspect()).toMatchObject({ activeInvocations: 1 });
         expect(f.entered).toEqual(['a']);
         const other = await peer.observe();
         expect(await other.turn.invoke(peer.request(other.snapshot, 'a'))).toMatchObject(completed);
         gate.resolve(success());
         expect(await a).toMatchObject(completed);
-        expect(await f.interaction.readReceipt(lookup(turn, 'a'))).toMatchObject(completed);
         expect(f.entered).toEqual(['a']);
         expect(await turn.invoke(f.close(snapshot, 'b'))).toMatchObject(completed);
         expect(f.entered).toEqual(['a', 'b']);
     } finally { gate.resolve(success()); await f.dispose(); await peer.dispose(); }
 });
 
-it.each(['clock', 'dispatch', 'listener'] as const)('rechecks the same ID after a synchronous %s callback reenters', async callback => {
+it.each(['dispatch', 'listener'] as const)('rechecks the same ID after a synchronous %s callback reenters', async callback => {
     const f = fixture();
     try {
         const { turn, snapshot } = await f.observe();
@@ -121,16 +115,13 @@ it.each(['clock', 'dispatch', 'listener'] as const)('rechecks the same ID after 
         let inner: ReturnType<Turn['invoke']> | undefined;
         const reenter = () => { inner = turn.invoke(request); };
         let signal;
-        if (callback === 'clock') {
-            f.controls.now = () => { f.controls.now = () => 10; reenter(); return 10; };
-        } else if (callback === 'dispatch') {
+        if (callback === 'dispatch') {
             f.controls.checkDispatch = () => { f.controls.checkDispatch = () => {}; reenter(); };
         } else {
             signal = { aborted: false, addEventListener: reenter, removeEventListener() {} };
         }
         expect(await turn.invoke(request, { signal })).toMatchObject(duplicate);
         expect(await inner).toMatchObject(completed);
-        expect(await f.interaction.readReceipt(lookup(turn, 'same'))).toEqual(await inner);
         expect(f.entered).toEqual(['same']);
     } finally { await f.dispose(); }
 });
@@ -147,7 +138,6 @@ it.each([4, 5])('checks the wait deadline after dispatch validation at %i ms', a
         else {
             expect(result).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_WAIT_ENDED' } });
             expect(f.entered).toEqual([]);
-            expect(await f.interaction.readReceipt(lookup(turn, 'a'))).toEqual(unavailable);
             expect(await turn.invoke(request)).toMatchObject(completed);
         }
         expect(f.entered).toEqual(['a']);
@@ -166,7 +156,7 @@ it('a timed-out wait does not cancel the operation, release its source, or free 
         await started.promise;
         await vi.advanceTimersByTimeAsync(5);
         expect(await work).toMatchObject({ status: 'pending', admitted: true, invocationId: 'a' });
-        expect(await f.interaction.readReceipt(lookup(turn, 'a'))).toEqual(await work);
+        expect(f.interaction.inspect().activeInvocation).toMatchObject({ status: 'pending', turnId: turn.id, invocationId: 'a' });
         expect(f.entered).toEqual(['a']);
         expect(executionSignal?.aborted).toBe(false);
         expect(f.core.store.inspect().activeHolds).toBe(2);
@@ -177,7 +167,9 @@ it('a timed-out wait does not cancel the operation, release its source, or free 
         expect(await next.turn.invoke(f.request(next.snapshot, 'b'))).toMatchObject(busy);
         gate.resolve(success('late'));
         await vi.advanceTimersByTimeAsync(0);
-        expect(await f.interaction.readReceipt(lookup(turn, 'a'))).toMatchObject({ ...completed, result: { success: true, data: { text: 'late' } } });
+        expect(f.interaction.inspect().activeInvocations).toBe(0);
+        expect(f.entered).toEqual(['a']);
+        expect(await turn.invoke(request)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'TURN_NOT_ACTIVE' } });
         expect(f.core.store.inspect().activeHolds).toBe(1);
         expect(await next.turn.invoke(f.request(next.snapshot, 'b'))).toMatchObject(completed);
     } finally { gate.resolve(success()); await f.dispose(); vi.useRealTimers(); }
@@ -193,7 +185,7 @@ it('publishes early Unknown with the real slot and hold intact until the executi
         f.control.reportUnknown();
         const unknown = await work;
         expect(unknown).toMatchObject({ status: 'unknown', admitted: true, invocationId: 'first' });
-        expect(await f.interaction.readReceipt(lookup(turn, 'first'))).toEqual(unknown);
+        expect(f.interaction.inspect().activeInvocation).toMatchObject({ status: 'unknown', turnId: turn.id, invocationId: 'first' });
         expect(await turn.invoke(f.request(snapshot, 'next'))).toMatchObject(busy);
         f.control.blockDispatch({ code: 'EXECUTION_CHANNEL_ENDED', message: 'The execution channel ended.' });
         expect(await turn.invoke(f.request(snapshot, 'new'))).toMatchObject({ status: 'rejected', admitted: false,
@@ -233,48 +225,24 @@ it('preserves an exception as an admitted Unknown and releases the actually term
     } finally { await f.dispose(); }
 });
 
-it('keeps live-turn dedup after the exact receipt TTL and forgets the retired record', async () => {
+it('keeps live-turn dedup without a historical result or expiration clock', async () => {
+    vi.useFakeTimers();
     const f = fixture();
     try {
         const { turn, snapshot } = await f.observe();
         const req = f.request(snapshot, 'a');
         expect(await turn.invoke(req)).toMatchObject(completed);
-        f.setTime(60_009);
-        expect(await f.interaction.readReceipt(lookup(turn, 'a'))).toMatchObject(completed);
-        f.setTime(60_010);
-        expect(await f.interaction.readReceipt(lookup(turn, 'a'))).toEqual(unavailable);
+        expect(f.interaction).not.toHaveProperty('readReceipt');
+        expect(f.interaction.inspect()).toEqual({ closed: false, activeInvocations: 0 });
+        await vi.advanceTimersByTimeAsync(120_000);
         expect(await turn.invoke(req)).toMatchObject(duplicate);
-        expect(f.interaction.inspect()).toMatchObject({ receiptEntries: 1, receiptContents: 0 });
         expect(f.entered).toEqual(['a']);
         turn.release();
-        expect(f.interaction.inspect()).toMatchObject({ receiptEntries: 0, receiptContents: 0 });
         expect(await turn.invoke(req)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'TURN_NOT_ACTIVE' } });
-    } finally { await f.dispose(); }
-});
-
-it('observes execution statistics without advancing the receipt clock', async () => {
-    const f = fixture();
-    try {
-        const { turn, snapshot } = await f.observe();
-        expect(await turn.invoke(f.request(snapshot, 'a'))).toMatchObject(completed);
-        f.setTime(60_010);
-        expect(f.control.readStats()).toMatchObject({ receiptEntries: 1, receiptContents: 1 });
-        expect(f.interaction.inspect()).toMatchObject({ receiptEntries: 1, receiptContents: 0 });
-    } finally { await f.dispose(); }
-});
-
-it('returns immediately for cancelled and zero-wait receipt reads', async () => {
-    const f = fixture(), abort = new AbortController();
-    try {
-        const { turn, snapshot } = await f.observe();
-        const request = f.request(snapshot, 'a');
-        const receipt = await turn.invoke(request);
-        abort.abort();
-        expect(await f.interaction.readReceipt(lookup(turn, 'a'), { signal: abort.signal })).toEqual(unavailable);
-        expect(await f.interaction.readReceipt(lookup(turn, 'a'), { timeoutMs: 0 })).toEqual(unavailable);
-        expect(await f.interaction.readReceipt(lookup(turn, 'a'))).toEqual(receipt);
-        expect(f.entered).toEqual(['a']);
-    } finally { await f.dispose(); }
+        const next = await f.observe();
+        expect(await next.turn.invoke(f.request(next.snapshot, 'a'))).toMatchObject(completed);
+        expect(f.entered).toEqual(['a', 'a']);
+    } finally { await f.dispose(); vi.useRealTimers(); }
 });
 
 it('settles the real call even if the caller signal refuses listener cleanup', async () => {
@@ -297,44 +265,36 @@ it('accepts an invocation ID beyond 256 bytes that fits the complete request', a
         const id = '调用'.repeat(150);
         const result = await turn.invoke(f.request(snapshot, id));
         expect(result).toMatchObject({ ...completed, invocationId: id });
-        expect(await f.interaction.readReceipt(lookup(turn, id))).toEqual(result);
         expect(await turn.invoke(f.request(snapshot, id))).toMatchObject(duplicate);
         expect(f.entered).toEqual([id]);
     } finally { await f.dispose(); }
 });
 
-it('actual large receipts only evict oldest retired bodies and never block new work', async () => {
+it('delivers large results directly without retaining a retired result pool', async () => {
     const f = fixture();
     try {
         const { turn, snapshot } = await f.observe();
         f.controls.execute = ({ invocationId }) => success(invocationId.padEnd(320 * 1024, 'x'));
         for (let index = 0; index < 36; index++) {
-            expect((await turn.invoke(f.request(snapshot, 'large-' + index))).status).toBe('completed');
+            const id = 'large-' + index;
+            expect(await turn.invoke(f.request(snapshot, id))).toMatchObject({ ...completed, result: { data: { text: id.padEnd(320 * 1024, 'x') } } });
         }
-        expect(f.interaction.inspect()).toMatchObject({ receiptEntries: 36, receiptContents: 36, retiredReceiptBytes: 0 });
-        expect((await f.interaction.readReceipt(lookup(turn, 'large-0'))).status).toBe('completed');
         expect(turn.release()).toEqual([]);
         const next = await f.observe();
-        expect(await f.interaction.readReceipt(lookup(turn, 'large-0'))).toEqual(unavailable);
-        expect((await f.interaction.readReceipt(lookup(turn, 'large-35'))).status).toBe('completed');
-        expect(f.interaction.inspect().retiredReceiptBytes).toBeLessThanOrEqual(16 * 1024 * 1024);
         expect((await next.turn.invoke(f.request(next.snapshot, 'new'))).status).toBe('completed');
         expect(f.entered).toHaveLength(37);
     } finally { await f.dispose(); }
 });
 
-it('returns the new actual result when history is full and preserves its live admission marker', async () => {
+it('delivers repeated large results without a history pool and preserves live admission markers', async () => {
     const f = fixture();
     try {
         const { turn, snapshot } = await f.observe();
         const data = 'x'.repeat(500 * 1024);
         f.controls.execute = () => success(data);
         for (let index = 0; index < 88; ++index) {
-            expect((await turn.invoke(f.request(snapshot, 'pressure-' + index))).status).toBe('completed');
+            expect(await turn.invoke(f.request(snapshot, 'pressure-' + index))).toMatchObject({ ...completed, result: { data: { text: data } } });
         }
-        expect(f.interaction.inspect().receiptEntries).toBe(88);
-        expect(f.interaction.inspect().receiptContents).toBeLessThan(88);
-        expect(await f.interaction.readReceipt(lookup(turn, 'pressure-87'))).toEqual(unavailable);
         const request = f.request(snapshot, 'pressure-87');
         expect(await turn.invoke(request)).toMatchObject(duplicate);
         expect(await turn.invoke({ ...request, args: { note: 'different' } })).toMatchObject({
@@ -357,26 +317,21 @@ it('keeps equal local IDs independent in two Turns observing the same Run', asyn
         expect(first).toMatchObject({ ...completed, ...left, result: { data: { text: a.turn.id } } });
         expect(second).toMatchObject({ ...completed, ...right, result: { data: { text: b.turn.id } } });
         expect(a.turn.release()).toEqual([]);
-        expect(await f.interaction.readReceipt(left)).toEqual(first);
-        expect(await f.interaction.readReceipt(right)).toEqual(second);
-        expect(await f.interaction.readReceipt('7' as never)).toEqual(unavailable);
         expect(await b.turn.invoke(f.request(b.snapshot, '7'))).toMatchObject(duplicate);
-        f.setTime(60_010);
-        expect(await f.interaction.readReceipt(left)).toEqual(unavailable);
-        expect(await f.interaction.readReceipt(right)).toEqual(unavailable);
-        expect(f.interaction.inspect().receiptEntries).toBe(1);
         expect(await b.turn.invoke(f.request(b.snapshot, '7'))).toMatchObject(duplicate);
+        expect(await a.turn.invoke(f.request(a.snapshot, '7'))).toMatchObject({ admitted: false, issue: { code: 'TURN_NOT_ACTIVE' } });
         expect(b.turn.release()).toEqual([]);
-        expect(f.interaction.inspect().receiptEntries).toBe(0);
         expect(f.entered).toEqual(['7', '7']);
     } finally { secondCoordinator.close(); await f.dispose(); }
 });
 
-it('reclaims the finished record charge while preserving the original used IDs', async () => {
-    const f = fixture();
+it('reclaims only the retired Turn admission budget and preserves other live markers', async () => {
+    const f = fixture(), other = createTurnCoordinator();
     try {
-        const { turn, snapshot } = await f.observe();
+        const { turn, snapshot } = await f.observe(), b = await f.observe(other);
         const prefix = 'invocation-'.padEnd(16_384, 'x');
+        const bRequest = f.request(b.snapshot, 'other');
+        expect(await b.turn.invoke(bRequest)).toMatchObject(completed);
         let unseen: Invocation | undefined;
         for (let index = 0; index < 145; index++) {
             const request = f.request(snapshot, prefix + index);
@@ -389,16 +344,16 @@ it('reclaims the finished record charge while preserving the original used IDs',
             expect(outcome).toMatchObject(completed);
         }
         expect(f.entered.length).toBeGreaterThan(65);
-        if (!unseen) throw Error('Expected bounded receipt records');
+        if (!unseen) throw Error('Expected bounded admission records');
         const count = f.entered.length;
-        f.setTime(60_010);
-        expect(await f.interaction.readReceipt(lookup(turn, prefix + '0'))).toEqual(unavailable);
-        expect(f.interaction.inspect()).toMatchObject({ receiptContents: 0, receiptEntries: count });
         expect(await turn.invoke(f.request(snapshot, prefix + '0'))).toMatchObject(duplicate);
-        expect(await turn.invoke(unseen)).toMatchObject(completed);
-        expect(await turn.invoke(unseen)).toMatchObject(duplicate);
+        expect(await turn.invoke(unseen)).toMatchObject({ admitted: false, issue: { code: 'INVOCATION_CAPACITY' } });
+        expect(turn.release()).toEqual([]);
+        expect(await b.turn.invoke(bRequest)).toMatchObject(duplicate);
+        expect(await b.turn.invoke({ ...unseen, appId: b.snapshot.appId })).toMatchObject(completed);
+        expect(await b.turn.invoke({ ...unseen, appId: b.snapshot.appId })).toMatchObject(duplicate);
         expect(f.entered).toHaveLength(count + 1);
-    } finally { await f.dispose(); }
+    } finally { other.close(); await f.dispose(); }
 });
 
 it('bounds live dedup records by actual identifier storage without evicting accepted markers', async () => {
@@ -418,7 +373,6 @@ it('bounds live dedup records by actual identifier storage without evicting acce
             accepted.push(id);
         }
         expect(accepted).toHaveLength(4);
-        expect(f.interaction.inspect().receiptEntries).toBe(accepted.length);
         const original = f.request(snapshot, accepted[0]!);
         expect(await turn.invoke(original)).toMatchObject(duplicate);
         expect(await turn.invoke({ ...original, args: { note: 'different' } })).toMatchObject({
@@ -428,37 +382,22 @@ it('bounds live dedup records by actual identifier storage without evicting acce
     } finally { await f.dispose(); }
 });
 
-it('does not retain a receipt or arm expiry when the retention clock closes the interaction during finish', async () => {
-    let time = 1_000;
-    let closeOnNextClock = false;
-    const f = fixture('close-during-finish');
-    f.controls.now = () => {
-        time += 10;
-        if (closeOnNextClock) {
-            closeOnNextClock = false;
-            f.interaction.close();
-        }
-        return time;
-    };
-    f.controls.execute = async () => {
-        closeOnNextClock = true;
-        return { status: 'completed', result: { success: true, data: { note: 'finished-while-closing' } } };
-    };
+it('preserves the first live unavailable result when close races actual completion', async () => {
+    const f = fixture('close-during-finish'), entered = deferred(), gate = deferred<ExecutionFact>();
+    f.controls.execute = () => { entered.resolve(); return gate.promise; };
     try {
         const { turn, snapshot } = await f.observe();
-        const result = await turn.invoke(f.request(snapshot, 'close-during-finish'));
-        expect(result).toMatchObject({ status: 'unavailable', admitted: true, invocationId: 'close-during-finish' });
+        const work = turn.invoke(f.request(snapshot, 'close-during-finish'));
+        await entered.promise;
+        f.interaction.close();
+        expect(f.interaction.inspect()).toMatchObject({ closed: true, activeInvocations: 1 });
+        gate.resolve(success('finished-while-closing'));
+        expect(await work).toMatchObject({ status: 'unavailable', admitted: true, appId: snapshot.appId,
+            instanceId: snapshot.instanceId, turnId: turn.id, invocationId: 'close-during-finish' });
         await f.interaction.whenClosed();
-        expect(await f.interaction.readReceipt(lookup(turn, 'close-during-finish'))).toEqual(unavailable);
-        expect(f.interaction.inspect()).toMatchObject({
-            closed: true,
-            activeInvocations: 0,
-            receiptEntries: 0,
-            receiptContents: 0,
-            receiptBytes: 0,
-            retiredReceiptBytes: 0,
-        });
-    } finally { await f.dispose(); }
+        expect(f.interaction.inspect()).toEqual({ closed: true, activeInvocations: 0 });
+        expect(f.entered).toEqual(['close-during-finish']);
+    } finally { gate.resolve(success()); await f.dispose(); }
 });
 
 it('delivers an already-settled terminal receipt when synchronous execution crosses timeoutMs before the timer fires', async () => {
@@ -480,8 +419,6 @@ it('delivers an already-settled terminal receipt when synchronous execution cros
             result: { success: true, data: { note: 'settled-before-timer' } },
         });
         expect(f.entered).toEqual(['sync-over-deadline']);
-        expect(await f.interaction.readReceipt(lookup(turn, 'sync-over-deadline'))).toEqual(result);
-        expect(await f.interaction.readReceipt(lookup(turn, 'sync-over-deadline'), { timeoutMs: 0 })).toEqual(unavailable);
     } finally {
         nowSpy.mockRestore();
         await f.dispose();

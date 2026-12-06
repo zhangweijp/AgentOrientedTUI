@@ -137,11 +137,10 @@ it('counts the original private Context and receiver fields against close dispat
             kind: 'closeView', receiver: { viewId: 'detail', viewInstanceId: 'm:1' },
         }), undefined, { target, canClose: true });
         expect(f.entered).not.toHaveBeenCalled();
-        expect(f.interaction.inspect().receiptEntries).toBe(0);
     } finally { await f.dispose(); }
 });
 
-it('rejects edit at original producer entry after close removed the page and retains both admitted outcomes', async () => {
+it('rejects edit at original producer entry after close removed the page and rejects duplicate admission for both calls', async () => {
     const f = fixture();
     f.controls.finishClose = () => { f.remove(); return { success: true }; };
     try {
@@ -153,7 +152,6 @@ it('rejects edit at original producer entry after close removed the page and ret
         expect(rejected).toMatchObject({ status: 'rejected', admitted: true, issue: { code: 'VIEW_INSTANCE_REVOKED' } });
         expect(await turn.invoke(edit)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
         expect(await turn.invoke(f.close(snapshot))).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
-        expect(await f.interaction.readReceipt({ turnId: turn.id, invocationId: edit.invocationId })).toEqual(rejected);
         expect(f.events).toEqual(['close old']);
         expect(f.entered).toHaveBeenCalledTimes(2);
     } finally { await f.dispose(); }
@@ -203,7 +201,7 @@ it('closes admission when the transport capacity check reenters', async () => {
         expect(await turn.invoke(f.edit(snapshot))).toMatchObject({ status: 'rejected', admitted: false });
         expect(check).toHaveBeenCalledOnce();
         await f.interaction.whenClosed();
-        expect(f.interaction.inspect()).toMatchObject({ receiptEntries: 0, activeInvocations: 0 });
+        expect(f.interaction.inspect()).toMatchObject({ activeInvocations: 0 });
         expect(f.entered).not.toHaveBeenCalled();
     } finally { await f.dispose(); }
 });
@@ -216,7 +214,6 @@ for (const order of ['execution first', 'sample first']) {
         try {
             const { turn, snapshot } = await f.adopt();
             expect(await turn.invoke(f.edit(snapshot))).toMatchObject({ status: 'completed' });
-            expect(await f.interaction.readReceipt({ turnId: turn.id, invocationId: 'edit' })).toMatchObject({ status: 'completed' });
             f.controls.finishClose = () => { executing.resolve(); return execution.promise; };
             f.controls.waitForSample = () => { sampling.resolve(); return sampleGate.promise; };
             const work = turn.invoke(f.close(snapshot));
@@ -236,13 +233,12 @@ for (const order of ['execution first', 'sample first']) {
             await new Promise<void>(done => setImmediate(done));
             expect(settled).not.toHaveBeenCalled();
             sequence[1]!();
-            expect(await f.interaction.readReceipt({ turnId: turn.id, invocationId: 'edit' })).toMatchObject({ status: 'unavailable' });
             expect(await work).toMatchObject({ status: 'unavailable', admitted: true });
             expect(await sample).toMatchObject({ status: 'observed', apps: [{ status: 'rejected' }] });
             preparing.release();
             await completion;
             expect(settled).toHaveBeenCalledOnce();
-            expect(f.interaction.inspect()).toMatchObject({ activeInvocations: 0, receiptEntries: 0 });
+            expect(f.interaction.inspect()).toMatchObject({ activeInvocations: 0 });
             expect(f.core.store.inspect().activeHolds).toBe(0);
         } finally {
             execution.resolve({ success: true });

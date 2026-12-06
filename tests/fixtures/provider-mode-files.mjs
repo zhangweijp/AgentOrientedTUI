@@ -164,7 +164,6 @@ export async function independentFiles(folder) {
             const receipt = called.result;
             assert.equal(receipt.status, 'completed', JSON.stringify(receipt));
             assert.equal(receipt.result.success, true, JSON.stringify(receipt));
-            assert.deepEqual(await running.readReceipt({ turnId: binding.turnId, invocationId: binding.deriveInvocationId(call.id) }), receipt);
             receipts.push(receipt);
         }
         return { projected, receipts };
@@ -425,13 +424,8 @@ export async function claudeBackgroundFiles(folder) {
         assert.equal(rejected.toolCallId, staleId);
         assert.equal(run.results.size, 1);
         const { turnId, invocationId } = lookup;
+        assert.ok(turnId);
         assert.notEqual(invocationId, staleId);
-        assert.equal((await running.readReceipt({ turnId, invocationId: staleId })).status, 'unavailable');
-        const original = await running.readReceipt(lookup);
-        assert.equal(original.status, 'rejected', JSON.stringify(original));
-        assert.equal(original.admitted, true);
-        assert.equal(original.invocationId, invocationId);
-        assert.equal(original.issue.code, 'VIEW_INSTANCE_REVOKED');
         assert.equal(replacement.name, firstB.name);
         assert.notEqual(replacement.viewInstanceId, firstB.viewInstanceId);
 
@@ -448,7 +442,7 @@ export async function claudeBackgroundFiles(folder) {
         const journal = await writes();
         assert.equal(journal.length, 0);
         return { requests: run.requests, beforeDiscovery, discovery: { searchId, definition },
-            firstB, replacement, rejected, original, disk, writes: journal, history: run.history };
+            firstB, replacement, rejected, lookup, disk, writes: journal, history: run.history };
     } finally {
         await run.close();
         await source.dispose();

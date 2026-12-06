@@ -20,7 +20,7 @@ function fixture({ maxHeldSnapshotBytes, multiplicity = 'single', toolName = 'ed
     const core = createSnapshotCore({ ...identity, maxHeldSnapshotBytes });
     const projection = new AppProducer(identity.appId, identity.instanceId);
 
-    let time = 10, clockFails = false, hostLive = true, first = true;
+    let hostLive = true, first = true;
     const entries: Array<{ value: JsonValue; target: JsonValue }> = [];
     const execute = (input: JsonObject, context?: JsonObject) => {
         const item = { value: input.value ?? null, target: context?.target ?? null };
@@ -48,7 +48,6 @@ function fixture({ maxHeldSnapshotBytes, multiplicity = 'single', toolName = 'ed
     const dispatched: InvocationContext[] = [];
     const config = {
         ...identity,
-        now: () => { if (clockFails) throw Error('private clock exception'); return time; },
         execution: {
             retain({ sourceEpoch }: { sourceEpoch: number }) {
                 if (sourceEpoch !== projection.token().epoch) throw Error('Wrong execution publication');
@@ -93,8 +92,7 @@ function fixture({ maxHeldSnapshotBytes, multiplicity = 'single', toolName = 'ed
         core.lifecycle.dispose();
     }
     return { core, config, entries, dispatched, controls, turns, projection, interaction, adopt,
-        request, publish, dispose, setTime: (value: number) => { time = value; },
-        failClock: (value: boolean) => { clockFails = value; },
+        request, publish, dispose,
         setHostLive: (value: boolean) => { hostLive = value; },
     };
 }
@@ -144,7 +142,6 @@ it('continues using the original adopted data through a producer fault and sampl
         });
         expect(new Set(f.dispatched.map(call => call.source.snapshotId)).size).toBe(2);
         expect(await original.turn.invoke(f.request(original.snapshot, 'stale'))).toMatchObject({ admitted: false });
-        expect(await f.interaction.readReceipt({ turnId: original.turn.id, invocationId: 'actual' })).toMatchObject({ status: 'completed' });
     } finally { await f.dispose(); }
 });
 
@@ -181,7 +178,6 @@ it.each(['actor', 'observationId', 'mode', 'source', 'effects', 'tasks', 'viewIn
         expect(await turn.invoke(request)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_INVALID' } });
         expect(f.dispatched).toEqual([]);
         expect(f.entries).toEqual([]);
-        expect(f.interaction.inspect().receiptEntries).toBe(0);
     } finally { await f.dispose(); }
 });
 
@@ -195,24 +191,22 @@ it('rejects request and execution-binding accessors without invoking them', asyn
         expect(await turn.invoke(f.request(snapshot))).toMatchObject({ admitted: false, issue: { code: 'EXECUTION_BINDING_FAILED' } });
         expect(getter).not.toHaveBeenCalled();
         expect(f.entries).toEqual([]);
-        expect(f.interaction.inspect().receiptEntries).toBe(0);
         expect(f.core.store.inspect().activeHolds).toBe(1);
     } finally { await f.dispose(); }
 });
 
-it('rejects the retired policy field before retaining a sample or consulting the clock', async () => {
+it('rejects the retired policy field before retaining a sample', async () => {
     const f = fixture();
     const getter = vi.fn(() => { throw Error('private config'); });
-    const now = vi.fn(() => 1);
     const retain = vi.fn(f.config.execution.retain);
-    const base = { ...f.config, now, execution: { retain } };
+    const base = { ...f.config, execution: { retain } };
     try {
         for (const options of [{ ...base, policy: undefined }, { ...base, policy: {} },
-            Object.defineProperty({ ...base }, 'policy', { enumerable: true, get: getter })]) {
+            Object.defineProperty({ ...base }, 'policy', { enumerable: true, get: getter }),
+            { ...base, now: undefined }, Object.defineProperty({ ...base }, 'now', { enumerable: true, get: getter })]) {
             expect(() => createAppInteraction(f.core.store, options)).toThrow(TypeError);
         }
         expect(getter).not.toHaveBeenCalled();
-        expect(now).not.toHaveBeenCalled();
         expect(retain).not.toHaveBeenCalled();
         expect(f.core.store.inspect().activeHolds).toBe(0);
     } finally { await f.dispose(); }
@@ -239,7 +233,7 @@ it('refuses invocation when Runtime hold bookkeeping is full and permits retry a
         try {
             expect(await turn.invoke(request)).toMatchObject({ status: 'rejected', admitted: false,
                 issue: { code: 'SNAPSHOT_CAPACITY' } });
-            expect(f.interaction.inspect()).toMatchObject({ activeInvocations: 0, receiptEntries: 0 });
+            expect(f.interaction.inspect()).toMatchObject({ activeInvocations: 0 });
             expect(f.entries).toEqual([]);
             expect(f.core.store.inspect().activeHolds).toBe(2);
         } finally { extra.hold.release(); }
@@ -264,7 +258,6 @@ it.each([
         expect(await turn.invoke(request)).toMatchObject({ status: 'rejected', admitted: false });
         expect(f.dispatched).toEqual([]);
         expect(f.entries).toEqual([]);
-        expect(f.interaction.inspect().receiptEntries).toBe(0);
         expect(await turn.invoke(valid)).toMatchObject({ status: 'completed' });
     } finally { await f.dispose(); }
 });
@@ -310,12 +303,12 @@ it.each(['retire', 'host', 'stop'] as const)('rechecks %s after resolving the ex
             return binding;
         };
         expect(await turn.invoke(f.request(snapshot))).toMatchObject({ status: 'rejected', admitted: false });
-        expect(f.interaction.inspect()).toMatchObject({ receiptEntries: 0, activeInvocations: 0 });
+        expect(f.interaction.inspect()).toMatchObject({ activeInvocations: 0 });
         expect(f.entries).toEqual([]);
     } finally { await f.dispose(); }
 });
 
-it('reads the original receipt after retirement and keeps the original request identity', async () => {
+it('retains caller-owned direct results while a retired Turn has no invocation authority', async () => {
     const f = fixture();
     try {
         const { snapshot, turn } = await f.adopt();
@@ -328,40 +321,33 @@ it('reads the original receipt after retirement and keeps the original request i
         const successor = await f.adopt();
         const next = await successor.turn.invoke(f.request(successor.snapshot, 'call', 'later'));
         expect(next).toMatchObject({ status: 'completed', turnId: successor.turn.id, result: { data: { value: 'later' } } });
-        expect(await f.interaction.readReceipt({ turnId: turn.id, invocationId: 'call' })).toEqual(receipt);
-        expect(await f.interaction.readReceipt({ turnId: successor.turn.id, invocationId: 'call' })).toEqual(next);
+        expect(await turn.invoke(request)).toMatchObject({ admitted: false, issue: { code: 'TURN_NOT_ACTIVE' } });
+        expect(receipt).toMatchObject({ turnId: turn.id, invocationId: 'call' });
+        expect(f.entries).toHaveLength(2);
     } finally { await f.dispose(); }
 });
 
-it('delivers the live receipt to the original waiter when the completion clock fails while preserving deduplication', async () => {
+it('delivers the live result to the original waiter and preserves deduplication', async () => {
     const f = fixture(), gate = deferred(), entered = deferred();
     try {
         const { snapshot, turn } = await f.adopt();
         f.controls.resolve = original => ({ async execute(context, originalContext) {
-            entered.resolve();
-            await gate.promise;
+            entered.resolve(); await gate.promise;
             return original.execute(context, originalContext);
         } });
         const running = turn.invoke(f.request(snapshot));
         await entered.promise;
         expect(f.interaction.inspect().activeInvocations).toBe(1);
-        f.failClock(true);
         gate.resolve();
         expect(await running).toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
-        expect(f.interaction.inspect()).toMatchObject({ activeInvocations: 0, receiptEntries: 1, receiptContents: 0 });
-        expect(await f.interaction.readReceipt({ turnId: turn.id, invocationId: 'call' })).toMatchObject({ status: 'unavailable' });
-        expect(await turn.invoke(f.request(snapshot))).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
-        expect(await turn.invoke(f.request(snapshot, 'call', 'different'))).toMatchObject({
-            status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' },
-        });
-        expect(await turn.invoke(f.request(snapshot, 'new'))).toMatchObject({
-            status: 'rejected', admitted: false, issue: { code: 'INVOCATION_CLOCK_INVALID' },
-        });
+        expect(f.interaction.inspect()).toMatchObject({ activeInvocations: 0 });
+        expect(await turn.invoke(f.request(snapshot))).toMatchObject({ admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
+        expect(await turn.invoke(f.request(snapshot, 'call', 'different'))).toMatchObject({ admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
         expect(f.entries).toHaveLength(1);
     } finally { gate.resolve(); await f.dispose(); }
 });
 
-it('uses monotonic performance.now() for default wait deadlines and receipt retention regardless of Date.now() jumps', async () => {
+it('uses monotonic performance.now() for wait deadlines regardless of Date.now() jumps', async () => {
     const identity = { appId: 'app', instanceId: 'monotonic-run' };
     const core = createSnapshotCore(identity);
     const projection = new AppProducer(identity.appId, identity.instanceId);
@@ -414,8 +400,7 @@ it('uses monotonic performance.now() for default wait deadlines and receipt rete
             status: 'completed', admitted: true, result: { success: true, data: { view_id: 'business-17' } },
         });
         expect(calls).toBe(1);
-        // Receipt retention also uses monotonic clock, so a +180s Date.now jump must not expire the receipt.
-        expect(await interaction.readReceipt({ turnId: turn.id, invocationId: 'wall-jump' })).toMatchObject({ status: 'completed', admitted: true });
+        expect(await turn.invoke(req)).toMatchObject({ admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
     } finally {
         release.resolve();
         dateSpy.mockRestore();

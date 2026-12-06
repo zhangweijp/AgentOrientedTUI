@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, render, screen } from '@testing-library/react';
 import { SessionManagerV3 } from '../../src/core/session-manager-v3.js';
-import { PendingAppReceipts } from '../../src/core/pending-app-receipts.js';
 import type { DesktopPreview } from '../../src/core/desktop-preview.js';
 import { HostManagerV2 } from '../../src/core/host-manager-v2.js';
 import { deleteTopic as deleteStoredTopic } from '../../src/db/index.js';
@@ -50,7 +49,7 @@ function assembly(topicId: string, instanceId: string) {
         },
     }] }]);
     const observe = vi.fn();
-    const { interaction: authority } = createHostedAppInteraction(core.store, { ...identity, now: Date.now,
+    const { interaction: authority } = createHostedAppInteraction(core.store, { ...identity,
         async sampleProjection() {
             observe();
             const latest = core.store.readLatest(identity.appId);
@@ -69,7 +68,6 @@ function assembly(topicId: string, instanceId: string) {
     let first = true, businessValue = '';
     const app = {
         ...identity,
-        readReceipt: authority.readReceipt,
         async preview() {
             const barrier = hold; hold = undefined;
             const result = await authority.preview();
@@ -111,7 +109,7 @@ function fixture() {
     const ensure = vi.fn(async (id: string) => {
         if (!sessions.has(id)) {
             const app = assembly(id, 'run_' + (assemblies.length + 1)); assemblies.push(app);
-            sessions.set(id, { topicId: id, desktop: app.desktop, state: 'paused', app, appReceipts: new PendingAppReceipts() });
+            sessions.set(id, { topicId: id, desktop: app.desktop, state: 'paused', app });
         }
         return sessions.get(id);
     });

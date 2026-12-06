@@ -21,7 +21,6 @@ async function openWorkItems(desktop, name, modulePath) {
     const app = await desktop.openApp(installationId);
     return {
         app, appId: app.appId, name,
-        readReceipt: app.readReceipt,
         async close() {
             const report = await app.beginClose().completion;
             assert.ok(report.ok && report.resourcesReleased, JSON.stringify(report));
@@ -61,7 +60,7 @@ assert.equal(readAppFactory(factory), factory);
 assert.equal(factory.app_name, manifest.app_name);
 const originalFetch = globalThis.fetch;
 const requests = [];
-const receipts = [];
+const delivered = [];
 const release = {};
 const owners = [];
 let source, driver, turn, unavailableApp;
@@ -77,7 +76,6 @@ try {
     const local = await openWorkItems(desktop, 'local', localEntry.href);
     owners.push(local);
     const managed = left;
-    const clients = new Map(owners.map(owner => [owner.app.appId, owner]));
     // Present and dispatch through the same original Desktop and its Worker Apps.
     delete process.env.AOTUI_SYSTEM_INSTRUCTION_PATH;
     const listApps = desktop.listApps.bind(desktop);
@@ -163,24 +161,14 @@ try {
             assert.ok(view?.toolIds.includes(tool.id));
             const invocationId = invocationIdFor(desktop, run.id, modelCallId);
             assert.notEqual(invocationId, modelCallId);
-            const result = await clients.get(appId).readReceipt({ turnId: run.id, invocationId });
             const modelResult = run.toolResults[position];
             assert.equal(modelResult.toolCallId, modelCallId);
             assert.equal(modelResult.toolName, name);
             assert.ok(!JSON.stringify(modelResult).includes(invocationId));
-            if (result.status === 'completed') {
-                assert.equal(modelResult.outcomeStatus, 'succeeded');
-                assert.deepEqual(modelResult.result, { success: true });
-            } else {
-                assert.equal(modelResult.outcomeStatus, 'rejected');
-                assert.equal(modelResult.error.code, result.issue.code);
-            }
-            assert.equal(result.instanceId, instanceId);
-            assert.equal(result.appId, appId);
-            receipts.push({ appId, turnId: run.id, modelCallId,
+            delivered.push({ appId, turnId: run.id, modelCallId,
                 request: { kind: 'tool', appId, toolId: tool.id, invocationId, viewId: view.id, args: businessArgs,
                     ...(refSlots.length ? { refSlots } : {}) },
-                result });
+                instanceId, result: modelResult });
         }
         requests.push({ label, sent: run.requests.length, adoptions: run.adoptions, error: run.error?.code,
             budget: run.error?.details, tools: request?.tools.map(tool => tool.function.name),
@@ -221,19 +209,16 @@ try {
     const calls = [...scripts(managed.name), ...scripts(local.name)];
     const before = await run('operate', calls);
     assert.ifError(before.error);
-    assert.equal(receipts.length, calls.length);
-    for (const [i, { modelCallId, request, result }] of receipts.entries()) {
+    assert.equal(delivered.length, calls.length);
+    for (const [i, { modelCallId, request, result }] of delivered.entries()) {
         assert.equal(modelCallId, calls[i][0]);
-        assert.equal(result.invocationId, request.invocationId);
+        assert.notEqual(modelCallId, request.invocationId);
         if (modelCallId.endsWith('-stale')) {
-            assert.equal(result.status, 'rejected');
-            assert.equal(result.admitted, true);
-            assert.equal(result.issue.code, 'VIEW_INSTANCE_REVOKED');
+            assert.equal(result.outcomeStatus, 'rejected');
+            assert.equal(result.error.code, 'VIEW_INSTANCE_REVOKED');
         } else {
-            assert.equal(result.status, 'completed', JSON.stringify(result));
-            assert.equal(result.admitted, true);
-            assert.deepEqual(Object.keys(result.result), ['success']);
-            assert.equal(result.result.success, true);
+            assert.equal(result.outcomeStatus, 'succeeded', JSON.stringify(result));
+            assert.deepEqual(result.result, { success: true });
         }
     }
     const after = await run('observe', [[managed.name + '-close-list', managed.name + '-Workspace-update', { args: { operation: 'close' } }]]);
@@ -253,9 +238,9 @@ try {
         assert.equal(tools.length, 1);
         assert.deepEqual(tools[0].function.parameters.required, ['view_id', 'args', 'refSlots']);
     }
-    assert.equal(receipts.length, 11);
-    assert.equal(receipts.at(-1).result.status, 'completed');
-    assert.equal(receipts.at(-1).result.result.success, true);
+    assert.equal(delivered.length, 11);
+    assert.equal(delivered.at(-1).result.outcomeStatus, 'succeeded');
+    assert.equal(delivered.at(-1).result.result.success, true);
     const broken = await run('partial', [], { partial: true });
     assert.equal(broken.error?.code, 'SEMANTIC_ADOPTION_FAILED');
     assert.equal(broken.error.cause?.code, 'TURN_SELECTION_INVALID');
@@ -268,12 +253,9 @@ try {
     const recovered = await run('recovered');
     assert.ifError(recovered.error);
     assert.equal(recovered.requests.length, 1);
-    assert.notEqual(receipts[0].turnId, receipts.at(-1).turnId, 'A later request uses a different Turn');
-    for (const { appId, turnId, modelCallId, request: { invocationId }, result } of receipts) {
-        const read = await clients.get(appId).readReceipt({ turnId, invocationId });
-        assert.deepEqual(read, result);
-        assert.equal((await clients.get(appId).readReceipt({ turnId, invocationId: modelCallId })).status, 'unavailable');
-    }
+    assert.notEqual(delivered[0].turnId, delivered.at(-1).turnId, 'A later request uses a different Turn');
+    assert.equal(new Set(delivered.map(({ request }) => request.invocationId)).size, delivered.length);
+    for (const owner of owners) assert.equal('readReceipt' in owner.app, false);
     const recovery = recovered.requests[0];
     const listMessages = viewBlocksOf(recovery.messages).filter(block => block.startsWith('<view view_id="' + reopenedList + '"')).map(content => ({ content }));
     assert.equal(listMessages.length, 1);
@@ -300,6 +282,6 @@ try {
     }
 }
 console.log(JSON.stringify({ turns: requests, resolutions, appEntrySHA256: createHash('sha256').update(await readFile(fileURLToPath(entry))).digest('hex'),
-    checkedInvocations: receipts.length,
-    checkedReceipts: receipts.filter(({ result }) => result.admitted && result.status !== 'pending' && result.status !== 'unavailable').length,
-    receipts: receipts.map(({ turnId, modelCallId, request, result }) => ({ turnId, modelCallId, request, result })), release }));
+    checkedInvocations: delivered.length,
+    checkedDirectResults: delivered.length,
+    delivered: delivered.map(({ turnId, modelCallId, request, result }) => ({ turnId, modelCallId, request, result })), release }));

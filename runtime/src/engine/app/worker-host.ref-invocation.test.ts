@@ -260,7 +260,7 @@ it('ignores unrelated replies, settles unknown on correlated protocol fault, and
             { ...reply, id: 'other-request' },
         ] as const) {
             emit(unrelated);
-            expect(await run.host.interaction.readReceipt({ turnId: turn.id, invocationId: 'delayed' })).toMatchObject({ status: 'pending', admitted: true });
+            expect(run.host.interaction.inspect().activeInvocation).toMatchObject({ status: 'pending', turnId: turn.id, invocationId: 'delayed' });
         }
         expect(await invoke(turn, snapshot!, 'while-pending', 'select', { file })).toMatchObject(refused('INVOCATION_BUSY'));
 
@@ -268,10 +268,8 @@ it('ignores unrelated replies, settles unknown on correlated protocol fault, and
         emit(malformed);
         const receipt = await actual;
         expect(receipt).toMatchObject({ status: 'unknown', admitted: true, issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
-        expect(await run.host.interaction.readReceipt({ turnId: turn.id, invocationId: 'delayed' })).toEqual(receipt);
         expect(await invoke(turn, snapshot!, 'while-unknown-held', 'select', { file })).toMatchObject(refused('INVOCATION_BUSY'));
     } finally { emit(reply); }
-    expect(await run.host.interaction.readReceipt({ turnId: turn.id, invocationId: 'delayed' })).toMatchObject({ status: 'unknown', admitted: true, issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
     expect(await invoke(turn, snapshot!, 'delayed', 'select', { file })).toMatchObject(refused('INVOCATION_ALREADY_ADMITTED'));
     expect(run.dispatched).toHaveLength(1);
     expect(await readFile(run.log, 'utf8')).toBe('"owner"\n');

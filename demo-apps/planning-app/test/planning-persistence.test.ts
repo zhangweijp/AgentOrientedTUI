@@ -386,7 +386,6 @@ export default appFactory;
             expect(report1.unresolvedInvocations).toMatchObject([{ invocationId: 'create-hang-1', status: 'pending' }]);
             expect(inFlight1).toMatchObject({ status: 'unknown', admitted: true,
                 invocationId: 'create-hang-1', appId: app1.appId, instanceId: app1.instanceId });
-            expect(await app1.readReceipt('create-hang-1')).toEqual(inFlight1);
             await vi.waitFor(() => expect(desktop1.listApps()).toMatchObject([
                 { installationId: 'p-crash-1', status: 'registered' },
             ]), { timeout: 4000 });

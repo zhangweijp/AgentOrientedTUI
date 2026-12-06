@@ -100,17 +100,19 @@ function fixture(instanceId) {
         } };
     } });
     let stopped = false;
+    function publish(label) {
+        const committed = projection.commit(() => ({ views: [{ type: 'File', body: label,
+            refs: [{ id: 'secret', value: { label, nested: { data: label } }, valueSchema: { type: 'object' } }],
+            context: { label },
+        }] }));
+        assert.equal(committed.ok, true, committed.issue?.message);
+        const accepted = projection.publishTo(core.committer, { includeViewTypes: core.store.inspect().currentSnapshots === 0 });
+        assert.equal(accepted.status, 'published', accepted.issue?.message);
+        return new WeakRef(originalViewContext(accepted.snapshot, 'File'));
+    }
     return {
-        turns,
-        async sample(label) {
-            const committed = projection.commit(() => ({ views: [{ type: 'File', body: label,
-                refs: [{ id: 'secret', value: { label, nested: { data: label } }, valueSchema: { type: 'object' } }],
-                context: { label },
-            }] }));
-            assert.equal(committed.ok, true, committed.issue?.message);
-            const accepted = projection.publishTo(core.committer, { includeViewTypes: core.store.inspect().currentSnapshots === 0 });
-            assert.equal(accepted.status, 'published', accepted.issue?.message);
-            const context = new WeakRef(originalViewContext(accepted.snapshot, 'File'));
+        turns, publish,
+        async sample(label, context = publish(label)) {
             const turn = turns.beginTurn();
             const observed = await turn.observe([interaction]);
             assert.equal(observed.status, 'observed', observed.issue?.message);
@@ -152,6 +154,7 @@ async function adoptEmpty(turns) {
     const turn = turns.beginTurn();
     assert.deepEqual(await turn.observe([]), { status: 'observed', apps: [] });
     adopt(turn);
+    assert.deepEqual(turn.release(), []);
 }
 
 async function verifyLiveSource(adopted) {
@@ -160,11 +163,12 @@ async function verifyLiveSource(adopted) {
     try {
         const first = await app.sample('A');
         const turn = adopted ? adopt(first.turn, first.snapshot) : undefined;
-        if (!turn) assert.deepEqual(first.turn.release(), []);
-        const latest = await app.sample('B');
+        const nextContext = app.publish('B');
+        if (turn) await verify('active turn/original sample', () => reachability(first.weak), present);
+        assert.deepEqual(first.turn.release(), []);
+        const latest = await app.sample('B', nextContext);
         assert.deepEqual(latest.turn.release(), []);
         if (turn) {
-            await verify('active turn/original sample', () => reachability(first.weak), present);
             await adoptEmpty(app.turns);
         }
         await verify(label + '/original sample', () => reachability(first.weak), absent);
@@ -180,7 +184,7 @@ async function verifyStoppedSource(mode) {
     try {
         const first = await app.sample('A');
         const turn = mode === 'unadopted' ? undefined : adopt(first.turn, first.snapshot);
-        if (mode === 'retired before stop') await adoptEmpty(app.turns);
+        if (mode === 'retired before stop') { assert.deepEqual(turn.release(), []); await adoptEmpty(app.turns); }
         await app.stop();
         if (mode === 'active at stop') {
             assert.equal(turn.isCurrent, true);

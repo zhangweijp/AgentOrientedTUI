@@ -46,7 +46,6 @@ async function demo(packageDir: string, initialize?: (folder: string) => Promise
             expect(tool).toBeDefined();
             expect(run!.results.get(id)).toMatchObject({ outcomeStatus: 'succeeded' });
             expect(lookup.invocationId).not.toBe(id);
-            expect(await running.readReceipt(lookup)).toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
             return { request: request.body, tool };
         };
         return { folder, desktop, running, run, close, invoke, appId: app.appId };

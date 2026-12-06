@@ -9,6 +9,7 @@ import {
     type StoredRef, type SnapshotCommitter,
     type ToolDescriptor, type ToolRoute, type ViewSnapshot, type ViewToolReceiver,
 } from '../snapshot/types.js';
+import { appWireFrame, checkAppWireProfile } from '../snapshot/app-wire-profile.js';
 import { validateCapturedSnapshot } from '../snapshot/validate-snapshot.js';
 import { createViewOwnedTools, ignoreNativePromiseRejection, prepareMountedFrame, ViewToolContractError,
     type AppViewTypeDefinition, type ViewOwnedToolsOptions } from '../tool/view-owned-tools.js';
@@ -43,7 +44,10 @@ function success(ids: ViewIds): Extract<PublishResult, {ok: true}> {
 function stoppedPublication(): Extract<PublishResult, {ok: false}> {
     return Object.freeze({ ok: false, issue: Object.freeze({ code: 'APP_STOPPED', message: 'App projection is stopped' }) });
 }
-export type AppProducerOptions = ViewOwnedToolsOptions;
+export type AppProducerOptions = ViewOwnedToolsOptions & Readonly<{
+    /** Bind this execution to the default App wire profile. Local Core retains its allocation guard. */
+    wireProfile?: boolean;
+}>;
 
 type PublicationOptions = Readonly<{ includeViewTypes?: boolean }>;
 type FrameBuilder = (this: void) => AppProjectionFrame;
@@ -100,7 +104,7 @@ const closedError = () => Object.assign(new Error('Projection owner closed'), { 
 
 /** Bound allocations for a builder's captured author data or for a complete Frame. */
 export function createFrameCopier() {
-    return frameCopier(createJsonCopier(LOCAL_JSON_LIMITS));
+    return frameCopier(createJsonCopier({ ...LOCAL_JSON_LIMITS, capacityLabel: 'App Frame capture' }));
 }
 
 function frameCopier(copy: ReturnType<typeof createJsonCopier>) {
@@ -121,7 +125,7 @@ function frameCopier(copy: ReturnType<typeof createJsonCopier>) {
 function prepareAppFrame(registry: ReturnType<typeof createViewOwnedTools>, build: FrameBuilder, capture?: FrameCapture): MountedFrame {
     if (typeof build !== 'function' || Object.getPrototypeOf(build) === asyncFunction)
         throw new SnapshotDataError('SNAPSHOT_INVALID', '$.build', 'Projection builder must be synchronous');
-    const copiers = capture && createFrameJsonCopiers(LOCAL_JSON_LIMITS);
+    const copiers = capture && createFrameJsonCopiers({ ...LOCAL_JSON_LIMITS, capacityLabel: 'App Frame capture' });
     const frame = capture && copiers ? capture(build, frameCopier(copiers.capture)) : build();
     const field = frame && Object.getOwnPropertyDescriptor(frame, 'views');
     if (!field?.enumerable || !('value' in field) || ![Object.prototype, null].includes(Object.getPrototypeOf(frame)) ||
@@ -135,7 +139,7 @@ function prepareAppFrame(registry: ReturnType<typeof createViewOwnedTools>, buil
         views.length > LOCAL_JSON_LIMITS.maxNodes || Reflect.ownKeys(views).length !== views.length + 1)
         throw new SnapshotDataError('SNAPSHOT_INVALID', '$.views', 'Expected a dense View array');
     // Capture all author values before the first enabled callback, under one allocation guard.
-    const copy = frameCopier(copiers?.assemble ?? createJsonCopier(LOCAL_JSON_LIMITS));
+    const copy = frameCopier(copiers?.assemble ?? createJsonCopier({ ...LOCAL_JSON_LIMITS, capacityLabel: 'App Frame capture' }));
     const data = Array.from({ length: views.length }, (_, index) => {
         const entry = Object.getOwnPropertyDescriptor(views, String(index));
         if (!entry?.enumerable || !('value' in entry) || !entry.value || typeof entry.value !== 'object' ||
@@ -173,7 +177,13 @@ function prepareAppFrame(registry: ReturnType<typeof createViewOwnedTools>, buil
         }
         return { view, key, type, name, body, refs: captured as readonly AppFrameRef[] };
     });
-    const plan = prepareMountedFrame(registry, data.map(entry => entry.view), copy.reserveNodes);
+    const plan = prepareMountedFrame(registry, data.map(entry => entry.view), (count, path) => {
+        try { copy.reserveNodes(count, path); }
+        catch (error) {
+            if (error instanceof JsonCopyLimitError) throw new SnapshotDataError('SNAPSHOT_CAPACITY', path, error.message);
+            throw error;
+        }
+    });
     const ids: ViewIds = new Map();
     const contexts: Record<string, JsonObject> = Object.create(null);
     for (const [i, view] of data.entries()) {
@@ -213,7 +223,11 @@ function prepareAppFrame(registry: ReturnType<typeof createViewOwnedTools>, buil
 /** Owns the declarations, opening identities, and frames of one App execution. */
 export class AppProducer {
     readonly #identity: Readonly<{ appId: string; instanceId: string }>;
-    readonly #registry: ReturnType<typeof createViewOwnedTools>;
+    #registry: ReturnType<typeof createViewOwnedTools>;
+    readonly #registryOptions: ViewOwnedToolsOptions;
+    readonly #wireProfile: boolean;
+    private defining = false;
+    private defined = false;
     readonly #signal: AppProducerOptions['signal'];
 
     private epoch = 0;
@@ -226,17 +240,40 @@ export class AppProducer {
     private queuedNotice = false;
     private readonly listeners = new Set<ProjectionListener>();
 
-    constructor(appId: string, instanceId: string, { signal, onDiagnostic }: AppProducerOptions = {}) {
+    constructor(appId: string, instanceId: string, { signal, onDiagnostic, wireProfile = false }: AppProducerOptions = {}) {
         this.#identity = Object.freeze({ appId, instanceId });
-        this.#registry = createViewOwnedTools(appId, instanceId, {
+        this.#registryOptions = {
             ...(signal === undefined ? {} : { signal }), ...(onDiagnostic === undefined ? {} : { onDiagnostic }),
-        });
+        };
+        this.#registry = createViewOwnedTools(appId, instanceId, this.#registryOptions);
+        if (typeof wireProfile !== 'boolean') throw new TypeError('Expected boolean wireProfile');
+        this.#wireProfile = wireProfile;
         this.#signal = signal;
     }
 
     defineViewTypes(definitions: readonly AppViewTypeDefinition[]): void {
         this.#assertWritable();
-        this.#registry.defineViewTypes(definitions);
+        if (!this.#wireProfile) {
+            this.#registry.defineViewTypes(definitions);
+            return;
+        }
+        if (this.defined || this.defining)
+            throw new ViewToolContractError('TOOL_DUPLICATE', 'App Tool definitions were already supplied');
+        this.defining = true;
+        // Capture and normalize in the existing registry implementation. Install
+        // the complete candidate only after its actual wire declaration fits.
+        const candidate = createViewOwnedTools(this.#identity.appId, this.#identity.instanceId, this.#registryOptions);
+        try {
+            candidate.defineViewTypes(definitions);
+            checkAppWireProfile(candidate.viewTypes(), 'viewTypes');
+            this.#assertWritable();
+            this.#registry.dispose();
+            this.#registry = candidate;
+            this.defined = true;
+        } catch (error) {
+            candidate.dispose();
+            throw error;
+        } finally { this.defining = false; }
     }
 
     commit(build: FrameBuilder, capture?: FrameCapture): PublishResult {
@@ -270,6 +307,7 @@ export class AppProducer {
 
     #commit(build: () => MountedFrame): PublishResult {
         if (this.stopped) return stoppedPublication();
+        if (this.defining) return this.failureResult({ code: 'SNAPSHOT_INVALID', path: '$.viewTypes', message: 'ViewType declarations are being prepared' });
         if (this.committing) {
             this.commitIssue ??= { code: 'SNAPSHOT_INVALID', path: '$.build', message: 'Projection bindings cannot change during preparation' };
             return this.failureResult(this.commitIssue);
@@ -309,6 +347,10 @@ export class AppProducer {
             refs: Object.freeze(values), tools: Object.freeze(definitions),
             ...(viewContexts === undefined ? {} : { viewContexts }),
         });
+        if (this.#wireProfile) {
+            checkAppWireProfile(candidate, 'draft');
+            checkAppWireProfile(appWireFrame(candidate), 'frame');
+        }
         const checked = validateCapturedSnapshot(candidate as unknown as JsonValue, viewTypes);
         if (this.commitIssue) return this.failureResult(this.commitIssue);
         if (!checked.ok) return this.failureResult(checked.issue);

@@ -141,12 +141,9 @@ try {
             assert.equal(attempt.result.error.code, 'SNAPSHOT_CAPACITY');
             assert.equal(attempt.result.data.projectionIssue.code, 'SNAPSHOT_CAPACITY');
             assert.match(attempt.result.data.projectionIssue.message, /byte limit|byte budget/);
-            const candidate = await observe(app);
-            assert.deepEqual(candidate.turn.release(), []);
-            for (const result of [await app.app.preview(), candidate.result]) {
-                assert.equal(result.status, 'rejected');
-                assert.equal(result.issue.code, attempt.result.error.code);
-            }
+            const previewed = await app.app.preview();
+            assert.equal(previewed.status, 'rejected');
+            assert.equal(previewed.issue.code, attempt.result.error.code);
             assert.ok(!(await fs.readFile(historyPath, 'utf8')).includes(extra));
             await invoke(app, 'closeView', {}, { view: last.id, turn, observation });
         } finally { assert.deepEqual(turn.release(), []); }
@@ -201,7 +198,6 @@ try {
             const stale = await invoke(app, 'closeView', {}, { view: search.id, status: 'rejected', turn, observation });
             assert.equal(stale.admitted, true);
             assert.equal(stale.issue.code, 'VIEW_INSTANCE_REVOKED');
-            assert.deepEqual(await app.app.readReceipt(stale.invocationId), stale);
         } finally { assert.deepEqual(turn.release(), []); }
         await invoke(app, 'closeView', {}, { view: search.id });
         assert.ok(!(await app.app.preview()).views.some(view => view.type === 'SearchResult'));
@@ -228,12 +224,13 @@ try {
             assert.equal(creation.result.data.viewOpened, false);
             assert.match(creation.result.data.warnings.join(' '), /view synchronization did not complete/);
             assert.equal(await fs.readFile(filePath, 'utf8'), content);
-            const candidate = await observe(app);
-            assert.deepEqual(candidate.turn.release(), []);
-            assert.equal(candidate.result.status, 'rejected');
-            assert.equal(candidate.result.issue.code, 'SNAPSHOT_CAPACITY');
-            assert.deepEqual(await app.app.readReceipt('actually-written'), creation);
-            assert.deepEqual(await turn.invoke(request), creation);
+            const previewed = await app.app.preview();
+            assert.equal(previewed.status, 'rejected');
+            assert.equal(previewed.issue.code, 'SNAPSHOT_CAPACITY');
+            const duplicate = await turn.invoke(request);
+            assert.equal(duplicate.status, 'rejected');
+            assert.equal(duplicate.admitted, false);
+            assert.equal(duplicate.issue.code, 'INVOCATION_ALREADY_ADMITTED');
             await invoke(app, 'closeView', {}, { view: fileView(app, files[0]).id, turn, observation });
         } finally { assert.deepEqual(turn.release(), []); }
         await invoke(app, 'multi_open_file', { filePaths: [filePath] });

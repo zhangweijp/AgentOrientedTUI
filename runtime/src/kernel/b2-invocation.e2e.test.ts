@@ -118,7 +118,7 @@ const success = { status: 'completed', admitted: true, result: { success: true }
 const revoked = { status: 'rejected', admitted: true, issue: { code: 'VIEW_INSTANCE_REVOKED' } };
 const busy = { status: 'rejected', admitted: false, issue: { code: 'INVOCATION_BUSY' } };
 
-it('uses the frozen close Context across a normal page update and replays the original receipt after removal', async () => {
+it('uses the frozen close Context across a normal page update and rejects repeated close after removal', async () => {
     const f = await fixture();
     try {
         const original = await adopt(f.desktop, f.app);
@@ -136,8 +136,6 @@ it('uses the frozen close Context across a normal page update and replays the or
         const retired = await adopt(f.desktop, f.app);
         expect(original.turn.isCurrent).toBe(false);
         expect(retired.snapshot.views).toEqual([]);
-        expect(await f.app.readReceipt({ turnId: original.turn.id, invocationId: 'close-once' })).toEqual(first);
-        expect(await f.desktop.readReceipt({ appId: f.app.appId, instanceId: f.app.instanceId, turnId: original.turn.id, invocationId: 'close-once' })).toEqual(first);
     } finally { await f.dispose(); }
 }, 10_000);
 
@@ -164,7 +162,7 @@ it('rejects the original close after a replacement with the same single public I
     } finally { await f.dispose(); }
 }, 10_000);
 
-it('preserves one real invocation across wait cancellation, a new Turn and a late receipt', async () => {
+it('preserves one real invocation across wait cancellation, a new Turn and actual late completion', async () => {
     const f = await fixture();
     try {
         const original = await adopt(f.desktop, f.app);
@@ -175,7 +173,6 @@ it('preserves one real invocation across wait cancellation, a new Turn and a lat
         const duplicate = original.turn.invoke(work, { timeoutMs: 20 });
         abort.abort();
         expect(await wait).toMatchObject({ status: 'pending', admitted: true, invocationId: 'A' });
-        expect(await f.app.readReceipt({ turnId: original.turn.id, invocationId: 'A' })).toMatchObject({ status: 'pending', admitted: true });
         expect(await original.turn.invoke(close)).toMatchObject(busy);
         expect(await original.turn.invoke(other)).toMatchObject(busy);
         expect(await duplicate).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
@@ -186,18 +183,17 @@ it('preserves one real invocation across wait cancellation, a new Turn and a lat
         expect(await next.turn.invoke(next.work('A'))).toMatchObject(busy);
         expect(await next.turn.invoke(other)).toMatchObject(busy);
         await writeFile(f.release, '');
-        const locator = { appId: f.app.appId, instanceId: f.app.instanceId, turnId: original.turn.id, invocationId: 'A' };
-        await vi.waitFor(async () =>
-            expect(await f.desktop.readReceipt(locator)).toMatchObject({ ...success, result: { success: true, data: { order: ['A'] } } }));
-        const receipt = await f.desktop.readReceipt(locator);
-        expect(await f.desktop.readReceipt(locator)).toEqual(receipt);
-        const second = await next.turn.invoke(next.work('A'));
+        // Retry only a pre-admission Busy refusal. A successful call is never reissued.
+        let second: Awaited<ReturnType<typeof next.turn.invoke>> | undefined;
+        await vi.waitFor(async () => {
+            if (!second || (second.status === 'rejected' && !second.admitted && second.issue.code === 'INVOCATION_BUSY'))
+                second = await next.turn.invoke(next.work('A'));
+            expect(second.status).toBe('completed');
+        });
         expect(second).toMatchObject({ ...success, turnId: next.turn.id, invocationId: 'A', result: { data: { order: ['A', 'A'] } } });
-        expect(await f.app.readReceipt({ turnId: next.turn.id, invocationId: 'A' })).toEqual(second);
         expect(await next.turn.invoke(other)).toMatchObject({ ...success,
             result: { success: true, data: { order: ['A', 'A', 'C'] } } });
         expect(await next.turn.invoke(close)).toMatchObject({ ...success,
             result: { success: true, data: { order: ['A', 'A', 'C', 'B'] } } });
-        expect(await f.app.readReceipt({ turnId: original.turn.id, invocationId: 'A' })).toEqual(receipt);
     } finally { await f.dispose(); }
 }, 10_000);

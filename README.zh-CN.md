@@ -267,6 +267,17 @@ Runtime 从调用绑定的观察中解析联系人 Ref，App 打开对应会话�
 - Tool 声明参数接受的业务类型，Runtime 校验解析后的值。
 - Runtime 根据 App 已提交的状态更新或撤销当前投影。
 - App 对外部修改和并发修改作业务校验，并报告冲突及恢复方式。
+- 普通工具调用仅向当次等待者直接交付有界结果；等待先结束或响应丢失后，Runtime 不提供通用历史 `readReceipt` 点读，结果不确定时应观察当前 App 状态或业务记录，切勿盲目重试。
+
+### 个人 Desktop 信任与执行隔离边界
+
+AOTUI 为每个 Agent 构建**个人工作桌面**（类似员工使用分配给自己的工作电脑），四层职责严格正交：
+
+- **部署者 / 可信 Host**：分配工作目录、获准 App 清单、业务身份、最小必要环境变量/凭据、网络、执行后端与部署配额；模型无法通过 `system-open_app` 改写登记的 `modulePath`、`command`、`backend` 或凭据。
+- **Runtime（含 Core 语义机制）**：仅启动可信登记的 App，严格绑定指定后端（命名后端不可用时直接 Fail-Closed 拒绝，绝不静默降级为内置 Worker/Command），维护 Turn / opening / Ref / `toolsEnabled` 交互资格与有界流控，并凭真实退出事件归还容量。Runtime 不承担组织 RBAC、文件/网络代理、凭据库或沙箱 DSL。
+- **OS / Execution Backend**：提供物理级身份、文件、网络、进程树与资源隔离。**逻辑 Desktop ID 不是 OS 安全边界**：内置 `nodeWorkerBackend` 为同进程 Worker 线程（默认获得 `process.env` 副本），内置 `localCommandBackend` 默认继承宿主 `process.env` 且仅承诺直接子进程与 stdio 通道退出（不冒充任意脱离进程组的子孙进程树已退出）。跨不互信 Agent 或运行不可信 App 时，应优先将整个个人桌面或目标 App 放入成熟 OS/容器/VM 并通过 `AppExecutionBackend` 接入。
+- **App / 业务服务**：负责领域权限、版本冲突、活业务状态持久化及自建业务子进程（如 `TerminalApp`）清理。`toolsEnabled: false` 是安装级业务工具/关页资格硬限制，不等同 OS 文件只读。
+- **默认 App Wire Profile 与窄部署边界**：默认 Wire Profile 下，单 App 原始入站 Frame 与展开后 Draft 均约束在 `10 MiB` 紧凑 UTF-8 / `200,000` 节点 / `128` 深度内，首帧 `viewTypes` 声明约束在 `2 MiB` / `20,000` 节点 / `32` 深度内，业务 `ToolResult` 约束在 `520 KiB`（与 PTC Console `544 KiB` 管道帧对称），空载 `SnapshotStore` 保持默认 `64 MiB`，独立非 wire 本地 Core 仍受其既有 `96 MiB approx / 2M 节点 / 160 深度` 分配护栏与 Store 自身额度约束（仅不受默认 wire 上限束缚）。另需区分 PTC Console 子调用入参保留更窄的本地拷贝护栏（累计键/字符串 UTF-8 载荷 `128 KiB`、`5,000` 节点、`32` 深度，独立于 `run_code` `24 KiB` 代码、`128 KiB` `imports`、`544 KiB` 结果管道及 Native `32 MiB approx` 入参），大值可通过 Native 工具的 `refSlots` 传递。若部署方显式调窄 `worker.commandMaxLineBytes`（默认 `16 MiB`，范围 `1 B ~ 64 MiB`），Command 通道有效单帧与派发上限同步收窄。
 
 ## 这套模型改变了什么
 

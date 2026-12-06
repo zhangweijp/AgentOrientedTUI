@@ -787,7 +787,7 @@ export class AgentDriverV2 {
             ...error, ...(result.result === undefined ? {} : { result: result.result }),
             ...(feedback ? { window_budget: feedback } : {}),
             ...(uncertain ? { retryable: false,
-                message: error.message + ' The Tool call may have had effects. Check the application View before retrying.' } : {}),
+                message: error.message + ' The Tool call may have had effects. Inspect the current application state or business records; if you cannot confirm whether it took effect, do not retry blindly and ask the user if needed.' } : {}),
         } } : { type: 'json', value: feedback ? { result: result.result ?? { success: true }, window_budget: feedback }
             : result.result ?? { success: true } };
     }

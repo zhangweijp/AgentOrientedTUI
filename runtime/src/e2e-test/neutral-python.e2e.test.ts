@@ -78,7 +78,6 @@ it('uses real Python file openings, original Ref grants, permission checks and f
         expect(turn.inspectRef(originalRef, 'value')).toEqual({ status: 'ready', value: 'Original A' });
         const copied = await invoke(turn, both, 'edit', 'copy-a-to-b', { text: originalRef }, b.id, ['text']);
         expect(copied).toMatchObject({ ...completed, appId: app.appId, instanceId: app.instanceId, turnId: turn.id, invocationId: 'copy-a-to-b' });
-        expect(await desktop.readReceipt({ appId: app.appId, instanceId: app.instanceId, turnId: turn.id, invocationId: 'copy-a-to-b' })).toEqual(copied);
         expect(await invoke(turn, both, 'edit', 'copy-a-to-b', { text: originalRef }, b.id, ['text'])).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
         expect(await readFile(join(folder, 'B.txt'), 'utf8')).toBe('Original A');
         expect(await readFile(join(folder, 'A.txt'), 'utf8')).toBe('Original A');
@@ -106,7 +105,7 @@ it('uses real Python file openings, original Ref grants, permission checks and f
     }
 });
 
-it('separates a healthy Python Commit from transport admission and keeps the original Turn usable', async () => {
+it('rejects an oversized Python Frame before commit and keeps the original Turn usable', async () => {
     const folder = await fileFolder();
     const runtime = createRuntime({ worker: { timeoutMs: 5000 } });
     try {
@@ -134,7 +133,7 @@ it('separates a healthy Python Commit from transport admission and keeps the ori
 
         await writeFile(file, 'y'.repeat(9 * 1024 * 1024));
         expect(await invoke(turn, small, 'reload_a', 'untransportable-frame', {})).toMatchObject(completed);
-        expect(await app.preview()).toMatchObject({ status: 'rejected', issue: { code: 'TRANSPORT_MESSAGE_TOO_LARGE' } });
+        expect(await app.preview()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY', message: expect.stringContaining('10485760 UTF-8 bytes') } });
         expect(turn.isCurrent).toBe(true);
         expect(turn.inspectRef(address, 'value')).toEqual({ status: 'ready', value: 'Original A' });
         expect(await invoke(turn, small, 'inspect_text', 'read-original', { text: address }, opening.id, ['text'])).toMatchObject({
@@ -174,7 +173,6 @@ it('preserves the adopted Python observation through real producer failure and r
         expect(await invoke(turn, observed!, 'disable_a', 'publish-recovery', {})).toMatchObject(completed);
         expect(await app.preview()).toMatchObject({ status: 'previewed' });
         expect(desktop.listApps()[0]).not.toHaveProperty('issue');
-        expect(await app.readReceipt({ turnId: turn.id, invocationId: 'publish-fault' })).toEqual(failed);
         expect(turn.release()).toEqual([]);
         expect(await app.beginClose().completion).toMatchObject({ ok: true, resourcesReleased: true });
     } finally {
@@ -207,7 +205,6 @@ it('settles an unrepresentable result from a valid large Ref and accepts the nex
         const result = await turn.invoke({ kind: 'tool', appId: app.appId, toolId: tool.id, invocationId: 'large-result',
             viewId, args: { text: ref }, refSlots: ['text'] }, { timeoutMs: 1500 });
         expect(result).toMatchObject({ admitted: true, status: 'unknown', issue: { code: 'ACTION_OUTCOME_UNKNOWN' } });
-        expect(await app.readReceipt({ turnId: turn.id, invocationId: 'large-result' })).toEqual(result);
         expect(await invoke(turn, sample, 'edit', 'write-after', { text: 'still working' }, viewId)).toMatchObject(completed);
         expect(await readFile(join(folder, 'A.txt'), 'utf8')).toBe('still working');
         expect(turn.release()).toEqual([]);

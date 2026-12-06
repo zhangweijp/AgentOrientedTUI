@@ -470,7 +470,7 @@ describe('Source tool execution owner', () => {
         expect(current.onToolResult).toHaveBeenCalledExactlyOnceWith({
             role: 'tool', content: [{ type: 'tool-result', toolCallId: 'owner-call', toolName: 'counter',
                 output: { type: 'error-json', value: { code: 'E_EXECUTION_ERROR', retryable: false,
-                    message: 'after-effect The Tool call may have had effects. Check the application View before retrying.' } } }],
+                    message: 'after-effect The Tool call may have had effects. Inspect the current application state or business records; if you cannot confirm whether it took effect, do not retry blindly and ask the user if needed.' } } }],
         }, expect.any(Array));
         expect(current.release).toHaveBeenCalledTimes(1);
         expect(current.driver.hasPendingUpdate()).toBe(false);

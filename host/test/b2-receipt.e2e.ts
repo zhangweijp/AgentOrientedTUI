@@ -7,7 +7,6 @@ import { join } from 'node:path';
 import { mock } from 'node:test';
 import { createRuntime, type DesktopID, type IDesktop } from '@aotui/runtime';
 import { AgentDriverV2, type AgentDriverV2Config, type LLMConfig, type ToolResult } from '@aotui/agent-driver-v2';
-import type { PendingAppReceipt } from '@aotui/agent-driver-adapter';
 import type { DesktopManager } from '../src/core/desktop-manager.js';
 import { fixtureProvider, watchUntil } from '../../tests/fixtures/batch-two-support.mjs';
 
@@ -20,7 +19,6 @@ const { Config } = await import('../src/config/config.js');
 const { HostManagerV2 } = await import('../src/core/host-manager-v2.js');
 const { MessageService } = await import('../src/core/message-service.js');
 const { listIMMessages } = await import('../src/im/message-store.js');
-const { PendingAppReceipts } = await import('../src/core/pending-app-receipts.js');
 const provider = await fixtureProvider();
 const runtime = createRuntime({ worker: { timeoutMs: 10000 } });
 const app = join(folder, 'app.mjs');
@@ -38,12 +36,7 @@ mock.method(host.getLLMConfigService(), 'resolveLLMConfig', async () => llm);
 mock.method(host.getLLMConfigService(), 'withModelInputBudget', (settings: LLMConfig) => settings);
 const appFolders = new Map<string, string>();
 const appDesktops = new Map<string, IDesktop>();
-const remembered = new Map<string, { locator: PendingAppReceipt; result: Readonly<ToolResult>; subcallId?: string }>();
-const remember = PendingAppReceipts.prototype.remember;
-const capture = mock.method(PendingAppReceipts.prototype, 'remember', function (this: InstanceType<typeof PendingAppReceipts>, locator: PendingAppReceipt, result: Readonly<ToolResult>, subcallId?: string) {
-    remembered.set(result.toolCallId, { locator, result, subcallId });
-    return remember.call(this, locator, result, subcallId);
-});
+
 function marker(path: string) {
     const done = Promise.withResolvers<void>();
     const watcher = watch(join(path, '..'), () => { if (existsSync(path)) done.resolve(); });
@@ -70,6 +63,7 @@ export default createApp({app_name:'b2receipt',initialize(a){
             const done=()=>{if(existsSync(release)){w.close();resolve();}};
             const w=watch(folder,done);writeFileSync(entered,'entered');done();
         });
+        writeFileSync(join(folder,'done-'+name),'done');
         return {success:true,data:{written:name}};
     }
     let shortCalls=0;
@@ -139,24 +133,21 @@ export default createApp({app_name:'b2receipt',initialize(a){
                 await entered;
                 const closing=driver.closeToolTurn().then(()=>{closed=true;});
                 const results=await within(saveEntered.promise,'Driver did not enter actual save callback');
-                const record=remembered.get(id);assert.ok(record);
-                assert.equal(results.length,1);assert.equal(results[0],record.result);
-                assert.equal(record.result.toolCallId,id);
+                assert.equal(results.length,1);
+                const result=results[0]!;
+                assert.equal(result.toolCallId,id);
                 assert.equal(saved,false);assert.equal(closed,false);
-                assert.equal(record.locator.desktopId,sessionId);
-                assert.equal(record.locator.appId,'b2receipt');
-                assert.notEqual(record.locator.invocationId,id);
-                assert.ok(!invocationIds.has(record.locator.invocationId));
-                invocationIds.add(record.locator.invocationId);
                 if(kind==='console') {
-                    assert.equal(record.subcallId,record.locator.invocationId);
-                    const value=record.result.result;
+                    const value=result.result;
                     assert.ok(value && typeof value==='object' && 'subcalls' in value && Array.isArray(value.subcalls));
                     assert.equal(value.subcalls.length,1);
-                    assert.equal(value.subcalls[0].invocationId,record.subcallId);
+                    const subId=value.subcalls[0].invocationId as string;
+                    assert.notEqual(subId,id);
+                    assert.ok(!invocationIds.has(subId));
+                    invocationIds.add(subId);
                 } else {
-                    assert.equal(record.subcallId,undefined);
-                    assert.ok(!JSON.stringify(record.result).includes(record.locator.invocationId));
+                    assert.equal(result.outcomeStatus,'accepted');
+                    assert.equal(result.error?.code,'INVOCATION_PENDING');
                 }
                 async function checkCloseOnly() {
                     const desktop=appDesktops.get(sessionId)!;
@@ -188,7 +179,6 @@ export default createApp({app_name:'b2receipt',initialize(a){
                         assert.equal(duplicate.issue?.code,'INVOCATION_ALREADY_ADMITTED');
                         const preview=await access.app.preview();assert.equal(preview.status,'previewed');
                         assert.ok(preview.views.some(v=>v.viewInstanceId===aux.viewInstanceId));
-                        assert.deepEqual(await desktop.readReceipt({appId:one.appId,instanceId:one.instanceId,turnId:one.turnId,invocationId:one.invocationId}),one);
                     }finally{assert.deepEqual(turn.release(),[]);}
                     console.log('PASS',sessionId,'short close-only after actual save; original locator; callback once; mount remains');
                 }
@@ -198,30 +188,21 @@ export default createApp({app_name:'b2receipt',initialize(a){
                 const messages=sessionId===topicId?messageService.getMessages(topicId):listIMMessages(imId);
                 const message=messages.find(m=>m.role==='tool' && Array.isArray(m.content) && m.content.some(part=>part.type==='tool-result' && part.toolCallId===id));
                 assert.ok(message && 'id' in message && typeof message.id==='string', JSON.stringify(messages));
-                const query={messageId:message.id,toolCallId:id,...(record.subcallId?{subcallId:record.subcallId}:{})};
-                const read=()=>sessionId===topicId?host.getSessionManager()!.readAppReceipt(topicId,query,5000):host.readIMAppReceipt(imId,query,5000);
-                const pending=await read();
-                assert.equal(pending.status,'pending',JSON.stringify(pending));
-                assert.equal(pending.admitted,true);
-                assert.equal(pending.invocationId,record.locator.invocationId);
-                assert.equal(pending.turnId,record.locator.turnId);
+                const toolPart=(message.content as Array<{type?:string;toolCallId?:string;output?:{type?:string;value?:Record<string,unknown>}}>).find(part=>part.type==='tool-result' && part.toolCallId===id);
+                assert.ok(toolPart?.output, JSON.stringify(message));
+                if (kind !== 'console') {
+                    assert.equal(toolPart.output.type, 'error-json');
+                    assert.equal(toolPart.output.value?.code, 'INVOCATION_PENDING');
+                    assert.equal(toolPart.output.value?.retryable, false);
+                } else {
+                    assert.equal(toolPart.output.type, 'error-json');
+                    const subcalls = (toolPart.output.value?.result as { subcalls?: Array<{ status?: string; admitted?: boolean }> } | undefined)?.subcalls ?? [];
+                    assert.ok(subcalls.some(s => s.status === 'pending' && s.admitted === true), JSON.stringify(toolPart.output));
+                }
                 await writeFile(join(data,'release-'+kind),'release');
-                const receipt=await watchUntil(async()=>{
-                    const status=await read();
-                    return status.status==='pending' ? undefined : status;
-                });
-                assert.equal(receipt.status,'completed',JSON.stringify(receipt));
-                assert.equal(receipt.admitted,true);
-                assert.deepEqual(JSON.parse(JSON.stringify(receipt.result)),{success:true,data:{written:kind}});
-                assert.equal(receipt.invocationId,record.locator.invocationId);
-                assert.equal(receipt.instanceId,record.locator.instanceId);
-                const {appId,instanceId,turnId,invocationId}=record.locator;
-                assert.equal(receipt.turnId,turnId);
-                const desktop=appDesktops.get(sessionId)!;
-                assert.deepEqual(await desktop.readReceipt({appId,instanceId,turnId,invocationId}),receipt);
-                assert.equal((await desktop.readReceipt({appId,instanceId,turnId,invocationId:id})).status,'unavailable');
+                await marker(join(data,'done-'+kind));
                 if(kind==='native') await checkCloseOnly();
-                console.log('PASS',sessionId,kind,'actual result identity, save barrier, stored message, original late Receipt');
+                console.log('PASS',sessionId,kind,'actual result identity, save barrier, stored message, real late completion');
             } finally {allowSave.resolve();driverConfig.onToolResult=originalSave;await writeFile(join(data,'release-'+kind),'release');}
         }
         assert.equal(await readFile(join(data,'calls'),'utf8'),'native\nconsole\nclose\n');
@@ -230,7 +211,7 @@ export default createApp({app_name:'b2receipt',initialize(a){
     assert.equal(provider.requests.length,6);
 } finally {
     for(const data of appFolders.values())for(const kind of kinds)await writeFile(join(data,'release-'+kind),'release');
-    capture.mock.restore();config.mock.restore();
+    config.mock.restore();
     await host.dispose();const shutdown=await runtime.beginClose().completion;
     await provider.close();db.closeDatabase();await rm(folder,{recursive:true,force:true});
     assert.equal(shutdown.resourcesReleased,true);

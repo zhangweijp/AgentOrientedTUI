@@ -168,10 +168,13 @@ class CommandProtocol(unittest.TestCase):
             observe("recovered"),
         )
         self.assertTrue(self.assert_terminal(replies, "large-reload", "completed")["result"]["success"])
-        self.assertEqual(replies["oversized"]["issue"]["code"], "TRANSPORT_MESSAGE_TOO_LARGE")
+        self.assertEqual(replies["oversized"]["status"], "projection_failed")
+        self.assertEqual(replies["oversized"]["issue"]["code"], "SNAPSHOT_CAPACITY")
+        self.assertIn("limit 10485760 UTF-8 bytes", replies["oversized"]["issue"]["message"])
+        self.assertEqual(replies["oversized"]["sourceEpoch"], replies["initial"]["frame"]["sourceEpoch"])
         self.assertEqual(self.assert_terminal(replies, "original-target", "completed")["result"]["data"]["text"], "before")
         self.assertEqual(self.assert_terminal(replies, "open-b", "completed")["result"]["data"]["view_id"], "doc_3")
-        self.assertEqual(replies["recovered"]["frame"]["sourceEpoch"], replies["initial"]["frame"]["sourceEpoch"] + 3)
+        self.assertEqual(replies["recovered"]["frame"]["sourceEpoch"], replies["initial"]["frame"]["sourceEpoch"] + 2)
         self.assertEqual(replies["recovered"]["frame"]["views"][1]["viewInstanceId"], "m:2")
 
     def reload_after_write(self, replies, id_, text):

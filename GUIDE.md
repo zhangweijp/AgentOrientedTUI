@@ -86,6 +86,12 @@ Use `pnpm -C <folder> …` for individual sibling packages. The root provides `p
 - `host/` handles the Electron shell, GUI, IPC, CLI, App distribution, and local services
 - `demo-apps/`: app behavior built on the shared stack
 
+### Personal Desktop Trust & Deployment Contract
+
+- **One personal Desktop per Agent**: Deployer / trusted Host owns the OS workspace, approved registrations, credentials, and backend choice; Runtime enforces registration binding (Fail-Closed on missing named `backend`, no silent downgrade), Turn / opening / Ref / `toolsEnabled` eligibility, and bounded execution lifecycle; App owns domain permissions, durable business state, and its own business subprocesses.
+- **Logical Desktop ≠ OS sandbox**: Built-in `nodeWorkerBackend` runs in-process worker threads (with a copy of `process.env`), and built-in `localCommandBackend` spawns child processes inheriting `process.env` with direct-child + stdio channel exit confirmation. Do not inject unrelated host secrets into a Desktop environment, and use a mature OS/container/VM `AppExecutionBackend` whenever untrusted code or multi-tenant isolation is required.
+- **Default App Wire Profile**: Standard wire Apps use `10 MiB` / `200,000` nodes / `128` depth for raw Frame and expanded draft, `2 MiB` / `20,000` nodes / `32` depth for first-frame `viewTypes`, `520 KiB` for `ToolResult` (aligned with `544 KiB` PTC Console pipe frames), and `64 MiB` unloaded `SnapshotStore` (standalone non-wire local Core retains its local `96 MiB` approx / `2M` nodes / `160` depth allocation guard and Store limits, only exempt from the default wire cap). PTC Console child-call arguments keep a narrower local copy guard (`128 KiB` cumulative string/key UTF-8 payload, `5,000` nodes, `32` depth; distinct from `24 KiB` code, `128 KiB` `imports`, `544 KiB` pipe frames, and Native `32 MiB` approx input); pass large selected Refs through a Native Tool with `refSlots`. Explicitly narrowing `worker.commandMaxLineBytes` (default `16 MiB`, range `1 B ~ 64 MiB`) correspondingly narrows Command single-line capacity.
+
 ### Key Entry Points
 
 - Agent driver: `agent-driver-v2/src/core/agent-driver-v2.ts`, `agent-driver-v2/src/core/llm-client.ts`

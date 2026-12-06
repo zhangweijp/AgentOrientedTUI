@@ -4,6 +4,7 @@ import type { AppObservation, CancellationSignal, ExecutionResolver, Issue, Prev
 import { describeSnapshot, snapshotFailure, SnapshotRequestError } from './snapshot-selection.js';
 
 export const noCleanupIssues: readonly Issue[] = Object.freeze([]);
+const releaseNothing = () => {};
 const releaseFailure: Issue = Object.freeze({ code: 'SNAPSHOT_RELEASE_FAILED', message: 'A sample owner could not release its retained resources.' });
 const unavailable: Issue = Object.freeze({ code: 'SNAPSHOT_UNAVAILABLE', message: 'The original App sample is unavailable.' });
 const sampleFailed: Issue = Object.freeze({ code: 'SNAPSHOT_SAMPLE_FAILED', message: 'The App sample could not be captured.' });
@@ -94,6 +95,15 @@ export function createSnapshotOperations(store: SnapshotStore & AppIdentityReade
                 if (!original) return;
                 const releases: (() => void)[] = [];
                 try {
+                    // Hosted resolves an independent operation from the retained Turn.
+                    // Preserve the original Store identity check without another hold.
+                    if (original.retention === undefined) {
+                        const stored = store.getById(original.snapshot.id);
+                        if (stored.status === 'rejected') snapshotFailure(stored.issue.code, stored.issue.message, stored.issue.path);
+                        if (stored.snapshot !== original.snapshot || available() !== original)
+                            snapshotFailure(unavailable.code, unavailable.message);
+                        return releaseNothing;
+                    }
                     const acquired = store.acquire(original.snapshot.id);
                     if (acquired.status === 'rejected') snapshotFailure(acquired.issue.code, acquired.issue.message, acquired.issue.path);
                     const { hold } = acquired;

@@ -70,17 +70,12 @@ export interface Turn<App = InstanceInteraction> {
     release(): readonly Issue[];
 }
 
-export type ReceiptLookup = Readonly<{ turnId: string; invocationId: string }>;
-export type ReceiptLocator = AppIdentity & ReceiptLookup;
+export type ReceiptLocator = AppIdentity & Readonly<{ turnId: string; invocationId: string }>;
 export type Receipt = ReceiptLocator & Readonly<{ admitted: true }> & ViewToolInvocationTerminal;
 export type Pending = ReceiptLocator & Readonly<{ status: 'pending'; admitted: true }>;
 export type Refused = Readonly<{ status: 'rejected'; admitted: false; issue: Issue; invocationId?: string }>;
-export type ReceiptUnavailable = Readonly<{ status: 'unavailable'; issue: Issue }>;
-export type InvokeResult = Receipt | Pending | Refused | (ReceiptUnavailable & (
-    | (ReceiptLocator & Readonly<{ admitted: true }>)
-    | { readonly [Field in keyof ReceiptLocator | 'admitted']?: never }
-));
-export type ReceiptAccess = Receipt | Pending | ReceiptUnavailable;
+export type ReceiptUnavailable = ReceiptLocator & Readonly<{ status: 'unavailable'; admitted: true; issue: Issue }>;
+export type InvokeResult = Receipt | Pending | Refused | ReceiptUnavailable;
 
 export type InvocationSource = AppIdentity & Readonly<{ snapshotId: string }> & (
     | Readonly<{ kind: 'tool'; tool: ToolDescriptor; receiver: ViewToolReceiver }>
@@ -120,16 +115,11 @@ export interface AppInteractionSource {
 export interface InteractionStats {
     readonly closed: boolean;
     readonly activeInvocations: number;
-    readonly receiptEntries: number;
-    readonly receiptContents: number;
-    readonly receiptBytes: number;
-    readonly retiredReceiptBytes: number;
     readonly activeInvocation?: ReceiptLocator & Readonly<{ status: Pending['status'] | Receipt['status'] }>;
     readonly issue?: Issue;
 }
 export interface InstanceInteraction {
     preview(): Promise<PreviewResult>;
-    readReceipt(lookup: ReceiptLookup, options?: WaitOptions): Promise<ReceiptAccess>;
     inspect(): InteractionStats;
     close(): InteractionStats;
     whenClosed(): Promise<void>;

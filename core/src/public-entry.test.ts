@@ -12,10 +12,10 @@ it('exposes shared validation, producer operations and trusted Host operations o
     expect(Object.keys(producer).sort()).toEqual([
         'AppProducer',
         'ViewToolContractError', 'captureSnapshotPrepareIssue',
-        'createFrameCopier', 'publicFrameIssue',
+        'createFrameCopier', 'publicFrameIssue', 'appWireFrame', 'checkAppWireProfile', 'APP_WIRE_FRAME_LIMITS', 'APP_WIRE_VIEW_TYPES_LIMITS', 'APP_WIRE_REPLY_ENVELOPE_LIMITS',
     ].sort());
     expect(Object.keys(host).sort()).toEqual([
-        'INVOCATION_INPUT_LIMITS', 'SNAPSHOT_SCHEMA_VERSION', 'captureViewTypes', 'captureSnapshotDraftEnvelope', 'createAppInteraction',
+        'APP_WIRE_FRAME_LIMITS', 'APP_WIRE_VIEW_TYPES_LIMITS', 'APP_WIRE_REPLY_ENVELOPE_LIMITS', 'checkAppWireProfile', 'INVOCATION_INPUT_LIMITS', 'publicFrameIssue', 'SNAPSHOT_SCHEMA_VERSION', 'captureViewTypes', 'captureSnapshotDraftEnvelope', 'createAppInteraction',
         'createHostedAppInteraction', 'createSnapshotCore', 'createTurnCoordinator', 'parseRefAddress',
     ].sort());
 });
@@ -89,7 +89,6 @@ it('dispatches the original committed binding only through its adopted turn, the
         expect(await turn.invoke(request)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
         expect(calls).toBe(1);
         expect(turn.release()).toEqual([]);
-        expect(await interaction.readReceipt({ turnId: turn.id, invocationId: 'call' })).toEqual(result);
         expect(interaction).not.toHaveProperty('invoke');
         expect(interaction).not.toHaveProperty('adoptObservation');
         expect(snapshots.store).not.toHaveProperty('resolveRef');

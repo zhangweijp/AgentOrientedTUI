@@ -67,7 +67,7 @@ function bridge() {
     };
 }
 
-const vectors = JSON.parse(readFileSync(join(examples, 'stdio-v10-vectors.json'), 'utf8'));
+const vectors = JSON.parse(readFileSync(join(examples, 'stdio-v11-vectors.json'), 'utf8'));
 const hello: { protocol: string; majorVersion: number } = vectors.initialize.params;
 const source = `
 import { createApp, defineViewType } from ${JSON.stringify(sdk)};
@@ -126,7 +126,7 @@ function choose(sample: AppObservation): Selection {
 }
 
 it('switches directly to major 10 and adopts exactly the selected native Tools, Ref and close actions', async () => {
-    const folder = await mkdtemp(join(consumer ?? tmpdir(), 'aotui-stdio-v10-'));
+    const folder = await mkdtemp(join(consumer ?? tmpdir(), 'aotui-stdio-v11-'));
     const client = bridge();
     const modulePath = join(folder, 'app.mjs');
     await writeFile(modulePath, source);
@@ -188,10 +188,8 @@ it('switches directly to major 10 and adopts exactly the selected native Tools, 
             .toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_INVALID' } });
         expect(await client.call('invoke', { ...invocation, invocationId: 'bad', toolId: bad, args: { choice: ['fast'] }, refSlots: [] }))
             .toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'TOOL_UNAVAILABLE' } });
-        expect(await client.request('readReceipt', { app: app.app, invocationId: 'read' }))
-            .toMatchObject({ error: { code: 'INVALID_REQUEST' } });
-        expect(await client.call('readReceipt', { app: app.app, turnId: firstTurnId, invocationId: 'read' })).toEqual(receipt);
-        expect(await client.call('readReceipt', { appId: app.appId, instanceId: app.instanceId, turnId: firstTurnId, invocationId: 'read' })).toEqual(receipt);
+        expect(await client.request('readReceipt', { app: app.app, turnId: firstTurnId, invocationId: 'read' }))
+            .toMatchObject({ error: { code: 'METHOD_NOT_FOUND' } });
         expect(await client.call('readRefs', { turnId: firstTurnId, addresses: [] })).toEqual({ status: 'ready', refs: [] });
         expect(await client.call('readRefs', { turnId: firstTurnId, addresses: [address, address] }))
             .toMatchObject({ status: 'ready', refs: [{ value: 'alpha' }] });
@@ -249,7 +247,7 @@ it('switches directly to major 10 and adopts exactly the selected native Tools, 
         const closed = await client.call('invoke', close);
         expect(closed).toMatchObject({ status: 'completed', admitted: true, result: { success: true, data: { calls: 2 } } });
         expect(await client.call('invoke', close)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
-        expect(await client.call('readReceipt', { app: app.app, turnId: close.turnId, invocationId: close.invocationId })).toEqual(closed);
+        expect(closed).toMatchObject({ turnId: close.turnId, invocationId: close.invocationId });
         expect(await client.call('preview', { app: app.app })).toMatchObject({ status: 'previewed', views: expect.arrayContaining([expect.objectContaining({
             id: 'detail', viewInstanceId: mount.viewInstanceId,
         })]) });
@@ -450,7 +448,7 @@ export default createApp({ app_name: 'c1app', initialize(app) {
 `);
     try {
         // Initialize with exact numeric id 1.0 (accepted -> 1) and 1e2 (accepted -> 100)
-        sendRaw('{"id":1.0,"method":"initialize","params":{"protocol":"aotui-stdio","majorVersion":10}}');
+        sendRaw('{"id":1.0,"method":"initialize","params":{"protocol":"aotui-stdio","majorVersion":11}}');
         expect((await nextMatch(r => r.id === 1)).result).toEqual(vectors.initialize.result);
         sendRaw('{"id":1e2,"method":"desktop","params":{}}');
         expect((await nextMatch(r => r.id === 100)).result).toMatchObject({ id: expect.any(String) });

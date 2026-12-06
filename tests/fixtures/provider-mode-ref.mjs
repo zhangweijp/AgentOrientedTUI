@@ -96,7 +96,7 @@ async function setup(folder, { explicit = false, includeConst = true } = {}) {
         } finally { assert.deepEqual(turn.release(), []); }
     }
     const source = new SemanticAOTUIDrivenSource(desktop);
-    return { without, withContacts, source, identify, consumerGrant, readReceipt: draft.readReceipt, async close() {
+    return { without, withContacts, source, identify, consumerGrant, async close() {
         await source.dispose();
         const shutdown = await runtime.beginClose().completion;
         assert.equal(shutdown.resourcesReleased, true);
@@ -142,7 +142,7 @@ export async function isolatedReplay(folder) {
 }
 
 export async function refStrategy(folder, strategy, explicit = false) {
-    const { without, withContacts, source, identify, consumerGrant, readReceipt, close } = await setup(folder, { explicit });
+    const { without, withContacts, source, identify, consumerGrant, close } = await setup(folder, { explicit });
     const empty = schemasFor(without);
     const selected = schemasFor(withContacts);
     let projection = selected;
@@ -168,15 +168,10 @@ export async function refStrategy(folder, strategy, explicit = false) {
         assert.deepEqual(value, { field, value: expected });
         assert.equal((await writes()).length, count + 1);
         const { turnId, invocationId } = lookup;
+        assert.ok(turnId);
         assert.notEqual(invocationId, id);
         assert.ok(!JSON.stringify(result).includes(invocationId));
-        assert.equal((await readReceipt({ turnId, invocationId: id })).status, 'unavailable');
-        const original = await readReceipt(lookup);
-        assert.equal(original.status, 'completed', JSON.stringify(original));
-        assert.equal(original.admitted, true);
-        assert.equal(original.invocationId, invocationId);
-        assert.equal(original.result.success, true);
-        return { input, value, result, receipt: original };
+        return { input, value, result, lookup };
     };
     const expectReject = async (id, field, input, code, refSlots = []) => {
         const before = await disk(), count = (await writes()).length;

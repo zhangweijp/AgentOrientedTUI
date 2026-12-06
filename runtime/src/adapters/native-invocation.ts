@@ -57,7 +57,7 @@ export function routeBusinessInvocation(route: BusinessReceivers | undefined, in
         if (!business?.enumerable || !Object.hasOwn(business, 'value') || !isPlainObject(business.value))
             return reject('TOOL_INVALID_ARGS', 'Supply business parameters as a plain JSON object in args.', '$.args');
 
-        const slotField = Object.hasOwn(fields, 'refSlots') ? fields.refSlots : undefined;
+        const slotField = encoding.kind === 'native' && Object.hasOwn(fields, 'refSlots') ? fields.refSlots : undefined;
         let slots: readonly string[] | undefined;
         if (slotField) {
             if (!slotField.enumerable || !Object.hasOwn(slotField, 'value') || !Array.isArray(slotField.value))

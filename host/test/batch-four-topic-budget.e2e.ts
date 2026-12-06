@@ -173,17 +173,11 @@ async function exercise(label: string, sessionId: string, run: RunTurn) {
     assert.doesNotMatch(page(restored, b.id), /Available references/);
     assert.notEqual(lookup.invocationId, write);
     assert.ok(!inHistory.content.includes(lookup.invocationId));
-    assert.equal((await owner.app.readReceipt({ turnId: lookup.turnId, invocationId: write })).status, 'unavailable');
-    const receipt = await owner.app.readReceipt(lookup);
-    assert.equal(receipt.status, 'completed');
-    const { result, ...original } = receipt;
-    assert.deepEqual(original, { appId, instanceId: owner.app.instanceId, ...lookup, admitted: true, status: 'completed' });
-    assert.deepEqual({ ...result }, { success: true });
     const editsOnDisk = await journal(owner.folder, 'edits');
     assert.deepEqual(editsOnDisk, [{ name: 'b.txt', text: editedB }]);
     assert.equal(await readFile(join(owner.folder, 'a.txt'), 'utf8'), originalA);
     assert.equal(await readFile(join(owner.folder, 'b.txt'), 'utf8'), editedB);
-    return { savedToolMessage: saved, receipt, editsOnDisk, hints: { before: hint, restoredRef: ref(b.id) } };
+    return { savedToolMessage: saved, lookup, editsOnDisk, hints: { before: hint, restoredRef: ref(b.id) } };
 }
 
 let exercised = false;

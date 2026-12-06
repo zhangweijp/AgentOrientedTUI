@@ -75,12 +75,20 @@ function freezeRefs(value: unknown): void {
 function copyArguments(value: unknown) {
     let nodes = 0, bytes = 0;
     const seen = new WeakSet<object>();
+    const maxArgBytes = 128 * 1024;
     const bounded = (size: number) => {
         bytes += size;
-        if (bytes > 128 * 1024) throw new TypeError('Tool arguments exceed the Console limit.');
+        if (bytes > maxArgBytes) {
+            throw new TypeError(`Tool arguments exceed the Console ${maxArgBytes} B (128 KiB) cumulative string/key UTF-8 payload limit (stopped at >= ${bytes} B). Pass smaller values, or use a Native Tool with refSlots for large selected Refs.`);
+        }
     };
     const walk = (item: unknown, depth: number): unknown => {
-        if (++nodes > 5_000 || depth > 32) throw new TypeError('Tool arguments exceed the Console limit.');
+        if (++nodes > 5_000) {
+            throw new TypeError(`Tool arguments exceed the Console 5000 JSON node limit (stopped at ${nodes} nodes). Pass fewer values, or use a Native Tool with refSlots for large selected Refs.`);
+        }
+        if (depth > 32) {
+            throw new TypeError(`Tool arguments exceed the Console 32 JSON nesting depth limit (stopped at depth ${depth}). Pass less deeply nested values, or use a Native Tool with refSlots for large selected Refs.`);
+        }
         if (typeof item === 'string') { bounded(Buffer.byteLength(item)); return item; }
         if (item === null || typeof item === 'boolean' || (typeof item === 'number' && Number.isFinite(item))) return item;
         if (!item || typeof item !== 'object' || seen.has(item)) throw new TypeError('Tool arguments must be JSON values.');
