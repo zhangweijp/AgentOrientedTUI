@@ -35,7 +35,7 @@ describe('R09/R10 original Ref preparation with newly admitted profile', () => {
         const p = f.prepare();
         if (p.status !== 'prepared') throw Error(p.issue.message);
         expect(p.effectiveArgs).toEqual({ file: { label: 'A' }, choice: 'ok' });
-        expect(p.refSources[0]).toMatchObject({ snapshotId: 'original-sample', instanceId: 'run', viewInstanceId: 'm:1' });
+        expect(Object.isFrozen(p.effectiveArgs.file)).toBe(true);
         expect(f.contract.validateResolvedInput(p.effectiveArgs).ok).toBe(true);
     });
 });

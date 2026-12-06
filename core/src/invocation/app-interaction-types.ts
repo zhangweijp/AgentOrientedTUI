@@ -1,7 +1,6 @@
 import type { AppID } from '../app/identity.js';
 import type { JsonObject, JsonValue, StoredSnapshot, ToolDescriptor, ViewSnapshot, ViewToolReceiver } from '../snapshot/types.js';
 import type { RefPath } from '../tool/ref-path.js';
-import type { SnapshotValueRefSource } from '../tool/snapshot-value-arguments.js';
 import type { ViewToolInvocationTerminal } from '../tool/invocation-terminal.js';
 
 import type { Issue } from '../errors.js';
@@ -85,9 +84,7 @@ export interface InvocationContext {
     readonly turnId: string;
     readonly invocationId: string;
     readonly source: InvocationSource;
-    readonly rawArgs: JsonObject;
     readonly effectiveArgs: JsonObject;
-    readonly refSources: readonly SnapshotValueRefSource[];
     readonly signal: CancellationSignal;
 }
 export type ExecutionFact = ViewToolInvocationTerminal;

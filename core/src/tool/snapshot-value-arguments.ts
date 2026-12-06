@@ -4,7 +4,7 @@ import type { JsonObject, JsonValue, StoredSnapshot } from '../snapshot/types.js
 import { fullParameterPath, type ToolParameterContract } from './tool-parameters.js';
 import type { RefConsumer, RefGrant } from '../invocation/app-interaction-types.js';
 import { parseRefAddress, parseRefTarget } from './ref-parameters.js';
-import { formatRefPath, readRefPath, refConsumerAllowed, type RefPath, type RefAddress } from './ref-path.js';
+import { formatRefPath, readRefPath, refConsumerAllowed, type RefPath } from './ref-path.js';
 
 export type SelectedRefGrant = Readonly<RefGrant & { viewInstanceId: string }>;
 export interface RefArgumentSource {
@@ -14,16 +14,6 @@ export interface RefArgumentSource {
     /** The adopted grants, keyed by their viewId + '.' + refId. */
     readonly refs: ReadonlyMap<string, SelectedRefGrant>;
 }
-export interface SnapshotValueRefSource extends RefAddress {
-    readonly appId: StoredSnapshot['appId'];
-    readonly address: string;
-    readonly instanceId: string;
-    readonly viewInstanceId: string;
-    readonly snapshotId: string;
-    readonly targetPath: RefPath;
-    readonly value: JsonValue;
-}
-
 export function refSelectionKey(viewId: string, refId: string): string {
     return viewId + '.' + refId;
 }
@@ -68,11 +58,9 @@ export function normalizeRefSlots(slots: readonly JsonValue[], maxBytes: number)
 export function prepareViewTypeParameters(
     sources: ReadonlyMap<string, RefArgumentSource>, receiver: RefConsumer, contract: ToolParameterContract, args: JsonObject,
     refSlots: readonly RefPath[] = [],
-    admit: (effective: JsonObject, sourceCharge: number) => void = effective => checkJsonLimits(effective, EXECUTION_ALLOCATION_LIMITS),
+    admit: (effective: JsonObject) => void = effective => checkJsonLimits(effective, EXECUTION_ALLOCATION_LIMITS),
 ) {
-    const refSources: SnapshotValueRefSource[] = [];
     let remainingExpansion = EXECUTION_ALLOCATION_LIMITS.maxApproxBytes;
-    let sourceCharge = 0;
 
     function resolve(value: JsonValue, slot: RefPath): JsonValue {
         const address = typeof value === 'string' ? parseRefAddress(value) : undefined;
@@ -87,14 +75,8 @@ export function prepareViewTypeParameters(
         if (!ref) fail('REF_NOT_VISIBLE', 'Choose a Ref granted to the receiving View in this turn.', slot);
         const selected = readRefPath(ref.value, path);
         if (!selected.found) fail('REF_TARGET_UNSUPPORTED', 'Ref path segment ' + (selected.segment + 1) + ' ' + selected.reason + '.', slot);
-        const metadata = { ...address, appId: origin.snapshot.appId, address: value, instanceId: origin.snapshot.instanceId,
-            snapshotId: origin.snapshotId, viewInstanceId: owner.viewInstanceId, targetPath: slot };
-        const bytes = measureJson(metadata, { ...EXECUTION_ALLOCATION_LIMITS, maxApproxBytes: remainingExpansion });
-        sourceCharge += bytes;
-        remainingExpansion -= bytes;
         // Charge the selected value at every occurrence, including shared immutable values.
         remainingExpansion -= measureJson(selected.value, { ...EXECUTION_ALLOCATION_LIMITS, maxApproxBytes: remainingExpansion });
-        refSources.push(Object.freeze({ ...metadata, value: selected.value }));
         return selected.value;
     }
 
@@ -127,16 +109,16 @@ export function prepareViewTypeParameters(
 
     try {
         const effective = refSlots.length ? expand(args, 0, refSlots.length, 0) as JsonObject : args;
-        admit(effective, sourceCharge);
+        admit(effective);
         const result = contract.validateResolvedInput(effective);
-        if (result.ok) return Object.freeze({ status: 'prepared' as const, effectiveArgs: result.value, refSources: Object.freeze(refSources), sourceCharge });
+        if (result.ok) return Object.freeze({ status: 'prepared' as const, effectiveArgs: result.value });
         if (result.code === 'PARAMETER_INPUT_CAPACITY')
             return rejected('REF_ARGUMENT_BUDGET_EXCEEDED',
                 `Combined business parameters exceed the ${EXECUTION_ALLOCATION_LIMITS.maxApproxBytes} approx B / ${EXECUTION_ALLOCATION_LIMITS.maxNodes} nodes / ${EXECUTION_ALLOCATION_LIMITS.maxDepth} depth execution limit. Pass smaller arguments or fewer Ref expansions.`, '$.args');
         const diagnostic = result.diagnostics[0];
         const path = diagnostic && fullParameterPath(diagnostic);
-        const selectedRef = refSources.some(ref => {
-            const target = '$' + formatRefPath(ref.targetPath);
+        const selectedRef = refSlots.some(slot => {
+            const target = '$' + formatRefPath(slot);
             return path === target || path?.startsWith(target + '.') || path?.startsWith(target + '[');
         });
         return rejected(selectedRef ? 'REF_VALUE_UNSUPPORTED' : 'TOOL_INVALID_ARGS',

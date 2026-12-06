@@ -7,7 +7,6 @@ import { grantedRefDescriptor, refSelectionKey, type RefArgumentSource } from '.
 import type { InspectRefMode, InspectRefResult, Issue, RefValue, ReadRefsResult } from './app-interaction-types.js';
 
 const hidden: Issue = Object.freeze({ code: 'REF_NOT_VISIBLE', message: 'Choose a published Ref from a selected page in this turn.' });
-const capacity: Issue = Object.freeze({ code: 'REF_READ_CAPACITY', message: 'Ref reads exceed the JSON boundary. Supply fewer or smaller selections.' });
 function refReadCapacity(scope: string, limits: { maxCanonicalBytes: number; maxNodes: number; maxDepth: number }, error?: unknown, observed?: number): Issue {
     const kind = error instanceof JsonCopyLimitError ? error.limit : undefined;
     const bound = kind === 'bytes' ? `${limits.maxCanonicalBytes} B compact UTF-8 limit (required >= ${limits.maxCanonicalBytes + 1} B)`

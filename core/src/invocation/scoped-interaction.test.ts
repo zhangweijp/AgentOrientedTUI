@@ -114,7 +114,7 @@ it('captures ordinary arguments and the original handler context before awaiting
         expect(result).toMatchObject({ status: 'completed', admitted: true, result: { success: true,
             data: { value: { nested: ['original'] }, target: 'a' },
         } });
-        expect(f.dispatched[0]?.rawArgs).toEqual({ value: { nested: ['original'] } });
+        expect(f.dispatched[0]?.effectiveArgs).toEqual({ value: { nested: ['original'] } });
         expect(Object.isFrozen(f.dispatched[0]?.effectiveArgs)).toBe(true);
         expect(turn.release()).toEqual([]);
         const future = await f.adopt();

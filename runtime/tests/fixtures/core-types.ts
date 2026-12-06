@@ -77,7 +77,6 @@ export function declarationCategory(result: ToolParameterCompileResult) {
   return unreachable;
 }
 // @ts-expect-error Historical receipt lookup has been retired.
-export const readOriginal = (client: InstanceInteraction, turnId: string, invocationId: string) => client.readReceipt({ turnId, invocationId });
 export const invoke = (turn: Turn, request: Invocation) => turn.invoke(request);
 export function noInstanceBypass(client: InstanceInteraction, request: Invocation) {
   // @ts-expect-error An instance cannot independently adopt or invoke.

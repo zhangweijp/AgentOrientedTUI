@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { afterAll, expect, it } from 'vitest';
-import { compileToolParameters, type JsonObject, type JsonValue, type RefConsumer, type RefPath } from '../index.js';
+import { compileToolParameters, type JsonObject, type JsonValue, type RefConsumer } from '../index.js';
 import { INVOCATION_INPUT_LIMITS, refKey } from '../snapshot/snapshot-support.js';
 import { SNAPSHOT_SCHEMA_VERSION, type StoredRef } from '../snapshot/types.js';
 import { createSnapshotCore, parseRefAddress } from '../host.js';
@@ -28,7 +28,7 @@ interface SlotVector {
     args: JsonObject;
     refSlots?: readonly string[];
     expected:
-        | { status: 'prepared'; effectiveArgs: JsonObject; refSources: readonly { targetPath: RefPath; address: string }[] }
+        | { status: 'prepared'; effectiveArgs: JsonObject }
         | { status: 'rejected'; code: string; path?: string };
 }
 
@@ -129,7 +129,6 @@ it.each(suite.slotResolution.cases)('resolves Ref argument slot $name', test => 
     expect(result.status).toBe(expected.status);
     if (result.status === 'prepared' && expected.status === 'prepared') {
         expect(result.effectiveArgs).toEqual(expected.effectiveArgs);
-        expect(result.refSources.map(({ targetPath, address }) => ({ targetPath, address }))).toEqual(expected.refSources);
     } else if (result.status === 'rejected' && expected.status === 'rejected') {
         expect(result.issue.code).toBe(expected.code);
         if (expected.path !== undefined) expect(result.issue.path).toBe(expected.path);

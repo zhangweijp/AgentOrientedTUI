@@ -6,7 +6,7 @@ import type { AppIdentityReader, JsonObject, SnapshotHold, SnapshotStore } from 
 import { isAppId } from '../snapshot/types.js';
 import type { RefPath } from '../tool/ref-path.js';
 import { getCapturedToolParameters } from '../tool/tool-parameters.js';
-import { normalizeRefSlots, prepareViewTypeParameters, type SnapshotValueRefSource } from '../tool/snapshot-value-arguments.js';
+import { normalizeRefSlots, prepareViewTypeParameters } from '../tool/snapshot-value-arguments.js';
 import { collectCleanup, createSnapshotOperations, noCleanupIssues, previewCommittedApp, type SampleResult } from './snapshot-sampling.js';
 import { captureOperation, registerRequestSource, type BoundTurn, type SelectedApp } from './request-sources.js';
 import { exactFields, jsonObject, mapExecutionFact, unknownOutcome, type ExecutionMapping } from './invocation-outcome.js';
@@ -23,7 +23,6 @@ const maxWorkBytes = 96 * 1024 * 1024;
 const maxPendingWork = 128;
 const maxRecordBytes = 4 * 1024 * 1024;
 const EMPTY_ARGS = Object.freeze({});
-const EMPTY_REFS: readonly SnapshotValueRefSource[] = Object.freeze([]);
 
 function issue(code: string, message: string): Issue { return Object.freeze({ code, message }); }
 const appUnavailable = issue('APP_INTERACTION_UNAVAILABLE', 'The original App instance is unavailable.');
@@ -367,14 +366,14 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
             const { source } = selection;
             const viewContext = originalViewContext(app.snapshot, source.receiver.viewId);
             let dispatchCharge = 0;
-            function checkOperation(input?: JsonObject, sourceCharge = 0) {
+            function checkOperation(input?: JsonObject) {
                 try {
                     // Each repeated Ref position is visited before materializing a full argument tree or validating the business Schema.
                     dispatchCharge = measureJson({ ...source.receiver, appId, instanceId,
                         viewType: source.kind === 'tool' ? source.tool.viewType : source.viewType,
                         operation: source.kind, ...(source.kind === 'tool' ? { tool: source.tool.name, input } : {}),
                         ...(viewContext === undefined ? {} : { context: viewContext }) }, EXECUTION_ALLOCATION_LIMITS);
-                    const needed = dispatchCharge + sourceCharge;
+                    const needed = dispatchCharge;
                     const availableWork = maxWorkBytes - workBytes;
                     if (needed > availableWork) {
                         fail(issue('INVOCATION_CAPACITY',
@@ -394,20 +393,15 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
                 }
             }
             let effectiveArgs: JsonObject = EMPTY_ARGS;
-            let refSources = EMPTY_REFS;
-            let sourceCharge = 0;
-            const rawArgs = request.kind === 'tool' ? request.args : EMPTY_ARGS;
             if (request.kind === 'tool' && source.kind === 'tool') {
                 const contract = getCapturedToolParameters(source.tool.inputSchema);
                 if (!contract) return rejected(issue('TOOL_SCHEMA_UNAVAILABLE', 'The original Tool schema is unavailable.'), invocationId);
                 const receiver = { appId, instanceId, ...source.receiver };
-                const prepared = prepareViewTypeParameters(turn.apps, receiver, contract, rawArgs, request.refSlots, checkOperation);
+                const prepared = prepareViewTypeParameters(turn.apps, receiver, contract, request.args, request.refSlots, checkOperation);
                 if (prepared.status === 'rejected') fail(prepared.issue);
                 effectiveArgs = prepared.effectiveArgs;
-                refSources = prepared.refSources;
-                sourceCharge = prepared.sourceCharge;
             } else checkOperation();
-            const context = { turnId, invocationId: id, source, rawArgs, effectiveArgs, refSources };
+            const context = { turnId, invocationId: id, source, effectiveArgs };
             recheck(wait);
             const retained = app.retainExecution();
             if (!retained) fail(appUnavailable);
@@ -430,7 +424,7 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
             if (!available) fail(appUnavailable);
             if (delivery.aborted()) fail(waitEndedBeforeAdmission);
 
-            const dispatchBytes = inputCharge + dispatchCharge + sourceCharge;
+            const dispatchBytes = inputCharge + dispatchCharge;
             if (pendingWork >= maxPendingWork) {
                 fail(issue('INVOCATION_CAPACITY',
                     `Outstanding invocation work limit reached (${pendingWork}/${maxPendingWork}). Wait for in-flight operations to settle.`));

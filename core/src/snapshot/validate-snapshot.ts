@@ -196,7 +196,7 @@ export function validateCapturedSnapshot(
         if (root.schemaVersion !== SNAPSHOT_SCHEMA_VERSION) fail('$.schemaVersion', 'Unsupported Snapshot schema version');
         const appId = str(root.appId, '$.appId');
         if (!isInstanceName(appId)) fail('$.appId', 'Invalid App ID');
-        const instanceId = str(root.instanceId, '$.instanceId');
+        str(root.instanceId, '$.instanceId');
         int(root.sourceEpoch, '$.sourceEpoch', 1);
 
         const views = list(root.views, '$.views');

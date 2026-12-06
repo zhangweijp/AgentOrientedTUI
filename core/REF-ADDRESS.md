@@ -32,7 +32,7 @@ Core receives the business JSON in `args`. Each string in `refSlots` marks the l
 
 Paths must resolve to existing own elements in the original arguments. Identical paths and overlapping ancestor and descendant paths are rejected. Core sorts by typed segments, with indices in numeric order before strings in UTF-16 order. Omitted and empty slot lists are equivalent, as are reordered paths and equivalent target spellings. The unmodified addresses and other arguments remain part of the request fingerprint.
 
-Core resolves against the frozen original Turn, checks the receiving mount's grant, and validates the final arguments against the Tool’s declared business Schema. The Host sees `rawArgs`, `effectiveArgs` and `refSources`. Each source has the parsed source `path` and the argument `targetPath`. Every occurrence counts toward the expansion budget. The receiver still has to be in the same opening when execution begins.
+Core resolves against the frozen original Turn, checks the receiving mount's grant, and validates the final arguments against the Tool’s declared business Schema. The execution binding receives the resolved `effectiveArgs` and original receiving identity; Ref resolution metadata is not retained in its context. Every occurrence counts toward the expansion budget. The receiver still has to be in the same opening when execution begins.
 
 ## Native and Console
 

@@ -288,7 +288,6 @@ def evaluate_slot_case(fixture: dict, case: dict) -> dict:
 
     original = case["args"]
     effective = deepcopy(original)
-    ref_sources = []
     identity = {"appId": fixture["appId"], "instanceId": fixture["instanceId"], "viewId": case["receiverViewId"],
                 "viewInstanceId": case["receiverViewInstanceId"]}
     for path in paths:
@@ -306,7 +305,6 @@ def evaluate_slot_case(fixture: dict, case: dict) -> dict:
         if selected is missing:
             return reject("REF_TARGET_UNSUPPORTED", diagnostic)
         get_at(effective, path[:-1])[path[-1]] = selected
-        ref_sources.append({"targetPath": path, "address": value})
 
     err_path = check_simple_schema(effective, {"additionalProperties": False, **case["schema"]}, "$.args")
     if err_path is not None:
@@ -314,7 +312,7 @@ def evaluate_slot_case(fixture: dict, case: dict) -> dict:
         from_ref = any(err_path == slot or err_path.startswith(slot + ".") or err_path.startswith(slot + "[") for slot in slots)
         return reject("REF_VALUE_UNSUPPORTED" if from_ref else "TOOL_INVALID_ARGS", err_path)
 
-    return {"status": "prepared", "effectiveArgs": effective, "refSources": ref_sources}
+    return {"status": "prepared", "effectiveArgs": effective}
 
 
 def main():

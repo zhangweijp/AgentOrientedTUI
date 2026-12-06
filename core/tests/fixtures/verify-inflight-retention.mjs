@@ -109,11 +109,11 @@ function fixture({ local = false, archiveBytes = 256, budget = false } = {}) {
             assert.equal(context.source, source);
             assert.equal(context.source.receiver.viewId, 'Edit');
             assert.ok(Object.isFrozen(context.effectiveArgs));
-            for (const ref of context.refSources) {
-                assert.equal(ref.address, address);
-                assert.deepEqual(ref.path, ['part']);
-                assert.equal(context.rawArgs[ref.targetPath[0]], address);
-                assert.deepEqual(context.effectiveArgs[ref.targetPath[0]], ref.value);
+            if (budget) assert.equal(context.effectiveArgs.value.length, 13 * mib);
+            else {
+                assert.deepEqual(Object.keys(context.effectiveArgs.value), ['label']);
+                assert.equal(context.effectiveArgs.value.label, original.version === 1 ? 'selected-A' : 'selected-B');
+                assert.ok(Object.isFrozen(context.effectiveArgs.value));
             }
             return producer.invokeTypeTool(source.tool, source.receiver, context.effectiveArgs, original);
         } };

@@ -988,8 +988,7 @@
             "obj": {
               "$ref": "#/defs/User"
             }
-          },
-          "refSources": []
+          }
         }
       },
       {
@@ -1031,8 +1030,7 @@
             "c": "$$REF.x",
             "d": "$$ref",
             "e": "$$HOME"
-          },
-          "refSources": []
+          }
         }
       },
       {
@@ -1057,15 +1055,7 @@
           "status": "prepared",
           "effectiveArgs": {
             "author": "\u5f20\u4e09"
-          },
-          "refSources": [
-            {
-              "targetPath": [
-                "author"
-              ],
-              "address": "app.editor.doc[\"\u59d3\u540d\"]"
-            }
-          ]
+          }
         }
       },
       {
@@ -1173,16 +1163,7 @@
               "$$ref.literal",
               "plain"
             ]
-          },
-          "refSources": [
-            {
-              "targetPath": [
-                "tags",
-                0
-              ],
-              "address": "app.editor.doc.title"
-            }
-          ]
+          }
         }
       },
       {
@@ -1225,23 +1206,7 @@
               "Spec Draft",
               7
             ]
-          },
-          "refSources": [
-            {
-              "targetPath": [
-                "pair",
-                0
-              ],
-              "address": "app.editor.doc.title"
-            },
-            {
-              "targetPath": [
-                "pair",
-                1
-              ],
-              "address": "app.editor.doc.count"
-            }
-          ]
+          }
         }
       },
       {
@@ -1271,15 +1236,7 @@
             "known": "ok",
             "extraRef": "Spec Draft",
             "extraLit": "$$ref.keep"
-          },
-          "refSources": [
-            {
-              "targetPath": [
-                "extraRef"
-              ],
-              "address": "app.editor.doc.title"
-            }
-          ]
+          }
         }
       },
       {
@@ -1336,8 +1293,7 @@
                 "$$ref.raw"
               ]
             ]
-          },
-          "refSources": []
+          }
         }
       },
       {
@@ -1368,21 +1324,7 @@
           "effectiveArgs": {
             "r": "$ref.app.editor.doc.title",
             "e": "$$ref.keep"
-          },
-          "refSources": [
-            {
-              "targetPath": [
-                "e"
-              ],
-              "address": "app.editor.doc.escapedLikeString"
-            },
-            {
-              "targetPath": [
-                "r"
-              ],
-              "address": "app.editor.doc.refLikeString"
-            }
-          ]
+          }
         }
       },
       {
@@ -1407,15 +1349,7 @@
           "status": "prepared",
           "effectiveArgs": {
             "val": "zero-key-val"
-          },
-          "refSources": [
-            {
-              "targetPath": [
-                "val"
-              ],
-              "address": "app.editor.doc.numericKeyObj[\"0\"]"
-            }
-          ]
+          }
         }
       },
       {
@@ -1662,27 +1596,7 @@
                 "done": true
               }
             ]
-          },
-          "refSources": [
-            {
-              "targetPath": [
-                "allTasks"
-              ],
-              "address": "app.editor.tasks"
-            },
-            {
-              "targetPath": [
-                "doc"
-              ],
-              "address": "app.editor.doc"
-            },
-            {
-              "targetPath": [
-                "task"
-              ],
-              "address": "app.editor.tasks[1]"
-            }
-          ]
+          }
         }
       },
       {
@@ -1736,23 +1650,7 @@
                 "done": true
               }
             ]
-          },
-          "refSources": [
-            {
-              "targetPath": [
-                "items",
-                0
-              ],
-              "address": "app.editor.tasks[0]"
-            },
-            {
-              "targetPath": [
-                "items",
-                1
-              ],
-              "address": "app.editor.tasks[1]"
-            }
-          ]
+          }
         }
       },
       {
@@ -1825,15 +1723,7 @@
           "status": "prepared",
           "effectiveArgs": {
             "sec": "s3cr3t"
-          },
-          "refSources": [
-            {
-              "targetPath": [
-                "sec"
-              ],
-              "address": "app.sidebar.secret.token"
-            }
-          ]
+          }
         }
       },
       {
@@ -1942,15 +1832,7 @@
             "args": [
               "a"
             ]
-          },
-          "refSources": [
-            {
-              "targetPath": [
-                "view_id"
-              ],
-              "address": "app.editor.doc[\"\u59d3\u540d\"]"
-            }
-          ]
+          }
         }
       },
       {
@@ -2009,21 +1891,7 @@
           "effectiveArgs": {
             "meta.version": 7,
             "": "Spec Draft"
-          },
-          "refSources": [
-            {
-              "targetPath": [
-                ""
-              ],
-              "address": "app.editor.doc.title"
-            },
-            {
-              "targetPath": [
-                "meta.version"
-              ],
-              "address": "app.editor.doc.count"
-            }
-          ]
+          }
         }
       },
       {
@@ -2152,37 +2020,7 @@
               "a.b": "Spec Draft"
             },
             "": "Spec Draft"
-          },
-          "refSources": [
-            {
-              "targetPath": [
-                ""
-              ],
-              "address": "app.editor.doc.title"
-            },
-            {
-              "targetPath": [
-                "0",
-                "a.b"
-              ],
-              "address": "app.editor.doc.title"
-            },
-            {
-              "targetPath": [
-                "invitation",
-                "person"
-              ],
-              "address": "app.editor.doc.title"
-            },
-            {
-              "targetPath": [
-                "matrix",
-                1,
-                1
-              ],
-              "address": "app.editor.doc.title"
-            }
-          ]
+          }
         }
       },
       {

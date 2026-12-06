@@ -79,10 +79,7 @@ it('keeps the whole slot and direct elements on the original Snapshot after an u
             items: [body.email, 'literal', body['display.name'], null], contact: body, labels: [body], sealed: [body.email, 42],
         } });
         if (result.status !== 'prepared') throw Error(result.issue.code);
-        expect(result.refSources.map(source => source.targetPath)).toEqual([
-            ['contact'], ['items', 0], ['items', 2], ['items', 3], ['labels', 0], ['sealed', 0], ['sealed', 1],
-        ]);
-        expect(result.refSources.every(source => source.snapshotId === 'sample')).toBe(true);
+        expect(result.effectiveArgs.contact).toBe((result.effectiveArgs.labels as readonly unknown[])[0]);
         expect(Object.isFrozen(result.effectiveArgs.contact)).toBe(true);
         expect(Object.isFrozen(result.effectiveArgs.items)).toBe(true);
         expect(f.core.store.inspect().activeHolds).toBe(1);
@@ -98,7 +95,7 @@ it('preserves every unmarked string and nested business value', () => {
                 '$$ref.x', '$$$ref.x', '$$$$ref.x', [addressText]],
             text: addressText,
         };
-        expect(f.prepare(args)).toMatchObject({ status: 'prepared', refSources: [], effectiveArgs: args });
+        expect(f.prepare(args)).toMatchObject({ status: 'prepared', effectiveArgs: args });
         expect(f.findRef).not.toHaveBeenCalled();
     } finally { f.close(); }
 });
@@ -110,11 +107,9 @@ it('resolves only the explicitly selected slots and does not reinterpret expande
         const result = f.prepare({ ordinary: '$ref.app.list.people', items: ['$$ref.x', addr('people[0].email')] }, [slot]);
         expect(result).toMatchObject({
             status: 'prepared', effectiveArgs: { ordinary: '$ref.app.list.people', items: ['$$ref.x', body.email] },
-            refSources: [{ targetPath: ['items', 1], address: 'app.list.people[0].email', value: body.email }],
         });
         expect(f.prepare({ items: addr('encoded') }, ['items'])).toMatchObject({
             status: 'prepared', effectiveArgs: { items: ['$ref.app.list.secret', '$$ref.keep'] },
-            refSources: [{ targetPath: ['items'], address: addr('encoded') }],
         });
     } finally { f.close(); }
 });
@@ -182,9 +177,7 @@ it('expands nested selectors at each occurrence without changing a shared litera
         expect(args.ordinary.first).toBe(args.ordinary.second);
         expect(shared).toEqual({ person: addr('people[0]'), amount: addr('number') });
         if (result.status !== 'prepared') throw Error(result.issue.message);
-        expect(result.refSources.find(source => source.address.endsWith('.email'))).toMatchObject({
-            path: [0, 'email'], targetPath: ['ordinary', 'orders', 0, 'items', 2, 'product'],
-        });
+        expect(Object.isFrozen(result.effectiveArgs.ordinary)).toBe(true);
         for (const target of ['ordinary[0]', 'ordinary.matrix["1"]', 'ordinary.matrix[1][3]', '.ordinary', '[0]', '',
             'ordinary.first.missing', 'ordinary.orders[01]']) {
             expect(f.prepare(args, [target])).toMatchObject({ status: 'rejected', issue: { code: 'TOOL_INVALID_ARGS' } });

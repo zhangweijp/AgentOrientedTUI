@@ -187,8 +187,7 @@ describe('multi/optional: actual registration, original source, and instance inv
         const result = await turn.invoke(f.request('original', { b: addresses.b, a: addresses.a, ordinary: 'keep' }, bothSlots.slice().reverse()));
         expect(result, JSON.stringify(result)).toMatchObject({ status: 'completed', admitted: true });
         expect(f.entries).toEqual([{ ...values as any, ordinary: 'keep' }]); expect(f.dispatches).toHaveLength(1);
-        expect(f.dispatches[0].rawArgs).toEqual({ ...addresses, ordinary: 'keep' });
-        expect(f.dispatches[0].refSources).toEqual(['a', 'b'].map(param => expect.objectContaining({ targetPath: [param], refId: param, snapshotId: f.dispatches[0].source.snapshotId, viewId: f.view.viewId, viewInstanceId: f.view.viewInstanceId })));
+        expect(f.dispatches[0].effectiveArgs).toEqual({ ...values as any, ordinary: 'keep' });
         frozen(f.entries[0]); turn.release();
         expect(await turn.invoke(f.request('released'))).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'TURN_NOT_ACTIVE' } });
         expect(f.entries).toHaveLength(1);
@@ -196,16 +195,16 @@ describe('multi/optional: actual registration, original source, and instance inv
     it.each([['optional object', { a: note() }], ['optional list', { a: list() }],
         ['all optional', { a: note(), b: list() }]])('leaves %s absent without defaulting', (_label, fields) => {
         const f = fixture(fields as any, [], {}); const p = f.prepared({});
-        expect(p.effectiveArgs).toEqual({}); expect(p.refSources).toEqual([]); frozen(p.effectiveArgs);
+        expect(p.effectiveArgs).toEqual({}); frozen(p.effectiveArgs);
     });
     it('resolves a present optional list while keeping the absent optional object absent', () => {
         const f = fixture({ a: note(), b: list(), c: note() }, ['a'], { a: notes[0], b: notes });
         const p = f.prepared(addresses, bothSlots); expect(p.effectiveArgs).toEqual({ a: notes[0], b: notes });
-        expect(Object.hasOwn(p.effectiveArgs, 'c')).toBe(false); expect(p.refSources.map(s => s.targetPath)).toEqual([['a'], ['b']]); frozen(p.effectiveArgs);
+        expect(Object.hasOwn(p.effectiveArgs, 'c')).toBe(false); frozen(p.effectiveArgs);
     });
     it('permits the same Ref in compatible fields without acquiring another source lease', () => {
         const f = fixture(); const p = f.prepared({ a: addresses.a, b: addresses.a }, bothSlots); expect(p.effectiveArgs).toEqual({ a: notes[0], b: notes[0] });
-        expect(p.effectiveArgs.a).toBe(p.effectiveArgs.b); expect(p.refSources.map(s => s.refId)).toEqual(['a', 'a']);
+        expect(p.effectiveArgs.a).toBe(p.effectiveArgs.b);
         expect(f.core.store.inspect().activeHolds).toBe(0);
     });
     it.each([['missing', {}, 'TOOL_INVALID_ARGS'], ['ungranted', { b: 'app.aa_1.missing' }, 'REF_NOT_VISIBLE'],
@@ -250,7 +249,6 @@ describe('multi/optional: actual execution admission after Ref resolution', () =
             { b: 'literal', a: Array(200).fill(address) }, arraySlots(200), true);
         const permitted = f.prepare({ b: 'literal', a: Array(12).fill(address) }, arraySlots(12));
         if (permitted.status !== 'prepared') throw Error(permitted.issue.message);
-        expect(permitted.refSources).toHaveLength(12);
         expect(permitted.effectiveArgs.a).toEqual(Array(12).fill(large));
     });
     it.each([23, 25, 45, 64])('accepts a valid Ref at depth %i from the complete args root', depth => {

@@ -4,7 +4,7 @@ import type { AppViewTypeDefinition } from '@aotui/core/producer';
 import { buildViewFrame, enterFrameCapture, frameCaptureKey, type BuildFrame, type MultipleFrame,
     type SingleFrame, type ViewFrame } from '../app-factory/frames.js';
 import { exportSchema, schemaDeclarationError } from './schema-export.js';
-import type { AuthorSchema, JsonSchemaObject, SchemaInput, StandardJSONSchemaV1 } from './schema-types.js';
+import type { JsonSchemaObject, SchemaInput, StandardJSONSchemaV1 } from './schema-types.js';
 
 export type { JsonSchemaObject } from './schema-types.js';
 

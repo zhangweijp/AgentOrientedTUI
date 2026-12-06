@@ -150,11 +150,9 @@ it('distinguishes values copied from public reads, ordinary literals and explici
             status: 'completed', admitted: true, result: { data: { body: expected } },
         });
         const context = writer.calls.dispatched.at(-1)!;
-        expect(context.rawArgs).toEqual({ body });
         expect(context.effectiveArgs).toEqual({ body: expected });
-        expect(context.refSources).toEqual(refSlots ? [expect.objectContaining({
-            targetPath: ['body'], address: body, appId: 'files', viewId, snapshotId: expect.any(String), value: expected,
-        })] : []);
+        expect(context).not.toHaveProperty('rawArgs');
+        expect(context).not.toHaveProperty('refSources');
     }
     expect(turn.inspectRef(literal, 'value')).toMatchObject({ status: 'rejected', issue: { code: 'REF_INSPECTION_INVALID' } });
     expect(turn.readRefs([literal])).toMatchObject({ status: 'rejected', issue: { code: 'REF_INSPECTION_INVALID' } });
@@ -162,7 +160,7 @@ it('distinguishes values copied from public reads, ordinary literals and explici
 
 it('normalizes empty and reordered slots while recording a change in reference intent', async () => {
     const turns = desktop(), source = app('files', 'run', 'original'), writer = app('writer', 'run', 'writer');
-    const { content, note, identical } = textRefs(source);
+    const { content, note, identical, literal: literalValue } = textRefs(source);
     const { turn } = await adopt(turns, source.client, writer.client);
     const literal = writer.write('literal', { body: identical });
     const original = await turn.invoke(literal);
@@ -182,8 +180,7 @@ it('normalizes empty and reordered slots while recording a change in reference i
     expect(await turn.invoke({ ...reordered, args: { body: args.body, items: args.items }, refSlots: ['["items"][0]', second, '["body"]'] })).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
     expect(writer.calls.dispatched).toHaveLength(3);
     expect(writer.calls.entered).toHaveLength(3);
-    expect(writer.calls.dispatched[2]!.refSources.map(({ targetPath }) => targetPath))
-        .toEqual([['body'], ['items', 0], ['items', 1]]);
+    expect(writer.calls.dispatched[2]!.effectiveArgs).toEqual({ body: 'Hello', items: [literalValue, 'Hello'] });
 });
 
 it('rejects legacy request fields and malformed slot declarations before dispatch', async () => {
@@ -258,11 +255,7 @@ it('uses the adopted source across same-name replacement and disposal, including
     expect(reader.calls.entered).toEqual([{ file: { label: 'original' }, choice: 'ok' }, { file: { label: 'original' } }]);
     for (const context of reader.calls.dispatched) {
         expect(context.source.snapshotId).toBe(reader.calls.dispatched[0]?.source.snapshotId);
-        expect(context.rawArgs.file).toBe(publicFile);
-        expect(context.refSources).toEqual([expect.objectContaining({
-            appId: sampleA.appId, instanceId: sampleA.instanceId, snapshotId: expect.any(String),
-            viewInstanceId: sampleA.views[0]?.viewInstanceId, address: publicFile, value: { label: 'original' },
-        })]);
+        expect(context.effectiveArgs.file).toEqual({ label: 'original' });
     }
     turn.release();
     expect(turn.inspectRef(publicFile, 'schema')).toMatchObject({ status: 'rejected', issue: { code: 'TURN_NOT_ACTIVE' } });
