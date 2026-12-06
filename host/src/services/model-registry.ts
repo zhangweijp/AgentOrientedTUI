@@ -62,7 +62,7 @@ export interface ModelsDevProvider {
 /**
  * models.dev API 响应结构
  */
-export interface ModelsDevAPI {
+interface ModelsDevAPI {
     [providerId: string]: ModelsDevProvider;
 }
 
@@ -80,7 +80,7 @@ export interface ProviderConfig {
 /**
  * 模型过滤器
  */
-export interface ModelFilter {
+interface ModelFilter {
     providerId?: string;
     capability?: 'tool_call' | 'reasoning' | 'vision';
     maxInputCost?: number;

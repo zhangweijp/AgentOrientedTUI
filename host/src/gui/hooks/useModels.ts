@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useChatBridge } from '../ChatBridge.js';
-import type { ModelsDevModel } from '../../services/index.js';
+import type { ModelsDevModel } from '../../services/model-registry.js';
 
 /**
  * Sort models with active model first

@@ -422,7 +422,7 @@ export const ImTab: React.FC = () => {
     const [imConfig, setImConfig] = useState<ImConfig>({});
     const [configIssue, setConfigIssue] = useState<string>();
     const [configPath, setConfigPath] = useState<string>();
-    const [requiresManualMigration, setRequiresManualMigration] = useState(false);
+    const [writeBlocked, setWriteBlocked] = useState(false);
     const [imRuntime, setImRuntime] = useState<ImRuntimeResponse | null>(null);
     const [agents, setAgents] = useState<AgentInfo[]>([]);
     const [activeAgentId, setActiveAgentId] = useState<string | null>(null);
@@ -430,7 +430,7 @@ export const ImTab: React.FC = () => {
     const loadImConfig = useCallback(async () => {
         setLoading(true);
         try {
-            const [{ im: config, issue, configPath: loadedPath, requiresManualMigration: manualMigration }, agentData, runtime] = await Promise.all([
+            const [{ im: config, issue, configPath: loadedPath, writeBlocked: blocked }, agentData, runtime] = await Promise.all([
                 bridge.getImConfig(),
                 bridge.getAgents(),
                 bridge.getImRuntime(),
@@ -439,14 +439,14 @@ export const ImTab: React.FC = () => {
             setImConfig(config);
             setConfigIssue(issue);
             setConfigPath(loadedPath);
-            setRequiresManualMigration(Boolean(manualMigration));
+            setWriteBlocked(Boolean(blocked));
             setAgents(agentData.list ?? []);
             setActiveAgentId(agentData.activeAgentId ?? null);
             setImRuntime(runtime ?? null);
         } catch (error) {
             console.error('[ImTab] Failed to load IM config:', error);
             setConfigIssue('无法读取 IM 设置，请检查配置文件后重试。');
-            setRequiresManualMigration(true);
+            setWriteBlocked(true);
         } finally {
             setLoading(false);
         }
@@ -576,12 +576,12 @@ export const ImTab: React.FC = () => {
     }, [channelConfig.accounts, updateCurrentChannel]);
 
     const handleSave = useCallback(async () => {
-        if (requiresManualMigration) {
+        if (writeBlocked) {
             setSaveMessage({
                 type: 'error',
                 text: configPath
                     ? `请先原位修改 ${configPath} 并点击“重新读取配置”，避免覆盖已有账号`
-                    : '请先原位迁移配置文件并重新读取，避免覆盖已有账号',
+                    : '请先原位修复配置文件并重新读取，避免覆盖已有账号',
             });
             return;
         }
@@ -592,7 +592,7 @@ export const ImTab: React.FC = () => {
             await bridge.saveImConfig(imConfig);
             setConfigIssue(undefined);
             setConfigPath(undefined);
-            setRequiresManualMigration(false);
+            setWriteBlocked(false);
             const runtime = await bridge.getImRuntime();
             setImRuntime(runtime ?? null);
             setSaveMessage({ type: 'success', text: '已保存，新的多 Bot 配置会在 Host 重载后生效' });
@@ -608,7 +608,7 @@ export const ImTab: React.FC = () => {
         } finally {
             setSaving(false);
         }
-    }, [bridge, configPath, imConfig, requiresManualMigration]);
+    }, [bridge, configPath, imConfig, writeBlocked]);
 
     if (loading) {
         return <LoadingState message="Loading IM configuration..." />;
@@ -637,7 +637,7 @@ export const ImTab: React.FC = () => {
                             配置文件路径：{configPath}
                         </p>
                     )}
-                    {requiresManualMigration && (
+                    {writeBlocked && (
                         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                             <span>
                                 为保护磁盘上已有的 IM 账号不被空表单覆盖，当前已禁用直接保存。请先原位修改上述配置文件，再点击重新读取。
@@ -941,7 +941,7 @@ export const ImTab: React.FC = () => {
             <div className="flex items-center gap-3">
                 <button
                     onClick={handleSave}
-                    disabled={saving || requiresManualMigration}
+                    disabled={saving || writeBlocked}
                     className={`
                         px-5 py-2.5 rounded-xl text-[13px] font-semibold transition-all duration-200 cursor-pointer
                         bg-[var(--color-accent)] text-white

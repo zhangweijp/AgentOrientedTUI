@@ -802,13 +802,10 @@ const agentsRouter = router({
         .query(async () => {
             const config = await Config.getGlobal();
             return {
-                list: (config.agents?.list ?? []).map((agent) => {
-                    const { skin: _legacySkin, ...rest } = agent as typeof agent & { skin?: unknown };
-                    return {
-                        ...rest,
-                        mcpPermissionIssue: hasInvalidMcpToolKeys(agent.disabledMcpTools) ? MCP_PERMISSION_RECONFIGURE : undefined,
-                    };
-                }),
+                list: (config.agents?.list ?? []).map(({ id, name, prompt, modelId, enabledApps, enabledSkills, enabledMCPs, disabledMcpTools }) => ({
+                    id, name, prompt, modelId, enabledApps, enabledSkills, enabledMCPs, disabledMcpTools,
+                    mcpPermissionIssue: hasInvalidMcpToolKeys(disabledMcpTools) ? MCP_PERMISSION_RECONFIGURE : undefined,
+                })),
                 activeAgentId: config.agents?.activeAgentId ?? null,
             };
         }),
@@ -875,10 +872,10 @@ const imRouter = router({
                 await Config.replaceGlobalIm(input.im);
                 return { success: true };
             } catch (error) {
-                if ((error as { code?: string })?.code === 'IM_CONFIG_MIGRATION_REQUIRED') {
+                if ((error as { code?: string })?.code === 'IM_CONFIG_WRITE_BLOCKED') {
                     throw new TRPCError({
                         code: 'CONFLICT',
-                        message: error instanceof Error ? error.message : 'IM configuration requires in-place migration before saving.',
+                        message: error instanceof Error ? error.message : 'IM configuration must be fixed in place before saving.',
                     });
                 }
                 throw error;

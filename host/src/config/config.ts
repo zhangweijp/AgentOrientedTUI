@@ -325,7 +325,7 @@ export namespace Config {
     im: ImConfig
     issue?: string
     configPath?: string
-    requiresManualMigration?: boolean
+    writeBlocked?: boolean
   }> {
     const filepath = getImConfigPath()
     let file: Info
@@ -336,7 +336,7 @@ export namespace Config {
       return {
         im: { enabled: false },
         configPath: filepath,
-        requiresManualMigration: true,
+        writeBlocked: true,
         issue: `Could not read ${filepath}. Fix the JSON syntax in place so existing IM accounts are not overwritten.`,
       }
     }
@@ -348,47 +348,23 @@ export namespace Config {
     const parsed = ImConfig.safeParse(file?.im)
     if (parsed.success) return { im: parsed.data }
 
-    const requiresManualMigration = hasExistingImChannels(file?.im)
+    const writeBlocked = hasExistingImChannels(file?.im)
     const firstIssue = parsed.error.issues[0]
     const rawPath = firstIssue?.path.map(String) ?? []
     const unrecognizedKeys = firstIssue && "keys" in firstIssue && Array.isArray(firstIssue.keys)
       ? firstIssue.keys.map(String)
       : []
 
-    if (rawPath.length === 1 && rawPath[0] === "channels" && unrecognizedKeys.includes("lark")) {
-      return {
-        im: { enabled: false },
-        configPath: filepath,
-        requiresManualMigration,
-        issue: `Invalid ${filepath} configuration at im.channels.lark: separate channels.lark is unsupported; migrate Lark accounts in place under im.channels.feishu with domain: "lark" (or remove im.channels.lark) in ${filepath} so existing Feishu accounts are preserved.`,
-      }
-    }
-
     const location = rawPath.join(".")
-    if (rawPath[rawPath.length - 1] === "dmPolicy") {
-      let current: unknown = file?.im
-      for (const segment of rawPath) {
-        current = current && typeof current === "object" ? (current as Record<string, unknown>)[segment] : undefined
-      }
-      if (current === "pairing") {
-        return {
-          im: { enabled: false },
-          configPath: filepath,
-          requiresManualMigration,
-          issue: `Invalid ${filepath} configuration at im.${location}: dmPolicy "pairing" is unsupported; edit ${filepath} in place to change it to "allowlist" or "open" so existing IM accounts are preserved.`,
-        }
-      }
-    }
-
     const detailedLocation = unrecognizedKeys.length > 0
       ? [...rawPath, unrecognizedKeys[0]].join(".")
       : location
     return {
       im: { enabled: false },
       configPath: filepath,
-      requiresManualMigration,
-      issue: requiresManualMigration
-        ? `Invalid ${filepath} configuration${detailedLocation ? ` at im.${detailedLocation}` : ""}. Edit ${filepath} in place to fix it (or Reconfigure IM after migrating existing channel accounts).`
+      writeBlocked,
+      issue: writeBlocked
+        ? `Invalid ${filepath} configuration${detailedLocation ? ` at im.${detailedLocation}` : ""}. Reconfigure IM in ${filepath} in place so existing channel accounts are preserved.`
         : `Invalid ${filepath} configuration${detailedLocation ? ` at im.${detailedLocation}` : ""}. Reconfigure IM in Settings using enabled and save.`,
     }
   }
@@ -407,15 +383,15 @@ export namespace Config {
       if (error instanceof SyntaxError) {
         throw Object.assign(
           new Error(`Refusing to overwrite unreadable IM config at ${filepath}. Fix ${filepath} in place first so existing accounts are not lost.`),
-          { code: "IM_CONFIG_MIGRATION_REQUIRED", path: filepath },
+          { code: "IM_CONFIG_WRITE_BLOCKED", path: filepath },
         )
       }
       throw error
     }
     if (existing?.im !== undefined && !ImConfig.safeParse(existing.im).success && hasExistingImChannels(existing.im)) {
       throw Object.assign(
-        new Error(`Refusing to overwrite invalid IM config at ${filepath} while existing channel accounts remain on disk. Migrate ${filepath} in place first so existing Feishu/Lark accounts are preserved.`),
-        { code: "IM_CONFIG_MIGRATION_REQUIRED", path: filepath },
+        new Error(`Refusing to overwrite invalid IM config at ${filepath} while existing channel accounts remain on disk. Fix ${filepath} in place first so existing channel accounts are preserved.`),
+        { code: "IM_CONFIG_WRITE_BLOCKED", path: filepath },
       )
     }
     await fs.writeFile(filepath, JSON.stringify({ $schema: schema, im: valid }, null, 2), "utf8")

@@ -8,7 +8,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { ModelCard } from './ModelCard.js';
-import type { ModelsDevModel } from '../../../services/index.js';
+import type { ModelsDevModel } from '../../../services/model-registry.js';
 
 describe('ModelCard', () => {
     const mockModel: ModelsDevModel = {

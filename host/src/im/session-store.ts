@@ -125,23 +125,6 @@ export function getIMSession(sessionKey: string): IMPersistedSession | null {
   return record
 }
 
-export function listIMSessions(): IMPersistedSession[] {
-  const db = getDb()
-  const stmt = db.prepare(`
-    SELECT session_key, agent_id, channel, chat_type, peer_id, account_id, source_controls, created_at, updated_at, last_access_time
-    FROM im_sessions
-    ORDER BY updated_at DESC, session_key ASC
-  `)
-
-  const sessions: IMPersistedSession[] = []
-  while (stmt.step()) {
-    sessions.push(rowToSession(stmt.getAsObject() as SessionRow))
-  }
-  stmt.free()
-
-  return sessions
-}
-
 export function deleteIMSession(sessionKey: string): void {
   const db = getDb()
   db.run('DELETE FROM im_sessions WHERE session_key = ?', [sessionKey])

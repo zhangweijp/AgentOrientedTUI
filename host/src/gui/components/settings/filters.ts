@@ -5,7 +5,7 @@
  */
 
 import type { ProviderConfig } from './types.js';
-import type { ModelsDevModel } from '../../../services/index.js';
+import type { ModelsDevModel } from '../../../services/model-registry.js';
 
 /**
  * Filter providers by custom name (case-insensitive)

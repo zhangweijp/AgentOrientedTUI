@@ -96,9 +96,9 @@ describe('tRPC im router', () => {
         const loaded = await caller.im.getConfig();
         expect(loaded.im).toEqual({ enabled: false });
         expect(loaded.configPath).toBe(file);
-        expect(loaded.requiresManualMigration).toBe(true);
+        expect(loaded.writeBlocked).toBe(true);
         expect(loaded.issue).toContain('im.channels.lark');
-        expect(loaded.issue).toContain('domain: "lark"');
+        expect(loaded.issue).toContain('existing channel accounts are preserved');
         expect(loaded.issue).toContain(file);
         expect((await Config.get()).im).toEqual({ enabled: false });
         // Attempting to save the fallback empty form must refuse to overwrite existing Feishu accounts on disk
@@ -126,9 +126,9 @@ describe('tRPC im router', () => {
         const loaded = await caller.im.getConfig();
         expect(loaded.im).toEqual({ enabled: false });
         expect(loaded.configPath).toBe(file);
-        expect(loaded.requiresManualMigration).toBe(true);
+        expect(loaded.writeBlocked).toBe(true);
         expect(loaded.issue).toContain(expectedPath);
-        expect(loaded.issue).toContain('pairing');
+        expect(loaded.issue).toContain('existing channel accounts are preserved');
         expect((await Config.get()).im).toEqual({ enabled: false });
         await expect(caller.im.updateConfig({ im: im as any })).rejects.toMatchObject({ code: 'BAD_REQUEST' });
         await expect(caller.im.updateConfig({ im: loaded.im })).rejects.toMatchObject({ code: 'CONFLICT' });

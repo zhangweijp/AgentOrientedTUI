@@ -8,7 +8,7 @@ import { describe, it } from 'vitest';
 import * as fc from 'fast-check';
 import { filterProviders, filterModels } from './filters.js';
 import type { ProviderConfig } from './types.js';
-import type { ModelsDevModel } from '../../../services/index.js';
+import type { ModelsDevModel } from '../../../services/model-registry.js';
 
 /**
  * Arbitrary generator for ProviderConfig

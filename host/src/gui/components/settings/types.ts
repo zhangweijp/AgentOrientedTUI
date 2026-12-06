@@ -4,7 +4,7 @@
  * TypeScript interfaces for all Settings Panel components
  */
 
-import type { ModelsDevModel } from '../../../services/index.js';
+import type { ModelsDevModel } from '../../../services/model-registry.js';
 import type {
     CustomProviderProtocol,
     CustomProviderRecord,

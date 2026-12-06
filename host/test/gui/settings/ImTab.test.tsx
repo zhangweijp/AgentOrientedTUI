@@ -31,7 +31,7 @@ describe('ImTab manual migration safety', () => {
         mockBridge.getImConfig.mockResolvedValueOnce({
             im: { enabled: false },
             configPath,
-            requiresManualMigration: true,
+            writeBlocked: true,
             issue: `Invalid ${configPath} configuration at im.channels.lark: separate channels.lark is unsupported.`,
         });
 

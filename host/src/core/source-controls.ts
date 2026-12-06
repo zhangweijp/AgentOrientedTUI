@@ -14,7 +14,7 @@ export type SourceControlsSnapshot = {
     skill: { enabled: boolean; disabledItems: string[] };
 };
 
-export function createDefaultSourceControls(): SourceControlsSnapshot {
+function createDefaultSourceControls(): SourceControlsSnapshot {
     return {
         apps: { enabled: true, disabledItems: [] },
         mcp: { enabled: true, disabledItems: [] },

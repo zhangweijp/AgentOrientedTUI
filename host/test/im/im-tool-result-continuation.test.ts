@@ -69,7 +69,7 @@ vi.mock('../../src/im/message-store.js', () => ({
   },
 }));
 vi.mock('../../src/im/session-store.js', () => ({
-  upsertIMSession: () => {}, deleteIMSession: () => {}, getIMSession: () => null, listIMSessions: () => [],
+  upsertIMSession: () => {}, deleteIMSession: () => {}, getIMSession: () => null,
 }));
 vi.mock('../../src/skills/skill-driven-source.js', () => ({
   SkillDrivenSource: class {
