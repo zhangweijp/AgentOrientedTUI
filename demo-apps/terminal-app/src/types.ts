@@ -1,6 +1,6 @@
-export type TerminalStatus = 'idle' | 'running';
+type TerminalStatus = 'idle' | 'running';
 
-export type CommandStatus = 'running' | 'success' | 'failed';
+type CommandStatus = 'running' | 'success' | 'failed';
 
 export interface CommandRecord {
     command: string;

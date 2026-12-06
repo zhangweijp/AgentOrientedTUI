@@ -3,7 +3,7 @@ import os from 'os';
 
 export const DEFAULT_TAIL_LINES = 50;
 
-export type CdParseResult = {
+type CdParseResult = {
     isCd: boolean;
     target?: string;
 };

@@ -1,6 +1,6 @@
 import { isSafeJsonNumber } from '@aotui/core';
 
-export interface StrictJsonlLimits {
+interface StrictJsonlLimits {
     readonly maxLineBytes: number;
     readonly maxDepth: number;
     readonly maxNodes: number;
@@ -8,7 +8,7 @@ export interface StrictJsonlLimits {
     readonly nodeBytes?: number;
 }
 
-export interface StrictJsonlOptions {
+interface StrictJsonlOptions {
     /** Enable stdio top-level numeric id exact-integer correlation and data-domain scanning. */
     readonly stdioMode?: boolean;
     /**
@@ -21,7 +21,7 @@ export interface StrictJsonlOptions {
     readonly checkValueDomain?: boolean;
 }
 
-export type StrictJsonlResult =
+type StrictJsonlResult =
     | Readonly<{ ok: true; value: unknown; id: string | number | null; nodes: number }>
     | Readonly<{ ok: false; kind: 'capacity' | 'syntax' | 'data' | 'request'; code: string; message: string; id: string | number | null; nodes: number }>;
 type ScannedJsonLine = Extract<StrictJsonlResult, { ok: false }> | Readonly<{

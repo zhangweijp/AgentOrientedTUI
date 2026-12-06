@@ -140,8 +140,8 @@ def comparable_presentation(presentation, instance_id, turn_id=None):
 
 
 def verify_files(example, executable, consumer, fixtures):
-    vectors = json.loads((fixtures / "stdio-v9" / "vectors.json").read_text(encoding="utf-8"))
-    installed, module = fixture_app(consumer, fixtures / "stdio-v9")
+    vectors = json.loads((fixtures / "stdio-fixture" / "vectors.json").read_text(encoding="utf-8"))
+    installed, module = fixture_app(consumer, fixtures / "stdio-fixture")
     with installed, TemporaryDirectory(prefix="aotui-stdio-data-") as scratch, \
             example.RuntimeClient(executable, required=["output-events", "standard-presentation"], optional=["future-output"]) as client:
         folder = Path(scratch)
@@ -329,7 +329,7 @@ def verify_files(example, executable, consumer, fixtures):
 
 
 def verify_chosen_routes(example, executable, consumer, fixtures):
-    installed, module = fixture_app(consumer, fixtures / "stdio-v9")
+    installed, module = fixture_app(consumer, fixtures / "stdio-fixture")
     with installed, TemporaryDirectory(prefix="aotui-stdio-route-choice-") as scratch, \
             example.RuntimeClient(executable, required=["standard-presentation"]) as client:
         folders = {name: Path(scratch) / name for name in ("alpha", "beta")}
@@ -860,7 +860,7 @@ def verify_assemblies(example, executable, consumer, fixtures):
     with TemporaryDirectory(prefix="aotui-stdio-assemblies-", dir=consumer) as working:
         folder = Path(working)
         module = folder / "app.mjs"
-        copyfile(fixtures / "stdio-v9" / "app.mjs", module)
+        copyfile(fixtures / "stdio-fixture" / "app.mjs", module)
         (folder / "A.txt").write_text("Alpha")
         (folder / "B.txt").write_text("Bravo")
         pure = folder / "pure.mjs"

@@ -16,7 +16,7 @@ export type StdioLimits = Readonly<Record<keyof typeof stdioLimits, number>>;
 type Id = string | number;
 type Slot = 'ordinary' | 'control' | 'refused';
 type Payload = { result: unknown } | { error: Issue };
-export type StdioNotifyMeta = Readonly<{ appId: string; instanceId: string; coalescable: boolean }>;
+type StdioNotifyMeta = Readonly<{ appId: string; instanceId: string; coalescable: boolean }>;
 type Frame = Readonly<{ line: string; bytes: number; response: boolean; signal?: StdioNotifyMeta; delivered: () => void }>;
 const controls = new Set(['releaseTurn', 'closeApp', 'shutdown']);
 const queries = new Set(['desktop', 'listApps', 'getRunningApp', 'preview', 'presentTurn', 'inspectRef', 'readRefs']);

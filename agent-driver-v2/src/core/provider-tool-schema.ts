@@ -1,7 +1,7 @@
 import type { LLMConfig } from './interfaces.js';
 import { createLanguageModelWithChatFetch, isOpenAIResponsesEndpoint, resolveProviderEndpoint } from './provider-factory.js';
 
-export interface ToolSchemaIssue {
+interface ToolSchemaIssue {
     readonly path: string;
     readonly reason: string;
 }

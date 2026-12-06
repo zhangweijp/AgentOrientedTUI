@@ -3,7 +3,7 @@ import type { SourceControlsSnapshot } from '../core/source-controls.js'
 import { normalizeSourceControlsSnapshot } from '../core/source-controls.js'
 import type { ChatType, IMSession } from './types.js'
 
-export interface IMPersistedSession {
+interface IMPersistedSession {
   sessionKey: string
   agentId: string
   channel: string

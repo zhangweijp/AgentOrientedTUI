@@ -83,10 +83,10 @@ try { await send({args:{value:saved}}); } catch (err) { inspect(err.code); }
 inspect(Object.keys(refs).length);
 inspect((await tools["sink-Page-receive"]({args:{value:saved}})).value);
 try { await tools["sink-Page-receive"]({args:{value:"notes.Page.secret"}, refSlots:["value"]}); }
-catch (err) { inspect(err.code); }
+catch (err) { inspect(err.code); inspect(err.message.includes('At $.refSlots.')); }
 `);
             expect(later).toMatchObject({ outcomeStatus: 'succeeded', result: { output: [
-                'CONSOLE_TOOL_SCOPE_ENDED', '0', '$ref.notes.Page.secret', 'TOOL_INVALID_ARGS',
+                'CONSOLE_TOOL_SCOPE_ENDED', '0', '$ref.notes.Page.secret', 'TOOL_INVALID_ARGS', 'true',
             ], subcalls: [{ status: 'completed' }, { status: 'rejected', admitted: false }] } });
             await context.release!();
             expect((await desktop.beginCloseApp(notes.appId, notes.instanceId).completion).resourcesReleased).toBe(true);

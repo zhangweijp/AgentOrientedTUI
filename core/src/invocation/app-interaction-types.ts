@@ -72,8 +72,8 @@ export interface Turn<App = InstanceInteraction> {
 export type ReceiptLocator = AppIdentity & Readonly<{ turnId: string; invocationId: string }>;
 export type Receipt = ReceiptLocator & Readonly<{ admitted: true }> & ViewToolInvocationTerminal;
 export type Pending = ReceiptLocator & Readonly<{ status: 'pending'; admitted: true }>;
-export type Refused = Readonly<{ status: 'rejected'; admitted: false; issue: Issue; invocationId?: string }>;
-export type ReceiptUnavailable = ReceiptLocator & Readonly<{ status: 'unavailable'; admitted: true; issue: Issue }>;
+type Refused = Readonly<{ status: 'rejected'; admitted: false; issue: Issue; invocationId?: string }>;
+type ReceiptUnavailable = ReceiptLocator & Readonly<{ status: 'unavailable'; admitted: true; issue: Issue }>;
 export type InvokeResult = Receipt | Pending | Refused | ReceiptUnavailable;
 
 export type InvocationSource = AppIdentity & Readonly<{ snapshotId: string }> & (
@@ -109,7 +109,7 @@ export interface AppInteractionSource {
         retain(publication: Readonly<{ snapshot: StoredSnapshot; sourceEpoch: number }>): RetainedExecution;
     };
 }
-export interface InteractionStats {
+interface InteractionStats {
     readonly closed: boolean;
     readonly activeInvocations: number;
     readonly activeInvocation?: ReceiptLocator & Readonly<{ status: Pending['status'] | Receipt['status'] }>;

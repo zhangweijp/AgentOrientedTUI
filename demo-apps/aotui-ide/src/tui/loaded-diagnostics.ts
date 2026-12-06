@@ -1,6 +1,6 @@
 import type { Diagnostic } from "../types.js";
 
-export interface LoadedDiagnostic {
+interface LoadedDiagnostic {
   readonly range: Readonly<{
     start: Readonly<{ line: number; character: number }>;
     end: Readonly<{ line: number; character: number }>;

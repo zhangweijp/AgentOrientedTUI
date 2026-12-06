@@ -10,7 +10,7 @@ export function appSourceControls(enabledApps: readonly string[], registeredApps
     };
 }
 
-export function sanitizeMcpKeySegment(input: string): string {
+function sanitizeMcpKeySegment(input: string): string {
     return input.replace(/[^a-zA-Z0-9_-]/g, '_');
 }
 

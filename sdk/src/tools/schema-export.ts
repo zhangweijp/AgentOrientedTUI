@@ -1,7 +1,7 @@
 import { isSnapshotDataError, SnapshotDataError, utf8Size, type JsonValue, type ToolParameterCompileResult } from '@aotui/core';
 import type { StandardJSONSchemaV1 } from './schema-types.js';
 
-export type SchemaExportErrorCode =
+type SchemaExportErrorCode =
     | 'TOOL_SCHEMA_INVALID'
     | 'TOOL_SCHEMA_UNSUPPORTED'
     | 'TOOL_SCHEMA_CAPACITY';

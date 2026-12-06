@@ -3,11 +3,11 @@ import path from "node:path";
 import type { BigIntStats } from "node:fs";
 import { types } from "node:util";
 import type { ToolResult } from "@aotui/sdk";
-export interface WorkspaceCreateInput {
+interface WorkspaceCreateInput {
   readonly relativePath: string;
   readonly content: string;
 }
-export type WorkspaceFileCreationOutcome =
+type WorkspaceFileCreationOutcome =
   | {
       readonly status: "succeeded";
       readonly value: { readonly filePath: string; readonly bytesWritten: number };
@@ -26,7 +26,7 @@ export type WorkspaceFileCreationOutcome =
 export type WorkspaceFileCreator = (
   input: WorkspaceCreateInput,
 ) => Promise<WorkspaceFileCreationOutcome>;
-export type WorkspaceFileCreatorFactory = (
+type WorkspaceFileCreatorFactory = (
   workspaceRoot: string,
   current?: () => void,
 ) => Promise<WorkspaceFileCreator>;

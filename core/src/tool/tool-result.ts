@@ -13,7 +13,7 @@ type Failure = Readonly<{ success: false; error: ToolError; data?: JsonObject }>
 /** A short application receipt. */
 export type ToolResult = Success | Failure;
 
-export interface ToolResultDiagnostic {
+interface ToolResultDiagnostic {
     readonly code: 'TOOL_RESULT_INVALID';
     readonly path: string;
     readonly message: string;

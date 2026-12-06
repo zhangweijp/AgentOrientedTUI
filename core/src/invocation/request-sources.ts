@@ -25,7 +25,7 @@ export interface BoundTurn {
     isCurrent(): boolean;
 }
 
-export interface RequestSourceAuthority {
+interface RequestSourceAuthority {
     readonly appId: AppObservation['appId'];
     readonly instanceId: string;
     observe(signal: CancellationSignal): Promise<SampleResult>;

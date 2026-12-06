@@ -12,13 +12,13 @@ export function exactFields(value: object, required: readonly string[]): boolean
 export type ExecutionMapping = Readonly<{ status: 'completed'; result: ToolResult & JsonValue }> |
     Readonly<{ status: 'rejected' | 'unknown'; issue: Pick<Issue, 'code' | 'message' | 'path'> }>;
 
-export interface ExecutionResultDiagnostic {
+interface ExecutionResultDiagnostic {
     readonly code: 'TOOL_RESULT_INVALID' | 'TOOL_RESULT_CAPACITY';
     readonly path: string;
     readonly message: string;
     readonly cause?: unknown;
 }
-export type ExecutionResultMapping = Readonly<{
+type ExecutionResultMapping = Readonly<{
     terminal: ExecutionMapping;
     diagnostic?: ExecutionResultDiagnostic;
 }>;

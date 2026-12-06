@@ -7,7 +7,7 @@ import { directoryIdentity } from './versioned-file-write.js';
 import { IDEError, boundedJSON, requireIDE } from './ide-errors.js';
 import type { FileInfo } from '../types.js';
 
-export interface HistoryData { version: 1; workspaces: Record<string, FileInfo[]> }
+interface HistoryData { version: 1; workspaces: Record<string, FileInfo[]> }
 export interface BoundedSnapshot { text: string; stamp: string }
 export async function readBoundedSnapshot(file: string, limit = 256 * 1024): Promise<BoundedSnapshot> {
     const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
