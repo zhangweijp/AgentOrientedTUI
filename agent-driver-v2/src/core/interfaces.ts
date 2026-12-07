@@ -45,6 +45,15 @@ export type MessageWithTimestamp = ModelMessage & {
  * ToolResult - 工具执行结果
  */
 export type ToolOutcomeStatus = 'succeeded' | 'rejected' | 'failed' | 'accepted' | 'unknown';
+export type ToolConsoleScope = 'retained' | 'reset' | 'lost';
+
+export interface ToolSubcallFact {
+    readonly invocationId: string;
+    readonly toolName: string;
+    readonly status: string;
+    readonly admitted?: boolean;
+    readonly code?: string;
+}
 
 export interface ToolResult {
     /** Tool Call ID，用于匹配 ToolCall */
@@ -60,6 +69,10 @@ export interface ToolResult {
         code: string;
         message: string;
     };
+    /** Trusted Console scope state produced by `run_code` execution; never inferred from business JSON. */
+    scope?: ToolConsoleScope;
+    /** Trusted child call execution facts recorded by `run_code` dispatch; never inferred from business JSON. */
+    subcalls?: readonly ToolSubcallFact[];
 }
 
 export interface ModelInputMeasurement {
@@ -202,6 +215,13 @@ export interface AgentDriverV2Config {
      * 当 AgentDriver 在 run loop 中遇到异常（如 LLM 调用失败、网络异常等）时触发。
      */
     onRunError?: (error: Error) => void;
+
+    /**
+     * Optional Host history compaction hook invoked during pre-send budget convergence
+     * or after a confirmed Provider context-length overflow (max 1 rebuild per run).
+     * Return true when history was compacted and contexts should be re-captured.
+     */
+    onCompactHistory?: (reason: string) => boolean | Promise<boolean>;
 }
 
 

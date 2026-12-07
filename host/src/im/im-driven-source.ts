@@ -1,7 +1,6 @@
 import { EventEmitter } from 'events'
-import type { ContextDrivenSource, DrivenSourceContext, MessageWithTimestamp, ToolResult } from '@aotui/agent-driver-v2'
+import { compactToolResultPartForHistory, jsonSchema, type ContextDrivenSource, type DrivenSourceContext, type MessageWithTimestamp, type ToolResult } from '@aotui/agent-driver-v2'
 import type { ModelMessage } from 'ai'
-import { jsonSchema } from '@aotui/agent-driver-v2'
 import { COMPACTION_TOOL_NAME, isCompactionAnchor } from '../core/compaction-receipt.js'
 type SessionMessageWithTimestamp = MessageWithTimestamp & {
   region?: 'session'
@@ -484,7 +483,7 @@ export class IMDrivenSource implements ContextDrivenSource {
 
   public async runHardFallbackCompaction(
     reason?: string,
-    options?: Pick<CompactionPolicyInput, 'minMessages' | 'keepRecentMessages'>,
+    options?: Pick<CompactionPolicyInput, 'minMessages' | 'keepRecentMessages'> & { notify?: boolean },
   ): Promise<{
     compacted: boolean
     syntheticMessages: MessageWithTimestamp[]
@@ -510,6 +509,45 @@ export class IMDrivenSource implements ContextDrivenSource {
 
     const preservedMessages = expandBoundaryForProtocolContinuity(activeWindow, keepRecentMessages)
     const compactedAwayMessages = activeWindow.slice(0, Math.max(0, activeWindow.length - preservedMessages.length))
+    if (compactedAwayMessages.length === 0) {
+      let cleanedToolResultCount = 0
+      const updated = activeWindow.map((message) => {
+        if (message.role !== 'tool' || !Array.isArray(message.content)) return message
+        let msgChanged = false
+        const nextContent = message.content.map((part: any) => {
+          if (!part || part.type !== 'tool-result' || isCompactionToolPart(part)) return part
+          const compacted = compactToolResultPartForHistory(part)
+          if (!compacted.changed) return part
+          msgChanged = true
+          cleanedToolResultCount += 1
+          return compacted.part
+        })
+        return msgChanged ? ({ ...message, content: nextContent } as MessageWithTimestamp) : message
+      })
+      if (cleanedToolResultCount === 0) {
+        return {
+          compacted: false,
+          syntheticMessages: [],
+          summary: '',
+          compactedMessageCount: 0,
+          cleanedToolResultCount: 0,
+        }
+      }
+      this.messages = updated
+      if (this.replaceHistory) {
+        await Promise.resolve(this.replaceHistory(this.sessionKey, this.messages))
+      }
+      if (options?.notify !== false) {
+        this.notifyUpdate()
+      }
+      return {
+        compacted: true,
+        syntheticMessages: [],
+        summary: toCompactionSummary(activeWindow),
+        compactedMessageCount: 0,
+        cleanedToolResultCount,
+      }
+    }
     const cleanedToolResultCount = countCompactedToolResults(compactedAwayMessages)
     const summary = toCompactionSummary(activeWindow)
     const firstPreservedTimestamp = preservedMessages[0]?.timestamp
@@ -531,7 +569,9 @@ export class IMDrivenSource implements ContextDrivenSource {
       await Promise.resolve(this.replaceHistory(this.sessionKey, this.messages))
     }
 
-    this.notifyUpdate()
+    if (options?.notify !== false) {
+      this.notifyUpdate()
+    }
 
     return {
       compacted: true,

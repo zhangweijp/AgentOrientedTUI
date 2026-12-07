@@ -1,8 +1,60 @@
 import { jsonSchema, type AssistantModelMessage, type LanguageModel, type ModelMessage, type Tool, type ToolResultPart } from 'ai';
+import { ModelInputError } from './model-input-error.js';
 
 type ModelStream = Extract<LanguageModel, { specificationVersion: 'v3' }>['doStream'];
 type RequestTool = NonNullable<Parameters<ModelStream>[0]['tools']>[number];
 export type AnthropicSearchError = { type: 'tool_search_tool_result_error'; error_code: string; error_message?: string };
+const ANTHROPIC_SEARCH_ERROR_OMITTED = '[Provider tool result detail omitted for context budget]';
+
+function measureAnthropicSearchErrorBlockBytes(toolCallId: string, failure: AnthropicSearchError): number {
+    return Buffer.byteLength(JSON.stringify({
+        type: 'tool_search_tool_result',
+        tool_use_id: toolCallId,
+        content: failure,
+    }), 'utf8');
+}
+
+/**
+ * Bounds an Anthropic provider-executed `tool_search_tool_result_error` replay block within `limitBytes`.
+ * Preserves `tool_use_id` and exact verbatim `error_code`; omits oversized `error_message` detail,
+ * or throws `MODEL_INPUT_BUDGET_EXCEEDED` if the minimal legal block cannot fit without truncating `error_code`.
+ */
+export function boundAnthropicSearchError(
+    toolCallId: string,
+    failure: AnthropicSearchError,
+    limitBytes: number,
+    options?: { readonly omitDetails?: boolean },
+): AnthropicSearchError {
+    const forceOmit = options?.omitDetails === true;
+    if (!forceOmit && Number.isFinite(limitBytes) && measureAnthropicSearchErrorBlockBytes(toolCallId, failure) <= limitBytes) {
+        return failure;
+    }
+    const minimal: AnthropicSearchError = {
+        type: 'tool_search_tool_result_error',
+        error_code: failure.error_code,
+    };
+    if (Number.isFinite(limitBytes)) {
+        const minBytes = measureAnthropicSearchErrorBlockBytes(toolCallId, minimal);
+        if (minBytes > limitBytes) {
+            throw new ModelInputError(
+                'MODEL_INPUT_BUDGET_EXCEEDED',
+                `Provider tool_search_tool_result_error for ${toolCallId} cannot fit within the ${limitBytes} B single-result budget without truncating error_code.`,
+                { toolCallId, limitBytes, requiredBytes: minBytes },
+            );
+        }
+    }
+    if (failure.error_message !== undefined) {
+        const withNote: AnthropicSearchError = {
+            type: 'tool_search_tool_result_error',
+            error_code: failure.error_code,
+            error_message: ANTHROPIC_SEARCH_ERROR_OMITTED,
+        };
+        if (!Number.isFinite(limitBytes) || measureAnthropicSearchErrorBlockBytes(toolCallId, withNote) <= limitBytes) {
+            return withNote;
+        }
+    }
+    return minimal;
+}
 
 export function isAnthropicSearchTool(tool: RequestTool | Tool): boolean {
     return tool.type === 'provider' && (tool.id === 'anthropic.tool_search_regex_20251119' ||
@@ -98,8 +150,9 @@ function replayError(id: string, failure: AnthropicSearchError): Error {
     return new Error(`Claude Messages could not encode the saved search result ${id} (${failure.error_code}).`);
 }
 
-export function prepareAnthropicSearchErrorReplay(messages: ModelMessage[]):
-    { messages: ModelMessage[]; rewriteRequestBody: (body: string) => string } | undefined {
+export function prepareAnthropicSearchErrorReplay(
+    messages: ModelMessage[],
+): { messages: ModelMessage[]; rewriteRequestBody: (body: string) => string } | undefined {
     const errors = new Map<string, AnthropicSearchError>();
     const prepared = messages.map((message): ModelMessage => {
         if (message.role !== 'assistant' || !Array.isArray(message.content)) return message;

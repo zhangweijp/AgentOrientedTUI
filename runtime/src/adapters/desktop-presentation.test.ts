@@ -4,7 +4,8 @@ import { createAppInteraction, createSnapshotCore, createTurnCoordinator } from 
 import type { MinimalViewType, PreparedAppSnapshotDraft } from '@aotui/core';
 import { createAppId } from '../spi/core/id-factory.js';
 import type { AppDiscoveryInfo } from '../spi/runtime/kernel.interface.js';
-import { DESKTOP_TOOL_NAMES, projectDesktop, type ViewPresentation } from './index.js';
+import { DEFAULT_AOTUI_SYSTEM_INSTRUCTION, DESKTOP_TOOL_NAMES, projectDesktop, type ViewPresentation } from './index.js';
+import { SYSTEM_TOOLS } from './desktop-presentation.js';
 import { routeBusinessInvocation } from './native-invocation.js';
 import { projectToolNames } from './public-tool-name.js';
 
@@ -725,5 +726,33 @@ describe('LT-10 stable ViewType Tool definitions and shared per-page permissions
             expect(ptc.ptcTools).toHaveLength(1);
             expect(ptc.ptcTools[0]?.name).toBe('notes-File-' + longName);
         });
+    });
+
+    it('keeps default instruction generic without run_code or undelivered tool references while tool definitions own tool specifics', async () => {
+        expect(DEFAULT_AOTUI_SYSTEM_INSTRUCTION).not.toMatch(/run_code|\bimports\b|refs\.|system-inspect_ref|system-collapse_|system-expand_|system-close_view|system-open_app|system-close_app|mode:\s*"schema"|mode:\s*"value"/);
+        expect(DEFAULT_AOTUI_SYSTEM_INSTRUCTION).toContain('installation_id');
+        expect(DEFAULT_AOTUI_SYSTEM_INSTRUCTION).toContain('refSlots');
+        expect(SYSTEM_TOOLS['system-inspect_ref'].description).toContain('schema');
+        expect(SYSTEM_TOOLS['system-inspect_ref'].description).toContain('value');
+        expect(SYSTEM_TOOLS['system-inspect_ref'].description).toContain('32 KiB');
+        expect(SYSTEM_TOOLS['system-collapse_view'].inputSchema.properties).toHaveProperty('note');
+        expect(SYSTEM_TOOLS['system-collapse_app'].inputSchema.properties).toHaveProperty('note');
+
+        const coordinator = createTurnCoordinator();
+        try {
+            const turn = coordinator.beginTurn();
+            await turn.observe([]);
+            const nativeOnly = projectDesktop({ turn, apps: [], catalog: [], capabilities: [], entrances: ['native'] });
+            const dual = projectDesktop({ turn, apps: [], catalog: [], capabilities: [], entrances: ['native', 'ptc'] });
+            const disabled = projectDesktop({ turn, apps: [], catalog: [], capabilities: [], entrances: ['native', 'ptc'], includeInstruction: false });
+            expect(nativeOnly.instruction).toBe(DEFAULT_AOTUI_SYSTEM_INSTRUCTION);
+            expect(dual.instruction).toBe(DEFAULT_AOTUI_SYSTEM_INSTRUCTION);
+            expect(disabled.instruction).toBeUndefined();
+            expect(nativeOnly.tools).toEqual([]);
+            expect(dual.tools).toEqual([]);
+            turn.release();
+        } finally {
+            coordinator.close();
+        }
     });
 });

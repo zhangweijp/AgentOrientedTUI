@@ -1,4 +1,4 @@
-import { jsonSchema, type Tool, type ToolResult } from '@aotui/agent-driver-v2';
+import { jsonSchema, type Tool, type ToolResult, type ToolSubcallFact } from '@aotui/agent-driver-v2';
 import type { Receipt, Turn } from '@aotui/runtime';
 import type { PresentedRef } from '@aotui/runtime/adapters';
 import { consoleDeclarations, RUN_CODE, type ConsoleToolDeclaration } from './declarations.js';
@@ -81,9 +81,12 @@ export function createConsoleTool(tools: readonly ConsoleToolDeclaration[], refs
         });
         const recovery = result.scope === 'lost'
             ? ' All Console local variables and closures were lost. Recreate them in a fresh run and inspect current App state or business records; if you cannot confirm whether prior writes took effect, do not repeat them blindly and ask the user if needed.' : '';
+        const trustedSubcalls: readonly ToolSubcallFact[] = Object.freeze(subcalls.map(call => Object.freeze({ ...call })));
         const output: ToolResult = { toolName: RUN_CODE, toolCallId: callId, outcomeStatus: result.error ? 'failed' : 'succeeded',
             result: { output: result.output, ...(result.truncated ? { truncated: true } : {}),
                 ...(result.scope ? { scope: result.scope } : {}), subcalls },
+            ...(result.scope ? { scope: result.scope } : {}),
+            subcalls: trustedSubcalls,
             ...(result.error ? { error: { code: result.error.code, message: result.error.message + recovery } } : {}) };
         return output;
     }

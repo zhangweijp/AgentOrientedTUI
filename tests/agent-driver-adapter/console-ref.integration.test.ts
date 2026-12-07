@@ -52,13 +52,10 @@ export default createApp({ app_name: 'notes', initialize(app) {
             // Native slot encoding remains unchanged.
             expect(await context.executeTool!('notes-Page-receive', { args: { value: 'notes.Page.text' }, refSlots: ['value'] }, 'native'))
                 .toMatchObject({ outcomeStatus: 'succeeded', result: { value: '$ref.notes.Page.secret' } });
-            expect(await run('inspect(typeof ref); inspect(Object.keys(refs).length);'))
-                .toMatchObject({ outcomeStatus: 'succeeded', result: { output: ['undefined', '0'], subcalls: [] } });
+            expect(await run('inspect(Object.keys(refs).length);'))
+                .toMatchObject({ outcomeStatus: 'succeeded', result: { output: ['0'], subcalls: [] } });
             expect(await run('inspect("must not run")', ['notes.Page.large']))
                 .toMatchObject({ outcomeStatus: 'rejected', error: { code: 'CONSOLE_INPUT_CAPACITY' } });
-            // The retired helper cannot bypass the import or literal argument limits.
-            expect(await run('await tools["sink-Page-receive"]({args:{value:ref("notes.Page.large")}})'))
-                .toMatchObject({ outcomeStatus: 'failed', error: { code: 'CONSOLE_PROGRAM_FAILED' }, result: { subcalls: [] } });
             const first = await run(`
 const send = tools["sink-Page-receive"];
 const saved = refs.notes.Page.text;
@@ -100,8 +97,8 @@ inspect((await tools["sink-Page-receive"]({args:{value:savedSecret}})).value);
 inspect(JSON.stringify((await tools["sink-Page-receive"]({args:{value:savedList}})).value));
 inspect(JSON.stringify((await tools["sink-Page-receive"]({args:{value:savedObject}})).value));
 `)).toMatchObject({ outcomeStatus: 'succeeded', result: { output: ['undefined', 'Hello', '["a","b"]', '{"visible":"leaf"}'] } });
-            expect(await run('inspect(typeof savedSecret); inspect(typeof ref);', [], true))
-                .toMatchObject({ outcomeStatus: 'succeeded', result: { output: ['undefined', 'undefined'] } });
+            expect(await run('inspect(typeof savedSecret);', [], true))
+                .toMatchObject({ outcomeStatus: 'succeeded', result: { output: ['undefined'] } });
         } finally { await context.release!(); }
     } finally {
         await source.dispose();

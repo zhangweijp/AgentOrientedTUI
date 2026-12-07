@@ -65,6 +65,23 @@ export function getMessages(db: Database, topicId: string): Message[] {
 }
 
 /**
+ * 按 SQLite 实际写入顺序（rowid）获取话题消息，不受系统时钟回拨或同毫秒影响
+ */
+export function getMessagesInInsertionOrder(db: Database, topicId: string): Message[] {
+    const stmt = db.prepare('SELECT * FROM messages_v2 WHERE topic_id = ? ORDER BY rowid ASC');
+    try {
+        stmt.bind([topicId]);
+        const messages: Message[] = [];
+        while (stmt.step()) {
+            messages.push(readStoredMessage(stmt.getAsObject() as unknown as StoredMessageRow));
+        }
+        return messages;
+    } finally {
+        stmt.free();
+    }
+}
+
+/**
  * 更新消息
  */
 export function updateMessage(db: Database, topicId: string, message: Message): void {

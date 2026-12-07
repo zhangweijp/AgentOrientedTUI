@@ -16,7 +16,7 @@
 
 import { AOTUIError, createDesktopId, type CloseHandle } from '@aotui/runtime';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
-import { AgentDriverV2, ModelInputError, ProviderToolSchemaError, type LLMConfig } from '@aotui/agent-driver-v2';
+import { AgentDriverV2, attachTrustedToolOutcomes, ModelInputError, ProviderToolSchemaError, type LLMConfig } from '@aotui/agent-driver-v2';
 import { classifyAgentRunError } from './agent-run-error.js';
 import type { ModelMessage } from 'ai';
 import { EventEmitter } from 'events';
@@ -234,10 +234,30 @@ export class SessionManagerV3 extends EventEmitter {
             onAssistantMessage: (message) => {
                 if (isCurrent()) this.handleMessage(topicId, 'assistant', message);
             },
-            onToolResult: (message) => {
+            onToolResult: (message, results) => {
                 const session = this.sessions.get(topicId);
                 if (session?.sources === sources)
-                    this.handleMessage(topicId, 'tool', message, !session.closing);
+                    this.handleMessage(topicId, 'tool', attachTrustedToolOutcomes(message, results), !session.closing);
+            },
+            onCompactHistory: (reason) => {
+                if (!isCurrent()) return false;
+                const result = sources.host.runHardFallbackCompaction(reason, {
+                    minMessages: 2,
+                    keepRecentMessages: 2,
+                    preserveRecentPair: true,
+                    notify: false,
+                });
+                if (!result.compacted) return false;
+                sources.aotui.resetStaticPresentation();
+                for (const syntheticMessage of result.syntheticMessages) {
+                    const eventType = syntheticMessage.role === 'tool' ? 'tool' : 'assistant';
+                    this.emit('message', {
+                        topicId,
+                        type: eventType,
+                        message: syntheticMessage as ModelMessage,
+                    } satisfies GuiUpdateEvent);
+                }
+                return true;
             },
             onTextDelta: (delta) => {
                 if (!isCurrent()) return;

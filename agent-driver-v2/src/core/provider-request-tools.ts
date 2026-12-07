@@ -70,13 +70,8 @@ function nativeForm(format: Format, model: string, tool: Extract<Tool,{type:'pro
     const only = (...keys: string[]) => Object.keys(args).every(key => keys.includes(key));
     if (format === 'google') {
         const newer = /gemini-[23]/.test(model) || ['gemini-flash-latest','gemini-flash-lite-latest','gemini-pro-latest'].includes(model);
-        if (tool.id === 'google.google_search' && only('mode', 'dynamicThreshold')) {
-            if (!newer && model.includes('gemini-1.5-flash') && !model.includes('-8b'))
-                return json({googleSearchRetrieval:{dynamicRetrievalConfig:{mode:args.mode,dynamicThreshold:args.dynamicThreshold}}});
-            // Only the legacy dynamic-retrieval encoder preserves these options.
-            if (args.mode !== undefined || args.dynamicThreshold !== undefined) return;
-            return newer ? {googleSearch:{}} : {googleSearchRetrieval:{}};
-        }
+        if (newer && tool.id === 'google.google_search' && only('mode', 'dynamicThreshold') &&
+            args.mode === undefined && args.dynamicThreshold === undefined) return {googleSearch:{}};
         const simple: Record<string,string> = {'google.url_context':'urlContext','google.code_execution':'codeExecution',
             'google.enterprise_web_search':'enterpriseWebSearch','google.google_maps':'googleMaps'};
         if (newer && Object.hasOwn(simple,tool.id) && !Object.keys(args).length) return {[simple[tool.id]!]:{}};
