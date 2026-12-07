@@ -3,7 +3,7 @@ import { EXECUTION_ALLOCATION_LIMITS } from '../snapshot/snapshot-support.js';
 import { compileToolParameters } from './tool-parameters.js';
 
 const field = (description = 'File') => ({ type: 'object', description });
-const retired = { 'x-aotui-ref-kind': 'File', 'x-aotui-ref-value': { type: 'object' } };
+const unsupportedSchema = { type: 'object', unexpected: true };
 const schema = (properties: Record<string, any> = { file: field() }, required = ['file'], additionalProperties = false) =>
     ({ type: 'object', properties, required, additionalProperties });
 function compile(value = schema()) {
@@ -34,11 +34,11 @@ describe('Business parameters in the shared compiler', () => {
         expect(c.validateResolvedInput({ file: ['$ref.app.file.a'] }).ok).toBe(false);
         expect(compileToolParameters(c.schema)).toMatchObject({ ok: true, contract: { schema: c.schema } });
     });
-    it.each(['nested', 'nested-names-array', 'union'])('rejects unsupported Ref shape %s', kind => {
+    it.each(['nested', 'nested-items', 'union'])('rejects an unknown schema keyword inside %s', kind => {
         const s = schema();
-        if (kind === 'nested') s.properties.file = { type: 'object', properties: { nested: retired } };
-        if (kind === 'nested-names-array') s.properties.file = { type: 'array', items: { type: 'array', items: retired } };
-        if (kind === 'union') s.properties.file = { anyOf: [retired, { type: 'null' }] };
+        if (kind === 'nested') s.properties.file = { type: 'object', properties: { nested: unsupportedSchema } };
+        if (kind === 'nested-items') s.properties.file = { type: 'array', items: { type: 'array', items: unsupportedSchema } };
+        if (kind === 'union') s.properties.file = { anyOf: [unsupportedSchema, { type: 'null' }] };
         expect(compileToolParameters(s).ok).toBe(false);
     });
     it('keeps an object-list payload as one Ref and validates every business item', () => {
@@ -69,7 +69,7 @@ describe('Business parameters in the shared compiler', () => {
         const a = compile(schema({ file: field(), z: { type: 'string' } }));
         const b = compile(schema({ z: { type: 'string' }, file: field() })); expect(a.schema).toEqual(b.schema);
     });
-    it('accepts values above the retired resolved quotas and protects actual allocations', () => {
+    it('validates large resolved inputs within the execution allocation budget', () => {
         const contract = compile({ type: 'object', properties: { file: {} } });
         expect(contract.validateResolvedInput({ file: Array(105_000).fill(null) })).toMatchObject({ ok: true });
         expect(contract.validateResolvedInput({ file: 'x'.repeat(5 * 1024 * 1024) })).toMatchObject({ ok: true });

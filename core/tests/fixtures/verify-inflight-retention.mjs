@@ -1,7 +1,5 @@
-// Wave 2 / B8: independent installed-package probes. Run each case in a fresh
-// Node v24.15.0 --expose-gc process; use the original Wave 1 five-case probe too.
-// Usage: node --expose-gc verify-inflight-retention.mjs <baseline|fixed|hold-only> <case> [heap-directory]
-// hold-only is a deliberately incomplete test artifact (not a released candidate).
+// Installed-package retention probes. Run each case in a fresh Node process.
+// Usage: node --expose-gc verify-inflight-retention.mjs <case> [heap-directory]
 import assert from 'node:assert/strict';
 import { setImmediate as next, setTimeout as delay } from 'node:timers/promises';
 import { writeHeapSnapshot } from 'node:v8';
@@ -9,13 +7,10 @@ import { join } from 'node:path';
 import { createHostedAppInteraction, createSnapshotCore, createTurnCoordinator } from '@aotui/core/host';
 import { AppProducer } from '@aotui/core/producer';
 
-const [mode, name, heapDir] = process.argv.slice(2);
-assert.equal(process.version, 'v24.15.0');
-assert.equal(typeof global.gc, 'function');
-assert.ok(['baseline', 'fixed', 'hold-only'].includes(mode));
-const noHostedHold = mode !== 'baseline', noHostedRetention = mode === 'fixed';
+const [name, heapDir] = process.argv.slice(2);
+assert.equal(typeof global.gc, 'function', 'Run with --expose-gc');
 const mib = 1024 * 1024;
-const report = (event, values) => console.log(JSON.stringify({ mode, case: name, event, ...values }));
+const report = (event, values) => console.log(JSON.stringify({ case: name, event, ...values }));
 const address = 'probe.Archive.selected.part';
 const required = { status: 'completed', admitted: true };
 const valueSchema = { type: 'object', properties: { part: { type: 'object', properties: { label: { type: 'string' } }, required: ['label'] } }, required: ['part'] };
@@ -140,7 +135,7 @@ function fixture({ local = false, archiveBytes = 256, budget = false } = {}) {
         const first = observed.apps[0]; assert.equal(first.status, 'observed', JSON.stringify(first.issue));
         const o = first.observation;
         const v = o.views.find(view => view.id === 'Edit');
-        const adopted = turn.adopt({ apps: [{ appId: o.appId, instanceId: o.instanceId,
+        const adopted = turn.adopt({ turn, apps: [{ appId: o.appId, instanceId: o.instanceId,
             views: [{ viewId: v.id, toolIds: v.toolIds }, { viewId: 'Archive', toolIds: [] }],
             refs: [{ viewId: 'Archive', refId: 'selected' }], closeViewIds: [] }] });
         assert.equal(adopted.status, 'adopted', JSON.stringify(adopted.issue));
@@ -164,15 +159,15 @@ async function inFlight(waitKind) {
         const waiting = a.turn.invoke(a.request('slow'), waitKind === 'aborted' ? { signal: abort.signal } : undefined);
         await f.entered.promise;
         assert.equal(f.stats().writes, 1);
-        assert.equal(f.stats().activeHolds, noHostedHold ? 1 : 2);
+        assert.equal(f.stats().activeHolds, 1);
         if (waitKind === 'aborted') { abort.abort(); assert.equal((await waiting).status, 'pending'); }
         if (waitKind === 'unknown') { f.control.reportUnknown(); assert.equal((await waiting).status, 'unknown'); }
         f.release(a.turn);
-        assert.equal(f.stats().activeHolds, noHostedHold ? 0 : 1);
+        assert.equal(f.stats().activeHolds, 0);
         assert.equal(f.publish(2).status, 'published');
         const b = waitKind === 'close' ? undefined : await f.adopt();
         if (b) { expectRejected(await b.turn.invoke(b.request('busy')), 'INVOCATION_BUSY'); f.release(b.turn); }
-        const live = await weakState(f.weak, { archive: !noHostedRetention, selectedRoot: !noHostedRetention, selectedPart: true });
+        const live = await weakState(f.weak, { archive: false, selectedRoot: false, selectedPart: true });
         report('during', { ...f.stats(), ...live });
         await saveHeap('during');
         let closed = false;
@@ -220,11 +215,11 @@ async function peerTurn() {
         await f.entered.promise; abort.abort(); assert.equal((await waiting).status, 'pending');
         f.release(a.turn); assert.equal(f.publish(2).status, 'published');
         expectRejected(await b.turn.invoke(b.request('blocked')), 'INVOCATION_BUSY');
-        assert.equal(f.stats().activeHolds, noHostedHold ? 1 : 2);
+        assert.equal(f.stats().activeHolds, 1);
         report('peer-owned', { ...f.stats(), ...await weakState(f.weak, { archive: true, selectedRoot: true, selectedPart: true }) });
         f.release(b.turn);
-        report('only-execution', { ...f.stats(), ...await weakState(f.weak, { archive: !noHostedRetention, selectedRoot: !noHostedRetention, selectedPart: true }) });
-        assert.equal(f.stats().activeHolds, noHostedHold ? 0 : 1);
+        report('only-execution', { ...f.stats(), ...await weakState(f.weak, { archive: false, selectedRoot: false, selectedPart: true }) });
+        assert.equal(f.stats().activeHolds, 0);
         await f.settle();
         const next = await f.adopt();
         f.controls.block = false; expectCompleted(await next.turn.invoke(next.request('blocked')), 2, 'selected-B'); f.release(next.turn);

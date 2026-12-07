@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { createSnapshotCore } from '../snapshot/store.js';
-import { SNAPSHOT_SCHEMA_VERSION } from '../snapshot/types.js';
 import { refKey } from '../snapshot/snapshot-support.js';
 import { compileToolParameters } from './tool-parameters.js';
 import { prepareViewTypeParameters, refSelectionKey } from './snapshot-value-arguments.js';
@@ -12,7 +11,7 @@ function fixture() {
     if (!compiled.ok) throw Error('fixture');
     const { contract } = compiled;
     const core = createSnapshotCore({ appId: 'app', instanceId: 'run' });const id = JSON.stringify(['app', 'File', 'read']);let seq = 0;
-    const publish = (label: string) => core.committer.accept({ schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId: 'app', instanceId: 'run', sourceEpoch: ++seq,
+    const publish = (label: string) => core.committer.accept({ appId: 'app', instanceId: 'run', sourceEpoch: ++seq,
         views: [{ toolIds: [id], canClose: false, id: 'aa', viewInstanceId: 'm:1', type: 'File', name: 'File', body: 'File' }],
         refs: { [refKey('aa', 'm:1', 'id')]: { valueSchema: { type: 'object' }, id: 'id', ownerViewId: 'aa', ownerViewInstanceId: 'm:1',
             value: { label } } },

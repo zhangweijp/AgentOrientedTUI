@@ -117,7 +117,7 @@ async function adopt(...hosts: Awaited<ReturnType<typeof start>>[]) {
             if (result.status !== 'observed') throw new Error(JSON.stringify(result));
             return result.observation;
         });
-        const result = turn.adopt({ apps: snapshots.map(snapshot => ({
+        const result = turn.adopt({ turn, apps: snapshots.map(snapshot => ({
             appId: snapshot.appId, instanceId: snapshot.instanceId,
             views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
             refs: snapshot.refs.filter(ref => ref.refId !== 'unselected' && ref.refId !== 'excluded').map(({ viewId, refId }) => ({

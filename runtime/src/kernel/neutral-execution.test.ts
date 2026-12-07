@@ -102,6 +102,7 @@ it('samples an empty projection explicitly and recovers from a failed observatio
         expect(await app.preview()).toMatchObject({ status: 'previewed', views: [] });
         expect(f.peer.sent.at(-1)).toEqual({ kind: 'observe', id: expect.any(String) });
         mode = 'fault';
+        epoch++;
         expect(await inspectObservation(desktop, app)).toEqual({ status: 'rejected', appId: app.appId, instanceId: app.instanceId, issue: fault });
         expect(desktop.listApps()[0]).toMatchObject({ status: 'running', issue: fault });
         mode = 'undeclared';
@@ -135,13 +136,13 @@ it.each(['done', 'projection_failed'] as const)('preserves the latest projection
         f.peer.reply(newRequest, { status: 'done', frame: empty(3) });
         const latest = await newer;
         if (latest.status !== 'observed') throw Error(latest.issue.message);
-        expect(candidate.adopt({ apps: [selection(latest.observation)] })).toMatchObject({ status: 'adopted' });
+        expect(candidate.adopt({ turn: candidate, apps: [selection(latest.observation)] })).toMatchObject({ status: 'adopted' });
         try {
             const oldFault = { code: 'SNAPSHOT_INVALID', message: 'A prior publication failed.' };
             f.peer.reply(oldRequest, status === 'done' ? { status, frame: empty(2) } :
                 { status, sourceEpoch: 2, issue: oldFault });
             expect(await older).toMatchObject({ status: 'rejected',
-                issue: status === 'done' ? { code: 'SNAPSHOT_SEQUENCE_STALE' } : oldFault });
+                issue: { code: 'SNAPSHOT_SEQUENCE_STALE' } });
             expect(f.peer.sent.filter(request => request.kind === 'observe').map(request => request.id))
                 .toEqual([oldRequest.id, newRequest.id]);
             expect(desktop.listApps()[0]).not.toHaveProperty('issue');
@@ -200,7 +201,7 @@ it('rejects a late invalid frame without replacing the newer healthy projection 
         f.peer.reply(newRequest, { status: 'done', frame: healthy });
         const latest = await newer;
         if (latest.status !== 'observed') throw Error(latest.issue.message);
-        expect(candidate.adopt({ apps: [selection(latest.observation)] })).toMatchObject({ status: 'adopted' });
+        expect(candidate.adopt({ turn: candidate, apps: [selection(latest.observation)] })).toMatchObject({ status: 'adopted' });
         try {
             f.peer.reply(oldRequest, { status: 'done', frame: invalid });
             expect({
@@ -236,7 +237,7 @@ it('rejects a late invalid frame without replacing the newer healthy projection 
 
 it.each([false, true])('requires a newer accepted epoch after a projection failure (also observed: %s)', async sampled => {
     const issue = { code: 'SNAPSHOT_INVALID', message: 'The local projection failed.' };
-    let failed = true, epoch = 1;
+    let failed = true, epoch = 2;
     const f = controlled((peer, request) => {
         if (request.kind !== 'observe') return;
         peer.reply(request, failed ? { status: 'projection_failed', sourceEpoch: epoch, issue } :
@@ -258,11 +259,11 @@ it.each([false, true])('requires a newer accepted epoch after a projection failu
         f.peer.emit({ kind: 'update', appId, instanceId, reason: 'projection_recovered' });
         expect(diagnostics).toMatchObject([issue, issue]);
         failed = false;
-        expect(await app.preview()).toMatchObject({ status: 'rejected', issue });
-        expect(desktop.listApps()[0]).toMatchObject({ status: 'running', issue });
+        expect(await app.preview()).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' } });
+        expect(desktop.listApps()[0]).toMatchObject({ status: 'running', issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' } });
         epoch++;
         expect(await app.preview()).toMatchObject({ status: 'previewed' });
-        expect(diagnostics).toMatchObject([issue, issue, undefined]);
+        expect(diagnostics).toMatchObject([issue, issue, { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' }, undefined]);
         expect(desktop.listApps()[0]).not.toHaveProperty('issue');
     } finally { await f.runtime.beginClose().completion; }
 });
@@ -337,3 +338,64 @@ it.each([[false, 'FIXTURE_TRANSPORT_FAILURE'], [true, 'FIXTURE_TRANSPORT_FAILURE
             }
         } finally { await f.runtime.beginClose().completion; }
     });
+
+it('forwards Store SNAPSHOT_SOURCE_EPOCH_CONFLICT and SNAPSHOT_SEQUENCE_STALE for both observe and async update projection_failed (G4.1)', async () => {
+    const f = controlled((_peer, request) => request.kind === 'observe');
+    try {
+        const desktop = await f.register(), app = await desktop.openApp('neutral');
+        const listener = vi.fn();
+        desktop.output.subscribe(listener);
+
+        // open installed Healthy(1). Same-epoch observe projection_failed(1) => SNAPSHOT_SOURCE_EPOCH_CONFLICT.
+        const conflictPreview = app.preview();
+        const conflictReq = f.peer.sent.at(-1)!;
+        const innerFault = { code: 'SNAPSHOT_INVALID', message: 'Same-epoch fault' };
+        f.peer.reply(conflictReq, { status: 'projection_failed', sourceEpoch: 1, issue: innerFault });
+        expect(await conflictPreview).toMatchObject({
+            status: 'rejected',
+            issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' },
+        });
+        expect(desktop.listApps()[0]?.issue).toMatchObject({ code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' });
+        expect(listener).toHaveBeenCalledTimes(1);
+
+        // Recover to Healthy(3).
+        const recoverPreview = app.preview();
+        const recoverReq = f.peer.sent.at(-1)!;
+        f.peer.reply(recoverReq, { status: 'done', frame: empty(3) });
+        expect(await recoverPreview).toMatchObject({ status: 'previewed' });
+        expect(desktop.listApps()[0]).not.toHaveProperty('issue');
+        const notificationsAfterRecover = listener.mock.calls.length;
+
+        // Async update(projection_failed) at stale epoch 2 => preserves Healthy(3) and does not notify.
+        f.peer.emit({
+            kind: 'update', appId: app.appId, instanceId: app.instanceId,
+            reason: 'projection_failed', sourceEpoch: 2, issue: innerFault,
+        });
+        expect(desktop.listApps()[0]).not.toHaveProperty('issue');
+        expect(listener.mock.calls.length).toBe(notificationsAfterRecover);
+
+        // Async update(projection_failed) at same epoch 3 => degrades to SNAPSHOT_SOURCE_EPOCH_CONFLICT and notifies.
+        f.peer.emit({
+            kind: 'update', appId: app.appId, instanceId: app.instanceId,
+            reason: 'projection_failed', sourceEpoch: 3, issue: innerFault,
+        });
+        expect(desktop.listApps()[0]?.issue).toMatchObject({ code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' });
+        expect(listener.mock.calls.length).toBe(notificationsAfterRecover + 1);
+
+        // Confirm observe projection_failed(4) installs real fault, and duplicate(4) preserves it.
+        const fault4 = { code: 'SNAPSHOT_CAPACITY', message: 'Fault at epoch 4' };
+        const obs4 = inspectObservation(desktop, app);
+        f.peer.reply(f.peer.sent.at(-1)!, { status: 'projection_failed', sourceEpoch: 4, issue: fault4 });
+        expect(await obs4).toMatchObject({ status: 'rejected', issue: fault4 });
+        expect(desktop.listApps()[0]?.issue).toMatchObject(fault4);
+
+        // Conflicting fault diagnostic at epoch 4 => SNAPSHOT_SOURCE_EPOCH_CONFLICT forwarded to waiter.
+        const obs4Conflict = inspectObservation(desktop, app);
+        f.peer.reply(f.peer.sent.at(-1)!, {
+            status: 'projection_failed', sourceEpoch: 4,
+            issue: { code: 'SNAPSHOT_INVALID', message: 'Different fault at 4' },
+        });
+        expect(await obs4Conflict).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' } });
+        expect(desktop.listApps()[0]?.issue).toMatchObject({ code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' });
+    } finally { await f.runtime.beginClose().completion; }
+});

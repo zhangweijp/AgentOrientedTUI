@@ -32,13 +32,13 @@ function measure(label, pages, bodySize, refSize, contextSize, iterations = 20) 
             const start = performance.now(), cpu = process.cpuUsage();
             const result = projection.commit(() => ({
                 views: keys.map((key, index) => ({key, type:index === 0 ? 'View' : 'Plain', body:index === 0 ? body + i : '',
-                    refs:index === 0 ? [{id:'value',scope:'public',value:payload,valueSchema:{type:'string'}}] : [],
+                    refs:index === 0 ? [{id:'value',value:payload,valueSchema:{type:'string'}}] : [],
                     ...(index === 0 ? {context} : {})}))
             }));
             assert.equal(result.ok, true, JSON.stringify(result));
             const publication = projection.nextPublication({ includeViewTypes: i === 0 });
             assert.ok('draft' in publication);
-            const sampled = receiver.committer.accept(publication.draft, i === { includeViewTypes: 0 });
+            const sampled = receiver.committer.accept(publication.draft, publication.viewTypes);
             assert.equal(sampled.status, 'published', JSON.stringify(sampled.issue));
             const elapsed = performance.now() - start, used = process.cpuUsage(cpu);
             if (i >= 3) {
@@ -88,7 +88,7 @@ function sampledInteraction(identity, projection, receiver) {
             } catch (error) { turn.release(); throw error; }
         },
         adopt({ turn, snapshot }) {
-            const result = turn.adopt({ apps: [{
+            const result = turn.adopt({ turn, apps: [{
                 appId: snapshot.appId, instanceId: snapshot.instanceId,
                 views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
                 refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [],
@@ -127,7 +127,7 @@ async function measureRetention(label, bodyBytes, refBytes, contextBytes, expect
     const commit = i => projection.commit(() => ({views:[{
         type:'View',body:(String(i)+'b').repeat(Math.ceil(bodyBytes/(String(i).length+1))).slice(0,bodyBytes),
         context:{ generation:i, data:(String(i)+'c').repeat(Math.ceil(contextBytes/(String(i).length+1))).slice(0,contextBytes) },
-        refs:[{id:'value',scope:'public',value:(String(i)+'r').repeat(Math.ceil(refBytes/(String(i).length+1))).slice(0,refBytes),valueSchema:{type:'string'}}],
+        refs:[{id:'value',value:(String(i)+'r').repeat(Math.ceil(refBytes/(String(i).length+1))).slice(0,refBytes),valueSchema:{type:'string'}}],
     }]}));
     global.gc?.(); const before=memory(), start=performance.now(), cpu=process.cpuUsage();
     try {
@@ -225,7 +225,7 @@ async function measureExpansion(){
         const { snapshot } = sample;
         const turn = interaction.adopt(sample);
         const run = (n, i) => turn.invoke(toolRequest(snapshot, n + '-' + i, { values: Array(n).fill('measure.view.value') },
-            Array.from({ length: n }, (_, index) => ({ param: 'values', index }))));
+            Array.from({ length: n }, (_, index) => `values[${index}]`)));
         global.gc?.();const before=memory(),durations=[],start=performance.now(),cpu=process.cpuUsage();
         for(let i=0;i<50;i++){
             const t=performance.now(),r=await run(3, i);

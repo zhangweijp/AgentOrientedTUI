@@ -34,7 +34,8 @@ type InvokeOperation =
     | Readonly<{ operation: 'closeView' }>;
 
 export type AppExecutionRequest = Readonly<{ id: string }> & (
-    | Readonly<{ kind: 'initialize' | 'open' | 'observe' | 'stop' | 'close' }>
+    | Readonly<{ kind: 'initialize' | 'open' | 'stop' | 'close' }>
+    | Readonly<{ kind: 'observe'; knownSourceEpoch?: number }>
     | (Readonly<{ kind: 'invoke'; viewId: string; viewInstanceId: string; viewType: string; context?: JsonObject }> & InvokeOperation)
 );
 
@@ -46,6 +47,7 @@ export type AppExecutionCleanup =
 export type ExecutionReply = Readonly<{ kind: 'reply'; id: string; appId: AppID; instanceId: string }> & (
     | Readonly<{ status: 'ready' }>
     | Readonly<{ status: 'done'; frame?: AppExecutionProjection; viewTypes?: readonly ExecutionViewType[]; cleanup?: AppExecutionCleanup }>
+    | Readonly<{ status: 'unchanged'; sourceEpoch: number }>
     | Readonly<{ status: 'failed'; issue: AppExecutionIssue; cleanup?: AppExecutionCleanup }>
     | Readonly<{ status: 'projection_failed'; sourceEpoch: number; issue: AppExecutionIssue }>
     | Readonly<{ status: 'tool'; terminal: ViewToolInvocationTerminal }>

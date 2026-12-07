@@ -78,7 +78,7 @@ async function setValue(desktop: IDesktop, app: RunningApp, value: string): Prom
         const observed = await observeOne(turn, app);
         if (observed.status !== 'observed') throw new Error(JSON.stringify(observed));
         const snapshot = observed.observation;
-        const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, views: [{ viewId: 'root', toolIds: snapshot.views[0]!.toolIds }], refs: [], closeViewIds: [] }] });
+        const adopted = turn.adopt({ turn, apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, views: [{ viewId: 'root', toolIds: snapshot.views[0]!.toolIds }], refs: [], closeViewIds: [] }] });
         if (adopted.status !== 'adopted') throw new Error(JSON.stringify(adopted));
         const result = await turn.invoke({ kind: 'tool', appId: app.appId, invocationId: 'set-' + value,
             toolId: snapshot.tools[0]!.id, viewId: 'root', args: { value } });

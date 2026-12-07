@@ -153,7 +153,7 @@ async function openFixture(initialEmpty = false, contextPressure = false, toolPr
             return { turn, snapshot: observed.observation };
         },
         adopt(candidate: { turn: Turn; snapshot: AppObservation }) {
-            const result = candidate.turn.adopt({ apps: [selection(candidate.snapshot)] });
+            const result = candidate.turn.adopt({ turn: candidate.turn, apps: [selection(candidate.snapshot)] });
             if (result.status === 'rejected') throw Error(result.issue.message);
             expect(result.cleanupIssues).toEqual([]);
             return candidate.turn;

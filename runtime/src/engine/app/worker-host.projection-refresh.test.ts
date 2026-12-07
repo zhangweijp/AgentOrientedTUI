@@ -145,7 +145,7 @@ it('releases each Preparing slot synchronously without hiding four outstanding b
             const turn = turns.beginTurn();
             const observation = observeOne(turn, host.interaction);
             const request = requests.at(-1)!;
-            expect(turn.adopt({ apps: [] })).toMatchObject({ status: 'rejected', issue: { code: 'TURN_OBSERVE_INCOMPLETE' } });
+            expect(turn.adopt({ turn, apps: [] })).toMatchObject({ status: 'rejected', issue: { code: 'TURN_OBSERVE_INCOMPLETE' } });
             expect(turn.release()).toEqual([]);
             return { turn, observation, request };
         });
@@ -163,7 +163,7 @@ it('releases each Preparing slot synchronously without hiding four outstanding b
         for (const original of abandoned) expect(original.turn.release()).toEqual([]);
         done(requests.at(-1)!.id, 6, 'fresh');
         expect(await observed).toMatchObject({ status: 'observed', observation: { views: [{ body: 'fresh' }] } });
-        expect(fresh.adopt({ apps: [] })).toMatchObject({ status: 'adopted', cleanupIssues: [] });
+        expect(fresh.adopt({ turn: fresh, apps: [] })).toMatchObject({ status: 'adopted', cleanupIssues: [] });
     } finally {
         expect(turns.close()).toEqual([]);
         expect(await host.beginClose().completion).toMatchObject({ resourcesReleased: true });

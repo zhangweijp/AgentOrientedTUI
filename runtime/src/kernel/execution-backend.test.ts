@@ -91,7 +91,7 @@ async function observe(desktop: IDesktop, app: RunningApp) {
         const result = await observeOne(turn, app);
         if (result.status !== 'observed') throw new Error(JSON.stringify(result));
         const snapshot = result.observation;
-        const adopted = turn.adopt({ apps: [choose(snapshot)] });
+        const adopted = turn.adopt({ turn, apps: [choose(snapshot)] });
         if (adopted.status !== 'adopted') throw new Error(JSON.stringify(adopted));
         return { turn, snapshot };
     } finally {

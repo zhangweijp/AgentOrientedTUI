@@ -15,11 +15,11 @@ import type { AppExecutionRequest, ExecutionReply } from '../spi/runtime/executi
 
 const program = fileURLToPath(new URL('../../examples/python-files.py', import.meta.url));
 const raw = fileURLToPath(new URL('./fixtures/neutral-raw.py', import.meta.url));
-const vectors = JSON.parse(await readFile(new URL('../../examples/app-protocol-v8-vectors.json', import.meta.url), 'utf8'));
+const vectors = JSON.parse(await readFile(new URL('../../examples/app-protocol-v9-vectors.json', import.meta.url), 'utf8'));
 const completed = { status: 'completed', admitted: true, result: { success: true } };
 
 async function fileFolder() {
-    const folder = await mkdtemp(join(tmpdir(), 'aotui-command-v6-'));
+    const folder = await mkdtemp(join(tmpdir(), 'aotui-command-files-'));
     await writeFile(join(folder, 'A.txt'), 'Original A');
     await writeFile(join(folder, 'B.txt'), 'Original B');
     return folder;
@@ -34,7 +34,7 @@ async function adopt(desktop: IDesktop, ...apps: RunningApp[]) {
             if (result.status !== 'observed') throw new Error(JSON.stringify(result));
             return result.observation;
         });
-        const adopted = turn.adopt({ apps: snapshots.map(selection) });
+        const adopted = turn.adopt({ turn, apps: snapshots.map(selection) });
         if (adopted.status !== 'adopted') throw new Error(JSON.stringify(adopted));
         expect(adopted.cleanupIssues).toEqual([]);
         return { turn, snapshots };

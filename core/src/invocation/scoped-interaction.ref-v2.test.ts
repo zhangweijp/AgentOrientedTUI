@@ -108,7 +108,7 @@ async function adoptWithConsumers(desktop: ReturnType<typeof createTurnCoordinat
         if (app.status === 'rejected') throw Error(app.issue.message);
         return app.observation;
     });
-    const result = turn.adopt({ apps: observations.map(snapshot => ({ appId: snapshot.appId, instanceId: snapshot.instanceId,
+    const result = turn.adopt({ turn, apps: observations.map(snapshot => ({ appId: snapshot.appId, instanceId: snapshot.instanceId,
         views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
         refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId,
             ...(consumers && snapshot.appId === 'files' && refId === 'selected' ? { consumers } : {}),

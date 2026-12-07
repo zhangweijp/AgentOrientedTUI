@@ -59,7 +59,7 @@ async function prepare(desktop, apps) {
 }
 function adopt({ turn, snapshots }) {
     try {
-        const adopted = turn.adopt({ apps: snapshots.map(snapshot => ({ appId: snapshot.appId, instanceId: snapshot.instanceId,
+        const adopted = turn.adopt({ turn, apps: snapshots.map(snapshot => ({ appId: snapshot.appId, instanceId: snapshot.instanceId,
             views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
             refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })), closeViewIds: [],
         })) });

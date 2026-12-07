@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createSnapshotCore } from './store.js';
 import { refKey } from './snapshot-support.js';
-import { SNAPSHOT_SCHEMA_VERSION } from './types.js';
 import { compileToolParameters } from '../tool/tool-parameters.js';
 
 const taskToolSchema = compileToolParameters({ type: 'object', properties: { target: { type: 'string' } }, required: ['target'] });
@@ -48,7 +47,7 @@ class MemoryTaskApp {
             labels.push('[' + task.title + '](' + refId + ')');
         }
         return {
-            schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId: this.appId, instanceId: this.instanceId,
+            appId: this.appId, instanceId: this.instanceId,
             sourceEpoch: this.sourceEpoch,
             views: [{
                 toolIds: [toolId], canClose: false, id: 'task_list', viewInstanceId: 'm:1', type: 'TaskList',

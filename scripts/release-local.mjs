@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const { values: options } = parseArgs({ options: {
-    out: { type: 'string' }, 'store-dir': { type: 'string' }, 'sdk-readme': { type: 'string' }, offline: { type: 'boolean' },
+    out: { type: 'string' }, 'store-dir': { type: 'string' }, offline: { type: 'boolean' },
 } });
 assert.ok(path.isAbsolute(options.out ?? ''), 'Use --out with an absolute, new or empty directory');
 assert.ok(options['store-dir'] === undefined || path.isAbsolute(options['store-dir']), 'Use an absolute --store-dir');
@@ -27,7 +27,7 @@ for (const directory of [logs, artifacts]) fs.mkdirSync(directory);
 const packages = ['core', 'sdk', 'runtime', 'agent-driver-v2', 'agent-driver-adapter'];
 const lifecycleSpec = 'tests/agent-driver-adapter/runtime-lifecycle.integration.test.ts';
 const lifecycleSupport = 'tests/fixtures/batch-two-support.mjs';
-const lifecycleCommand = ['runtime/src/e2e-test/fixtures/neutral-raw.py', 'runtime/examples/app-protocol-v8-vectors.json'];
+const lifecycleCommand = ['runtime/src/e2e-test/fixtures/neutral-raw.py', 'runtime/examples/app-protocol-v9-vectors.json'];
 const patchPath = 'patches/provider-utils-4.0.65.patch';
 const env = { ...process.env, CI: '1' };
 for (const key of Object.keys(env)) {
@@ -115,11 +115,6 @@ function freeze() {
         fs.mkdirSync(path.dirname(target), { recursive: true });
         copy(source, target);
     }
-    if (options['sdk-readme']) {
-        const readme = path.resolve(options['sdk-readme']);
-        fs.copyFileSync(readme, path.join(inputs, 'sdk/README.md'));
-        evidence.sdkReadme = { source: readme, sha256: hashFile(readme) };
-    }
     evidence.inputs = { head, dirtySha256: sha(dirty), ...recordInventory(inputs, path.join(out, 'input-files.json')),
         locks: Object.fromEntries(packages.map(pkg => [pkg, hashFile(path.join(inputs, pkg, 'pnpm-lock.yaml'))])),
         driverPatchSha256: hashFile(path.join(inputs, 'agent-driver-v2', patchPath)), runnerSha256: hashFile(fileURLToPath(import.meta.url)) };
@@ -196,7 +191,7 @@ function build(name) {
                 assert.deepEqual(metadata.exports['./stdio'], { types: './dist/stdio-api.d.ts', import: './dist/stdio-api.js' });
                 const files = read(path.join(out, payload.file));
                 for (const file of ['dist/stdio.js', 'dist/stdio-api.js', 'dist/stdio-api.d.ts', 'dist/examples/files/app.mjs', 'examples/files/aoapp.json',
-                    'examples/python-host.py', 'examples/stdio-v11-vectors.json', 'examples/app-protocol-v8-vectors.json'])
+                    'examples/python-host.py', 'examples/stdio-v12-vectors.json', 'examples/app-protocol-v9-vectors.json'])
                     assert.ok(Object.hasOwn(files, file), 'Missing Runtime package file ' + file);
                 assert.ok(!Object.keys(files).some(file => /^dist\/cli(?:\/|[.-])/.test(file)));
             }

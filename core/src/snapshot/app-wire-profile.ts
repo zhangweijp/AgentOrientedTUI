@@ -2,7 +2,7 @@ import { checkWireJson, isSnapshotDataError, JsonCopyLimitError, SnapshotDataErr
 import { publicFrameIssue } from './snapshot-support.js';
 import type { JsonObject, PreparedAppSnapshotDraft } from './types.js';
 
-/** Default App v8 wire data domains. These are not local allocation or Store quotas. */
+/** Default App v9 wire data domains. These are not local allocation or Store quotas. */
 export const APP_WIRE_FRAME_LIMITS = Object.freeze({ maxDepth: 128, maxNodes: 200_000, maxCanonicalBytes: 10 * 1024 * 1024 });
 // The already existing Runtime reply-envelope bound, excluding frame/viewTypes.
 export const APP_WIRE_REPLY_ENVELOPE_LIMITS = Object.freeze({ maxDepth: 53, maxNodes: 32_048, maxCanonicalBytes: 544 * 1024 });

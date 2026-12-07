@@ -150,7 +150,7 @@ it('presents real Terminal output and routes tail updates to the selected openin
             const expand = snapshot.tools.find(tool => tool.name === 'load_more_output');
             const open = snapshot.tools.find(tool => tool.name === 'new_terminal_and_send_command');
             if (!expand || !open) throw new Error('Expected Terminal tools in the original sample.');
-            const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, views: snapshot.views.map(view => ({viewId: view.id, toolIds: view.toolIds.filter(id => id === expand.id || id === open.id)})), refs: [], closeViewIds: [second.id] }] });
+            const adopted = turn.adopt({ turn, apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, views: snapshot.views.map(view => ({viewId: view.id, toolIds: view.toolIds.filter(id => id === expand.id || id === open.id)})), refs: [], closeViewIds: [second.id] }] });
             if (adopted.status === 'rejected') throw new Error(adopted.issue.message);
             {
                 await expect(turn.invoke({ kind: 'closeView', appId: app.appId, viewId: second.id, invocationId: 'close second terminal' }))

@@ -156,6 +156,7 @@ it('prevents model openApp from rewriting trusted registration fields and hard-g
             expect(obs.observation.tools).toEqual([]);
             expect(obs.observation.views[0]?.canClose).toBe(false);
             expect(turn.adopt({
+                turn,
                 apps: [{ appId: obs.observation.appId, instanceId: obs.observation.instanceId, views: [{ viewId: 'page', toolIds: [] }], refs: [], closeViewIds: [] }],
             })).toMatchObject({ status: 'adopted' });
             expect(await turn.invoke({
@@ -219,7 +220,7 @@ for raw in sys.stdin:
     pkt = json.loads(raw)
     t = pkt.get("type")
     if t == "hello":
-        send({"type": "hello", "protocol": "aotui-app", "major": 8, "capabilities": [], "requires": []})
+        send({"type": "hello", "protocol": "aotui-app", "major": 9, "capabilities": [], "requires": []})
     elif t == "initialize":
         app_id, instance_id = pkt["appId"], pkt["instanceId"]
         send({"type": "reply", "id": pkt["id"], "appId": app_id, "instanceId": instance_id, "status": "ready"})
@@ -289,6 +290,7 @@ it('relies on trusted App ownership (TerminalApp) to clean up its own business s
             if (!startTool) throw new Error('Expected new_terminal_and_send_command');
             const view = obs.observation.views.find(v => v.toolIds.includes(startTool.id))!;
             expect(turn.adopt({
+                turn,
                 apps: [{ appId: obs.observation.appId, instanceId: obs.observation.instanceId, views: [{ viewId: view.id, toolIds: [startTool.id] }], refs: [], closeViewIds: [] }],
             })).toMatchObject({ status: 'adopted' });
             expect(await turn.invoke({

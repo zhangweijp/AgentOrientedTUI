@@ -48,7 +48,7 @@ try {
   const candidate = desktop.beginTurn();
   try {
    const [next] = await sample(candidate, [app]);
-   const adopted = candidate.adopt({ apps: [selection(next)] });
+   const adopted = candidate.adopt({ turn: candidate, apps: [selection(next)] });
    assert.equal(adopted.status, 'adopted', JSON.stringify(adopted));
    assert.deepEqual(adopted.cleanupIssues, []);
    observation = next;
@@ -145,7 +145,7 @@ const sdk = await import('@aotui/sdk');
    const turn = desktop.beginTurn();
    try {
     const observations = await sample(turn, pages.map(({ app }) => app));
-    const adopted = turn.adopt({ apps: observations.map(selection) });
+    const adopted = turn.adopt({ turn, apps: observations.map(selection) });
     assert.equal(adopted.status, 'adopted');
     assert.deepEqual(adopted.cleanupIssues, []);
     for (const [index, { mode, app, appId }] of pages.entries()) {

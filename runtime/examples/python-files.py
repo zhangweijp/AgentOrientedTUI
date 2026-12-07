@@ -11,7 +11,7 @@ import sys
 
 
 PROTOCOL = "aotui-app"
-MAJOR = 8
+MAJOR = 9
 MAX_LINE_BYTES = 16 * 1024 * 1024
 FRAME_BYTES = 10 * 1024 * 1024
 FRAME_NODES = 200_000
@@ -105,7 +105,7 @@ def check_encoded_size(value, remaining, *, max_nodes=None, max_depth=None, labe
 
 
 def check_frame_profile(frame, view_types, app_id, instance_id):
-    """v8 default profile. This independent producer has already normalized its
+    """v9 default profile. This independent producer has already normalized its
     fixed schema declarations. Charge the actual raw and expanded data shapes,
     including each enabled route occurrence, before accepting an opening/epoch.
     """
@@ -138,7 +138,7 @@ def check_frame_profile(frame, view_types, app_id, instance_id):
         key = encode([owner, mount, ref["id"]]).decode("utf-8")
         refs[key] = {**{k: v for k, v in ref.items() if k != "viewId"},
                      "ownerViewId": owner, "ownerViewInstanceId": mount}
-    draft = {"schemaVersion": 12, "appId": app_id, "instanceId": instance_id, "sourceEpoch": frame["sourceEpoch"],
+    draft = {"appId": app_id, "instanceId": instance_id, "sourceEpoch": frame["sourceEpoch"],
              "views": views, "refs": refs, "tools": tools, **({"viewContexts": contexts} if contexts else {})}
     check_encoded_size(draft, FRAME_BYTES, max_nodes=FRAME_NODES, max_depth=FRAME_DEPTH, label="App wire draft")
 
@@ -224,6 +224,8 @@ class FilesApp:
         self.folder = Path(folder).resolve()
         self.files = {}
         self.mounts = 0
+        self.epoch = 0
+        self.exhausted = False
         self.frame = None
         self.fault = None
         self.a_writable = True
@@ -235,7 +237,7 @@ class FilesApp:
     def update(self, reason, issue=None):
         self.connection.send({"type": "update", "appId": self.app_id, "instanceId": self.instance_id,
                               "reason": reason,
-                              **({"sourceEpoch": self.frame["sourceEpoch"], "issue": issue} if issue is not None else {})})
+                              **({"sourceEpoch": self.epoch, "issue": issue} if issue is not None else {})})
 
     def request_attention(self):
         if "attention" in self.capabilities:
@@ -244,6 +246,10 @@ class FilesApp:
     def publish(self, files, *, mount=None):
         if self.stopping:
             return problem("APP_STOPPED", "The App has stopped publishing.")
+        if self.exhausted or self.epoch >= MAX_SEQUENCE:
+            self.exhausted = True
+            return problem("SNAPSHOT_CAPACITY", "The App exhausted its Commit sequence.")
+        next_epoch = self.epoch + 1
         try:
             with os.scandir(self.folder) as entries:
                 names = sorted(entry.name for entry in entries if is_file_name(entry.name) and entry.is_file(follow_symlinks=False))
@@ -259,23 +265,22 @@ class FilesApp:
                               "context": {"name": page.name, "version": page.version}})
                 refs.append({"viewId": page.view_id, "id": "content",
                              "valueSchema": TEXT, "value": page.text})
-            epoch = 1 if self.frame is None else self.frame["sourceEpoch"] + 1
-            frame = {"sourceEpoch": epoch, "views": views, "refs": refs}
-            issue = (problem("SNAPSHOT_CAPACITY", "The App exhausted its Commit sequence.") if epoch > MAX_SEQUENCE
-                     else None)
-            if issue is None:
-                check_frame_profile(frame, VIEW_TYPES, self.app_id, self.instance_id)
+            frame = {"sourceEpoch": next_epoch, "views": views, "refs": refs}
+            check_frame_profile(frame, VIEW_TYPES, self.app_id, self.instance_id)
+            issue = None
         except LineTooLarge as failure:
             issue = problem("SNAPSHOT_CAPACITY", str(failure), "$.frame")
         except OSError:
             issue = problem("SNAPSHOT_INVALID", "Could not list the configured directory.")
         if issue is not None:
+            self.epoch = next_epoch
             self.fault = issue
             if self.frame is not None:
                 self.update("projection_failed", issue)
             return issue
 
         previous, recovered = self.frame, self.fault is not None
+        self.epoch = next_epoch
         self.files, self.frame, self.fault = files, frame, None
         self.mounts = max(self.mounts, 1 if mount is None else mount)
         if previous is not None:
@@ -283,12 +288,17 @@ class FilesApp:
         return None
 
     def sample(self, request):
-        if set(request) != {"type", "id"}:
+        if not set(request).issubset({"type", "id", "knownSourceEpoch"}) or not {"type", "id"}.issubset(request):
             return {"status": "failed", "issue": problem("APP_PROTOCOL_INVALID", "Expected an observe request.")}
+        known = request.get("knownSourceEpoch")
+        if "knownSourceEpoch" in request and (type(known) is not int or known < 1 or known > MAX_SEQUENCE):
+            return {"status": "failed", "issue": problem("APP_PROTOCOL_INVALID", "Expected a positive knownSourceEpoch.")}
         if self.stopping or self.frame is None:
             return {"status": "failed", "issue": self.fault or problem("SNAPSHOT_UNAVAILABLE", "No healthy Frame.")}
         if self.fault is not None:
-            return {"status": "projection_failed", "sourceEpoch": self.frame["sourceEpoch"], "issue": self.fault}
+            return {"status": "projection_failed", "sourceEpoch": self.epoch, "issue": self.fault}
+        if known is not None and self.frame["sourceEpoch"] == known:
+            return {"status": "unchanged", "sourceEpoch": known}
         return {"status": "done", "frame": self.frame}
 
     def open_regular_file(self, name, mode):

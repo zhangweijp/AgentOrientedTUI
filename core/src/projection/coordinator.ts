@@ -3,11 +3,10 @@ import type { ViewToolInvocationTerminal } from '../tool/invocation-terminal.js'
 import { isSnapshotDataError, JsonCopyLimitError, SnapshotDataError, createFrameJsonCopiers, createJsonCopier,
     sanitizeDiagnosticText } from '../snapshot/json.js';
 import { LOCAL_JSON_LIMITS, publicFrameIssue, refKey } from '../snapshot/snapshot-support.js';
-import {
-    SNAPSHOT_SCHEMA_VERSION,
-    type JsonObject, type JsonValue, type MinimalViewType, type PreparedAppSnapshotDraft,
-    type StoredRef, type SnapshotCommitter,
-    type ToolDescriptor, type ToolRoute, type ViewSnapshot, type ViewToolReceiver,
+import type {
+    JsonObject, JsonValue, MinimalViewType, PreparedAppSnapshotDraft,
+    StoredRef, SnapshotCommitter,
+    ToolDescriptor, ToolRoute, ViewSnapshot, ViewToolReceiver,
 } from '../snapshot/types.js';
 import { appWireFrame, checkAppWireProfile } from '../snapshot/app-wire-profile.js';
 import { validateCapturedSnapshot } from '../snapshot/validate-snapshot.js';
@@ -43,6 +42,9 @@ function success(ids: ViewIds): Extract<PublishResult, {ok: true}> {
 
 function stoppedPublication(): Extract<PublishResult, {ok: false}> {
     return Object.freeze({ ok: false, issue: Object.freeze({ code: 'APP_STOPPED', message: 'App projection is stopped' }) });
+}
+function exhaustedPublication(): Extract<PublishResult, {ok: false}> {
+    return Object.freeze({ ok: false, issue: Object.freeze({ code: 'SNAPSHOT_CAPACITY', message: 'App publication sequence exhausted' }) });
 }
 export type AppProducerOptions = ViewOwnedToolsOptions & Readonly<{
     /** Bind this execution to the default App wire profile. Local Core retains its allocation guard. */
@@ -231,6 +233,7 @@ export class AppProducer {
     readonly #signal: AppProducerOptions['signal'];
 
     private epoch = 0;
+    private exhausted = false;
     private committing = false;
     private commitIssue?: Issue;
     #prepared?: PreparedAppSnapshotDraft;
@@ -307,10 +310,14 @@ export class AppProducer {
 
     #commit(build: () => MountedFrame): PublishResult {
         if (this.stopped) return stoppedPublication();
+        if (this.exhausted || this.epoch >= Number.MAX_SAFE_INTEGER) {
+            this.exhausted = true;
+            return exhaustedPublication();
+        }
         if (this.defining) return this.failureResult({ code: 'SNAPSHOT_INVALID', path: '$.viewTypes', message: 'ViewType declarations are being prepared' });
         if (this.committing) {
             this.commitIssue ??= { code: 'SNAPSHOT_INVALID', path: '$.build', message: 'Projection bindings cannot change during preparation' };
-            return this.failureResult(this.commitIssue);
+            return this.failureResult(this.commitIssue, undefined, false);
         }
         this.committing = true;
         try {
@@ -341,7 +348,7 @@ export class AppProducer {
             definitions[tool.id] = tool;
         }
         const candidate = Object.freeze({
-            schemaVersion: SNAPSHOT_SCHEMA_VERSION, ...this.#identity,
+            ...this.#identity,
             sourceEpoch: this.epoch + 1,
             views: Object.freeze(views.map(view => Object.freeze(view))),
             refs: Object.freeze(values), tools: Object.freeze(definitions),
@@ -374,13 +381,20 @@ export class AppProducer {
         return result;
     }
 
-    private failureResult(issue: Issue, cause?: { readonly error: unknown }): Extract<PublishResult, {ok: false}> {
+    private failureResult(issue: Issue, cause?: { readonly error: unknown }, advanceEpoch = true): Extract<PublishResult, {ok: false}> {
         if (this.stopped) return stoppedPublication();
         const { code, message, path } = publicFrameIssue(issue);
         const diagnostic = Object.freeze({ code: sanitizeDiagnosticText(code, 128) || 'SNAPSHOT_INVALID',
             message: sanitizeDiagnosticText(message, 4096), ...(path === undefined ? {} : { path: sanitizeDiagnosticText(path) }) });
         const failure = { ok: false as const, issue: diagnostic };
-        this.fault = diagnostic;
+        if (advanceEpoch) {
+            if (this.epoch >= Number.MAX_SAFE_INTEGER) {
+                this.exhausted = true;
+                return exhaustedPublication();
+            }
+            this.epoch += 1;
+            this.fault = diagnostic;
+        }
         if (cause) Object.defineProperty(failure, 'cause', { value: cause.error });
         return Object.freeze(failure);
     }

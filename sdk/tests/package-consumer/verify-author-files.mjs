@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { createApp } from '@aotui/sdk';
-import { SNAPSHOT_SCHEMA_VERSION, createAppInteraction, createSnapshotCore, createTurnCoordinator } from '@aotui/core/host';
+import { createAppInteraction, createSnapshotCore, createTurnCoordinator } from '@aotui/core/host';
 import { bindAuthor } from './static-tool-cases.mjs';
 import Files from './unpacked-files/package/dist/author-plain.js';
 import FaultFiles from './runtime-files/app.mts';
@@ -33,7 +33,7 @@ async function exercise(factory, launchConfig, run) {
     const sample = local.sample();
     const delivery = sample.failure
       ? core.committer.reportPrepareFailure(sample.failure)
-      : core.committer.accept({ schemaVersion: SNAPSHOT_SCHEMA_VERSION, ...sample.draft }, first ? local.viewTypes() : undefined);
+      : core.committer.accept(sample.draft, first ? local.viewTypes() : undefined);
     if (delivery.status !== 'rejected') first = false;
     const result = await turn.observe([interaction]);
     return result.status === 'observed' ? result.apps[0] : result;
@@ -49,7 +49,7 @@ async function exercise(factory, launchConfig, run) {
       const observed = await capture(turn);
       assert.equal(observed.status, 'observed', JSON.stringify(observed));
       const { observation: snapshot } = observed;
-      const adopted = turn.adopt({ apps: [{
+      const adopted = turn.adopt({ turn, apps: [{
         appId: snapshot.appId,
         instanceId: snapshot.instanceId,
         views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),

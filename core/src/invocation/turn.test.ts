@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AppProducer } from '../projection/coordinator.js';
+import { SnapshotDataError } from '../snapshot/json.js';
 import { createSnapshotCore } from '../snapshot/store.js';
 import { isAppId, type JsonObject, type StoredSnapshot } from '../snapshot/types.js';
 import { createAppInteraction, createHostedAppInteraction } from './app-interaction.js';
@@ -53,7 +54,7 @@ function fixture(appId: string, options: { multiple?: boolean; sharedTools?: boo
         readAppIdentity(id: string) { control.readIdentity?.(); return core.store.readAppIdentity(id); },
         readLatest(id: string) {
             const read = core.store.readLatest(id);
-            if (read.status === 'ready' && options.copyRead) return { status: 'ready' as const, snapshot: { ...read.snapshot } };
+            if (read.status === 'ready' && options.copyRead) return { ...read, snapshot: { ...read.snapshot } };
             return read;
         },
         acquire(id: string) {
@@ -117,8 +118,8 @@ function fixture(appId: string, options: { multiple?: boolean; sharedTools?: boo
     return {
         identity, core, instance, control, tool, onClose, projection, publish, initialSnapshot,
         reportFailure(message: string) {
-            return core.committer.reportPrepareFailure({ ...identity, sourceEpoch: projection.token().epoch,
-                issue: { code: 'SNAPSHOT_INVALID', message } });
+            projection.commit(() => { throw new SnapshotDataError('SNAPSHOT_INVALID', '$', message); });
+            return projection.publishTo(core.committer);
         },
         acquisitions: () => acquisitions,
         physicalSampleReleases: () => physicalSampleReleases,
@@ -154,7 +155,7 @@ function full(snapshot: AppObservation): Choice {
         closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id) };
 }
 function adopt(turn: Turn, ...apps: Choice[]) {
-    const result = turn.adopt({ apps });
+    const result = turn.adopt({ turn, apps });
     if (result.status !== 'adopted') throw Error(result.issue.code);
     return { ...result, turn };
 }
@@ -174,14 +175,16 @@ describe('Original Turn ownership', () => {
             const pending = old.observe([app.instance]);
             await entered.ready;
             expect(() => turns.beginTurn()).toThrow(expect.objectContaining({ code: 'TURN_PREPARING_EXISTS' }));
-            expect(old.adopt({ apps: [] })).toMatchObject(rejected('TURN_OBSERVE_INCOMPLETE'));
+            expect(old.adopt({ turn: old, apps: [] })).toMatchObject(rejected('TURN_OBSERVE_INCOMPLETE'));
             expect(old.release()).toEqual([]);
             expect(sampleSignal?.aborted).toBe(true);
             expect(app.holds()).toBe(1);
             expect(app.physicalSampleReleases()).toBe(0);
             const next = turns.beginTurn();
             expect(await next.observe([])).toEqual({ status: 'observed', apps: [] });
-            expect(next.adopt({ apps: [] })).toEqual({ status: 'adopted', cleanupIssues: [] });
+            expect(next.adopt({ apps: [] } as unknown as TurnSelection)).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+            expect(next.adopt({ turn: old, apps: [] })).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+            expect(next.adopt({ turn: next, apps: [] })).toEqual({ status: 'adopted', cleanupIssues: [] });
             expect(old.release()).toEqual([]);
             resume.open();
             expect(await pending).toMatchObject(rejected('TURN_NOT_ACTIVE'));
@@ -211,7 +214,7 @@ describe('Original Turn ownership', () => {
             expect(snapshot).not.toHaveProperty('release');
             expect(snapshot).not.toHaveProperty('id');
             expect(app.holds()).toBe(1);
-            expect(turn.adopt({ apps: [full(snapshot)] })).toMatchObject(rejected('TURN_NOT_ACTIVE'));
+            expect(turn.adopt({ turn, apps: [full(snapshot)] })).toMatchObject(rejected('TURN_NOT_ACTIVE'));
             expect(turn.readObservations()).toBeUndefined();
             const result = await turn.invoke(app.invokeRef(snapshot, 'read', 'a.File.public'));
             expect(result).toMatchObject({ ...completed, result: { data: { text: 'a' } } });
@@ -234,9 +237,9 @@ describe('Original Turn ownership', () => {
             const next = turns.beginTurn();
             const [nextA, nextB] = await observe(next, a.instance, b.instance);
             const before = [a.acquisitions(), b.acquisitions(), c.acquisitions()];
-            expect(next.adopt({ apps: [full(nextA), { ...full(nextB), views: [{ viewId: 'File', toolIds: ['unknown'] }] }] }))
+            expect(next.adopt({ turn: next, apps: [full(nextA), { ...full(nextB), views: [{ viewId: 'File', toolIds: ['unknown'] }] }] }))
                 .toMatchObject(rejected('TURN_SELECTION_INVALID'));
-            expect(next.adopt({ apps: [full(nextA), full(nextA)] })).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+            expect(next.adopt({ turn: next, apps: [full(nextA), full(nextA)] })).toMatchObject(rejected('TURN_SELECTION_INVALID'));
             expect([a.acquisitions(), b.acquisitions(), c.acquisitions()]).toEqual(before);
             expect(() => turns.beginTurn()).toThrow(expect.objectContaining({ code: 'TURN_PREPARING_EXISTS' }));
 
@@ -274,7 +277,8 @@ describe('Original Turn ownership', () => {
             const plan = { turn: first, apps: [full(original)] };
             expect(({ ...first }).readObservations()).toBeUndefined();
             expect(second.adopt(plan)).toMatchObject(rejected('TURN_SELECTION_INVALID'));
-            expect(second.adopt({ apps: [{ ...full(foreign), snapshot: foreign }] } as TurnSelection)).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+            expect(second.adopt({ apps: [full(foreign)] } as unknown as TurnSelection)).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+            expect(second.adopt({ turn: second, apps: [{ ...full(foreign), snapshot: foreign }] } as unknown as TurnSelection)).toMatchObject(rejected('TURN_SELECTION_INVALID'));
             expect(first.adopt(plan)).toEqual({ status: 'adopted', cleanupIssues: [] });
             expect(adopt(second, full(foreign)).turn.isCurrent).toBe(true);
             expect(first.inspectRef('a.File.public', 'value')).toEqual({ status: 'ready', value: 'a' });
@@ -301,7 +305,7 @@ describe('Original Turn ownership', () => {
             requested.splice(0, 2);
             await entered.ready;
             expect(await candidate.observe([])).toMatchObject(rejected('TURN_ALREADY_OBSERVED'));
-            expect(candidate.adopt({ apps: [] })).toMatchObject(rejected('TURN_OBSERVE_INCOMPLETE'));
+            expect(candidate.adopt({ turn: candidate, apps: [] })).toMatchObject(rejected('TURN_OBSERVE_INCOMPLETE'));
             expect(candidate.readObservations()).toBeUndefined();
             resume.open();
             const result = await pending;
@@ -317,7 +321,7 @@ describe('Original Turn ownership', () => {
             const [failure, success] = result.apps;
             expect(failure?.status).toBe('rejected');
             if (success?.status !== 'observed') throw Error('Expected a healthy App');
-            expect(candidate.adopt({ apps: [full(original)] })).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+            expect(candidate.adopt({ turn: candidate, apps: [full(original)] })).toMatchObject(rejected('TURN_SELECTION_INVALID'));
             adopt(candidate, full(success.observation));
             expect(candidate.isCurrent).toBe(true);
             expect(candidate.release()).toEqual([]);
@@ -376,16 +380,17 @@ describe('Original Turn ownership', () => {
                     { ...choice, [field]: [...entries, ...entries] }, { ...choice, [field]: Array(1) },
                     Object.defineProperty({ ...choice }, field, { get: accessor, enumerable: true })];
                 for (const malformed of invalid)
-                    expect(turn.adopt({ apps: [malformed as Choice] })).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+                    expect(turn.adopt({ turn, apps: [malformed as Choice] })).toMatchObject(rejected('TURN_SELECTION_INVALID'));
             }
             const noElement = Object.defineProperty([choice], '0', { get: accessor, enumerable: true });
-            for (const malformed of [{}, { apps: [] , extra: true }, { apps: [choice], get field() { return accessor(); } },
-                { apps: new Array(1) }, { apps: noElement },
-                { apps: [{ ...choice, closeViewIds: ['forged'] }] },
-                { apps: [{ ...choice, views: [{ viewId: 'forged', toolIds: [] }] }] },
-                { apps: [{ ...choice, viewIds: ['File'], toolIds: [] }] },
-                { apps: [{ ...choice, views: [{ ...choice.views[0], toolIds: [...choice.views[0]!.toolIds, ...choice.views[0]!.toolIds] }] }] },
-                { apps: [{ ...choice, refs: [{ viewId: 'File', refId: 'absent' }] }] }]) {
+            for (const malformed of [{}, { apps: [] }, { apps: [choice] }, { turn, apps: [], extra: true },
+                { turn, apps: [choice], get field() { return accessor(); } },
+                { turn, apps: new Array(1) }, { turn, apps: noElement },
+                { turn, apps: [{ ...choice, closeViewIds: ['forged'] }] },
+                { turn, apps: [{ ...choice, views: [{ viewId: 'forged', toolIds: [] }] }] },
+                { turn, apps: [{ ...choice, viewIds: ['File'], toolIds: [] }] },
+                { turn, apps: [{ ...choice, views: [{ ...choice.views[0], toolIds: [...choice.views[0]!.toolIds, ...choice.views[0]!.toolIds] }] }] },
+                { turn, apps: [{ ...choice, refs: [{ viewId: 'File', refId: 'absent' }] }] }]) {
                 expect(turn.adopt(malformed as TurnSelection)).toMatchObject(rejected('TURN_SELECTION_INVALID'));
             }
             expect(accessor).not.toHaveBeenCalled();
@@ -406,7 +411,7 @@ describe('Original Turn ownership', () => {
                 if (action === 'stop') a.core.lifecycle.stop();
                 if (action === 'nested adopt') expect(adopt(next).turn.isCurrent).toBe(true);
             };
-            expect(next.adopt({ apps: [full(nextA), full(nextB)] }).status).toBe('rejected');
+            expect(next.adopt({ turn: next, apps: [full(nextA), full(nextB)] }).status).toBe('rejected');
             expect(next.isCurrent).toBe(action === 'nested adopt');
             expect(b.holds()).toBe(action === 'stop' ? 1 : 0);
             next.release();
@@ -449,10 +454,10 @@ describe('Original Turn ownership', () => {
             a.control.readHold = () => {
                 if (++reads !== 4) return;
                 a.control.readHold = undefined;
-                expect(turn.adopt({ apps: [{ ...choice, views: [{ viewId: 'File', toolIds: [] }] }] }))
+                expect(turn.adopt({ turn, apps: [{ ...choice, views: [{ viewId: 'File', toolIds: [] }] }] }))
                     .toMatchObject({ status: 'adopted', cleanupIssues: [] });
             };
-            expect(turn.adopt({ apps: [choice] })).toMatchObject(rejected('TURN_NOT_ACTIVE'));
+            expect(turn.adopt({ turn, apps: [choice] })).toMatchObject(rejected('TURN_NOT_ACTIVE'));
             expect(turn.isCurrent).toBe(true);
             expect(a.holds()).toBe(1);
             expect(await turn.invoke(a.invoke(observation, 'unselected'))).toMatchObject(refused('TOOL_UNAVAILABLE'));
@@ -583,10 +588,10 @@ describe('Frozen routes and retained data', () => {
             const turn = turns.beginTurn();
             const [snapshot] = await observe(turn, a.instance);
             const first = snapshot.views[0]!.id, second = snapshot.views[1]!.id;
-            expect(turn.adopt({ apps: [{ ...full(snapshot), views: [{ viewId: second, toolIds: [snapshot.tools[0]!.id] }], refs: [] }] }))
+            expect(turn.adopt({ turn, apps: [{ ...full(snapshot), views: [{ viewId: second, toolIds: [snapshot.tools[0]!.id] }], refs: [] }] }))
                 .toMatchObject(rejected('TURN_SELECTION_INVALID'));
             const views = [full(snapshot).views[0]!];
-            expect(turn.adopt({ apps: [{ ...full(snapshot), views }] }))
+            expect(turn.adopt({ turn, apps: [{ ...full(snapshot), views }] }))
                 .toMatchObject(rejected('TURN_SELECTION_INVALID'));
             const choice = { ...full(snapshot), views, refs: [{ viewId: first, refId: 'public' }], closeViewIds: [second] };
             adopt(turn, choice);
@@ -662,7 +667,7 @@ describe('Frozen routes and retained data', () => {
             expect(snapshot.views[0]).toMatchObject({ body: 'a', canClose: false, toolIds: [] });
             expect(snapshot.refs.map(ref => ref.refId)).toEqual(['public', 'protected', 'private']);
             for (const patch of [{ views: [{ viewId: 'File', toolIds: [toolId] }] }, { closeViewIds: ['File'] }]) {
-                expect(turn.adopt({ apps: [{ ...full(snapshot), ...patch }] })).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+                expect(turn.adopt({ turn, apps: [{ ...full(snapshot), ...patch }] })).toMatchObject(rejected('TURN_SELECTION_INVALID'));
             }
             adopt(turn, { ...full(snapshot), refs: [{ viewId: 'File', refId: 'public' }] });
             expect(turn.inspectRef('a.File.public', 'value')).toEqual({ status: 'ready', value: 'a' });
@@ -723,7 +728,7 @@ describe('Frozen routes and retained data', () => {
             await a.instance.whenClosed();
             expect(a.holds()).toBe(0);
             expect(a.physicalSampleReleases()).toBe(2);
-            expect(pending.adopt({ apps: [full(pendingObservation)] })).toMatchObject(rejected('SNAPSHOT_UNAVAILABLE'));
+            expect(pending.adopt({ turn: pending, apps: [full(pendingObservation)] })).toMatchObject(rejected('SNAPSHOT_UNAVAILABLE'));
             pending.release();
             expect(turn.isCurrent).toBe(true);
             for (const scope of ['protected', 'private']) {
@@ -832,5 +837,73 @@ describe('Frozen routes and retained data', () => {
             expect(a.tool).not.toHaveBeenCalled();
             expect(a.holds()).toBe(0);
         } finally { turns.close(); await a.dispose(); }
+    });
+
+    it('enforces originating Turn binding across fixed single reopen and same-opening updates while allowing same-Turn retry', async () => {
+        const turns = createTurnCoordinator(), a = fixture('a');
+        try {
+            // Turn 1 observes fixed single File (m:1) with value 'A'
+            const t1 = turns.beginTurn();
+            const [obs1] = await observe(t1, a.instance);
+            const plan1: TurnSelection = { turn: t1, apps: [full(obs1)] };
+            expect(t1.release()).toEqual([]);
+
+            // Reopen fixed single File (m:2) with value 'B'
+            a.replace();
+            a.publish('B', 'context-B');
+            const t2 = turns.beginTurn();
+            const [obs2] = await observe(t2, a.instance);
+            expect(obs1.views[0]!.id).toBe('File');
+            expect(obs2.views[0]!.id).toBe('File');
+            expect(obs1.views[0]!.viewInstanceId).not.toBe(obs2.views[0]!.viewInstanceId);
+
+            // Old Turn 1 plan and bare selection (missing turn) must both fail with TURN_SELECTION_INVALID
+            expect(t2.adopt(plan1)).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+            expect(t2.adopt({ apps: [full(obs1)] } as unknown as TurnSelection)).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+            expect(t2.adopt({ apps: [] } as unknown as TurnSelection)).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+            // Retrying the same Preparing Turn with Turn 2's selection succeeds and reads 'B'
+            expect(t2.adopt({ turn: t2, apps: [full(obs2)] })).toEqual({ status: 'adopted', cleanupIssues: [] });
+            expect(t2.inspectRef('a.File.public', 'value')).toEqual({ status: 'ready', value: 'B' });
+            expect(t2.release()).toEqual([]);
+
+            // Same opening (m:2), updated body/Ref/Context -> 'C'
+            a.publish('C', 'context-C');
+            const t3 = turns.beginTurn();
+            const [obs3] = await observe(t3, a.instance);
+            expect(obs3.views[0]!.viewInstanceId).toBe(obs2.views[0]!.viewInstanceId);
+            expect(t3.adopt({ turn: t2, apps: [full(obs2)] })).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+            expect(t3.adopt({ apps: [full(obs3)] } as unknown as TurnSelection)).toMatchObject(rejected('TURN_SELECTION_INVALID'));
+            expect(t3.adopt({ turn: t3, apps: [full(obs3)] })).toEqual({ status: 'adopted', cleanupIssues: [] });
+            expect(t3.inspectRef('a.File.public', 'value')).toEqual({ status: 'ready', value: 'C' });
+            expect(await t3.invoke(a.invoke(obs3, 'read-c'))).toMatchObject({ ...completed, result: { data: { target: 'context-C' } } });
+            expect(t3.release()).toEqual([]);
+        } finally { turns.close(); await a.dispose(); }
+    });
+
+    it('immediately revokes dispatch on custom wrapper remap while preserving frozen Ref reads until Turn release', async () => {
+        const a = fixture('a', { instanceId: 'run-1' });
+        const b = fixture('a', { instanceId: 'run-2' });
+        const mapping = new WeakMap<object, InstanceInteraction>();
+        const wrapper = { id: 'wrapped-a' };
+        mapping.set(wrapper, a.instance);
+        const turns = createTurnCoordinator<typeof wrapper>(handle => mapping.get(handle));
+        try {
+            const turn = turns.beginTurn();
+            const observed = await turn.observe([wrapper]);
+            if (observed.status !== 'observed' || observed.apps[0]?.status !== 'observed') throw Error('observe failed');
+            const snap = observed.apps[0].observation;
+            expect(turn.adopt({ turn, apps: [full(snap)] })).toEqual({ status: 'adopted', cleanupIssues: [] });
+            expect(await turn.invoke(a.invoke(snap, 'before-remap'))).toMatchObject(completed);
+
+            // Remapping the outer handle to another InstanceInteraction immediately blocks new dispatch
+            mapping.set(wrapper, b.instance);
+            expect(await turn.invoke(a.invoke(snap, 'after-remap'))).toMatchObject(refused('APP_INTERACTION_UNAVAILABLE'));
+            expect(b.tool).not.toHaveBeenCalled();
+            // Frozen Ref remains readable on the active Turn until release
+            expect(turn.inspectRef('a.File.public', 'value')).toEqual({ status: 'ready', value: 'a' });
+            expect(turn.readRefs(['a.File.public'])).toMatchObject({ status: 'ready', refs: [{ value: 'a' }] });
+            expect(turn.release()).toEqual([]);
+            expect(turn.inspectRef('a.File.public', 'value')).toMatchObject(rejected('TURN_NOT_ACTIVE'));
+        } finally { turns.close(); await Promise.all([a.dispose(), b.dispose()]); }
     });
 });

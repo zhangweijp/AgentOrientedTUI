@@ -58,7 +58,7 @@ def released(outcome):
 
 
 def verify_stream(example, executable, examples):
-    vectors = json.loads((examples / "stdio-v11-vectors.json").read_text(encoding="utf-8"))
+    vectors = json.loads((examples / "stdio-v12-vectors.json").read_text(encoding="utf-8"))
     required = {"id": 2, "method": "initialize", "params": vectors["initialize"]["params"]}
     wire = b'{"id":1,"method":"listApps"}\n' + json.dumps(required).encode() + b"\r\n"
     wire += b'\xff\n' + b'x' * (1024 * 1024 + 1) + b'\n{"id":3,"method":"desktop"}'
@@ -77,13 +77,24 @@ def verify_stream(example, executable, examples):
         else:
             raise AssertionError("The Python client accepted an unsupported handshake")
     with example.RuntimeClient(executable) as client:
-        for method in vectors["retiredMethods"]:
-            rejected(example, client, "METHOD_NOT_FOUND", method, snapshotId="old")
+        rejected(example, client, "METHOD_NOT_FOUND", vectors["unknownMethod"])
         turn = None
         for step in vectors["emptyTurn"]:
             params = dict(step["params"])
             if "turnId" in params:
                 params["turnId"] = turn
+            if isinstance(params.get("selection"), dict) and "turnId" in params["selection"]:
+                params["selection"] = {**params["selection"], "turnId": turn}
+            if step["method"] == "adoptTurn" and "lowLevelSelectionOrigin" in vectors:
+                origin = vectors["lowLevelSelectionOrigin"]
+                for key in ("missingTurnId", "foreignTurnId"):
+                    case = origin[key]
+                    bad = client.call("adoptTurn", turnId=turn, selection=case["selection"])
+                    assert bad["status"] == "rejected" and bad["issue"]["code"] == case["errorCode"] and bad["issue"].get("path") == case["path"], bad
+                unexpected = origin["unexpectedField"]
+                err = rejected(example, client, unexpected["errorCode"], "adoptTurn", turnId=turn,
+                               selection={**unexpected["selection"], "turnId": turn})
+                assert err.get("path") == unexpected["path"], err
             result = client.call(step["method"], **params)
             if step["method"] == "beginTurn":
                 turn = result["turnId"]
@@ -101,7 +112,7 @@ def verify_stream(example, executable, examples):
         uncorr = client.next_uncorrelated(timeout=5)
         assert uncorr["id"] is None and uncorr["error"]["code"] == "INVALID_REQUEST", uncorr
         assert isinstance(client.call("desktop", timeout=5)["id"], str)
-    return len(replies) + 2 + len(vectors["retiredMethods"]) + len(vectors["emptyTurn"])
+    return len(replies) + 3 + len(vectors["emptyTurn"])
 
 
 def fixture_app(consumer, source):
@@ -149,6 +160,20 @@ def verify_files(example, executable, consumer, fixtures):
         a_file.write_bytes(vectors["source"].encode())
         b_file.write_text("Bravo", encoding="utf-8")
         assert client.capabilities == {"output-events", "standard-presentation"}
+        # Wave 2 AC-GD-1: empty desktop with zero optional capabilities returns the same generic instruction
+        # for both ['native'] and ['native', 'ptc'] without run_code or undelivered system tool tutorials,
+        # and omits instruction completely when includeInstruction=False.
+        with example.turn_scope(client) as empty_turn:
+            assert client.call("observe", turnId=empty_turn, apps=[]) == {"status": "observed", "apps": []}
+            empty_base = {"turnId": empty_turn, "apps": [], "catalog": [], "capabilities": []}
+            empty_native = client.call("presentTurn", **empty_base, entrances=["native"])
+            empty_dual = client.call("presentTurn", **empty_base, entrances=["native", "ptc"])
+            empty_off = client.call("presentTurn", **empty_base, entrances=["native", "ptc"], includeInstruction=False)
+            assert empty_native["status"] == empty_dual["status"] == empty_off["status"] == "ready"
+            assert empty_native["instruction"] == empty_dual["instruction"]
+            assert "instruction" not in empty_off
+            for forbidden in ("run_code", "imports", "refs.", "system-inspect_ref", "system-collapse_", "system-expand_"):
+                assert forbidden not in empty_native["instruction"], f"Unexpected {forbidden!r} in default instruction"
         assert example.register_module(client, "files", module, config={"folder": scratch}) is None
         registration, = client.call("listApps")
         assert registration.pop("registrationId")
@@ -198,7 +223,6 @@ def verify_files(example, executable, consumer, fixtures):
                 "args": {"view_id": a["id"], "args": {"text": vectors["literal"], "wait": True}}}
         deferred = client.send("invokeNative", **held, timeoutMs=300)
         timed_value(lambda: (folder / "edit-entered").exists())
-        rejected(example, client, "METHOD_NOT_FOUND", "readReceipt", **locator)
         assert_duplicate(example.native_result(client.call("invokeNative", **held)))
         busy = example.invoke(client, original, tool_name, "busy", view_id=b["id"], args={"text": "never"})
         assert busy["status"] == "rejected" and not busy["admitted"] and busy["issue"]["code"] == "INVOCATION_BUSY"
@@ -284,6 +308,7 @@ def verify_files(example, executable, consumer, fixtures):
             client.layout_revision += 1
         assert example.apply_window_tool(client, prepared_folded, "system-expand_view", app_id=app["appId"],
                                          view_id=a["id"], invocation_id="expand-a") == {"status": "succeeded"}
+        assert app["instanceId"] not in client.window_notes
         assert client.call("inspectRef", turnId=folded_turn, address=a_address, mode="value")["issue"]["code"] == "REF_NOT_VISIBLE"
         assert client.call("releaseTurn", turnId=folded_turn) == {"cleanupIssues": []}
         try:
@@ -294,6 +319,15 @@ def verify_files(example, executable, consumer, fixtures):
             raise AssertionError("The next model request ignored its budget")
         assert client.current_turn is None
         full = example.prepare_turn(client, app)
+        # Wave 2 AC-GD-2: fold both A and B (zero extra observe/preview), close A, then verify:
+        # 1) failed observation preserves B's collapse preference;
+        # 2) App minimization skips observe and preserves B's collapse preference;
+        # 3) budget hints preserve B's collapse preference;
+        # 4) complete successful observation prunes closed A while keeping B folded!
+        assert example.apply_window_tool(client, full, "system-collapse_view", app_id=app["appId"],
+                                         view_id=a["id"], invocation_id="fold-a-before-close", note="stale-a") == {"status": "succeeded"}
+        assert example.apply_window_tool(client, full, "system-collapse_view", app_id=app["appId"],
+                                         view_id=b["id"], invocation_id="fold-b-survive", note="keep-b") == {"status": "succeeded"}
         closed = example.completed(example.apply_window_tool(client, full, "system-close_view", app_id=app["appId"],
                                                               view_id=a["id"], invocation_id="close-a"))
         assert closed["result"]["data"]["closed"] == "A.txt" and closed["removal"] == "unconfirmed"
@@ -315,8 +349,45 @@ def verify_files(example, executable, consumer, fixtures):
         (folder / "projection-fault").unlink()
         example.completed(example.invoke(client, full, f"{app['appId']}-File-refresh", "refresh", view_id=b["id"], args={}))
         assert client.call("releaseTurn", turnId=full[0]) == {"cleanupIssues": []}
+        # Complete successful observation prunes closed A while preserving still-open B's collapse preference.
         repaired = example.prepare_turn(client, app)
-        assert any("written once" in message["content"] for message in repaired[2])
+        assert example.view_key(a) not in client.window_notes.get(app["instanceId"], {})
+        assert client.window_notes.get(app["instanceId"], {}).get(example.view_key(b)) == "keep-b"
+        assert any("keep-b" in message["content"] for message in repaired[2])
+        # Minimizing App skips observe and preserves nested view collapse preferences.
+        assert example.apply_window_tool(client, repaired, "system-collapse_app", app_id=app["appId"],
+                                         invocation_id="fold-app", note="app-min") == {"status": "succeeded"}
+        assert client.call("releaseTurn", turnId=repaired[0]) == {"cleanupIssues": []}
+        minimized = example.prepare_turn(client, app)
+        assert client.window_notes[app["instanceId"]].get(example.view_key(b)) == "keep-b"
+        assert any("app-min" in message["content"] for message in minimized[2])
+        assert example.apply_window_tool(client, minimized, "system-expand_app", app_id=app["appId"],
+                                         invocation_id="expand-app") == {"status": "succeeded"}
+        assert client.call("releaseTurn", turnId=minimized[0]) == {"cleanupIssues": []}
+        # Budget hints preserve surviving collapse preferences; expanding B removes the now-empty instance dict.
+        after_app = example.prepare_turn(client, app, budget_hints=(b["id"],))
+        assert any("keep-b" in message["content"] for message in after_app[2])
+        assert example.apply_window_tool(client, after_app, "system-expand_view", app_id=app["appId"],
+                                         view_id=b["id"], invocation_id="expand-b") == {"status": "succeeded"}
+        assert app["instanceId"] not in client.window_notes
+        assert client.call("releaseTurn", turnId=after_app[0]) == {"cleanupIssues": []}
+        shown_b = example.prepare_turn(client, app)
+        assert any("written once" in message["content"] for message in shown_b[2])
+        # Failed observation during prepare_turn must NOT prune surviving view collapse preferences.
+        assert example.apply_window_tool(client, shown_b, "system-collapse_view", app_id=app["appId"],
+                                         view_id=b["id"], invocation_id="fold-b-fault", note="keep-on-fault") == {"status": "succeeded"}
+        (folder / "projection-fault").touch()
+        example.invoke(client, shown_b, f"{app['appId']}-File-refresh", "fault-again", view_id=b["id"], args={})
+        assert client.call("preview", app=app["app"])["status"] == "rejected"
+        assert client.call("releaseTurn", turnId=shown_b[0]) == {"cleanupIssues": []}
+        try:
+            example.prepare_turn(client, app)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("Expected degraded observation to fail prepare_turn")
+        assert client.window_notes.get(app["instanceId"], {}).get(example.view_key(b)) == "keep-on-fault"
+        (folder / "projection-fault").unlink()
         assert len((folder / "writes.jsonl").read_text().splitlines()) == 2
         (folder / "close-hold").touch()
         waiting = client.call("shutdown", timeoutMs=0)
@@ -454,7 +525,7 @@ def verify_chosen_routes(example, executable, consumer, fixtures):
             low_left, low_right = [item["observation"] for item in low_obs["apps"]]
             low_left_a = next(view for view in low_left["views"] if view["name"] == "A.txt")
             low_right_a = next(view for view in low_right["views"] if view["name"] == "A.txt")
-            low_selection = {"apps": [
+            low_selection = {"turnId": low_level, "apps": [
                 {"appId": low_left["appId"], "instanceId": low_left["instanceId"],
                  "views": [{"viewId": low_left_a["id"], "toolIds": low_left_a["toolIds"]}],
                  "refs": [], "closeViewIds": []},
@@ -462,6 +533,10 @@ def verify_chosen_routes(example, executable, consumer, fixtures):
                  "views": [{"viewId": low_right_a["id"], "toolIds": []}],
                  "refs": [{"viewId": low_right_a["id"], "refId": "content"}], "closeViewIds": []},
             ]}
+            bare = client.call("adoptTurn", turnId=low_level, selection={"apps": low_selection["apps"]})
+            assert bare["status"] == "rejected" and bare["issue"]["code"] == "TURN_SELECTION_INVALID" and bare["issue"].get("path") == "$.selection.turnId", bare
+            foreign = client.call("adoptTurn", turnId=low_level, selection={"turnId": "foreign-turn", "apps": low_selection["apps"]})
+            assert foreign["status"] == "rejected" and foreign["issue"]["code"] == "TURN_SELECTION_INVALID" and foreign["issue"].get("path") == "$.selection.turnId", foreign
             assert client.call("adoptTurn", turnId=low_level, selection=low_selection)["status"] == "adopted"
             unused = client.call("invokeNative", turnId=low_level, name="system-open_app", callId="low", args={"installation_id": "alpha"})
             assert unused["issue"]["code"] == "TOOL_UNAVAILABLE"
@@ -509,6 +584,7 @@ def verify_numeric(example, executable, consumer, fixtures):
 
 def verify_command(example, executable, examples):
     program = examples / "python-files.py"
+    vectors = json.loads((examples / "app-protocol-v9-vectors.json").read_text(encoding="utf-8"))
     command = [sys.executable, "-B", "-u", str(program)]
     with example.RuntimeClient(executable) as client:
         rejected(example, client, "PROTOCOL_UNSUPPORTED", "registerApp", installationId="never", name="python_files", command=command)
@@ -518,11 +594,7 @@ def verify_command(example, executable, examples):
         folder = Path(scratch)
         for name, text in (("A.txt", "Alpha"), ("B.txt", "Bravo")):
             (folder / name).write_text(text)
-        for key, expression, code, path in (("major-1", "major=1", "PROTOCOL_UNSUPPORTED", "$.major"),
-                                             ("major-2", "major=2", "PROTOCOL_UNSUPPORTED", "$.major"),
-                                             ("major-3", "major=3", "PROTOCOL_UNSUPPORTED", "$.major"),
-                                             ("major-4", "major=4", "PROTOCOL_UNSUPPORTED", "$.major"),
-                                             ("major-7", "major=7", "PROTOCOL_UNSUPPORTED", "$.major"),
+        for key, expression, code, path in (("incompatible-major", f'major={vectors["incompatibleMajor"]}', "PROTOCOL_UNSUPPORTED", "$.major"),
                                              ("missing-capability", "requires=('fixture-extra',)", "CAPABILITY_REQUIRED", "$.requires")):
             wrapper = folder / (key + ".py")
             wrapper.write_text('import runpy, sys\nrunpy.run_path(sys.argv[1])["run"](' + expression + ')\n')
@@ -610,7 +682,7 @@ def verify_turn_race(example, executable, fixtures):
             try:
                 timed_value(lambda: (folder / "sample-held").exists())
                 assert not waiting.done()
-                immature = client.call("adoptTurn", turnId=old_turn, selection={"apps": []})
+                immature = client.call("adoptTurn", turnId=old_turn, selection={"turnId": old_turn, "apps": []})
                 assert immature["status"] == "rejected" and immature["issue"]["code"] == "TURN_OBSERVE_INCOMPLETE"
                 assert client.call("releaseTurn", turnId=old_turn) == {"cleanupIssues": []}
                 with example.turn_scope(client) as new_turn:
@@ -622,7 +694,7 @@ def verify_turn_race(example, executable, fixtures):
                     choice = selected(snapshot, views=[view["id"] for view in snapshot["views"]], refs=[
                         {"viewId": ref["viewId"], "refId": ref["refId"]} for ref in snapshot["refs"]
                     ])
-                    assert client.call("adoptTurn", turnId=new_turn, selection={"apps": [choice]}) == {
+                    assert client.call("adoptTurn", turnId=new_turn, selection={"turnId": new_turn, "apps": [choice]}) == {
                         "status": "adopted", "turnId": new_turn, "cleanupIssues": [],
                     }
                     address = f"{fast['appId']}.work.text"
@@ -674,7 +746,7 @@ def verify_abandoned_reply_isolation(example, executable, fixtures):
                 observation = outcome["observation"]
                 assert [view["body"] for view in observation["views"] if view["id"] == "work"] == ["current original"]
                 assert "issue" not in client.call("listApps")[0], client.call("listApps")
-                assert client.call("adoptTurn", turnId=turn, selection={"apps": [selected(observation, views=["work"])]}) == {
+                assert client.call("adoptTurn", turnId=turn, selection={"turnId": turn, "apps": [selected(observation, views=["work"])]}) == {
                     "status": "adopted", "turnId": turn, "cleanupIssues": [],
                 }
             outcomes[mode] = {"lateIssue": late["issue"]["code"], "body": "current original",
@@ -899,7 +971,7 @@ if (!report.ok) process.exitCode = 1;
                     selection = selected(snapshot, views=[b["id"]], tools=b["toolIds"],
                                          refs=[{"viewId": a["id"], "refId": "people"}])
                     selection["views"].insert(0, {"viewId": a["id"], "toolIds": []})
-                    adopted = client.call("adoptTurn", turnId=turn, selection={"apps": [selection]})
+                    adopted = client.call("adoptTurn", turnId=turn, selection={"turnId": turn, "apps": [selection]})
                     assert adopted["status"] == "adopted", adopted
                     address = f'{app["appId"]}.{a["id"]}.people[0]["display.name"]'
                     described = client.call("inspectRef", turnId=turn, address=address, mode="schema")
@@ -974,7 +1046,6 @@ def main():
     parser.add_argument("consumer", type=Path)
     parser.add_argument("python_turn", type=Path, nargs="?")
     parser.add_argument("product_turn", type=Path, nargs="?")
-    parser.add_argument("--previous-stdio", type=Path, help="Independent previous-major stdio package consumer.")
     args = parser.parse_args()
     assert (args.python_turn is None) == (args.product_turn is None), "Provide both actual request artifacts for comparison."
     consumer = args.consumer.resolve()
@@ -988,20 +1059,6 @@ def main():
               "abandonedReplyIsolation": verify_abandoned_reply_isolation(example, executable, fixtures),
               "timeoutRecovery": verify_timeout_recovery(example, executable),
               "assemblies": verify_assemblies(example, executable, consumer, fixtures)}
-    if args.previous_stdio:
-        previous = args.previous_stdio.resolve()
-        old_client, _ = load_example(previous)
-        old_executable = previous / "node_modules" / ".bin" / "aotui-stdio"
-        with old_client.RuntimeClient(old_executable, default_timeout=8) as client:
-            assert client.desktop_id
-        for client_type, service in ((old_client, executable), (example, old_executable)):
-            try:
-                client_type.RuntimeClient(service, default_timeout=8)
-            except client_type.ProtocolError as failure:
-                assert failure.code == "PROTOCOL_UNSUPPORTED"
-            else:
-                raise AssertionError("Incompatible stdio peers completed the handshake")
-        report["mixedStdio"] = {"oldOld": True, "newNew": True, "rejectedBothDirections": True}
     if args.python_turn is not None:
         report["comparison"] = compare(json.loads(args.python_turn.read_text()), json.loads(args.product_turn.read_text()))
     print(json.dumps(report))

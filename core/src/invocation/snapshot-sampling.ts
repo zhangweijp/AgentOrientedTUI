@@ -1,5 +1,5 @@
 import { currentPublishedEpoch, currentPublishedSnapshot, isSnapshotSourceActive } from '../snapshot/store.js';
-import { SNAPSHOT_SCHEMA_VERSION, type AppIdentityReader, type SnapshotHold, type SnapshotStore, type StoredSnapshot } from '../snapshot/types.js';
+import type { AppIdentityReader, SnapshotHold, SnapshotStore, StoredSnapshot } from '../snapshot/types.js';
 import type { AppObservation, CancellationSignal, ExecutionResolver, Issue, PreviewResult, RetainedExecution } from './app-interaction-types.js';
 import { describeSnapshot, snapshotFailure, SnapshotRequestError } from './snapshot-selection.js';
 
@@ -173,7 +173,7 @@ export function createSnapshotOperations(store: SnapshotStore & AppIdentityReade
                 const source = hold.snapshot;
                 if (source.appId !== appId || source.instanceId !== instanceId)
                     snapshotFailure('APP_INSTANCE_MISMATCH', 'The sample belongs to a different App instance.');
-                if (source.schemaVersion !== SNAPSHOT_SCHEMA_VERSION || isSnapshotSourceActive(source) !== true)
+                if (isSnapshotSourceActive(source) !== true)
                     snapshotFailure('SNAPSHOT_UNAVAILABLE', 'The original sample source is stopped or unavailable.');
                 if (sample) {
                     const retained = store.getById(source.id);

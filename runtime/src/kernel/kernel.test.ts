@@ -16,21 +16,4 @@ describe('Kernel lifecycle entry points', () => {
         expect(() => kernel.getDesktop(id)).toThrow(expect.objectContaining({ code: 'DESKTOP_NOT_FOUND' }));
         await kernel.beginClose().completion;
     });
-
-    it('does not expose the retired snapshot, lock, or dispatcher Kernel APIs', () => {
-        const kernel = createRuntime();
-
-        for (const name of [
-            'acquireSnapshot',
-            'releaseSnapshot',
-            'execute',
-            'getSystemToolDefinitions',
-            'acquireLock',
-            'releaseLock',
-            'experimentalCreateAppScope',
-            'desktopManager', 'getAppInteraction',
-        ]) {
-            expect(kernel).not.toHaveProperty(name);
-        }
-    });
 });

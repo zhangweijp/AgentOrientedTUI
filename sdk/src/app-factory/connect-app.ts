@@ -181,11 +181,17 @@ function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: 
             void invoke(id, packet).catch(() => {});
             return;
         }
+        if (type === 'observe') {
+            if (!exact(packet, ['type', 'id'], ['knownSourceEpoch'])) return fail(id, invalidPacket);
+            const known = packet.knownSourceEpoch;
+            if (known !== undefined && (typeof known !== 'number' || !Number.isSafeInteger(known) || known < 1))
+                return fail(id, invalidPacket);
+            return opened && !signal.aborted ? sample(id, false, known) : fail(id, signal.aborted ? stopped :
+                { code: 'SNAPSHOT_UNAVAILABLE', message: 'The App has not opened.' });
+        }
         if (!exact(packet, ['type', 'id'])) return fail(id, invalidPacket);
         switch (type) {
             case 'open': return open(id);
-            case 'observe': return opened && !signal.aborted ? sample(id) : fail(id, signal.aborted ? stopped :
-                { code: 'SNAPSHOT_UNAVAILABLE', message: 'The App has not opened.' });
             case 'stop':
                 stop();
                 return reply(id, { status: 'done' });
@@ -245,12 +251,24 @@ function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: 
         void opening.catch(() => {});
     }
 
-    function sample(id: string, first = false) {
+    function sample(id: string, first = false, knownSourceEpoch?: number) {
         const publication = producer.nextPublication({ includeViewTypes: first });
         if ('failure' in publication) {
             const { sourceEpoch, issue } = publication.failure;
             const diagnostic = captureSnapshotPrepareIssue(issue);
             return first ? fail(id, diagnostic) : reply(id, { status: 'projection_failed', sourceEpoch, issue: { ...diagnostic } });
+        }
+        if (!first && knownSourceEpoch !== undefined && publication.draft.sourceEpoch === knownSourceEpoch) {
+            const unchanged = { status: 'unchanged', sourceEpoch: knownSourceEpoch };
+            try {
+                checkWireJson({ type: 'reply', id, ...identity, ...unchanged },
+                    { ...APP_WIRE_REPLY_ENVELOPE_LIMITS, capacityLabel: 'App reply envelope' });
+            } catch (error) {
+                if (!isSnapshotDataError(error)) throw error;
+                return fail(id, { code: 'TRANSPORT_MESSAGE_TOO_LARGE', message: error.message });
+            }
+            reply(id, unchanged);
+            return;
         }
         const result = { status: 'done', frame: appWireFrame(publication.draft), ...(publication.viewTypes === undefined ? {} : { viewTypes: publication.viewTypes }) };
         try {

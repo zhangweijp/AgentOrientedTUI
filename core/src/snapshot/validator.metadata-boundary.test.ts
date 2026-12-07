@@ -4,7 +4,6 @@ import { captureViewTypes, prepareSnapshotContent } from './validate-snapshot.js
 import { canonicalJson, measureJson } from './json.js';
 import { SNAPSHOT_RECEIVE_LIMITS } from './snapshot-support.js';
 import { compileToolParameters } from '../tool/tool-parameters.js';
-import { SNAPSHOT_SCHEMA_VERSION } from './types.js';
 
 const text = '中文😀\n"\\\u001b\ufffe';
 const refId = '["view","m:1","ref"]';
@@ -13,7 +12,6 @@ const empty = compileToolParameters({ type: 'object', properties: {} });
 if (!empty.ok) throw new Error('Fixture Tool schema must compile');
 const emptySchema = empty.contract.schema;
 const canonicalContentFixture = canonicalJson({
-    schemaVersion: 12,
     views: [{ toolIds: [toolId], canClose: false, id: 'view', viewInstanceId: 'm:1', type: 'Type', name: 'View', body: text }],
     refs: { [refId]: { valueSchema: { type: 'object' }, id: 'ref', ownerViewId: 'view', ownerViewInstanceId: 'm:1',
         value: { text } } },
@@ -22,12 +20,12 @@ const canonicalContentFixture = canonicalJson({
 } as any);
 const expected = {
     canonicalContent: canonicalContentFixture,
-    emptyCanonicalContent: '{"refs":{},"schemaVersion":12,"tools":{},"views":[]}',
+    emptyCanonicalContent: '{"refs":{},"tools":{},"views":[]}',
 };
 
 function fixture() {
     return {
-        schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId: 'app', instanceId: 'instance',
+        appId: 'app', instanceId: 'instance',
         sourceEpoch: 1,
         views: [{ toolIds: [toolId], canClose: false, id: 'view', viewInstanceId: 'm:1', type: 'Type', name: 'View', body: text }],
         refs: { [refId]: { valueSchema: { type: 'object' }, id: 'ref', ownerViewId: 'view', ownerViewInstanceId: 'm:1',

@@ -1,13 +1,13 @@
 import { expect, it } from 'vitest';
 import { SnapshotDataError } from './json.js';
 import { createSnapshotCore } from './store.js';
-import { SNAPSHOT_SCHEMA_VERSION, type MinimalViewType, type PreparedAppSnapshotDraft } from './types.js';
+import type { MinimalViewType, PreparedAppSnapshotDraft } from './types.js';
 
 const identity = { appId: 'editor', instanceId: 'instance' };
 const declarations: readonly MinimalViewType[] = [{ name: 'Page', multiplicity: 'single', id: 'page',
     contextual: false, hasClose: false, tools: [] }];
 const frame = (sourceEpoch: number, body: string): PreparedAppSnapshotDraft => ({
-    ...identity, schemaVersion: SNAPSHOT_SCHEMA_VERSION, sourceEpoch,
+    ...identity, sourceEpoch,
     views: [{ type: 'Page', id: 'page', viewInstanceId: 'm:1', name: 'Page', body, toolIds: [], canClose: false }],
     refs: {}, tools: {},
 });

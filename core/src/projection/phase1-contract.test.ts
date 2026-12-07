@@ -357,14 +357,13 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
         } finally { prepare.mockRestore(); f.dispose(); }
     });
 
-    it('rejects retired and unknown Ref fields before installation', () => {
+    it('rejects an unknown Ref field and freezes a valid array value', () => {
         const f = fixture(), key = 'original';
         const ref = { id:'data', value:1, valueSchema:{type:'number'} } as const;
         try {
-            for (const r of [{...ref, continuity:[1,1,1]}, {...ref, scope:'public'}, {...ref, itemType:'Number'}, {...ref, refType:''}, {...ref, array:true}]) {
-                expect(f.commit({...tab(key),refs:[r]} as AppFrameView).ok).toBe(false);
-
-            }
+            expect(f.commit({ ...tab(key), refs: [{ ...ref, unexpected: true }] } as AppFrameView)).toMatchObject({
+                ok: false, issue: { path: expect.stringContaining('.refs[0]') },
+            });
             const value = [1,2];
             expect(f.commit({...tab(key),refs:[{...ref,value,valueSchema:{type:'array',items:{type:'number'}}}]} as AppFrameView).ok).toBe(true);
             const result = f.sample();
@@ -372,12 +371,10 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             value.push(3);
             const frozen = Object.values(result.snapshot.refs)[0]!;
             expect(frozen.value).toEqual([1,2]);
-            expect(frozen).not.toHaveProperty('itemType');
-            expect(frozen).not.toHaveProperty('refType');
         } finally { f.dispose(); }
     });
 
-    it('accepts data beyond the retired Frame, depth and node quotas and guards real local allocations', () => {
+    it('publishes large local Frames within the allocation budget and recovers after rejecting oversized data', () => {
         const f = fixture({ contextual: true });
         const key = 'original';
         try {
@@ -393,7 +390,7 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             for (let i = 0; i <= LOCAL_JSON_LIMITS.maxDepth; i++) deep = { deep };
             expect(f.commit(tab(key), page('fresh', deep)).ok).toBe(false);
 
-            expect(f.projection.token().epoch).toBe(1);
+            expect(f.projection.token().epoch).toBe(3);
             expect(f.commit(tab(key)).ok).toBe(true);
             expect(f.sample()).toMatchObject({ status: 'published', snapshot: { views: [{ id: 'tab_2', viewInstanceId: 'm:2' }] } });
         } finally { f.dispose(); }
@@ -448,7 +445,7 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
                 expect(Object.getOwnPropertyDescriptor(result, 'cause')).toMatchObject({ enumerable: false, value: {
                     path: expect.stringContaining(secretKey), message: expect.stringMatching(/finite JSON/),
                 } });
-                expect(publication).toMatchObject({ failure: { sourceEpoch: epoch, issue } });
+                expect(publication).toMatchObject({ failure: { sourceEpoch: epoch + 1, issue } });
             } else {
                 expect(result.ok).toBe(true);
                 expect(publication).toMatchObject({ draft: { sourceEpoch: epoch + 1 } });
@@ -458,7 +455,7 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             const diagnostics = JSON.stringify([result, 'failure' in publication ? publication.failure : null, observed, latest]);
             expect(diagnostics).not.toContain(secretKey);
             expect(diagnostics).not.toContain(value);
-            expect(f.projection.token().epoch).toBe(epoch + (kind === 'capacity' ? 1 : 0));
+            expect(f.projection.token().epoch).toBe(epoch + 1);
             expect(f.commit(page(key, { healthy: true })).ok).toBe(true);
             expect(f.sample()).toMatchObject({ status: 'published', snapshot: { views: [{ viewInstanceId: first.snapshot.views[0]!.viewInstanceId }] } });
         } finally { f.dispose(); }
@@ -494,8 +491,8 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             }
             expect(projection.readViewId(anchor.type, anchor.key)).toBeUndefined();
 
-            expect(projection.token()).toEqual({ ready: true, epoch: 1 });
-            expect(projection.nextPublication()).toMatchObject({ failure: { sourceEpoch: 1, issue: { code: 'SNAPSHOT_CAPACITY' } } });
+            expect(projection.token()).toEqual({ ready: true, epoch: 2 });
+            expect(projection.nextPublication()).toMatchObject({ failure: { sourceEpoch: 2, issue: { code: 'SNAPSHOT_CAPACITY' } } });
 
             enabled = false;
             const recovered = commit([anchor, ...(mode === 'conditional' ? views : views.slice(0, 2))]);
@@ -505,7 +502,7 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             if (!('draft' in publication)) throw new Error(publication.failure.issue.message);
             expect(publication.draft.views[0]).toEqual(before);
             expect(publication.draft.views[1]!.toolIds).toHaveLength(mode === 'conditional' ? 0 : tools.length);
-            expect(publication.draft.sourceEpoch).toBe(2);
+            expect(publication.draft.sourceEpoch).toBe(3);
         } finally { projection.close(); }
     });
 

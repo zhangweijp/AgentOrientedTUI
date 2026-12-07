@@ -37,7 +37,7 @@ it('rejects CE-1a/1b/2/2b/3/7 in the actual SDK transaction, preserving opening/
         for (const [label, build] of bad) {
             const refusal = app.publish(build);
             expect(refusal, label).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_CAPACITY', message: expect.stringContaining('required >=') } });
-            expect(run.sample()).toMatchObject({ failure: { sourceEpoch: epoch, issue: { code: 'SNAPSHOT_CAPACITY' } } });
+            expect(run.sample()).toMatchObject({ failure: { sourceEpoch: ++epoch, issue: { code: 'SNAPSHOT_CAPACITY' } } });
             const repaired = app.publish(() => [good(), good('repair-' + opening)]);
             expect(repaired.ok).toBe(true);
             expect(run.sample()).toMatchObject({ draft: { sourceEpoch: ++epoch, views: [

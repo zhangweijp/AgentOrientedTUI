@@ -81,7 +81,7 @@ function bindApp(initial: FixtureApp) {
                 value: payload,
             }];
         }));
-        const result = core.committer.accept({ ...identity, schemaVersion: 12, sourceEpoch: ++epoch,
+        const result = core.committer.accept({ ...identity, sourceEpoch: ++epoch,
             views, refs, tools: Object.fromEntries(tools.map(tool => [tool.id, tool])),
             ...(context === undefined ? {} : { viewContexts: Object.fromEntries(views.filter(view => !view.static).map(view => [view.id, context])) }),
         } satisfies PreparedAppSnapshotDraft, epoch === 1 ? types : undefined);

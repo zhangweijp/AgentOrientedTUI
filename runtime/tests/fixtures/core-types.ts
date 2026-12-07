@@ -15,10 +15,6 @@ export function snapshotLifecycle() {
   // @ts-expect-error A Core must bind its App and instance at construction.
   createSnapshotCore({ maxCurrentBytes: 1024 });
   const core = createSnapshotCore(defaultLimits);
-  // @ts-expect-error Delivery-order confirmation is not part of the Core surface.
-  core.currentPublication();
-  // @ts-expect-error An existing Core cannot start a different instance.
-  core.lifecycle.startApp('notes', 'next');
   core.lifecycle.stop();
   core.lifecycle.dispose();
 }
@@ -40,10 +36,6 @@ export function publishAppFrame() {
   projection.publishTo(core.committer, [{ name: 'Guide', id: 'Guide', staticText: 'External declaration' }]);
   // @ts-expect-error The raw preparation method is private at runtime too.
   projection.prepare({ views: [], refs: [], tools: [] });
-  // @ts-expect-error There is no independent delivery confirmation or sequence.
-  projection.confirmsPublication({});
-  // @ts-expect-error Openings are installed only by committing a complete frame.
-  projection.prepareFrame([]);
   return committed.ok ? committed.viewId('Guide') : committed.issue;
 }
 export function publicSnapshotIssues(coordinator: AppProducer, envelope: SnapshotDraftEnvelope, diagnostic: Issue) {
@@ -75,10 +67,6 @@ export function declarationCategory(result: ToolParameterCompileResult) {
   }
   const unreachable: never = code;
   return unreachable;
-}
-export function noHistoricalReceiptLookup(client: InstanceInteraction, turnId: string, invocationId: string) {
-  // @ts-expect-error Historical receipt lookup has been retired.
-  client.readReceipt({ turnId, invocationId });
 }
 export const invoke = (turn: Turn, request: Invocation) => turn.invoke(request);
 export function noInstanceBypass(client: InstanceInteraction, request: Invocation) {

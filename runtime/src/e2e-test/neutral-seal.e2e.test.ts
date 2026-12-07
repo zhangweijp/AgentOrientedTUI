@@ -9,7 +9,7 @@ import type { AppExecutionBackend, AppExecutionProjection, ExecutionViewType } f
 
 const raw = fileURLToPath(new URL('./fixtures/neutral-raw.py', import.meta.url));
 const vectors: { viewTypes: ExecutionViewType[]; frame: AppExecutionProjection } =
-    JSON.parse(await readFile(new URL('../../examples/app-protocol-v8-vectors.json', import.meta.url), 'utf8'));
+    JSON.parse(await readFile(new URL('../../examples/app-protocol-v9-vectors.json', import.meta.url), 'utf8'));
 
 function custom(frame: AppExecutionProjection, viewTypes: readonly ExecutionViewType[]): AppExecutionBackend {
     return {
@@ -110,7 +110,7 @@ it.each([
         const first = await observeOne(turn, app);
         if (first.status !== 'observed') throw new Error(first.issue.message);
         const snapshot = first.observation;
-        const adopted = turn.adopt({ apps: [{
+        const adopted = turn.adopt({ turn, apps: [{
             appId: snapshot.appId, instanceId: snapshot.instanceId,
             views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
             refs: [{ viewId: 'work', refId: 'text' }], closeViewIds: [],
@@ -232,7 +232,7 @@ it('rejects Command leading UTF-8 BOM and duplicate decoded keys before JSON.par
             desktop.registerApp({
                 installationId: 'dup', name: 'dup',
                 command: ['python3', '-u', '-c',
-                    'import sys; sys.stdin.readline(); sys.stdout.write(\'{"type":"hello","protocol":"aotui-app","major":8,"dup_probe_sentinel":1,"\\\\u0064up_probe_sentinel":2}\\n\'); sys.stdout.flush()'],
+                    'import sys; sys.stdin.readline(); sys.stdout.write(\'{"type":"hello","protocol":"aotui-app","major":9,"dup_probe_sentinel":1,"\\\\u0064up_probe_sentinel":2}\\n\'); sys.stdout.flush()'],
             });
             await expect(desktop.openApp('dup')).rejects.toMatchObject({
                 code: 'INSTALL_FAILED', cause: { code: 'APP_PROTOCOL_INVALID' }, closeReport: { resourcesReleased: true },
@@ -250,7 +250,7 @@ for line in sys.stdin:
     req = json.loads(line)
     t = req["type"]
     if t == "hello":
-        print(json.dumps({"type":"hello","protocol":"aotui-app","major":8,"capabilities":[],"requires":[]}), flush=True)
+        print(json.dumps({"type":"hello","protocol":"aotui-app","major":9,"capabilities":[],"requires":[]}), flush=True)
     elif t == "initialize":
         ident = {"appId": req["appId"], "instanceId": req["instanceId"]}
         print(json.dumps({"type":"reply","id":req["id"],"status":"ready",**ident}), flush=True)
@@ -301,7 +301,7 @@ for line in sys.stdin:
             expect((writeTool.inputSchema.properties as Record<string, { enum?: string[] }>)['\uE000']?.enum).toEqual(['z', 'a']);
             expect(pingTool.inputSchema.required).toEqual([]);
             expect(pingTool.inputSchema.additionalProperties).toBe(false);
-            expect(turn.adopt({ apps: [{
+            expect(turn.adopt({ turn, apps: [{
                 appId: py.appId, instanceId: py.instanceId,
                 views: [{ viewId: 'fd_3', toolIds: [writeTool.id, pingTool.id] }], refs: [], closeViewIds: [],
             }] })).toMatchObject({ status: 'adopted' });

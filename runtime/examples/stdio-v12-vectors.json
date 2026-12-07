@@ -2,15 +2,15 @@
   "initialize": {
     "params": {
       "protocol": "aotui-stdio",
-      "majorVersion": 11
+      "majorVersion": 12
     },
     "result": {
       "protocol": "aotui-stdio",
-      "majorVersion": 11,
+      "majorVersion": 12,
       "capabilities": []
     }
   },
-  "unsupportedMajor": 10,
+  "unsupportedMajor": 99,
   "presentationCapability": {
     "required": "standard-presentation",
     "pureError": "PROTOCOL_UNSUPPORTED",
@@ -19,11 +19,7 @@
       "invokeNative"
     ]
   },
-  "retiredMethods": [
-    "readReceipt",
-    "releaseSample",
-    "readPublicRefs"
-  ],
+  "unknownMethod": "example.unknownMethod",
   "nativeRefEncoding": [
     {
       "name": "single explicit slot",
@@ -205,6 +201,7 @@
       "params": {
         "turnId": "turn-example",
         "selection": {
+          "turnId": "turn-example",
           "apps": []
         }
       },
@@ -235,6 +232,32 @@
       }
     }
   ],
+  "lowLevelSelectionOrigin": {
+    "missingTurnId": {
+      "selection": {
+        "apps": []
+      },
+      "errorCode": "TURN_SELECTION_INVALID",
+      "path": "$.selection.turnId"
+    },
+    "foreignTurnId": {
+      "selection": {
+        "turnId": "turn-other",
+        "apps": []
+      },
+      "errorCode": "TURN_SELECTION_INVALID",
+      "path": "$.selection.turnId"
+    },
+    "unexpectedField": {
+      "selection": {
+        "turnId": "turn-example",
+        "apps": [],
+        "extra": true
+      },
+      "errorCode": "TURN_SELECTION_INVALID",
+      "path": "$.selection.extra"
+    }
+  },
   "dataDomain": {
     "maxSafeJsonNumber": 9007199254740991,
     "exactNumericIdAcceptedRaw": [

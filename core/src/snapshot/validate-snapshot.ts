@@ -1,5 +1,5 @@
 import type { Issue } from '../errors.js';
-import { isInstanceName, isRefId, isToolName, isViewTypeName, SNAPSHOT_SCHEMA_VERSION } from './types.js';
+import { isInstanceName, isRefId, isToolName, isViewTypeName } from './types.js';
 import { canonicalJson, sameJson, copyJson, createJsonCopier, isSnapshotDataError, JsonCopyLimitError, measureWireJson, SnapshotDataError, type JsonCopyLimits } from './json.js';
 import { SNAPSHOT_RECEIVE_LIMITS, refKey } from './snapshot-support.js';
 import { checkAppWireProfile } from './app-wire-profile.js';
@@ -191,9 +191,8 @@ export function validateCapturedSnapshot(
 ): CapturedDraft {
     try {
         const root = obj(copied, '$');
-        exact(root, ['schemaVersion', 'appId', 'instanceId', 'sourceEpoch', 'views', 'refs', 'tools'], '$', ['viewContexts']);
+        exact(root, ['appId', 'instanceId', 'sourceEpoch', 'views', 'refs', 'tools'], '$', ['viewContexts']);
         const contexts = Object.hasOwn(root, 'viewContexts') ? obj(root.viewContexts!, '$.viewContexts') : undefined;
-        if (root.schemaVersion !== SNAPSHOT_SCHEMA_VERSION) fail('$.schemaVersion', 'Unsupported Snapshot schema version');
         const appId = str(root.appId, '$.appId');
         if (!isInstanceName(appId)) fail('$.appId', 'Invalid App ID');
         str(root.instanceId, '$.instanceId');
@@ -372,8 +371,8 @@ export function prepareSnapshotContent(
     if (!captured.ok) return captured;
     const { draft } = captured;
     try {
-        const { schemaVersion, views, refs, tools } = draft;
-        const content = { schemaVersion, views, refs, tools };
+        const { views, refs, tools } = draft;
+        const content = { views, refs, tools };
         const canonicalBudget = Math.max(0, Math.floor((retainedBudget - bytesOwned) / 2));
         const wireLimits = { ...SNAPSHOT_RECEIVE_LIMITS,
             maxCanonicalBytes: Math.min(canonicalBudget, SNAPSHOT_RECEIVE_LIMITS.maxApproxBytes), capacityLabel: 'Snapshot canonical content' };

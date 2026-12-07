@@ -120,7 +120,7 @@ it.each([
         const first = await observeOne(turn, app);
         if (first.status !== 'observed') throw new Error(first.issue.message);
         const snapshot = first.observation;
-        const selection = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, views: [{ viewId: 'work', toolIds: [snapshot.tools[0]!.id] }], refs: [{ viewId: 'work', refId: 'text' }], closeViewIds: [] }] });
+        const selection = turn.adopt({ turn, apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, views: [{ viewId: 'work', toolIds: [snapshot.tools[0]!.id] }], refs: [{ viewId: 'work', refId: 'text' }], closeViewIds: [] }] });
         if (selection.status !== 'adopted') throw new Error(selection.issue.message);
         const receiver = snapshot.views.find(view => view.toolIds.includes(snapshot.tools[0]!.id));
         expect(receiver).toBeDefined();

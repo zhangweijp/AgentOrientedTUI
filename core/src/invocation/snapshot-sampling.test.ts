@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AppProducer } from '../projection/coordinator.js';
+import { SnapshotDataError } from '../snapshot/json.js';
 import { createSnapshotCore } from '../snapshot/store.js';
 import type { SnapshotStoreOptions } from '../snapshot/types.js';
 import type { AppObservation } from './app-interaction-types.js';
@@ -255,8 +256,8 @@ describe('Sample and underlying data retention', () => {
             expect(previewCommittedApp(f.core.store, identity.appId, identity.instanceId)).toEqual({ status: 'previewed',
                 ...identity, views: source.views.map(({ toolIds: _, canClose: __, ...view }) => view),
             });
-            f.core.committer.reportPrepareFailure({ ...identity, sourceEpoch: f.producer.token().epoch,
-                issue: { code: 'SNAPSHOT_INVALID', message: 'render failed' } });
+            f.producer.commit(() => { throw new SnapshotDataError('SNAPSHOT_INVALID', '$', 'render failed'); });
+            f.producer.publishTo(f.core.committer);
             expect(previewCommittedApp(f.core.store, identity.appId, identity.instanceId)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
             expect(f.operations.sample(retain)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
             f.publish('recovered', 0);
@@ -274,8 +275,8 @@ describe('Sample and underlying data retention', () => {
             const observed = f.observe();
             const originalId = original.snapshot.id;
             f.publish('different');
-            f.core.committer.reportPrepareFailure({ ...identity, sourceEpoch: f.producer.token().epoch,
-                issue: { code: 'SNAPSHOT_INVALID', message: 'render failed' } });
+            f.producer.commit(() => { throw new SnapshotDataError('SNAPSHOT_INVALID', '$', 'render failed'); });
+            f.producer.publishTo(f.core.committer);
             expect(observed.observation.views.map(view => view.body)).toEqual(['before', 'before']);
             expect(f.core.store.getById(originalId).status).toBe('found');
             observed.owner.release();

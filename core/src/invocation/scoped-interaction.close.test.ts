@@ -79,7 +79,7 @@ function fixture(checkDispatch?: Parameters<typeof createHostedAppInteraction>[1
         if (app.status === 'rejected') throw Error(app.issue.message);
         const snapshot = app.observation;
         const views = snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds }));
-        const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, views: closeOnly ? [] : views, refs: [],
+        const adopted = turn.adopt({ turn, apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId, views: closeOnly ? [] : views, refs: [],
             closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id) }] });
         if (adopted.status === 'rejected') throw Error(adopted.issue.message);
         return { snapshot, turn };

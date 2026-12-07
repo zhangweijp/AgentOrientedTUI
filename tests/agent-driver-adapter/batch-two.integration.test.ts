@@ -42,7 +42,7 @@ async function adopt(desktop: IDesktop, apps: readonly RunningApp[], consumers?:
             if (observed.status === 'rejected') throw new Error(observed.issue.message);
             return observed.observation;
         });
-        const adopted = turn.adopt({ apps: snapshots.map(s => ({
+        const adopted = turn.adopt({ turn, apps: snapshots.map(s => ({
             appId: s.appId, instanceId: s.instanceId, views: s.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
             refs: s.refs.map(({ viewId, refId }) => ({ viewId, refId,
                 ...(consumers && s.appId === 'contacts' ? { consumers } : {}),

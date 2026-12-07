@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { canonicalJson, utf8Size } from '../snapshot/json.js';
 import { TOOL_SCHEMA_COMPILATION_BYTES } from '../snapshot/snapshot-support.js';
 import { createSnapshotCore } from '../snapshot/store.js';
-import { SNAPSHOT_SCHEMA_VERSION, type JsonValue } from '../snapshot/types.js';
+import type { JsonValue } from '../snapshot/types.js';
 import { compileToolParameters, getCapturedToolParameters } from './tool-parameters.js';
 
 const limit = TOOL_SCHEMA_COMPILATION_BYTES;
@@ -17,7 +17,7 @@ const declarations = (inputSchema: JsonValue) => [{ name: 'Note', multiplicity: 
 const identity = { appId: 'app', instanceId: 'run' };
 const toolId = JSON.stringify(['app', 'Note', 'read']);
 const draft = (inputSchema: JsonValue, seq: number) => ({
-  schemaVersion: SNAPSHOT_SCHEMA_VERSION, ...identity, sourceEpoch: seq,
+  ...identity, sourceEpoch: seq,
   views: [{ toolIds: [toolId], canClose: false, id: 'note_1', viewInstanceId: 'm:1', type: 'Note', name: 'Note', body: String(seq) }], refs: {},
   tools: { [toolId]: { multiplicity: 'multiple', id: toolId, name: 'read', viewType: 'Note',  description: 'Read', inputSchema } },
 });

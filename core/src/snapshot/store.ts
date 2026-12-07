@@ -1,5 +1,4 @@
 import type { Issue } from '../errors.js';
-import { SNAPSHOT_SCHEMA_VERSION } from './types.js';
 import type {
     JsonObject, StoredSnapshot, CommitResult, HoldResult, SnapshotCommitter, SnapshotCore,
     SnapshotHealth, SnapshotHold, SnapshotLookup, SnapshotRead,
@@ -21,6 +20,9 @@ const DEFAULT_HELD_SNAPSHOT_BYTES = 32 * 1024 * 1024;
 
 type LiveReader = (() => StoredSnapshot | undefined) & { epoch(): number | undefined; active(): boolean };
 type RejectionStatus = 'degraded' | 'retention-blocked';
+type SeenState = 'none' | 'accepted' | 'failed' | 'retention-blocked' | 'conflict';
+const sameIssue = (left: Issue, right: Issue): boolean =>
+    left.code === right.code && left.message === right.message && left.path === right.path;
 const liveReaders = new WeakMap<StoredSnapshot, WeakRef<LiveReader>>();
 
 const originalContexts = new WeakMap<StoredSnapshot, Readonly<Record<string, JsonObject>>>();
@@ -104,10 +106,11 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
     let heldBytes = 0;
     let lastIssue: Issue | undefined;
     let seenSourceEpoch = 0;
-    let acceptedEpoch = 0, mountHighWater = 0;
+    let seenState: SeenState = 'none';
+    let mountHighWater = 0;
     const entries = new Map<string, SnapshotEntry>();
     const readReady = Object.assign(() => status === 'ready' ? current?.snapshot : undefined, {
-        epoch: () => status === 'ready' ? acceptedEpoch : undefined,
+        epoch: () => status === 'ready' ? seenSourceEpoch : undefined,
         active: () => identity !== undefined && status !== 'stopped',
     });
     const isStopped = () => status === 'stopped';
@@ -142,15 +145,35 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
     function staleEpoch(): CommitResult {
         return rejected('SNAPSHOT_SEQUENCE_STALE', 'The sample predates the latest known App Commit');
     }
-    function recordFailureEpoch(sourceEpoch: number): boolean {
-        if (!Number.isSafeInteger(sourceEpoch) || sourceEpoch < seenSourceEpoch) return false;
-        seenSourceEpoch = sourceEpoch;
-        return true;
-    }
     function markDegraded(problem: Issue, nextStatus: RejectionStatus = 'degraded'): Issue {
         status = nextStatus;
         lastIssue = issue(problem.code, problem.message, problem.path);
         return lastIssue;
+    }
+    function epochConflict(message: string): CommitResult {
+        seenState = 'conflict';
+        const fault = markDegraded(issue('SNAPSHOT_SOURCE_EPOCH_CONFLICT', message), 'degraded');
+        return Object.freeze({ status: 'rejected', issue: fault });
+    }
+    function recordFailureAtEpoch(sourceEpoch: number, problem: Issue, allowZero = false): CommitResult {
+        if (!Number.isSafeInteger(sourceEpoch) || (allowZero ? sourceEpoch < 0 : sourceEpoch <= 0)) {
+            return rejected('SNAPSHOT_INVALID', 'Invalid source epoch', '$.sourceEpoch');
+        }
+        if (seenState !== 'none' && sourceEpoch < seenSourceEpoch) return staleEpoch();
+        const normalized = issue(problem.code, problem.message, problem.path);
+        if (seenState !== 'none' && sourceEpoch === seenSourceEpoch) {
+            if (seenState === 'conflict') return Object.freeze({ status: 'rejected', issue: lastIssue! });
+            if (seenState === 'accepted' || seenState === 'retention-blocked') {
+                return epochConflict('Published failure conflicts with healthy snapshot at the same source epoch');
+            }
+            if (lastIssue && sameIssue(normalized, lastIssue)) {
+                return Object.freeze({ status: 'rejected', issue: lastIssue });
+            }
+            return epochConflict('Conflicting failure diagnostic at the same source epoch');
+        }
+        seenSourceEpoch = sourceEpoch;
+        seenState = 'failed';
+        return Object.freeze({ status: 'rejected', issue: markDegraded(normalized, 'degraded') });
     }
 
     const lifecycle = Object.freeze({
@@ -183,9 +206,10 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
             if (!source || isStopped()) return rejected('APP_STOPPED', 'Snapshot Core is closed');
             if (envelope && (envelope.appId !== source.appId || envelope.instanceId !== source.instanceId))
                 return rejected('APP_INSTANCE_MISMATCH', 'Draft belongs to a different App instance');
-            if (envelope && !recordFailureEpoch(envelope.sourceEpoch)) return staleEpoch();
-            const fault = markDegraded(problem);
-            return Object.freeze({ status: 'rejected', issue: fault });
+            if (!envelope) {
+                return Object.freeze({ status: 'rejected', issue: issue(problem.code, problem.message, problem.path) });
+            }
+            return recordFailureAtEpoch(envelope.sourceEpoch, problem, false);
         },
         reportPrepareFailure(failure: Parameters<SnapshotCommitter['reportPrepareFailure']>[0]): CommitResult {
             const source = identity;
@@ -196,8 +220,7 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
             if (status === 'stopped') {
                 return rejected('APP_STOPPED', 'App instance stopped');
             }
-            if (!recordFailureEpoch(failure.sourceEpoch)) return staleEpoch();
-            return Object.freeze({ status: 'rejected', issue: markDegraded(failure.issue) });
+            return recordFailureAtEpoch(failure.sourceEpoch, failure.issue, true);
         },
         accept(input: unknown, declarations?: readonly MinimalViewType[]): CommitResult {
             const source = identity;
@@ -232,8 +255,7 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
                 if (!identity) return rejected('APP_STOPPED', 'Snapshot Core is closed');
                 const { envelope, issue: problem } = failure;
                 if (envelope?.appId === appId && envelope.instanceId === instanceId && status !== 'stopped') {
-                    if (!recordFailureEpoch(envelope.sourceEpoch)) return staleEpoch();
-                    markDegraded(problem);
+                    return recordFailureAtEpoch(envelope.sourceEpoch, problem, false);
                 }
                 return Object.freeze({ status: 'rejected', issue: issue(problem.code, problem.message, problem.path) });
             }
@@ -248,21 +270,30 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
             if (status === 'stopped') {
                 return rejected('APP_STOPPED', 'App instance has stopped');
             }
-            if (draft.sourceEpoch < seenSourceEpoch) return staleEpoch();
-            function rejectDraft(problem: Issue, nextStatus?: RejectionStatus): CommitResult {
+            if (seenState !== 'none' && draft.sourceEpoch < seenSourceEpoch) return staleEpoch();
+            function rejectDraft(problem: Issue, nextStatus: RejectionStatus = 'degraded'): CommitResult {
                 seenSourceEpoch = draft.sourceEpoch;
-                markDegraded(problem, nextStatus);
-                return Object.freeze({ status: 'rejected', issue: problem });
+                seenState = nextStatus === 'retention-blocked' ? 'retention-blocked' : 'failed';
+                const fault = markDegraded(problem, nextStatus);
+                return Object.freeze({ status: 'rejected', issue: fault });
             }
             // Execution equivalence includes private Context, compared separately from the public frame.
             const matchingContent = current?.canonical === data.canonicalContent ? current : undefined;
             const equal = matchingContent !== undefined && sameJson(matchingContent.viewContexts, draft.viewContexts);
-            if (current && draft.sourceEpoch === acceptedEpoch && !equal) {
-                return rejectDraft(issue('SNAPSHOT_SOURCE_EPOCH_CONFLICT',
-                    'Semantic data changed without advancing the source epoch'));
-            }
-            if (status === 'degraded' && draft.sourceEpoch === seenSourceEpoch) {
-                return Object.freeze({ status: 'rejected', issue: lastIssue! });
+            if (seenState !== 'none' && draft.sourceEpoch === seenSourceEpoch) {
+                if (seenState === 'conflict') {
+                    return Object.freeze({ status: 'rejected', issue: lastIssue! });
+                }
+                if (seenState === 'failed') {
+                    return epochConflict('Healthy snapshot conflicts with confirmed failure at the same source epoch');
+                }
+                if (seenState === 'accepted') {
+                    if (!equal) {
+                        return epochConflict('Semantic data changed without advancing the source epoch');
+                    }
+                    return Object.freeze({ status: 'unchanged', snapshot: current!.snapshot });
+                }
+                // seenState === 'retention-blocked': allow full validation and re-acceptance of the same healthy epoch once holds clear.
             }
             // Opening identities advance only when a frame is actually accepted.
             const previous = current?.snapshot;
@@ -272,12 +303,17 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
                 const old = oldViews.get(view.viewInstanceId);
                 const path = '$.views[' + i + ']';
                 const mount = Number(view.viewInstanceId.slice(2));
-                if (old ? old.id !== view.id || old.type !== view.type : mount <= mountHighWater)
+                if (old ? old.id !== view.id || old.type !== view.type : mount <= mountHighWater) {
+                    if (seenState === 'retention-blocked' && draft.sourceEpoch === seenSourceEpoch) {
+                        return epochConflict('Invalid View opening identity conflicts with prior healthy snapshot at the same source epoch');
+                    }
                     return rejectDraft(issue('SNAPSHOT_INVALID', 'Invalid View opening identity', path + '.viewInstanceId'));
+                }
                 mounts = Math.max(mounts, mount);
             }
             function acceptWatermarks() {
-                seenSourceEpoch = acceptedEpoch = draft.sourceEpoch;
+                seenSourceEpoch = draft.sourceEpoch;
+                seenState = 'accepted';
                 mountHighWater = mounts;
             }
             if (status === 'ready' && current && equal) {
@@ -293,7 +329,6 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
                 return rejectDraft(issue('SNAPSHOT_CAPACITY', 'Held snapshot budget prevents a safe commit (limit ' + maxHeldSnapshotBytes + ' bytes; required ' + (heldBytes + activeHolds * 192) + '); release old observations or wait for actual execution leases.'), 'retention-blocked');
             }
             const snapshot = Object.freeze({
-                schemaVersion: SNAPSHOT_SCHEMA_VERSION,
                 id: snapshotId(draft.appId, draft.instanceId, revision),
                 appId: draft.appId,
                 instanceId: draft.instanceId,
@@ -331,7 +366,7 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
             if (!identity) return Object.freeze({ status: 'stopped' });
             if (identity.appId !== appId) return Object.freeze({ status: 'unready' });
             const snapshot = readReady();
-            if (snapshot) return Object.freeze({ status: 'ready', snapshot });
+            if (snapshot) return Object.freeze({ status: 'ready', sourceEpoch: seenSourceEpoch, snapshot });
             if (status === 'degraded' || status === 'retention-blocked') {
                 return Object.freeze({
                     status: 'degraded',

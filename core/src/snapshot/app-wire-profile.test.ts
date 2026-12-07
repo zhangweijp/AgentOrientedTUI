@@ -63,9 +63,9 @@ describe('default App wire profile, separate from local capture and storage', ()
             expect(local.publishTo(core.committer, { includeViewTypes: true }).status).toBe('published');
             expect(core.store.inspect().currentBytes).toBeLessThan(64 * mib);
             expect(wire.commit(() => ({ views: [page(body)] }))).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_CAPACITY' } });
-            expect(wire.token().epoch).toBe(0);
+            expect(wire.token().epoch).toBe(1);
             expect(wire.commit(() => ({ views: [page('ready')] }))).toMatchObject({ ok: true });
-            expect(wire.nextPublication()).toMatchObject({ draft: { sourceEpoch: 1, views: [{ id: 'page_1', viewInstanceId: 'm:1' }] } });
+            expect(wire.nextPublication()).toMatchObject({ draft: { sourceEpoch: 2, views: [{ id: 'page_1', viewInstanceId: 'm:1' }] } });
         } finally { local.close(); wire.close(); core.lifecycle.dispose(); }
     }, 15000);
 
@@ -85,9 +85,9 @@ describe('default App wire profile, separate from local capture and storage', ()
             expect(p.publishTo(core.committer, { includeViewTypes: true }).status).toBe('published');
             const rejected = p.commit(build(800));
             expect(rejected).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_CAPACITY', message: expect.stringContaining('App wire draft') } });
-            expect(p.token().epoch).toBe(1);
+            expect(p.token().epoch).toBe(2);
             expect(p.commit(build(176)).ok).toBe(true);
-            expect(p.nextPublication()).toMatchObject({ draft: { sourceEpoch: 2 } });
+            expect(p.nextPublication()).toMatchObject({ draft: { sourceEpoch: 3 } });
             expect(p.readViewId(type, '175')).toBe('p_176');
             expect(p.publishTo(core.committer).status).toBe('published');
         } finally { p.close(); core.lifecycle.dispose(); }
@@ -103,7 +103,7 @@ describe('default App wire profile, separate from local capture and storage', ()
             p.defineViewTypes([{ name: 'Guide', staticText: 'x'.repeat(2 * mib - 4096) }, ...definitions]);
             expect(p.commit(() => ({ views: [{ type: 'Guide' }, page('ready')] })).ok).toBe(true);
             expect(p.nextPublication({ includeViewTypes: true })).toMatchObject({
-                draft: { sourceEpoch: 1, views: [{ viewInstanceId: 'm:1' }, { viewInstanceId: 'm:2' }] },
+                draft: { sourceEpoch: 2, views: [{ viewInstanceId: 'm:1' }, { viewInstanceId: 'm:2' }] },
                 viewTypes: [{ name: 'Guide' }, { name: 'Page' }],
             });
         } finally { p.close(); }
@@ -120,7 +120,7 @@ describe('default App wire profile, separate from local capture and storage', ()
                 message: expect.stringContaining('limit 10485760 UTF-8 bytes') } });
             expect(JSON.stringify(r)).not.toContain(key);
             expect(JSON.stringify(r)).not.toContain(secret);
-            expect(p.token().epoch).toBe(0);
+            expect(p.token().epoch).toBe(1);
         } finally { p.close(); }
     });
 });

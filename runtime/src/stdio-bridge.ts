@@ -18,7 +18,7 @@ export interface StandardStdio {
 }
 
 const protocol = 'aotui-stdio';
-const majorVersion = 11;
+const majorVersion = 12;
 const outputEvents = 'output-events';
 const commandApps = 'command-apps';
 const standardPresentation = 'standard-presentation';
@@ -158,8 +158,15 @@ export async function runStdioConnection(options: StdioOptions, standard?: Stand
             result = presentation.adopt(desktop, candidate.turn, id, params.presentation);
         } else {
             const selection = record(params.selection, 'selection');
-            only(selection, ['apps']);
-            result = candidate.turn.adopt({ apps: selection.apps as TurnSelection['apps'] });
+            only(selection, ['turnId', 'apps'], 'TURN_SELECTION_INVALID', '$.selection');
+            if (!candidate.turn.readObservations()) {
+                result = candidate.turn.adopt({ turn: candidate.turn, apps: [] });
+            } else if (typeof selection.turnId !== 'string' || selection.turnId !== id) {
+                return { status: 'rejected', issue: { code: 'TURN_SELECTION_INVALID',
+                    message: 'Choose from this Turn’s original observations.', path: '$.selection.turnId' } };
+            } else {
+                result = candidate.turn.adopt({ turn: candidate.turn, apps: selection.apps as TurnSelection['apps'] });
+            }
         }
         if (result.status === 'rejected') return result;
         preparing = undefined;

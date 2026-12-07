@@ -15,7 +15,7 @@ it('exposes shared validation, producer operations and trusted Host operations o
         'createFrameCopier', 'publicFrameIssue', 'appWireFrame', 'checkAppWireProfile', 'APP_WIRE_FRAME_LIMITS', 'APP_WIRE_VIEW_TYPES_LIMITS', 'APP_WIRE_REPLY_ENVELOPE_LIMITS',
     ].sort());
     expect(Object.keys(host).sort()).toEqual([
-        'APP_WIRE_FRAME_LIMITS', 'APP_WIRE_VIEW_TYPES_LIMITS', 'APP_WIRE_REPLY_ENVELOPE_LIMITS', 'checkAppWireProfile', 'INVOCATION_INPUT_LIMITS', 'publicFrameIssue', 'SNAPSHOT_SCHEMA_VERSION', 'captureViewTypes', 'captureSnapshotDraftEnvelope', 'createAppInteraction',
+        'APP_WIRE_FRAME_LIMITS', 'APP_WIRE_VIEW_TYPES_LIMITS', 'APP_WIRE_REPLY_ENVELOPE_LIMITS', 'checkAppWireProfile', 'INVOCATION_INPUT_LIMITS', 'publicFrameIssue', 'captureViewTypes', 'captureSnapshotDraftEnvelope', 'createAppInteraction',
         'createHostedAppInteraction', 'createSnapshotCore', 'createTurnCoordinator', 'parseRefAddress',
     ].sort());
 });
@@ -72,7 +72,7 @@ it('dispatches the original committed binding only through its adopted turn, the
         expect(JSON.stringify(snapshot)).not.toContain('private content');
         expect(snapshot.refs[0]).not.toHaveProperty('value');
         const { id } = snapshot.views[0];
-        const adopted = turn.adopt({ apps: [{
+        const adopted = turn.adopt({ turn, apps: [{
             appId: snapshot.appId, instanceId: snapshot.instanceId, views: [{ viewId: id, toolIds: [snapshot.tools[0].id] }],
             refs: [{ viewId: id, refId: 'secret' }], closeViewIds: [],
         }] });

@@ -93,6 +93,9 @@ export function captureExecutionReply(input: unknown, discriminator: Discriminat
                 // The Receiver checks the complete frame and sealed declarations.
                 if (!exact(value, fields, ['frame', 'viewTypes', 'cleanup'])) return;
                 break;
+            case 'unchanged':
+                if (!exact(value, [...fields, 'sourceEpoch']) || !isSourceEpoch(value.sourceEpoch)) return;
+                break;
             case 'failed':
                 if (!exact(value, [...fields, 'issue'], ['cleanup']) || !issue(value.issue)) return;
                 break;

@@ -3,7 +3,7 @@ import { canonicalJson, copyJson, utf8Size } from './json.js';
 import { createSnapshotCore } from './store.js';
 import { refKey } from './snapshot-support.js';
 import { prepareSnapshotContent } from './validate-snapshot.js';
-import { SNAPSHOT_SCHEMA_VERSION, type JsonValue, type PreparedAppSnapshotDraft, type SnapshotCore } from './types.js';
+import type { JsonValue, PreparedAppSnapshotDraft, SnapshotCore } from './types.js';
 import { compileToolParameters } from '../tool/tool-parameters.js';
 
 const fixtureJsonSchema = { anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'null' }, { type: 'object' }, { type: 'array', items: {} }] };
@@ -20,7 +20,7 @@ if (!refParameters.ok) throw new Error('Invalid Ref fixture');
 
 function draft(sourceEpoch = 1, valueA: JsonValue = { value: 'A' }, a = mountA): PreparedAppSnapshotDraft {
     return {
-        schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId, instanceId,
+        appId, instanceId,
         sourceEpoch,
         views: [['fd_' + a.slice(2), a], ['fd_2', mountB]].map(([id, viewInstanceId]) => ({
             toolIds: [toolId], canClose: false, id, viewInstanceId, type: 'FileDetail', name: id, body: '[File](file)',
@@ -47,7 +47,7 @@ function start(options: Omit<Parameters<typeof createSnapshotCore>[0], 'appId' |
 function publish(core: SnapshotCore, input = draft()) {
     const result = core.committer.accept(input, core.store.inspect().currentSnapshots ? undefined : [{ name: 'FileDetail', multiplicity: 'multiple', contextual: false, hasClose: true, tools: [{name:'inspect', description:'Inspect', inputSchema: refParameters.contract.schema}] }]);
     expect(result.status).toBe('published');
-    if (result.status !== 'published' || result.snapshot.schemaVersion !== SNAPSHOT_SCHEMA_VERSION) throw new Error('Expected a committed snapshot');
+    if (result.status !== 'published') throw new Error('Expected a committed snapshot');
     return result.snapshot;
 }
 const keyA = refKey('fd_1', mountA, 'file');

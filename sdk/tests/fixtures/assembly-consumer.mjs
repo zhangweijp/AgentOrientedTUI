@@ -182,7 +182,7 @@ try {
         assert.equal(result.status, 'observed');
         return [result.observation.appId, result.observation];
     }));
-    assert.deepEqual(prior.adopt({ apps: [...previous.values()].map(select) }), { status: 'adopted', cleanupIssues: [] });
+    assert.deepEqual(prior.adopt({ turn: prior, apps: [...previous.values()].map(select) }), { status: 'adopted', cleanupIssues: [] });
     assert.throws(() => desktop.beginTurn(), { code: 'TURN_ACTIVE_EXISTS' });
     const list = selectedViewId;
     const reopenedList = 'billing_export_2026_11_4';
@@ -249,13 +249,12 @@ try {
     assert.deepEqual([...broken.observations.keys()], [managed.appId, local.app.appId]);
     const [failedPreparation] = broken.preparations;
     assert.equal(failedPreparation.isCurrent, false);
-    assert.equal(failedPreparation.adopt({ apps: [...broken.observations.values()].map(select) }).issue.code, 'TURN_NOT_ACTIVE');
+    assert.equal(failedPreparation.adopt({ turn: failedPreparation, apps: [...broken.observations.values()].map(select) }).issue.code, 'TURN_NOT_ACTIVE');
     const recovered = await run('recovered');
     assert.ifError(recovered.error);
     assert.equal(recovered.requests.length, 1);
     assert.notEqual(delivered[0].turnId, delivered.at(-1).turnId, 'A later request uses a different Turn');
     assert.equal(new Set(delivered.map(({ request }) => request.invocationId)).size, delivered.length);
-    for (const owner of owners) assert.equal('readReceipt' in owner.app, false);
     const recovery = recovered.requests[0];
     const listMessages = viewBlocksOf(recovery.messages).filter(block => block.startsWith('<view view_id="' + reopenedList + '"')).map(content => ({ content }));
     assert.equal(listMessages.length, 1);

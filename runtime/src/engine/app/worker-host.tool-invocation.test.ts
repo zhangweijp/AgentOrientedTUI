@@ -186,7 +186,7 @@ async function start(options: { toolsEnabled?: boolean; source?: string } = {}) 
             const observed = await observeOne(turn, host.interaction);
             if (observed.status !== 'observed') throw new Error(observed.issue.code + ': ' + observed.issue.message);
             const snapshot = observed.observation;
-            const result = turn.adopt({ apps: [selection(snapshot)] });
+            const result = turn.adopt({ turn, apps: [selection(snapshot)] });
             if (result.status !== 'adopted') throw new Error(result.issue.code + ': ' + result.issue.message);
             return { snapshot, turn };
         } finally { if (!turn.isCurrent) turn.release(); }
@@ -286,7 +286,7 @@ it('rejects a Tool the Host did not select before dispatch', async () => {
         const observed = await observeOne(turn, run.host.interaction);
         if (observed.status !== 'observed') throw Error(observed.issue.message);
         const { observation: snapshot } = observed;
-        expect(turn.adopt({ apps: [{ ...selection(snapshot),
+        expect(turn.adopt({ turn, apps: [{ ...selection(snapshot),
             views: snapshot.views.map(view => ({ viewId: view.id, toolIds: [] })),
         }] })).toMatchObject({ status: 'adopted' });
         expect(await turn.invoke(run.request(snapshot, 'denied'))).toMatchObject(receiptIssue('TOOL_UNAVAILABLE', false));
