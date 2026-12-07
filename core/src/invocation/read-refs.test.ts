@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createSnapshotCore } from '../snapshot/store.js';
 import { refKey, REF_READ_ADDRESS_LIMITS } from '../snapshot/snapshot-support.js';
-import { SNAPSHOT_SCHEMA_VERSION, type JsonObject, type JsonValue } from '../snapshot/types.js';
+import type { JsonObject, JsonValue } from '../snapshot/types.js';
 import { refSelectionKey, type RefArgumentSource } from '../tool/snapshot-value-arguments.js';
 import { inspectTurnRef, readTurnRefs } from './read-refs.js';
 
@@ -9,7 +9,7 @@ function sample(appId: string, entries: readonly { id: string; value: JsonValue;
     const instanceId = 'run', viewId = 'file', viewInstanceId = 'm:1';
     const core = createSnapshotCore({ appId, instanceId });
     try {
-        const result = core.committer.accept({ schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId, instanceId,
+        const result = core.committer.accept({ appId, instanceId,
             sourceEpoch: 1,
             views: [{ id: viewId, viewInstanceId, type: 'File', name: 'File', body: '', toolIds: [], canClose: false }],
             tools: {}, refs: Object.fromEntries(entries.map(entry => [refKey(viewId, viewInstanceId, entry.id), {

@@ -45,11 +45,11 @@ console.log(JSON.stringify(await runManagedHost(process.argv[2], process.env.AOT
     const managedOutput = await run([managedRunner, hostApp],
         'independent TypeScript Host adopts the published candidate and executes Native values and Ref slots');
     facts.standardHost = JSON.parse(managedOutput.stdout);
-    const wireApp = path.join(folder, 'independent-v8');
+    const wireApp = path.join(folder, 'independent-v9');
     await fs.mkdir(wireApp);
-    await fs.copyFile(new URL('./fixtures/raw-app-v8.mjs', import.meta.url), path.join(wireApp, 'app.mjs'));
-    const vectors = JSON.parse(await fs.readFile(path.join(consumer, 'node_modules/@aotui/runtime/examples/app-protocol-v8-vectors.json'), 'utf8'));
-    await fs.writeFile(path.join(wireApp, 'app-protocol-v8-vectors.json'), JSON.stringify(vectors));
+    await fs.copyFile(new URL('./fixtures/raw-app-v9.mjs', import.meta.url), path.join(wireApp, 'app.mjs'));
+    const vectors = JSON.parse(await fs.readFile(path.join(consumer, 'node_modules/@aotui/runtime/examples/app-protocol-v9-vectors.json'), 'utf8'));
+    await fs.writeFile(path.join(wireApp, 'app-protocol-v9-vectors.json'), JSON.stringify(vectors));
     const wireRunner = path.join(folder, 'wire-runner.mjs');
     await fs.writeFile(wireRunner, `import assert from 'node:assert/strict';
 import { createRuntime } from '@aotui/runtime';
@@ -57,8 +57,8 @@ import { adoptPresentation, projectDesktop } from '@aotui/runtime/adapters';
 const runtime = createRuntime();
 try {
  const desktop = await runtime.createDesktop();
- desktop.registerApp({ installationId: 'wire-v7', name: 'protocol_baseline', modulePath: process.argv[2] });
- const app = await desktop.openApp('wire-v7');
+ desktop.registerApp({ installationId: 'wire-fixture', name: 'protocol_baseline', modulePath: process.argv[2] });
+ const app = await desktop.openApp('wire-fixture');
  const turn = desktop.beginTurn();
  const observed = await turn.observe([app]);
  assert.equal(observed.apps[0].observation.views[1].body, 'Ready');
@@ -77,7 +77,7 @@ try {
  const closing = await app.beginClose().wait();
  assert.equal(closing.report.resourcesReleased, true);
  assert.equal(closing.report.appCleanup[0].status, 'completed');
- console.log(JSON.stringify({ protocol: 'aotui-app', major: 8, handlerEntries: result.result.result.data.entered, resourcesReleased: true }));
+ console.log(JSON.stringify({ protocol: 'aotui-app', major: 9, handlerEntries: result.result.result.data.entered, resourcesReleased: true }));
 } finally { assert.equal((await runtime.beginClose().completion).resourcesReleased, true); }
 `);
     const hostImports = path.join(folder, 'host-imports.mjs');
@@ -87,8 +87,8 @@ registerHooks({ resolve(specifier, context, next) {
     return next(specifier, context);
 } });`);
     const wireOutput = await run(['--import', hostImports, wireRunner, path.join(wireApp, 'app.mjs')],
-        'packaged Host and Worker run an independent v8 App with SDK and Producer imports disabled');
-    facts.v8Wire = JSON.parse(wireOutput.stdout);
+        'packaged Host and Worker run an independent v9 App with SDK and Producer imports disabled');
+    facts.v9Wire = JSON.parse(wireOutput.stdout);
     const bridgeFixture = path.join(folder, 'stdio-assembly.mjs');
     await fs.copyFile(new URL('./fixtures/stdio-assembly.mjs', import.meta.url), bridgeFixture);
     facts.stdio = {};

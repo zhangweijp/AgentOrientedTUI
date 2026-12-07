@@ -6,6 +6,7 @@ import type { AppDiscoveryInfo, CloseWaitResult, IDesktop, RunningApp } from '..
 import { captureSystemInput, PRESENTATION_WIRE_LIMITS, SYSTEM_TOOLS, toolReceivers, type AppTarget,
     type PresentationAdoption, type PresentationPlan, type SystemRoute, type ToolEntrance, type ViewTarget } from './desktop-presentation.js';
 import { routeBusinessInvocation, type BusinessReceivers } from './native-invocation.js';
+import { guardModelInspectRef } from './inspect-ref-guard.js';
 import { DESKTOP_TOOL_NAMES, projectToolNames } from './public-tool-name.js';
 
 export type WindowState = Readonly<{ appCollapsed: boolean; viewCollapsed?: boolean }>;
@@ -15,7 +16,13 @@ export type WindowTransition = Readonly<{ kind: 'windowTransition' }> & (
     | Readonly<{ action: 'collapseView'; target: ViewTarget; note: string }>
     | Readonly<{ action: 'expandView'; target: ViewTarget }>
 );
-export type NativeInvocationOptions = WaitOptions & Readonly<{ windowState?: WindowState }>;
+export type NativeInvocationOptions = WaitOptions & Readonly<{
+    windowState?: WindowState;
+    /** Program readers (e.g. PTC `tools["system-inspect_ref"]`) bypass the 32 KiB model direct-read cap. */
+    inspectRefAudience?: 'model' | 'program';
+    /** Whether `run_code` is actually delivered in the current turn (controls overflow guidance wording). */
+    consoleAvailable?: boolean;
+}>;
 
 type Rejected = Readonly<{ kind: 'rejected'; issue: Issue }>;
 type BusinessResult = Readonly<{ kind: 'invocation'; result: InvokeResult; removal?: 'unconfirmed' }> | Rejected;
@@ -351,12 +358,17 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
         if (!turn.isCurrent) return inactiveCall();
         if (route.name === 'system-inspect_ref') {
             const address = capture.value.address as string;
+            const mode = capture.value.mode as 'schema' | 'value';
             const source = appRoutes.get(parseRefAddress(address)!.appId as AppID);
             if (source) {
                 const entry = allowedEntry(source.installationId);
                 if ('kind' in entry) return entry;
             }
-            return { kind: 'inspectRef', result: turn.inspectRef(address, capture.value.mode as 'schema' | 'value') };
+            const raw = turn.inspectRef(address, mode);
+            const result = options?.inspectRefAudience === 'program'
+                ? raw
+                : guardModelInspectRef(turn, address, mode, raw, { consoleAvailable: options?.consoleAvailable === true });
+            return { kind: 'inspectRef', result };
         }
         if (route.name === 'system-open_app') {
             const target = route.targets.find(item => item.installationId === installationId);
@@ -424,14 +436,6 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
         if (problem) return problem;
         const collapseNote = typeof note === 'string' ? note : '';
         if (isViewTarget(target)) {
-            const app = desktop.getRunningApp(target.appId, target.instanceId);
-            if (app.status === 'rejected') return { kind: 'rejected', issue: app.issue };
-            const preview = await app.app.preview();
-            const later = checkTarget();
-            if (later) return later;
-            if (preview.status === 'rejected') return { kind: 'rejected', issue: preview.issue };
-            if (!preview.views.some(view => view.id === target.viewId && view.viewInstanceId === target.viewInstanceId))
-                return reject('VIEW_INSTANCE_REVOKED', 'The selected View closed or was replaced.');
             return expand ? { kind: 'windowTransition', action: 'expandView', target } :
                 { kind: 'windowTransition', action: 'collapseView', target, note: collapseNote };
         }

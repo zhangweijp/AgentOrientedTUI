@@ -161,7 +161,7 @@ export default createApp({app_name:'b2receipt',initialize(a){
                         const {observation}=observed;
                         const {appId,instanceId}=observation;
                         const aux=observation.views.find(v=>v.type==='Aux')!;assert.equal(aux.canClose,true);
-                        const selected=turn.adopt({apps:[{appId,instanceId,views: [],refs:[],closeViewIds:[aux.id]}]});
+                        const selected=turn.adopt({turn,apps:[{appId,instanceId,views: [],refs:[],closeViewIds:[aux.id]}]});
                         assert.equal(selected.status,'adopted');
                         assert.deepEqual(selected.cleanupIssues,[]);
                         const probe=observation.tools.find(t=>t.name==='probe')!;

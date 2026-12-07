@@ -27,7 +27,7 @@ try {
         const view = snapshot.views.find(candidate => candidate.id === 'note');
         const tool = snapshot.tools.find(candidate => candidate.name === 'edit');
         if (!view || !tool) throw new Error('The Notes page and its edit tool must be available.');
-        const adopted = turn.adopt({ apps: [{
+        const adopted = turn.adopt({ turn, apps: [{
             appId: app.appId, instanceId: app.instanceId, views: [{ viewId: view.id, toolIds: [tool.id] }], refs: [], closeViewIds: [],
         }] });
         if (adopted.status === 'rejected') throw new Error(adopted.issue.message);
@@ -52,7 +52,7 @@ console.log(JSON.stringify({ ...answer, resourcesReleased: close.resourcesReleas
 
 ## 观察与调用
 
-`preview` 供纯查看。正式请求用 `desktop.beginTurn()` 同步取得一个 Preparing Turn，再用 `turn.observe(apps)` 一次结算各原实例的观察结果。成功项提供同源页面、Tool 和 Ref 元数据。低级 `turn.adopt(selection)` 按 `views: [{ viewId, toolIds }]` 逐页选择工具。`refs` 随正文选择，`closeViewIds` 在采用时可独立选择。选择失败时可在同一 Preparing Turn 修正后重试。`observe([])` 和显式空选择也可以完成流程。
+`preview` 供纯查看。正式请求用 `desktop.beginTurn()` 同步取得一个 Preparing Turn，再用 `turn.observe(apps)` 一次结算各原实例的观察结果。成功项提供同源页面、Tool 和 Ref 元数据。低级 `turn.adopt({ turn, apps })` 必填来源 `turn`，并按 `views: [{ viewId, toolIds }]` 逐页选择工具。`refs` 随正文选择，`closeViewIds` 在采用时可独立选择。选择失败时可在同一 Preparing Turn 修正后重试。`observe([])` 和带原 `turn` 的显式空选择也可以完成流程。
 
 适配器可以在观察结算后、采用或释放前，通过原 `turn.readObservations()` 读回只读观察。`desktop.ownsTurn(turn)` 按原对象检查归属，`turn.id` 提供在该轮内使用的收据定位字段。用同版本的标准适配器处理原对象时，两份 Runtime 可以共享或各自安装 Core。
 
@@ -81,7 +81,7 @@ Runtime 私有持有原观察的 Context，执行端检查它仍是同一次打�
 
 可信 Host 观察健康帧时取得正文、工具与可关闭页面，以及公开 Ref 的描述。Host 在采用 Turn 时选择可用的工具、Ref 和关闭动作。远端 stdio Host 在提交前作审批与调度决策。`toolsEnabled: false` 保留正文和 Ref 描述，同时关闭工具和页面关闭资格。Core 保留真实受理与按原轮防重事实，单 App 同时只执行一个业务操作。
 
-升级时请移除 `createDesktop` 的 `policyForApp` 和 `openApp` 的 `policy`。这些键会得到 `CONFIG_INVALID`。会话控制由宿主处理，App handler 负责业务权限与状态检查。
+宿主负责会话权限，在采用 Turn 时选定每项授权。App handler 负责业务权限与状态检查。
 
 Receipt 有三种已受理终态。completed 携带业务结果，rejected 确认未进入处理函数，unknown 表示终态结果无法确认。未受理的 rejected 带 admitted: false；已受理但等待先结束时返回 pending，业务仍可在途。首次直接交付不可用时返回带 admitted: true 及原身份的 unavailable。Runtime 不保存供事后点读的历史结果；Host 只保存实际收到的直接结果。原轮同一 App 实例再次提交已受理的局部 ID 返回 INVOCATION_ALREADY_ADMITTED，事前拒绝的 ID 可修正后使用。新轮可各自使用同一局部 ID，但不会确认旧操作未生效；结果不确定时先检查应用视图或业务记录，不能确认原操作效果时不要盲目重试。业务执行和后续投影故障分别判断。
 
@@ -97,17 +97,17 @@ App、Desktop 和 Runtime 均提供 `beginClose()`。同次关闭共享一个 Ha
 
 ## Command 与自定义后端
 
-用 `registerApp({ installationId, name, command, config })` 启动本地 JSON Lines App。`command` 是固定可执行文件及参数。App 协议 v8 在 `open` 交付声明与首帧，后续按需读取当前 Frame。Node Worker 加载 App 的 `connect(send)` 并与它交换同一纯数据协议。Runtime 负责正式观察的历史持有。默认 App Wire Profile（方案 A）将单 App 原始入站 Frame 与 Receiver 展开后 Draft 均约束在 `10 MiB` 紧凑 UTF-8 / `200,000` 节点 / `128` 深度内，首帧 `viewTypes` 声明约束在 `2 MiB` / `20,000` 节点 / `32` 深度内，业务 `ToolResult` 约束在 `520 KiB`（与 PTC Console `544 KiB` 管道帧对齐；PTC 子调用入参另保留 `128 KiB` 累计键/字符串 UTF-8 载荷、`5,000` 节点、`32` 深度的窄本地护栏，大值可通过 Native 工具的 `refSlots` 传递），空载 `SnapshotStore` 保持默认 `64 MiB`，独立非 wire 本地 Core 仍保留其 `96 MiB approx / 2M 节点 / 160 深度` 本地护栏。Command 单行实传字节由 `worker.commandMaxLineBytes` 约束（默认 `16 MiB`，合法范围 `1 B ~ 64 MiB`）；显式调窄该值时，Command 通道实际可承载的单帧与调用上限同步收窄（如 `4 KiB` 窄部署）。Node Worker 检查实际 structured clone 的数据结构和分配估算（`48 MiB approx` / `1,048,576` 节点 / `164` 深度）。Python Files 可以用标准库直接运行。 [aotui-app v8 协议](examples/app-protocol-v8.md) · [Python App](examples/python-files.py)
+用 `registerApp({ installationId, name, command, config })` 启动本地 JSON Lines App。`command` 是固定可执行文件及参数。App 协议 v9 在 `open` 交付声明与首帧，后续按需读取当前 Frame（每次健康提交、确认发布故障与故障恢复均单调递增 `sourceEpoch`）。Node Worker 加载 App 的 `connect(send)` 并与它交换同一纯数据协议。Runtime 负责正式观察的历史持有。默认 App Wire Profile（方案 A）将单 App 原始入站 Frame 与 Receiver 展开后 Draft 均约束在 `10 MiB` 紧凑 UTF-8 / `200,000` 节点 / `128` 深度内，首帧 `viewTypes` 声明约束在 `2 MiB` / `20,000` 节点 / `32` 深度内，业务 `ToolResult` 约束在 `520 KiB`（与 PTC Console `544 KiB` 管道帧对齐；PTC 子调用入参另保留 `128 KiB` 累计键/字符串 UTF-8 载荷、`5,000` 节点、`32` 深度的窄本地护栏，大值可通过 Native 工具的 `refSlots` 传递），空载 `SnapshotStore` 保持默认 `64 MiB`，独立非 wire 本地 Core 仍保留其 `96 MiB approx / 2M 节点 / 160 深度` 本地护栏。Command 单行实传字节由 `worker.commandMaxLineBytes` 约束（默认 `16 MiB`，合法范围 `1 B ~ 64 MiB`）；显式调窄该值时，Command 通道实际可承载的单帧与调用上限同步收窄（如 `4 KiB` 窄部署）。Node Worker 检查实际 structured clone 的数据结构和分配估算（`48 MiB approx` / `1,048,576` 节点 / `164` 深度）。Python Files 可以用标准库直接运行。 [aotui-app v9 协议](examples/app-protocol-v9.md) · [Python App](examples/python-files.py)
 
 自定义后端通过 `createRuntime({ executionBackends })` 注册。每次 `start(launch, emit)` 同步交回该实例唯一的执行 Handle。完成回复关联原请求和原实例，接收端按同一数据合同校验 Node Worker、Command 和自定义后端的 Frame。调用携带同一次原 opening、固定操作和原 Context，由后端核对当前 opening。`terminate()` 请求终止，`channelEnded` 确认完整回执已经交付或通道故障，`exited` 报告实际退出并排空通道。宿主据实际退出归还执行资源。
 
-## Python Host 与 stdio v11
+## Python Host 与 stdio v12
 
-v10 握手明确拒绝；原 readReceipt 方法已退休，v11 返回 METHOD_NOT_FOUND。App Wire 保持 v8。
+低层 `adoptTurn` 的 `selection` 携带原观察的 `turnId`，与外层 `turnId` 一致。使用当次 `invoke` 响应获取调用收据。
 
 安装包提供带官方呈现模块的 `aotui-stdio`。嵌入 Node 时，用 `@aotui/runtime/stdio` 的 `runStdio({ runtime, input, output, signal? })` 装配纯语义连接，或从 `@aotui/runtime/adapters` 调用 `runStandardStdio` 启用官方呈现。每条连接接管一个专用 Runtime 并创建一个 Desktop。输入结束、输出失败、取消信号和 `shutdown` 都推进该 Runtime 的关闭。已结算但仍有资源时，可在同一连接再发 `shutdown` 推进后续关闭。EOF 沿用连接已有的关闭尝试。函数返回实际 `CloseReport`，借用的流由调用方管理。
 
-以严格 UTF-8 JSON Lines 写入 `{id, method, params}`。每行最多 1 MiB，禁止行首 BOM、解码后重名键和孤立代理项。数字为有限 binary64，绝对值至多 9007199254740991，`-0` 归零。请求 ID 接受字符串或原文精确表示安全整数的数字，例如 `1.0`、`1e2`。重复在途 ID 返回 `id: null` 与 `REQUEST_ID_IN_USE`，原请求仍可结算。先以 `{protocol: "aotui-stdio", majorVersion: 11}` 初始化。通过 `capabilities.required` 和 `capabilities.optional` 协商 `command-apps`、`output-events` 和 `standard-presentation`。调用 `presentTurn`、`adoptTurn(presentation)` 或 `invokeNative` 前须成功协商 `standard-presentation`。不具备能力或未协商的连接返回 `PROTOCOL_UNSUPPORTED`，原轮的低级入口仍可使用。 [Wire 向量](examples/stdio-v11-vectors.json)
+以严格 UTF-8 JSON Lines 写入 `{id, method, params}`。每行最多 1 MiB，禁止行首 BOM、解码后重名键和孤立代理项。数字为有限 binary64，绝对值至多 9007199254740991，`-0` 归零。请求 ID 接受字符串或原文精确表示安全整数的数字，例如 `1.0`、`1e2`。重复在途 ID 返回 `id: null` 与 `REQUEST_ID_IN_USE`，原请求仍可结算。先以 `{protocol: "aotui-stdio", majorVersion: 12}` 初始化。通过 `capabilities.required` 和 `capabilities.optional` 协商 `command-apps`、`output-events` 和 `standard-presentation`。调用 `presentTurn`、`adoptTurn(presentation)` 或 `invokeNative` 前须成功协商 `standard-presentation`。不具备能力或未协商的连接返回 `PROTOCOL_UNSUPPORTED`，原轮的低级入口仍可使用。 [Wire 向量](examples/stdio-v12-vectors.json)
 
 每条连接最多持有 24 个普通请求、4 个容量拒绝和 4 个控制请求，控制请求是 `releaseTurn`、`closeApp` 和 `shutdown`。未处理输入上限为 2 MiB，已接纳普通请求的累计解析预算为 64 MiB。包含完整信封、转义、换行及正在写入的回包共享 64 MiB，纯查询超限可得到 `RESPONSE_CAPACITY`。写入无进展和正常收尾的总期限各为 30 秒。连接中断结束其等待，Runtime 继续按真实执行和归还事实结算。
 
@@ -123,7 +123,7 @@ v10 握手明确拒绝；原 readReceipt 方法已退休，v11 返回 METHOD_NOT
 | `beginTurn` | 返回 `{turnId}`。已有 Preparing 或 Active 时拒绝新建。 |
 | `observe` | 传 `turnId` 和 `apps` 实例句柄数组。整组结算后返回 `status: "observed"` 和 `apps`，每项为 `{status: "observed", observation}` 或带实例身份和 `issue` 的拒绝。 |
 | `presentTurn` | 传 `turnId`、`apps: [{appId, instanceId, views, viewGrants?}]`、首次采样所得的 `catalog: [{installationId, registrationId, collapsed?, note?}]`、`capabilities`，以及可选 `entrances`（缺省 `["native"]`）、`compact`、`includeInstruction` 和 `excludedTools`。紧凑模式或 `includeInstruction: false` 省略 `instruction`。无效字段或已替换登记报 `TURN_SELECTION_INVALID` 并返回字段路径。布局以 `viewInstanceId` 标识，`kind` 为 `body`、`hint`、`collapsed` 或 `omitted`。返回 `views`、`tools`、`ptcTools`、`refs`、Desktop 文本及原 Turn 的 `adoption`。 |
-| `adoptTurn` | 传 `turnId`，标准入口用获选的 `presentation: adoption`，低级程序入口用 `selection: {apps: [{appId,instanceId,views,refs,closeViewIds}]}`。成功返回原 `turnId` 及 `cleanupIssues`。 |
+| `adoptTurn` | 传 `turnId`，标准入口用获选的 `presentation: adoption`，低级程序入口用 `selection: {turnId, apps: [{appId,instanceId,views,refs,closeViewIds}]}`（内层 `selection.turnId` 必填且须等于原观察轮次）。成功返回原 `turnId` 及 `cleanupIssues`。 |
 | `invokeNative` | 传 `turnId`、`name`、模型 `args`、`callId`，以及可选 `timeoutMs`。窗口调用带 `windowState: {appCollapsed,viewCollapsed?}`。`kind` 区分调用、Ref 读取、App 开关、窗口转换和拒绝。 |
 | `invoke` | 传 `turnId`、`kind`、`appId`、`invocationId` 及可选 `timeoutMs`。业务工具加 `toolId`、`args`、可选 `refSlots` 和必填的 `viewId`。以 `kind: "closeView"` 及 `viewId` 请求关闭页面。返回原 Core 调用结果。 |
 | `inspectRef`、`readRefs` | 按 `turnId` 读原冻结数据。前者仅做信封/形状检查后委派原 Turn（活动轮坏地址报 `REF_INSPECTION_INVALID`，过期轮先报 `TURN_NOT_ACTIVE`），后者可传 `addresses` 筛选已选的根或子路径，省略时读全部已选根，`[]` 返回空集合。 |

@@ -33,7 +33,7 @@ function frame(mode){
 export default measureOpening({app_name:'frame_profile',connect(send){
  let identity,mode;
  return request=>{
-    if(request.type==='hello'){assert.equal(request.major,8);send({type:'hello',protocol:'aotui-app',major:8,capabilities:[],requires:[]});return;}
+    if(request.type==='hello'){assert.equal(request.major,9);send({type:'hello',protocol:'aotui-app',major:9,capabilities:[],requires:[]});return;}
     if(request.type==='initialize'){identity={appId:request.appId,instanceId:request.instanceId};mode=request.config.mode;}
     const reply={type:'reply',id:request.id,...identity};
     if(request.type==='initialize')send({...reply,status:'ready'});

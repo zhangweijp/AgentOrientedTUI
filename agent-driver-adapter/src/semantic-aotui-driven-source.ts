@@ -25,12 +25,22 @@ export interface SemanticAOTUIDrivenSourceOptions {
     onCleanupIssues?: (issues: readonly Issue[]) => void;
 }
 
-function loadInstruction(options: SemanticAOTUIDrivenSourceOptions): string {
-    if (options.instruction?.trim()) return options.instruction.trim();
-    const path = options.instructionPath ?? process.env.AOTUI_SYSTEM_INSTRUCTION_PATH;
-    if (path) {
-        try { return readFileSync(path, 'utf8'); }
-        catch (error) { console.error(`[AOTUIDrivenSource] Failed to load system instruction from path: ${path}`, error); }
+function loadInstruction(options: SemanticAOTUIDrivenSourceOptions): string | undefined {
+    if (options.includeInstruction === false) return undefined;
+    if (options.instruction !== undefined && options.instruction.trim().length > 0) return options.instruction;
+    const explicitPath = options.instructionPath;
+    const envPath = explicitPath === undefined ? process.env.AOTUI_SYSTEM_INSTRUCTION_PATH : undefined;
+    const path = explicitPath !== undefined ? explicitPath : (envPath || undefined);
+    if (path !== undefined) {
+        try {
+            return readFileSync(path, 'utf8');
+        } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            throw Object.assign(
+                new Error(`Failed to load AOTUI system instruction from "${path}": ${reason}`, { cause: error }),
+                { code: 'AOTUI_INSTRUCTION_LOAD_FAILED', path },
+            );
+        }
     }
     return DEFAULT_AOTUI_SYSTEM_INSTRUCTION;
 }
@@ -156,7 +166,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
     private subscribed = false;
     private readonly maxApps: number;
     private readonly consoleExecutor: ScopedConsoleExecutor;
-    private readonly instruction: string;
+    private readonly instruction: string | undefined;
     private presentations = new Map<string, PresentationEntry>();
     private presentationTime = 1;
     private readonly reports = new Map<string, StoredReport>();
@@ -247,7 +257,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
             const installedApps = appsEnabled ? this.listApps() : [];
             const apps = installedApps.filter(app => this.allowed(app));
             if (appsEnabled) {
-                const installedInstances = new Set(installedApps.map(app => app.instanceId));
+                const installedInstances = new Set(installedApps.flatMap(app => app.instanceId ? [app.instanceId] : []));
                 for (const id of this.windowNotes.keys()) if (!installedInstances.has(id)) this.windowNotes.delete(id);
             }
             const previous = this.presentations;
@@ -305,6 +315,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                 if (!notes) continue;
                 const openings = new Set(snapshot.views.map(view => view.viewInstanceId));
                 for (const key of notes.keys()) if (key && !openings.has(key)) notes.delete(key);
+                if (!notes.size) this.windowNotes.delete(snapshot.instanceId);
             }
             for (const [installationId, signal] of attention) {
                 if (apps.some(app => app.status === 'running' && app.installationId === installationId &&
@@ -377,7 +388,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                     presentations.set(id, { displayed, ...(bodyBytes === undefined ? {} : { bodyBytes }) });
                     return displayed.timestamp;
                 };
-                if (appsEnabled && this.options.includeInstruction !== false && !managementOnly)
+                if (appsEnabled && this.instruction !== undefined && !managementOnly)
                     messages.push({ role: 'user', content: this.instruction, timestamp: 1, region: 'static' });
                 if (appsEnabled && !managementOnly)
                     for (const { message } of staticMessages.values()) messages.push(message);
@@ -539,7 +550,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                                 const id = bound.deriveInvocationId(callId, slot);
                                 if (child === INSPECT_REF && inspectTool) {
                                     return { result: await this.nativeResult(bound, projected.adoption, active, inspectTool,
-                                        input, id, childSignal) };
+                                        input, id, childSignal, { inspectRefAudience: 'program', consoleAvailable: true }) };
                                 }
                                 let invoked;
                                 try { invoked = await bound.invokePtc(child, input, callId, slot, { signal: childSignal }); }
@@ -552,7 +563,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                         if (!Object.hasOwn(tools, name)) return;
                         if (name === BUDGET_TOOL && budgetTool) return this.readBudget(budgetTool, args, callId);
                         try { return await this.nativeResult(bound, projected.adoption, active, projected.tools.find(tool => tool.name === name)!,
-                            args, callId, signal); }
+                            args, callId, signal, { inspectRefAudience: 'model', consoleAvailable: Boolean(consoleTool) }); }
                         catch (error) { return dispatchFailure(name, callId, error); }
 
                     },
@@ -641,7 +652,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
     }
 
     private async nativeResult(bound: StandardBinding, adoption: PresentationAdoption, turn: Turn<never>, tool: NativeTool, input: unknown,
-        callId: string, signal?: AbortSignal): Promise<ToolResult> {
+        callId: string, signal?: AbortSignal, inspectOptions?: { inspectRefAudience?: 'model' | 'program'; consoleAvailable?: boolean }): Promise<ToolResult> {
         const name = tool.name;
         const route = adoption.systemRoutes.find(route => route.name === name);
         const changesLayout = route && (route.name === desktopToolNames.expand || route.name === desktopToolNames.collapse ||
@@ -656,7 +667,11 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
             const notes = target && this.windowNotes.get(target.instanceId);
             const windowState = target ? { appCollapsed: notes?.has('') ?? false,
                 ...('viewInstanceId' in target ? { viewCollapsed: notes?.has(target.viewInstanceId as string) ?? false } : {}) } : undefined;
-            return bound.invokeNative(name, args, callId, { signal, windowState });
+            return bound.invokeNative(name, args, callId, {
+                signal, windowState,
+                ...(inspectOptions?.inspectRefAudience ? { inspectRefAudience: inspectOptions.inspectRefAudience } : {}),
+                ...(inspectOptions?.consoleAvailable !== undefined ? { consoleAvailable: inspectOptions.consoleAvailable } : {}),
+            });
         };
         const revision = this.windowRevision;
         const answer = await invoke();

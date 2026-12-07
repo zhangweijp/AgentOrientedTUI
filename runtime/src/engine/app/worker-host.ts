@@ -41,6 +41,7 @@ type ControlKind = 'initialize' | 'open' | 'observe' | 'stop' | 'close';
 type PendingControl = {
     readonly kind: ControlKind;
     readonly observeSignal: CancellationSignal | undefined;
+    readonly knownSourceEpoch?: number;
     readonly resolve: (result: ControlResult) => void;
     timer?: ReturnType<typeof setTimeout>;
     detach?: () => void;
@@ -246,8 +247,14 @@ export class AppWorkerHost {
             }
         }
         const id = randomUUID();
+        const knownSourceEpoch = kind === 'observe' && this.connection.startup !== undefined && this.running && !this.closing
+            ? this.receiver.knownHealthyEpoch()
+            : undefined;
         return new Promise(resolve => {
-            const pending: PendingControl = { kind, observeSignal, resolve };
+            const pending: PendingControl = {
+                kind, observeSignal, resolve,
+                ...(knownSourceEpoch === undefined ? {} : { knownSourceEpoch }),
+            };
             this.pending.set(id, pending);
             if (kind !== 'stop' && kind !== 'close') pending.timer = setTimeout(() => {
                 const issue = { code: 'APP_REQUEST_TIMEOUT', message: 'No reply was received for ' + kind + '.' };
@@ -267,7 +274,9 @@ export class AppWorkerHost {
             }
             try {
                 if (kind === 'initialize') this.issuedInitialize = true;
-                this.connection!.transport.send({ kind, id });
+                this.connection!.transport.send(kind === 'observe' && knownSourceEpoch !== undefined
+                    ? { kind, id, knownSourceEpoch }
+                    : { kind, id });
             } catch (error) {
                 const issue = failure(error, { code: 'APP_REQUEST_SEND_FAILED', message: 'Could not send ' + kind + '.' });
                 if (kind === 'observe' || kind === 'close') this.abandon(pending, issue);
@@ -418,8 +427,25 @@ export class AppWorkerHost {
             } else if (kind === 'stop') this.record(reply.issue);
             result = { ok: false, issue: reply.issue };
         } else if (kind === 'observe' && status === 'projection_failed') {
-            this.receiver.reportFailure(reply.sourceEpoch, reply.issue);
-            result = { ok: false, issue: reply.issue };
+            const reported = this.receiver.reportFailure(reply.sourceEpoch, reply.issue);
+            result = { ok: false, issue: reported.status === 'rejected' ? reported.issue : reply.issue };
+        } else if (kind === 'observe' && status === 'unchanged') {
+            if (pending.knownSourceEpoch === undefined || reply.sourceEpoch !== pending.knownSourceEpoch) {
+                result = { ok: false, issue: protocolInvalid };
+            } else if (!this.running || this.closing || this.closedChannel || this.released || !this.connection) {
+                result = { ok: false, issue: unavailable };
+            } else {
+                const reused = this.receiver.acquireUnchanged(reply.sourceEpoch, !!observeSignal);
+                if (!reused.ok) {
+                    result = { ok: false, issue: reused.issue };
+                } else if (observeSignal) {
+                    result = reused.hold
+                        ? { ok: true, sample: { status: 'sampled', hold: reused.hold, execution: this.execution } }
+                        : { ok: false, issue: protocolInvalid };
+                } else {
+                    result = { ok: true };
+                }
+            }
         } else if (kind === 'initialize' && status === 'ready') {
             result = { ok: true };
         } else if (status === 'done') {

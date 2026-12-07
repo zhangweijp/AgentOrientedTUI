@@ -220,45 +220,26 @@ await compile('core', { lib: ['ES2022'], types: ['node'], outDir: './core-out' }
 await fs.writeFile(path.join(output, 'host-turn-contract.ts'), `
 import type { AppObservation, IDesktop, IKernel, RunningApp, Turn } from '@aotui/runtime';
 import { createAppInteraction, createHostedAppInteraction, createSnapshotCore } from '@aotui/core/host';
-// @ts-expect-error The per-sample owner is retired from Runtime.
-import type { AppSnapshot as RuntimeSnapshot } from '@aotui/runtime';
-// @ts-expect-error The per-sample owner is also retired from Core.
-import type { AppSnapshot as CoreSnapshot } from '@aotui/core';
-// @ts-expect-error Trusted Hosts select individual operations at adoption.
-import type { AppInteractionPolicy as RetiredPolicy } from '@aotui/core/host';
 
 export async function configure(kernel: IKernel) {
-  // @ts-expect-error Even an undefined policy factory is rejected at the Desktop boundary.
-  await kernel.createDesktop({ policyForApp: undefined });
+  // @ts-expect-error Desktop options reject unknown fields.
+  await kernel.createDesktop({ unexpected: undefined });
   const desktop = await kernel.createDesktop();
   // @ts-expect-error Open options only carry the original registration.
-  await desktop.openApp('files', { policy: undefined });
+  await desktop.openApp('files', { unexpected: undefined });
   const identity = { appId: 'files', instanceId: 'run' };
   const { store } = createSnapshotCore(identity);
   const config = { ...identity, canExposeTools: () => false,
     execution: { retain: () => ({ execution: { resolve: () => null }, retainExecution: () => () => undefined, release() {} }) },
   };
-  const interaction = createAppInteraction(store, config);
-  // @ts-expect-error Core has no historical receipt lookup.
-  await interaction.readReceipt('caller-local-id');
+  createAppInteraction(store, config);
   createHostedAppInteraction(store, config);
-  // @ts-expect-error Older settings cannot silently bypass checks at either Core boundary.
-  createAppInteraction(store, { ...config, policy: undefined });
-  // @ts-expect-error Hosted sampling has the same configuration boundary.
-  createHostedAppInteraction(store, { ...config, policy: undefined });
 }
 
 export async function useTurn(desktop: IDesktop, app: RunningApp) {
   const turn: Turn<RunningApp> = desktop.beginTurn();
   try {
-    const locator = { turnId: turn.id, invocationId: 'caller-local-id' };
-    // @ts-expect-error RunningApp has no historical receipt query.
-    await app.readReceipt(locator);
-    // @ts-expect-error Desktop has no historical receipt query.
-    await desktop.readReceipt({ appId: app.appId, instanceId: app.instanceId, ...locator });
     desktop.ownsTurn(turn);
-    // @ts-expect-error Runtime extends ownership through the original object.
-    desktop.getTurnScope(turn);
     // @ts-expect-error RunningApp provides previews, and only a Preparing Turn observes.
     await app.observe();
     const observed = await turn.observe([app]);
@@ -266,14 +247,13 @@ export async function useTurn(desktop: IDesktop, app: RunningApp) {
     const [result] = observed.apps;
     if (!result || result.status !== 'observed') return;
     const observation: AppObservation = result.observation;
-    // @ts-expect-error The observation has no public sample ID.
-    observation.id;
     // @ts-expect-error The observation has no independently releasable owner.
     observation.release();
-    const selection = { apps: [{ appId: observation.appId, instanceId: observation.instanceId,
+    const bareSelection = { apps: [{ appId: observation.appId, instanceId: observation.instanceId,
       views: observation.views.map(({ id }) => ({ viewId: id, toolIds: [] })), refs: [], closeViewIds: [] }] };
-    // @ts-expect-error Adoption belongs to the original Preparing Turn.
-    desktop.adoptTurn(selection);
+    // @ts-expect-error Low-level TurnSelection requires the originating Turn.
+    turn.adopt(bareSelection);
+    const selection = { turn, ...bareSelection };
     const adopted = turn.adopt(selection);
     if (adopted.status === 'adopted') {
       // @ts-expect-error Adoption returns cleanup issues and keeps the same Turn.

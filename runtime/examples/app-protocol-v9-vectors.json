@@ -1,11 +1,11 @@
 {
   "hello": {
     "protocol": "aotui-app",
-    "major": 8
+    "major": 9
   },
   "unknownOptional": "example.future-feature",
   "unknownRequired": "example.mandatory-feature",
-  "incompatibleMajor": 7,
+  "incompatibleMajor": 99,
   "text": "Read <文件> & review 🙂\r\nEOF",
   "xmlText": "Read &lt;文件&gt; &amp; review 🙂&#13;\nEOF",
   "viewTypes": [
@@ -109,6 +109,31 @@
         "code": "SNAPSHOT_INVALID",
         "message": "Producer projection failed."
       }
+    }
+  },
+  "sourceEpochStateSequence": {
+    "trajectory": [
+      { "event": "healthy_open", "sourceEpoch": 1 },
+      { "event": "confirmed_fault", "sourceEpoch": 2 },
+      { "event": "repeated_fault_observe", "sourceEpoch": 2 },
+      { "event": "recovered_same_body", "sourceEpoch": 3 }
+    ],
+    "sameEpochConflictCode": "SNAPSHOT_SOURCE_EPOCH_CONFLICT",
+    "staleEpochCode": "SNAPSHOT_SEQUENCE_STALE"
+  },
+  "conditionalObserve": {
+    "request": {
+      "type": "observe",
+      "id": "obs-cond-1",
+      "knownSourceEpoch": 1
+    },
+    "unchangedReply": {
+      "type": "reply",
+      "id": "obs-cond-1",
+      "appId": "files",
+      "instanceId": "inst-1",
+      "status": "unchanged",
+      "sourceEpoch": 1
     }
   }
 }

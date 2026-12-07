@@ -9,7 +9,7 @@ from time import monotonic, sleep
 
 
 mode = sys.argv[1]
-vectors = json.loads((Path(__file__).resolve().parents[3] / "examples" / "app-protocol-v8-vectors.json").read_text())
+vectors = json.loads((Path(__file__).resolve().parents[3] / "examples" / "app-protocol-v9-vectors.json").read_text())
 identity = {}
 original = None
 
@@ -125,7 +125,7 @@ for line in sys.stdin:
             continue
         reply(id_, "done", frame=frame, viewTypes=declarations)
     elif kind == "observe":
-        assert set(req) == {"type", "id"}
+        assert set(req).issubset({"type", "id", "knownSourceEpoch"}) and {"type", "id"}.issubset(req)
         if mode in ("abandoned-observe-done", "abandoned-observe-failed"):
             if original is None:
                 original = id_

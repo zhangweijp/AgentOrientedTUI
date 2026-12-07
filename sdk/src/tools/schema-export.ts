@@ -1,4 +1,4 @@
-import { isSnapshotDataError, SnapshotDataError, utf8Size, type JsonValue, type ToolParameterCompileResult } from '@aotui/core';
+import { compileValueSchema, isSnapshotDataError, SnapshotDataError, utf8Size, type JsonValue, type ToolParameterCompileResult } from '@aotui/core';
 import type { StandardJSONSchemaV1 } from './schema-types.js';
 
 type SchemaExportErrorCode =
@@ -30,12 +30,23 @@ export function schemaDeclarationError({ code, path, message }: Extract<ToolPara
 
 const MAX_DEPTH = 24;
 const MAX_NODES = 5_000;
-// Charge JSON-encoded bytes as they are visited, including fields later removed by normalization.
+// Charge JSON-encoded bytes independently for raw author input capture and normalized export.
 const MAX_UTF8_BYTES = 64 * 1024;
 const MAX_DIAGNOSTIC_PATH = 240;
 const draft = 'https://json-schema.org/draft/2020-12/schema';
 
 type Position = 'schema' | 'schema-map' | 'schema-array' | 'data';
+type NullableTargetType = 'string' | 'number' | 'integer' | 'object' | 'array' | 'boolean';
+
+const NULLABLE_TYPE_RULES: Readonly<Record<NullableTargetType, readonly string[]>> = {
+    string: ['minLength', 'maxLength'],
+    number: ['minimum', 'maximum'],
+    integer: ['minimum', 'maximum'],
+    object: ['properties', 'required', 'additionalProperties'],
+    array: ['items', 'prefixItems', 'minItems', 'maxItems'],
+    boolean: [],
+};
+const SHARED_NULLABLE_KEYS = new Set(['type', 'description', 'default', 'enum', 'const']);
 
 interface Budget {
     nodes: number;
@@ -45,6 +56,94 @@ interface Budget {
 
 function fail(code: SchemaExportErrorCode, path: string, detail: string): never {
     throw new SchemaExportError(code, path, detail);
+}
+
+function defineOwnData(target: Record<string, unknown>, key: string, value: unknown): void {
+    Object.defineProperty(target, key, {
+        value,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+    });
+}
+
+function matchesNullableType(value: unknown, targetType: NullableTargetType): boolean {
+    if (value === null) return true;
+    switch (targetType) {
+        case 'string': return typeof value === 'string';
+        case 'boolean': return typeof value === 'boolean';
+        case 'number': return typeof value === 'number' && Number.isFinite(value);
+        case 'integer': return typeof value === 'number' && Number.isInteger(value);
+        case 'array': return Array.isArray(value);
+        case 'object': return value !== null && typeof value === 'object' && !Array.isArray(value);
+    }
+}
+
+function joinAuthorPath(basePath: string, relativePath: string): string {
+    if (!relativePath.startsWith('$')) return basePath;
+    const suffix = relativePath.slice(1);
+    return suffix ? `${basePath}${suffix}` : basePath;
+}
+
+function normalizeNullableType(output: Record<string, unknown>, path: string): Record<string, unknown> {
+    const rawType = output.type;
+    if (!Array.isArray(rawType) || rawType.length !== 2) return output;
+    const [first, second] = rawType;
+    if (typeof first !== 'string' || typeof second !== 'string' || first === second) return output;
+    if (first !== 'null' && second !== 'null') return output;
+    const nullFirst = first === 'null';
+    const candidate = nullFirst ? second : first;
+    if (!Object.hasOwn(NULLABLE_TYPE_RULES, candidate)) return output;
+    const targetType = candidate as NullableTargetType;
+
+    const typeRules = NULLABLE_TYPE_RULES[targetType];
+    const allowed = new Set<string>([...SHARED_NULLABLE_KEYS, ...typeRules]);
+    for (const key of Object.keys(output)) {
+        if (key === 'anyOf') continue;
+        if (!allowed.has(key)) {
+            fail('TOOL_SCHEMA_UNSUPPORTED', propertyPath(path, key), 'Declaration uses unsupported tool parameter vocabulary.');
+        }
+    }
+    if (Object.hasOwn(output, 'anyOf')) return output;
+
+    if (Object.hasOwn(output, 'enum')) {
+        const members = output.enum;
+        if (!Array.isArray(members) || members.length === 0) {
+            fail('TOOL_SCHEMA_INVALID', propertyPath(path, 'enum'), 'Expected a non-empty enum array.');
+        }
+        if (members.some(member => !matchesNullableType(member, targetType))) {
+            fail('TOOL_SCHEMA_INVALID', propertyPath(path, 'enum'), `Enum members must match ${targetType} or null.`);
+        }
+    }
+
+    const nonNullBranch: Record<string, unknown> = {};
+    defineOwnData(nonNullBranch, 'type', targetType);
+    for (const ruleKey of typeRules) {
+        if (Object.hasOwn(output, ruleKey)) {
+            defineOwnData(nonNullBranch, ruleKey, output[ruleKey]);
+        }
+    }
+    // Validate relocated branch rules before wrapping into synthetic `anyOf` so diagnostics point at author paths.
+    if (targetType === 'object' || targetType === 'array' || typeRules.some(ruleKey => Object.hasOwn(output, ruleKey))) {
+        const compiled = compileValueSchema(nonNullBranch);
+        if (!compiled.ok) {
+            throw schemaDeclarationError({
+                ...compiled.issue,
+                path: joinAuthorPath(path, compiled.issue.path),
+            });
+        }
+    }
+    const nullBranch: Record<string, unknown> = {};
+    defineOwnData(nullBranch, 'type', 'null');
+    const branches = nullFirst ? [nullBranch, nonNullBranch] : [nonNullBranch, nullBranch];
+
+    const rewritten: Record<string, unknown> = {};
+    for (const key of Object.keys(output)) {
+        if (key === 'type' || !SHARED_NULLABLE_KEYS.has(key)) continue;
+        defineOwnData(rewritten, key, output[key]);
+    }
+    defineOwnData(rewritten, 'anyOf', branches);
+    return rewritten;
 }
 
 function encodedStringBytes(value: string, budget: Budget, path: string): number {
@@ -183,11 +282,11 @@ function copyArray(input: unknown[], position: Position, path: string, depth: nu
         const nextPosition = position === 'schema-array' ? 'schema' : 'data';
         result.push(copyValue(descriptor.value, nextPosition, `${path}[${index}]`, depth + 1, budget));
     }
-    return Object.freeze(result);
+    return result;
 }
 
 function copyObject(input: object, position: Position, path: string, depth: number, budget: Budget, schemaRoot: boolean,
-    standard: boolean): Readonly<Record<string, unknown>> {
+    standard: boolean): Record<string, unknown> {
     const descriptors = Object.getOwnPropertyDescriptors(input);
     const keys = Reflect.ownKeys(descriptors);
     if (keys.some(key => typeof key === 'symbol')) fail('TOOL_SCHEMA_INVALID', path, 'Symbol properties are not supported');
@@ -204,7 +303,7 @@ function copyObject(input: object, position: Position, path: string, depth: numb
     }
 
     addBytes(budget, 2 + Math.max(0, exportedKeys.length - 1), path);
-    const output: Record<string, unknown> = {};
+    let output: Record<string, unknown> = {};
     for (const key of exportedKeys) {
         const descriptor = descriptors[key]!;
         const keyPath = propertyPath(path, key);
@@ -219,35 +318,84 @@ function copyObject(input: object, position: Position, path: string, depth: numb
             }
             continue;
         }
-        Object.defineProperty(output, key, {
-            value,
-            enumerable: true,
-            configurable: true,
-            writable: true,
-        });
+        if (position === 'schema') {
+            if (key === 'title' || key === '$comment') {
+                if (typeof value !== 'string') {
+                    fail('TOOL_SCHEMA_INVALID', keyPath, `Expected "${key}" annotation to be a string.`);
+                }
+                continue;
+            }
+            if (key === 'examples') {
+                if (!Array.isArray(value)) {
+                    fail('TOOL_SCHEMA_INVALID', keyPath, 'Expected "examples" annotation to be an array.');
+                }
+                continue;
+            }
+        }
+        defineOwnData(output, key, value);
     }
 
     if (position === 'schema' && Object.hasOwn(output, 'enum') && !Object.hasOwn(output, 'type')) {
         const values = output.enum;
         if (Array.isArray(values) && values.length > 0 && values.every(value => typeof value === 'string')) {
-            Object.defineProperty(output, 'type', {
-                value: 'string', enumerable: true, configurable: true, writable: true,
-            });
-            const typePath = propertyPath(path, 'type');
-            addNode(budget, depth + 1, typePath);
-            addBytes(budget, encodedStringBytes('type', budget, typePath) + 1 + encodedStringBytes('string', budget, typePath) + 1, typePath);
+            defineOwnData(output, 'type', 'string');
         }
     }
+    if (position === 'schema' && Array.isArray(output.type)) {
+        output = normalizeNullableType(output, path);
+    }
 
-    return Object.freeze(output);
+    return output;
+}
+
+function verifyAndFreezeOutput(value: unknown, path: string, depth: number, budget: Budget): JsonValue {
+    addNode(budget, depth, path);
+    if (value === null) {
+        addBytes(budget, 4, path);
+        return null;
+    }
+    if (typeof value === 'boolean') {
+        addBytes(budget, value ? 4 : 5, path);
+        return value;
+    }
+    if (typeof value === 'string') {
+        addBytes(budget, encodedStringBytes(value, budget, path), path);
+        return value;
+    }
+    if (typeof value === 'number') {
+        if (!Number.isFinite(value)) fail('TOOL_SCHEMA_INVALID', path, 'Non-finite numbers are not JSON values');
+        const jsonNumber = Object.is(value, -0) ? '0' : String(value);
+        addBytes(budget, jsonNumber.length, path);
+        return value;
+    }
+    if (Array.isArray(value)) {
+        addBytes(budget, 2 + Math.max(0, value.length - 1), path);
+        for (let index = 0; index < value.length; index++) {
+            verifyAndFreezeOutput(value[index], `${path}[${index}]`, depth + 1, budget);
+        }
+        return Object.freeze(value) as unknown as JsonValue;
+    }
+    if (value !== null && typeof value === 'object') {
+        const obj = value as Record<string, unknown>;
+        const keys = Object.keys(obj);
+        addBytes(budget, 2 + Math.max(0, keys.length - 1), path);
+        for (const key of keys) {
+            const keyPath = propertyPath(path, key);
+            addBytes(budget, encodedStringBytes(key, budget, keyPath) + 1, keyPath);
+            verifyAndFreezeOutput(obj[key], keyPath, depth + 1, budget);
+        }
+        return Object.freeze(obj) as unknown as JsonValue;
+    }
+    fail('TOOL_SCHEMA_INVALID', path, `Unsupported value type: ${typeof value}`);
 }
 
 /** Export a deeply frozen declaration for the Core Schema compiler. */
 export function exportSchema(schema: unknown): Readonly<Record<string, JsonValue>> {
-    const budget: Budget = { nodes: 0, bytes: 0, active: new WeakSet() };
-    const exported = copyValue(schema, 'schema', '$', 0, budget, true);
+    const inputBudget: Budget = { nodes: 0, bytes: 0, active: new WeakSet() };
+    const exported = copyValue(schema, 'schema', '$', 0, inputBudget, true);
     if (!exported || typeof exported !== 'object' || Array.isArray(exported)) {
         fail('TOOL_SCHEMA_INVALID', '$', 'Expected a JSON Schema object.');
     }
-    return exported as Readonly<Record<string, JsonValue>>;
+    const outputBudget: Budget = { nodes: 0, bytes: 0, active: new WeakSet() };
+    return verifyAndFreezeOutput(exported, '$', 0, outputBudget) as Readonly<Record<string, JsonValue>>;
 }

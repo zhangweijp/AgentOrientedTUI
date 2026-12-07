@@ -57,7 +57,7 @@ async function adopt() {
         assert.equal(observed.apps[0].status, 'observed');
         const snapshot = observed.apps[0].observation;
         const viewId = snapshot.views[0].id;
-        const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId,
+        const adopted = turn.adopt({ turn, apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId,
             views: [{ viewId, toolIds: [snapshot.tools[0].id] }], refs: [], closeViewIds: [] }] });
         assert.equal(adopted.status, 'adopted');
         assert.deepEqual(adopted.cleanupIssues, []);

@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createApp, defineViewType, type AppAuthorContext, type AppExecutionDiagnostic, type ToolResult } from '../index.js';
 import type { JsonObject } from '@aotui/core';
 
-const hello = { type: 'hello', protocol: 'aotui-app', major: 8, capabilities: ['attention'], requires: [] };
+const hello = { type: 'hello', protocol: 'aotui-app', major: 9, capabilities: ['attention'], requires: [] };
 const identity = { appId: 'files', instanceId: 'instance' };
 
 function connect(factory: ReturnType<typeof createApp>) {
@@ -28,8 +28,7 @@ describe('SDK author connection', () => {
         const initialize = vi.fn(() => { throw Object.assign(new Error('Cannot start'), { code: 'FORGED_CODE', path: 'setup' }); });
         const factory = createApp({ app_name: 'files', initialize });
         for (const [offer, negotiated, code] of [
-            [{ ...hello, major: 5 }, ['attention'], 'PROTOCOL_UNSUPPORTED'],
-            [{ ...hello, major: 7 }, ['attention'], 'PROTOCOL_UNSUPPORTED'],
+            [{ ...hello, major: hello.major + 1 }, ['attention'], 'PROTOCOL_UNSUPPORTED'],
             [{ ...hello, capabilities: ['attention', 'attention'] }, ['attention'], 'APP_PROTOCOL_INVALID'],
             [{ ...hello, capabilities: ['future'], requires: ['future'] }, [], 'CAPABILITY_REQUIRED'],
             [hello, [], 'APP_PROTOCOL_INVALID'],
@@ -77,7 +76,7 @@ describe('SDK author connection', () => {
 
         expect(app.publish(() => [...initial(), List.frame({ key: 'b', body: 'repeat' })]).ok).toBe(false);
         expect(app.readViewId(List, 'b')).toBeUndefined();
-        expect(await channel.request('observe')).toMatchObject({ status: 'projection_failed', sourceEpoch: 2 });
+        expect(await channel.request('observe')).toMatchObject({ status: 'projection_failed', sourceEpoch: 3 });
         expect(app.publish(() => [Unregistered.frame({ key: 'b', body: 'foreign' })])).toMatchObject({
             ok: false, issue: { code: 'VIEW_TYPE_INVALID' },
         });
@@ -88,7 +87,7 @@ describe('SDK author connection', () => {
         expect(app.readViewId(List, 'b')).toBe('row_5');
         expect(saved.ok && saved.viewId(List, 'b')).toBe('row_2');
         expect(saved.ok && saved.viewId(Detail, 'one')).toBe('Detail');
-        expect(await channel.request('observe')).toMatchObject({ status: 'done', frame: { sourceEpoch: 4, views: [
+        expect(await channel.request('observe')).toMatchObject({ status: 'done', frame: { sourceEpoch: 6, views: [
             { id: 'row_1', viewInstanceId: 'm:1' }, { id: 'row_5', viewInstanceId: 'm:5' }, { id: 'Detail', viewInstanceId: 'm:6' },
         ] } });
         expect(JSON.stringify(channel.received)).not.toContain('"key"');
@@ -469,5 +468,40 @@ describe('SDK author connection', () => {
         });
         expect(receivedInputs).toEqual([{ view_id: 'remote-17', args: ['a'] }]);
         expect(await channel.request('close')).toMatchObject({ status: 'done', cleanup: { status: 'not-required' } });
+    });
+
+    it('handles conditional observe knownSourceEpoch and rejects invalid epoch fields (G4.2)', async () => {
+        const Panel = defineViewType({ name: 'Panel', multiplicity: 'single' });
+        let author!: AppAuthorContext;
+        const channel = connect(createApp({ app_name: 'files', initialize(app) {
+            author = app;
+            app.defineViewTypes([Panel]);
+            expect(app.publish(() => [Panel.frame({ body: 'v1' })]).ok).toBe(true);
+        } }));
+        channel.receive(hello);
+        expect(await channel.request('initialize', initialization)).toMatchObject({ status: 'ready' });
+        expect(await channel.request('open')).toMatchObject({ status: 'done', frame: { sourceEpoch: 1 } });
+        try {
+            expect(await channel.request('observe', { knownSourceEpoch: 1 })).toEqual({
+                type: 'reply', id: expect.any(String), ...identity, status: 'unchanged', sourceEpoch: 1,
+            });
+            expect(await channel.request('observe', { knownSourceEpoch: 99 })).toMatchObject({
+                status: 'done', frame: { sourceEpoch: 1 },
+            });
+            for (const bad of [0, -1, 1.5, '1', true, null]) {
+                expect(await channel.request('observe', { knownSourceEpoch: bad as never })).toMatchObject({
+                    status: 'failed', issue: { code: 'APP_PROTOCOL_INVALID' },
+                });
+            }
+            expect(author.publish(() => [Panel.frame({ body: 'v2' })]).ok).toBe(true);
+            expect(await channel.request('observe', { knownSourceEpoch: 1 })).toMatchObject({
+                status: 'done', frame: { sourceEpoch: 2 },
+            });
+            expect(await channel.request('observe', { knownSourceEpoch: 2 })).toEqual({
+                type: 'reply', id: expect.any(String), ...identity, status: 'unchanged', sourceEpoch: 2,
+            });
+        } finally {
+            await channel.request('close');
+        }
     });
 });

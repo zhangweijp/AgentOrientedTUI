@@ -4,7 +4,6 @@ import {
     type ExecutionBinding, type InvocationContext,
 } from '../host.js';
 import { AppProducer, type AppFrameView } from '../producer.js';
-import { utf8Size } from '../index.js';
 import type { AppObservation, Invocation, JsonObject, JsonValue } from '../index.js';
 
 function deferred<T = void>() {
@@ -73,7 +72,7 @@ function fixture({ maxHeldSnapshotBytes, multiplicity = 'single', toolName = 'ed
         const app = result.apps[0]!;
         if (app.status === 'rejected') throw Error(app.issue.message);
         const snapshot = app.observation;
-        const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId,
+        const adopted = turn.adopt({ turn, apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId,
             views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), refs: [], closeViewIds: [] }] });
         if (adopted.status === 'rejected') throw Error(adopted.issue.message);
         return { snapshot, turn };
@@ -195,15 +194,14 @@ it('rejects request and execution-binding accessors without invoking them', asyn
     } finally { await f.dispose(); }
 });
 
-it('rejects the retired policy field before retaining a sample', async () => {
+it('rejects unknown interaction options before retaining a sample', async () => {
     const f = fixture();
     const getter = vi.fn(() => { throw Error('private config'); });
     const retain = vi.fn(f.config.execution.retain);
     const base = { ...f.config, execution: { retain } };
     try {
-        for (const options of [{ ...base, policy: undefined }, { ...base, policy: {} },
-            Object.defineProperty({ ...base }, 'policy', { enumerable: true, get: getter }),
-            { ...base, now: undefined }, Object.defineProperty({ ...base }, 'now', { enumerable: true, get: getter })]) {
+        for (const options of [{ ...base, unexpected: undefined },
+            Object.defineProperty({ ...base }, 'unexpected', { enumerable: true, get: getter })]) {
             expect(() => createAppInteraction(f.core.store, options)).toThrow(TypeError);
         }
         expect(getter).not.toHaveBeenCalled();
@@ -262,7 +260,7 @@ it.each([
     } finally { await f.dispose(); }
 });
 
-it('accepts valid inputs beyond the retired raw limits with a required multiple View ID', async () => {
+it('dispatches large arrays and deep inputs to the selected multiple-View opening', async () => {
     const f = fixture({ multiplicity: 'multiple', returnInput: false });
     try {
         const { snapshot, turn } = await f.adopt();
@@ -281,7 +279,6 @@ it('executes a large Tool ID and keeps its original ID without retaining the raw
     try {
         const { snapshot, turn } = await f.adopt();
         const request = f.request(snapshot, 'large-tool');
-        expect(utf8Size(JSON.stringify(request))).toBeGreaterThan(136 * 1024);
         const receipt = await turn.invoke(request);
         expect(receipt).toMatchObject({ status: 'completed', admitted: true });
         expect(await turn.invoke(request)).toMatchObject({ status: 'rejected', admitted: false, issue: { code: 'INVOCATION_ALREADY_ADMITTED' } });
@@ -385,7 +382,7 @@ it('uses monotonic performance.now() for wait deadlines regardless of Date.now()
         const obs = await turn.observe([interaction]);
         if (obs.status !== 'observed' || obs.apps[0]?.status !== 'observed') throw Error('observe failed');
         const snap = obs.apps[0].observation;
-        expect(turn.adopt({ apps: [{ appId: snap.appId, instanceId: snap.instanceId,
+        expect(turn.adopt({ turn, apps: [{ appId: snap.appId, instanceId: snap.instanceId,
             views: snap.views.map(v => ({ viewId: v.id, toolIds: v.toolIds })), refs: [], closeViewIds: [] }] }).status).toBe('adopted');
 
         // Jump wall clock backward before admission and forward during wait; monotonic deadlines must not drift or reject.

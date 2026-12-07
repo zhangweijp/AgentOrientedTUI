@@ -22,12 +22,75 @@ import { captureAnthropicSearchError, includeAnthropicHistoryTools, isAnthropicS
     prepareAnthropicSearchErrorReplay, recordAnthropicSearchTools, withoutAnthropicSearchHistory,
     type AnthropicSearchError } from './anthropic-tool-history.js';
 import { getToolResultIds } from './context-regions.js';
+import { ModelInputError } from './model-input-error.js';
 import { prepareOpenAIResponsesInput, recordOpenAIResponsesToolLoad } from './openai-responses-tools.js';
+import { applyToolResultBudget, MAX_MODEL_TOOL_RESULT_BYTES, stripInternalProviderOptions } from './tool-result-budget.js';
 
-export class ModelInputError extends Error {
-    constructor(readonly code: 'MODEL_INPUT_BUDGET_EXCEEDED' | 'MODEL_INPUT_LIMITS_UNAVAILABLE' | 'MODEL_INPUT_UNMEASURABLE', message: string, readonly details?: Readonly<Record<string, number | string>>) {
-        super(message);
+export { ModelInputError };
+
+/**
+ * Strictly classifies confirmed Provider context-length / prompt-too-long overflow errors.
+ * Explicitly excludes local guards, network errors, rate limits, auth failures, stream errors, and 5xx errors.
+ */
+export function isConfirmedContextOverflowError(error: unknown): boolean {
+    if (!error || error instanceof ModelInputError || error instanceof ProviderToolSchemaError) {
+        return false;
     }
+    const apiError = APICallError.isInstance(error) ? error : undefined;
+    // Only confirmed HTTP 400 provider context-window errors qualify (never generic 413 gateway payload rejections, 429, 401/403, or 5xx).
+    if (apiError?.statusCode !== undefined && apiError.statusCode !== 400) {
+        return false;
+    }
+
+    const parts: string[] = [];
+    if (error instanceof Error && error.message) parts.push(error.message);
+    if (typeof (error as { code?: unknown }).code === 'string') parts.push((error as { code: string }).code);
+    if (apiError?.responseBody) parts.push(apiError.responseBody);
+    const data = decodedObject(apiError?.data);
+    const nested = decodedObject(data?.error);
+    for (const candidate of [data?.code, data?.type, data?.message, nested?.code, nested?.type, nested?.param, nested?.message]) {
+        if (typeof candidate === 'string' && candidate) parts.push(candidate);
+    }
+    const text = parts.join(' ').toLowerCase();
+    if (!text) return false;
+
+    // Explicit exclusions: network, proxy/gateway HTTP body limits, rate-limit, auth, stream truncation.
+    if (
+        text.includes('fetch failed') ||
+        text.includes('econnrefused') ||
+        text.includes('etimedout') ||
+        text.includes('enotfound') ||
+        text.includes('socket hang up') ||
+        text.includes('rate_limit') ||
+        text.includes('rate limit') ||
+        text.includes('too many requests') ||
+        text.includes('tokens per minute') ||
+        text.includes('requests per minute') ||
+        text.includes('insufficient_quota') ||
+        text.includes('invalid_api_key') ||
+        text.includes('unauthorized') ||
+        text.includes('authentication') ||
+        text.includes('stream ended without a termination') ||
+        text.includes('payload too large') ||
+        text.includes('entity too large') ||
+        text.includes('gateway') ||
+        text.includes('proxy')
+    ) {
+        return false;
+    }
+
+    return (
+        text.includes('context_length_exceeded') ||
+        text.includes('maximum context length') ||
+        text.includes('prompt is too long') ||
+        text.includes('input length and max_tokens exceed context limit') ||
+        text.includes('exceeds the maximum number of tokens') ||
+        text.includes('input token count exceeds') ||
+        text.includes('reduce the length of the messages') ||
+        (text.includes('context window') && (text.includes('exceed') || text.includes('too long') || text.includes('maximum') || text.includes('limit'))) ||
+        (text.includes('context length') && (text.includes('exceed') || text.includes('too long') || text.includes('maximum') || text.includes('limit'))) ||
+        (text.includes('token limit') && (text.includes('exceed') || text.includes('input') || text.includes('prompt') || text.includes('context')))
+    );
 }
 
 type StreamParams = Parameters<ReturnType<typeof createLanguageModelWithChatFetch>['doStream']>[0];
@@ -168,6 +231,7 @@ export class LLMClient {
     private async prepareInput(messages: ModelMessage[], tools: Record<string, Tool>, budget: ModelInputLimits | undefined,
         preserveTools: boolean): Promise<Awaited<ReturnType<typeof prepareOpenAIResponsesInput>> & { sourceTools: ReadonlySet<string> }> {
         const sourceTools = new Set(Object.keys(tools));
+        messages = stripInternalProviderOptions(applyToolResultBudget(messages, MAX_MODEL_TOOL_RESULT_BYTES));
         const capabilities = budget?.capabilities ?? this.config.modelCapabilities;
         messages = this.applyInputCapabilityGuard(messages, capabilities);
         if (budget && hasUnmeasurableParts(messages)) {
@@ -255,6 +319,8 @@ export class LLMClient {
             onTextDelta?: (delta: string) => void;
             onReasoningDelta?: (delta: string) => void;
             beforeRequest?: (signature: string, sourceTools?: ReadonlySet<string>) => void | Promise<void>;
+            onRequestEncoded?: (bytes: number) => void;
+            maxEncodedBytesExclusive?: number;
             preserveTools?: boolean;
             signal?: AbortSignal;
         }
@@ -314,6 +380,14 @@ export class LLMClient {
                         // Preserve the first verified bytes, including across harmless key-order changes.
                         body = firstRequest.body;
                     }
+                    const encodedBytes = Buffer.byteLength(body, 'utf8');
+                    if (callbacks?.maxEncodedBytesExclusive !== undefined && encodedBytes >= callbacks.maxEncodedBytesExclusive) {
+                        throw new ModelInputError(
+                            'MODEL_INPUT_BUDGET_EXCEEDED',
+                            `Rebuilt model request (${encodedBytes} B) did not shrink below the previous overflowing request (${callbacks.maxEncodedBytesExclusive} B).`,
+                            { previousBytes: callbacks.maxEncodedBytesExclusive, rebuiltBytes: encodedBytes },
+                        );
+                    }
                     if (budget) {
                         const cost = measureInput(budget, body, paramsForFetch, logical);
                         if (cost.estimated > cost.inputLimit) throw inputBudgetExceeded(cost);
@@ -321,6 +395,7 @@ export class LLMClient {
                     firstRequest ??= { url: endpoint, body, logical };
                     await admit(body, paramsForFetch.maxOutputTokens);
                     signal?.throwIfAborted();
+                    callbacks?.onRequestEncoded?.(encodedBytes);
                 } catch (error) { requestFailure ??= error; throw error; }
                 // The checked string is the one actually sent, not a mutable pre-adoption body.
                 return send(url, { ...init, body });

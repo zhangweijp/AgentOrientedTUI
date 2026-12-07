@@ -69,7 +69,7 @@
 - `desktop.beginTurn()` 同步创建一个 Preparing Turn。每个 coordinator 同时持有一个未释放的正式 Turn。一次 `turn.observe(apps)` 结算各原实例的观察结果，提供同源的只读正文、Ref 与工具元数据。Runtime 持有原数据和执行依据。`preview()` 为纯预览。
 - Host 按最终请求和原实例选择 `views: [{viewId, toolIds}]`、`refs`、`closeViewIds`。标准 Host 从这份逐页工具选择生成 Native 与 PTC 的呈现，两条路由按同一份原轮授权派发。按入口为同一工具指定不同接收页的选择须在采用前拒绝。程序化调用以 `args` 承载普通业务 JSON。低级调用与 Native 的 `refSlots` 标记位置从原 Turn 解析；Console 在导入时读取原 Turn 数据，之后只传普通值。标准呈现的选择绑定原 Turn。`turn.adopt` 把同一 Turn 转为 Active。纯选择失败可在同一 Preparing Turn 修正。释放原轮后才能开始下一轮。`turn.release()` 同步释放逻辑槽位，Runtime 跟随实际结束归还迟到持有。Native、Console 和直接调用共享同一份采用选择。
 - Turn 保留当时的实际授权、冻结数据和执行目标。新派发须通过 Host 执行授权、目标 App 当前可执行状态和接收页打开身份检查。`readRefs()` 读取本轮选定的冻结值，显式空数组选取零项。整批必须符合原选取和大小边界。
-- 单 App 实例同时只受理一个实际业务操作，另一 App 可独立工作。在同一有效 Turn 和 App 实例内，再次提交已受理的局部 `invocationId` 返回 `INVOCATION_ALREADY_ADMITTED`，该轮有效期间始终保留有界防重记录。不同 Turn 可各自使用相同局部 ID。普通调用仅向当次等待者直接交付结果，不提供跨等待的通用历史 `readReceipt` 点读。
+- 单 App 实例同时只受理一个实际业务操作，另一 App 可独立工作。在同一有效 Turn 和 App 实例内，再次提交已受理的局部 `invocationId` 返回 `INVOCATION_ALREADY_ADMITTED`，该轮有效期间始终保留有界防重记录。不同 Turn 可各自使用相同局部 ID。`turn.invoke()` 向当次等待者直接交付收据。
 - Host 负责一批普通模型 Tool Call 的调度与结果收集：同一原 App 实例按调用顺序串行派发，跨 App 独立操作可并行；统一反馈各调用的真实结果。Runtime 不感知模型批次、不提供隐式队列，保留 `INVOCATION_BUSY`。普通调用共享原 Turn，不因上一调用更新页面自动刷新原 Context、Ref 或资格；等待结束不等于实际执行结束。
 - 当次 `invoke()` 终态为 `completed`（记录实际业务返回）、`rejected`（确认未进入 handler）或 `unknown`（结果不明）；`pending` 表示已受理而等待先结束，未受理的拒绝带 `admitted: false`，`unavailable`（带 `admitted: true`）表示首次直接交付时交互关闭或结果不可交付。已派发调用继续占用实际业务槽并持有原依据，直至实际执行终结或退出；`CloseReport.unresolvedInvocations` 如实披露关闭时仍在途的调用。
 - Tool 返回操作结果及恢复所需信息，View 呈现业务数据。业务写入成功而投影失败时，保留实际写入结果并报告投影故障。结果不明时，App 或 Host 按业务事实处理恢复。
@@ -97,7 +97,7 @@
 
 常见需求可由可选 helper、适配器或例子支持。只有跨应用通用、框架能够独立判断且属于框架所有权的责任，才进入必需内核路径。
 
-`@aotui/core` 是单包三入口。根入口提供共享身份、Schema、AppObservation、Turn 与 Receipt 合同。`/producer` 的 `AppProducer` 按一次 App 执行持有声明、完整帧和原 opening。各接收端可分别取得首帧，声明由原 Producer 附带。`/host` 负责同源采样、历史持有、一次性采用、调用受理与收据读取。低级 Host 在一份 Turn 中明确选取正文、工具、Ref 和关闭资格。源 App 关闭后原轮仍能读取获准的冻结数据。调用方等待结束后，实际执行持有持续到确认终结。[可执行 Core 示例](core/examples/public-core.ts)
+`@aotui/core` 是单包三入口。根入口提供共享身份、Schema、AppObservation、Turn 与 Receipt 合同。`/producer` 的 `AppProducer` 按一次 App 执行持有声明、完整帧和原 opening。各接收端可分别取得首帧，声明由原 Producer 附带。`/host` 负责同源采样、历史持有、一次性采用与调用受理，并通过当次 `turn.invoke()` 交付收据。低级 Host 在一份 Turn 中明确选取正文、工具、Ref 和关闭资格。源 App 关闭后原轮仍能读取获准的冻结数据。调用方等待结束后，实际执行持有持续到确认终结。[可执行 Core 示例](core/examples/public-core.ts)
 
 ### SDK：作者合同
 

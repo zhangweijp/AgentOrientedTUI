@@ -223,6 +223,24 @@ describe('exportSchema', () => {
   it.each(vectors.toolSchemas.map(vector => [vector.name, vector]))(
     'matches shared tool schema vector %s',
     (_name, vector) => {
+      if (vector.name === 'invalid-type-array-nullable') {
+        expect(compileToolParameters(vector.schema)).toMatchObject({
+          ok: false,
+          issue: { code: 'PARAMETER_DECLARATION_INVALID', path: '$.properties.label.type' },
+        });
+        const exported = exportSchema(vector.schema);
+        expect(exported).toEqual({
+          type: 'object',
+          properties: { label: { anyOf: [{ type: 'string' }, { type: 'null' }] } },
+        });
+        const compiled = compileToolParameters(exported);
+        expect(compiled.ok).toBe(true);
+        if (!compiled.ok) throw new Error('Expected normalized nullable tool schema');
+        expect(compiled.contract.validateResolvedInput({ label: 'ok' }).ok).toBe(true);
+        expect(compiled.contract.validateResolvedInput({ label: null }).ok).toBe(true);
+        expect(compiled.contract.validateResolvedInput({ label: 1 }).ok).toBe(false);
+        return;
+      }
       if (vector.expect !== 'valid') {
         const exported = exportSchema(vector.schema);
         const compiled = compileToolParameters(exported);
@@ -252,6 +270,21 @@ describe('exportSchema', () => {
   it.each(vectors.valueSchemas.map(vector => [vector.name, vector]))(
     'matches shared value schema vector %s',
     (_name, vector) => {
+      if (vector.name === 'invalid-type-array-value') {
+        expect(compileValueSchema(vector.schema)).toMatchObject({
+          ok: false,
+          issue: { code: 'PARAMETER_DECLARATION_INVALID', path: '$.type' },
+        });
+        const exported = exportSchema(vector.schema);
+        expect(exported).toEqual({ anyOf: [{ type: 'string' }, { type: 'null' }] });
+        const compiled = compileValueSchema(exported);
+        expect(compiled.ok).toBe(true);
+        if (!compiled.ok) throw new Error('Expected normalized nullable value schema');
+        expect(compiled.validate('ok')).toBeUndefined();
+        expect(compiled.validate(null)).toBeUndefined();
+        expect(compiled.validate(1)).toBeDefined();
+        return;
+      }
       const exported = exportSchema(vector.schema);
       const compiled = compileValueSchema(exported);
       if (vector.expect !== 'valid') {
@@ -271,6 +304,420 @@ describe('exportSchema', () => {
       }
     },
   );
+
+  it('strips title, $comment, and examples only at schema positions while preserving same-named business properties and data', () => {
+    const view = defineViewType<object>()({
+      name: 'Annotated',
+      multiplicity: 'single',
+      tools: {
+        save: {
+          description: 'Save document',
+          inputSchema: standard({
+            title: 'SaveInput',
+            $comment: 'Root comment',
+            examples: [{ title: 'hello', $comment: 'c', examples: ['x'], $schema: 'v1' }],
+            type: 'object',
+            properties: {
+              title: { type: 'string', title: 'Document Title', $comment: 'Title field', examples: ['Readme'] },
+              $comment: { type: 'string', $comment: 'Comment field' },
+              examples: {
+                type: 'array',
+                examples: [['a']],
+                items: { type: 'string', title: 'Example item', examples: ['a'] },
+              },
+              $schema: { type: 'string', title: 'User schema field' },
+              nested: {
+                type: 'object',
+                title: 'Nested',
+                properties: {
+                  fixed: {
+                    const: { title: 123, $comment: false, examples: 'literal', $schema: 'not-a-dialect' },
+                    title: 'Constant',
+                  },
+                  choice: {
+                    enum: [{ title: 'a', $comment: 'b', examples: [1], $schema: 's' }],
+                    examples: [{ title: 'a', $comment: 'b', examples: [1], $schema: 's' }],
+                  },
+                  fallback: {
+                    type: 'object',
+                    default: { title: 'd', $comment: 'c', examples: [2], $schema: 'x' },
+                    $comment: 'Has default',
+                  },
+                  tuple: {
+                    type: 'array',
+                    prefixItems: [
+                      { type: 'string', title: 'First' },
+                      { type: 'integer', $comment: 'Second', examples: [1] },
+                    ],
+                    items: false,
+                    minItems: 2,
+                  },
+                  union: {
+                    anyOf: [
+                      { type: 'string', title: 'Text' },
+                      { type: 'null', $comment: 'Empty', examples: [null] },
+                    ],
+                  },
+                },
+              },
+            },
+            required: ['title', '$comment', 'examples', '$schema'],
+            additionalProperties: false,
+          }),
+          execute: () => ({ success: true }),
+        },
+      },
+    });
+    const { inputSchema } = view.tools.save;
+    expect(inputSchema).not.toHaveProperty('title');
+    expect(inputSchema).not.toHaveProperty('$comment');
+    expect(inputSchema).not.toHaveProperty('examples');
+    expect(inputSchema).not.toHaveProperty('$schema');
+    const props = inputSchema.properties as Record<string, any>;
+    expect(Object.keys(props).sort()).toEqual(['$comment', '$schema', 'examples', 'nested', 'title']);
+    expect(props.title).toEqual({ type: 'string' });
+    expect(props.$comment).toEqual({ type: 'string' });
+    expect(props.examples).toEqual({ type: 'array', items: { type: 'string' } });
+    expect(props.$schema).toEqual({ type: 'string' });
+    expect(props.nested.properties.fixed).toEqual({
+      const: { title: 123, $comment: false, examples: 'literal', $schema: 'not-a-dialect' },
+    });
+    expect(props.nested.properties.choice).toEqual({
+      enum: [{ title: 'a', $comment: 'b', examples: [1], $schema: 's' }],
+    });
+    expect(props.nested.properties.fallback).toEqual({
+      type: 'object',
+      default: { title: 'd', $comment: 'c', examples: [2], $schema: 'x' },
+    });
+    expect(props.nested.properties.tuple.prefixItems).toEqual([{ type: 'string' }, { type: 'integer' }]);
+    expect(props.nested.properties.union.anyOf).toEqual([{ type: 'string' }, { type: 'null' }]);
+
+    // Ref valueSchema entry also strips annotations and preserves business names/data.
+    const { refs: [captured] } = collectFrameRefs(({ ref }) => {
+      ref('doc', { title: 'a', $comment: 'b', examples: ['c'], $schema: 'd' }, {
+        schema: {
+          $schema: 'https://json-schema.org/draft/2020-12/schema',
+          title: 'DocRef',
+          $comment: 'Ref comment',
+          examples: [{ title: 'x', $comment: 'y', examples: [], $schema: 'z' }],
+          type: 'object',
+          properties: {
+            title: { type: 'string', title: 'T' },
+            $comment: { type: 'string', $comment: 'C' },
+            examples: { type: 'array', items: { type: 'string' }, examples: [['e']] },
+            $schema: { type: 'string' },
+          },
+          required: ['title', '$comment', 'examples', '$schema'],
+          additionalProperties: false,
+        },
+      });
+    }, createFrameCopier());
+    expect(captured!.valueSchema).not.toHaveProperty('title');
+    expect(captured!.valueSchema).not.toHaveProperty('$comment');
+    expect(captured!.valueSchema).not.toHaveProperty('examples');
+    expect(Object.keys((captured!.valueSchema as any).properties).sort()).toEqual(['$comment', '$schema', 'examples', 'title']);
+
+    // Invalid annotation types at schema positions fail with TOOL_SCHEMA_INVALID at exact field path.
+    expect(() => exportSchema({ type: 'object', properties: { v: { type: 'string', title: 123 } } }))
+      .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_INVALID', path: '$.properties.v.title' }));
+    expect(() => exportSchema({ type: 'object', properties: { v: { type: 'string', $comment: false } } }))
+      .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_INVALID', path: '$.properties.v.$comment' }));
+    expect(() => exportSchema({ type: 'object', properties: { v: { type: 'string', examples: 'bad' } } }))
+      .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_INVALID', path: '$.properties.v.examples' }));
+
+    // Unsupported keywords & nested $schema remain rejected with TOOL_SCHEMA_UNSUPPORTED at original path.
+    const declare = (inputSchema: any) => defineViewType<object>()({
+      name: 'Unsupported', multiplicity: 'single',
+      tools: { run: { description: 'run', inputSchema, execute: () => ({ success: true }) } },
+    });
+    expect(() => declare({ type: 'object', properties: { v: { type: 'string', $schema: 'https://json-schema.org/draft/2020-12/schema' } } }))
+      .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_UNSUPPORTED', path: '$.properties.v.$schema' }));
+    expect(() => declare({ type: 'object', properties: { v: { type: 'string', pattern: '^[a-z]+$' } } }))
+      .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_UNSUPPORTED', path: '$.properties.v.pattern' }));
+    expect(() => declare({ type: 'object', properties: { v: { type: 'object', additionalProperties: { type: 'string' } } } }))
+      .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_UNSUPPORTED', path: '$.properties.v.additionalProperties' }));
+    expect(() => declare({ type: 'object', properties: { v: { $ref: '#/$defs/x' } } }))
+      .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_UNSUPPORTED', path: '$.properties.v.$ref' }));
+  });
+
+  it('normalizes binary nullable type arrays with strict JSON Schema 2020-12 truth-table equivalence and enum/const semantics', () => {
+    // Preserves order for [T, "null"] and ["null", T] across all 6 Core non-null types.
+    expect(exportSchema({ type: ['string', 'null'], minLength: 2, description: 'Name' })).toEqual({
+      description: 'Name',
+      anyOf: [{ type: 'string', minLength: 2 }, { type: 'null' }],
+    });
+    expect(exportSchema({ type: ['null', 'string'], minLength: 2, description: 'Name' })).toEqual({
+      description: 'Name',
+      anyOf: [{ type: 'null' }, { type: 'string', minLength: 2 }],
+    });
+
+    const cases: Array<{ name: string; schema: Record<string, unknown>; valid: unknown[]; invalid: unknown[] }> = [
+      {
+        name: 'nullable string with enum excluding null',
+        schema: { type: ['string', 'null'], minLength: 2, enum: ['ab'] },
+        valid: ['ab'],
+        invalid: [null, 'a', 'cd', 123],
+      },
+      {
+        name: 'nullable string with enum including null',
+        schema: { type: ['null', 'string'], minLength: 2, enum: ['ab', null], default: null },
+        valid: ['ab', null],
+        invalid: ['a', 'cd', 123],
+      },
+      {
+        name: 'nullable string with enum shorter than minLength plus null',
+        schema: { type: ['string', 'null'], minLength: 2, enum: ['a', null] },
+        valid: [null],
+        invalid: ['a', 'ab', 123],
+      },
+      {
+        name: 'nullable string with unicode minLength',
+        schema: { type: ['string', 'null'], minLength: 2 },
+        valid: [null, '😀a', '中文', 'a\u0301'],
+        invalid: ['', 'a', '😀', 123],
+      },
+      {
+        name: 'nullable const null',
+        schema: { type: ['string', 'null'], const: null },
+        valid: [null],
+        invalid: ['abc', '', 3],
+      },
+      {
+        name: 'nullable const string',
+        schema: { type: ['string', 'null'], const: 'abc' },
+        valid: ['abc'],
+        invalid: [null, 'def', 3],
+      },
+      {
+        name: 'nullable const disjoint number (compiles, empty intersection)',
+        schema: { type: ['string', 'null'], const: 3 },
+        valid: [],
+        invalid: [3, 'abc', null],
+      },
+      {
+        name: 'nullable integer',
+        schema: { type: ['integer', 'null'], minimum: 1, maximum: 5 },
+        valid: [1, 5, null],
+        invalid: [0, 6, 1.5, '1'],
+      },
+      {
+        name: 'nullable number',
+        schema: { type: ['null', 'number'], minimum: -1.5, maximum: 2.5 },
+        valid: [-1.5, 0.25, 2.5, null],
+        invalid: [-2, 3, '0'],
+      },
+      {
+        name: 'nullable boolean',
+        schema: { type: ['boolean', 'null'] },
+        valid: [true, false, null],
+        invalid: [0, 'true'],
+      },
+      {
+        name: 'nullable object with nested nullable fields and stripped annotations',
+        schema: {
+          type: ['object', 'null'],
+          title: 'OptObj',
+          properties: { a: { type: ['string', 'null'], minLength: 1, title: 'Field A' } },
+          required: ['a'],
+          additionalProperties: false,
+          default: null,
+        },
+        valid: [null, { a: 'ok' }, { a: null }],
+        invalid: [{}, { a: '' }, { a: 'ok', extra: 1 }, 42],
+      },
+      {
+        name: 'nullable array and tuple',
+        schema: {
+          type: ['array', 'null'],
+          prefixItems: [{ type: ['string', 'null'] }, { type: 'integer', minimum: 0 }],
+          items: false,
+          minItems: 2,
+        },
+        valid: [null, ['ok', 0], [null, 3]],
+        invalid: [[], ['ok'], ['ok', -1], ['ok', 1, true]],
+      },
+    ];
+
+    for (const entry of cases) {
+      // Ref root / value schema entry
+      const exported = exportSchema(entry.schema);
+      const compiledValue = compileValueSchema(exported);
+      expect(compiledValue.ok, entry.name).toBe(true);
+      if (!compiledValue.ok) throw new Error(compiledValue.issue.message);
+      for (const value of entry.valid) expect(compiledValue.validate(value), `${entry.name} valid ${JSON.stringify(value)}`).toBeUndefined();
+      for (const value of entry.invalid) expect(compiledValue.validate(value), `${entry.name} invalid ${JSON.stringify(value)}`).toBeDefined();
+
+      // Tool nested property entry
+      const compiledTool = compileToolParameters(exportSchema({
+        type: 'object',
+        properties: { field: entry.schema },
+        required: ['field'],
+        additionalProperties: false,
+      }));
+      expect(compiledTool.ok, `${entry.name} tool`).toBe(true);
+      if (!compiledTool.ok) throw new Error(compiledTool.issue.message);
+      for (const value of entry.valid) expect(compiledTool.contract.validateResolvedInput({ field: value }).ok).toBe(true);
+      for (const value of entry.invalid) expect(compiledTool.contract.validateResolvedInput({ field: value }).ok).toBe(false);
+    }
+
+    // Out-of-domain enum rejected at declaration time pointing to .enum.
+    const declare = (inputSchema: any) => defineViewType<object>()({
+      name: 'NullableChecks', multiplicity: 'single',
+      tools: { run: { description: 'run', inputSchema, execute: () => ({ success: true }) } },
+    });
+    expect(() => declare({ type: 'object', properties: { s: { type: ['string', 'null'], enum: [123] } } }))
+      .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_INVALID', path: '$.properties.s.enum' }));
+    expect(() => declare({ type: 'object', properties: { n: { type: ['integer', 'null'], enum: [1.5, null] } } }))
+      .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_INVALID', path: '$.properties.n.enum' }));
+    expect(() => collectFrameRefs(({ ref }) => {
+      ref('bad_enum', null, { schema: { type: ['string', 'null'], enum: [123] } as any });
+    }, createFrameCopier())).toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_INVALID', path: 'Ref bad_enum.schema.enum' }));
+
+    // default: null when enum excludes null is rejected at .default.
+    expect(() => declare({ type: 'object', properties: { s: { type: ['string', 'null'], minLength: 2, enum: ['ab'], default: null } } }))
+      .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_INVALID', path: '$.properties.s.default' }));
+
+    // Tool root nullable object rejected at $.type, while Ref root nullable object succeeds.
+    expect(() => declare({ type: ['object', 'null'], properties: { a: { type: 'string' } } }))
+      .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_INVALID', path: '$.type' }));
+    const { refs: [nullableObjRef] } = collectFrameRefs(({ ref }) => {
+      ref('maybe_obj', null, { schema: { type: ['object', 'null'], properties: { a: { type: 'string' } } } as any });
+    }, createFrameCopier());
+    expect(nullableObjRef!.valueSchema).toEqual({
+      anyOf: [{ type: 'object', properties: { a: { type: 'string' } } }, { type: 'null' }],
+    });
+
+    // Non-equivalent array types or same-node anyOf forms stay rejected at .type.
+    for (const badField of [
+      { type: ['string', 'number', 'null'] },
+      { type: ['null', 'null'] },
+      { type: ['string', 'string'] },
+      { type: ['string', 'number'] },
+      { type: ['string', 'null'], anyOf: [{ type: 'string' }] },
+    ]) {
+      expect(() => declare({ type: 'object', properties: { bad: badField } }))
+        .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_INVALID', path: '$.properties.bad.type' }));
+    }
+
+    // Unsupported keywords on binary nullable nodes or inside relocated subtrees report exact original author paths.
+    for (const [schemaField, expectedPath] of [
+      [{ type: ['string', 'null'], pattern: '^a' }, '$.properties.value.pattern'],
+      [{ type: ['string', 'null'], $ref: '#/$defs/x' }, '$.properties.value.$ref'],
+      [{ type: ['string', 'null'], $schema: 'https://json-schema.org/draft/2020-12/schema' }, '$.properties.value.$schema'],
+      [{ type: ['string', 'null'], minimum: 1 }, '$.properties.value.minimum'],
+      [{ type: ['object', 'null'], additionalProperties: { type: 'string' } }, '$.properties.value.additionalProperties'],
+      [{ type: ['null', 'object'], additionalProperties: { type: 'string' } }, '$.properties.value.additionalProperties'],
+      [{ type: ['object', 'null'], properties: { child: { type: 'string', pattern: '^a' } } }, '$.properties.value.properties.child.pattern'],
+      [{ type: ['null', 'array'], items: { $ref: '#/$defs/x' } }, '$.properties.value.items.$ref'],
+      [{ type: ['array', 'null'], prefixItems: [{ type: 'string' }, { type: 'string', pattern: '^a' }], items: false, minItems: 2 }, '$.properties.value.prefixItems[1].pattern'],
+      // Nested nullable inside nullable preserves exact author path without synthetic anyOf segments.
+      [{ type: ['object', 'null'], properties: { inner: { type: ['object', 'null'], properties: { child: { type: 'string', pattern: '^a' } } } } }, '$.properties.value.properties.inner.properties.child.pattern'],
+      // Authored anyOf inside a nullable parent keeps its real authored anyOf segment while omitting the parent's synthetic one.
+      [{ type: ['object', 'null'], properties: { union: { anyOf: [{ type: 'string', pattern: '^a' }, { type: 'number' }] } } }, '$.properties.value.properties.union.anyOf[0].pattern'],
+      // Nullable inside an authored anyOf keeps the outer authored anyOf segment and omits the child's synthetic one.
+      [{ anyOf: [{ type: ['object', 'null'], properties: { child: { type: 'string', pattern: '^a' } } }, { type: 'number' }] }, '$.properties.value.anyOf[0].properties.child.pattern'],
+      // Control: plain authored anyOf keeps its real anyOf segment.
+      [{ anyOf: [{ type: 'string', pattern: '^a' }] }, '$.properties.value.anyOf[0].pattern'],
+    ] as const) {
+      expect(() => declare({ type: 'object', properties: { value: schemaField } }))
+        .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_UNSUPPORTED', path: expectedPath }));
+    }
+
+    // Relocated invalid rules (e.g. non-boolean non-object additionalProperties, bad bounds, missing required) also report exact author paths.
+    expect(() => declare({ type: 'object', properties: { value: { type: ['object', 'null'], additionalProperties: 'bad' } } }))
+      .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_INVALID', path: '$.properties.value.additionalProperties' }));
+    expect(() => declare({ type: 'object', properties: { value: { type: ['object', 'null'], properties: { child: { type: 'string', minLength: -1 } } } } }))
+      .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_INVALID', path: '$.properties.value.properties.child.minLength' }));
+    expect(() => declare({ type: 'object', properties: { value: { type: ['string', 'null'], minLength: -1 } } }))
+      .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_INVALID', path: '$.properties.value.minLength' }));
+
+    // Ref root nullable object with unsupported child keyword preserves Ref data.schema author path without synthetic anyOf[0].
+    expect(() => collectFrameRefs(({ ref }) => {
+      ref('data', null, { schema: { type: ['object', 'null'], properties: { child: { type: 'string', pattern: '^a' } } } as any });
+    }, createFrameCopier())).toThrow(expect.objectContaining({
+      code: 'TOOL_SCHEMA_UNSUPPORTED',
+      path: 'Ref data.schema.properties.child.pattern',
+    }));
+    expect(() => collectFrameRefs(({ ref }) => {
+      ref('data', null, { schema: { type: ['string', 'null'], $ref: '#/$defs/x' } as any });
+    }, createFrameCopier())).toThrow(expect.objectContaining({
+      code: 'TOOL_SCHEMA_UNSUPPORTED',
+      path: 'Ref data.schema.$ref',
+    }));
+  });
+
+  it('enforces independent input and output depth, node, and byte budgets', () => {
+    const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
+
+    // 1. Oversized annotations cannot escape the input budget.
+    expect(() => exportSchema({ type: 'object', properties: { v: { type: 'string', title: 'x'.repeat(66_000) } } }))
+      .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_CAPACITY' }));
+    expect(() => exportSchema({
+      type: 'object',
+      properties: { v: { type: 'string', examples: Array.from({ length: 5_000 }, (_, i) => String(i)) } },
+    })).toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_CAPACITY' }));
+
+    // 2. Both input and output individually fit within 24 depth / 5,000 nodes / 64 KiB,
+    //    even though input + output combined exceed both 64 KiB and 5,000 nodes.
+    const props: Record<string, unknown> = {};
+    for (let i = 0; i < 20; i++) {
+      props[`f_${i}`] = {
+        type: ['string', 'null'],
+        title: `Field ${i}`,
+        description: 'd'.repeat(2_000),
+      };
+    }
+    const largeValid = { type: 'object', properties: props, additionalProperties: false };
+    const inputBytes = bytes(largeValid);
+    expect(inputBytes).toBeGreaterThan(40 * 1024);
+    expect(inputBytes).toBeLessThan(64 * 1024);
+    const exportedLarge = exportSchema(largeValid);
+    const outputBytes = bytes(exportedLarge);
+    expect(outputBytes).toBeGreaterThan(40 * 1024);
+    expect(outputBytes).toBeLessThan(64 * 1024);
+    expect(inputBytes + outputBytes).toBeGreaterThan(64 * 1024);
+    expect(compileToolParameters(exportedLarge)).toMatchObject({ ok: true });
+
+    // Also verify independent node budget (input > 2,000 nodes, output > 3,000 nodes, sum > 5,000, both < 5,000).
+    const nodeProps: Record<string, unknown> = {};
+    for (let i = 0; i < 520; i++) {
+      nodeProps[`n_${i}`] = { type: ['string', 'null'] };
+    }
+    const nodeValid = { type: 'object', properties: nodeProps, additionalProperties: false };
+    const exportedNodes = exportSchema(nodeValid);
+    expect(compileToolParameters(exportedNodes)).toMatchObject({ ok: true });
+
+    // 3. Input at depth 23–24 pushed past MAX_DEPTH = 24 by anyOf rewrite (+2 depth) fails output budget.
+    let deepLeaf: Record<string, unknown> = { type: 'string' };
+    // Root(0) -> properties(1) -> wrapper(2) -> [rewritten anyOf(3) -> branch(4)] -> properties(5) -> ...
+    // Build depth 23 input inside a nullable object so input depth === 23 (valid <= 24) and output depth === 25 (> 24).
+    for (let i = 0; i < 9; i++) {
+      deepLeaf = { type: 'object', properties: { child: deepLeaf } };
+    }
+    // deepLeaf itself has internal depth 19 (9*2 + 1 for 'string').
+    // Wrapping in { type: 'object', properties: { wrapper: { type: ['object', 'null'], properties: { inner: deepLeaf } } } }
+    // Input depths: root=0, properties=1, wrapper=2, properties=3, inner=4, deepLeaf string = 4 + 19 = 23 <= 24.
+    // Output depths: wrapper -> anyOf=3 -> branch=4 -> properties=5 -> inner=6 -> deepLeaf string = 6 + 19 = 25 > 24!
+    const depthOverflow = {
+      type: 'object',
+      properties: {
+        wrapper: {
+          type: ['object', 'null'],
+          properties: { inner: deepLeaf },
+        },
+      },
+    };
+    expect(() => exportSchema(depthOverflow)).toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_CAPACITY' }));
+
+    // 4. Input < 64 KiB whose rewritten anyOf output exceeds 64 KiB fails output budget.
+    const byteOverflowProps: Record<string, unknown> = {};
+    for (let i = 0; i < 1_050; i++) {
+      byteOverflowProps[`k_${String(i).padStart(4, '0')}`] = { type: ['string', 'null'] };
+    }
+    const byteOverflow = { type: 'object', properties: byteOverflowProps };
+    expect(bytes(byteOverflow)).toBeLessThan(64 * 1024);
+    expect(() => exportSchema(byteOverflow)).toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_CAPACITY' }));
+  });
 });
 
 it('checks Ref IDs and preserves the declared Schema while formatting simple local markers', () => {

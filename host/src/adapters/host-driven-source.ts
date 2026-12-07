@@ -193,7 +193,13 @@ export class HostDrivenSourceV2 implements ContextDrivenSource {
         };
     }
 
-    public runHardFallbackCompaction(reason?: string, options?: Pick<CompactionPolicyInput, 'minMessages' | 'keepRecentMessages'>): {
+    public runHardFallbackCompaction(
+        reason?: string,
+        options?: Pick<CompactionPolicyInput, 'minMessages' | 'keepRecentMessages'> & {
+            preserveRecentPair?: boolean;
+            notify?: boolean;
+        },
+    ): {
         compacted: boolean;
         syntheticMessages: MessageWithTimestamp[];
         summary: string;
@@ -206,9 +212,10 @@ export class HostDrivenSourceV2 implements ContextDrivenSource {
             createSyntheticMessages: true,
             minMessages: options?.minMessages,
             keepRecentMessages: options?.keepRecentMessages,
+            preserveRecentPair: options?.preserveRecentPair,
         });
 
-        if (result.syntheticMessages.length > 0) {
+        if (options?.notify !== false && (result.compacted || result.syntheticMessages.length > 0)) {
             this.notifyNewMessage();
         }
 

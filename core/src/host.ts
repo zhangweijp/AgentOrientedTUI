@@ -5,7 +5,6 @@ export { createTurnCoordinator } from './invocation/request-sources.js';
 export { parseRefAddress } from './tool/ref-parameters.js';
 export { publicFrameIssue, INVOCATION_INPUT_LIMITS } from './snapshot/snapshot-support.js';
 export { captureSnapshotDraftEnvelope, captureViewTypes } from './snapshot/validate-snapshot.js';
-export { SNAPSHOT_SCHEMA_VERSION } from './snapshot/types.js';
 export type {
     AppInteractionSource, ExecutionBinding, ExecutionFact, ExecutionResolver, InstanceInteraction,
     InvocationContext, RetainedExecution,

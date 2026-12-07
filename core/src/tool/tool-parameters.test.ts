@@ -329,17 +329,14 @@ describe('W07-B1 ordinary parameter contract', () => {
     });
   });
 
-  it('rejects the retired parameter DSL at the JSON Schema entry', () => {
-    invalid(compileToolParameters({ x: { type: 'string', required: true, desc: 'retired' } }));
-  });
   it.each([
     { type: 'string', nullable: true },
-    { type: 'string', 'x-aotui-ref': {} }, { $ref: '#/a' }, { allOf: [] }, { oneOf: [] },
+    { $ref: '#/a' }, { allOf: [] }, { oneOf: [] },
     { type: 'string', mystery: 1 },
     { type: 'array', items: { type: 'string' }, minLength: 1 },
   ])('P11 rejects unsupported Schema vocabulary %#', field => invalid(compileToolParameters(schema({ x: field })), true));
   it.each([
-    { $ref: '#' }, { patternProperties: {} }, { additionalProperties: {} }, { 'x-aotui-mode': 'anything' },
+    { $ref: '#' }, { patternProperties: {} }, { additionalProperties: {} }, { unexpected: true },
   ])('P11 rejects unsupported root vocabulary %#', extra => invalid(compileToolParameters(schema({}, extra)), true));
   it('P11 reports a bounded JSON Schema path for unsupported vocabulary', () => {
     const result = compileToolParameters(schema({ content: { type: 'string', format: 'markdown' } }));

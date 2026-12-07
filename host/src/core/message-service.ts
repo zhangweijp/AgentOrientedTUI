@@ -1,4 +1,5 @@
 import type { ModelMessage } from 'ai';
+import { compactToolResultPartForHistory, type ToolResultPartLike } from '@aotui/agent-driver-v2';
 import type { Message } from '../types/messages.js';
 import { createMessageId } from '../types/messages.js';
 import * as messageDb from '../db/messages.js';
@@ -16,6 +17,7 @@ interface CompactionOptions {
     minMessages?: number;
     keepRecentMessages?: number;
     createSyntheticMessages?: boolean;
+    preserveRecentPair?: boolean;
 }
 
 interface CompactionResult {
@@ -119,6 +121,149 @@ function isCompactionToolMessage(message: Message): boolean {
     });
 }
 
+function collectToolCallIds(message: Message): Set<string> {
+    const ids = new Set<string>();
+    if (!Array.isArray(message.content)) return ids;
+    for (const part of message.content as any[]) {
+        if (part?.type === 'tool-call' && typeof part.toolCallId === 'string' && part.toolCallId) {
+            ids.add(part.toolCallId);
+        }
+    }
+    return ids;
+}
+
+function collectToolResultIds(message: Message): Set<string> {
+    const ids = new Set<string>();
+    if (!Array.isArray(message.content)) return ids;
+    for (const part of message.content as any[]) {
+        if (part?.type === 'tool-result' && typeof part.toolCallId === 'string' && part.toolCallId) {
+            ids.add(part.toolCallId);
+        }
+    }
+    return ids;
+}
+
+function getCompactionToolCallId(message: Message): string | undefined {
+    if (message.role !== 'tool' || !Array.isArray(message.content)) return undefined;
+    for (const part of message.content as any[]) {
+        if (part?.type === 'tool-result' && part.toolName === COMPACTION_TOOL_NAME && typeof part.toolCallId === 'string') {
+            return part.toolCallId;
+        }
+    }
+    return undefined;
+}
+
+function readCompactionPreservedIds(message: Message): string[] | undefined {
+    const opts = (message as { providerOptions?: unknown }).providerOptions;
+    if (!opts || typeof opts !== 'object' || Array.isArray(opts)) return undefined;
+    const aotui = (opts as Record<string, unknown>).aotui;
+    if (!aotui || typeof aotui !== 'object' || Array.isArray(aotui)) return undefined;
+    const ids = (aotui as Record<string, unknown>).compactionPreservedIds;
+    if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string')) return undefined;
+    return ids;
+}
+
+function stripCompactionPreservedIds(message: Message): Message {
+    const opts = (message as { providerOptions?: unknown }).providerOptions;
+    if (!opts || typeof opts !== 'object' || Array.isArray(opts)) return message;
+    const aotui = (opts as Record<string, unknown>).aotui;
+    if (!aotui || typeof aotui !== 'object' || Array.isArray(aotui) || !Object.hasOwn(aotui, 'compactionPreservedIds')) {
+        return message;
+    }
+    const { compactionPreservedIds: _removed, ...restAotui } = aotui as Record<string, unknown>;
+    const { aotui: _oldAotui, ...restOpts } = opts as Record<string, unknown>;
+    const nextOpts = Object.keys(restAotui).length > 0
+        ? { ...restOpts, aotui: restAotui }
+        : (Object.keys(restOpts).length > 0 ? restOpts : undefined);
+    const { providerOptions: _oldProviderOpts, ...restMsg } = message as unknown as Record<string, unknown>;
+    return {
+        ...restMsg,
+        ...(nextOpts ? { providerOptions: nextOpts } : {}),
+    } as Message;
+}
+
+function normalizeProjectedMonotonicTimestamps(messages: Message[]): Message[] {
+    if (messages.length <= 1) return messages;
+    let floor = messages[0]!.timestamp;
+    return messages.map((msg, index) => {
+        if (index === 0) return msg;
+        if (msg.timestamp < floor) {
+            return { ...msg, timestamp: floor };
+        }
+        floor = msg.timestamp;
+        return msg;
+    });
+}
+
+function resolveActiveSessionWindow(messages: Message[]): {
+    anchorIndex: number;
+    callIndex: number;
+    activeEntries: Message[];
+    projected: Message[];
+} {
+    let anchorIndex = -1;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+        if (isCompactionAnchor(messages[i])) {
+            anchorIndex = i;
+            break;
+        }
+    }
+
+    if (anchorIndex < 0) {
+        return {
+            anchorIndex: -1,
+            callIndex: -1,
+            activeEntries: messages,
+            projected: normalizeProjectedMonotonicTimestamps(messages),
+        };
+    }
+
+    const anchor = messages[anchorIndex]!;
+    const anchorCallId = getCompactionToolCallId(anchor);
+    let callIndex = -1;
+    if (anchorCallId) {
+        for (let i = anchorIndex - 1; i >= 0; i -= 1) {
+            if (messages[i]?.role === 'assistant' && collectToolCallIds(messages[i]!).has(anchorCallId)) {
+                callIndex = i;
+                break;
+            }
+        }
+    }
+    if (callIndex < 0 && anchor.role === 'tool' && anchorIndex > 0 && messages[anchorIndex - 1]?.role === 'assistant') {
+        callIndex = anchorIndex - 1;
+    }
+
+    const preservedIds = readCompactionPreservedIds(anchor);
+    const preservedSet = preservedIds ? new Set(preservedIds) : undefined;
+    const beforeCallEnd = callIndex >= 0 ? callIndex : anchorIndex;
+    const preservedMessages = preservedSet
+        ? messages.slice(0, beforeCallEnd).filter(msg => preservedSet.has(msg.id))
+        : [];
+    const betweenMessages = callIndex >= 0
+        ? messages.slice(callIndex + 1, anchorIndex).filter(msg => !preservedSet || !preservedSet.has(msg.id))
+        : [];
+    const afterAnchor = messages.slice(anchorIndex + 1);
+    const activeEntries = [...preservedMessages, ...betweenMessages, ...afterAnchor];
+
+    // Keep the synthetic anchor pair ordered before preserved messages in memory without mutating stored timestamps.
+    const projectedAnchorTs = preservedMessages.length > 0
+        ? Math.min(anchor.timestamp, preservedMessages[0]!.timestamp)
+        : undefined;
+    const projectedCall = callIndex >= 0
+        ? (projectedAnchorTs !== undefined ? { ...messages[callIndex]!, timestamp: projectedAnchorTs } : messages[callIndex]!)
+        : undefined;
+    const projectedAnchor = stripCompactionPreservedIds(
+        projectedAnchorTs !== undefined ? { ...anchor, timestamp: projectedAnchorTs } : anchor,
+    );
+    const projected = normalizeProjectedMonotonicTimestamps([
+        ...(projectedCall ? [projectedCall] : []),
+        projectedAnchor,
+        ...activeEntries,
+    ]);
+
+    return { anchorIndex, callIndex, activeEntries, projected };
+}
+
 function compactToolResultContent(message: Message): { changed: boolean; nextMessage: Message; cleanedParts: number } {
     if (message.role !== 'tool' || !Array.isArray(message.content)) {
         return { changed: false, nextMessage: message, cleanedParts: 0 };
@@ -129,15 +274,12 @@ function compactToolResultContent(message: Message): { changed: boolean; nextMes
         if (part.type !== 'tool-result' || part.toolName === COMPACTION_TOOL_NAME) {
             return part;
         }
-        if (part.output.type === 'text' && part.output.value === TOOL_RESULT_COMPACTED_PLACEHOLDER) {
+        const compacted = compactToolResultPartForHistory(part as unknown as ToolResultPartLike, TOOL_RESULT_COMPACTED_PLACEHOLDER);
+        if (!compacted.changed) {
             return part;
         }
-
         cleanedParts += 1;
-        return {
-            ...part,
-            output: { type: 'text' as const, value: TOOL_RESULT_COMPACTED_PLACEHOLDER },
-        };
+        return compacted.part as typeof part;
     });
 
     if (cleanedParts === 0) {
@@ -210,30 +352,18 @@ export class MessageService {
         }
     }
 
+    private getSessionOrderedMessages(topicId: string): Message[] {
+        const inserted = messageDb.getMessagesInInsertionOrder(getDb(), topicId);
+        return inserted.length > 0 ? inserted : this.getMessages(topicId);
+    }
+
     getMessagesForLLM(topicId: string): Message[] {
-        const messages = this.getMessages(topicId);
+        const messages = this.getSessionOrderedMessages(topicId);
         if (messages.length === 0) {
             return messages;
         }
 
-        let anchorIndex = -1;
-        for (let i = messages.length - 1; i >= 0; i -= 1) {
-            if (isCompactionAnchor(messages[i])) {
-                anchorIndex = i;
-                break;
-            }
-        }
-
-        if (anchorIndex < 0) {
-            return messages;
-        }
-
-        let start = anchorIndex;
-        if (messages[anchorIndex]?.role === 'tool' && anchorIndex > 0) {
-            start = anchorIndex - 1;
-        }
-
-        return messages.slice(start);
+        return resolveActiveSessionWindow(messages).projected;
     }
 
     estimateContextTokens(topicId: string, modelHint?: string): number {
@@ -251,7 +381,7 @@ export class MessageService {
         const keepRecentMessages = options.keepRecentMessages ?? 8;
         const createSyntheticMessages = options.createSyntheticMessages ?? false;
 
-        const allMessages = this.getMessages(topicId);
+        const allMessages = this.getSessionOrderedMessages(topicId);
         if (allMessages.length < minMessages) {
             return {
                 compacted: false,
@@ -263,16 +393,7 @@ export class MessageService {
             };
         }
 
-        let lastAnchorIndex = -1;
-        for (let i = allMessages.length - 1; i >= 0; i -= 1) {
-            if (isCompactionAnchor(allMessages[i])) {
-                lastAnchorIndex = i;
-                break;
-            }
-        }
-
-        const windowStart = lastAnchorIndex + 1;
-        const activeWindow = allMessages.slice(windowStart);
+        const { activeEntries: activeWindow } = resolveActiveSessionWindow(allMessages);
         if (activeWindow.length < minMessages) {
             return {
                 compacted: false,
@@ -285,11 +406,29 @@ export class MessageService {
         }
 
         const summary = options.summary?.trim() || toCompactionSummary(activeWindow);
-        const cleanupBoundary = Math.max(windowStart, allMessages.length - keepRecentMessages);
+        let cleanupBoundary = Math.max(0, activeWindow.length - keepRecentMessages);
+
+        if (options.preserveRecentPair) {
+            // Keep tool-call / tool-result pairs intact when slicing recent history for budget/overflow compaction.
+            while (cleanupBoundary > 0) {
+                const current = activeWindow[cleanupBoundary];
+                const previous = activeWindow[cleanupBoundary - 1];
+                if (!current || !previous) break;
+                const resultIds = collectToolResultIds(current);
+                if (resultIds.size === 0) break;
+                const callIds = collectToolCallIds(previous);
+                const dependsOnPrev = Array.from(resultIds).some(id => callIds.has(id)) || previous.role === 'tool';
+                if (!dependsOnPrev) break;
+                cleanupBoundary -= 1;
+            }
+        }
 
         let cleanedToolResultCount = 0;
-        for (let i = windowStart; i < cleanupBoundary; i += 1) {
-            const message = allMessages[i];
+        const compactLimit = options.preserveRecentPair && cleanupBoundary === 0
+            ? activeWindow.length
+            : cleanupBoundary;
+        for (let i = 0; i < compactLimit; i += 1) {
+            const message = activeWindow[i]!;
             if (isCompactionToolMessage(message)) {
                 continue;
             }
@@ -303,9 +442,24 @@ export class MessageService {
             this.updateMessage(topicId, nextMessage);
         }
 
+        if (options.preserveRecentPair && cleanupBoundary === 0) {
+            return {
+                compacted: cleanedToolResultCount > 0,
+                trigger: options.trigger,
+                summary,
+                compactedMessageCount: 0,
+                cleanedToolResultCount,
+                syntheticMessages: [],
+            };
+        }
+
         const syntheticMessages: Message[] = [];
         if (createSyntheticMessages) {
             const compactCallId = `compact_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+            const preservedIds = options.preserveRecentPair && cleanupBoundary < activeWindow.length
+                ? activeWindow.slice(cleanupBoundary).map(msg => msg.id)
+                : undefined;
+
             const assistantCall = this.addMessage(topicId, {
                 role: 'assistant',
                 content: [
@@ -319,10 +473,13 @@ export class MessageService {
                         },
                     },
                 ],
-            });
+            } as ModelMessage);
 
             const toolResult = this.addMessage(topicId, {
                 role: 'tool',
+                ...(preservedIds && preservedIds.length > 0
+                    ? { providerOptions: { aotui: { compactionPreservedIds: preservedIds } } }
+                    : {}),
                 content: [
                     {
                         type: 'tool-result',
@@ -340,9 +497,9 @@ export class MessageService {
                         },
                     },
                 ],
-            });
+            } as ModelMessage);
 
-            syntheticMessages.push(assistantCall, toolResult);
+            syntheticMessages.push(assistantCall, stripCompactionPreservedIds(toolResult));
         }
 
         return {

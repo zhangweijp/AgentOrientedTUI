@@ -754,12 +754,14 @@ it('C2-T03 a final fit may select a different captured management owner, not the
     expect(candidate.release).not.toHaveBeenCalled();
 });
 
-it('C2-T05 refuses native search options that the selected Google encoder cannot preserve',async()=>{
+it.each([
+    ['unsupported options', googleConfig, google.tools.googleSearch({dynamicThreshold:1})],
+    ['unverified model', {...googleConfig,model:'example-unverified-model'}, google.tools.googleSearch({})],
+] as const)('C2-T05 refuses Google Search with %s before adoption or send',async(_label,config,search)=>{
     const fetch=vi.fn(async()=>googleReply()),adopt=vi.fn();
     vi.stubGlobal('fetch',fetch);
-    await expect(new LLMClient(googleConfig).call(messages,{
-        google_search:google.tools.googleSearch({dynamicThreshold:1}),
-    },{beforeRequest:adopt,preserveTools:true})).rejects.toMatchObject({code:'MODEL_TOOL_SCHEMA_UNSUPPORTED',tool:'google_search',path:'$.tools'});
+    await expect(new LLMClient(config).call(messages,{google_search:search},{beforeRequest:adopt,preserveTools:true}))
+        .rejects.toMatchObject({code:'MODEL_TOOL_SCHEMA_UNSUPPORTED',tool:'google_search',path:'$.tools'});
     expect(fetch).not.toHaveBeenCalled();
     expect(adopt).not.toHaveBeenCalled();
 });
@@ -1067,11 +1069,10 @@ it('prepends optional tool diagnostics ahead of AOTUI projection in one user mes
     expect(seen[1].messages[0].content).not.toContain('<aotui_projection>');
 });
 
-it('rejects illegal empty-assistant projection and legacy regions before empty-assistant filtering, while omitting empty user projections', async () => {
+it('validates region and Projection shape before filtering and omits empty user projections', async () => {
     const cases: Array<{ label: string; message: MessageWithTimestamp }> = [
         { label: 'empty assistant projection', message: { role: 'assistant', region: 'projection', content: '', timestamp: 1 } },
-        { label: 'legacy dynamic region', message: { role: 'user', region: 'dynamic' as any, content: 'old', timestamp: 1 } },
-        { label: 'legacy request region', message: { role: 'user', region: 'request' as any, content: 'old', timestamp: 1 } },
+        { label: 'unknown region on empty assistant', message: { role: 'assistant', region: 'unexpected' as never, content: '', timestamp: 1 } },
         { label: 'non-string projection parts', message: { role: 'user', region: 'projection', content: [{ type: 'text', text: 'parts' }], timestamp: 1 } },
     ];
     for (const item of cases) {

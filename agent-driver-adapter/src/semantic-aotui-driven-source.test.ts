@@ -476,55 +476,128 @@ describe('SemanticAOTUIDrivenSource', () => {
         } finally { await initial.release!(); await h.source.dispose(); }
     });
 
-    it.each(['retitle', 'remount', 'close'] as const)('checks the original opening through ordinary preview during expansion (%s)', async change => {
+    it.each(['retitle', 'remount', 'close'] as const)('updates layout preferences without calling preview and reconciles disappeared openings on the next complete observation (%s)', async change => {
         const h = harness(), before = snapshot('one');
         const open = await consume(h.source);
         const target = { app_id: 'one', view_id: 'workspace' };
+        const preview = h.clients[0]!.client.preview;
+        const observe = h.clients[0]!.client.observe;
+        preview.mockClear();
+        observe.mockClear();
         expect(await open.executeTool!('system-collapse_view', { ...target, note: 'keep' }, 'collapse'))
             .toMatchObject({ outcomeStatus: 'succeeded' });
+        expect(preview).not.toHaveBeenCalled();
+        expect(observe).not.toHaveBeenCalled();
         const collapsed = await consume(h.source);
-        const preview = h.clients[0]!.client.preview;
-        const read = preview.getMockImplementation()!;
-        preview.mockImplementationOnce(async () => {
-            const views = change === 'close' ? [] : [{ ...before.views[0]!, name: 'Updated title',
-                ...(change === 'remount' ? { viewInstanceId: 'replacement' } : {}) }];
-            h.snapshots.set('one', { ...before, views });
-            return await read();
-        });
+        expect(JSON.stringify(collapsed.messages)).toContain('keep');
+        observe.mockClear();
+        preview.mockClear();
+        const views = change === 'close' ? [] : [{ ...before.views[0]!, name: 'Updated title',
+            ...(change === 'remount' ? { viewInstanceId: 'replacement' } : {}) }];
+        h.snapshots.set('one', { ...before, views });
         try {
-            const result = await collapsed.executeTool!('system-expand_view', target, 'expand');
-            expect(h.desktop.beginTurn).toHaveBeenCalledTimes(2);
-            if (change === 'retitle') expect(result).toMatchObject({ outcomeStatus: 'succeeded' });
-            else expect(result?.error?.code).toBe('VIEW_INSTANCE_REVOKED');
+            if (change === 'retitle') {
+                // Same opening survives: expanding clears preference without touching preview/observe.
+                expect(await collapsed.executeTool!('system-expand_view', target, 'expand'))
+                    .toMatchObject({ outcomeStatus: 'succeeded' });
+                expect(preview).not.toHaveBeenCalled();
+                expect(observe).not.toHaveBeenCalled();
+                await collapsed.release?.();
+                const expanded = await consume(h.source);
+                expect(JSON.stringify(expanded.messages)).not.toContain('keep');
+                await expanded.release?.();
+            } else {
+                // Closed or remounted opening: pure layout tool still does 0 preview/observe, and next complete
+                // observation prunes the stale viewInstanceId so a reopened same-ID view never inherits it.
+                await collapsed.release?.();
+                const next = await consume(h.source);
+                expect(preview).not.toHaveBeenCalled();
+                expect(JSON.stringify(next.messages)).not.toContain('keep');
+                expect(((h.source as unknown as { windowNotes: Map<string, Map<string, string>> }).windowNotes).size).toBe(0);
+                await next.release?.();
+            }
         } finally { await collapsed.release?.(); h.source.dispose(); }
     });
 
-    it('keeps the original layout when expansion is aborted during ordinary preview', async () => {
+    it('keeps layout unchanged when expansion signal is already aborted or layout changed concurrently', async () => {
         const h = harness(), target = { app_id: 'one', view_id: 'workspace' };
         const initial = await consume(h.source);
         await initial.executeTool!('system-collapse_view', { ...target, note: 'keep' }, 'collapse');
-        const folded = await consume(h.source), active = h.adopt.mock.calls.at(-1)![0].turn!;
+        const folded = await consume(h.source);
         const controller = new AbortController();
-        let ready!: () => void, resume!: () => void;
-        const entered = new Promise<void>(resolve => { ready = resolve; });
-        const proceed = new Promise<void>(resolve => { resume = resolve; });
-        const preview = h.clients[0]!.client.preview;
-        const read = preview.getMockImplementation()!;
-        preview.mockImplementationOnce(async () => { ready(); await proceed; return await read(); });
-        const result = folded.executeTool!('system-expand_view', target, 'expand', controller.signal);
+        controller.abort();
         try {
-            await Promise.race([entered, result.then(() => { throw new Error('Expansion skipped opening verification.'); })]);
-            await expect(h.source.getContext()).rejects.toMatchObject({ code: 'TURN_ACTIVE_EXISTS' });
-            controller.abort();
-            resume();
-            expect(await result).toMatchObject({ outcomeStatus: 'rejected', error: { code: 'VIEW_STATE_CHANGED' } });
-            expect(active.isCurrent).toBe(true);
-            expect(h.desktop.beginTurn).toHaveBeenCalledTimes(3);
+            expect(await folded.executeTool!('system-expand_view', target, 'expand-aborted', controller.signal))
+                .toMatchObject({ outcomeStatus: 'rejected', error: { code: 'VIEW_STATE_CHANGED' } });
+            expect(h.clients[0]!.client.preview).not.toHaveBeenCalled();
             await folded.release?.();
-            const successor = await h.source.getContext();
+            const successor = await consume(h.source);
             expect(JSON.stringify(successor.messages)).toContain('keep');
             await successor.release?.();
-        } finally { resume(); await result; await h.source.dispose(); }
+        } finally { await folded.release?.(); await h.source.dispose(); }
+    });
+
+    it('preserves surviving View collapse preferences across failed observation, App minimization, and budget hints', async () => {
+        const h = harness([app('one')], { includeInstruction: false });
+        const source = snapshot('one');
+        const target = { app_id: 'one', view_id: 'workspace' };
+        const initial = await consume(h.source);
+        try {
+            expect(await initial.executeTool!('system-collapse_view', { ...target, note: 'stay-folded' }, 'fold-view'))
+                .toMatchObject({ outcomeStatus: 'succeeded' });
+            await initial.release?.();
+
+            // 1. Rejected/degraded observation must NOT prune surviving view collapse notes.
+            h.clients[0]!.client.observe.mockResolvedValueOnce({
+                status: 'rejected',
+                issue: { code: 'PROJECTION_FAILED', message: 'temporary failure' },
+            });
+            const degraded = await consume(h.source);
+            expect(JSON.stringify(degraded.messages)).toContain('PROJECTION_FAILED');
+            await degraded.release?.();
+
+            // Recover with same opening: collapse preference must still be intact.
+            const recovered = await consume(h.source);
+            expect(JSON.stringify(recovered.messages)).toContain('stay-folded');
+
+            // 2. App minimization skips sampling and must NOT delete nested view collapse notes.
+            expect(await recovered.executeTool!('system-collapse_app', { app_id: 'one', note: 'app-minimized' }, 'fold-app'))
+                .toMatchObject({ outcomeStatus: 'succeeded' });
+            await recovered.release?.();
+            h.clients[0]!.client.observe.mockClear();
+            const minimized = await consume(h.source);
+            expect(h.clients[0]!.client.observe).not.toHaveBeenCalled();
+            expect(JSON.stringify(minimized.messages)).toContain('app-minimized');
+            expect(await minimized.executeTool!('system-expand_app', { app_id: 'one' }, 'expand-app'))
+                .toMatchObject({ outcomeStatus: 'succeeded' });
+            await minimized.release?.();
+
+            // After expanding App, View collapse note is still preserved!
+            const afterAppExpand = await consume(h.source);
+            expect(JSON.stringify(afterAppExpand.messages)).toContain('stay-folded');
+            await afterAppExpand.release?.();
+
+            // 3. Budget pressure / managementOnly must NOT delete surviving view collapse notes.
+            const preparingBudget = await h.source.getContext();
+            const fitted = await preparingBudget.fitModelBudget!(
+                candidate => ({
+                    fits: Boolean(candidate.managementOnly),
+                    estimated: candidate.managementOnly ? 100 : 10_000,
+                    inputLimit: 500,
+                    margin: 0,
+                    outputReserved: 0,
+                }),
+                true,
+            );
+            expect(fitted.context.managementOnly).toBe(true);
+            await preparingBudget.release?.();
+
+            // Next normal turn with full budget still shows the view collapsed.
+            const afterBudget = await consume(h.source);
+            expect(JSON.stringify(afterBudget.messages)).toContain('stay-folded');
+            expect(source.views[0]!.viewInstanceId).toBe('one-view');
+            await afterBudget.release?.();
+        } finally { await initial.release?.(); await h.source.dispose(); }
     });
 
     it('binds close, collapse and expand to the observed instance and keeps the layout in the Source', async () => {
@@ -1133,26 +1206,50 @@ describe('model-visible presentation contract', () => {
         await context.release!(); h.source.dispose();
     });
 
-    it('honors instruction text, path, environment, fallback and opt-out', async () => {
+    it('honors instruction opt-out without reading disk, inline/path/env replacement, and throws locatable errors on unreadable paths', async () => {
         const directory = mkdtempSync(join(tmpdir(), 'aotui-instruction-'));
         try {
             const path = join(directory, 'path.md'), env = join(directory, 'env.md');
+            const missing = join(directory, 'missing.md');
             writeFileSync(path, 'path instruction'); writeFileSync(env, 'environment instruction');
             vi.stubEnv('AOTUI_SYSTEM_INSTRUCTION_PATH', env);
             for (const [options, expected] of [
-                [{ instruction: ' direct instruction ', instructionPath: path }, 'direct instruction'],
+                [{ instruction: ' direct instruction ', instructionPath: missing }, ' direct instruction '],
+                [{ instruction: ' \nmultiline inline\n ', instructionPath: missing }, ' \nmultiline inline\n '],
                 [{ instruction: ' ', instructionPath: path }, 'path instruction'],
                 [{}, 'environment instruction'],
                 [{ includeInstruction: false }, undefined],
+                [{ includeInstruction: false, instructionPath: missing }, undefined],
             ] as const) {
                 const h = harness([], options), context = await consume(h.source);
                 expect(context.messages.find(message => message.region === 'static')?.content).toBe(expected);
                 await context.release!(); h.source.dispose();
             }
-            vi.spyOn(console, 'error').mockImplementation(() => {});
-            const h = harness([], { instructionPath: join(directory, 'missing') }), context = await consume(h.source);
-            expect(context.messages[0].content).toBe(DEFAULT_AOTUI_SYSTEM_INSTRUCTION);
-            await context.release!(); h.source.dispose();
+            // Opt-out also skips disk reads when AOTUI_SYSTEM_INSTRUCTION_PATH points to a missing file.
+            vi.stubEnv('AOTUI_SYSTEM_INSTRUCTION_PATH', missing);
+            {
+                const h = harness([], { includeInstruction: false }), context = await consume(h.source);
+                expect(context.messages.find(message => message.region === 'static')).toBeUndefined();
+                await context.release!(); h.source.dispose();
+            }
+            // Explicit missing instructionPath throws a locatable error (no silent fallback to default).
+            expect(() => harness([], { instructionPath: missing })).toThrow(expect.objectContaining({
+                code: 'AOTUI_INSTRUCTION_LOAD_FAILED',
+                path: missing,
+                message: expect.stringContaining(missing),
+            }));
+            // Unreadable directory path also throws a locatable error with path & reason.
+            expect(() => harness([], { instructionPath: directory })).toThrow(expect.objectContaining({
+                code: 'AOTUI_INSTRUCTION_LOAD_FAILED',
+                path: directory,
+                message: expect.stringContaining(directory),
+            }));
+            // Missing env AOTUI_SYSTEM_INSTRUCTION_PATH also throws rather than falling back.
+            expect(() => harness([], {})).toThrow(expect.objectContaining({
+                code: 'AOTUI_INSTRUCTION_LOAD_FAILED',
+                path: missing,
+                message: expect.stringContaining(missing),
+            }));
         } finally { rmSync(directory, {recursive: true, force: true}); }
     });
 
@@ -1325,10 +1422,13 @@ describe('model-visible presentation contract', () => {
         h.source.dispose();
     });
 
-    it('uses the standard Desktop instruction verbatim by default', async () => {
+    it('uses the generic Desktop instruction verbatim by default without run_code or undelivered optional tool tutorials', async () => {
         vi.stubEnv('AOTUI_SYSTEM_INSTRUCTION_PATH', undefined);
         const h = harness(), context = await consume(h.source);
         expect(context.messages[0].content).toBe(DEFAULT_AOTUI_SYSTEM_INSTRUCTION);
+        expect(String(context.messages[0].content)).not.toMatch(/run_code|\bimports\b|refs\.|system-inspect_ref|system-collapse_|system-expand_/);
+        expect(context.tools.run_code?.description).toContain('imports');
+        expect(context.tools.run_code?.description).toContain('refs.');
         await context.release!(); h.source.dispose();
     });
 });
@@ -1771,6 +1871,45 @@ describe('single projection contract (T06-T14, I07)', () => {
             await expect(next.executeTool!('run_code', { code: '1' }, 'call-0'))
                 .resolves.toMatchObject({ outcomeStatus: 'succeeded' });
             expect(executor).toHaveBeenCalledTimes(17);
+        } finally { await h.source.dispose(); }
+    });
+
+    it('attaches trusted outer scope and deep-frozen subcalls on run() return while omitting them on pre-admission rejections', async () => {
+        const executor = Object.assign(async ({ code, invoke }: {
+            code: string;
+            invoke(name: string, args: Record<string, unknown>, slot: number, signal: AbortSignal): Promise<unknown>;
+        }) => {
+            const ac = new AbortController();
+            await invoke('one-AnyView-multi_open_file', { args: {} }, 1, ac.signal);
+            await invoke('one-AnyView-multi_open_file', { args: {} }, 2, ac.signal);
+            if (code === 'fail') {
+                return { output: ['before fail'], scope: 'retained' as const, error: { code: 'CONSOLE_PROGRAM_FAILED', message: 'boom' } };
+            }
+            return { output: ['caught'], scope: 'retained' as const };
+        }, { mode: 'scoped' as const, async dispose() {} });
+        const h = harness([app('one')], { includeInstruction: false, consoleExecutor: executor });
+        try {
+            const ctx = await consume(h.source);
+            const preRejected = await ctx.executeTool!('run_code', { code: '' }, 'pre-reject');
+            expect(preRejected).toMatchObject({ outcomeStatus: 'rejected', error: { code: 'CONSOLE_INVALID_INPUT' } });
+            expect(preRejected?.scope).toBeUndefined();
+            expect(preRejected?.subcalls).toBeUndefined();
+
+            const okRes = await ctx.executeTool!('run_code', { code: 'ok' }, 'run-ok');
+            expect(okRes?.outcomeStatus).toBe('succeeded');
+            expect(okRes?.scope).toBe('retained');
+            expect(okRes?.subcalls).toHaveLength(2);
+            expect(okRes?.subcalls?.[0]?.invocationId).not.toBe(okRes?.subcalls?.[1]?.invocationId);
+            expect(okRes?.subcalls?.map(c => c.toolName)).toEqual(['one-AnyView-multi_open_file', 'one-AnyView-multi_open_file']);
+            expect(Object.isFrozen(okRes?.subcalls)).toBe(true);
+            expect(Object.isFrozen(okRes?.subcalls?.[0])).toBe(true);
+
+            const failRes = await ctx.executeTool!('run_code', { code: 'fail' }, 'run-fail');
+            expect(failRes?.outcomeStatus).toBe('failed');
+            expect(failRes?.scope).toBe('retained');
+            expect(failRes?.subcalls).toHaveLength(2);
+            expect(failRes?.subcalls?.[0]?.invocationId).not.toBe(failRes?.subcalls?.[1]?.invocationId);
+            await ctx.release!();
         } finally { await h.source.dispose(); }
     });
 });

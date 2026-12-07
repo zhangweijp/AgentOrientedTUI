@@ -1,6 +1,6 @@
 import type { Issue } from '../errors.js';
 import { sanitizeDiagnosticText } from './json.js';
-import { SNAPSHOT_SCHEMA_VERSION, SNAPSHOT_PREPARE_ISSUE_CODES, type SnapshotPrepareIssue } from './types.js';
+import { SNAPSHOT_PREPARE_ISSUE_CODES, type SnapshotPrepareIssue } from './types.js';
 
 // Allocation guard for the local JavaScript JSON walker. These are not wire rules.
 export const LOCAL_JSON_LIMITS = Object.freeze({
@@ -11,7 +11,7 @@ export const LOCAL_JSON_LIMITS = Object.freeze({
 });
 
 export function snapshotId(appId: string, instanceId: string, revision: number): string {
-    return 'aotui-app-snapshot:v' + SNAPSHOT_SCHEMA_VERSION + ':' + JSON.stringify([appId, instanceId, revision]);
+    return 'aotui-app-snapshot:' + JSON.stringify([appId, instanceId, revision]);
 }
 
 // Runtime capture includes a separate current/held admission at the Store.

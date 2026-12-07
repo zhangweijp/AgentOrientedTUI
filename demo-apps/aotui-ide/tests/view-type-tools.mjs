@@ -217,7 +217,7 @@ test('an adopted Workspace bulk close targets the current file at a reopened pat
                 const observed = batch.apps[0];
                 assert.equal(observed.status, 'observed', JSON.stringify(observed));
                 const { appId, instanceId, views, tools } = observed.observation;
-                const result = turn.adopt({ apps: [{ appId, instanceId, views: views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
+                const result = turn.adopt({ turn, apps: [{ appId, instanceId, views: views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
                     refs: [], closeViewIds: views.filter(view => view.canClose).map(view => view.id) }] });
                 assert.equal(result.status, 'adopted', JSON.stringify(result));
                 assert.deepEqual(result.cleanupIssues, []);

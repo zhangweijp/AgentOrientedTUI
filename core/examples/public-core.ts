@@ -92,7 +92,7 @@ async function observePair(): Promise<{ turn: Turn; draft: AppObservation }> {
             check(result.status === 'observed', 'Both sources must be available');
             return result.observation;
         });
-        const adopted = turn.adopt({ apps: obtained.map(select) });
+        const adopted = turn.adopt({ turn, apps: obtained.map(select) });
         check(adopted.status === 'adopted', 'Expected the original sources and grants to be available');
         if (adopted.cleanupIssues.length) {
             turn.release();

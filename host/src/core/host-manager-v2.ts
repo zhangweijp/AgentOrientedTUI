@@ -5,7 +5,7 @@
  */
 
 import type { ModelMessage } from 'ai';
-import { AgentDriverV2, ModelInputError, ProviderToolSchemaError, type LLMConfig, type MessageWithTimestamp } from '@aotui/agent-driver-v2';
+import { AgentDriverV2, attachTrustedToolOutcomes, ModelInputError, ProviderToolSchemaError, type LLMConfig, type MessageWithTimestamp } from '@aotui/agent-driver-v2';
 import { classifyAgentRunError } from './agent-run-error.js';
 import { createDesktopId, type IDesktop } from '@aotui/runtime';
 import type { AppConfigEntry } from '../app-distribution/app-catalog.js';
@@ -383,20 +383,39 @@ export class HostManagerV2 {
                     message,
                 });
             },
-            onToolResult: (message) => {
+            onToolResult: (message, results) => {
                 const available = isCurrent();
                 if (!available && !this.imSessionManager?.ownsSource(input.sessionKey, input.source)) return;
-                input.source.addMessage(message);
+                const enriched = attachTrustedToolOutcomes(message, results);
+                input.source.addMessage(enriched);
                 if (!available) return;
-                if (isCompactionAnchor(message)) aotuiSource.resetStaticPresentation();
+                if (isCompactionAnchor(enriched)) aotuiSource.resetStaticPresentation();
                 if (!agentDriver.hasPendingUpdate()) {
                     input.source.notifyUpdate();
                 }
                 this.emitGuiUpdate({
                     topicId: input.sessionKey,
                     type: 'tool',
-                    message,
+                    message: enriched,
                 });
+            },
+            onCompactHistory: async (reason) => {
+                if (!isCurrent()) return false;
+                const result = await input.source.runHardFallbackCompaction(reason, {
+                    minMessages: 2,
+                    keepRecentMessages: 2,
+                    notify: false,
+                });
+                if (!result.compacted) return false;
+                aotuiSource.resetStaticPresentation();
+                for (const syntheticMessage of result.syntheticMessages) {
+                    this.emitGuiUpdate({
+                        topicId: input.sessionKey,
+                        type: syntheticMessage.role === 'tool' ? 'tool' : 'assistant',
+                        message: syntheticMessage as ModelMessage,
+                    });
+                }
+                return true;
             },
             onTextDelta: (delta) => {
                 if (!isCurrent()) return;

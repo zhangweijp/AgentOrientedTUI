@@ -134,7 +134,7 @@ async function capture(x) {
 }
 function adopt(turn, observation) {
     const { appId, instanceId, views, refs } = observation;
-    const result = turn.adopt({ apps: [{ appId, instanceId, views: views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
+    const result = turn.adopt({ turn, apps: [{ appId, instanceId, views: views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
         refs: refs.map(({ viewId, refId, consumers }) => ({
             viewId, refId, ...(consumers === undefined ? {} : { consumers }),
         })),

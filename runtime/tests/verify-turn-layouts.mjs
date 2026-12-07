@@ -49,7 +49,7 @@ async function verifyPython(left, right, parent) {
         const chooser = directory.tools.find(tool => tool.name === 'open_file');
         const receivers = directory.views.filter(view => view.toolIds.includes(chooser.id));
         assert.equal(receivers.length, 1);
-        assert.equal(open.adopt({ apps: [{ appId: app.appId, instanceId: app.instanceId,
+        assert.equal(open.adopt({ turn: open, apps: [{ appId: app.appId, instanceId: app.instanceId,
             views: directory.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), refs: [], closeViewIds: [] }] }).status, 'adopted');
         const complete = result => {
             assert.equal(result.status, 'completed', JSON.stringify(result));

@@ -143,7 +143,7 @@ if (values.help) {
                                     break;
                                 }
                                 const { appId, instanceId } = client;
-                                const result = preparing.turn.adopt({ apps: [{ appId, instanceId, views, refs, closeViewIds }] });
+                                const result = preparing.turn.adopt({ turn: preparing.turn, apps: [{ appId, instanceId, views, refs, closeViewIds }] });
                                 if (result.status === 'adopted') {
                                     active = preparing;
                                     preparing = undefined;

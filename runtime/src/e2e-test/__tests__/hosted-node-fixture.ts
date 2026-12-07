@@ -52,7 +52,7 @@ export async function adopt(desktop: IDesktop, app: RunningApp) {
         const observed = await observeOne(turn, app);
         if (observed.status !== 'observed') throw new Error(observed.issue.message, { cause: observed.issue });
         const snapshot = observed.observation;
-        const result = turn.adopt({ apps: [selection(snapshot)] });
+        const result = turn.adopt({ turn, apps: [selection(snapshot)] });
         if (result.status !== 'adopted') throw new Error(result.issue.message, { cause: result.issue });
         expect(result.cleanupIssues).toEqual([]);
         return { turn, snapshot };

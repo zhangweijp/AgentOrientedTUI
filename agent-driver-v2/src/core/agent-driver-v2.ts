@@ -3,7 +3,7 @@
  * 
  * 多源消息聚合器，负责：
  * 1. 聚合来自多个 ContextDrivenSource 的消息和工具
- * 2. 按时间戳排序消息
+ * 2. 组织请求的 Static、Projection 与 Active Tail
  * 3. 路由 ToolCall 到对应的 ContextDrivenSource
  * 4. 管理工作循环
  * 
@@ -26,9 +26,16 @@ import type {
 } from './interfaces.js';
 import { debounce } from '../utils/debounce.js';
 import { Logger } from '../utils/logger.js';
-import { LLMClient, inputBudgetExceeded } from './llm-client.js';
+import { LLMClient, inputBudgetExceeded, isConfirmedContextOverflowError, ModelInputError } from './llm-client.js';
 import { ProviderToolSchemaError } from './provider-tool-schema.js';
 import { assembleContextRegions, getClientToolCallIds, getToolResultIds, pairHistoryToolMessages, validateContextMessage } from './context-regions.js';
+import {
+    applyToolResultBudget,
+    attachTrustedToolOutcomes,
+    MAX_INSPECT_REF_GUARD_TOOL_RESULT_BYTES,
+    MAX_MODEL_TOOL_RESULT_BYTES,
+    measureSingleToolResultBytes,
+} from './tool-result-budget.js';
 
 const REQUEST_SKIPPED = Symbol('model request skipped');
 const TOOL_TURN_CLOSED = Symbol('tool turn closed');
@@ -210,13 +217,6 @@ export class AgentDriverV2 {
         this.logger.info(`Listening to ${this.sources.length} driven sources`);
     }
 
-    /**
-     * 收集所有消息
-     * 
-     * ✅ 简化: 直接聚合，按时间戳排序
-     * - 每个 source 已经保证消息去重
-     * - AgentDriver 只需拼接并排序
-     */
     private async collectMessages(captured: readonly CapturedSourceContext[], management: CapturedSourceContext | undefined,
         batch?: ToolBatch, feedback?: object, notices: readonly string[] = []) {
         const history = captured.flatMap(item => item === management ? [] : item.context.messages);
@@ -228,8 +228,9 @@ export class AgentDriverV2 {
                 if (message.role === 'assistant' && JSON.stringify(message.content) === identical) { history.splice(index, 1); break; }
             }
             const time = history.reduce((latest, message) => Math.max(latest, message.timestamp), Date.now()) + 1;
+            const toolMessage = this.createToolMessage(results, feedback, result => routes.get(result.toolName)?.source === feedbackSource);
             history.push({ ...assistant, timestamp: time },
-                { ...this.createToolMessage(results, feedback, result => routes.get(result.toolName)?.source === feedbackSource), timestamp: time + 1 });
+                { ...attachTrustedToolOutcomes(toolMessage, results), timestamp: time + 1 });
         }
         const allMessages = management ? [...management.context.messages, ...recoveryHistory(history)] : [...history];
         if (notices.length) allMessages.unshift({ role: 'user', region: 'projection', timestamp: 0,
@@ -266,7 +267,12 @@ export class AgentDriverV2 {
         return source.getContext(policy, signal);
     }
 
-    private async prepareRequest(captured: readonly CapturedSourceContext[], batch?: ToolBatch, feedback?: object) {
+    private async prepareRequest(
+        captured: readonly CapturedSourceContext[],
+        batch?: ToolBatch,
+        feedback?: object,
+        budgetOptions?: { omitAllToolPayloads?: boolean; singleResultLimitBytes?: number },
+    ) {
         const management = captured.find(({ context }) => context.managementOnly);
         const selected = management ? [management] : captured;
         const { tools, routes, owners, preserveTools } = this.collectTools(selected);
@@ -286,8 +292,14 @@ export class AgentDriverV2 {
             routes.delete(name);
             owners.delete(name);
         }
+        const assembled = await this.collectMessages(captured, management, batch, feedback, notices);
+        const messages = applyToolResultBudget(
+            assembled.messages,
+            budgetOptions?.singleResultLimitBytes ?? MAX_MODEL_TOOL_RESULT_BYTES,
+            { omitAllPayloads: budgetOptions?.omitAllToolPayloads },
+        );
         return { selected, tools, routes, owners, preserveTools, managementOnly: Boolean(management),
-            ...await this.collectMessages(captured, management, batch, feedback, notices) };
+            order: assembled.order, messages };
     }
 
     private collectTools(selected: readonly CapturedSourceContext[]) {
@@ -318,18 +330,29 @@ export class AgentDriverV2 {
         return { tools, routes, owners, preserveTools: selected.some(({ context }) => context.preserveTools) };
     }
 
-    private async measureContexts(measure: InputMeasure, captured: readonly CapturedSourceContext[], batch?: ToolBatch, feedback?: object) {
-        const { messages, tools, preserveTools } = await this.prepareRequest(captured, batch, feedback);
+    private async measureContexts(
+        measure: InputMeasure,
+        captured: readonly CapturedSourceContext[],
+        batch?: ToolBatch,
+        feedback?: object,
+        budgetOptions?: { omitAllToolPayloads?: boolean },
+    ) {
+        const { messages, tools, preserveTools } = await this.prepareRequest(captured, batch, feedback, budgetOptions);
         return measure(messages, tools, preserveTools);
     }
 
-    private async fitContexts(measure: InputMeasure, captured: CapturedSourceContext[], batch?: ToolBatch,
-        sealedFeedback?: object): Promise<FittedModelRequest | undefined> {
+    private async fitContexts(
+        measure: InputMeasure,
+        captured: CapturedSourceContext[],
+        batch?: ToolBatch,
+        sealedFeedback?: object,
+        budgetOptions?: { omitAllToolPayloads?: boolean },
+    ): Promise<FittedModelRequest | undefined> {
         const owner = captured.find(item => item.context.fitModelBudget && (!batch?.feedbackSource || batch.feedbackSource === item.source));
         if (!owner) return;
         const fit = await owner.context.fitModelBudget!(async (candidate, feedback) =>
             this.measureContexts(measure, captured.map(item => item === owner ? { source: owner.source, context: candidate } : item),
-                batch, sealedFeedback ?? feedback), !!batch && !sealedFeedback);
+                batch, sealedFeedback ?? feedback, budgetOptions), !!batch && !sealedFeedback);
         if (fit.context) {
             owner.release ??= owner.context.release?.bind(owner.context);
             owner.context = fit.context;
@@ -571,52 +594,168 @@ export class AgentDriverV2 {
         try {
             await this.setState('thinking');
             signal.throwIfAborted();
-            // 1. 收集 Messages 和 Tools
-            await this.captureContexts(retained, signal);
-            signal.throwIfAborted();
-            const hasWindowPlanner = retained.some(({ context }) => context.fitModelBudget);
-            const measure = hasWindowPlanner && this.config.llm.inputBudget ? await this.llmClient.createInputMeasurement() : undefined;
-            signal.throwIfAborted();
-            if (measure) {
-                const fit = await this.fitContexts(measure, retained);
-                signal.throwIfAborted();
-                if (fit && fit.measurement.estimated > fit.measurement.inputLimit) throw inputBudgetExceeded(fit.measurement);
-            }
-            const { selected, messages, tools, routes, owners, preserveTools, order, managementOnly } = await this.prepareRequest(retained);
+            const measure = this.config.llm.inputBudget ? await this.llmClient.createInputMeasurement() : undefined;
             signal.throwIfAborted();
 
-            this.logger.info('Run iteration:', {
-                messagesCount: messages.length,
-                toolsCount: Object.keys(tools).length,
-            });
+            let response!: Awaited<ReturnType<LLMClient['call']>>;
+            let selected!: readonly CapturedSourceContext[];
+            let routes!: Map<string, ToolExecutionRoute>;
+            let forceOmitToolPayloads = false;
+            let previousSentBytes: number | undefined;
+            let overflowRebuildUsed = false;
 
-            // 2. 调用 LLM (若配置了流式回调，实时推送增量文本/推理)
-            const { onTextDelta, onReasoningDelta } = this.config;
-            const response = await this.llmClient.call(messages, tools, {
-                preserveTools, signal,
-                beforeRequest: async (signature, offered) => {
+            const prepareConverged = async (allowCompaction: boolean): Promise<{
+                prepared: Awaited<ReturnType<AgentDriverV2['prepareRequest']>>;
+            }> => {
+                let omitAllToolPayloads = forceOmitToolPayloads;
+                let compacted = false;
+
+                while (true) {
+                    const hasWindowPlanner = retained.some(({ context }) => context.fitModelBudget);
+                    let prepared = await this.prepareRequest(retained, undefined, undefined, { omitAllToolPayloads });
                     signal.throwIfAborted();
-                    // Sources that adopt a request must see its exact offered tools.
-                    if (offered) for (const [name, owner] of owners) {
-                        if (offered.has(name)) continue;
-                        if (owner.context.adopt)
-                            throw new ProviderToolSchemaError('Driver', name, '$.tools', 'The selected context must include this tool before adoption.');
-                        routes.delete(name);
+
+                    const hasToolResults = prepared.messages.some(m =>
+                        m.role === 'tool' ||
+                        (m.role === 'assistant' && Array.isArray(m.content) && m.content.some(p => p.type === 'tool-result')),
+                    );
+                    const canConvergeBeforeSend = hasWindowPlanner || hasToolResults || (allowCompaction && !compacted && Boolean(this.config.onCompactHistory));
+                    if (!measure || !canConvergeBeforeSend) {
+                        return { prepared };
                     }
-                    // Retain successful-input deduplication; a new explicit intent may retry a failed run.
-                    if (signature === this.lastInputSignature && !(explicit && this.lastRunFailed)) throw REQUEST_SKIPPED;
-                    for (const { context } of selected) {
+
+                    let measurement: Awaited<ReturnType<InputMeasure>> | undefined;
+                    let flippedOmit = false;
+
+                    // Step 2: If tool results are present and full request exceeds budget, faithfully omit all tool result payloads first.
+                    if (hasToolResults && !omitAllToolPayloads) {
+                        measurement = await measure(prepared.messages, prepared.tools, prepared.preserveTools);
                         signal.throwIfAborted();
-                        await context.adopt?.();
+                        if (measurement.estimated > measurement.inputLimit) {
+                            omitAllToolPayloads = true;
+                            flippedOmit = true;
+                            if (!hasWindowPlanner) {
+                                prepared = await this.prepareRequest(retained, undefined, undefined, { omitAllToolPayloads: true });
+                                signal.throwIfAborted();
+                                measurement = await measure(prepared.messages, prepared.tools, prepared.preserveTools);
+                                signal.throwIfAborted();
+                            }
+                        }
                     }
-                    signal.throwIfAborted();
-                    if (!managementOnly) this.stableOrder = order;
-                    this.lastInputSignature = signature;
-                    this.lastRunFailed = false;
-                },
-                onTextDelta: onTextDelta && (delta => { if (!signal.aborted) onTextDelta(delta); }),
-                onReasoningDelta: onReasoningDelta && (delta => { if (!signal.aborted) onReasoningDelta(delta); }),
-            });
+
+                    // Step 3: Window budget planner (fitModelWindows).
+                    if (hasWindowPlanner) {
+                        const fit = await this.fitContexts(measure, retained, undefined, undefined, { omitAllToolPayloads });
+                        signal.throwIfAborted();
+                        if (fit) {
+                            measurement = fit.measurement;
+                            if (fit.context || flippedOmit) {
+                                prepared = await this.prepareRequest(retained, undefined, undefined, { omitAllToolPayloads });
+                                signal.throwIfAborted();
+                            }
+                        } else if (flippedOmit) {
+                            prepared = await this.prepareRequest(retained, undefined, undefined, { omitAllToolPayloads });
+                            signal.throwIfAborted();
+                            measurement = await measure(prepared.messages, prepared.tools, prepared.preserveTools);
+                            signal.throwIfAborted();
+                        }
+                    } else if (!measurement) {
+                        measurement = await measure(prepared.messages, prepared.tools, prepared.preserveTools);
+                        signal.throwIfAborted();
+                    }
+
+                    if (!measurement || measurement.estimated <= measurement.inputLimit) {
+                        return { prepared };
+                    }
+
+                    // Step 4: Host history compaction + fresh Turn re-capture + re-budget.
+                    if (allowCompaction && !compacted && this.config.onCompactHistory) {
+                        compacted = true;
+                        const didCompact = await this.config.onCompactHistory('Model input budget exceeded');
+                        signal.throwIfAborted();
+                        if (didCompact) {
+                            if (await this.releaseContexts(retained.splice(0))) this.lastRunFailed = true;
+                            signal.throwIfAborted();
+                            await this.captureContexts(retained, signal);
+                            signal.throwIfAborted();
+                            continue;
+                        }
+                    }
+
+                    throw inputBudgetExceeded(measurement);
+                }
+            };
+
+            for (let attempt = 0; attempt < 2; attempt++) {
+                signal.throwIfAborted();
+                await this.captureContexts(retained, signal);
+                signal.throwIfAborted();
+
+                const { prepared } = await prepareConverged(attempt === 0);
+                const { messages, tools, owners, preserveTools, order, managementOnly } = prepared;
+                selected = prepared.selected;
+                routes = prepared.routes;
+                signal.throwIfAborted();
+
+                this.logger.info('Run iteration:', {
+                    messagesCount: messages.length,
+                    toolsCount: Object.keys(tools).length,
+                    ...(attempt > 0 ? { overflowRebuildAttempt: attempt } : {}),
+                });
+
+                const { onTextDelta, onReasoningDelta } = this.config;
+                let sentBytes: number | undefined;
+                try {
+                    response = await this.llmClient.call(messages, tools, {
+                        preserveTools, signal,
+                        onRequestEncoded: bytes => { sentBytes = bytes; },
+                        ...(attempt > 0 && previousSentBytes !== undefined ? { maxEncodedBytesExclusive: previousSentBytes } : {}),
+                        beforeRequest: async (signature, offered) => {
+                            signal.throwIfAborted();
+                            // Sources that adopt a request must see its exact offered tools.
+                            if (offered) for (const [name, owner] of owners) {
+                                if (offered.has(name)) continue;
+                                if (owner.context.adopt)
+                                    throw new ProviderToolSchemaError('Driver', name, '$.tools', 'The selected context must include this tool before adoption.');
+                                routes.delete(name);
+                            }
+                            // Retain successful-input deduplication; a new explicit intent or overflow rebuild may retry.
+                            if (attempt === 0 && signature === this.lastInputSignature && !(explicit && this.lastRunFailed)) throw REQUEST_SKIPPED;
+                            for (const { context } of selected) {
+                                signal.throwIfAborted();
+                                await context.adopt?.();
+                            }
+                            signal.throwIfAborted();
+                            if (!managementOnly) this.stableOrder = order;
+                            this.lastInputSignature = signature;
+                            this.lastRunFailed = false;
+                        },
+                        onTextDelta: onTextDelta && (delta => { if (!signal.aborted) onTextDelta(delta); }),
+                        onReasoningDelta: onReasoningDelta && (delta => { if (!signal.aborted) onReasoningDelta(delta); }),
+                    });
+                    break;
+                } catch (error) {
+                    if (
+                        attempt === 0 &&
+                        !overflowRebuildUsed &&
+                        sentBytes !== undefined &&
+                        !signal.aborted &&
+                        this.running &&
+                        !this.disposed &&
+                        isConfirmedContextOverflowError(error)
+                    ) {
+                        overflowRebuildUsed = true;
+                        previousSentBytes = sentBytes;
+                        forceOmitToolPayloads = true;
+                        if (await this.releaseContexts(retained.splice(0))) this.lastRunFailed = true;
+                        signal.throwIfAborted();
+                        await this.config.onCompactHistory?.('Confirmed provider context overflow');
+                        signal.throwIfAborted();
+                        continue;
+                    }
+                    throw error;
+                }
+            }
             // The original signal stays aborted even if stop() was followed by start().
             signal.throwIfAborted();
 
@@ -690,17 +829,27 @@ export class AgentDriverV2 {
                                 try {
                                     await this.captureContexts(next, signal);
                                     signal.throwIfAborted();
-                                    return await this.fitContexts(measure, next, { assistant, results, routes, feedbackSource });
+                                    let fit = await this.fitContexts(measure, next, { assistant, results, routes, feedbackSource });
+                                    if (fit && fit.measurement.estimated > fit.measurement.inputLimit) {
+                                        fit = await this.fitContexts(measure, next, { assistant, results, routes, feedbackSource }, undefined, { omitAllToolPayloads: true });
+                                    }
+                                    return fit;
                                 } finally { await this.releaseContexts(next); }
                             })();
                             const plan = await Promise.race([feedbackWork, turn.interrupted]);
                             if (plan !== TOOL_TURN_CLOSED && !turn.closing && !signal.aborted) {
                                 plan?.retainFeedback?.();
                                 feedback = plan?.feedback;
-                                if (plan && plan.measurement.estimated > plan.measurement.inputLimit)
+                                if (plan && plan.measurement.estimated > plan.measurement.inputLimit && !this.config.onCompactHistory)
                                     budgetFailure = inputBudgetExceeded(plan.measurement);
                             }
-                        } catch (error) { budgetFailure = error; }
+                        } catch (error) {
+                            // If a Host compaction hook exists, only surface irreducible single-result errors immediately;
+                            // otherwise let the next turn run full convergence including history compaction.
+                            if (!(error instanceof ModelInputError && error.code === 'MODEL_INPUT_BUDGET_EXCEEDED' && this.config.onCompactHistory && !error.details?.toolCallId)) {
+                                budgetFailure = error;
+                            }
+                        }
                     }
                     const toolMessage = this.createToolMessage(results, feedback, result => routes.get(result.toolName)?.source === feedbackSource);
                     this.logger.debug('Emitting onToolResult event');
@@ -763,13 +912,39 @@ export class AgentDriverV2 {
      * @returns Tool Message
      */
     private createToolMessage(results: readonly ToolResult[], feedback?: object, isRelated = (_result: ToolResult) => false): ModelMessage {
-        let included = false;
+        const hasReportId = feedback !== undefined && 'report_id' in feedback;
+        const compactFeedback = hasReportId ? { report_id: (feedback as { report_id: unknown }).report_id } : undefined;
+        const isInspectRefGuard = (result: ToolResult) =>
+            result.toolName === 'system-inspect_ref' &&
+            result.outcomeStatus === 'rejected' &&
+            result.error?.code === 'REF_INSPECT_TOO_LARGE';
+        // Prefer attaching the full window_budget report to a non-guard related result
+        // so bounded direct-read guard replies stay strictly < 2 KiB while still carrying `report_id`.
+        let fullCarrierIndex = -1;
+        if (feedback) {
+            fullCarrierIndex = results.findIndex(result => isRelated(result) && !isInspectRefGuard(result));
+            if (fullCarrierIndex < 0) {
+                fullCarrierIndex = results.findIndex(result => isRelated(result));
+            }
+        }
         return {
             role: 'tool',
-            content: results.map((result) => {
-                const report = feedback && isRelated(result) ? included && 'report_id' in feedback ? { report_id: feedback.report_id } : feedback
-                    : undefined;
-                included ||= report !== undefined;
+            content: results.map((result, index) => {
+                let report: object | undefined;
+                if (feedback && isRelated(result)) {
+                    report = index === fullCarrierIndex ? feedback : (compactFeedback ?? feedback);
+                    if (isInspectRefGuard(result) && report === feedback && compactFeedback) {
+                        const trial = {
+                            type: 'tool-result' as const,
+                            toolCallId: result.toolCallId,
+                            toolName: result.toolName,
+                            output: this.toolOutput(result, feedback),
+                        };
+                        if (measureSingleToolResultBytes(trial) > MAX_INSPECT_REF_GUARD_TOOL_RESULT_BYTES) {
+                            report = compactFeedback;
+                        }
+                    }
+                }
                 return { type: 'tool-result', toolCallId: result.toolCallId, toolName: result.toolName,
                     output: this.toolOutput(result, report) };
             }) as any,

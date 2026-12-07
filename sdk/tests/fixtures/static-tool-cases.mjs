@@ -36,7 +36,7 @@ export function bindAuthor({
       pending.delete(message.id);
       resolve(message);
     });
-    receive({ type: 'hello', protocol: 'aotui-app', major: 8, capabilities: ['attention'], requires: [] });
+    receive({ type: 'hello', protocol: 'aotui-app', major: 9, capabilities: ['attention'], requires: [] });
     const initialized = requestNow('initialize', { ...identity, desktopId, name: factory.app_name, toolsEnabled: true,
       capabilities: ['attention'], ...(launchConfig === undefined ? {} : { config: launchConfig }) });
     expectStatus(initialized, 'ready');
@@ -157,15 +157,12 @@ export function staticCases(api) {
       assert.equal(Object.isFrozen(input), false);
       assert.equal(Object.isFrozen(schema), false);
     }],
-    ['rejects retired fields and invalid metadata before construction', () => {
-      for (const extra of [{ execute: undefined }, { enabled: true }, { owner: {} }, { isMutating: true }]) {
-        assert.throws(() => define({ name: 'File', tools: { read: { ...declaration(), ...extra } } }),
-          code('TOOL_DEFINITION_INVALID'));
-      }
+    ['rejects unknown fields and invalid Tool metadata', () => {
       for (const invalid of [
         { name: '', tools: { read: declaration() } },
         { name: 'File', tools: { '': declaration() } },
         { name: 'File', tools: { 'A-B': declaration() } },
+        { name: 'File', tools: { read: { ...declaration(), unexpected: true } } },
         { name: 'File', tools: { read: { ...declaration(), description: ' ' } } },
       ]) assert.throws(() => define(invalid), code('TOOL_DEFINITION_INVALID'));
     }],

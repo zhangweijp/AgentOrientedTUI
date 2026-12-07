@@ -129,7 +129,7 @@ async function startNodeApp(name = 'a5_app') {
         const observed = await observeOne(turn, host.interaction);
         if (observed.status !== 'observed') throw Error(JSON.stringify(observed));
         const snapshot = observed.observation;
-        const adopted = turn.adopt({ apps: [selection(snapshot)] });
+        const adopted = turn.adopt({ turn, apps: [selection(snapshot)] });
         if (adopted.status !== 'adopted') throw Error(JSON.stringify(adopted));
         return { turn, snapshot };
     }
@@ -371,7 +371,7 @@ rl.on('line', line => {
         const observed = await observeOne(turn, host.interaction);
         if (observed.status !== 'observed') throw Error(JSON.stringify(observed));
         const snapshot = observed.observation;
-        const adopted = turn.adopt({ apps: [selection(snapshot)] });
+        const adopted = turn.adopt({ turn, apps: [selection(snapshot)] });
         if (adopted.status !== 'adopted') throw Error(JSON.stringify(adopted));
 
         const first = await toolInvoke(turn, snapshot, 'cmd-1', { label: 'cmd-once', corrupt: true });
@@ -451,7 +451,7 @@ it('Custom backend settles unknown on correlated bad reply, waits for physical e
     const observed = await observeOne(turn, host.interaction);
     if (observed.status !== 'observed') throw Error(JSON.stringify(observed));
     const snapshot = observed.observation;
-    const adopted = turn.adopt({ apps: [selection(snapshot)] });
+    const adopted = turn.adopt({ turn, apps: [selection(snapshot)] });
     if (adopted.status !== 'adopted') throw Error(JSON.stringify(adopted));
 
     const inFlight = toolInvoke(turn, snapshot, 'custom-1', {});

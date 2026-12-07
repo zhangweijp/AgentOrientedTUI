@@ -86,7 +86,7 @@ async function setup(folder, { explicit = false, includeConst = true } = {}) {
             const consumer = { appId: draft.appId, instanceId: draft.instanceId, viewId: view.id, viewInstanceId: view.viewInstanceId };
             const from = observationSelection(source);
             const refs = from.refs.map(ref => ({ ...ref, consumers: [consumer] }));
-            assert.equal(turn.adopt({ apps: [observationSelection(target), { ...from, refs }] }).status, 'adopted');
+            assert.equal(turn.adopt({ turn, apps: [observationSelection(target), { ...from, refs }] }).status, 'adopted');
             const receipt = await turn.invoke({ kind: 'tool', appId: draft.appId, toolId: tool.id, viewId: view.id,
                 invocationId: 'explicit-opening', args: { count: score }, refSlots: ['count'] });
             assert.equal(receipt.status, 'completed');

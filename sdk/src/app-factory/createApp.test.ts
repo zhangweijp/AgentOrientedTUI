@@ -339,7 +339,7 @@ describe('TypeScript App factory', () => {
             expect(reentrantExport).toHaveBeenCalledOnce();
             expect(duplicateExport).not.toHaveBeenCalled();
             const after = draftOf(run);
-            expect(after.sourceEpoch).toBe(before.sourceEpoch + 1);
+            expect(after.sourceEpoch).toBe(before.sourceEpoch + 2);
             expect(after.views).toMatchObject([
                 { id: 'File_1', viewInstanceId: before.views[0]!.viewInstanceId, body: '[First](entry)' },
                 { id: 'File_2', viewInstanceId: 'm:2', body: '[Second](entry)' },
@@ -603,7 +603,7 @@ describe('TypeScript App factory', () => {
                     expect(Object.values(old.refs)[0]).toMatchObject({ value: 'retained' });
                     expect(author.publish(() => [initialFrame(), frame('second', 'Healthy')]).ok).toBe(true);
                     const repaired = draftOf(run);
-                    expect(repaired.sourceEpoch).toBe(old.sourceEpoch + 1);
+                    expect(repaired.sourceEpoch).toBe(old.sourceEpoch + 2);
                     expect(repaired.views).toMatchObject([
                         { id: view.id, viewInstanceId: view.viewInstanceId, body: 'Initial' },
                         { id: 'Detail_2', viewInstanceId: 'm:2', body: 'Healthy' },
@@ -855,7 +855,7 @@ describe('TypeScript App factory', () => {
             reenter = false;
             expect(author.publish(() => [controlFrame, detailFrame]).ok).toBe(true);
             const repaired = draftOf(run);
-            expect(repaired.sourceEpoch).toBe(before.sourceEpoch + 1);
+            expect(repaired.sourceEpoch).toBe(before.sourceEpoch + 5);
             expect(repaired.views[1]).toMatchObject({ id: originalDetail.id, viewInstanceId: originalDetail.viewInstanceId });
             expect(exportToolSchema).toHaveBeenCalledOnce();
             expect(enumerateRef).toHaveBeenCalledOnce();

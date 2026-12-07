@@ -30,6 +30,15 @@ type AuthorTools<Context, Schemas extends ToolSchemas> = {
         readonly description: string;
         readonly inputSchema?: Schemas[Key] & ToolSchema;
         readonly execute: (this: void, call: ToolCall<ToolInput<NoInfer<Schemas[Key]>>, Context>) => ToolReturn;
+        /**
+         * Declares whether this Tool is projected for a View in the current Frame's frozen Context.
+         * It controls current-frame visibility only, not live business authorization: publishing a
+         * later Frame with `enabled: false` does not revoke an already-adopted Turn's calls to the
+         * same View opening (`viewInstanceId`). Re-check live permissions, versions, and conflicts
+         * inside `execute` (returning `{ success: false, ... }` when denied). Closing or reopening
+         * the View creates a new `viewInstanceId`, which Core rejects before handler entry
+         * (`status: 'rejected', admitted: true`).
+         */
         readonly enabled?: Enabled<Context>;
     };
 };
@@ -61,6 +70,10 @@ type TypedViewType<Schemas extends ToolSchemas, M extends ViewMultiplicity, Cont
     readonly tools: {
         readonly [Key in keyof Schemas]: ToolFields & {
             readonly execute: (this: void, call: ToolCall<ToolInput<Schemas[Key]>, Context>) => ToolReturn;
+            /**
+             * Declares whether this Tool is projected for a View in the current Frame's frozen Context.
+             * Re-check live business rules inside `execute`; closing/reopening the View is enforced by Core.
+             */
             readonly enabled?: Enabled<Context>;
         };
     };
@@ -109,6 +122,11 @@ type StaticViewTypeDeclaration = {
     readonly onClose?: never;
 };
 type CloseDeclaration<Context> = {
+    /**
+     * Declares whether closing this View is projected in the current Frame's frozen Context.
+     * It does not revoke an already-adopted Turn's close call on the same opening; re-check live
+     * business rules inside `execute` before mutating state.
+     */
     readonly enabled?: Enabled<Context>;
     readonly execute: [Context] extends [undefined] ? (this: void) => ToolReturn : (this: void, call: { readonly context: Context }) => ToolReturn;
 };

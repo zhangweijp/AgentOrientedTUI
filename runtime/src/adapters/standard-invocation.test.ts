@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { createRuntime, type AppDiscoveryInfo, type AppObservation, type IDesktop,
     type JsonObject, type RunningApp, type Turn } from '../index.js';
 import { adoptPresentation, projectDesktop, type BoundPresentation, type StandardInvocationResult } from './index.js';
@@ -357,17 +357,57 @@ it('binds the chosen candidate, shares per-page permissions across Native and PT
     });
 });
 
-it('returns a local window change for an unsampled App and rejects a replaced opening and revoked scope', async () => {
+it('returns a pure local window transition with zero preview or new-turn calls while preserving opening revocation on business tools', async () => {
     await withFiles(async desktop => {
         const app = await desktop.openApp('alpha');
+        let previewCalls = 0;
+        let getRunningAppCalls = 0;
+        let beginTurnCalls = 0;
+        const spyDesktop = new Proxy(desktop, {
+            get(target, prop) {
+                if (prop === 'beginTurn') {
+                    return () => {
+                        beginTurnCalls += 1;
+                        return target.beginTurn();
+                    };
+                }
+                if (prop === 'getRunningApp') {
+                    return (appId: Parameters<IDesktop['getRunningApp']>[0], instanceId: string) => {
+                        getRunningAppCalls += 1;
+                        const res = target.getRunningApp(appId, instanceId);
+                        if (res.status !== 'ready') return res;
+                        return {
+                            status: 'ready' as const,
+                            app: new Proxy(res.app, {
+                                get(appTarget, appProp) {
+                                    if (appProp === 'preview') {
+                                        return (...args: Parameters<RunningApp['preview']>) => {
+                                            previewCalls += 1;
+                                            return appTarget.preview(...args);
+                                        };
+                                    }
+                                    const val = Reflect.get(appTarget, appProp, appTarget);
+                                    return typeof val === 'function' ? val.bind(appTarget) : val;
+                                },
+                            }),
+                        };
+                    };
+                }
+                const val = Reflect.get(target, prop, target);
+                return typeof val === 'function' ? val.bind(target) : val;
+            },
+        });
         const folded = desktop.beginTurn();
         await folded.observe([]);
         const plan = projectDesktop({ turn: folded, apps: [], catalog: catalogFor(desktop).map(entry => ({
             ...entry, ...(entry.app.installationId === 'alpha' ? { expanded: false } : {}),
         })), capabilities: ['expand'] });
-        const bound = adopted(desktop, folded, plan);
+        const bound = adopted(spyDesktop, folded, plan);
         expect(await bound.invokeNative('system-expand_app', { app_id: app.appId }, 'expand', { windowState: { appCollapsed: true } }))
             .toEqual({ kind: 'windowTransition', action: 'expandApp', target: { installationId: 'alpha', appId: app.appId, instanceId: app.instanceId } });
+        expect(previewCalls).toBe(0);
+        expect(getRunningAppCalls).toBe(0);
+        expect(beginTurnCalls).toBe(0);
 
         expect(folded.release()).toEqual([]);
         const { turn, sample } = await filesOpened(desktop, app);
@@ -376,10 +416,13 @@ it('returns a local window change for an unsampled App and rejects a replaced op
         let allowed = true;
         const projected = projectDesktop({ turn, apps: [{ ...identityOf(app), layout: new Map([[page.viewInstanceId, { kind: 'collapsed' }]]) }],
             catalog: catalogFor(desktop), capabilities: ['expandView', 'closeView'] });
-        const shown = adopted(desktop, turn, projected, () => allowed);
+        const shown = adopted(spyDesktop, turn, projected, () => allowed);
         const options = { windowState: { appCollapsed: false, viewCollapsed: true } };
         expect(await shown.invokeNative('system-expand_view', input, 'expand', options)).toMatchObject({ kind: 'windowTransition',
             action: 'expandView', target: { installationId: 'alpha', viewId: page.id, viewInstanceId: page.viewInstanceId } });
+        expect(await shown.invokeNative('system-expand_view', input, 'expand-conflict', { windowState: { appCollapsed: false, viewCollapsed: false } })).toMatchObject({
+            kind: 'rejected', issue: { code: 'VIEW_STATE_CHANGED' },
+        });
         allowed = false;
         expect(await shown.invokeNative('system-expand_view', input, 'expand', options)).toMatchObject({
             kind: 'rejected', issue: { code: 'APP_DISABLED' },
@@ -389,8 +432,18 @@ it('returns a local window change for an unsampled App and rejects a replaced op
             kind: 'invocation', result: { status: 'completed' }, removal: 'unconfirmed',
         });
         completed(await shown.invokeNative(`${app.appId}-directory-open_file`, { args: { name: 'A.txt' } }, 'reopen'));
-        expect(await shown.invokeNative('system-expand_view', input, 'expand', options)).toMatchObject({
-            kind: 'rejected', issue: { code: 'VIEW_INSTANCE_REVOKED' },
+        // Window layout preference no longer calls app.preview(): it returns a transition keyed to the original viewInstanceId.
+        expect(await shown.invokeNative('system-expand_view', input, 'expand-after-reopen', options)).toMatchObject({
+            kind: 'windowTransition',
+            action: 'expandView',
+            target: { installationId: 'alpha', viewId: page.id, viewInstanceId: page.viewInstanceId },
+        });
+        expect(previewCalls).toBe(0);
+        expect(getRunningAppCalls).toBe(0);
+        expect(beginTurnCalls).toBe(0);
+        // Business closeView on the old opening still rejects with VIEW_INSTANCE_REVOKED.
+        expect(await shown.invokeNative('system-close_view', input, 'close-stale')).toMatchObject({
+            kind: 'invocation', result: { status: 'rejected', admitted: true, issue: { code: 'VIEW_INSTANCE_REVOKED' } },
         });
     });
 });

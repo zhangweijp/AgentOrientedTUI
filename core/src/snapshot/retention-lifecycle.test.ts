@@ -3,11 +3,11 @@ import { createSnapshotCore, currentPublishedEpoch } from './store.js';
 import { refKey, SNAPSHOT_RECEIVE_LIMITS } from './snapshot-support.js';
 import { prepareSnapshotContent } from './validate-snapshot.js';
 import { canonicalJson, measureJson, utf8Size } from './json.js';
-import { SNAPSHOT_SCHEMA_VERSION, type JsonValue } from './types.js';
+import type { JsonValue } from './types.js';
 import { AppProducer } from '../projection/coordinator.js';
 
 function draft(appId = 'a', instanceId = 'i', sourceEpoch = 1, value = 'old') {
-    return { schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId, instanceId, sourceEpoch,
+    return { appId, instanceId, sourceEpoch,
         views: [{ toolIds: [], canClose: false, id: 'v', viewInstanceId: 'm:1', type: 'Detail', name: value, body: value }],
         refs: { [refKey('v', 'm:1', 'r')]: { valueSchema: { type: 'object' }, id: 'r', ownerViewId: 'v', ownerViewInstanceId: 'm:1',
             value: { value } } }, tools: {} };
@@ -86,13 +86,13 @@ describe('W09-A Snapshot finite retention', () => {
         expect(core.store.readLatest('a')).toMatchObject({ status: 'degraded' });
         expect(core.store.getById(old.id)).toMatchObject({ status: 'found', snapshot: old });
         expect(core.store.inspect().currentBytes).toBe(cap);
-        expect(core.committer.accept(draft('a', 'i', 1000, 'new'))).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
+        expect(core.committer.accept(draft('a', 'i', 1000, 'new'))).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' } });
         expect(old.refs[refKey('v', 'm:1', 'r')].value).toEqual({ value: 'first-value' });
         const next = draft('a', 'i', 1001, 'new');
         expect(published(core, next).revision).toBe(2);
         expect(core.store.inspect().currentBytes).toBe(size(next, true));
         core.lifecycle.dispose();
-        expect(other.store.readLatest('b')).toEqual({ status: 'ready', snapshot: peer });
+        expect(other.store.readLatest('b')).toEqual({ status: 'ready', sourceEpoch: 1, snapshot: peer });
         expect(other.store.readAppIdentity('a')).toEqual({ status: 'absent' });
     });
     it.each([-1, 0, 1])('A05 current N-1/N/N+1 delta %s', delta => {
@@ -208,7 +208,7 @@ describe('Receiver acceptance failure is explicit and preserves held data', () =
             } });
             if (accepted.status !== 'published') throw new Error('Expected the resampled commit');
             expect(currentPublishedEpoch(accepted.snapshot)).toBe(2);
-            expect(core.store.readLatest('a')).toEqual({ status: 'ready', snapshot: accepted.snapshot });
+            expect(core.store.readLatest('a')).toEqual({ status: 'ready', sourceEpoch: 2, snapshot: accepted.snapshot });
             expect(core.store.getById(first.id)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_UNAVAILABLE' } });
             expect(core.store.inspect()).toMatchObject({ heldSnapshots: 0, heldSnapshotBytes: 0, activeHolds: 0, diagnosticBytes: 0 });
 
@@ -240,7 +240,7 @@ describe('Receiver acceptance failure is explicit and preserves held data', () =
             const invalid = { ...old, views: [...old.views, ...old.views] };
             const stale = { status: 'rejected', issue: { code: 'SNAPSHOT_SEQUENCE_STALE' } };
             expect(core.committer.accept(invalid)).toMatchObject(stale);
-            expect(core.store.readLatest('a')).toEqual({ status: 'ready', snapshot: latest });
+            expect(core.store.readLatest('a')).toEqual({ status: 'ready', sourceEpoch: 3, snapshot: latest });
             expect(core.store.inspect().diagnosticBytes).toBe(0);
 
             const rejected = core.committer.accept({ ...invalid, sourceEpoch: 4 });
@@ -250,24 +250,57 @@ describe('Receiver acceptance failure is explicit and preserves held data', () =
             expect(published(core, draft('a', 'i', 5, 'recovered')).revision).toBe(2);
         } finally { core.lifecycle.dispose(); }
     });
-    it.each([false, true])('preserves the producer fault during retention pressure (fault first: %s)', faultFirst => {
+    it.each([false, true])('detects same-epoch conflict between retention-blocked healthy frame and producer fault (fault first: %s)', faultFirst => {
         const core = createSnapshotCore({ ...identity, maxHeldSnapshotBytes: 512 });
         const first = published(core);
         const hold = core.store.acquire(first.id);
         if (hold.status !== 'acquired') throw Error('Expected held snapshot');
         const next = draft('a', 'i', 2, 'new');
         const fault = { code: 'SNAPSHOT_CAPACITY', message: 'Producer could not prepare a new frame' } as const;
-        if (!faultFirst)
+        if (!faultFirst) {
             expect(core.committer.accept(next)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
-        expect(core.committer.reportPrepareFailure({ ...identity, sourceEpoch: 2, issue: fault }))
-            .toMatchObject({ status: 'rejected', issue: fault });
-        if (faultFirst) expect(core.committer.accept(next)).toMatchObject({ status: 'rejected', issue: fault });
+            expect(core.committer.reportPrepareFailure({ ...identity, sourceEpoch: 2, issue: fault }))
+                .toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' } });
+        } else {
+            expect(core.committer.reportPrepareFailure({ ...identity, sourceEpoch: 2, issue: fault }))
+                .toMatchObject({ status: 'rejected', issue: fault });
+            expect(core.committer.accept(next))
+                .toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' } });
+        }
         hold.hold.release();
-        expect(core.committer.accept(next)).toMatchObject({ status: 'rejected', issue: fault });
-        expect(core.store.readLatest('a')).toMatchObject({ status: 'degraded', issue: fault });
+        expect(core.committer.accept(next)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' } });
+        expect(core.store.readLatest('a')).toMatchObject({ status: 'degraded', issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' } });
         expect(published(core, draft('a', 'i', 3, 'new')).revision).toBe(2);
         core.lifecycle.dispose();
         expect(core.store.inspect()).toMatchObject({ state: 'disposed', activeHolds: 0, heldSnapshotBytes: 0 });
+    });
+    it('does not advance acceptedEpoch or mountHighWater while retention-blocked, allowing exact resubmission after hold release (AC-GB-3)', () => {
+        const core = createSnapshotCore({ ...identity, maxHeldSnapshotBytes: 512 });
+        const first = published(core);
+        expect(currentPublishedEpoch(first)).toBe(1);
+        const hold = core.store.acquire(first.id);
+        if (hold.status !== 'acquired') throw Error('Expected held snapshot');
+
+        // Advance opening identity from m:1 to m:2 in epoch 2, which gets retention-blocked.
+        const reopened = {
+            ...draft('a', 'i', 2, 'reopened'),
+            views: [{ ...draft('a', 'i', 2, 'reopened').views[0]!, viewInstanceId: 'm:2' }],
+            refs: { [refKey('v', 'm:2', 'r')]: { ...draft('a', 'i', 2, 'reopened').refs[refKey('v', 'm:1', 'r')]!, ownerViewInstanceId: 'm:2' } },
+        };
+        expect(core.committer.accept(reopened)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY' } });
+        // Late epoch 1 is rejected as stale without restoring ready.
+        expect(core.committer.accept(draft('a', 'i', 1))).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SEQUENCE_STALE' } });
+        expect(core.store.readLatest('a')).toMatchObject({ status: 'degraded', issue: { code: 'SNAPSHOT_CAPACITY' } });
+        expect(currentPublishedEpoch(first)).toBeUndefined();
+
+        // Once hold clears, resubmitting the exact same epoch 2 with m:2 succeeds (mountHighWater stayed at 1).
+        hold.hold.release();
+        const accepted = core.committer.accept(reopened);
+        expect(accepted).toMatchObject({ status: 'published', snapshot: { revision: 2, views: [{ viewInstanceId: 'm:2', body: 'reopened' }] } });
+        if (accepted.status !== 'published') throw Error('Expected accepted resubmission');
+        expect(currentPublishedEpoch(accepted.snapshot)).toBe(2);
+        expect(core.store.readLatest('a')).toEqual({ status: 'ready', sourceEpoch: 2, snapshot: accepted.snapshot });
+        core.lifecycle.dispose();
     });
     it('requires a fresh valid publication after malformed input without losing the original data', () => {
         const core = createSnapshotCore(identity);
@@ -277,7 +310,7 @@ describe('Receiver acceptance failure is explicit and preserves held data', () =
         expect(currentPublishedEpoch(first)).toBeUndefined();
         expect(core.store.readLatest('a').status).toBe('degraded');
         expect(core.store.getById(first.id)).toMatchObject({ status:'found', snapshot: first });
-        expect(core.committer.accept(draft('a', 'i', 2))).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
+        expect(core.committer.accept(draft('a', 'i', 2))).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' } });
         expect(core.committer.accept(draft('a', 'i', 3))).toMatchObject({ status: 'published', snapshot: { revision: 2 } });
         expect(core.committer.accept(draft('a', 'i', 3))).toMatchObject({ status: 'unchanged', snapshot: { revision: 2 } });
         core.lifecycle.dispose();

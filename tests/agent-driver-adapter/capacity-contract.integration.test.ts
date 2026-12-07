@@ -161,6 +161,7 @@ it('reports TOOL_RESULT_CAPACITY quantitatively via onDiagnostic and settles adm
             expect(obs).toBeDefined();
             const tool = obs!.tools.find(t => t.name === 'too_big')!;
             expect(turn.adopt({
+                turn,
                 apps: [{ appId: obs!.appId, instanceId: obs!.instanceId, views: [{ viewId: 'page', toolIds: [tool.id] }], refs: [], closeViewIds: [] }],
             }).status).toBe('adopted');
 

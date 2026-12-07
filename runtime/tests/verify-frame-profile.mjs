@@ -85,7 +85,7 @@ for(const entry of entries){
             try{
                 const o=await turn.observe([app]);assert.equal(o.apps[0].status,'observed');
                 const sample=o.apps[0].observation, control=sample.views.find(v=>v.id==='control');
-                assert.equal(turn.adopt({apps:[{appId:sample.appId,instanceId:sample.instanceId,views:[{viewId:'control',toolIds:control.toolIds}],refs:[],closeViewIds:[]}]}).status,'adopted');
+                assert.equal(turn.adopt({turn,apps:[{appId:sample.appId,instanceId:sample.instanceId,views:[{viewId:'control',toolIds:control.toolIds}],refs:[],closeViewIds:[]}]}).status,'adopted');
                 const invoke=mode=>turn.invoke({kind:'tool',appId:sample.appId,viewId:'control',toolId:control.toolIds[0],invocationId:'case-'+(++counter),args:{mode}});
                 const denied=await invoke(mode);assert.equal(denied.status,'completed',JSON.stringify(denied));assert.equal(denied.admitted,true);
                 assert.equal(denied.result.success,true);

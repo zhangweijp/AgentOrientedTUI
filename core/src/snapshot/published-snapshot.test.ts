@@ -3,7 +3,6 @@ import { compileToolParameters } from '../tool/tool-parameters.js';
 import { createSnapshotCore, originalViewContext } from './store.js';
 import { refKey } from './snapshot-support.js';
 import { prepareSnapshotContent } from './validate-snapshot.js';
-import { SNAPSHOT_SCHEMA_VERSION } from './types.js';
 
 const fixtureJsonSchema = { anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'null' }, { type: 'object' }, { type: 'array', items: {} }] };
 
@@ -24,7 +23,7 @@ const declarations = [{ name: viewType, multiplicity: 'multiple', contextual: fa
 
 function draft() {
     return {
-        schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId, instanceId, sourceEpoch: 1,
+        appId, instanceId, sourceEpoch: 1,
         views: [{ toolIds:[typeId,refId], canClose:false, id: viewId, viewInstanceId, type: viewType, name: 'file-a', body: '# Current file' }],
         refs: { [refKey(viewId, viewInstanceId, 'file')]: { valueSchema: { type: 'object' }, id: 'file', ownerViewId: viewId,
             ownerViewInstanceId: viewInstanceId, value: { path: 'a.txt' } } },
@@ -114,21 +113,14 @@ describe('Published Snapshot', () => {
             .toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_INVALID' } });
     });
 
-    it('commits only the current Snapshot format and retrieves type-level Tools without an instance target', () => {
+    it('commits a snapshot and retrieves type-level Tools without an instance target', () => {
         const core = createSnapshotCore({ appId, instanceId });
         const result = core.committer.accept(draft(), declarations);
         if (result.status === 'rejected') throw new Error(JSON.stringify(result.issue));
         expect(result.status).toBe('published');
         if (result.status !== 'published') return;
-        expect(result.snapshot.schemaVersion).toBe(SNAPSHOT_SCHEMA_VERSION);
-        expect(result.snapshot.id).toContain(`aotui-app-snapshot:v${SNAPSHOT_SCHEMA_VERSION}:`);
-        expect(result.snapshot).not.toHaveProperty('healthySince');
-        expect(result.snapshot).not.toHaveProperty('producerSeq');
-        expect(core.committer.accept({ ...draft(), schemaVersion: 6 })).toMatchObject({ status: 'rejected', issue: { path: '$.schemaVersion' } });
+        expect(core.store.getById(result.snapshot.id)).toEqual({ status: 'found', snapshot: result.snapshot });
         expect(result.snapshot.tools[typeId]).toMatchObject({ id: typeId, viewType });
-        expect(core.committer.accept({ ...draft(), schemaVersion: 4 })).toMatchObject({ status: 'rejected', issue: { path: '$.schemaVersion' } });
-        expect(core.committer.accept({ ...draft(), schemaVersion: 2 })).toMatchObject({ status: 'rejected', issue: { path: '$.schemaVersion' } });
-        expect(core.committer.accept({ ...draft(), schemaVersion: 1 })).toMatchObject({ status: 'rejected', issue: { path: '$.schemaVersion' } });
         core.lifecycle.dispose();
     });
 
@@ -138,8 +130,12 @@ describe('Published Snapshot', () => {
         expect(first.status).toBe('published');
         if (first.status !== 'published') return;
         const held = core.store.acquire(first.snapshot.id); if (held.status !== 'acquired') throw Error('holder');
+        const before = core.store.inspect();
         const equal = core.committer.accept({ ...draft(), sourceEpoch: 2 });
-        expect(equal.status).toBe('unchanged');
+        if (equal.status !== 'unchanged') throw Error('Expected equal content to reuse the snapshot');
+        expect(equal.snapshot).toBe(first.snapshot);
+        expect(core.store.readLatest(appId)).toEqual({ status: 'ready', sourceEpoch: 2, snapshot: first.snapshot });
+        expect(core.store.inspect()).toEqual(before);
         const changed = draft();
         changed.sourceEpoch = 3;
         changed.views[0]!.toolIds = [refId];
@@ -262,7 +258,7 @@ describe('the first accepted frame owns the ViewType declarations', () => {
             const large = frame(2,file); large.views[0]!.body='x'.repeat(4096);
             expect(c.committer.accept(large,table)).toMatchObject({status:'rejected',issue:{code:'SNAPSHOT_CAPACITY'}});
             expect(c.store.readLatest(appId).status).toBe('degraded');
-            expect(c.committer.accept(frame(2),[])).toMatchObject({status:'rejected',issue:{code:'SNAPSHOT_CAPACITY'}});
+            expect(c.committer.accept(frame(2),[])).toMatchObject({status:'rejected',issue:{code:'SNAPSHOT_SOURCE_EPOCH_CONFLICT'}});
             expect(c.committer.accept(frame(3))).toMatchObject(invalid('$.viewTypes'));
             expect(c.committer.accept(frame(4),[])).toMatchObject({status:'published',snapshot:{revision:1}});
             expect(c.committer.accept(frame(5,file))).toMatchObject(invalid('$.views[0].type'));

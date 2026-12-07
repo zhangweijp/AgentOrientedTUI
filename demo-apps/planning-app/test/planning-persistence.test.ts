@@ -114,7 +114,7 @@ async function planTools(desktop: IDesktop, running: RunningApp) {
         const observed = batch.status === 'observed' ? batch.apps[0] : batch;
         if (observed?.status !== 'observed') throw new Error(JSON.stringify(observed));
         const { appId, instanceId, views, tools, refs } = observed.observation;
-        const adopted = turn.adopt({ apps: [{
+        const adopted = turn.adopt({ turn, apps: [{
             appId, instanceId, views: views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
             refs: refs.map(({ viewId, refId, consumers }) => ({ viewId, refId, ...(consumers ? { consumers } : {}) })),
             closeViewIds: [],

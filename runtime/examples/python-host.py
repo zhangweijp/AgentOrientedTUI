@@ -22,7 +22,7 @@ class ProtocolError(RuntimeError):
 
 
 class RuntimeClient:
-    def __init__(self, executable, *, protocol="aotui-stdio", major_version=11, required=(), optional=(), default_timeout=None):
+    def __init__(self, executable, *, protocol="aotui-stdio", major_version=12, required=(), optional=(), default_timeout=None):
         required = tuple(required)
         self.process = subprocess.Popen([executable], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         text=True, encoding="utf-8")
@@ -182,7 +182,26 @@ def register_module(client, installation_id, folder, **options):
 
 
 def view_key(view):
-    return view["id"], view["viewInstanceId"]
+    return view["viewInstanceId"]
+
+
+def prune_window_notes(client, *, active_instances=None, observed_snapshot=None):
+    """Drop gone App instances and openings absent from a complete successful raw observation."""
+    with client.layout_lock:
+        if active_instances is not None:
+            for instance_id in list(client.window_notes):
+                if instance_id not in active_instances:
+                    del client.window_notes[instance_id]
+        if observed_snapshot is not None:
+            instance_id = observed_snapshot["instanceId"]
+            notes = client.window_notes.get(instance_id)
+            if notes is not None:
+                openings = {view["viewInstanceId"] for view in observed_snapshot["views"]}
+                for key in list(notes):
+                    if key is not None and key not in openings:
+                        del notes[key]
+                if not notes:
+                    del client.window_notes[instance_id]
 
 
 def invocation_id(desktop_id, turn, call_id, console_slot=None):
@@ -229,21 +248,34 @@ def observe_app(client, turn, app):
 CAPABILITIES = ["open", "close", "collapse", "expand", "collapseView", "expandView", "closeView", "inspectRef"]
 
 
-def present_app(client, turn, snapshot, folded, budget_hints=()):
+def present_app(client, turn, snapshot, folded, budget_hints=(), *, include_app=True, installed=None,
+                include_instruction=None, compact=None):
     views = []
-    for view in snapshot["views"]:
-        key = view_key(view)
-        if key in folded:
-            views.append({"viewInstanceId": key[1], "kind": "collapsed", "note": folded[key]})
-        elif not view.get("static") and view["id"] in budget_hints:
-            views.append({"viewInstanceId": key[1], "kind": "hint"})
-    app = next(entry for entry in client.call("listApps") if entry.get("instanceId") == snapshot["instanceId"])
+    if include_app:
+        for view in snapshot["views"]:
+            key = view_key(view)
+            if key in folded:
+                views.append({"viewInstanceId": key, "kind": "collapsed", "note": folded[key]})
+            elif not view.get("static") and view["id"] in budget_hints:
+                views.append({"viewInstanceId": key, "kind": "hint"})
+    entries = client.call("listApps") if installed is None else installed
+    app = next(entry for entry in entries if entry.get("instanceId") == snapshot["instanceId"])
     catalog = {key: app[key] for key in ("installationId", "registrationId")}
     if None in folded:
         catalog.update(collapsed=True, note=folded[None])
-    return client.call("presentTurn", turnId=turn, capabilities=CAPABILITIES, catalog=[catalog], apps=[{
-        "appId": snapshot["appId"], "instanceId": snapshot["instanceId"], "views": views,
-    }])
+    params = {
+        "turnId": turn,
+        "capabilities": CAPABILITIES,
+        "catalog": [catalog],
+        "apps": [{
+            "appId": snapshot["appId"], "instanceId": snapshot["instanceId"], "views": views,
+        }] if include_app else [],
+    }
+    if include_instruction is not None:
+        params["includeInstruction"] = include_instruction
+    if compact is not None:
+        params["compact"] = compact
+    return client.call("presentTurn", **params)
 
 
 def model_messages(presented):
@@ -260,13 +292,29 @@ def fits_example_request(presented):
     return len(json.dumps({"messages": model_messages(presented), "tools": tools}).encode("utf-8")) <= 512 * 1024
 
 
-def prepare_turn(client, app, *, budget_hints=(), fits=fits_example_request):
+def prepare_turn(client, app, *, budget_hints=(), fits=fits_example_request, include_instruction=None, compact=None):
     with turn_scope(client, keep_active=True) as turn:
-        snapshot = observe_app(client, turn, app)
+        installed = client.call("listApps")
+        prune_window_notes(client, active_instances={entry["instanceId"] for entry in installed if entry.get("instanceId")})
         with client.layout_lock:
             revision = client.layout_revision
             folded = dict(client.window_notes.get(app["instanceId"], {}))
-        presented = present_app(client, turn, snapshot, folded, budget_hints)
+        if None in folded:
+            obtained = client.call("observe", turnId=turn, apps=[])
+            if obtained["status"] != "observed":
+                raise RuntimeError(obtained)
+            snapshot = {"appId": app["appId"], "instanceId": app["instanceId"], "views": [], "tools": [], "refs": []}
+            presented = present_app(client, turn, snapshot, folded, budget_hints, include_app=False,
+                                    installed=installed, include_instruction=include_instruction, compact=compact)
+        else:
+            snapshot = observe_app(client, turn, app)
+            prune_window_notes(client, observed_snapshot=snapshot)
+            with client.layout_lock:
+                if revision != client.layout_revision:
+                    raise RuntimeError("The Host layout changed while preparing the request.")
+                folded = dict(client.window_notes.get(app["instanceId"], {}))
+            presented = present_app(client, turn, snapshot, folded, budget_hints, include_app=True,
+                                    installed=installed, include_instruction=include_instruction, compact=compact)
         if presented.get("status") != "ready":
             raise RuntimeError(presented)
         if not fits(presented):
@@ -288,10 +336,10 @@ def close_only(client, app, target, invocation_id):
         raise RuntimeError("Finish and release the current model turn before close-only preparation.")
     with turn_scope(client) as turn:
         snapshot = observe_app(client, turn, app)
-        if not any(view_key(view) == (target["viewId"], target["viewInstanceId"]) and view["canClose"]
+        if not any((view["id"], view["viewInstanceId"]) == (target["viewId"], target["viewInstanceId"]) and view["canClose"]
                    for view in snapshot["views"]):
             raise RuntimeError("The original opening is no longer closable.")
-        adopted = client.call("adoptTurn", turnId=turn, selection={"apps": [{
+        adopted = client.call("adoptTurn", turnId=turn, selection={"turnId": turn, "apps": [{
             "appId": snapshot["appId"], "instanceId": snapshot["instanceId"],
             "views": [], "refs": [], "closeViewIds": [target["viewId"]],
         }]})
@@ -323,7 +371,7 @@ def apply_window_tool(client, prepared, tool_name, *, app_id, invocation_id, vie
         return invoke(client, prepared, tool_name, invocation_id, **args)
 
     instance = target["instanceId"]
-    key = (view_id, target["viewInstanceId"]) if "viewInstanceId" in target else None
+    key = target["viewInstanceId"] if "viewInstanceId" in target else None
 
     def propose(folded):
         state = {"appCollapsed": None in folded}
@@ -341,10 +389,14 @@ def apply_window_tool(client, prepared, tool_name, *, app_id, invocation_id, vie
     with client.layout_lock:
         if revision != client.layout_revision or client.current_turn != turn:
             return {"status": "rejected", "issue": {"code": "VIEW_STATE_CHANGED"}}
-        installed = client.window_notes.setdefault(instance, {})
         if expand:
-            del installed[key]
+            installed = client.window_notes.get(instance)
+            if installed is not None:
+                installed.pop(key, None)
+                if not installed:
+                    del client.window_notes[instance]
         else:
+            installed = client.window_notes.setdefault(instance, {})
             installed[key] = proposed["note"]
         client.layout_revision += 1
     return {"status": "succeeded"}

@@ -3,7 +3,6 @@ import { createSnapshotCore } from '../snapshot/store.js';
 import { refKey, INVOCATION_INPUT_LIMITS, EXECUTION_ALLOCATION_LIMITS } from '../snapshot/snapshot-support.js';
 import { copyJson, copyWireJson, checkWireJson, utf8Size } from '../snapshot/json.js';
 import type { JsonObject, JsonValue, StoredRef } from '../snapshot/types.js';
-import { SNAPSHOT_SCHEMA_VERSION } from '../snapshot/types.js';
 import { compileToolParameters } from './tool-parameters.js';
 import { normalizeRefSlots, prepareViewTypeParameters, refSelectionKey, type SelectedRefGrant } from './snapshot-value-arguments.js';
 
@@ -36,7 +35,7 @@ function fixture() {
             ref('wideA', '字'.repeat(116_000), string), ref('wideB', '字'.repeat(116_000), string),
             ref('encoded', ['$ref.app.list.secret', '$$ref.keep'], { type: 'array', items: string }),
         ];
-        const result = core.committer.accept({ schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId: 'app', instanceId: 'run',
+        const result = core.committer.accept({ appId: 'app', instanceId: 'run',
             sourceEpoch: sequence,
             views: [{ id: 'list', type: 'list', viewInstanceId: 'm:1', name: 'List', body: 'Contacts', canClose: false, toolIds: [tool.id] }],
             refs: Object.fromEntries(values.map(ref => [refKey('list', 'm:1', ref.id), ref])),
@@ -136,7 +135,7 @@ it.each([
     try { expect(f.prepare(input, slots)).toMatchObject({ status: 'rejected', issue: { code } }); }
     finally { f.close(); }
 });
-it('accepts a complete expanded input beyond the retired per-Ref derived quota', () => {
+it('expands large authorized Ref values within the complete input budget', () => {
     const f = fixture();
     try {
         const result = f.prepare({ ordinary: addr('wideA'), items: [addr('wideB')] }, ['ordinary', 'items[0]']);

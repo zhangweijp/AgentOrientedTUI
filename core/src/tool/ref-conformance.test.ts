@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { afterAll, expect, it } from 'vitest';
 import { compileToolParameters, type JsonObject, type JsonValue, type RefConsumer } from '../index.js';
 import { INVOCATION_INPUT_LIMITS, refKey } from '../snapshot/snapshot-support.js';
-import { SNAPSHOT_SCHEMA_VERSION, type StoredRef } from '../snapshot/types.js';
+import type { StoredRef } from '../snapshot/types.js';
 import { createSnapshotCore, parseRefAddress } from '../host.js';
 import { formatRefPath } from './ref-path.js';
 import { normalizeRefSlots, prepareViewTypeParameters, refSelectionKey } from './snapshot-value-arguments.js';
@@ -91,7 +91,6 @@ for (const r of fx.refs) {
     };
 }
 const committed = core.committer.accept({
-    schemaVersion: SNAPSHOT_SCHEMA_VERSION,
     appId: fx.appId,
     instanceId: fx.instanceId,
     sourceEpoch: 1,

@@ -83,7 +83,7 @@ const installation = (extra: Partial<Pick<RegisterAppOptions, 'toolsEnabled' | '
 const address = (app: RunningApp) => app.appId + '.detail.file';
 
 function adopt(turn: Turn<RunningApp>, observation: AppObservation) {
-    const acquired = turn.adopt({ apps: [observationSelection(observation)] });
+    const acquired = turn.adopt({ turn, apps: [observationSelection(observation)] });
     if (acquired.status !== 'adopted') throw new Error(acquired.issue.message);
     expect(acquired.cleanupIssues).toEqual([]);
 }

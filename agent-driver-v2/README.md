@@ -5,38 +5,10 @@
 ## 特性
 
 - **多源聚合**: 支持多个 DrivenSource（AOTUI、Host 等）
-- **时间戳排序**: 自动按时间戳排序来自不同源的消息
+- **上下文布局**: 将来源消息组织为 Static、Projection 和 Active Tail
 - **ToolCall 路由**: 根据 Tool 来源自动路由执行
 - **类型安全**: 基于 Vercel AI SDK v6，全程 TypeScript
 - **Provider 支持**: 支持 OpenAI、Anthropic、Google、xAI 等主流 LLM Provider
-
-## 架构
-
-```
-┌─────────────────────────────────────┐
-│      AgentDriver V2                 │
-│                                     │
-│  ┌───────────────────────────────┐ │
-│  │  Messages (sorted)            │ │
-│  │  - AOTUI Snapshots            │ │
-│  │  - Host Messages              │ │
-│  └───────────────────────────────┘ │
-│                                     │
-│  ┌───────────────────────────────┐ │
-│  │  Tools                        │ │
-│  │  - AOTUI Tools                │ │
-│  │  - (Future: Other Tools)      │ │
-│  └───────────────────────────────┘ │
-│                                     │
-│  ┌───────────────────────────────┐ │
-│  │  ToolCall Router              │ │
-│  │  → Find DrivenSource          │ │
-│  │  → Execute Tool               │ │
-│  └───────────────────────────────┘ │
-└─────────────────────────────────────┘
-           ↓
-      LLM (Vercel AI SDK)
-```
 
 ## API
 
@@ -76,26 +48,26 @@ MCP 的 Context 固定原 Tool 执行函数及接收者，执行前复核当前 
 ## 使用示例
 
 ```typescript
-import { AgentDriverV2, type ContextDrivenSource } from '@aotui/agent-driver-v2';
+import { AgentDriverV2, attachTrustedToolOutcomes, type ContextDrivenSource } from '@aotui/agent-driver-v2';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 
-// 宿主提供已创建的 Desktop，并管理会话消息与通知。
+// 宿主提供 Desktop、会话消息读写和更新订阅。
 const conversation: ContextDrivenSource = {
   name: 'conversation',
   async getContext() {
     return {
-      messages: [{ role: 'user', content: 'Inspect the current application.', timestamp: 1, region: 'session' }],
+      messages: await loadMessages(),
       tools: {},
     };
   },
-  onUpdate() { return () => {}; },
+  onUpdate: subscribeToConversationUpdates,
 };
 const aotui = new SemanticAOTUIDrivenSource(desktop);
 const driver = new AgentDriverV2({
   sources: [aotui, conversation],
   llm: { provider: { id: 'openai' }, model: 'gpt-4' },
-  onAssistantMessage: message => console.log(message),
-  onToolResult: message => console.log(message),
+  onAssistantMessage: message => saveAssistantMessage(message),
+  onToolResult: (message, results) => saveToolMessage(attachTrustedToolOutcomes(message, results)),
 });
 await driver.trigger();
 // 宿主结束会话时先等工具结果保存，再释放订阅和 Source。
@@ -104,11 +76,13 @@ driver.dispose();
 await aotui.dispose();
 ```
 
+`onToolResult(message, results)` 收到标准的 AI SDK 消息和本批 Source 执行结果。保存历史时用 `attachTrustedToolOutcomes` 将执行事实附到对应的消息，再将保存完成的消息交给下一轮 `getContext()`。历史中的未归因结果在省略载荷时使用中性提示，避免把另一次调用的状态带入这条消息。
+
 `closeToolTurn()` 停止调度，并等待 `onToolResult` 保存已公布的整组调用结果。已返回的结果按原样交付，未派发的调用报告未执行。仍等待外部执行器时报告未知结果。若来源能在取消后及时交回原结果或收据，可在本轮 Context 的 `toolsSettlingOnAbort` 声明对应工具。异步保存应从 `onToolResult` 返回保存 Promise。
 
 ### 消息格式与三分区布局
 
-`MessageWithTimestamp` 在 AI SDK 的 `ModelMessage` 上增加毫秒 `timestamp` 和可选 `region`（`'static' | 'session' | 'projection'`，缺省为 `'session'`；旧 `'dynamic'` 与 `'request'` 标签已移除，传入未知标签或非 `user` / 非字符串 `projection` 会明确报错）。工具调用参数放在 `input`，工具消息使用 `ToolResultPart.output`，例如 `{ type: 'json', value: { saved: true } }`。普通 assistant 字符串按原文发送。
+`MessageWithTimestamp` 在 AI SDK 的 `ModelMessage` 上增加毫秒 `timestamp` 和可选 `region`，支持 `'static'`、`'session'` 与 `'projection'`，缺省为 `'session'`。Projection 采用字符串内容的 `user` 消息。Driver 在组装输入前校验这些约束。工具调用参数放在 `input`，结果写入 `ToolResultPart.output`，例如 `{ type: 'json', value: { saved: true } }`。普通 assistant 字符串按原文发送。
 
 Driver 最终将模型输入组织为三个固定区域（不向模型发送 `timestamp` 与 `region`）：
 
@@ -163,5 +137,4 @@ Hosts connecting this Driver to AOTUI Runtime use the separate `@aotui/agent-dri
 ### Source tool execution
 
 A Source handles calls with `executeTool(toolName, args, toolCallId, signal?)`.
-Pass the cancellation signal as the fourth argument when migrating a five-argument Source.
 The Driver releases each captured Source context after its tool batch and before sampling the next request.

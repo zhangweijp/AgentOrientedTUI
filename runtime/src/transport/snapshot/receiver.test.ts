@@ -32,11 +32,11 @@ describe('one Runtime receiver for complete frames', () => {
     it('seals valid open declarations and recognizes subsequent app commits', () => {
         const receiver = new SemanticSnapshotReceiver(appId, instanceId);
         expect(receiver.accept(frame(1))).toMatchObject({ status: 'rejected', issue: { path: '$.viewTypes' } });
-        expect(receiver.accept(frame(1), declarations)).toMatchObject({ status: 'rejected', issue: { path: '$.viewTypes' } });
-        expect(receiver.accept(frame(2), declarations)).toMatchObject({ status: 'published', snapshot: { schemaVersion: 12 } });
+        expect(receiver.accept(frame(1), declarations)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' } });
+        expect(receiver.accept(frame(2), declarations)).toMatchObject({ status: 'published', snapshot: { revision: 1 } });
         expect(receiver.accept(frame(2))).toMatchObject({ status: 'unchanged' });
         expect(receiver.accept(frame(3, 'next'), declarations)).toMatchObject({ status: 'rejected', issue: { path: '$.viewTypes' } });
-        expect(receiver.accept(frame(3, 'next'))).toMatchObject({ status: 'rejected', issue: { path: '$.viewTypes' } });
+        expect(receiver.accept(frame(3, 'next'))).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' } });
         expect(receiver.accept(frame(4, 'next'))).toMatchObject({ status: 'published', snapshot: { revision: 2 } });
         receiver.stop();
         expect(receiver.accept(frame(5))).toMatchObject({ status: 'rejected', issue: { code: 'APP_STOPPED' } });
@@ -47,15 +47,20 @@ describe('one Runtime receiver for complete frames', () => {
         const receiver = new SemanticSnapshotReceiver(appId, instanceId);
         const published = receiver.accept(frame(2, 'new'), declarations);
         if (published.status !== 'published') throw new Error('Expected the initial publication');
-        expect(published.snapshot).not.toHaveProperty('producerSeq');
-        expect(published.snapshot).not.toHaveProperty('healthySince');
+        expect(receiver.knownHealthyEpoch()).toBe(2);
         expect(receiver.accept(frame(1, 'old'))).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SEQUENCE_STALE' } });
         expect(receiver.accept({ ...frame(1, 'old'), refs: null })).toMatchObject({
             status: 'rejected', issue: { code: 'SNAPSHOT_SEQUENCE_STALE' },
         });
-        const sampled = receiver.accept(frame(2, 'new'));
+        const sampled = receiver.accept(frame(3, 'new'));
         if (sampled.status !== 'unchanged') throw new Error('Expected the accepted publication to stay ready');
         expect(sampled.snapshot).toBe(published.snapshot);
+        expect(receiver.knownHealthyEpoch()).toBe(3);
+        expect(receiver.acquireUnchanged(2, false)).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_SEQUENCE_STALE' } });
+        const current = receiver.acquireUnchanged(3, true);
+        if (!current.ok || !current.hold) throw new Error('Expected a hold on the current epoch');
+        expect(current.hold.snapshot).toBe(published.snapshot);
+        current.hold.release();
         receiver.dispose();
     });
 
@@ -77,8 +82,9 @@ describe('one Runtime receiver for complete frames', () => {
         const fault = receiver.accept(malformed);
         expect(fault).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SERIALIZATION_ERROR' } });
         expect(read).toBe(false);
-        expect(receiver.accept(frame(2))).toMatchObject(fault);
-        expect(receiver.accept(frame(3)).status).toBe('published');
+        expect(receiver.issue).toBeUndefined();
+        expect(receiver.accept(frame(2))).toMatchObject({ status: 'unchanged' });
+        expect(receiver.accept(frame(3, 'updated')).status).toBe('published');
         receiver.dispose();
     });
 

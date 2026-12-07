@@ -58,7 +58,7 @@ function fixture(instanceId = 'run') {
         const app = result.apps[0]!;
         if (app.status === 'rejected') throw Error(app.issue.message);
         const snapshot = app.observation;
-        const adopted = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId,
+        const adopted = turn.adopt({ turn, apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId,
             views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
             closeViewIds: snapshot.views.map(view => view.id), refs: [] }] });
         if (adopted.status === 'rejected') throw Error(adopted.issue.message);
@@ -225,14 +225,13 @@ it('preserves an exception as an admitted Unknown and releases the actually term
     } finally { await f.dispose(); }
 });
 
-it('keeps live-turn dedup without a historical result or expiration clock', async () => {
+it('keeps admission markers for the lifetime of the Turn', async () => {
     vi.useFakeTimers();
     const f = fixture();
     try {
         const { turn, snapshot } = await f.observe();
         const req = f.request(snapshot, 'a');
         expect(await turn.invoke(req)).toMatchObject(completed);
-        expect(f.interaction).not.toHaveProperty('readReceipt');
         expect(f.interaction.inspect()).toEqual({ closed: false, activeInvocations: 0 });
         await vi.advanceTimersByTimeAsync(120_000);
         expect(await turn.invoke(req)).toMatchObject(duplicate);
@@ -270,7 +269,7 @@ it('accepts an invocation ID beyond 256 bytes that fits the complete request', a
     } finally { await f.dispose(); }
 });
 
-it('delivers large results directly without retaining a retired result pool', async () => {
+it('delivers distinct large results directly to their callers', async () => {
     const f = fixture();
     try {
         const { turn, snapshot } = await f.observe();

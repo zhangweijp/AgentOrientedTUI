@@ -96,14 +96,17 @@ describe('shared complete projection frame', () => {
         expect(currentPublishedEpoch(initial.snapshot)).toBe(2);
         commit(() => { throw new SnapshotDataError('SNAPSHOT_SERIALIZATION_ERROR', '$.views', 'fixture fault'); });
         expect(c.nextPublication()).toEqual({ failure: {
-            appId: 'app', instanceId: 'run', sourceEpoch: 2, issue: c.failure,
+            appId: 'app', instanceId: 'run', sourceEpoch: 3, issue: c.failure,
+        } });
+        expect(c.nextPublication()).toEqual({ failure: {
+            appId: 'app', instanceId: 'run', sourceEpoch: 3, issue: c.failure,
         } });
         expect(c.publishTo(core.committer)).toMatchObject({ status: 'rejected' });
         expect(currentPublishedEpoch(initial.snapshot)).toBeUndefined();
         expect(commit(frame).ok).toBe(true);
-        expect(draft().sourceEpoch).toBe(3);
+        expect(draft().sourceEpoch).toBe(4);
         expect(core.committer.accept(draft())).toMatchObject({ status: 'published', snapshot: { revision: 2 } });
-        expect(currentPublishedEpoch(initial.snapshot)).toBe(3);
+        expect(currentPublishedEpoch(initial.snapshot)).toBe(4);
         c.close();
         expect(c.healthy).toBe(false);
         expect(draft).toThrow();
@@ -170,7 +173,7 @@ describe('shared complete projection frame', () => {
         const diagnostic = c.failure;
         expect(diagnostic).toMatchObject({ code: 'SNAPSHOT_CAPACITY' });
         expect(publish()).toMatchObject({ status: 'rejected', issue: diagnostic });
-        expect(c.token().epoch).toBe(1);
+        expect(c.token().epoch).toBe(2);
 
 
         expect(core.store.readLatest('app')).toMatchObject({ status: 'degraded' });
@@ -200,7 +203,7 @@ describe('shared complete projection frame', () => {
 
 
         expect(publish().status).toBe('rejected');
-        expect(c.token().epoch).toBe(1);
+        expect(c.token().epoch).toBe(2);
         expect(core.store.readLatest('app')).toMatchObject({ status: 'degraded' });
         expect(commit(() => frame([first, view(bb)]))).toMatchObject({ ok: true });
         expect(publish().status).toBe('published');
@@ -220,7 +223,7 @@ describe('shared complete projection frame', () => {
 
 
 
-        expect(c.token().epoch).toBe(hasBaseline ? 1 : 0);
+        expect(c.token().epoch).toBe(hasBaseline ? 2 : 1);
         expect(commit(frame).ok).toBe(true);
         expect(publish()).toMatchObject({ status: 'published', snapshot: { views: [
             { id: 'aa', viewInstanceId: 'm:1' }, { id: 'bb', viewInstanceId: 'm:2' },
@@ -434,5 +437,70 @@ describe('shared complete projection frame', () => {
             ok: false,
             issue: { code: 'SNAPSHOT_INVALID', path: '$.build' },
         });
+    });
+
+    it('advances sourceEpoch monotonically across uncommitted, healthy, fault, repeat, identical recovery, reentrant fault, and safe-integer exhaustion (G4.1)', () => {
+        const { c, frame, commit, core } = fixture();
+        // Initial uncommitted state stays at epoch 0 and nextPublication() is pure read.
+        expect(c.token()).toEqual({ epoch: 0, ready: true });
+        const uncommitted1 = c.nextPublication();
+        const uncommitted2 = c.nextPublication();
+        expect(uncommitted1).toMatchObject({ failure: { sourceEpoch: 0, issue: { code: 'SNAPSHOT_INVALID' } } });
+        expect(uncommitted2).toEqual(uncommitted1);
+        expect(c.token().epoch).toBe(0);
+
+        // First commit -> 1
+        expect(commit(() => frame([view(aa, 'same body', [ref('r', { v: 1 })])])).ok).toBe(true);
+        expect(c.token().epoch).toBe(1);
+        expect(c.publishTo(core.committer, { includeViewTypes: true })).toMatchObject({ status: 'published', snapshot: { revision: 1 } });
+        const pub1 = c.nextPublication();
+        expect(pub1).toMatchObject({ draft: { sourceEpoch: 1 } });
+        expect(c.nextPublication()).toEqual(pub1);
+
+        // Confirmed publish fault -> 2; repeated nextPublication stays at 2 with frozen diagnostic.
+        const failed = commit(() => { throw new SnapshotDataError('SNAPSHOT_CAPACITY', '$.views', 'too large'); });
+        expect(failed).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_CAPACITY', message: 'too large' } });
+        expect(c.token().epoch).toBe(2);
+        const faultPub1 = c.nextPublication();
+        const faultPub2 = c.nextPublication();
+        expect(faultPub1).toEqual({ failure: { appId: 'app', instanceId: 'run', sourceEpoch: 2, issue: c.failure } });
+        expect(faultPub2).toEqual(faultPub1);
+        expect(c.publishTo(core.committer)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY', message: 'too large' } });
+        expect(c.publishTo(core.committer)).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_CAPACITY', message: 'too large' } });
+
+        // Recovery with identical body & Ref still advances to 3 and restores ready state.
+        expect(commit(() => frame([view(aa, 'same body', [ref('r', { v: 1 })])])).ok).toBe(true);
+        expect(c.token().epoch).toBe(3);
+        expect(c.publishTo(core.committer)).toMatchObject({ status: 'published', snapshot: { revision: 2 } });
+
+        // Ref-only update advances to 4.
+        expect(commit(() => frame([view(aa, 'same body', [ref('r', { v: 2 })])])).ok).toBe(true);
+        expect(c.token().epoch).toBe(4);
+        expect(c.publishTo(core.committer)).toMatchObject({ status: 'published', snapshot: { revision: 3 } });
+
+        // Reentrant commit failure inside commit() merges into a single +1 state transition (4 -> 5, NOT 6).
+        const reentrant = commit(() => {
+            expect(commit(() => frame([]))).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_INVALID' } });
+            return frame([view(aa, 'discarded')]);
+        });
+        expect(reentrant).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_INVALID' } });
+        expect(c.token().epoch).toBe(5);
+        expect(c.nextPublication()).toMatchObject({ failure: { sourceEpoch: 5 } });
+
+        // Safe-integer exhaustion closes future publication without wraparound or reusing MAX_SAFE_INTEGER.
+        (c as unknown as { epoch: number }).epoch = Number.MAX_SAFE_INTEGER - 1;
+        expect(commit(() => frame([view(aa, 'last safe')]))).toMatchObject({ ok: true });
+        expect(c.token().epoch).toBe(Number.MAX_SAFE_INTEGER);
+        const beforeExhausted = c.nextPublication();
+        expect(beforeExhausted).toMatchObject({ draft: { sourceEpoch: Number.MAX_SAFE_INTEGER } });
+        const builder = vi.fn(() => frame([view(aa, 'overflow')]));
+        expect(commit(builder)).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_CAPACITY' } });
+        expect(builder).not.toHaveBeenCalled();
+        expect(c.token().epoch).toBe(Number.MAX_SAFE_INTEGER);
+        expect(c.nextPublication()).toEqual(beforeExhausted);
+        expect(commit(builder)).toMatchObject({ ok: false, issue: { code: 'SNAPSHOT_CAPACITY' } });
+
+        c.close();
+        core.lifecycle.dispose();
     });
 });

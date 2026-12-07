@@ -175,6 +175,7 @@ async function invokeTool(desktop, app, toolName, args, viewId) {
             : observation.views.find(v => v.toolIds.includes(tool.id));
         assert.ok(targetView, `View not found for ${toolName}`);
         const adopted = turn.adopt({
+            turn,
             apps: [{
                 appId: observation.appId,
                 instanceId: observation.instanceId,
@@ -598,7 +599,6 @@ console.log(JSON.stringify({
         receiverBoundary: 'Inspection pass measures exact incoming compact JSON Frame and first-frame viewTypes at SemanticSnapshotReceiver.accept() plus actual SnapshotStore.inspect(); it is NOT a raw JSONL line or outer transport envelope measurement.',
         benchmarkIsolation: 'Benchmark pass runs completely unhooked before the inspection pass so Receiver instrumentation never affects latency/CPU/RSS.',
         memoryCaveat: 'Benchmark scenarios execute sequentially in one Node process; rssMiB and processMaxRssKiB are sequential process stage samples / high-water marks, not isolated per-scenario RSS peaks.',
-        postWave2RebaselineNote: 'Measurements on Gate 1 baseline (5e4d1b5f6) do not include Sol Wave 2 (03) in-flight hold removal; post-merge Gate 2 in-flight hold tests are tracked separately.',
     },
     status: 'ALL_MEASURED',
     count: mergedScenarios.length,

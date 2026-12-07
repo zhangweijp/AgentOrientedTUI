@@ -95,7 +95,7 @@ async function adopt(desktop: IDesktop, app: RunningApp, closeOnly = false) {
         const observed = await observeOne(turn, app);
         if (observed.status !== 'observed') throw new Error(JSON.stringify(observed));
         const snapshot = observed.observation;
-        const selection = turn.adopt({ apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId,
+        const selection = turn.adopt({ turn, apps: [{ appId: snapshot.appId, instanceId: snapshot.instanceId,
             views: closeOnly ? [] : snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })), refs: [],
             closeViewIds: snapshot.views.filter(view => view.canClose).map(view => view.id) }] });
         if (selection.status !== 'adopted') throw new Error(JSON.stringify(selection));

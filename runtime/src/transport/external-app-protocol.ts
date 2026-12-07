@@ -1,6 +1,6 @@
 import { APP_PROTOCOL as protocol, APP_PROTOCOL_MAJOR as major, checkJsonLimits, checkWireJson, isInstanceName, isViewTypeName, sanitizeDiagnosticText, type Issue, type JsonObject, type JsonValue } from '@aotui/core';
 import {
-    captureExecutionUpdate, exact, EXECUTION_MESSAGE_LIMITS, invocationObject, readExecutionReply, text, WORKER_MESSAGE_LIMITS,
+    captureExecutionUpdate, exact, EXECUTION_MESSAGE_LIMITS, invocationObject, isSourceEpoch, readExecutionReply, text, WORKER_MESSAGE_LIMITS,
 } from './worker-message-capture.js';
 import type { TransportEvents } from './execution-transport.js';
 import { runtimeProtocolError } from './initialization-error.js';
@@ -12,8 +12,12 @@ const names = (value: JsonValue | undefined): value is readonly string[] =>
 
 function validRequest(packet: JsonObject): boolean {
     if (!text(packet.id) || packet.id.length > 256) return false;
+    if (packet.type === 'observe') {
+        return exact(packet, ['type', 'id'], ['knownSourceEpoch']) &&
+            (!Object.hasOwn(packet, 'knownSourceEpoch') || isSourceEpoch(packet.knownSourceEpoch));
+    }
     if (packet.type !== 'invoke') {
-        return (packet.type === 'open' || packet.type === 'observe' || packet.type === 'stop' || packet.type === 'close') &&
+        return (packet.type === 'open' || packet.type === 'stop' || packet.type === 'close') &&
             exact(packet, ['type', 'id']);
     }
     if (!isInstanceName(packet.viewId) || !text(packet.viewInstanceId) || !isViewTypeName(packet.viewType) ||

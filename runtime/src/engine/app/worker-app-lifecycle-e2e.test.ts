@@ -66,7 +66,7 @@ it.each(['sync', 'async'] as const)('keeps the App write after a real SDK %s cle
         const observed = await observeOne(turn, owner.interaction);
         if (observed.status !== 'observed') throw Error(observed.issue.code);
         const snapshot = observed.observation;
-        const adopted = turn.adopt({ apps: [selection(snapshot)] });
+        const adopted = turn.adopt({ turn, apps: [selection(snapshot)] });
         if (adopted.status !== 'adopted') throw Error(adopted.issue.code);
         await expect(turn.invoke({
             kind: 'tool', appId, toolId: snapshot.tools[0].id, viewId: snapshot.views[0].id, invocationId: 'save-once',
@@ -192,7 +192,7 @@ it('shares the Tool across two pages, isolates App instances, and preserves rece
             expect(new Set(source.views.map(view => view.viewInstanceId)).size).toBe(2);
             expect(source.views.map(view => view.toolIds)).toEqual([[source.tools[0].id], [source.tools[0].id]]);
         }
-        const adopted = turn.adopt({ apps: sources.map(selection) });
+        const adopted = turn.adopt({ turn, apps: sources.map(selection) });
         if (adopted.status !== 'adopted') throw Error(adopted.issue.code);
         const save = { kind: 'tool' as const, appId: first.appId, toolId: first.tools[0].id,
             invocationId: 'save', viewId: first.views[0].id, args: { mode: 'failed' } };
@@ -253,7 +253,7 @@ it('a held real Tool can honor the App abort signal and report its outcome befor
         const observed = await observeOne(turn, running);
         if (observed.status !== 'observed') throw Error(observed.issue.code);
         const source = observed.observation;
-        const adopted = turn.adopt({ apps: [selection(source)] });
+        const adopted = turn.adopt({ turn, apps: [selection(source)] });
         if (adopted.status !== 'adopted') throw Error(adopted.issue.code);
         const inFlight = turn.invoke({ kind: 'tool', appId, toolId: source.tools[0].id, viewId: source.views[0].id, invocationId: 'held', args: {} });
         await vi.waitFor(async () => expect(await order()).toBe('entered\n'));

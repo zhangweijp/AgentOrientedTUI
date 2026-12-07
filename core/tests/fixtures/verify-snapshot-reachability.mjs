@@ -144,7 +144,7 @@ function adopt(turn, snapshot) {
     const apps = snapshot ? [{ appId: snapshot.appId, instanceId: snapshot.instanceId,
         views: [{ viewId: 'File', toolIds: snapshot.views[0].toolIds }],
         refs: [{ viewId: 'File', refId: 'secret' }], closeViewIds: ['File'] }] : [];
-    const result = turn.adopt({ apps });
+    const result = turn.adopt({ turn, apps });
     assert.equal(result.status, 'adopted', result.issue?.message);
     assert.deepEqual(result.cleanupIssues, []);
     return turn;
@@ -200,7 +200,136 @@ async function verifyStoppedSource(mode) {
     } finally { app.turns.close(); await app.stop(); }
 }
 
+async function verifyExplicitOriginRetentionAndRelease() {
+    // 1. Live Turn retains { app, interaction, authority } through GC when caller drops outer wrapper handle.
+    const mapping = new WeakMap();
+    const turns = createTurnCoordinator(handle => mapping.get(handle));
+    const core = createSnapshotCore({ appId: 'origin', instanceId: 'live' });
+    const projection = new AppProducer('origin', 'live');
+    projection.defineViewTypes([{ name: 'File', multiplicity: 'single', contextual: true,
+        tools: [{ ...definition, execute: (_args, context) => ({ success: true, data: { label: context.label } }) }],
+    }]);
+    let committed = projection.commit(() => ({ views: [{ type: 'File', body: 'A', context: { label: 'A' },
+        refs: [{ id: 'secret', valueSchema: { type: 'object', properties: { label: { type: 'string' } }, required: ['label'] }, value: { label: 'A' } }] }] }));
+    assert.equal(committed.ok, true);
+    assert.equal(projection.publishTo(core.committer, { includeViewTypes: true }).status, 'published');
+    const snapshotRef = (() => {
+        const latest = core.store.readLatest('origin');
+        assert.equal(latest.status, 'ready');
+        return new WeakRef(latest.snapshot);
+    })();
+    let retainedSelection;
+    const { wrapperRef, interactionRef, retainedTurn, snap } = await (async () => {
+        const { interaction } = createHostedAppInteraction(core.store, { appId: 'origin', instanceId: 'live', async sampleProjection() {
+            const latest = core.store.readLatest('origin');
+            assert.equal(latest.status, 'ready');
+            const acquired = core.store.acquire(latest.snapshot.id);
+            assert.equal(acquired.status, 'acquired');
+            return { status: 'sampled', hold: acquired.hold, execution: { resolve: source => ({
+                execute: ({ effectiveArgs }, context) => projection.invokeTypeTool(source.tool, source.receiver, effectiveArgs, context),
+            }) } };
+        } });
+        const wrapper = { tag: 'ephemeral-handle' };
+        mapping.set(wrapper, interaction);
+        const retainedTurn = turns.beginTurn();
+        const observed = await retainedTurn.observe([wrapper]);
+        assert.equal(observed.status, 'observed');
+        assert.equal(observed.apps[0].status, 'observed');
+        return {
+            wrapperRef: new WeakRef(wrapper),
+            interactionRef: new WeakRef(interaction),
+            retainedTurn,
+            snap: observed.apps[0].observation,
+        };
+    })();
+    // Caller dropped `wrapper` and `interaction`; cross-event-loop GC must NOT revoke the Preparing Turn!
+    await verify('live preparing turn retains wrapper + interaction', () => ({
+        wrapper: wrapperRef.deref() !== undefined, interaction: interactionRef.deref() !== undefined,
+    }), { wrapper: true, interaction: true });
+    retainedSelection = { turn: retainedTurn, apps: [{ appId: snap.appId, instanceId: snap.instanceId,
+        views: [{ viewId: 'File', toolIds: snap.views[0].toolIds }],
+        refs: [{ viewId: 'File', refId: 'secret' }], closeViewIds: [] }] };
+    assert.equal(retainedTurn.adopt(retainedSelection).status, 'adopted');
+    await verify('live active turn retains wrapper + interaction', () => ({
+        wrapper: wrapperRef.deref() !== undefined, interaction: interactionRef.deref() !== undefined,
+    }), { wrapper: true, interaction: true });
+    const inspected = retainedTurn.inspectRef('origin.File.secret', 'value');
+    assert.equal(inspected.status, 'ready');
+    assert.equal(inspected.value.label, 'A');
+    assert.equal((await retainedTurn.invoke({
+        kind: 'tool', appId: 'origin', toolId: snap.tools[0].id, viewId: 'File', invocationId: 'after-gc', args: {},
+    })).status, 'completed');
+
+    // Release Turn while deliberately keeping `retainedTurn` and `retainedSelection` alive!
+    assert.deepEqual(retainedTurn.release(), []);
+    assert.equal(core.store.inspect().activeHolds, 0);
+    core.lifecycle.stop();
+    projection.close();
+    core.lifecycle.dispose();
+    await verify('released active turn unlinks wrapper, interaction, and snapshot even with turn retained', () => ({
+        wrapper: wrapperRef.deref() !== undefined, interaction: interactionRef.deref() !== undefined, snapshot: snapshotRef.deref() !== undefined,
+    }), { wrapper: false, interaction: false, snapshot: false });
+    assert.equal(retainedTurn.isCurrent, false);
+    assert.equal(retainedSelection.turn, retainedTurn);
+    turns.close();
+
+    // 2. Released Preparing Turn with a non-cooperative hanging sample Promise releases wrapper immediately and frees late hold once.
+    const hangMap = new WeakMap();
+    const hangTurns = createTurnCoordinator(handle => hangMap.get(handle));
+    const hangCore = createSnapshotCore({ appId: 'hang', instanceId: 'run' });
+    const hangProducer = new AppProducer('hang', 'run');
+    hangProducer.defineViewTypes([{ name: 'File', multiplicity: 'single', contextual: false, tools: [] }]);
+    assert.equal(hangProducer.commit(() => ({ views: [{ type: 'File', body: 'H', refs: [] }] })).ok, true);
+    assert.equal(hangProducer.publishTo(hangCore.committer, { includeViewTypes: true }).status, 'published');
+    let resolveSample, holdReleases = 0;
+    const sampleGate = new Promise(resolve => { resolveSample = resolve; });
+    const { hangWrapperRef, hangInteractionRef, hangTurn, hangPromise: initialHangPromise } = (() => {
+        const { interaction } = createHostedAppInteraction(hangCore.store, { appId: 'hang', instanceId: 'run', async sampleProjection() {
+            const latest = hangCore.store.readLatest('hang');
+            assert.equal(latest.status, 'ready');
+            const acquired = hangCore.store.acquire(latest.snapshot.id);
+            assert.equal(acquired.status, 'acquired');
+            const wrappedHold = { snapshot: acquired.hold.snapshot, release() { holdReleases++; acquired.hold.release(); } };
+            await sampleGate;
+            return { status: 'sampled', hold: wrappedHold, execution: { resolve: () => null } };
+        } });
+        const wrapper = { tag: 'hanging-wrapper' };
+        hangMap.set(wrapper, interaction);
+        const hangTurn = hangTurns.beginTurn();
+        const hangPromise = hangTurn.observe([wrapper]);
+        return {
+            hangWrapperRef: new WeakRef(wrapper),
+            hangInteractionRef: new WeakRef(interaction),
+            hangTurn,
+            hangPromise,
+        };
+    })();
+    let hangPromise = initialHangPromise;
+    assert.deepEqual(hangTurn.release(), []);
+    // Wrapper MUST be collectable even while sampleGate is still pending and hangTurn is held!
+    await verify('released preparing turn unlinks wrapper while sample still hangs', () => ({
+        wrapper: hangWrapperRef.deref() !== undefined,
+    }), { wrapper: false });
+    resolveSample();
+    const lateOutcome = await hangPromise;
+    assert.equal(lateOutcome.status, 'rejected');
+    assert.equal(lateOutcome.issue.code, 'TURN_NOT_ACTIVE');
+    assert.equal(holdReleases, 1);
+    assert.equal(hangCore.store.inspect().activeHolds, 0);
+    hangCore.lifecycle.stop();
+    hangProducer.close();
+    hangCore.lifecycle.dispose();
+    hangPromise = undefined;
+    resolveSample = undefined;
+    await verify('settled late sample allows interaction GC with old turn retained', () => ({
+        interaction: hangInteractionRef.deref() !== undefined,
+    }), { interaction: false });
+    assert.equal(hangTurn.isCurrent, false);
+    hangTurns.close();
+}
+
 await verifyProducerGenerations();
 await verifyLiveSource(false);
 await verifyLiveSource(true);
 for (const mode of ['unadopted', 'retired before stop', 'active at stop']) await verifyStoppedSource(mode);
+await verifyExplicitOriginRetentionAndRelease();

@@ -3,14 +3,13 @@ import { createRuntime } from '../index.js';
 import { createAppId, createDesktopId } from '../spi/core/id-factory.js';
 import type { RegisterAppOptions } from '../spi/runtime/kernel.interface.js';
 
-it('uses an explicit Desktop options object and does not create stale lifecycle authorities', async () => {
+it('validates Desktop options and rejects lookup of an unregistered App instance', async () => {
     const runtime = createRuntime(), id = createDesktopId('desk');
     expect(() => runtime.getDesktop(id)).toThrow(expect.objectContaining({ code: 'DESKTOP_NOT_FOUND' }));
     await expect(runtime.createDesktop(id as never)).rejects.toHaveProperty('code', 'CONFIG_INVALID');
     const desktop = await runtime.createDesktop({ id });
     try {
         expect(desktop.getRunningApp(createAppId('app'), 'run')).toMatchObject({ issue: { code: 'APP_INTERACTION_UNAVAILABLE' } });
-        expect(desktop).not.toHaveProperty('readReceipt');
     } finally { await runtime.beginClose().completion; }
 });
 

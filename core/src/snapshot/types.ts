@@ -1,8 +1,6 @@
 import type { Issue } from '../errors.js';
 import type { AppID } from '../app/identity.js';
 
-export const SNAPSHOT_SCHEMA_VERSION = 12 as const;
-
 type DeclaredTool = Readonly<{ name: string; description: string; inputSchema: JsonValue }>;
 export type MinimalViewType =
     | Readonly<{ name: string; id: string; staticText: string }>
@@ -74,7 +72,6 @@ export interface ToolDescriptor {
 
 export type ToolRoute = Pick<ToolDescriptor, 'id' | 'name' | 'viewType'>;
 export interface PreparedAppSnapshotDraft {
-    readonly schemaVersion: typeof SNAPSHOT_SCHEMA_VERSION;
     readonly appId: AppID;
     readonly instanceId: string;
     readonly sourceEpoch: number;
@@ -85,7 +82,6 @@ export interface PreparedAppSnapshotDraft {
     readonly viewContexts?: Readonly<Record<string, JsonObject>>;
 }
 export interface StoredSnapshot {
-    readonly schemaVersion: typeof SNAPSHOT_SCHEMA_VERSION;
     readonly id: string;
     readonly appId: AppID;
     readonly instanceId: string;
@@ -115,7 +111,7 @@ export type CommitResult =
     | Readonly<{ status: 'rejected'; issue: Issue }>;
 
 export type SnapshotRead =
-    | Readonly<{ status: 'ready'; snapshot: StoredSnapshot }>
+    | Readonly<{ status: 'ready'; sourceEpoch: number; snapshot: StoredSnapshot }>
     | Readonly<{ status: 'unready' }>
     | Readonly<{ status: 'degraded'; issue: Issue }>
     | Readonly<{ status: 'stopped' }>;

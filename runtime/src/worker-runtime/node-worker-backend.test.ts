@@ -162,10 +162,10 @@ it('samples the real Worker only on request and binds old tools to their actual 
         const firstDetail = open.frame.views.find(view => view.id === 'detail');
         expect(firstDetail).toBeDefined();
         expect(await run.request({ kind: 'observe', id: 'preview' })).not.toHaveProperty('viewTypes');
-        expect(await run.request({ kind: 'observe', id: 'bad-observe', retain: true } as unknown as AppExecutionRequest))
+        expect(await run.request({ kind: 'observe', id: 'bad-observe', unexpected: true } as unknown as AppExecutionRequest))
             .toMatchObject({ status: 'failed', issue: { code: 'APP_PROTOCOL_INVALID' } });
-        expect(await run.request({ kind: 'invoke', id: 'bad-legacy', ...run.opening('open'),
-            operation: 'tool', tool: 'read', input: { n: 1 }, sampleId: 'legacy' } as unknown as AppExecutionRequest))
+        expect(await run.request({ kind: 'invoke', id: 'bad-invoke', ...run.opening('open'),
+            operation: 'tool', tool: 'read', input: { n: 1 }, unexpected: true } as unknown as AppExecutionRequest))
             .toMatchObject({ terminal: { status: 'rejected', issue: { code: 'E_INVALID_ARGS' } } });
         expect(await run.request({ kind: 'observe', id: 'retained' })).toMatchObject({
             status: 'done', frame: open.frame,
@@ -183,10 +183,10 @@ it('samples the real Worker only on request and binds old tools to their actual 
             terminal: { status: 'completed', result: { success: true } },
         });
         expect(await run.request({ kind: 'observe', id: 'failed' })).toMatchObject({
-            status: 'projection_failed', sourceEpoch: 2, issue: { code: 'SNAPSHOT_INVALID' },
+            status: 'projection_failed', sourceEpoch: 3, issue: { code: 'SNAPSHOT_INVALID' },
         });
         await vi.waitFor(() => expect(run.events).toEqual(expect.arrayContaining([expect.objectContaining({
-            kind: 'update', reason: 'projection_failed', sourceEpoch: 2, issue: expect.objectContaining({ code: 'SNAPSHOT_INVALID' }),
+            kind: 'update', reason: 'projection_failed', sourceEpoch: 3, issue: expect.objectContaining({ code: 'SNAPSHOT_INVALID' }),
         })])));
         expect(await run.invoke('original', 'retained', 'read', { n: 1 })).toMatchObject({
             terminal: { status: 'completed', result: { success: true, data: { version: 1 } } },
@@ -202,7 +202,7 @@ it('samples the real Worker only on request and binds old tools to their actual 
         });
         const reopened = await run.request({ kind: 'observe', id: 'reopened' });
         if (reopened.status !== 'done' || !reopened.frame) throw new Error('Expected the new opening');
-        expect(reopened.frame.sourceEpoch).toBe(3);
+        expect(reopened.frame.sourceEpoch).toBe(4);
         const newDetail = reopened.frame.views.find(view => view.id === 'detail');
         expect(newDetail?.viewInstanceId).toEqual(expect.any(String));
         expect(newDetail?.viewInstanceId).not.toBe(firstDetail?.viewInstanceId);
@@ -274,7 +274,7 @@ it('applies the fixed toolsEnabled gate to both actual Worker operations', async
     } finally { await run.handle.terminate(); }
 });
 
-it('admits data above the retired input quota and rejects a real Worker allocation overflow before dispatch', async () => {
+it('accepts large Worker inputs within the allocation budget and rejects overflow before dispatch', async () => {
     const run = await launch();
     try {
         expect(await run.start()).toHaveProperty('status', 'done');
@@ -386,8 +386,7 @@ it.each([
     ["{ app_name: 'node_files', initialize() {} }", 'APP_INVALID_EXPORT'],
     ["{ app_name: 'node_files', connect() {} }", 'APP_INVALID_EXPORT'],
     ["{ app_name: 'different', connect() { throw Error('must not enter'); } }", 'APP_IDENTITY_MISMATCH'],
-    ["{ app_name: 'node_files', connect(send) { return () => send({ type:'hello', protocol:'aotui-app', major:4 }); } }", 'PROTOCOL_UNSUPPORTED'],
-    ["{ app_name: 'node_files', connect(send) { return () => send({ type:'hello', protocol:'aotui-app', major:5 }); } }", 'PROTOCOL_UNSUPPORTED'],
+    ["{ app_name: 'node_files', connect(send) { return () => send({ type:'hello', protocol:'aotui-app', major:99 }); } }", 'PROTOCOL_UNSUPPORTED'],
 ])('rejects an incompatible factory with %s and releases an uninitialized Worker', async (factory, code) => {
     const run = await launch({ source: 'export default ' + factory });
     try {
@@ -470,7 +469,7 @@ it('frees observe slots immediately on Worker reply delivery failure and discard
                     views: [{ id: 'page', type: 'Page', viewInstanceId: 'm:1', name: 'Page', body, tools: [], canClose: false }],
                 });
                 return packet => {
-                    if (packet.type === 'hello') return send({ type: 'hello', protocol: 'aotui-app', major: 8, capabilities: [], requires: [] });
+                    if (packet.type === 'hello') return send({ type: 'hello', protocol: 'aotui-app', major: 9, capabilities: [], requires: [] });
                     if (packet.type === 'initialize') {
                         appId = packet.appId; instanceId = packet.instanceId;
                         return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'ready' });
@@ -562,7 +561,7 @@ it('retains the four observe slots when Worker receive() throws on request deliv
                     views: [{ id: 'page', type: 'Page', viewInstanceId: 'm:1', name: 'Page', body, tools: [], canClose: false }],
                 });
                 return packet => {
-                    if (packet.type === 'hello') return send({ type: 'hello', protocol: 'aotui-app', major: 8, capabilities: [], requires: [] });
+                    if (packet.type === 'hello') return send({ type: 'hello', protocol: 'aotui-app', major: 9, capabilities: [], requires: [] });
                     if (packet.type === 'initialize') {
                         appId = packet.appId; instanceId = packet.instanceId;
                         return send({ type: 'reply', id: packet.id, appId, instanceId, status: 'ready' });

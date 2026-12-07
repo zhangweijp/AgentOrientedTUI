@@ -167,7 +167,7 @@ it.each([false, true])('retries an unreleased shutdown only after an explicit se
     const beginClose = vi.fn().mockReturnValueOnce(handle(first)).mockReturnValueOnce(handle(second));
     const runtime = { createDesktop: async () => desktop, beginClose } as unknown as IKernel;
     const finished = runStdioConnection({ runtime, input, output });
-    input.write(Buffer.from('{"id":1,"method":"initialize","params":{"protocol":"aotui-stdio","majorVersion":11}}\n'));
+    input.write(Buffer.from('{"id":1,"method":"initialize","params":{"protocol":"aotui-stdio","majorVersion":12}}\n'));
     input.write(Buffer.from(packet(2, 'shutdown')));
     await tick();
     expect(output.writes[0]?.value.id).toEqual(1);
@@ -214,6 +214,7 @@ it('coalesces consecutive view_updated notifications per instance and preserves 
                 id: 'turn-c1',
                 isCurrent: false,
                 async observe() { return { status: 'observed' as const, apps: [] }; },
+                readObservations() { return []; },
                 adopt() { turn.isCurrent = true; return { status: 'adopted' as const, cleanupIssues: [] }; },
                 async invoke() {
                     invokedCount++;
@@ -250,7 +251,7 @@ it('coalesces consecutive view_updated notifications per instance and preserves 
         }
     };
 
-    input.write(Buffer.from(JSON.stringify({ id: 1, method: 'initialize', params: { protocol: 'aotui-stdio', majorVersion: 11, capabilities: { required: ['output-events'] } } }) + '\n'));
+    input.write(Buffer.from(JSON.stringify({ id: 1, method: 'initialize', params: { protocol: 'aotui-stdio', majorVersion: 12, capabilities: { required: ['output-events'] } } }) + '\n'));
     await tick();
     expect(output.writes[0]?.value).toMatchObject({ id: 1 });
     await drainOne();
@@ -265,7 +266,7 @@ it('coalesces consecutive view_updated notifications per instance and preserves 
     expect(output.writes[2]?.value).toEqual({ id: 3, result: { turnId: 'turn-c1' } });
     await drainOne();
 
-    input.write(Buffer.from(JSON.stringify({ id: 4, method: 'adoptTurn', params: { turnId: 'turn-c1', selection: { apps: [] } } }) + '\n'));
+    input.write(Buffer.from(JSON.stringify({ id: 4, method: 'adoptTurn', params: { turnId: 'turn-c1', selection: { turnId: 'turn-c1', apps: [] } } }) + '\n'));
     await tick();
     expect(output.writes[3]?.value).toEqual({ id: 4, result: { status: 'adopted', turnId: 'turn-c1', cleanupIssues: [] } });
     await drainOne();
@@ -332,7 +333,7 @@ it('never coalesces view_updated across non-coalescable instance events and enfo
     const emit = (reason: UpdateSignal['reason'], timestamp: number) => {
         for (const listener of listeners) listener({ desktopId: desktop.id, appId: app.appId, instanceId: app.instanceId, reason, timestamp });
     };
-    input.write(Buffer.from(JSON.stringify({ id: 1, method: 'initialize', params: { protocol: 'aotui-stdio', majorVersion: 11, capabilities: { required: ['output-events'] } } }) + '\n'));
+    input.write(Buffer.from(JSON.stringify({ id: 1, method: 'initialize', params: { protocol: 'aotui-stdio', majorVersion: 12, capabilities: { required: ['output-events'] } } }) + '\n'));
     await tick();
     output.writes[0]!.done();
     output.emit('drain');
@@ -385,7 +386,7 @@ it('never coalesces view_updated across non-coalescable instance events and enfo
     const beginClose2 = vi.fn(() => createCloseHandle(() => closedReport, Promise.resolve(closedReport)));
     const runtime2 = { createDesktop: async () => desktop2, beginClose: beginClose2 } as unknown as IKernel;
     const finished2 = runStdioConnection({ runtime: runtime2, input: input2, output: output2 });
-    input2.write(Buffer.from(JSON.stringify({ id: 1, method: 'initialize', params: { protocol: 'aotui-stdio', majorVersion: 11, capabilities: { required: ['output-events'] } } }) + '\n'));
+    input2.write(Buffer.from(JSON.stringify({ id: 1, method: 'initialize', params: { protocol: 'aotui-stdio', majorVersion: 12, capabilities: { required: ['output-events'] } } }) + '\n'));
     await tick();
     output2.writes[0]!.done();
     output2.emit('drain');
@@ -445,7 +446,7 @@ it('waits for the real Runtime close attempt completion after connection abort e
             return entry.value;
         };
 
-        sendReq(1, 'initialize', { protocol: 'aotui-stdio', majorVersion: 11 });
+        sendReq(1, 'initialize', { protocol: 'aotui-stdio', majorVersion: 12 });
         expect(await waitReply(1)).toMatchObject({ id: 1 });
         sendReq(2, 'registerApp', { installationId: 'slow', name: 'slow_close', modulePath: appPath, backend: 'node' });
         expect(await waitReply(2)).toMatchObject({ id: 2, result: null });

@@ -82,8 +82,9 @@ export function captureOperation(app: SelectedApp, request: Extract<Invocation, 
 }
 
 interface SampleOrigin {
-    readonly authority: WeakRef<RequestSourceAuthority>;
-    readonly isLive: () => boolean;
+    authority(): RequestSourceAuthority | undefined;
+    isLive(): boolean;
+    clear(): void;
 }
 interface TurnApp extends SelectedApp {
     readonly owner: SnapshotOwner;
@@ -122,20 +123,51 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
     let current: InstalledTurn | undefined;
     let closed = false;
 
-    function authorityFor(app: App): RequestSourceAuthority | undefined {
+    function resolveOrigin(app: App): Readonly<{ interaction: InstanceInteraction; authority: RequestSourceAuthority }> | undefined {
         const interaction = resolve ? resolve(app) : app as InstanceInteraction;
-        return interaction && authorities.get(interaction);
+        const authority = interaction && authorities.get(interaction);
+        return interaction && authority ? { interaction, authority } : undefined;
+    }
+
+    function createOrigin(
+        retainedApp: App | undefined,
+        retainedInteraction: InstanceInteraction | undefined,
+        retainedAuthority: RequestSourceAuthority | undefined,
+    ): SampleOrigin {
+        return {
+            authority: () => retainedAuthority,
+            isLive() {
+                const currentApp = retainedApp;
+                const currentInteraction = retainedInteraction;
+                const currentAuthority = retainedAuthority;
+                if (!currentApp || !currentInteraction || !currentAuthority) return false;
+                const resolved = resolve ? resolve(currentApp) : currentApp as InstanceInteraction;
+                return retainedAuthority === currentAuthority && resolved === currentInteraction &&
+                    authorities.get(resolved) === currentAuthority && currentAuthority.isLive() &&
+                    retainedAuthority === currentAuthority;
+            },
+            clear() {
+                retainedApp = undefined;
+                retainedInteraction = undefined;
+                retainedAuthority = undefined;
+            },
+        };
     }
 
     function detachActive(binding: InstalledTurn | undefined): (() => readonly Issue[]) | undefined {
         if (!binding) return;
-        const obsolete = [...binding.apps.values()].map(app => ({ authority: app.origin.authority, release: app.owner.detach() }));
+        const obsolete = [...binding.apps.values()].map(app => {
+            const authority = app.origin.authority();
+            app.origin.clear();
+            return { authority, release: app.owner.detach() };
+        });
         binding.apps.clear();
         return () => {
             const issues = obsolete.flatMap(({ authority, release }) => [
-                ...collectCleanup([() => authority.deref()?.retireTurn(binding.id)]),
+                ...collectCleanup([() => authority?.retireTurn(binding.id)]),
                 ...(release?.() ?? noCleanupIssues),
             ]);
+            obsolete.length = 0;
             return issues.length ? Object.freeze(issues) : noCleanupIssues;
         };
     }
@@ -147,6 +179,7 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
         const apps = new Map<string, TurnApp>();
         const binding: InstalledTurn = { id: globalThis.crypto.randomUUID(), apps, isCurrent: () => current === binding };
         const samples = new Map<string, { owner: SnapshotOwner; observation: AppObservation; origin: SampleOrigin }>();
+        const turnOrigins = new Set<SampleOrigin>();
         const pending = new Set<AbortController>();
         let started = false;
         let capturing = false;
@@ -154,49 +187,34 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
         let observations: readonly AppObserveResult[] | undefined;
 
         function detachSamples() {
-            const obsolete = [...samples.values()].map(({ owner }) => owner.detach());
+            const obsolete = [...samples.values()].map(({ owner, origin }) => {
+                origin.clear();
+                turnOrigins.delete(origin);
+                return owner.detach();
+            });
             samples.clear();
             return obsolete;
         }
 
-        async function observe(input: readonly App[]): Promise<ObserveResult> {
-            if (preparing !== turn) return reject(inactive);
-            if (started || capturing) return reject(observing);
-            const origins = new Map<AppObservation['appId'], SampleOrigin & { instanceId: string }>();
-            capturing = true;
-            try {
-                const entries = captureEntries(input);
-                if (!entries) return reject(invalidObserve);
-                for (const entry of entries) {
-                    if (!entry || typeof entry !== 'object') return reject(invalidObserve);
-                    const app = entry as App;
-                    const authority = authorityFor(app);
-                    if (!authority || origins.has(authority.appId)) return reject(invalidObserve);
-                    const handle = new WeakRef(app);
-                    const original = new WeakRef(authority);
-                    origins.set(authority.appId, { authority: original, instanceId: authority.instanceId, isLive() {
-                        const source = handle.deref(), registered = original.deref();
-                        return source !== undefined && registered !== undefined && authorityFor(source) === registered && registered.isLive();
-                    } });
-                }
-            } catch { return reject(invalidObserve); }
-            finally { capturing = false; }
+        function releaseOrigins() {
+            for (const origin of turnOrigins) origin.clear();
+            turnOrigins.clear();
+        }
 
-            if (preparing !== turn) return reject(inactive);
-            started = true;
-            partial = new Array<AppObserveResult>(origins.size);
+        async function runObserve(tasks: readonly Readonly<{ appId: AppObservation['appId']; instanceId: string; origin: SampleOrigin }>[]): Promise<ObserveResult> {
             const lateCleanup: Issue[] = [];
             let lateFailure: Issue | undefined;
-            await Promise.all([...origins].map(async ([appId, origin], index) => {
-                const { instanceId } = origin;
+            await Promise.all(tasks.map(async ({ appId, instanceId, origin }, index) => {
                 const controller = new AbortController();
                 pending.add(controller);
                 let result: SampleResult | undefined;
                 let failure = unavailable;
                 try {
-                    const authority = origin.authority.deref();
+                    let authority = origin.authority();
                     if (authority && preparing === turn && origin.isLive() && preparing === turn) {
-                        result = await authority.observe(controller.signal);
+                        const sampling = authority.observe(controller.signal);
+                        authority = undefined;
+                        result = await sampling;
                         if (result.status === 'observed' && preparing === turn && origin.isLive() && result.owner.isAvailable() && preparing === turn) {
                             const { observation, owner } = result;
                             samples.set(appId, { owner, observation, origin });
@@ -206,6 +224,8 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
                     }
                 } catch { failure = sampleFailed; }
                 finally { pending.delete(controller); }
+                origin.clear();
+                turnOrigins.delete(origin);
                 const cleanup = result?.status === 'observed' ? result.owner.release() : result?.cleanupIssues ?? noCleanupIssues;
                 if (result?.status === 'rejected') failure = result.issue;
                 if (preparing === turn) partial![index] = Object.freeze({ ...reject(failure, cleanup), appId, instanceId });
@@ -220,14 +240,52 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
             return Object.freeze({ status: 'observed', apps: observations });
         }
 
+        function observe(input: readonly App[]): Promise<ObserveResult> {
+            if (preparing !== turn) return Promise.resolve(reject(inactive));
+            if (started || capturing) return Promise.resolve(reject(observing));
+            const seen = new Set<AppObservation['appId']>();
+            const tasks: { appId: AppObservation['appId']; instanceId: string; origin: SampleOrigin }[] = [];
+            capturing = true;
+            try {
+                const entries = captureEntries(input);
+                if (!entries) return Promise.resolve(reject(invalidObserve));
+                for (const entry of entries) {
+                    if (!entry || typeof entry !== 'object') return Promise.resolve(reject(invalidObserve));
+                    const app = entry as App;
+                    const resolved = resolveOrigin(app);
+                    if (!resolved || seen.has(resolved.authority.appId)) return Promise.resolve(reject(invalidObserve));
+                    seen.add(resolved.authority.appId);
+                    tasks.push({
+                        appId: resolved.authority.appId,
+                        instanceId: resolved.authority.instanceId,
+                        origin: createOrigin(app, resolved.interaction, resolved.authority),
+                    });
+                }
+            } catch {
+                for (const task of tasks) task.origin.clear();
+                return Promise.resolve(reject(invalidObserve));
+            }
+            finally { capturing = false; }
+
+            if (preparing !== turn) {
+                for (const task of tasks) task.origin.clear();
+                return Promise.resolve(reject(inactive));
+            }
+            started = true;
+            for (const task of tasks) turnOrigins.add(task.origin);
+            partial = new Array<AppObserveResult>(tasks.length);
+            return runObserve(tasks);
+        }
+
         function adopt(input: TurnSelection): AdoptTurnResult {
             if (preparing !== turn) return reject(inactive);
             if (!observations) return reject(incomplete);
             const selected = new Map<string, TurnApp>();
             try {
                 const choice = plainConfigObject(input, ['apps', 'turn'], '$');
+                if (!Object.hasOwn(choice, 'turn') || choice.turn !== turn) return reject(invalidTurn);
                 const entries = captureEntries(choice.apps, samples.size);
-                if (!entries || (Object.hasOwn(choice, 'turn') && choice.turn !== turn)) return reject(invalidTurn);
+                if (!entries) return reject(invalidTurn);
                 for (const [index, entry] of entries.entries()) {
                     const { appId, instanceId, ...selection } = plainConfigObject(entry, selectionFields, '$.apps[' + index + ']');
                     if (!isAppId(appId) || selected.has(appId)) return reject(invalidTurn);
@@ -240,7 +298,7 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
                         isExecutable: () => owner.isAvailable() && origin.isLive() && owner.isAvailable(),
                         isRetained: owner.isRetained, execution: owner.execution, retainExecution: owner.retainExecution });
                 }
-                for (const app of selected.values()) if (!app.isExecutable()) return reject(unavailable);
+                for (const app of selected.values()) if (!app.isExecutable()) return reject(preparing === turn ? unavailable : inactive);
             } catch (error) { return reject(error instanceof SnapshotRequestError ? error.issue : invalidTurn); }
 
             if (preparing !== turn) return reject(inactive);
@@ -249,11 +307,13 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
             for (const [appId, app] of selected) {
                 apps.set(appId, app);
                 samples.delete(appId);
+                turnOrigins.delete(app.origin);
             }
             preparing = undefined;
             current = binding;
             observations = undefined;
             const obsolete = detachSamples();
+            releaseOrigins();
             const cleanup = obsolete.flatMap(release => release?.() ?? []);
             return Object.freeze({ status: 'adopted', cleanupIssues: cleanup.length ? Object.freeze(cleanup) : noCleanupIssues });
         }
@@ -272,7 +332,7 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
                     if (!appId?.enumerable || !('value' in appId) || !isAppId(appId.value))
                         return Promise.resolve(refuse(invalidInvocation));
                     const app = apps.get(appId.value);
-                    const authority = app?.origin.authority.deref();
+                    const authority = app?.origin.authority();
                     if (!app || !authority) return Promise.resolve(refuse(binding.isCurrent() ? unknownTarget : inactive));
                     if (!binding.isCurrent()) return Promise.resolve(refuse(inactive));
                     return authority.invoke(request, options, binding, app);
@@ -296,7 +356,10 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
                 observations = undefined;
                 partial = undefined;
                 const obsolete = detachSamples();
-                for (const controller of pending) controller.abort();
+                releaseOrigins();
+                const controllers = [...pending];
+                pending.clear();
+                for (const controller of controllers) controller.abort();
                 const cleanup = obsolete.flatMap(release => release?.() ?? []);
                 return cleanup.length ? Object.freeze(cleanup) : noCleanupIssues;
             },

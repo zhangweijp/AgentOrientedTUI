@@ -91,7 +91,7 @@ function instance(key) {
     };
 }
 
-const hello = { protocol: 'aotui-stdio', majorVersion: 11 };
+const hello = { protocol: 'aotui-stdio', majorVersion: 12 };
 async function exercise(client, text) {
     if (mode === 'pure') {
         const unsupported = await client.request('initialize', { ...hello, capabilities: { required: ['standard-presentation'] } });
@@ -114,7 +114,7 @@ async function exercise(client, text) {
             ['presentTurn', { turnId }], ['adoptTurn', { turnId, presentation: {} }], ['invokeNative', { turnId }],
         ]) assert.equal((await client.request(method, params)).error.code, 'PROTOCOL_UNSUPPORTED');
         const selected = { appId, instanceId, views: [{ viewId, toolIds: [tools[0].id] }], refs: [{ viewId, refId: 'text' }], closeViewIds: [] };
-        assert.equal((await client.call('adoptTurn', { turnId, selection: { apps: [selected] } })).status, 'adopted');
+        assert.equal((await client.call('adoptTurn', { turnId, selection: { turnId, apps: [selected] } })).status, 'adopted');
     } else {
         const catalog = [{ installationId: entry.installationId, registrationId: entry.registrationId }];
         const apps = [{ appId, instanceId, views: [{ viewInstanceId, kind: 'omitted' }] }];

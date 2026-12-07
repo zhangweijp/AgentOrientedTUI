@@ -79,7 +79,7 @@ export const inspectRefSchema = copyJson({
     type: 'object', additionalProperties: false, required: ['address', 'mode'],
     properties: {
         address: { type: 'string', description: 'Bare app_id.view_id.ref_id address with an optional field or index path.' },
-        mode: { type: 'string', enum: ['schema', 'value'], description: 'Use schema for the root schema and requested path, or value for the frozen JSON at that address.' },
+        mode: { type: 'string', enum: ['schema', 'value'], description: 'Use "schema" for the root schema and requested path, or "value" for the frozen JSON value at that address.' },
     },
 }, INVOCATION_INPUT_LIMITS) as JsonObject;
 
@@ -505,7 +505,8 @@ export const SYSTEM_TOOLS = Object.freeze({
     'system-expand_view': systemTool('expandView', 'Expand a collapsed ordinary View. The next request shows what fits its budget.', viewFields),
     'system-close_view': systemTool('closeView', 'Ask an independently closable View to close, including when collapsed.', viewFields),
     'system-inspect_ref': Object.freeze({ name: DESKTOP_TOOL_NAMES.inspectRef,
-        description: 'Read a selected Ref’s root schema or frozen value.', inputSchema: inspectRefSchema }),
+        description: 'Inspect a selected Ref using its bare address (app_id.view_id.ref_id with an optional field or index path). Use mode "schema" to return the Ref’s root schema and requested path, or mode "value" to read the frozen JSON value at that address. Direct model reads over 32 KiB return a bounded hint instead of the full payload.',
+        inputSchema: inspectRefSchema }),
     'system-read_window_budget': systemTool('readWindowBudget', 'Read one page of the window budget report for this conversation.',
         { report_id: { type: 'string' }, page: { type: 'integer', minimum: 1 } }),
 });

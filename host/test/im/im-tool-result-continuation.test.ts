@@ -418,6 +418,7 @@ describe('IM tool receipts continue through the real Host and Driver', () => {
         expect(receipt.content).toEqual(quietNames.map((name, i) => ({
           type: 'tool-result', toolCallId: calls[i].toolCallId, toolName: name,
           output: { type: 'json', value: { value: name + '-result' } },
+          providerOptions: { aotui: { trustedOutcome: { outcomeStatus: 'succeeded' } } },
         })));
       }
       expect(fixture.quietExecutions).toBe(compaction ? 0 : scenario === 'multi' ? 2 : 1);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent v8 Command fixture; intentionally noncompliant negative modes."""
+"""Independent v9 Command fixture; intentionally noncompliant negative modes."""
 import json, sys
 from pathlib import Path
 from runpy import run_path
@@ -80,8 +80,8 @@ for line in sys.stdin:
     p = json.loads(line)
     kind = p["type"]
     if kind == "hello":
-        assert p["major"] == 8
-        send({"type":"hello","protocol":"aotui-app","major":8,"capabilities":[],"requires":[]})
+        assert p["major"] == 9
+        send({"type":"hello","protocol":"aotui-app","major":9,"capabilities":[],"requires":[]})
         continue
     if kind == "initialize":
         identity = {key: p[key] for key in ("appId", "instanceId")}

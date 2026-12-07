@@ -1,6 +1,6 @@
 import { checkJsonLimits, checkWireJson, isSnapshotDataError, SnapshotDataError, type AppID, type Issue, type JsonObject, type JsonValue, type ToolDescriptor, type ViewSnapshot } from '@aotui/core';
-import { captureSnapshotDraftEnvelope, captureViewTypes, checkAppWireProfile, publicFrameIssue, createHostedAppInteraction, createSnapshotCore, SNAPSHOT_SCHEMA_VERSION,
-    type CommitResult, type SnapshotDraftEnvelope } from '@aotui/core/host';
+import { captureSnapshotDraftEnvelope, captureViewTypes, checkAppWireProfile, publicFrameIssue, createHostedAppInteraction, createSnapshotCore,
+    type CommitResult, type SnapshotDraftEnvelope, type SnapshotHold } from '@aotui/core/host';
 import { exact, invocationObject, isSourceEpoch, text, EXECUTION_MESSAGE_LIMITS, WORKER_MESSAGE_LIMITS } from '../worker-message-capture.js';
 import type { ExecutionViewType } from '../../spi/runtime/execution-backend.js';
 
@@ -149,8 +149,50 @@ export class SemanticSnapshotReceiver {
         return current.status === 'degraded' ? current.issue : undefined;
     }
 
-    reportFailure(sourceEpoch: number, issue: Issue): void {
-        if (this.types) this.core.committer.reportPrepareFailure({ appId: this.appId, instanceId: this.instanceId, sourceEpoch, issue });
+    knownHealthyEpoch(): number | undefined {
+        const latest = this.core.store.readLatest(this.appId);
+        return latest.status === 'ready' ? latest.sourceEpoch : undefined;
+    }
+
+    acquireUnchanged(sourceEpoch: number, hold: boolean):
+        | Readonly<{ ok: true; hold?: SnapshotHold }>
+        | Readonly<{ ok: false; issue: Issue }> {
+        if (!this.types || !isSourceEpoch(sourceEpoch)) {
+            return Object.freeze({ ok: false, issue: Object.freeze({
+                code: 'APP_PROTOCOL_INVALID', message: 'Unexpected unchanged reply for App observation.',
+            }) });
+        }
+        const latest = this.core.store.readLatest(this.appId);
+        if (latest.status !== 'ready') {
+            return Object.freeze({ ok: false, issue: Object.freeze({
+                code: 'SNAPSHOT_UNAVAILABLE', message: 'Cannot reuse an unchanged snapshot while the App projection is not ready.',
+            }) });
+        }
+        if (sourceEpoch < latest.sourceEpoch) {
+            return Object.freeze({ ok: false, issue: Object.freeze({
+                code: 'SNAPSHOT_SEQUENCE_STALE', message: 'The unchanged sample predates the latest accepted App Commit.',
+            }) });
+        }
+        if (sourceEpoch !== latest.sourceEpoch) {
+            return Object.freeze({ ok: false, issue: Object.freeze({
+                code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT', message: 'Unchanged reply epoch does not match the current accepted snapshot.',
+            }) });
+        }
+        if (!hold) return Object.freeze({ ok: true });
+        const acquired = this.core.store.acquire(latest.snapshot.id);
+        return acquired.status === 'acquired'
+            ? Object.freeze({ ok: true, hold: acquired.hold })
+            : Object.freeze({ ok: false, issue: acquired.issue });
+    }
+
+    reportFailure(sourceEpoch: number, issue: Issue): CommitResult {
+        if (!isSourceEpoch(sourceEpoch)) {
+            return Object.freeze({ status: 'rejected', issue: Object.freeze({
+                code: 'SNAPSHOT_INVALID', message: 'Expected a positive commit epoch', path: '$.sourceEpoch',
+            }) });
+        }
+        if (!this.types) return Object.freeze({ status: 'rejected', issue });
+        return this.core.committer.reportPrepareFailure({ appId: this.appId, instanceId: this.instanceId, sourceEpoch, issue });
     }
 
     accept(frame: unknown, declaration?: unknown): CommitResult {
@@ -163,9 +205,7 @@ export class SemanticSnapshotReceiver {
             const first = this.types ? undefined : captureViewTypes(declaration, EXECUTION_MESSAGE_LIMITS, true);
             const types = this.types ?? new Map(first!.map(type => [type.name, type]));
             const data = frameData(frame, types, this.appId);
-            const draft = {
-                schemaVersion: SNAPSHOT_SCHEMA_VERSION, ...data, appId: this.appId, instanceId: this.instanceId,
-            };
+            const draft = { ...data, appId: this.appId, instanceId: this.instanceId };
             checkAppWireProfile(draft, 'draft');
             const result = this.core.committer.accept(draft, first);
             if (result.status !== 'rejected') this.types = types;
@@ -181,7 +221,9 @@ export class SemanticSnapshotReceiver {
         }
     }
 
-    stop() { this.core.lifecycle.stop(); }
+    stop() {
+        this.core.lifecycle.stop();
+    }
     dispose() {
         this.types = undefined;
         this.core.lifecycle.dispose();

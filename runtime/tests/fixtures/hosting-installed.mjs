@@ -38,7 +38,7 @@ async function inspect(app, check = () => true) {
 async function adopt(app, check) {
     const { turn, snapshot } = await inspect(app, check);
     try {
-        const result = turn.adopt({ apps: [{
+        const result = turn.adopt({ turn, apps: [{
             appId: snapshot.appId, instanceId: snapshot.instanceId,
             views: snapshot.views.map(view => ({ viewId: view.id, toolIds: view.toolIds })),
             refs: snapshot.refs.map(({ viewId, refId }) => ({ viewId, refId })),

@@ -41,7 +41,7 @@ export type AppSelection = Readonly<{
     closeViewIds: readonly string[];
 }>;
 export interface TurnSelection {
-    readonly turn?: Turn<never>;
+    readonly turn: Turn<never>;
     readonly apps: readonly (AppIdentity & AppSelection)[];
 }
 export type AdoptTurnResult = Readonly<{ status: 'adopted'; cleanupIssues: readonly Issue[] }>

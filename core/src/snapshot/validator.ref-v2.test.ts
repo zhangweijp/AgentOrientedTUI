@@ -3,13 +3,12 @@ import { createSnapshotCore, parseRefAddress } from '../host.js';
 import { AppProducer } from '../producer.js';
 import { compileToolParameters } from '../tool/tool-parameters.js';
 import { refKey } from './snapshot-support.js';
-import { SNAPSHOT_SCHEMA_VERSION } from './types.js';
 const c = compileToolParameters({ type: 'object', properties: { file: { type: 'object' } }, required: ['file'], additionalProperties: true });if (!c.ok) throw Error('fixture');
 describe('R01 qualified Ref Snapshot admission', () => {
     it.each(['valid', 'unknown-marker', 'malformed-profile'])('checks %s before publication', kind => {
         const core = createSnapshotCore({ appId: 'app', instanceId: 'run' });const id = JSON.stringify(['app', 'File', 'read']);
         const schema: any = JSON.parse(JSON.stringify(c.contract.schema));if (kind === 'unknown-marker') schema['x-aotui-parameter-contract'] = 'UNKNOWN';if (kind === 'malformed-profile') delete schema.additionalProperties;
-        const result = core.committer.accept({ schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId: 'app', instanceId: 'run', sourceEpoch: 1,
+        const result = core.committer.accept({ appId: 'app', instanceId: 'run', sourceEpoch: 1,
             views: [{ toolIds: [id], canClose: false, id: 'aa', viewInstanceId: 'm:1', type: 'File', name: 'File', body: 'File' }], refs: {},
             tools: { [id]: { multiplicity: 'single', id, name: 'read', viewType: 'File',  description: 'Read', inputSchema: schema } } }, [{ name: 'File', multiplicity: 'single', contextual: false, hasClose: true, id: 'aa', tools: [{ name: 'read', description: 'Read', inputSchema: c.contract.schema }] }]);
         expect(result.status).toBe(kind === 'valid' ? 'published' : 'rejected');
@@ -19,7 +18,7 @@ describe('R01 qualified Ref Snapshot admission', () => {
         const core = createSnapshotCore({ appId: 'app', instanceId: 'run' });
         try {
             const key = refKey('aa', 'm:1', id);
-            const result = core.committer.accept({ schemaVersion: SNAPSHOT_SCHEMA_VERSION, appId: 'app', instanceId: 'run',
+            const result = core.committer.accept({ appId: 'app', instanceId: 'run',
                 sourceEpoch: 1, tools: {},
                 views: [{ toolIds: [], canClose: false, id: 'aa', viewInstanceId: 'm:1', type: 'File', name: 'File',
                     body: 'File' }],
@@ -96,7 +95,7 @@ describe('complete Ref root addresses at publication', () => {
                     value,
                 }];
             }));
-            return { ...identity, schemaVersion: SNAPSHOT_SCHEMA_VERSION, sourceEpoch,
+            return { ...identity, sourceEpoch,
                 refs, tools: {},
                 views: [{ id: viewId, viewInstanceId, type: 'File', name: 'File', body: 'File', canClose: false, toolIds: [] }],
             };

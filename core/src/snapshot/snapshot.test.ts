@@ -4,7 +4,7 @@ import { createSnapshotCore } from './store.js';
 import { SNAPSHOT_RECEIVE_LIMITS, refKey } from './snapshot-support.js';
 import { prepareSnapshotContent } from './validate-snapshot.js';
 import { compileToolParameters } from '../tool/tool-parameters.js';
-import { SNAPSHOT_SCHEMA_VERSION, type PreparedAppSnapshotDraft, type SnapshotCore, type SnapshotStoreOptions } from './types.js';
+import type { PreparedAppSnapshotDraft, SnapshotCore, SnapshotStoreOptions } from './types.js';
 
 const identity = { appId: 'task_app', instanceId: 'instance_a' };
 const KEY = refKey('workspace', 'm:1', 'tasks');
@@ -22,7 +22,6 @@ function draft(
     override: Record<string, unknown> = {},
 ): PreparedAppSnapshotDraft {
     return {
-        schemaVersion: SNAPSHOT_SCHEMA_VERSION,
         ...identity,
         sourceEpoch,
 
@@ -123,7 +122,7 @@ describe('B2-Q01 independent application lifecycle identity', () => {
         expect(Object.isFrozen(first)).toBe(true);
         expect(core.store.readLatest('task_app')).toEqual({ status: 'unready' });
         const source = published(core, draft());
-        expect(core.store.readLatest('task_app')).toEqual({ status: 'ready', snapshot: source });
+        expect(core.store.readLatest('task_app')).toEqual({ status: 'ready', sourceEpoch: 1, snapshot: source });
         expect(core.store.readLatest('other_app')).toEqual({ status: 'unready' });
         expect(core.committer.accept(draft(2, 'invalid', { refs: { malformed: null } })).status).toBe('rejected');
         const degraded = core.store.readLatest('task_app');
@@ -157,7 +156,7 @@ describe('Snapshot schema & safe value contract', () => {
     });
 
     it.each([
-        ['previous Snapshot version', { schemaVersion: 10 }, '$.schemaVersion', 'SNAPSHOT_INVALID'],
+        ['unknown top-level field', { unexpected: true }, '$.unexpected', 'SNAPSHOT_INVALID'],
         ['retired producer sequence', { producerSeq: 1 }, '$.producerSeq', 'SNAPSHOT_INVALID'],
         ['retired health marker', { healthySince: 1 }, '$.healthySince', 'SNAPSHOT_INVALID'],
         ['zero successful commit epoch', { sourceEpoch: 0 }, '$.sourceEpoch', 'SNAPSHOT_INVALID'],
@@ -305,7 +304,7 @@ describe('Snapshot versioned commit, failure & strict origin', () => {
         const error = core.committer.accept(invalid);
         expect(error.status).toBe('rejected');
         expect(core.store.readLatest('task_app').status).toBe('degraded');
-        expect(core.committer.accept(draft(2))).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
+        expect(core.committer.accept(draft(2))).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' } });
         expect(core.committer.accept(draft(1))).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SEQUENCE_STALE' } });
         expect(core.store.getById(first.id)).toMatchObject({ status: 'found', snapshot: first });
         expect(published(core, draft(3, 'task-b')).revision).toBe(2);
@@ -610,21 +609,58 @@ describe('Snapshot adversarial resource and publication invariants', () => {
 
 
 describe('Snapshot nonpublishable Producer input and explicit prepare failure', () => {
-    it('stays degraded when lastGood is replayed and recovers at a new source epoch', () => {
+    it('detects same-epoch conflicts between healthy snapshots and failures and recovers only at a higher source epoch', () => {
         const core = createSnapshotCore(identity);
         const first = published(core, draft(1));
-        const failure = core.committer.reportPrepareFailure({ appId: 'task_app', instanceId: 'instance_a',
+        // Same epoch healthy + failure => SNAPSHOT_SOURCE_EPOCH_CONFLICT.
+        const conflict = core.committer.reportPrepareFailure({ appId: 'task_app', instanceId: 'instance_a',
             sourceEpoch: 1, issue: { code: 'SNAPSHOT_INVALID', message: 'Failed commit' } });
-        expect(failure.status).toBe('rejected');
-        expect(core.committer.accept(draft(1))).toEqual(failure);
-        expect(core.store.readLatest('task_app')).toMatchObject({ status: 'degraded' });
+        expect(conflict).toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' } });
+        expect(core.committer.accept(draft(1))).toEqual(conflict);
+        expect(core.store.readLatest('task_app')).toMatchObject({ status: 'degraded', issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' } });
         expect(core.store.getById(first.id)).toMatchObject({ status: 'found', snapshot: first });
-        expect(core.committer.accept(draft(1, 'conflict'))).toMatchObject({
-            status: 'rejected', issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' },
-        });
+        expect(core.committer.accept(draft(1, 'conflict'))).toEqual(conflict);
         expect(core.committer.accept(draft(2))).toMatchObject({ status: 'published', snapshot: { revision: 2 } });
         expect(ready(core).id).not.toBe(first.id);
         expect(core.store.readLatest('task_app').status).toBe('ready');
+
+        // Confirmed failure at epoch 3: identical duplicate stays same failure; healthy or different failure at 3 => conflict.
+        const fault = { code: 'SNAPSHOT_INVALID', message: 'Render failed at 3', path: '$.views' } as const;
+        const failed3 = core.committer.reportPrepareFailure({ ...identity, sourceEpoch: 3, issue: fault });
+        expect(failed3).toEqual({ status: 'rejected', issue: fault });
+        expect(core.committer.reportPrepareFailure({ ...identity, sourceEpoch: 3, issue: fault })).toEqual(failed3);
+        expect(core.committer.accept(draft(3))).toMatchObject({
+            status: 'rejected', issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' },
+        });
+        expect(core.committer.accept(draft(4))).toMatchObject({ status: 'published', snapshot: { revision: 3 } });
+
+        // Confirmed failure at epoch 5 followed by conflicting failure diagnostic at epoch 5 => conflict.
+        expect(core.committer.reportPrepareFailure({ ...identity, sourceEpoch: 5, issue: fault })).toEqual({ status: 'rejected', issue: fault });
+        expect(core.committer.reportPrepareFailure({ ...identity, sourceEpoch: 5,
+            issue: { code: 'SNAPSHOT_CAPACITY', message: 'Different fault at 5' } }))
+            .toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' } });
+
+        // Recovery to healthy 6; late failure at 5 => SNAPSHOT_SEQUENCE_STALE preserving healthy 6.
+        const healthy6 = published(core, draft(6));
+        expect(core.committer.reportPrepareFailure({ ...identity, sourceEpoch: 5, issue: fault }))
+            .toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SEQUENCE_STALE' } });
+        expect(ready(core)).toBe(healthy6);
+
+        // Invalid sourceEpoch (<= 0 / non-safe-int) never pollutes seenSourceEpoch or degrades ready state.
+        for (const [badEpoch, draftCode] of [
+            [0, 'SNAPSHOT_INVALID'],
+            [-1, 'SNAPSHOT_INVALID'],
+            [1.5, 'SNAPSHOT_INVALID'],
+            [Number.NaN, 'SNAPSHOT_SERIALIZATION_ERROR'],
+            [Number.MAX_SAFE_INTEGER + 1, 'SNAPSHOT_SERIALIZATION_ERROR'],
+        ] as const) {
+            expect(core.committer.accept(draft(badEpoch))).toMatchObject({ status: 'rejected', issue: { code: draftCode } });
+            if (badEpoch < 0 || !Number.isSafeInteger(badEpoch)) {
+                expect(core.committer.reportPrepareFailure({ ...identity, sourceEpoch: badEpoch, issue: fault }))
+                    .toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_INVALID' } });
+            }
+            expect(ready(core)).toBe(healthy6);
+        }
     });
 
     it('degrades lastGood when nested Ref serialization fails before full envelope clone', () => {
@@ -664,7 +700,10 @@ describe('Snapshot nonpublishable Producer input and explicit prepare failure', 
             expect(degraded.issue.path).toBe('$.refs');
         }
         expect(core.store.inspect().currentSnapshots).toBe(0);
-        if (sourceEpoch > 0) expect(core.committer.accept(draft(sourceEpoch), declarations)).toEqual(reported);
+        if (sourceEpoch > 0) {
+            expect(core.committer.accept(draft(sourceEpoch), declarations))
+                .toMatchObject({ status: 'rejected', issue: { code: 'SNAPSHOT_SOURCE_EPOCH_CONFLICT' } });
+        }
         expect(published(core, draft(sourceEpoch + 1)).revision).toBe(1);
         const unknown = core.committer.reportPrepareFailure({
             appId: 'task_app', instanceId: 'spoofed', sourceEpoch: 3,

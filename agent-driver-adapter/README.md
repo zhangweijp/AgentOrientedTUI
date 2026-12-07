@@ -25,8 +25,19 @@ it still owns or its adopted Turn. At session shutdown, `await source.dispose()`
 remaining Contexts, subscriptions and the Console process. When the Host saves
 conversation history, await `driver.closeToolTurn()` before releasing the owning
 session. It stops new dispatches and delivers one Tool message for every call in
-the published assistant turn through `onToolResult`. Save that message to the
-original session, including during close, and return the save promise if needed.
+the published assistant turn through `onToolResult`. Save the message and its
+execution metadata to the original session, including during close.
+
+```ts
+import { attachTrustedToolOutcomes, type AgentDriverV2Config } from '@aotui/agent-driver-v2';
+
+const onToolResult: AgentDriverV2Config['onToolResult'] = (message, results) =>
+  saveToolMessage(attachTrustedToolOutcomes(message, results));
+```
+
+Here `saveToolMessage` is the Host's history writer for that session. Return its
+promise so the Driver can await persistence before continuing.
+
 Runtime shutdown remains the host's separate responsibility. The Driver calls `context.adopt()` after the final model input check. The Source adopts the complete selection as one Desktop turn. The saved route uses that turn for all its App Tools. On rejection the Driver reports an error and stops the send. The previous live selection keeps its eligibility. Manual consumers also call `context.adopt()`. For diagnostic rendering, use `RunningApp.preview()`.
 
 The Source forwards `attention_requested` from a current, enabled App to the Driver and renders adopted attention notices in the current request's Projection metadata (ordered by event time, and noting when View bodies are unavailable during a `managementOnly` recovery turn). Page, projection health and App lifecycle notices can update an open Host preview without scheduling a model request. The next model request takes fresh observations.
@@ -73,10 +84,9 @@ For a pending Runtime call, the Source reports `INVOCATION_PENDING` with the
 `accepted` outcome, while Runtime keeps the original execution slot occupied until
 the real call settles or exits. A direct `unknown` or live `unavailable` outcome
 retains its original issue (such as `ACTION_OUTCOME_UNKNOWN`) and maps to `unknown`.
-Normal returned `ToolResult` messages remain in conversation history; after a wait
-ends or a response is lost, Runtime does not provide a generic historical result
-lookup by invocation ID—inspect the current App state or business records and do
-not retry blindly if you cannot confirm whether the operation took effect.
+Save the results received by the Host in conversation history. After a wait
+ends or a response is lost, inspect the current App state or business records
+and confirm the previous operation's effects before deciding whether to retry.
 
 ### Scoped Console
 
@@ -166,7 +176,7 @@ in `LICENSE.deepseek-harness`. The child bundles Acorn with its own MIT license.
 
 ## Desktop presentation
 
-Import the Source from `@aotui/agent-driver-adapter`. The Source and Runtime stdio share the default instruction, View XML, Desktop directory, native tools and routes through `@aotui/runtime/adapters`. Instruction selection uses explicit text, an explicit instruction path, `AOTUI_SYSTEM_INSTRUCTION_PATH`, then the built-in default.
+Import the Source from `@aotui/agent-driver-adapter`. The Source and Runtime stdio share the default instruction, View XML, Desktop directory, native tools and routes through `@aotui/runtime/adapters`. When `includeInstruction` is `false`, no instruction is injected and no path is read. Otherwise instruction selection uses explicit text, an explicit instruction path (throwing an error if reading fails), `AOTUI_SYSTEM_INSTRUCTION_PATH`, then the built-in default.
 
 Use the App installation's `toolsEnabled` setting for read-only access. The Source budgets layouts against observations and adopts the actual selection once. It releases all unused turns and reports cleanup issues through the optional `onCleanupIssues` callback. Native and Console calls use the same adopted Turn. Collapse notes are keyed by App instance and View opening.
 
