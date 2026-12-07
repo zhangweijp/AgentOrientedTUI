@@ -1,6 +1,7 @@
+import { tuple, plainTuple } from './plain-tuple.js';
 import {
     createApp, defineViewType,
-    type AppAuthorContext, type AppExecutionDiagnostic, type AppID, type AppLaunchConfig, type AppLifecycleCallbacks,
+    type ArgsOf, type AppAuthorContext, type AppExecutionDiagnostic, type AppID, type AppLaunchConfig, type AppLifecycleCallbacks,
     type CreateAppConfig, type DesktopID, type FrameRef, type Issue, type JsonSchemaObject, type PublishResult,
     type StandardJSONSchemaV1, type ToolError, type ToolResult, type TUIAppFactory,
 } from '@aotui/sdk';
@@ -59,7 +60,7 @@ const config: CreateAppConfig = {
 export const factory: TUIAppFactory = createApp(config);
 const managed: CoreFactory = factory;
 const receive = factory.connect(packet => { const json: JsonObject = packet; void json; });
-receive({ type: 'hello', protocol: 'aotui-app', major: 8 });
+receive({ type: 'hello', protocol: 'aotui-app', major: 9 });
 // @ts-expect-error The App module exports connect rather than a Runtime lifecycle injection.
 factory.initialize;
 void managed;
@@ -69,8 +70,6 @@ const recordOptions = { schema: RecordSchema } as const;
 const recordsOptions = { schema: { type: 'array', items: RecordSchema } as const } as const;
 const record = { id: 'file (draft).txt', labels: ['Ready'] } as const;
 const records = [record] as const;
-const tuple = [2, 'fixed'] as const;
-const plainTuple = { type: 'array', prefixItems: [{ type: 'integer' }, { const: 'fixed' }], items: false } as const;
 declare const standardTuple: StandardJSONSchemaV1<readonly [number, 'fixed']>;
 declare const standardRecord: StandardJSONSchemaV1<{ id: string; note?: string | null }>;
 
@@ -129,4 +128,90 @@ export function checkRefSourceTypes(ref: FrameRef, unknownValue: unknown, mixed:
 
 export function frameWithRef(unknownValue: unknown, mixed: string | readonly number[]) {
     return Note.frame(({ ref }) => ({ body: checkRefSourceTypes(ref, unknownValue, mixed) }));
+}
+
+const NullableToolView = defineViewType({
+    name: 'NullableToolView',
+    multiplicity: 'single',
+    tools: {
+        update: {
+            description: 'Update nullable fields',
+            inputSchema: {
+                type: 'object',
+                title: 'UpdateInput',
+                properties: {
+                    label: { type: ['string', 'null'], minLength: 1 },
+                    reverse: { type: ['null', 'integer'], minimum: 0 },
+                    onlyNull: { type: ['string', 'null'], const: null },
+                    onlyAbc: { type: ['string', 'null'], const: 'abc' },
+                    impossible: { type: ['string', 'null'], const: 3 },
+                    strictEnum: { type: ['string', 'null'], enum: ['ab'] },
+                    nullableEnum: { type: ['string', 'null'], enum: ['ab', null] },
+                    nested: {
+                        type: ['object', 'null'],
+                        properties: { flag: { type: ['boolean', 'null'] } },
+                        required: ['flag'],
+                        additionalProperties: false,
+                    },
+                    pair: {
+                        type: ['array', 'null'],
+                        prefixItems: [{ type: 'number' }, { type: 'string', const: 'fixed' }],
+                        items: false,
+                        minItems: 2,
+                    },
+                },
+                required: ['label', 'reverse', 'onlyNull', 'onlyAbc', 'strictEnum', 'nullableEnum', 'nested', 'pair'],
+                additionalProperties: false,
+            } as const,
+            execute({ input }) {
+                const label: string | null = input.label;
+                const reverse: number | null = input.reverse;
+                const onlyNull: null = input.onlyNull;
+                const onlyAbc: 'abc' = input.onlyAbc;
+                const strictEnum: 'ab' = input.strictEnum;
+                const nullableEnum: 'ab' | null = input.nullableEnum;
+                const nested: { readonly flag: boolean | null } | null = input.nested;
+                const pair: readonly [number, 'fixed'] | null = input.pair;
+                void [label, reverse, onlyNull, onlyAbc, strictEnum, nullableEnum, nested, pair];
+                return { success: true };
+            },
+        },
+    },
+});
+
+type NullableUpdateArgs = ArgsOf<typeof NullableToolView.tools.update>;
+type NullableChecks = [
+    Assert<Equal<NullableUpdateArgs['label'], string | null>>,
+    Assert<Equal<NullableUpdateArgs['reverse'], number | null>>,
+    Assert<Equal<NullableUpdateArgs['onlyNull'], null>>,
+    Assert<Equal<NullableUpdateArgs['onlyAbc'], 'abc'>>,
+    Assert<Equal<NonNullable<NullableUpdateArgs['impossible']>, never>>,
+    Assert<Equal<NullableUpdateArgs['strictEnum'], 'ab'>>,
+    Assert<Equal<NullableUpdateArgs['nullableEnum'], 'ab' | null>>,
+    Assert<Equal<NullableUpdateArgs['nested'], { readonly flag: boolean | null } | null>>,
+    Assert<Equal<NullableUpdateArgs['pair'], readonly [number, 'fixed'] | null>>,
+];
+void (null as unknown as NullableChecks);
+
+export function checkNullableRefs(ref: FrameRef): void {
+    const strNull = { type: ['string', 'null'] } as const;
+    const constNull = { type: ['string', 'null'], const: null } as const;
+    const constStr = { type: ['string', 'null'], const: 'abc' } as const;
+    const constImpossible = { type: ['string', 'null'], const: 3 } as const;
+    const enumNoNull = { type: ['string', 'null'], enum: ['ab'] } as const;
+    ref('s1', 'hello', { schema: strNull });
+    ref('s2', null, { schema: strNull });
+    ref('c1', null, { schema: constNull });
+    ref('c2', 'abc', { schema: constStr });
+    ref('e1', 'ab', { schema: enumNoNull });
+    // @ts-expect-error const: null rejects string
+    ref('bad_c1', 'abc', { schema: constNull });
+    // @ts-expect-error const: 'abc' rejects null
+    ref('bad_c2', null, { schema: constStr });
+    // @ts-expect-error const: 3 with ['string', 'null'] resolves to never
+    ref('bad_c3', 3, { schema: constImpossible });
+    // @ts-expect-error const: 3 with ['string', 'null'] rejects null too
+    ref('bad_c4', null, { schema: constImpossible });
+    // @ts-expect-error enum: ['ab'] excludes null even when type includes 'null'
+    ref('bad_e1', null, { schema: enumNoNull });
 }

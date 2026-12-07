@@ -33,6 +33,9 @@ export default createApp({
             tools: {
                 edit: {
                     description: 'Write exact text to the selected file.', inputSchema: textInput,
+                    // Projects whether edit is offered in this Frame's frozen Context.
+                    // A later publish making A.txt read-only does not retract calls already issued from
+                    // an earlier Turn to the same View opening; `write` still checks live `aWritable` and version.
                     enabled: ({ context }) => context.writable,
                     execute: ({ context, input }) => write(context, input.text),
                 },
@@ -100,6 +103,7 @@ export default createApp({
         function write({ name, version }: FileContext, text: string): ToolResult {
             const file = current.files.get(name);
             if (!file) return fileUnavailable;
+            // Re-check live permissions and version before writing; Core rejects calls only after this opening closes/reopens.
             if (name === 'A.txt' && !current.aWritable) return fileReadOnly;
             if (file.version !== version) return fileChanged;
             const written = io.write(name, version, text);

@@ -32,19 +32,54 @@ type SchemaObjectInput<Schema, Properties = {}> = Schema extends { readonly addi
 
 type TupleInput<Items extends readonly unknown[]> = { readonly [Index in keyof Items]: SchemaInput<Items[Index]> };
 
+type NonNullSchemaType = 'string' | 'number' | 'integer' | 'object' | 'array' | 'boolean';
+
+type SingleTypeInput<Schema, Type> =
+    Type extends 'object'
+        ? Schema extends { readonly properties: infer Properties }
+            ? SchemaObjectInput<Schema, Properties>
+            : SchemaObjectInput<Schema>
+    : Type extends 'array'
+        ? Schema extends { readonly prefixItems: infer Items extends readonly unknown[] }
+            ? TupleInput<Items>
+        : Schema extends { readonly items: false }
+            ? readonly []
+        : Schema extends { readonly items: infer Items }
+            ? ReadonlyArray<SchemaInput<Items>>
+        : ReadonlyArray<JsonValue>
+    : Type extends 'string' ? string
+    : Type extends 'number' | 'integer' ? number
+    : Type extends 'boolean' ? boolean
+    : Type extends 'null' ? null
+    : never;
+
+type NullableBinaryType<Type> =
+    Type extends readonly [infer First extends NonNullSchemaType, 'null'] ? First
+    : Type extends readonly ['null', infer Second extends NonNullSchemaType] ? Second
+    : never;
+
+type SchemaTypeInput<Schema, Fallback = JsonValue> =
+    Schema extends { readonly type: infer Type }
+        ? Type extends NonNullSchemaType | 'null'
+            ? SingleTypeInput<Schema, Type>
+        : [NullableBinaryType<Type>] extends [never]
+            ? Fallback
+            : SingleTypeInput<Schema, NullableBinaryType<Type>> | null
+        : Fallback;
+
+type HasValueConstraint<Schema> =
+    Schema extends { readonly const: unknown } ? true
+    : Schema extends { readonly enum: readonly unknown[] } ? true
+    : false;
+
+type ValueConstraint<Schema> =
+    (Schema extends { readonly const: infer Value } ? Value : unknown) &
+    (Schema extends { readonly enum: readonly (infer Value)[] } ? Value : unknown);
+
 type JsonInput<Schema, Fallback = JsonValue> =
-    Schema extends { readonly const: infer Value } ? Value :
-    Schema extends { readonly enum: readonly (infer Value)[] } ? Value :
-    Schema extends { readonly type: 'object'; readonly properties: infer Properties } ? SchemaObjectInput<Schema, Properties> :
-    Schema extends { readonly type: 'object' } ? SchemaObjectInput<Schema> :
-    Schema extends { readonly type: 'array'; readonly prefixItems: infer Items extends readonly unknown[] } ? TupleInput<Items> :
-    Schema extends { readonly type: 'array'; readonly items: false } ? readonly [] :
-    Schema extends { readonly type: 'array'; readonly items: infer Items } ? ReadonlyArray<SchemaInput<Items>> :
-    Schema extends { readonly type: 'array' } ? ReadonlyArray<JsonValue> :
-    Schema extends { readonly type: 'string' } ? string :
-    Schema extends { readonly type: 'number' | 'integer' } ? number :
-    Schema extends { readonly type: 'boolean' } ? boolean :
-    Schema extends { readonly type: 'null' } ? null : Fallback;
+    HasValueConstraint<Schema> extends true
+        ? SchemaTypeInput<Schema, unknown> & ValueConstraint<Schema>
+        : SchemaTypeInput<Schema, Fallback>;
 
 export type SchemaInput<Schema> =
     Schema extends StandardJSONSchemaV1<infer Input, unknown> ? unknown extends Input ? JsonValue : Input :
