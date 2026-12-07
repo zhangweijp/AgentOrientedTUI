@@ -55,7 +55,7 @@ agent-driver-adapter + runtime -> host
 | `sdk/` | Author API for TypeScript, including View types, Refs, and Tools. |
 | `host/` | Electron desktop shell, web UI, local services, App catalog, npm installs, and the `agentina` CLI. |
 | `demo-apps/` | Reference apps that run on the stack. The setup scripts auto-install `aotui-ide`, `planning-app`, and `terminal-app` by default. |
-| `tests/` | Cross-package adapter integration tests, stdio v7 checks, and controlled test fixtures. |
+| `tests/` | Cross-package adapter integration tests, `aotui-stdio` protocol checks, and controlled test fixtures. |
 | `scripts/` | Repo-level helper scripts for builds, verification, and local release. |
 
 Use `pnpm -C <folder> …` for individual sibling packages. The root provides `pnpm release:local` and `pnpm test:adapter-integration`.
