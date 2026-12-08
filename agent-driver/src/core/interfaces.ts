@@ -130,6 +130,15 @@ export interface ContextDrivenSource {
     onUpdate(callback: () => void): () => void;
 }
 
+export interface AdoptedModelRequest {
+    readonly messages: readonly ModelMessage[];
+    readonly toolNames: readonly string[];
+    readonly sources: ReadonlyArray<Readonly<{
+        name: string;
+        messages: readonly MessageWithTimestamp[];
+    }>>;
+}
+
 /**
  * AgentDriverConfig - 配置接口
  */
@@ -222,6 +231,12 @@ export interface AgentDriverConfig {
      * Return true when history was compacted and contexts should be re-captured.
      */
     onCompactHistory?: (reason: string) => boolean | Promise<boolean>;
+
+    /**
+     * Read-only observer invoked once after a request passes deduplication and all
+     * selected sources are adopted, immediately before sending to the Provider.
+     */
+    onModelRequest?: (request: AdoptedModelRequest) => void;
 }
 
 

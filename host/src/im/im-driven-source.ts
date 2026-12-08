@@ -672,10 +672,6 @@ export class IMDrivenSource implements ContextDrivenSource {
   }
 
   notifyUpdate(): void {
-    console.log('[IM][DrivenSource] notifyUpdate', {
-      sessionKey: this.sessionKey,
-      messageCount: this.messages.length,
-    })
     this.eventEmitter.emit('update')
   }
 

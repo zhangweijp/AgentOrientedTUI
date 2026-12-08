@@ -48,10 +48,8 @@ async function gracefulShutdownHost(): Promise<void> {
 
     try {
         if (hostCore) {
-            console.log('[Main] Shutting down host core...');
             await hostCore.imRuntimeBridge.stop();
             await hostCore.hostManager.dispose();
-            console.log('[Main] Host core shutdown complete');
         }
     } catch (error) {
         console.error('[Main] Failed to shutdown host core:', error);
@@ -60,15 +58,12 @@ async function gracefulShutdownHost(): Promise<void> {
 
 async function ensureModelRegistry(): Promise<ModelRegistry> {
     if (!modelRegistry) {
-        console.log('[Main] Initializing ModelRegistry...');
         modelRegistry = new ModelRegistry();
         
         // 异步预加载数据（不阻塞启动）
         modelRegistry.getProviders().catch(err => {
             console.error('[Main] Failed to preload model registry:', err);
         });
-        
-        console.log('[Main] ModelRegistry initialized');
     }
     return modelRegistry;
 }
@@ -137,7 +132,6 @@ function createWindow() {
 app.whenReady().then(async () => {
     const userDataPath = app.getPath('userData');
     process.env.DB_PATH = join(userDataPath, 'chat.db');
-    console.log('[Electron] DB Path:', process.env.DB_PATH);
 
     await ensureHostCore();
     createWindow();

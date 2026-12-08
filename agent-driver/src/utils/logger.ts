@@ -8,7 +8,9 @@ export class Logger {
     constructor(private prefix: string) { }
 
     info(message: string, ...args: unknown[]): void {
-        console.log(`[${this.prefix}] ${message}`, ...args);
+        if (Boolean(process.env.DEBUG)) {
+            console.log(`[${this.prefix}] ${message}`, ...args);
+        }
     }
 
     warn(message: string, ...args: unknown[]): void {
@@ -20,7 +22,7 @@ export class Logger {
     }
 
     debug(message: string, ...args: unknown[]): void {
-        if (process.env.DEBUG) {
+        if (Boolean(process.env.DEBUG)) {
             console.debug(`[${this.prefix}] ${message}`, ...args);
         }
     }

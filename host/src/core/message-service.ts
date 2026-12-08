@@ -320,18 +320,10 @@ export class MessageService {
                 timestamp: (message as any).timestamp || Date.now(),
             } as Message;
 
-            console.log(`[MessageService] addMessage to topic ${topicId}:`, {
-                id: messageWithMeta.id,
-                role: messageWithMeta.role,
-                contentLength: typeof message.content === 'string' ? message.content.length : 'non-string'
-            });
-
             messageDb.createMessage(db, topicId, messageWithMeta);
             
             // ✅ 持久化到磁盘
             persistDatabase();
-            
-            console.log(`[MessageService] Message saved and persisted to disk`);
 
             return messageWithMeta;
         } catch (error) {

@@ -26,6 +26,7 @@ export type {
     ToolOutcomeStatus,
     ToolConsoleScope,
     ToolSubcallFact,
+    AdoptedModelRequest,
     AgentDriverConfig,
     LLMConfig,
     ModelInputLimits,

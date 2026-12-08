@@ -729,6 +729,17 @@ export class AgentDriver {
                             if (!managementOnly) this.stableOrder = order;
                             this.lastInputSignature = signature;
                             this.lastRunFailed = false;
+                            if (this.config.onModelRequest) {
+                                try {
+                                    this.config.onModelRequest({
+                                        messages,
+                                        toolNames: offered ? [...offered] : Object.keys(tools),
+                                        sources: selected.map(({ source, context }) => ({ name: source.name, messages: context.messages })),
+                                    });
+                                } catch (error) {
+                                    this.logger.warn('Model request observer failed', { error });
+                                }
+                            }
                         },
                         onTextDelta: onTextDelta && (delta => { if (!signal.aborted) onTextDelta(delta); }),
                         onReasoningDelta: onReasoningDelta && (delta => { if (!signal.aborted) onReasoningDelta(delta); }),

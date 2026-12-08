@@ -1,6 +1,6 @@
 import { tool, dynamicTool, jsonSchema, type ModelMessage, type ToolSet, type InferToolInput, type InferToolOutput } from 'ai';
 import { z } from 'zod';
-import { AgentDriver, createLanguageModel, type Tool, type DrivenSourceContext, type ContextDrivenSource, type AgentDriverConfig } from '@aotui/agent-driver';
+import { AgentDriver, createLanguageModel, type Tool, type DrivenSourceContext, type ContextDrivenSource, type AdoptedModelRequest, type AgentDriverConfig } from '@aotui/agent-driver';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 
 type Expect<T extends true> = T;
@@ -46,6 +46,7 @@ export const context: DrivenSourceContext = {
 export const source: ContextDrivenSource = { name: 'public', getContext: async () => context, onUpdate: callback => { void callback; return () => {}; } };
 export const config: AgentDriverConfig = {
   sources: [source], llm: { provider: { id: 'openai' }, model: 'test', apiKey: 'LOCAL_TEST_ONLY' },
+  onModelRequest: (request: AdoptedModelRequest) => { void request; },
   onAssistantMessage: (message: ModelMessage) => { void message; },
   onToolResult: (message: ModelMessage) => { void message; },
 };

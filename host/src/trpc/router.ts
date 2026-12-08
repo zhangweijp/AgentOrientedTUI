@@ -66,10 +66,7 @@ const dbRouter = router({
         .input(z.object({ id: z.string() }))
         .query(async ({ input, ctx }) => {
             // ✅ 修复: 使用 MessageService 从 messages_v2 表读取
-            console.log('[TRPC] getMessages called for topic:', input.id);
-            const messages = ctx.messageService.getMessages(input.id);
-            console.log('[TRPC] getMessages returned:', messages.length, 'messages');
-            return messages;
+            return ctx.messageService.getMessages(input.id);
         }),
     createTopic: publicProcedure
         .input(z.object({
@@ -87,7 +84,6 @@ const dbRouter = router({
             sourceControls: sourceControlsSchema.optional(),
         }))
         .mutation(async ({ input }) => {
-            console.log('[TRPC] createTopic called:', input.title);
             const id = `topic_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
             const topic = {
                 id,
@@ -103,7 +99,6 @@ const dbRouter = router({
             };
             try {
                 db.createTopic(topic);
-                console.log('[TRPC] createTopic success:', id);
                 return topic;
             } catch (e) {
                 console.error('[TRPC] createTopic failed:', e);
@@ -165,11 +160,9 @@ const chatRouter = router({
             })).optional(),
         }))
         .mutation(async ({ input, ctx }) => {
-            console.log('[TRPC] chat.send called:', input.id, input.content.slice(0, 20));
             try {
                 // ✅ V2: 直接使用 HostManagerV2（传递 topicId）
                 await ctx.hostManager.sendUserMessage(input.content, input.id, input.messageId, input.attachments);
-                console.log('[TRPC] chat.send success');
                 return;
             } catch (e) {
                 console.error('[TRPC] chat.send failed:', e);
@@ -179,13 +172,11 @@ const chatRouter = router({
     pause: publicProcedure
         .input(z.object({ id: z.string() }))
         .mutation(async ({ input, ctx }) => {
-            console.log('[TRPC] chat.pause called:', input.id);
             ctx.hostManager.pauseAgent(input.id);
         }),
     resume: publicProcedure
         .input(z.object({ id: z.string() }))
         .mutation(async ({ input, ctx }) => {
-            console.log('[TRPC] chat.resume called:', input.id);
             ctx.hostManager.resumeAgent(input.id);
         }),
 });

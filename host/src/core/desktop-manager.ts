@@ -37,7 +37,6 @@ export class DesktopManager {
         this.appEntries = options?.appEntries;
         const discovery = await this.appCatalog.discover(this.appEntries);
         for (const result of discovery) if (result.status === 'failed') this.reportAppFailure(result);
-        console.log(`[DesktopManager] Discovered ${discovery.filter(result => result.status === 'loaded').length} enabled apps`);
     }
 
     /**
@@ -71,7 +70,6 @@ export class DesktopManager {
                 throw new AOTUIError('DESKTOP_DISPOSED', { desktopId: desktop.id });
             }
             this.launchConfig.set(desktop, dynamicConfig);
-            console.log(`[DesktopManager] Created Desktop ${desktop.id} with ${desktop.listApps().length} apps`);
             return desktop;
         } catch (error) {
             console.error('[DesktopManager] Failed to install apps:', error);

@@ -28,8 +28,16 @@ export namespace Filesystem {
 export namespace Log {
     export function create({ service }: { service: string }) {
         return {
-            debug: (...args: any[]) => console.debug(`[${service}]`, ...args),
-            info: (...args: any[]) => console.info(`[${service}]`, ...args),
+            debug: (...args: any[]) => {
+                if (Boolean(process.env.DEBUG)) {
+                    console.debug(`[${service}]`, ...args);
+                }
+            },
+            info: (...args: any[]) => {
+                if (Boolean(process.env.DEBUG)) {
+                    console.info(`[${service}]`, ...args);
+                }
+            },
             warn: (...args: any[]) => console.warn(`[${service}]`, ...args),
             error: (...args: any[]) => console.error(`[${service}]`, ...args),
         };

@@ -292,7 +292,8 @@ export class LLMClient {
                     return doStream();
                 },
             } });
-            const trial = streamText({ model, messages: input.messages, tools: input.tools, providerOptions: input.providerOptions,
+            const trial = streamText({ model, messages: input.messages, allowSystemInMessages: true,
+                tools: input.tools, providerOptions: input.providerOptions,
                 maxOutputTokens: budget.maxOutputTokens,
                 temperature: this.config.temperature ?? 0.7, maxRetries: 0, onError: () => {} });
             try {
@@ -431,6 +432,7 @@ export class LLMClient {
             const result = streamText({
                 model,
                 messages,
+                allowSystemInMessages: true,
                 tools: effectiveTools,
                 abortSignal: signal,
                 providerOptions: input.providerOptions,
