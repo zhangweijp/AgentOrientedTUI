@@ -1490,6 +1490,56 @@ it('measures multiple layouts and adopts the selected Tools from a single origin
     } finally { await h.source.dispose(); }
 });
 
+it.each(['native', 'ptc'] as const)('explicit %s entrance preserves the original page grant and withholds the other route', async entrance => {
+    const requested: ('native' | 'ptc')[] = [entrance];
+    const h = harness([app('one')], { includeInstruction: false, toolEntrances: requested });
+    // Host policy is copied once. Later mutation of the input array cannot widen it.
+    requested.push(entrance === 'native' ? 'ptc' : 'native');
+    try {
+        const context = await consume(h.source);
+        const name = 'one-AnyView-multi_open_file';
+        expect(Object.hasOwn(context.tools, name)).toBe(entrance === 'native');
+        expect(Object.hasOwn(context.tools, 'run_code')).toBe(entrance === 'ptc');
+        expect(Boolean(consoleBindingsBlock(context))).toBe(entrance === 'ptc');
+        expect(projectionViews(context)[0]).toContain('tools="multi_open_file"');
+        expect(h.adopt.mock.calls.at(-1)?.[0].apps[0]?.views).toEqual([{ viewId: 'workspace', toolIds: ['tool'] }]);
+        expect(context.tools[openApp]).toBeDefined();
+        expect(context.tools[closeApp]).toBeDefined();
+        // An unoffered route cannot dispatch even with a syntactically valid call.
+        const withheld = entrance === 'native' ? 'run_code' : name;
+        expect(await context.executeTool!(withheld, entrance === 'native' ? { code: '1' } : { args: {}, refSlots: [] }, 'withheld')).toBeUndefined();
+        expect(h.clients[0]?.client.invoke).not.toHaveBeenCalled();
+        if (entrance === 'native') {
+            expect(await context.executeTool!(name, { args: {}, refSlots: [] }, 'native')).toMatchObject({ outcomeStatus: 'succeeded' });
+            expect(h.clients[0]?.client.invoke).toHaveBeenCalledTimes(1);
+        }
+        await context.release!();
+    } finally { await h.source.dispose(); }
+});
+
+it('rejects invalid explicit entrance policies and does not silently fall back from PTC-only', async () => {
+    expect(() => harness([], { toolEntrances: [] })).toThrow(/Choose native, ptc, or both/);
+    expect(() => harness([], { toolEntrances: ['native', 'native'] })).toThrow(/Choose native, ptc, or both/);
+    expect(() => harness([], { toolEntrances: ['unexpected'] as never })).toThrow(/Choose native, ptc, or both/);
+    const h = harness([app('one')], { includeInstruction: false, toolEntrances: ['ptc'] });
+    const rejectConsole = {
+        label: 'no-console-provider',
+        check(schema: Record<string, unknown>) {
+            const properties = schema.properties as Record<string, unknown> | undefined;
+            return properties && 'code' in properties && 'imports' in properties
+                ? { path: '$.properties.imports', reason: 'Console rejected by provider' } : undefined;
+        },
+    };
+    try {
+        await expect(h.source.getContext(rejectConsole)).rejects.toMatchObject({ code: 'MODEL_TOOL_SCHEMA_UNSUPPORTED' });
+        expect(h.adopt).not.toHaveBeenCalled();
+        const next = await consume(h.source);
+        expect(next.tools.run_code).toBeDefined();
+        expect(next.tools['one-AnyView-multi_open_file']).toBeUndefined();
+        await next.release!();
+    } finally { await h.source.dispose(); }
+});
+
 it('synchronizes dual-entrance business tool withdrawal for Native exclusions and Console 2nd-pass omissions while keeping Native when run_code is rejected', async () => {
     const h = harness([app('one')], { includeInstruction: false });
     const base = h.snapshots.get('one')!;
