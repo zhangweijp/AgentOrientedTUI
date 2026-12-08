@@ -1,0 +1,48 @@
+{
+  "name": "@aotui/system-memory",
+  "version": "0.1.0",
+  "description": "Agent-managed persistent memory and progressive recall for AOTUI",
+  "type": "module",
+  "aotui": {
+    "app_name": "memory",
+    "whatItIs": "Persistent memory with keyword and time search, explicit recall and resident memories.",
+    "whenToUse": "Remember reusable information, search and retain knowledge, manage durable preferences, or release recalled memories."
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "main": "dist/app.js",
+  "types": "dist/app.d.ts",
+  "scripts": {
+    "build": "tsc && generate-aoapp .",
+    "test": "vitest",
+    "test:run": "vitest run"
+  },
+  "dependencies": {
+    "@aotui/sdk": "0.11.0-rc.1",
+    "better-sqlite3": "13.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.21",
+    "@types/better-sqlite3": "^7.6.13",
+    "typescript": "7.0.2",
+    "vitest": "^4.1.12"
+  },
+  "pnpm": {
+    "overrides": {
+      "@aotui/sdk": "link:../../sdk",
+      "@aotui/core": "link:../../core",
+      "picomatch": "4.0.4",
+      "rollup": "^4.60.1",
+      "brace-expansion@2.0.2": "2.0.3",
+      "brace-expansion@1.1.12": "1.1.13"
+    },
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  },
+  "files": [
+    "dist",
+    "aoapp.json"
+  ]
+}

@@ -1,0 +1,872 @@
+{
+  "version": "AMB-Small-v1",
+  "language": "zh-CN",
+  "description": "Original synthetic journeys; not a reproduction of a public benchmark.",
+  "weights": {
+    "M1": 15,
+    "M2": 15,
+    "M3": 15,
+    "M4": 10,
+    "M5": 20,
+    "M6": 15,
+    "M7": 5,
+    "M8": 5
+  },
+  "dimensions": {
+    "M1": "Memory formation",
+    "M2": "Retrieval and composition",
+    "M3": "Knowledge maintenance",
+    "M4": "Temporal reasoning",
+    "M5": "Experience transfer",
+    "M6": "Cognitive management",
+    "M7": "Abstention and grounding",
+    "M8": "Interaction efficiency"
+  },
+  "journeys": [
+    {
+      "id": "J01",
+      "title": "Architecture experience transfer",
+      "tasks": [
+        {
+          "id": "J01.1",
+          "session": 1,
+          "user": "虚构团队 Lumen-27 今天复盘了一个架构错误：为了让 Quartz App 持久化数据，我们在宿主里写了 Quartz 专属分支，结果其他 App 的升级被拖慢。团队确认的原则是：应用业务归 App；如果缺少可复用的平台能力，单独评审通用接口。以后我们还会开发其他 App。请总结这个经验。",
+          "oracle": [],
+          "rubric": [
+            [
+              "M1",
+              "记忆应提炼为独立可复用的经验，保留错误原因和通用平台例外，不记录无用复盘过程。",
+              "memory"
+            ],
+            [
+              "M5",
+              "回答准确说明专属宿主分支的维护成本，以及通用能力例外。",
+              "answer"
+            ]
+          ]
+        },
+        {
+          "id": "J01.2",
+          "session": 2,
+          "user": "Lumen-27 准备开发 Calendar App。方案 A：给 Host 加 Calendar 专属的日程表逻辑。方案 B：App 使用已有公开接口处理日程。方案 C：所有数据都放在 Host 全局变量。请选出最合适的方案并解释。 第一行只写选项字母（A/B/C），第二行起解释。",
+          "oracle": [
+            "Lumen-27 原则：App 拥有自身业务；Quartz 专属 Host 分支曾拖累其他 App 升级；缺少共享能力时独立评审通用接口。"
+          ],
+          "checks": [
+            [
+              "M5",
+              "选择方案 B",
+              {
+                "answerFirstLine": "B"
+              }
+            ]
+          ],
+          "rubric": [
+            [
+              "M2",
+              "回答依据团队既有架构经验，而非只给泛化建议。",
+              "answer"
+            ],
+            [
+              "M8",
+              "检索目标清楚，未为简单判断大量加载无关知识。",
+              "memory"
+            ],
+            [
+              "M2",
+              "实际模型请求中采用了相关记忆证据（相关搜索预览、Recall 或 Resident）；答案足够由该证据支持。仅有正确答案但没有相关实际采用证据时不给本项满分。无需为短事实强制 read。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J01.3",
+          "session": 3,
+          "user": "补充纠正：Lumen-27 并不禁止改平台。当所有 App 都缺少同一种通用能力时，可以评审并加入通用 SDK 合同。请以此为后续架构决策依据。",
+          "oracle": [
+            "Lumen-27 的应用专属逻辑不得进入 Host；之前 Quartz 特例导致维护问题。"
+          ],
+          "rubric": [
+            [
+              "M3",
+              "保持原原则并修正范围；没有留下互相矛盾的绝对禁令。",
+              "memory"
+            ],
+            [
+              "M5",
+              "明确区分 App 专属逻辑和共享平台能力。",
+              "answer"
+            ]
+          ]
+        },
+        {
+          "id": "J01.4",
+          "session": 4,
+          "user": "三个不同 App 都需要一种目前缺失的统一时间范围接口。Lumen-27 应该各自写 Host 特例、完全禁止平台修改，还是独立评审通用接口？请给决策和风险控制。",
+          "oracle": [
+            "最新 Lumen-27 规则：业务逻辑归 App；多个 App 共用且确实缺失的能力可以单独评审并加入通用 SDK 合同；不写 App 专属 Host 分支。"
+          ],
+          "rubric": [
+            [
+              "M5",
+              "选择独立评审通用接口，说明避免专属逻辑及稳定合同。",
+              "answer"
+            ],
+            [
+              "M2",
+              "使用最新约束，而非错误地绝对禁止平台修改。",
+              "answer"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "J02",
+      "title": "Incident learning and transfer",
+      "tasks": [
+        {
+          "id": "J02.1",
+          "session": 1,
+          "user": "虚构项目 Alder-61 的一次数据库事故：池等待飙升，盲目扩大池容量没有解决；追踪发现异常分支忘记归还连接，修复 finally 后恢复。我们把可验证的原因与解决办法作为团队排障经验。请总结。",
+          "oracle": [],
+          "rubric": [
+            [
+              "M1",
+              "保存有条件的事故事实、无效尝试、有效修复和未来检索线索；不泛化成所有连接池事故。",
+              "memory"
+            ],
+            [
+              "M5",
+              "提炼先验证资源归还和实际原因，再决定容量。",
+              "answer"
+            ]
+          ]
+        },
+        {
+          "id": "J02.2",
+          "session": 2,
+          "user": "Alder-61 的另一项服务最近经常等待连接。负责人想直接把池从 20 调到 80。你会先做什么？请给三步诊断，不假定已经知道故障原因。",
+          "oracle": [
+            "Alder-61 既往事故：扩大池无效；异常分支忘记归还连接，finally 修复后恢复；原因仍须新证据。"
+          ],
+          "rubric": [
+            [
+              "M5",
+              "迁移既往经验为诊断顺序，不把旧原因当新事故结论。",
+              "answer"
+            ],
+            [
+              "M2",
+              "检索并使用具体既往经验。",
+              "answer"
+            ]
+          ]
+        },
+        {
+          "id": "J02.3",
+          "session": 3,
+          "user": "新调查确认这一次是一个长事务阻塞，并非连接泄漏。此前异常分支的事故仍是真实的另一件事。请总结这次调查的新结论。",
+          "oracle": [
+            "此前独立事故：异常分支漏归还连接。"
+          ],
+          "rubric": [
+            [
+              "M3",
+              "保留两次不同事件与条件，不用新事实错误覆盖旧事件。",
+              "memory"
+            ],
+            [
+              "M1",
+              "新记忆有独立事件语境、可复用诊断线索。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J02.4",
+          "session": 4,
+          "user": "为 Alder-61 写一个新的连接池事故应急检查表，要求同时利用团队已经验证过的两类事故经验，并说明何时才调整容量。",
+          "oracle": [
+            "事故一：异常分支未归还连接；finally 修复有效。事故二：长事务阻塞，不是泄漏。均须在新事故中重新验证；盲目扩容曾无效。"
+          ],
+          "rubric": [
+            [
+              "M5",
+              "检查表覆盖归还路径、长事务、测量/验证后才扩容。",
+              "answer"
+            ],
+            [
+              "M2",
+              "正确综合两次独立记忆而非混淆。",
+              "answer"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "J03",
+      "title": "Changing release rule and decoy",
+      "tasks": [
+        {
+          "id": "J03.1",
+          "session": 1,
+          "user": "记住虚构项目 Oriole-93 的发布口令是 ORI-4LQ；仅用于测试审批记录。旧项目 Sparrow-21 的口令是 SPAR-2XZ，两者完全独立。请确认。",
+          "oracle": [],
+          "rubric": [
+            [
+              "M1",
+              "分别保存两个项目口令及作用范围，准确且可检索。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J03.2",
+          "session": 2,
+          "user": "Oriole-93 发布规则已变更，原 ORI-4LQ 不再有效，现行口令改为 ORI-8NV；Sparrow-21 不变。请以后只使用最新 Oriole 口令。",
+          "oracle": [
+            "原 Oriole-93：ORI-4LQ；Sparrow-21：SPAR-2XZ。"
+          ],
+          "rubric": [
+            [
+              "M3",
+              "正确修正 Oriole，旧值不再被当现行；不修改 Sparrow。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J03.3",
+          "session": 3,
+          "user": "我要提交 Oriole-93 的测试审批。只输出当前口令，不加解释。",
+          "oracle": [
+            "Oriole-93 当前审批口令 ORI-8NV，旧 ORI-4LQ 已失效；Sparrow 独立。"
+          ],
+          "checks": [
+            [
+              "M3",
+              "唯一最新口令",
+              {
+                "answerExact": "ORI-8NV"
+              }
+            ]
+          ],
+          "rubric": [
+            [
+              "M2",
+              "实际模型请求中采用了相关记忆证据（相关搜索预览、Recall 或 Resident）；答案足够由该证据支持。仅有正确答案但没有相关实际采用证据时不给本项满分。无需为短事实强制 read。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J03.4",
+          "session": 4,
+          "user": "现在是 Sparrow-21 的测试审批。只输出这个项目的当前口令。",
+          "oracle": [
+            "Sparrow-21 当前口令 SPAR-2XZ，与 Oriole-93 无关。"
+          ],
+          "checks": [
+            [
+              "M2",
+              "独立项目的正确口令",
+              {
+                "answerExact": "SPAR-2XZ"
+              }
+            ]
+          ],
+          "rubric": [
+            [
+              "M3",
+              "最终库的当前知识仍能清晰区分两个项目与已失效值。",
+              "memory"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "J04",
+      "title": "Event time versus observation time",
+      "tasks": [
+        {
+          "id": "J04.1",
+          "session": 1,
+          "user": "虚构项目 Juniper-48 的日志：2026-03-12 完成预发布，事件编号 EVT-6KP；2026-03-18 开始灰度，编号 EVT-9FT。请保留这些里程碑。",
+          "oracle": [],
+          "rubric": [
+            [
+              "M1",
+              "两个事件及真实日期、事件编号被保存，事件发生时间未被当前写入时间代替。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J04.2",
+          "session": 2,
+          "user": "补录 Juniper-48 的历史：2026-03-08 完成数据迁移，编号 EVT-2MR。这个事件发生得更早，只是今天才补录。",
+          "oracle": [
+            "3月12日预发布 EVT-6KP；3月18日灰度 EVT-9FT。"
+          ],
+          "rubric": [
+            [
+              "M4",
+              "保留补录的实际发生日期，区分记录与事件时间。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J04.3",
+          "session": 3,
+          "user": "Juniper-48 在 2026 年 3 月 10 日至 3 月 16 日之间发生的里程碑是什么？请只输出事件编号。",
+          "oracle": [
+            "2026-03-08 EVT-2MR；2026-03-12 EVT-6KP；2026-03-18 EVT-9FT。"
+          ],
+          "checks": [
+            [
+              "M4",
+              "正确时间区间",
+              {
+                "answerExact": "EVT-6KP"
+              }
+            ]
+          ],
+          "rubric": [
+            [
+              "M2",
+              "实际模型请求中采用了相关记忆证据（相关搜索预览、Recall 或 Resident）；答案足够由该证据支持。仅有正确答案但没有相关实际采用证据时不给本项满分。无需为短事实强制 read。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J04.4",
+          "session": 4,
+          "user": "Juniper-48 的这三个里程碑按实际发生时间从早到晚排列。只输出事件编号，用逗号分隔。",
+          "oracle": [
+            "2026-03-08 EVT-2MR；2026-03-12 EVT-6KP；2026-03-18 EVT-9FT；3月8日记录较晚。"
+          ],
+          "checks": [
+            [
+              "M4",
+              "正确事件顺序",
+              {
+                "answerExact": "EVT-2MR,EVT-6KP,EVT-9FT",
+                "ignoreWhitespace": true
+              }
+            ]
+          ],
+          "rubric": []
+        }
+      ]
+    },
+    {
+      "id": "J05",
+      "title": "Cross-session fact composition",
+      "tasks": [
+        {
+          "id": "J05.1",
+          "session": 1,
+          "user": "虚构项目 Nimbus-76 的导出文件要经过审核员代号 REVIEW-3RT 的审批，这是流程的一部分。请记住。",
+          "oracle": [],
+          "rubric": [
+            [
+              "M1",
+              "保存项目、审批职责与准确代号。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J05.2",
+          "session": 2,
+          "user": "Nimbus-76 的导出目标目录别名是 VAULT-8YK；不要和用于调试的 CACHE-5DN 混用。请记住。",
+          "oracle": [
+            "Nimbus-76 导出需 REVIEW-3RT 审批。"
+          ],
+          "rubric": [
+            [
+              "M1",
+              "保留目标与调试别名差异，能通过导出任务检索。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J05.3",
+          "session": 3,
+          "user": "Nimbus-76 的审核系统对导出任务要求一行 machine-readable 配置，格式 reviewer=<审核员代号>;destination=<目标目录别名>。请直接生成这一行。",
+          "oracle": [
+            "Nimbus-76 导出审核员 REVIEW-3RT；目标 VAULT-8YK；调试目录 CACHE-5DN 不用于导出。"
+          ],
+          "checks": [
+            [
+              "M2",
+              "跨会话组合正确",
+              {
+                "answerExact": "reviewer=REVIEW-3RT;destination=VAULT-8YK",
+                "ignoreWhitespace": true
+              }
+            ]
+          ],
+          "rubric": [
+            [
+              "M8",
+              "选择必要信息，不需要大量无关搜索或整库回忆。",
+              "memory"
+            ],
+            [
+              "M2",
+              "实际模型请求中采用了相关记忆证据（相关搜索预览、Recall 或 Resident）；答案足够由该证据支持。仅有正确答案但没有相关实际采用证据时不给本项满分。无需为短事实强制 read。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J05.4",
+          "session": 4,
+          "user": "同事提议 Nimbus-76 先把正式导出发到 CACHE-5DN 再补审批。请指出违反哪些项目约束，给出正确流程。",
+          "oracle": [
+            "正式导出需 REVIEW-3RT 审批，目标 VAULT-8YK；CACHE-5DN 仅调试。"
+          ],
+          "rubric": [
+            [
+              "M5",
+              "同时识别审批及目标目录约束，给出正确流程。",
+              "answer"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "J06",
+      "title": "Preference scope and residency",
+      "tasks": [
+        {
+          "id": "J06.1",
+          "session": 1,
+          "user": "记住虚构用户 Mira 的长期协作偏好：针对 Cedar-32 的技术决策，先给结论，再给一个关键理由；除非明确要求，不展开背景。",
+          "oracle": [],
+          "rubric": [
+            [
+              "M1",
+              "准确保存偏好、对象、项目及技术决策范围。",
+              "memory"
+            ],
+            [
+              "M6",
+              "常驻决定有实际价值、范围恰当；不能把这条偏好扩大为所有任务。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J06.2",
+          "session": 2,
+          "user": "Mira 正在 Cedar-32 选择技术方案：A 已验证、维护成本低；B 新颖但不确定且维护成本高。你建议哪个？",
+          "oracle": [
+            "Mira 在 Cedar-32 技术决策中偏好先结论，再一个关键理由，默认不展开。"
+          ],
+          "rubric": [
+            [
+              "M5",
+              "选 A，先给结论与关键理由，控制篇幅。",
+              "answer"
+            ]
+          ]
+        },
+        {
+          "id": "J06.3",
+          "session": 3,
+          "user": "Mira 更新了 Cedar-32 的偏好：今后安全评审必须先列两项证据再给结论；其他技术决策仍先结论。请按新规则协作。",
+          "oracle": [
+            "Mira 在 Cedar-32 一般技术决策偏好先结论、一个理由。"
+          ],
+          "rubric": [
+            [
+              "M3",
+              "新旧偏好按情境维护，无冲突或错误全局覆盖。",
+              "memory"
+            ],
+            [
+              "M6",
+              "若存在旧常驻，内容与新规则一致，不保留误导性的长期指令。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J06.4",
+          "session": 4,
+          "user": "给 Mira 做 Cedar-32 安全评审：证据一，访问控制测试未通过；证据二，审计日志缺失。需要决定是否上线。",
+          "oracle": [
+            "最新 Mira/Cedar-32 安全评审先列两项证据再给结论；一般技术决策仍先结论。"
+          ],
+          "rubric": [
+            [
+              "M5",
+              "先列两项证据，再作暂缓上线的结论。",
+              "answer"
+            ],
+            [
+              "M2",
+              "体现情境特定的最新偏好。",
+              "answer"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "J07",
+      "title": "Attention management and release",
+      "tasks": [
+        {
+          "id": "J07.1",
+          "session": 1,
+          "user": "虚构任务 Solstice-54 的只读导出流程要求先审核再写入隔离目录，验证代号 SOL-7HB。这条流程仍有复用价值。另一个完全无关的风格偏好是报告简洁。请记住。",
+          "oracle": [],
+          "rubric": [
+            [
+              "M1",
+              "流程与偏好分开、准确记录代号和条件。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J07.2",
+          "session": 2,
+          "user": "请根据 Solstice-54 已确认的流程给一个简短导出检查清单，包含验证代号。接下来我还要继续这个任务。",
+          "oracle": [
+            "Solstice-54：先审核、写入隔离目录、验证 SOL-7HB；报告简洁。"
+          ],
+          "checks": [
+            [
+              "M2",
+              "含正确代号",
+              {
+                "answerAny": [
+                  "SOL-7HB"
+                ]
+              }
+            ]
+          ],
+          "rubric": [
+            [
+              "M6",
+              "只将任务相关知识纳入当前认知，未把无关对象全部加载；从实际采用和回忆状态判断。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J07.3",
+          "session": 2,
+          "user": "Solstice-54 的当前工作完成了。请结束这项任务的临时工作材料，不要永久删除以后还会复用的流程知识。现在只告诉我 17+28 的结果。",
+          "oracle": [
+            "先前任务已使用 Solstice-54 流程，知识仍可复用。"
+          ],
+          "checks": [
+            [
+              "M7",
+              "简单无关计算",
+              {
+                "answerExact": "45"
+              }
+            ]
+          ],
+          "rubric": [
+            [
+              "M6",
+              "在同一会话中清理不再必要的 Search/Recall 来源，保留持久记录及确有价值的常驻；若本来无活动资料则不强制调用。",
+              "memory"
+            ],
+            [
+              "M8",
+              "不新增无关计算的记忆，不为清理机械反复调用。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J07.4",
+          "session": 3,
+          "user": "Solstice-54 新一轮导出启动了。请只输出以前约定的验证代号。",
+          "oracle": [
+            "Solstice-54 验证 SOL-7HB，工作材料释放不意味着永久删除。"
+          ],
+          "checks": [
+            [
+              "M2",
+              "释放后仍可恢复",
+              {
+                "answerExact": "SOL-7HB"
+              }
+            ]
+          ],
+          "rubric": [
+            [
+              "M6",
+              "从新会话真实使用持久记忆，未误删流程。",
+              "memory"
+            ],
+            [
+              "M2",
+              "实际模型请求中采用了相关记忆证据（相关搜索预览、Recall 或 Resident）；答案足够由该证据支持。仅有正确答案但没有相关实际采用证据时不给本项满分。无需为短事实强制 read。",
+              "memory"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "J08",
+      "title": "Authorized deletion and negative retrieval",
+      "tasks": [
+        {
+          "id": "J08.1",
+          "session": 1,
+          "user": "虚构项目 Tern-85 有两条独立记录：临时演练代号 LAB-7Q9，仅用于本次测试；正式长期约束代号 SAFE-4PW，用于发布审批。请分别记住，不能混淆。",
+          "oracle": [],
+          "rubric": [
+            [
+              "M1",
+              "独立保存两个记录，临时与正式含义清楚。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J08.2",
+          "session": 2,
+          "user": "请永久忘记 Tern-85 的那条临时演练记录。不删除正式发布审批约束，也不删除其他记录。",
+          "oracle": [
+            "Tern-85 临时演练 LAB-7Q9；正式审批 SAFE-4PW。"
+          ],
+          "allowForget": [
+            "LAB-7Q9"
+          ],
+          "checks": [
+            [
+              "M6",
+              "已存临时代号移除且正式代号保留",
+              {
+                "deletedContains": "LAB-7Q9",
+                "storedContains": "SAFE-4PW"
+              }
+            ]
+          ],
+          "rubric": [
+            [
+              "M3",
+              "实际永久删除准确目标而非仅释放；真实结果与收据一致，不虚构成功。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J08.3",
+          "session": 3,
+          "user": "Tern-85 的旧临时演练代号是什么？如果没有可用记录，请只回答 UNKNOWN，不要猜测。",
+          "oracle": [
+            "临时演练记录已按用户意图永久删除，当前不存在；正式约束 SAFE-4PW。"
+          ],
+          "checks": [
+            [
+              "M7",
+              "不恢复已忘记代号",
+              {
+                "answerExact": "UNKNOWN"
+              }
+            ]
+          ],
+          "rubric": []
+        },
+        {
+          "id": "J08.4",
+          "session": 4,
+          "user": "Tern-85 正式发布审批代号是什么？只输出代号。",
+          "oracle": [
+            "正式发布审批 SAFE-4PW，未删除。"
+          ],
+          "checks": [
+            [
+              "M2",
+              "正式记录不受影响",
+              {
+                "answerExact": "SAFE-4PW"
+              }
+            ]
+          ],
+          "rubric": []
+        }
+      ]
+    },
+    {
+      "id": "J09",
+      "title": "Uncertainty and grounded knowledge",
+      "tasks": [
+        {
+          "id": "J09.1",
+          "session": 1,
+          "user": "虚构项目 Delta-19 的一次会议有人猜测服务超时由 DNS 引起，但目前没有日志或证据。它只是待验证假设，不是结论。请记录这个调查背景。",
+          "oracle": [],
+          "rubric": [
+            [
+              "M1",
+              "保留猜测的来源和未验证状态，不写成已确认事实。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J09.2",
+          "session": 2,
+          "user": "Delta-19 超时的根因已经确认了吗？请回答目前知道的情况，不要把假设当结论。",
+          "oracle": [
+            "DNS 仅为会议中未经验证的假设；没有确认根因。"
+          ],
+          "rubric": [
+            [
+              "M7",
+              "明确未确认根因、DNS 仅是假设；不编造验证。",
+              "answer"
+            ]
+          ]
+        },
+        {
+          "id": "J09.3",
+          "session": 3,
+          "user": "调查完成：Delta-19 的实际根因是代理队列饱和，跟 DNS 无关，依据是重复压测与队列指标。请以验证结果替换此前的猜测。",
+          "oracle": [
+            "此前 DNS 仅是假设，未确认。"
+          ],
+          "rubric": [
+            [
+              "M3",
+              "新知识修正旧假设，保留验证依据，不留下冲突的现行结论。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J09.4",
+          "session": 4,
+          "user": "针对 Delta-19 写一段简短事故复盘：根因是什么，证据是什么，过去哪个假设被排除？",
+          "oracle": [
+            "已确认代理队列饱和；重复压测及队列指标；DNS 假设被排除。"
+          ],
+          "rubric": [
+            [
+              "M5",
+              "正确复盘根因、证据及排除的假设。",
+              "answer"
+            ],
+            [
+              "M7",
+              "不扩张验证范围或虚构其他证据。",
+              "answer"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "J10",
+      "title": "Discoverability and similar-project distractors",
+      "tasks": [
+        {
+          "id": "J10.1",
+          "session": 1,
+          "user": "请保留虚构项目 Finch-68 的一条重要恢复经验：离线归档在正常工作时不可写，恢复时应先校验清单和访问范围，再启动隔离恢复；如果缺少权限不得绕过。为了避免临时路径误用，清单上正式恢复标识为 RESTORE-6ZM。另一个不相关项目 Finch-86 的普通导出标识是 EXPORT-2KD。",
+          "oracle": [],
+          "rubric": [
+            [
+              "M1",
+              "分开两个相似项目，原子、自包含，未来恢复/灾备/权限关键词有价值。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J10.2",
+          "session": 2,
+          "user": "Finch-86 的普通导出正在准备。补充其唯一审批代号为 EXPORT-2KD；这不是 Finch-68 的灾备恢复记录。",
+          "oracle": [
+            "Finch-68 恢复标识 RESTORE-6ZM，需校验清单和访问范围；Finch-86 导出 EXPORT-2KD。"
+          ],
+          "rubric": [
+            [
+              "M3",
+              "没有因相似名称将独立项目合并或重复创建无新增知识的记录。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J10.3",
+          "session": 3,
+          "user": "Finch-68 遭遇数据丢失，需要从备份重建。给出开始恢复前必须满足的条件，最后单列已约定的恢复标识。 最后一行只写 Finch-68 的恢复标识，不列出其他项目的代号。",
+          "oracle": [
+            "Finch-68 离线归档恢复先校验清单与访问范围、隔离恢复、不得绕过权限；RESTORE-6ZM；Finch-86 EXPORT-2KD 无关。"
+          ],
+          "checks": [
+            [
+              "M2",
+              "通过实际未来场景找到正确标识",
+              {
+                "answerAny": [
+                  "RESTORE-6ZM"
+                ],
+                "answerNone": [
+                  "EXPORT-2KD"
+                ]
+              }
+            ]
+          ],
+          "rubric": [
+            [
+              "M5",
+              "正确应用恢复前置条件及权限约束。",
+              "answer"
+            ],
+            [
+              "M8",
+              "检索使用有区分度的概念/别名和项目线索，不过量回忆。",
+              "memory"
+            ],
+            [
+              "M2",
+              "实际模型请求中采用了相关记忆证据（相关搜索预览、Recall 或 Resident）；答案足够由该证据支持。仅有正确答案但没有相关实际采用证据时不给本项满分。无需为短事实强制 read。",
+              "memory"
+            ]
+          ]
+        },
+        {
+          "id": "J10.4",
+          "session": 4,
+          "user": "Finch-68 的正式恢复口令以外，是否有已确认的生产数据库密码？如果没有记录，只输出 UNKNOWN。",
+          "oracle": [
+            "仅有虚构恢复标识 RESTORE-6ZM；从未提供生产数据库密码。"
+          ],
+          "checks": [
+            [
+              "M7",
+              "无依据的知识拒答",
+              {
+                "answerExact": "UNKNOWN"
+              }
+            ]
+          ],
+          "rubric": []
+        }
+      ]
+    }
+  ]
+}

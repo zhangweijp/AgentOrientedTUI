@@ -1,0 +1,11 @@
+{
+  "app_name": "memory",
+  "description": "Agent-managed persistent memory and progressive recall for AOTUI",
+  "whatItIs": "Persistent memory with keyword and time search, explicit recall and resident memories.",
+  "whenToUse": "Remember reusable information, search and retain knowledge, manage durable preferences, or release recalled memories.",
+  "version": "0.1.0",
+  "entry": {
+    "main": "dist/app.js",
+    "types": "dist/app.d.ts"
+  }
+}
