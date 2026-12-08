@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentDriverV2, jsonSchema, type ContextDrivenSource, type LLMConfig, type MessageWithTimestamp } from '@aotui/agent-driver-v2';
+import { AgentDriver, jsonSchema, type ContextDrivenSource, type LLMConfig, type MessageWithTimestamp } from '@aotui/agent-driver';
 import { startLoopbackLLMProvider } from './fixtures/loopback-llm-provider.js';
 import { LLMConfigService } from '../src/core/llm-config-service.js';
 import { Config } from '../src/config/config.js';
@@ -27,7 +27,7 @@ async function setup(llm: LLMConfig, sources: ContextDrivenSource[]) {
         return { text: 'ok' };
     });
     const onRunError = vi.fn();
-    const driver = new AgentDriverV2({
+    const driver = new AgentDriver({
         llm: { ...llm, provider: { ...llm.provider, baseURL: loopback.url } },
         sources,
         onRunError,
@@ -60,7 +60,7 @@ describe('Host model input budget', () => {
                 { headers: { 'content-type': 'text/event-stream' } });
         });
         const onRunError = vi.fn();
-        const driver = new AgentDriverV2({ llm: { model: 'resolved-model', provider: { id: 'openai', baseURL: 'https://budget-fixture.test/v1' },
+        const driver = new AgentDriver({ llm: { model: 'resolved-model', provider: { id: 'openai', baseURL: 'https://budget-fixture.test/v1' },
             apiKey: 'unused', inputBudget }, sources: [first.source, second.source, history], onRunError });
         const run = async () => { await driver.trigger(); await driver['runInFlight']; };
         try {
@@ -349,7 +349,7 @@ it('preserves DeepSeek reasoning through successive tool calls and the next user
         executeTool,
     }) };
     const onRunError = vi.fn();
-    const driver = new AgentDriverV2({ sources: [source], llm: service.withModelInputBudget({
+    const driver = new AgentDriver({ sources: [source], llm: service.withModelInputBudget({
         model: modelId, apiKey: 'fixture-only', provider: { id: 'deepseek' },
     }), onAssistantMessage: remember, onToolResult: remember, onTextDelta: () => {}, onRunError });
     try {

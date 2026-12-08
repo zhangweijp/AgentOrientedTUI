@@ -1,4 +1,4 @@
-import type { MessageWithTimestamp } from '@aotui/agent-driver-v2'
+import type { MessageWithTimestamp } from '@aotui/agent-driver'
 import { createMessageId, type Message } from '../types/messages.js'
 import { getDb, persistDatabase } from '../db/index.js'
 import { readStoredMessage, type StoredMessageRow } from '../db/stored-message.js'

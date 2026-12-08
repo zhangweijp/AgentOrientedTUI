@@ -15,9 +15,9 @@ importers:
         specifier: link:../core
         version: link:../core
     devDependencies:
-      '@aotui/agent-driver-v2':
-        specifier: link:../agent-driver-v2
-        version: link:../agent-driver-v2
+      '@aotui/agent-driver':
+        specifier: link:../agent-driver
+        version: link:../agent-driver
       '@aotui/runtime':
         specifier: link:../runtime
         version: link:../runtime

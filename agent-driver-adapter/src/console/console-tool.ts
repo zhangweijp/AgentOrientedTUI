@@ -1,4 +1,4 @@
-import { jsonSchema, type Tool, type ToolResult, type ToolSubcallFact } from '@aotui/agent-driver-v2';
+import { jsonSchema, type Tool, type ToolResult, type ToolSubcallFact } from '@aotui/agent-driver';
 import type { Receipt, Turn } from '@aotui/runtime';
 import type { PresentedRef } from '@aotui/runtime/adapters';
 import { consoleDeclarations, RUN_CODE, type ConsoleToolDeclaration } from './declarations.js';

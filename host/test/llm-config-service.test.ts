@@ -211,7 +211,7 @@ describe('LLMConfigService', () => {
             await expect(service.resolveLLMConfig()).rejects.toThrow('Choose a Provider and model in Settings');
         });
 
-        it('should convert to AgentDriverV2 LLMConfig format', async () => {
+        it('should convert to AgentDriver LLMConfig format', async () => {
             await service.createConfig({
                 name: 'OpenAI Config',
                 model: 'gpt-4',

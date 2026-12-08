@@ -16,7 +16,7 @@ import { LLMConfigService } from '../src/core/llm-config-service.js';
 import { appRouter } from '../src/trpc/router.js';
 import { createDesktopId, createRuntime } from '@aotui/runtime';
 import type { DesktopManager } from '../src/core/desktop-manager.js';
-import type { DrivenSourceContext, LLMConfig } from '@aotui/agent-driver-v2';
+import type { DrivenSourceContext, LLMConfig } from '@aotui/agent-driver';
 import { startLoopbackLLMProvider, type LoopbackLLMProvider } from './fixtures/loopback-llm-provider.js';
 import type { ModelRegistry } from '../src/services/model-registry.js';
 import { getTopic } from '../src/db/index.js';

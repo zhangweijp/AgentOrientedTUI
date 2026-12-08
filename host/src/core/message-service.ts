@@ -1,5 +1,5 @@
 import type { ModelMessage } from 'ai';
-import { compactToolResultPartForHistory, type ToolResultPartLike } from '@aotui/agent-driver-v2';
+import { compactToolResultPartForHistory, type ToolResultPartLike } from '@aotui/agent-driver';
 import type { Message } from '../types/messages.js';
 import { createMessageId } from '../types/messages.js';
 import * as messageDb from '../db/messages.js';

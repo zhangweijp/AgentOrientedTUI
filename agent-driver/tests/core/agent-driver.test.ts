@@ -1,5 +1,5 @@
 /**
- * @aotui/agent-driver-v2 - AgentDriver V2 Tests
+ * @aotui/agent-driver - AgentDriver Tests
  * 
  * 验证核心功能：
  * - 消息聚合和时间戳排序
@@ -10,18 +10,18 @@
 import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import { jsonSchema, type Tool } from 'ai';
 import { LLMClient } from '../../src/core/llm-client.js';
-import { AgentDriverV2 } from '../../src/core/agent-driver-v2.js';
-import type { AgentDriverV2Config, ContextDrivenSource, DrivenSourceContext, LLMResponse, MessageWithTimestamp, ToolResult } from '../../src/core/interfaces.js';
+import { AgentDriver } from '../../src/core/agent-driver.js';
+import type { AgentDriverConfig, ContextDrivenSource, DrivenSourceContext, LLMResponse, MessageWithTimestamp, ToolResult } from '../../src/core/interfaces.js';
 
 
-const drivers = new Set<AgentDriverV2>();
-function createDriver(config: AgentDriverV2Config): AgentDriverV2 {
-    const driver = new AgentDriverV2(config);
+const drivers = new Set<AgentDriver>();
+function createDriver(config: AgentDriverConfig): AgentDriver {
+    const driver = new AgentDriver(config);
     drivers.add(driver);
     return driver;
 }
 
-async function runTurn(driver: AgentDriverV2): Promise<void> {
+async function runTurn(driver: AgentDriver): Promise<void> {
     const requested = driver.trigger();
     const work = driver['runInFlight'];
     expect(work).not.toBeNull();
@@ -94,17 +94,17 @@ it.each(['subscribe', 'start'] as const)('releases all acquired subscriptions wh
     vi.spyOn(first, 'onUpdate').mockReturnValue(releaseFirst);
     vi.spyOn(second, 'onUpdate').mockReturnValue(releaseSecond);
     if (phase === 'subscribe') vi.spyOn(third, 'onUpdate').mockImplementation(() => { throw startupError; });
-    else vi.spyOn(AgentDriverV2.prototype, 'start').mockImplementationOnce(() => { throw startupError; });
+    else vi.spyOn(AgentDriver.prototype, 'start').mockImplementationOnce(() => { throw startupError; });
 
-    expect(() => new AgentDriverV2({ sources: [first, second, third], llm: {
+    expect(() => new AgentDriver({ sources: [first, second, third], llm: {
         provider: { id: 'openai' }, model: 'gpt-4', apiKey: 'test-only',
     } })).toThrow(expect.objectContaining({ cause: startupError, errors: [startupError, cleanupError] }));
     expect(releaseFirst).toHaveBeenCalledOnce();
     expect(releaseSecond).toHaveBeenCalledOnce();
 });
 
-describe('AgentDriverV2', () => {
-    let driver: AgentDriverV2;
+describe('AgentDriver', () => {
+    let driver: AgentDriver;
     let source1: MockDrivenSource;
     let source2: MockDrivenSource;
     let model: MockInstance<LLMClient['call']>;
@@ -579,7 +579,7 @@ describe('AgentDriverV2', () => {
         it.each(['stop', 'disable'] as const)('rechecks the %s gate for the second call after the first executor entered', async mode => {
             vi.useFakeTimers();
             const entered = barrier(), proceed = barrier(), releases: string[] = [];
-            let localDriver!: AgentDriverV2;
+            let localDriver!: AgentDriver;
             const secondExecute = vi.fn();
             const second = contextSource('second-gated', { messages: [], tools: { second: tool }, executeTool: secondExecute,
                 release: () => { releases.push('second'); } });

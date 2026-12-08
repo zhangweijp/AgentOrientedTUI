@@ -6,7 +6,7 @@ import { IMSessionManager } from '../../src/im/im-session-manager.js';
 import { IMDrivenSource } from '../../src/im/im-driven-source.js';
 import { McpDrivenSource } from '../../src/mcp/source.js';
 import type { ModelMessage } from 'ai';
-import { AgentDriverV2, jsonSchema, type DrivenSourceContext, type MessageWithTimestamp, type ModelInputLimits, type ToolResult } from '@aotui/agent-driver-v2';
+import { AgentDriver, jsonSchema, type DrivenSourceContext, type MessageWithTimestamp, type ModelInputLimits, type ToolResult } from '@aotui/agent-driver';
 import { createRuntime, createDesktopId } from '@aotui/runtime';
 import type { ModelRegistry } from '../../src/services/model-registry.js';
 import { fixtureProvider } from '../../../tests/fixtures/batch-two-support.mjs';
@@ -213,7 +213,7 @@ describe('IM tool receipts continue through the real Host and Driver', () => {
   it.each(scenarios)('%s', async scenario => {
     vi.useRealTimers();
     const gate = deferred(), entered = deferred();
-    let driver: AgentDriverV2 | undefined;
+    let driver: AgentDriver | undefined;
     let host: HostManagerV2 | undefined;
     let offGui: (() => void) | undefined, offIM: (() => void) | undefined, offMcp: (() => void) | undefined;
     let pendingBeforeReceipt: boolean | undefined;
@@ -305,7 +305,7 @@ describe('IM tool receipts continue through the real Host and Driver', () => {
       const sessions = host['imSessionManager'];
       if (!(sessions instanceof IMSessionManager)) throw new Error('Expected real IMSessionManager');
       const session = sessions.getSession(sessionKey);
-      if (!session || !(session.agentDriver instanceof AgentDriverV2) || !(session.source instanceof IMDrivenSource)) {
+      if (!session || !(session.agentDriver instanceof AgentDriver) || !(session.source instanceof IMDrivenSource)) {
         throw new Error('Expected real current Driver and IM Source instances');
       }
       driver = session.agentDriver;

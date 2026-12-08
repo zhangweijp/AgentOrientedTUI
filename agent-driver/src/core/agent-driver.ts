@@ -1,5 +1,5 @@
 /**
- * @aotui/agent-driver-v2 - AgentDriver V2 Core
+ * @aotui/agent-driver - AgentDriver Core
  * 
  * 多源消息聚合器，负责：
  * 1. 聚合来自多个 ContextDrivenSource 的消息和工具
@@ -21,7 +21,7 @@ import type {
     FittedModelRequest,
     ToolResult,
     ToolOutcomeStatus,
-    AgentDriverV2Config,
+    AgentDriverConfig,
     AgentState,
 } from './interfaces.js';
 import { debounce } from '../utils/debounce.js';
@@ -107,9 +107,9 @@ function recoveryHistory(messages: readonly MessageWithTimestamp[]): MessageWith
 }
 
 /**
- * AgentDriverV2 - 核心类
+ * AgentDriver - 核心类
  */
-export class AgentDriverV2 {
+export class AgentDriver {
     private static nextId = 1;
 
     private readonly driverId: number;
@@ -117,7 +117,7 @@ export class AgentDriverV2 {
     private unsubscribers: (() => void)[] = [];
     private updateDebounced: (() => void) & { cancel(): void };
     private logger: Logger;
-    private config: AgentDriverV2Config;
+    private config: AgentDriverConfig;
     private llmClient: LLMClient;
     private sourceEnabledMap = new Map<string, boolean>();
 
@@ -136,12 +136,12 @@ export class AgentDriverV2 {
     private paused = false;
     private disposed = false;
 
-    constructor(config: AgentDriverV2Config) {
+    constructor(config: AgentDriverConfig) {
         this.config = config;
         this.sources = config.sources;
-        this.logger = new Logger('AgentDriverV2');
+        this.logger = new Logger('AgentDriver');
         this.llmClient = new LLMClient(config.llm);
-        this.driverId = AgentDriverV2.nextId++;
+        this.driverId = AgentDriver.nextId++;
         this.sources.forEach((source) => this.sourceEnabledMap.set(source.name, true));
 
         // 创建防抖的更新处理函数
@@ -605,7 +605,7 @@ export class AgentDriverV2 {
             let overflowRebuildUsed = false;
 
             const prepareConverged = async (allowCompaction: boolean): Promise<{
-                prepared: Awaited<ReturnType<AgentDriverV2['prepareRequest']>>;
+                prepared: Awaited<ReturnType<AgentDriver['prepareRequest']>>;
             }> => {
                 let omitAllToolPayloads = forceOmitToolPayloads;
                 let compacted = false;
@@ -1064,7 +1064,7 @@ export class AgentDriverV2 {
         }
         if (errors.length === 1) throw errors[0];
         if (errors.length > 1) throw new AggregateError(errors, 'Failed to unsubscribe Driver sources');
-        this.logger.info('AgentDriver V2 disposed');
+        this.logger.info('AgentDriver disposed');
     }
     
 }

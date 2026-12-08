@@ -1,6 +1,6 @@
 import { anthropic } from '@ai-sdk/anthropic';
 import { describe, expect, it } from 'vitest';
-import { AgentDriverV2, ModelInputError, jsonSchema, type ContextDrivenSource, type MessageWithTimestamp,
+import { AgentDriver, ModelInputError, jsonSchema, type ContextDrivenSource, type MessageWithTimestamp,
     type ModelInputMeasurement, type Tool, type ToolResult } from '../../src/index.js';
 import { fixtureProvider, watchUntil } from '../../../tests/fixtures/batch-two-support.mjs';
 import { CLAUDE, REGEX_SEARCH, claudeTurn, failedToolSearch, foundTool, useTool, wireBlocks } from '../../../tests/fixtures/claude-tool-search.mjs';
@@ -40,7 +40,7 @@ describe('Claude Messages tool search', () => {
                 } };
             },
         };
-        const start = (id = 'anthropic') => new AgentDriverV2({
+        const start = (id = 'anthropic') => new AgentDriver({
             llm: { model: CLAUDE, provider: { id, baseURL: provider.url }, apiKey: 'loopback-only',
                 inputBudget: () => LIMITS },
             sources: [source],
@@ -130,7 +130,7 @@ describe('Claude Messages tool search', () => {
         const provider = await fixtureProvider();
         let adopted = false;
         let failure: Error | undefined;
-        const driver = new AgentDriverV2({
+        const driver = new AgentDriver({
             llm: { model: CLAUDE, provider: { id: 'anthropic', baseURL: provider.url }, apiKey: 'loopback-only' },
             sources: [{
                 name: 'history', onUpdate: () => () => {}, getContext: async () => ({
@@ -165,7 +165,7 @@ describe('Claude Messages tool search', () => {
         const provider = await fixtureProvider();
         let adopted = false;
         let failure: Error | undefined;
-        const driver = new AgentDriverV2({
+        const driver = new AgentDriver({
             llm: { model: CLAUDE, provider: { id: 'anthropic', baseURL: provider.url }, apiKey: 'loopback-only',
                 inputBudget: () => LIMITS },
             sources: [{

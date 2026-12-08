@@ -1,4 +1,4 @@
-import type { MessageWithTimestamp } from '@aotui/agent-driver-v2';
+import type { MessageWithTimestamp } from '@aotui/agent-driver';
 
 export type Message = MessageWithTimestamp & { id: string };
 

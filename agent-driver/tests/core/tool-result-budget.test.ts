@@ -8,7 +8,7 @@ import { anthropic } from '@ai-sdk/anthropic';
 import { fixtureProvider, watchUntil } from '../../../tests/fixtures/batch-two-support.mjs';
 import { CLAUDE, REGEX_SEARCH, claudeTurn, failedToolSearch, wireBlocks } from '../../../tests/fixtures/claude-tool-search.mjs';
 import {
-    AgentDriverV2,
+    AgentDriver,
     attachTrustedToolOutcomes,
     compactToolResultPartForHistory,
     MAX_MODEL_TOOL_RESULT_BYTES,
@@ -436,7 +436,7 @@ describe('tool-result-budget unit fidelity (AC-GC-2)', () => {
     });
 });
 
-describe('AgentDriverV2 real HTTP capture: 32 KiB independent cap, multi-call pairing, and 1x confirmed overflow rebuild (AC-GC-2 & AC-GC-3)', () => {
+describe('AgentDriver real HTTP capture: 32 KiB independent cap, multi-call pairing, and 1x confirmed overflow rebuild (AC-GC-2 & AC-GC-3)', () => {
     it.each([
         { label: 'without inputBudget configured', inputBudget: undefined },
         { label: 'with ample full-request inputBudget (200k)', inputBudget: () => ({ contextWindow: 200_000, maxOutputTokens: 1024 }) },
@@ -487,7 +487,7 @@ describe('AgentDriverV2 real HTTP capture: 32 KiB independent cap, multi-call pa
         };
 
         const errors: Error[] = [];
-        const driver = new AgentDriverV2({
+        const driver = new AgentDriver({
             sources: [source],
             workLoop: { debounceMs: 0 },
             llm: {
@@ -579,7 +579,7 @@ describe('AgentDriverV2 real HTTP capture: 32 KiB independent cap, multi-call pa
         };
 
         const errors: Error[] = [];
-        const driver = new AgentDriverV2({
+        const driver = new AgentDriver({
             sources: [source],
             workLoop: { debounceMs: 0 },
             llm: {
@@ -645,7 +645,7 @@ describe('AgentDriverV2 real HTTP capture: 32 KiB independent cap, multi-call pa
         };
 
         const errors: Error[] = [];
-        const driver = new AgentDriverV2({
+        const driver = new AgentDriver({
             sources: [source],
             workLoop: { debounceMs: 0 },
             llm: {
@@ -762,7 +762,7 @@ describe('AgentDriverV2 real HTTP capture: 32 KiB independent cap, multi-call pa
                 ? { model: 'gpt-4o-mini', apiKey: 'loopback', provider: { id: 'compatible', baseURL: server.baseURL } }
                 : { model: 'claude-3-5-sonnet-20241022', apiKey: 'loopback', provider: { id: 'anthropic', baseURL: server.baseURL } };
 
-            const driver = new AgentDriverV2({
+            const driver = new AgentDriver({
                 sources: [source],
                 workLoop: { debounceMs: 0 },
                 llm,
@@ -829,7 +829,7 @@ describe('AgentDriverV2 real HTTP capture: 32 KiB independent cap, multi-call pa
 
         let compactCount = 0;
         const rateErrors: Error[] = [];
-        const rateDriver = new AgentDriverV2({
+        const rateDriver = new AgentDriver({
             sources: [{
                 name: 'host',
                 onUpdate: () => () => {},
@@ -858,7 +858,7 @@ describe('AgentDriverV2 real HTTP capture: 32 KiB independent cap, multi-call pa
 
         let noShrinkCompact = 0;
         const noShrinkErrors: Error[] = [];
-        const noShrinkDriver = new AgentDriverV2({
+        const noShrinkDriver = new AgentDriver({
             sources: [{
                 name: 'host',
                 onUpdate: () => () => {},
@@ -902,7 +902,7 @@ describe('AgentDriverV2 real HTTP capture: 32 KiB independent cap, multi-call pa
                 ? { model: 'gpt-4o-mini', apiKey: 'loopback', provider: { id: 'compatible', baseURL: server.baseURL } }
                 : { model: 'claude-3-5-sonnet-20241022', apiKey: 'loopback', provider: { id: 'anthropic', baseURL: server.baseURL } };
 
-            const driver = new AgentDriverV2({
+            const driver = new AgentDriver({
                 sources: [{
                     name: 'host',
                     onUpdate: () => () => {},
@@ -942,7 +942,7 @@ describe('AgentDriverV2 real HTTP capture: 32 KiB independent cap, multi-call pa
         let sequence = 1;
         let business = 0;
 
-        const driver = new AgentDriverV2({
+        const driver = new AgentDriver({
             llm: { model: CLAUDE, provider: { id: 'anthropic', baseURL: provider.url }, apiKey: 'fixture-only' },
             workLoop: { debounceMs: 0 },
             sources: [{
@@ -1510,7 +1510,7 @@ describe('AC-GC-4: run_code subcall facts, history compaction, single-pass measu
                     inputBudget: () => ({ contextWindow: 2_500, maxOutputTokens: 500 }),
                 };
 
-            const driver = new AgentDriverV2({
+            const driver = new AgentDriver({
                 sources: [source],
                 workLoop: { debounceMs: 0 },
                 llm,

@@ -26,14 +26,14 @@
     "prepublishOnly": "npm run build"
   },
   "peerDependencies": {
-    "@aotui/agent-driver-v2": "0.3.2",
+    "@aotui/agent-driver": "0.3.2",
     "@aotui/runtime": "9.0.0-rc.1"
   },
   "dependencies": {
     "@aotui/core": "0.2.0-rc.1"
   },
   "devDependencies": {
-    "@aotui/agent-driver-v2": "link:../agent-driver-v2",
+    "@aotui/agent-driver": "link:../agent-driver",
     "@aotui/runtime": "link:../runtime",
     "@types/node": "^20.0.0",
     "acorn": "8.19.0",

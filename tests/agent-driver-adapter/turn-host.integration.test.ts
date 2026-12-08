@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { AgentDriverV2Config, MessageWithTimestamp, ToolResult } from '@aotui/agent-driver-v2';
+import type { AgentDriverConfig, MessageWithTimestamp, ToolResult } from '@aotui/agent-driver';
 import { completed, fileAddress, fileDesktop, filesApp, filesPreview, operations } from '../fixtures/phase-five-files.js';
 import { fixtureProvider, journal, modelCall, trackProviderInvocations, watchUntil } from '../fixtures/batch-two-support.mjs';
 
@@ -190,10 +190,10 @@ it('sends the installed Files App pages and native tool schemas in an adopted re
     const history: MessageWithTimestamp[] = [];
     const results = new Map<string, ToolResult>();
     const errors: Error[] = [];
-    const save: NonNullable<AgentDriverV2Config['onAssistantMessage']> = message => {
+    const save: NonNullable<AgentDriverConfig['onAssistantMessage']> = message => {
         history.push({ ...message, timestamp: Date.now() });
     };
-    const driver = new f.AgentDriverV2({
+    const driver = new f.AgentDriver({
         llm: { model: 'aotui-turn-fixture', provider: { id: 'local-files', baseURL: provider.url }, apiKey: 'local-fixture' },
         sources: [{ name: source.name, onUpdate: () => () => {}, getContext: policy => source.getContext(policy) },
             { name: 'history', onUpdate: () => () => {}, async getContext() { return { messages: history.slice(), tools: {} }; } }],

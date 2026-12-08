@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { mock } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { DrivenSourceContext, LLMConfig, Tool } from '@aotui/agent-driver-v2';
+import type { DrivenSourceContext, LLMConfig, Tool } from '@aotui/agent-driver';
 import { readDesktopPreview } from '../src/core/desktop-preview.js';
 import { modelViews } from './fixtures/model-views.js';
 import { fixtureProvider, modelCall } from '../../tests/fixtures/batch-two-support.mjs';

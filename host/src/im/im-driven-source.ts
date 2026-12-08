@@ -1,5 +1,5 @@
 import { EventEmitter } from 'events'
-import { compactToolResultPartForHistory, jsonSchema, type ContextDrivenSource, type DrivenSourceContext, type MessageWithTimestamp, type ToolResult } from '@aotui/agent-driver-v2'
+import { compactToolResultPartForHistory, jsonSchema, type ContextDrivenSource, type DrivenSourceContext, type MessageWithTimestamp, type ToolResult } from '@aotui/agent-driver'
 import type { ModelMessage } from 'ai'
 import { COMPACTION_TOOL_NAME, isCompactionAnchor } from '../core/compaction-receipt.js'
 type SessionMessageWithTimestamp = MessageWithTimestamp & {

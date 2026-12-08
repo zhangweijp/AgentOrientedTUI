@@ -1,5 +1,5 @@
-import type { ContextDrivenSource, DrivenSourceContext, ToolResult } from '@aotui/agent-driver-v2';
-import { jsonSchema } from '@aotui/agent-driver-v2';
+import type { ContextDrivenSource, DrivenSourceContext, ToolResult } from '@aotui/agent-driver';
+import { jsonSchema } from '@aotui/agent-driver';
 import { Logger } from '../utils/logger.js';
 import { SkillCatalogService } from './skill-catalog-service.js';
 

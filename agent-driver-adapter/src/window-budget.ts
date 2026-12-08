@@ -1,4 +1,4 @@
-import type { DrivenSourceContext, FittedModelRequest, MeasureModelRequest, ModelInputMeasurement } from '@aotui/agent-driver-v2';
+import type { DrivenSourceContext, FittedModelRequest, MeasureModelRequest, ModelInputMeasurement } from '@aotui/agent-driver';
 import { DESKTOP_TOOL_NAMES, fitWindowPresentation, type WindowPresentation } from '@aotui/runtime/adapters';
 
 export const BUDGET_TOOL = DESKTOP_TOOL_NAMES.readWindowBudget;

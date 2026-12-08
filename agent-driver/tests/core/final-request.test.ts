@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { jsonSchema, type ModelMessage } from 'ai';
 import { openai } from '@ai-sdk/openai';
 import { google } from '@ai-sdk/google';
-import { AgentDriverV2 } from '../../src/core/agent-driver-v2.js';
+import { AgentDriver } from '../../src/core/agent-driver.js';
 import { LLMClient } from '../../src/core/llm-client.js';
 import type { ContextDrivenSource, DrivenSourceContext, LLMConfig, MessageWithTimestamp, ModelInputMeasurement, ToolResult } from '../../src/core/interfaces.js';
 import { fixtureProvider, watchUntil } from '../../../tests/fixtures/batch-two-support.mjs';
@@ -33,11 +33,11 @@ function source(name: string, context: Partial<DrivenSourceContext> = {}) {
     const value: ContextDrivenSource = {name, getContext: vi.fn(async ()=>captured), onUpdate:()=>()=>{}};
     return {value,captured,adopt,release,executeTool};
 }
-const drivers: AgentDriverV2[] = [];
+const drivers: AgentDriver[] = [];
 afterEach(() => { for(const driver of drivers.splice(0)) driver.dispose(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 function driver(sources: ContextDrivenSource[], llm: LLMConfig = chat) {
     const onRunError=vi.fn(), onAssistantMessage=vi.fn(), onToolResult=vi.fn();
-    const d=new AgentDriverV2({sources,llm,onRunError,onAssistantMessage,onToolResult});
+    const d=new AgentDriver({sources,llm,onRunError,onAssistantMessage,onToolResult});
     drivers.push(d);
     return {d,onRunError,onAssistantMessage,onToolResult,run:async()=>{await d.trigger();await d['runInFlight'];}};
 }
@@ -809,7 +809,7 @@ it.each(['budgeted', 'unbudgeted'] as const)('preserves positioned Responses too
         ];
     };
 
-    const revDriver = new AgentDriverV2({
+    const revDriver = new AgentDriver({
         llm: {
             model: 'gpt-5.4',
             apiKey: 'loopback-only',
@@ -1254,7 +1254,7 @@ it('keeps a mid-dispatch queued user follow-up after Projection while settling t
     }));
 
     const onRunError = vi.fn();
-    const d = new AgentDriverV2({
+    const d = new AgentDriver({
         sources: [historySource, obsSource, appSource],
         llm: chat,
         onAssistantMessage: (message) => {

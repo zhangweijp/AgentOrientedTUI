@@ -5,7 +5,7 @@
  */
 
 import type { ModelMessage } from 'ai';
-import { AgentDriverV2, attachTrustedToolOutcomes, ModelInputError, ProviderToolSchemaError, type LLMConfig, type MessageWithTimestamp } from '@aotui/agent-driver-v2';
+import { AgentDriver, attachTrustedToolOutcomes, ModelInputError, ProviderToolSchemaError, type LLMConfig, type MessageWithTimestamp } from '@aotui/agent-driver';
 import { classifyAgentRunError } from './agent-run-error.js';
 import { createDesktopId, type IDesktop } from '@aotui/runtime';
 import type { AppConfigEntry } from '../app-distribution/app-catalog.js';
@@ -365,7 +365,7 @@ export class HostManagerV2 {
         });
         const isCurrent = () => this.imSessionManager?.getSession(input.sessionKey)?.source === input.source;
 
-        const agentDriver = new AgentDriverV2({
+        const agentDriver = new AgentDriver({
             sources: [
                 systemPromptSource,
                 aotuiSource,

@@ -6,7 +6,7 @@ The Driver tar contains `patches/provider-utils-4.0.65.patch`. Before your first
 
 ```sh
 mkdir -p patches
-tar -xOf ../../artifacts/aotui-agent-driver-v2-0.3.2.tgz package/patches/provider-utils-4.0.65.patch > patches/provider-utils-4.0.65.patch
+tar -xOf ../../artifacts/aotui-agent-driver-0.3.2.tgz package/patches/provider-utils-4.0.65.patch > patches/provider-utils-4.0.65.patch
 ```
 
 Add the exact dependencies and `patchedDependencies` to your consumer manifest. The paths below use the local delivery layout. The Driver itself also declares `@types/json-schema` as a direct dependency for its public types.
@@ -14,7 +14,7 @@ Add the exact dependencies and `patchedDependencies` to your consumer manifest. 
 ```json
 {
   "dependencies": {
-    "@aotui/agent-driver-v2": "file:../../artifacts/aotui-agent-driver-v2-0.3.2.tgz",
+    "@aotui/agent-driver": "file:../../artifacts/aotui-agent-driver-0.3.2.tgz",
     "ai": "6.0.326",
     "@ai-sdk/provider-utils": "4.0.65",
     "zod": "4.6.7"

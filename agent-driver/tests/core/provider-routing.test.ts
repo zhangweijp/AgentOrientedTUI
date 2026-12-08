@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createServer } from 'node:http';
 import { jsonSchema } from 'ai';
-import { AgentDriverV2, createLanguageModel, type LLMConfig } from '../../src/index.js';
+import { AgentDriver, createLanguageModel, type LLMConfig } from '../../src/index.js';
 import { LLMClient } from '../../src/core/llm-client.js';
 
 afterEach(() => {
@@ -148,7 +148,7 @@ it.each([
     [{ model: '   ', provider: { id: 'openai' } }, 'model ID'],
 ])('rejects an invalid JavaScript configuration at both public entry points', (value, message) => {
     const config = value as LLMConfig;
-    expect(() => new AgentDriverV2({ llm: config, sources: [] })).toThrow(message);
+    expect(() => new AgentDriver({ llm: config, sources: [] })).toThrow(message);
     expect(() => createLanguageModel(config)).toThrow(message);
 });
 

@@ -1,5 +1,5 @@
 /**
- * @aotui/agent-driver-v2 - Logger Utility
+ * @aotui/agent-driver - Logger Utility
  * 
  * 简单的日志工具
  */

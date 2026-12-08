@@ -16,7 +16,7 @@
 
 import { AOTUIError, createDesktopId, type CloseHandle } from '@aotui/runtime';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
-import { AgentDriverV2, attachTrustedToolOutcomes, ModelInputError, ProviderToolSchemaError, type LLMConfig } from '@aotui/agent-driver-v2';
+import { AgentDriver, attachTrustedToolOutcomes, ModelInputError, ProviderToolSchemaError, type LLMConfig } from '@aotui/agent-driver';
 import { classifyAgentRunError } from './agent-run-error.js';
 import type { ModelMessage } from 'ai';
 import { EventEmitter } from 'events';
@@ -174,7 +174,7 @@ export class SessionManagerV3 extends EventEmitter {
         const desktop = await this.desktopManager.createDesktop(desktopId, appConfig);
         let sourceControls: TopicSourceControls | undefined;
         let aotuiSource: SemanticAOTUIDrivenSource | undefined;
-        let agentDriver: AgentDriverV2 | undefined;
+        let agentDriver: AgentDriver | undefined;
         let session: Session | undefined;
         try {
             sourceControls = await this.getOrInitSourceControls(topicId, config);
@@ -222,13 +222,13 @@ export class SessionManagerV3 extends EventEmitter {
         }
     }
 
-    private createAgentDriver(topicId: string, sources: Session['sources'], config: LLMConfig): AgentDriverV2 {
+    private createAgentDriver(topicId: string, sources: Session['sources'], config: LLMConfig): AgentDriver {
         const isCurrent = () => {
             const session = this.sessions.get(topicId);
             return session?.sources === sources && !session.closing;
         };
         const { model: modelId, provider: { id: providerId } } = config;
-        return new AgentDriverV2({
+        return new AgentDriver({
             sources: [sources.systemPrompt, sources.aotui, sources.host, sources.skill, sources.mcp],
             llm: config,
             onAssistantMessage: (message) => {
@@ -679,7 +679,7 @@ export class SessionManagerV3 extends EventEmitter {
     }
 
     private async releaseSessionComponents(
-        agentDriver: AgentDriverV2 | undefined,
+        agentDriver: AgentDriver | undefined,
         aotuiSource: SemanticAOTUIDrivenSource | undefined,
     ): Promise<void> {
         const results = await Promise.allSettled([

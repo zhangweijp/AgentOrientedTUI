@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { AgentDriverV2, type ContextDrivenSource, type LanguageModelUsage } from '../../src/index.js';
+import { AgentDriver, type ContextDrivenSource, type LanguageModelUsage } from '../../src/index.js';
 import { fixtureProvider, watchUntil } from '../../../tests/fixtures/batch-two-support.mjs';
 
 const responsesUsage = {
@@ -114,7 +114,7 @@ describe('Driver HTTP usage reporting across providers', () => {
             const textDeltas: string[] = [];
             const reasoningDeltas: string[] = [];
             const errors: string[] = [];
-            const driver = new AgentDriverV2({
+            const driver = new AgentDriver({
                 sources: [source],
                 llm: { provider: { id: opts.id, baseURL: opts.baseURL ?? provider.url }, model: opts.model, apiKey: 'test-only' },
                 onLLMUsage: event => { usageEvents.push(event); },

@@ -18,15 +18,15 @@ type Packages = {
     runtime: typeof import('@aotui/runtime');
     adapters: typeof import('@aotui/runtime/adapters');
     source: typeof import('@aotui/agent-driver-adapter');
-    driver: typeof import('@aotui/agent-driver-v2');
+    driver: typeof import('@aotui/agent-driver');
 };
 
 async function loadPackages(folder: string): Promise<Packages> {
     if (!consumer) return { runtime: await import('@aotui/runtime'), adapters: await import('@aotui/runtime/adapters'),
-        source: await import('@aotui/agent-driver-adapter'), driver: await import('@aotui/agent-driver-v2') };
+        source: await import('@aotui/agent-driver-adapter'), driver: await import('@aotui/agent-driver') };
     const entry = join(folder, 'consumer.mjs');
     await writeFile(entry, ["export * as runtime from '@aotui/runtime';", "export * as adapters from '@aotui/runtime/adapters';",
-        "export * as source from '@aotui/agent-driver-adapter';", "export * as driver from '@aotui/agent-driver-v2';"].join('\n'));
+        "export * as source from '@aotui/agent-driver-adapter';", "export * as driver from '@aotui/agent-driver';"].join('\n'));
     return import(pathToFileURL(entry).href);
 }
 
@@ -44,7 +44,7 @@ export async function fileDesktop(b = 'Bravo', options?: CreateDesktopOptions) {
             desktop.registerApp({ installationId: 'files', name: metadata.app_name, modulePath,
                 config: { folder, traceProjection: true } });
             return { desktop, folder, SemanticAOTUIDrivenSource: packages.source.SemanticAOTUIDrivenSource,
-                AgentDriverV2: packages.driver.AgentDriverV2,
+                AgentDriver: packages.driver.AgentDriver,
                 projectDesktop: packages.adapters.projectDesktop,
                 turn: (running: RunningApp, layout?: ReadonlyMap<string, ViewPresentation>) =>
                     filesTurn(packages.adapters, desktop, running, layout),

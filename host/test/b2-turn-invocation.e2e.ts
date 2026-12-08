@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mock } from 'node:test';
 import { createRuntime, type DesktopID, type IDesktop } from '@aotui/runtime';
-import { AgentDriverV2, type AgentDriverV2Config, type LLMConfig, type ToolResult } from '@aotui/agent-driver-v2';
+import { AgentDriver, type AgentDriverConfig, type LLMConfig, type ToolResult } from '@aotui/agent-driver';
 import type { DesktopManager } from '../src/core/desktop-manager.js';
 import { fixtureProvider, watchUntil } from '../../tests/fixtures/batch-two-support.mjs';
 
@@ -105,12 +105,12 @@ export default createApp({app_name:'b2receipt',initialize(a){
     const topic=host.getSessionManager()!.getSession(topicId)!;
     const im=host['imSessionManager']!.getSession(imId)!;
     assert.ok(topic && im);
-    assert.ok(im.agentDriver instanceof AgentDriverV2);
+    assert.ok(im.agentDriver instanceof AgentDriver);
     for (const [sessionId,driver] of [[topicId,topic.agentDriver],[imId,im.agentDriver]] as const) {
         const data=appFolders.get(sessionId)!; assert.ok(data);
         // Only the real Host's save callback is wrapped with a barrier. Driver,
         // Source and receipt storage retain their production implementations.
-        const driverConfig=(driver as unknown as {config:AgentDriverV2Config}).config;
+        const driverConfig=(driver as unknown as {config:AgentDriverConfig}).config;
         const originalSave=driverConfig.onToolResult!;
         const invocationIds = new Set<string>();
         for(const kind of kinds){

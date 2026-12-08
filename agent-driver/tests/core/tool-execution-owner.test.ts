@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as ai from 'ai';
 import { MockLanguageModelV3, convertArrayToReadableStream } from 'ai/test';
-import { AgentDriverV2 } from '../../src/core/agent-driver-v2.js';
+import { AgentDriver } from '../../src/core/agent-driver.js';
 import { LLMClient } from '../../src/core/llm-client.js';
 import type { ContextDrivenSource, LLMConfig } from '../../src/core/interfaces.js';
 
@@ -12,7 +12,7 @@ vi.mock('ai', async importOriginal => {
     return { ...actual, streamText: vi.fn(actual.streamText) };
 });
 
-const drivers: AgentDriverV2[] = [];
+const drivers: AgentDriver[] = [];
 const config = { model: 'controlled-owner', provider: { id: 'openai' }, apiKey: 'unused-no-network' };
 const input = { value: 1 };
 const schema = { type: 'object' as const, properties: { value: { type: 'number' as const } }, required: ['value'], additionalProperties: false };
@@ -85,7 +85,7 @@ function turn(tool: ai.Tool, execute: NonNullable<ai.Tool['execute']>, llm: LLMC
         })),
     };
     const onAssistantMessage = vi.fn(), onToolResult = vi.fn(), onRunError = vi.fn();
-    const driver = new AgentDriverV2({ sources: [source, ...peers], llm, onAssistantMessage, onToolResult, onRunError });
+    const driver = new AgentDriver({ sources: [source, ...peers], llm, onAssistantMessage, onToolResult, onRunError });
     drivers.push(driver);
     return { driver, source, executeTool, release, onAssistantMessage, onToolResult, onRunError };
 }

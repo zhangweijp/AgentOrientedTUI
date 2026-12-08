@@ -9,10 +9,10 @@
  * - ✅ Host 只负责存储和检索
  */
 
-import type { ContextDrivenSource, DrivenSourceContext, MessageWithTimestamp, ToolResult } from '@aotui/agent-driver-v2';
+import type { ContextDrivenSource, DrivenSourceContext, MessageWithTimestamp, ToolResult } from '@aotui/agent-driver';
 import EventEmitter from 'events';
 import type { MessageService } from '../core/message-service.js';
-import { jsonSchema } from '@aotui/agent-driver-v2';
+import { jsonSchema } from '@aotui/agent-driver';
 import { COMPACTION_TOOL_NAME } from '../core/compaction-receipt.js';
 type SessionMessageWithTimestamp = MessageWithTimestamp & {
     region?: 'session';

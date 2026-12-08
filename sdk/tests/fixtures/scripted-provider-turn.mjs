@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { AgentDriverV2 } from '@aotui/agent-driver-v2';
+import { AgentDriver } from '@aotui/agent-driver';
 
 export function scriptedProviderReply(calls, complete = true) {
   const delta = calls.length ? { tool_calls: calls.map(([id, name, args], index) => ({
@@ -29,7 +29,7 @@ export async function runProviderTurn(source, turn, calls, onRequest) {
     return scriptedProviderReply(calls);
   };
   const finished = Promise.withResolvers();
-  const driver = new AgentDriverV2({
+  const driver = new AgentDriver({
     sources: [{ name: 'history', onUpdate: () => () => {}, getContext: () => ({
       messages: [{ role: 'user', content: 'Select visible items.', timestamp: 2 }], tools: {},
     }) }, { name: source.name, onUpdate: () => () => {}, async getContext(toolSchema, signal) {

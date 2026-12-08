@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { jsonSchema } from '@aotui/agent-driver-v2';
+import { jsonSchema } from '@aotui/agent-driver';
 import { startLoopbackLLMProvider } from './fixtures/loopback-llm-provider.js';
 import type { ModelMessage } from 'ai';
 import { LLMConfigService } from '../src/core/llm-config-service.js';

@@ -171,7 +171,7 @@ export default factory;
     await fs.writeFile(path.join(folder, 'sdk-tsconfig.json'), JSON.stringify({ compilerOptions: { ...compiler, lib: ['ES2022', 'DOM'], types: [], outDir: './sdk-out' }, files: ['./sdk-types.ts'] }));
     await run([tsc, '-p', path.join(folder, 'sdk-tsconfig.json')], refOnly ? 'strict Runtime Host types, SPI and SDK Ref declarations' : 'strict Runtime Host types, SPI and SDK with IDE declarations');
     await fs.writeFile(path.join(folder, 'adapter-types.ts'), `import { SemanticAOTUIDrivenSource, type SemanticAOTUIDrivenSourceOptions } from '@aotui/agent-driver-adapter';
-import type { ContextDrivenSource } from '@aotui/agent-driver-v2';
+import type { ContextDrivenSource } from '@aotui/agent-driver';
 import type { AppID, IDesktop } from '@aotui/runtime';
 // @ts-expect-error The split-read Legacy source is no longer a public adapter.
 import type { AOTUIDrivenSource } from '@aotui/runtime/adapters';

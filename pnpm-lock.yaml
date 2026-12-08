@@ -16,18 +16,18 @@ overrides:
   '@aotui/agent-driver-adapter': link:./agent-driver-adapter
   '@aotui/runtime': link:./runtime
   '@aotui/sdk': link:./sdk
-  '@aotui/agent-driver-v2': link:./agent-driver-v2
+  '@aotui/agent-driver': link:./agent-driver
 
 importers:
 
   .:
     devDependencies:
+      '@aotui/agent-driver':
+        specifier: link:agent-driver
+        version: link:agent-driver
       '@aotui/agent-driver-adapter':
         specifier: link:agent-driver-adapter
         version: link:agent-driver-adapter
-      '@aotui/agent-driver-v2':
-        specifier: link:agent-driver-v2
-        version: link:agent-driver-v2
       '@aotui/core':
         specifier: link:core
         version: link:core

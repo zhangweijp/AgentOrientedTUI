@@ -1,11 +1,11 @@
 /**
- * @aotui/agent-driver-v2 - Core Interfaces
+ * @aotui/agent-driver - Core Interfaces
  * 
- * 定义 Agent Driver V2 的核心接口：
+ * 定义 Agent Driver 的核心接口：
  * - ContextDrivenSource: 本轮上下文驱动源接口
  * - MessageWithTimestamp: 带时间戳的消息
  * - ToolResult: 工具执行结果
- * - AgentDriverV2Config: 配置接口
+ * - AgentDriverConfig: 配置接口
  * 
  * 基于 Vercel AI SDK v6
  */
@@ -131,9 +131,9 @@ export interface ContextDrivenSource {
 }
 
 /**
- * AgentDriverV2Config - 配置接口
+ * AgentDriverConfig - 配置接口
  */
-export interface AgentDriverV2Config {
+export interface AgentDriverConfig {
     /** Driven Sources 列表 */
     sources: ContextDrivenSource[];
 

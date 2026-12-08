@@ -9,14 +9,14 @@ import * as runtimePkg from '@aotui/runtime';
 import { createRuntime } from '@aotui/runtime';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import {
-    AgentDriverV2,
+    AgentDriver,
     attachTrustedToolOutcomes,
     jsonSchema,
     ModelInputError,
     readTrustedToolOutcome,
     type ContextDrivenSource,
     type LLMConfig,
-} from '@aotui/agent-driver-v2';
+} from '@aotui/agent-driver';
 import * as db from '../src/db/index.js';
 import { MessageService } from '../src/core/message-service.js';
 import { HostDrivenSourceV2 } from '../src/adapters/host-driven-source.js';
@@ -285,7 +285,7 @@ export default createApp({
         cleanups.push(() => serverA.close());
 
         const errorsA: Error[] = [];
-        const driverA = new AgentDriverV2({
+        const driverA = new AgentDriver({
             sources: [aotuiSourceA, hostSourceA],
             workLoop: { debounceMs: 0 },
             llm: { model: 'gpt-4o-mini', apiKey: 'loopback', provider: { id: 'compatible', baseURL: serverA.baseURL } },
@@ -334,7 +334,7 @@ export default createApp({
         cleanups.push(() => serverB.close());
 
         const errorsB: Error[] = [];
-        const driverB = new AgentDriverV2({
+        const driverB = new AgentDriver({
             sources: [aotuiSourceB, hostSourceB],
             workLoop: { debounceMs: 0 },
             llm: { model: 'gpt-4o-mini', apiKey: 'loopback', provider: { id: 'compatible', baseURL: serverB.baseURL } },
@@ -538,7 +538,7 @@ describe('Host E2E: Topic & IM confirmed Provider context overflow 1x rebuild ac
                 : { model: 'claude-3-5-sonnet-20241022', apiKey: 'loopback', provider: { id: 'anthropic', baseURL: server.baseURL } };
 
             const errors: Error[] = [];
-            let driver: AgentDriverV2;
+            let driver: AgentDriver;
 
             if (channel === 'topic') {
                 const hostSource = new HostDrivenSourceV2(messageService, topicId);
@@ -546,7 +546,7 @@ describe('Host E2E: Topic & IM confirmed Provider context overflow 1x rebuild ac
                 messageService.addMessage(topicId, { role: 'assistant', content: 'Old reply A: ' + 'A'.repeat(5000), timestamp: 200 });
                 messageService.addMessage(topicId, { role: 'user', content: 'Write disk once now.', timestamp: 300 });
 
-                driver = new AgentDriverV2({
+                driver = new AgentDriver({
                     sources: [aotuiSource, hostSource, writeToolSource],
                     workLoop: { debounceMs: 0 },
                     llm,
@@ -574,7 +574,7 @@ describe('Host E2E: Topic & IM confirmed Provider context overflow 1x rebuild ac
                 imSource.addMessage({ role: 'assistant', content: 'Old IM reply A: ' + 'A'.repeat(5000), timestamp: 200 } as any);
                 imSource.addMessage({ role: 'user', content: 'Write disk once now.', timestamp: 300 } as any);
 
-                driver = new AgentDriverV2({
+                driver = new AgentDriver({
                     sources: [aotuiSource, imSource, writeToolSource],
                     workLoop: { debounceMs: 0 },
                     llm,
@@ -679,7 +679,7 @@ describe('Host E2E: Topic & IM confirmed Provider context overflow 1x rebuild ac
             cleanups.push(() => server.close());
 
             const errors: Error[] = [];
-            const driver = new AgentDriverV2({
+            const driver = new AgentDriver({
                 sources: [hostSource],
                 workLoop: { debounceMs: 0 },
                 llm: { model: 'gpt-4o-mini', apiKey: 'loopback', provider: { id: 'compatible', baseURL: server.baseURL } },
@@ -864,7 +864,7 @@ export default createApp({
                 : baseLlm;
 
             const errors: Error[] = [];
-            const driver = new AgentDriverV2({
+            const driver = new AgentDriver({
                 sources: [aotuiSource, hostSource],
                 workLoop: { debounceMs: 0 },
                 llm,
@@ -947,7 +947,7 @@ export default createApp({
         cleanups.push(() => server1.close());
 
         const errors1: Error[] = [];
-        const driver1 = new AgentDriverV2({
+        const driver1 = new AgentDriver({
             sources: [aotuiSource1, hostSource1],
             workLoop: { debounceMs: 0 },
             llm: { model: 'gpt-4o-mini', apiKey: 'loopback', provider: { id: 'compatible', baseURL: server1.baseURL } },
@@ -989,7 +989,7 @@ export default createApp({
             cleanups.push(() => server.close());
 
             const errors: Error[] = [];
-            const driver = new AgentDriverV2({
+            const driver = new AgentDriver({
                 sources: [aotuiSource, hostSource],
                 workLoop: { debounceMs: 0 },
                 llm: { model: 'gpt-4o-mini', apiKey: 'loopback', provider: { id: 'compatible', baseURL: server.baseURL } },
@@ -1163,7 +1163,7 @@ export default createApp({
         cleanups.push(() => mixedServer.close());
 
         const mixedErrors: Error[] = [];
-        const mixedDriver = new AgentDriverV2({
+        const mixedDriver = new AgentDriver({
             sources: [mixedAotui, mixedHost],
             workLoop: { debounceMs: 0 },
             llm: { model: 'gpt-4o-mini', apiKey: 'loopback', provider: { id: 'compatible', baseURL: mixedServer.baseURL } },

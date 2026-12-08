@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createRuntime } from '@aotui/runtime';
 import { DEFAULT_AOTUI_SYSTEM_INSTRUCTION } from '@aotui/runtime/adapters';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
-import { AgentDriverV2, type ContextDrivenSource, type LLMConfig, type ToolResult } from '@aotui/agent-driver-v2';
+import { AgentDriver, type ContextDrivenSource, type LLMConfig, type ToolResult } from '@aotui/agent-driver';
 
 interface CapturedHttp {
     readonly rawBody: string;
@@ -277,7 +277,7 @@ async function runDriverUntilIdle(
         getContext: () => ({ messages: history as any, tools: {} }),
     };
     let idleResolve: (() => void) | undefined;
-    const driver = new AgentDriverV2({
+    const driver = new AgentDriver({
         sources: [historySource, source],
         llm,
         workLoop: { debounceMs: 0 },

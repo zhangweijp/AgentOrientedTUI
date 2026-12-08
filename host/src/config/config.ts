@@ -12,7 +12,7 @@ import path from "path"
 import os from "os"
 import { randomUUID } from "node:crypto"
 import { createRequire } from "node:module"
-import type { LLMConfig, ModelInputLimits } from "@aotui/agent-driver-v2"
+import type { LLMConfig, ModelInputLimits } from "@aotui/agent-driver"
 
 import { ImConfig } from "./im-schema.js"
 import { Mcp, McpConfig } from "./mcp-schema.js"

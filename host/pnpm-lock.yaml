@@ -5,7 +5,7 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
-  '@aotui/agent-driver-v2': link:../agent-driver-v2
+  '@aotui/agent-driver': link:../agent-driver
   '@aotui/runtime': link:../runtime
   '@hono/node-server': ^1.19.12
   '@xmldom/xmldom': ^0.8.15
@@ -32,7 +32,7 @@ overrides:
 patchedDependencies:
   '@ai-sdk/provider-utils@4.0.65':
     hash: 833211a1fb9d1cb1fd2e62464757d31855f00600a98f0f1a69760a699cb1e65e
-    path: ../agent-driver-v2/patches/provider-utils-4.0.65.patch
+    path: ../agent-driver/patches/provider-utils-4.0.65.patch
   node-gyp@12.4.0:
     hash: 44ae6d8a567fe24a7edce81adfddbbde027709ca2159a9b3abfa7791c2ddbc5e
     path: patches/node-gyp-12.4.0.patch
@@ -41,12 +41,12 @@ importers:
 
   .:
     dependencies:
+      '@aotui/agent-driver':
+        specifier: link:../agent-driver
+        version: link:../agent-driver
       '@aotui/agent-driver-adapter':
         specifier: link:../agent-driver-adapter
         version: link:../agent-driver-adapter
-      '@aotui/agent-driver-v2':
-        specifier: link:../agent-driver-v2
-        version: link:../agent-driver-v2
       '@aotui/runtime':
         specifier: link:../runtime
         version: link:../runtime

@@ -60,7 +60,7 @@
     }
   },
   "dependencies": {
-    "@aotui/agent-driver-v2": "0.3.2",
+    "@aotui/agent-driver": "0.3.2",
     "@aotui/runtime": "9.0.0-rc.1",
     "@heroui/react": "^2.7.5",
     "@larksuiteoapi/node-sdk": "^1.59.0",
@@ -126,7 +126,7 @@
   },
   "pnpm": {
     "overrides": {
-      "@aotui/agent-driver-v2": "link:../agent-driver-v2",
+      "@aotui/agent-driver": "link:../agent-driver",
       "@aotui/runtime": "link:../runtime",
       "@hono/node-server": "^1.19.12",
       "@xmldom/xmldom": "^0.8.15",
@@ -151,7 +151,7 @@
       "@aotui/core": "link:../core"
     },
     "patchedDependencies": {
-      "@ai-sdk/provider-utils@4.0.65": "../agent-driver-v2/patches/provider-utils-4.0.65.patch",
+      "@ai-sdk/provider-utils@4.0.65": "../agent-driver/patches/provider-utils-4.0.65.patch",
       "node-gyp@12.4.0": "patches/node-gyp-12.4.0.patch"
     }
   }

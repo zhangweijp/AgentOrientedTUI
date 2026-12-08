@@ -1,5 +1,5 @@
 /**
- * @aotui/agent-driver-v2 - Debounce Utility
+ * @aotui/agent-driver - Debounce Utility
  * 
  * 信号防抖工具，避免短时间内多次触发 LLM 调用
  */

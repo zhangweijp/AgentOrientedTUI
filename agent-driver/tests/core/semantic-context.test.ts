@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentDriverV2 } from '../../src/core/agent-driver-v2.js';
+import { AgentDriver } from '../../src/core/agent-driver.js';
 import type { LLMClient } from '../../src/core/llm-client.js';
 import type {
     ContextDrivenSource, DrivenSourceContext, ToolOutcomeStatus, ToolResult,
 } from '../../src/core/interfaces.js';
 
-const drivers: AgentDriverV2[] = [];
+const drivers: AgentDriver[] = [];
 afterEach(() => {
     for (const driver of drivers.splice(0)) { driver.stop(); driver.dispose(); }
     vi.restoreAllMocks();
@@ -19,7 +19,7 @@ function makeSource(getContext: () => Promise<DrivenSourceContext>): ContextDriv
 }
 
 function makeDriver(source: ContextDrivenSource | ContextDrivenSource[], call: ReturnType<typeof vi.fn>, onToolResult = vi.fn(), onRunError = vi.fn()) {
-    const driver = new AgentDriverV2({ sources: Array.isArray(source) ? source : [source], llm: { model: 'gpt-4', provider: { id: 'openai' } }, onToolResult, onRunError });
+    const driver = new AgentDriver({ sources: Array.isArray(source) ? source : [source], llm: { model: 'gpt-4', provider: { id: 'openai' } }, onToolResult, onRunError });
     const modelCall: LLMClient['call'] = async (messages, tools, callbacks) => {
         await callbacks?.beforeRequest?.(JSON.stringify({ messages, tools }));
         return call(messages, tools);

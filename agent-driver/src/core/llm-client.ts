@@ -1,5 +1,5 @@
 /**
- * @aotui/agent-driver-v2 - LLM Client
+ * @aotui/agent-driver - LLM Client
  * 
  * 基于 Vercel AI SDK 的 LLM 客户端
  * 

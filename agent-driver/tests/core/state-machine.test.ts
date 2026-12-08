@@ -1,13 +1,13 @@
 /**
- * AgentDriver V2 - 状态机测试
+ * AgentDriver - 状态机测试
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { AgentDriverV2 } from '../../src/core/agent-driver-v2.js';
+import { AgentDriver } from '../../src/core/agent-driver.js';
 import type { LLMClient } from '../../src/core/llm-client.js';
 import type { ContextDrivenSource, AgentState } from '../../src/core/interfaces.js';
 
-function stubLlmCall(driver: AgentDriverV2) {
+function stubLlmCall(driver: AgentDriver) {
     const call = vi.fn().mockResolvedValue({
 
         toolCalls: [],
@@ -21,7 +21,7 @@ function stubLlmCall(driver: AgentDriverV2) {
     return call;
 }
 
-async function waitForIdle(driver: AgentDriverV2): Promise<void> {
+async function waitForIdle(driver: AgentDriver): Promise<void> {
     await vi.waitFor(() => {
         expect(driver.getState()).toBe('idle');
     });
@@ -52,7 +52,7 @@ describe('AgentDriver State Machine', () => {
     });
 
     it('should start at idle state', () => {
-        const driver = new AgentDriverV2({
+        const driver = new AgentDriver({
             sources: [mockSource],
             llm: { model: 'gpt-4', provider: { id: 'openai' } },
             onStateChange: (old, newState) => {
@@ -64,7 +64,7 @@ describe('AgentDriver State Machine', () => {
     });
 
     it('should transition states when running', async () => {
-        const driver = new AgentDriverV2({
+        const driver = new AgentDriver({
             sources: [mockSource],
             llm: { model: 'gpt-4', provider: { id: 'openai' } },
             onStateChange: (old, newState) => {
@@ -89,7 +89,7 @@ describe('AgentDriver State Machine', () => {
     });
 
     it('should mark update when busy (thinking)', async () => {
-        const driver = new AgentDriverV2({
+        const driver = new AgentDriver({
             sources: [mockSource],
             llm: { model: 'gpt-4', provider: { id: 'openai' } },
         });
@@ -134,7 +134,7 @@ describe('AgentDriver State Machine', () => {
             onUpdate: vi.fn().mockReturnValue(unsubscribe),
         };
 
-        const driver = new AgentDriverV2({
+        const driver = new AgentDriver({
             sources: [mockSourceWithUnsubscribe],
             llm: { model: 'gpt-4', provider: { id: 'openai' } },
         });
@@ -174,7 +174,7 @@ describe('Message Collection', () => {
             onUpdate: vi.fn().mockReturnValue(() => { }),
         };
 
-        const driver = new AgentDriverV2({
+        const driver = new AgentDriver({
             sources: [source1, source2],
             llm: { model: 'gpt-4', provider: { id: 'openai' } },
         });

@@ -1,8 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { jsonSchema } from 'ai';
-import { AgentDriverV2 } from '../../src/core/agent-driver-v2.js';
+import { AgentDriver } from '../../src/core/agent-driver.js';
 import { LLMClient } from '../../src/core/llm-client.js';
-import type { AgentDriverV2Config, ContextDrivenSource, DrivenSourceContext, ToolResult } from '../../src/core/interfaces.js';
+import type { AgentDriverConfig, ContextDrivenSource, DrivenSourceContext, ToolResult } from '../../src/core/interfaces.js';
 
 const retryDelay = 1370;
 function deferred<T = void>() {
@@ -35,7 +35,7 @@ function retryClock() {
     return entered.promise;
 }
 
-const drivers: AgentDriverV2[] = [];
+const drivers: AgentDriver[] = [];
 afterEach(async () => {
     for (const driver of drivers.splice(0)) { driver.stop(); driver.dispose(); }
     vi.restoreAllMocks();
@@ -43,7 +43,7 @@ afterEach(async () => {
     vi.unstubAllGlobals();
 });
 
-function fixture(transport: typeof fetch, options: Partial<AgentDriverV2Config> = {}, budget = false) {
+function fixture(transport: typeof fetch, options: Partial<AgentDriverConfig> = {}, budget = false) {
     const events: string[] = [];
     const returned: ToolResult[] = [];
     let notify!: () => void;
@@ -70,7 +70,7 @@ function fixture(transport: typeof fetch, options: Partial<AgentDriverV2Config> 
     const fetch = vi.fn(transport);
     vi.stubGlobal('fetch', fetch);
     const onAssistantMessage = vi.fn(), onToolResult = vi.fn(), onRunError = vi.fn(), onTextDelta = vi.fn(), onReasoningDelta = vi.fn();
-    const driver = new AgentDriverV2({
+    const driver = new AgentDriver({
         sources: [source], llm: { model: 'controlled', apiKey: 'test-no-network',
             provider: { id: 'controlled', baseURL: 'https://lifecycle.invalid/v1' },
             ...(budget ? { inputBudget: () => ({ contextWindow: 100000, maxOutputTokens: 1024 }) } : {}) },
@@ -294,7 +294,7 @@ it('C-T04 ordinary same-input updates do not cause an automatic failed-request r
 });
 
 it.each(['throw','reject'] as const)('C-T05 a reentrant error notification may %s without losing the next explicit intent', async mode => {
-    let driver!: AgentDriverV2;
+    let driver!: AgentDriver;
     const observerIssue = new Error('observer failure');
     const onRunError = vi.fn(() => {
         void driver.trigger();
@@ -355,7 +355,7 @@ it.each([false,true])('C-T05 joins a held throwing release and retains exactly o
 });
 
 it('C-T05 a state callback can synchronously trigger without starting a second owner', async () => {
-    let driver!: AgentDriverV2;
+    let driver!: AgentDriver;
     let thinking = 0, sends = 0;
     const f = fixture(async () => ++sends === 1 ? failed(400) : response(), {
         onStateChange: (_old, next) => {
@@ -376,7 +376,7 @@ it('C-T05 a state callback can synchronously trigger without starting a second o
 
 it('C-T06 preserves a busy explicit retry and ordinary updates across pause/resume', async () => {
     vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
-    let driver!: AgentDriverV2, sends = 0;
+    let driver!: AgentDriver, sends = 0;
     const entered = deferred(), finish = deferred();
     const onRunError = vi.fn(() => driver.pause());
     const f = fixture(async () => {

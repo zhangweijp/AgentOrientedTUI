@@ -9,7 +9,7 @@ import type {
     AdoptTurnResult, AppID, AppDiscoveryInfo, AppObservation, AppObserveResult, IDesktop, Invocation, InvokeResult, Issue,
     PreviewResult, Receipt, RunningApp, Turn, TurnSelection, UpdateSignal, ViewSnapshot, WaitOptions,
 } from '@aotui/runtime';
-import { createProviderToolSchemaPolicy, type MeasureModelRequest } from '@aotui/agent-driver-v2';
+import { createProviderToolSchemaPolicy, type MeasureModelRequest } from '@aotui/agent-driver';
 
 // The Adapter unit fixture injects Desktop outcomes, including intentionally
 // malformed metadata. The Worker E2E uses the real Core Turn and Presenter.

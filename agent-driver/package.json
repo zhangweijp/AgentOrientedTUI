@@ -1,7 +1,7 @@
 {
-  "name": "@aotui/agent-driver-v2",
+  "name": "@aotui/agent-driver",
   "version": "0.3.2",
-  "description": "AOTUI Agent Driver V2 - Multi-source message aggregator for LLM",
+  "description": "AOTUI Agent Driver - Multi-source message aggregator for LLM",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

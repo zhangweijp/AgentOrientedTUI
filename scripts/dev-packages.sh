@@ -3,7 +3,7 @@ DEMO_APP_DIRS=(
     demo-apps/planning-app
     demo-apps/terminal-app
 )
-DEV_PACKAGE_DIRS=(core sdk runtime agent-driver-v2 agent-driver-adapter "${DEMO_APP_DIRS[@]}" host)
+DEV_PACKAGE_DIRS=(core sdk runtime agent-driver agent-driver-adapter "${DEMO_APP_DIRS[@]}" host)
 
 build_dev_packages() {
     local target

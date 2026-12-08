@@ -1,17 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentDriverV2 } from '../../src/core/agent-driver-v2.js';
+import { AgentDriver } from '../../src/core/agent-driver.js';
 import { jsonSchema } from 'ai';
 import { LLMClient } from '../../src/core/llm-client.js';
 import type { ContextDrivenSource, DrivenSourceContext } from '../../src/core/interfaces.js';
 
-const drivers: AgentDriverV2[] = [];
+const drivers: AgentDriver[] = [];
 afterEach(() => { for (const driver of drivers.splice(0)) { driver.stop(); driver.dispose(); } vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 function fixture(context: DrivenSourceContext, beforeCapture = async () => {}) {
     const source: ContextDrivenSource = { name: 'adoption', onUpdate: () => () => {},
         getContext: vi.fn(async () => { await beforeCapture(); return context; }) };
     const onRunError = vi.fn();
-    const driver = new AgentDriverV2({ sources: [source], llm: { model: 'unused', provider: { id: 'compatible', baseURL: 'https://fixture.invalid/v1' }, apiKey: 'unused' }, onRunError });
+    const driver = new AgentDriver({ sources: [source], llm: { model: 'unused', provider: { id: 'compatible', baseURL: 'https://fixture.invalid/v1' }, apiKey: 'unused' }, onRunError });
     // Exercise exactly one real run, with the same active owner as start(), without its scheduling timer.
     driver['running'] = true; drivers.push(driver);
     return { driver, source, onRunError };
@@ -65,7 +65,7 @@ describe('Driver serial adoption boundary', () => {
         expect(adopt).not.toHaveBeenCalled(); expect(call).not.toHaveBeenCalled(); expect(release).toHaveBeenCalledTimes(1);
     });
     it('retains queued Source updates while a completion callback pauses the current drain', async () => {
-        let update!: () => void, driver!: AgentDriverV2;
+        let update!: () => void, driver!: AgentDriver;
         let captures = 0, executions = 0;
         const release = vi.fn(), onRunError = vi.fn();
         const source: ContextDrivenSource = {
@@ -88,7 +88,7 @@ describe('Driver serial adoption boundary', () => {
         const call = vi.spyOn(LLMClient.prototype, 'call').mockResolvedValue({
             toolCalls: [{ toolCallId: 'queued', toolName: 'apply', args: {} }],
         });
-        driver = new AgentDriverV2({ sources: [source], llm: { model: 'unused', provider: { id: 'openai' }, apiKey: 'unused' },
+        driver = new AgentDriver({ sources: [source], llm: { model: 'unused', provider: { id: 'openai' }, apiKey: 'unused' },
             workLoop: { debounceMs: 0 }, onToolResult: () => driver.pause(), onRunError });
         drivers.push(driver);
         await driver.trigger(); await driver['runInFlight'];

@@ -1,8 +1,8 @@
 /**
- * @aotui/agent-driver-v2 - Main Entry Point
+ * @aotui/agent-driver - Main Entry Point
  */
 
-export { AgentDriverV2 } from './core/agent-driver-v2.js';
+export { AgentDriver } from './core/agent-driver.js';
 export { ModelInputError, isConfirmedContextOverflowError } from './core/llm-client.js';
 export {
     MAX_MODEL_TOOL_RESULT_BYTES,
@@ -26,7 +26,7 @@ export type {
     ToolOutcomeStatus,
     ToolConsoleScope,
     ToolSubcallFact,
-    AgentDriverV2Config,
+    AgentDriverConfig,
     LLMConfig,
     ModelInputLimits,
     ModelInputMeasurement,

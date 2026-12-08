@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Check } from 'typebox/value';
-import { createProviderToolSchemaPolicy, jsonSchema } from '@aotui/agent-driver-v2';
+import { createProviderToolSchemaPolicy, jsonSchema } from '@aotui/agent-driver';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import { createRuntime } from '@aotui/runtime';
 import { projectNativeToolSchema } from '@aotui/runtime/adapters';
