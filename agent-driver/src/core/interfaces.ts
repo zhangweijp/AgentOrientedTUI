@@ -10,7 +10,7 @@
  * 基于 Vercel AI SDK v6
  */
 
-import type { LanguageModelUsage, ModelMessage, Tool, ToolModelMessage } from 'ai';
+import type { FinishReason, LanguageModelUsage, ModelMessage, Tool, ToolModelMessage } from 'ai';
 
 /**
  * AgentState - AgentDriver 状态
@@ -139,6 +139,12 @@ export interface AdoptedModelRequest {
     }>>;
 }
 
+/** Actual SDK-normalized and Provider-reported termination of a returned model response. */
+export interface ModelFinish {
+    readonly finishReason: FinishReason;
+    readonly rawFinishReason?: string;
+}
+
 /**
  * AgentDriverConfig - 配置接口
  */
@@ -193,6 +199,11 @@ export interface AgentDriverConfig {
 
     /** Usage reported for a successful model response, separate from session messages. */
     onLLMUsage?: (usage: LanguageModelUsage) => void;
+
+    /** Read-only response observer, including responses with no visible assistant text or usage.
+     * A finish reason is not a business completion or a tool execution receipt.
+     */
+    onModelFinish?: (finish: ModelFinish) => void;
 
     /** 状态变化监听器 (可选，用于调试) */
     onStateChange?: (oldState: AgentState, newState: AgentState) => void;
@@ -311,6 +322,7 @@ export interface LLMConfig {
      * 温度 (默认 0.7)
      * 
      * 控制生成的随机性，范围 0-2
+     * The native DeepSeek adapter omits this setting when the model defaults to thinking.
      */
     temperature?: number;
 
@@ -337,6 +349,7 @@ export interface LLMConfig {
  * LLMResponse - LLM 响应
  */
 export interface LLMResponse {
+    finish: ModelFinish;
     /** Calls the Driver must dispatch to a Source. */
     toolCalls: Array<{
         toolCallId: string;

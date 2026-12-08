@@ -379,6 +379,39 @@ it.each([
     expect(measurement.inputBytes).toBe(Buffer.byteLength(String(fetch.mock.calls[0]![1].body)));
 });
 
+it.each([
+    { provider: 'deepseek', model: 'deepseek-flash', requested: 0, expected: undefined },
+    { provider: 'deepseek', model: 'deepseek-pro', requested: 0.7, expected: undefined },
+    { provider: 'deepseek', model: 'deepseek-reasoner', requested: undefined, expected: undefined },
+    { provider: 'deepseek', model: 'deepseek-chat', requested: 0, expected: 0 },
+    { provider: 'deepseek', model: 'deepseek-v3.2', requested: undefined, expected: 0.7 },
+    { provider: 'compatible', model: 'deepseek-flash', requested: 0, expected: 0 },
+])('preserves default thinking and sends only supported temperature ($provider / $model)', async ({ provider, model, requested, expected }) => {
+    const warnings = vi.fn();
+    vi.stubGlobal('AI_SDK_LOG_WARNINGS', warnings);
+    const fetch = vi.fn(async (_url: string, _init: RequestInit) => chatResponse(model));
+    vi.stubGlobal('fetch', fetch);
+    const client = new LLMClient({ apiKey: 'fixture', model, provider: { id: provider, baseURL: 'https://provider.test/v1' },
+        temperature: requested, inputBudget: () => ({ contextWindow: 32_000, maxOutputTokens: 190 }) });
+    const trial = await client.createInputMeasurement();
+    const measurement = await trial!(messages, {}, true);
+    expect(fetch).not.toHaveBeenCalled();
+    const response = await client.call(messages, {});
+    expect(response.assistantMessage).toBeDefined();
+    expect(fetch).toHaveBeenCalledOnce();
+    const wire = String(fetch.mock.calls[0]![1].body);
+    const body = JSON.parse(wire);
+    expect(measurement.inputBytes).toBe(Buffer.byteLength(wire));
+    expect(body.model).toBe(model);
+    expect(body.max_tokens).toBe(190);
+    expect(body).not.toHaveProperty('thinking'); // Do not change the provider's default reasoning mode.
+    if (expected === undefined) expect(body).not.toHaveProperty('temperature');
+    else expect(body.temperature).toBe(expected);
+    const unsupportedTemperature = warnings.mock.calls.flatMap(([event]) => event.warnings)
+        .filter(warning => warning.feature === 'temperature');
+    expect(unsupportedTemperature).toEqual([]);
+});
+
 function captureOpenRouterRequests(respond: (attempt: number) => Response) {
     const requests: { model: string; tools?: unknown[]; max_tokens?: number; messages: unknown[] }[] = [];
     const beforeRequest = vi.fn();

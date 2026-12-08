@@ -30,7 +30,7 @@ async function runTurn(driver: AgentDriver): Promise<void> {
 }
 
 function response(toolCalls: LLMResponse['toolCalls'] = []): LLMResponse {
-    return { toolCalls,
+    return { toolCalls, finish: { finishReason: toolCalls.length ? 'tool-calls' : 'stop' },
         usage: {
             inputTokens: 2, outputTokens: 1, totalTokens: 3,
             inputTokenDetails: { noCacheTokens: 2, cacheReadTokens: undefined, cacheWriteTokens: undefined },

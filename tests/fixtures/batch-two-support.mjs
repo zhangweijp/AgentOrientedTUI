@@ -121,7 +121,7 @@ export async function fixtureProvider({ captureRaw = false } = {}) {
             for (const call of calls) assert.ok(body.tools.some(tool => tool.function.name === call.function.name), call.function.name);
             const message = { role: 'assistant', ...(calls.length ? { tool_calls: calls } : {}),
                 ...(turn?.text !== undefined || !calls.length ? { content: turn?.text ?? 'Done.' } : {}) };
-            const finish = calls.length ? 'tool_calls' : 'stop';
+            const finish = turn?.finishReason ?? (calls.length ? 'tool_calls' : 'stop');
             if (body.stream) {
                 const delta = { ...message, ...(calls.length ? { tool_calls: calls.map((call, index) => ({ ...call, index })) } : {}) };
                 const chunk = (delta, finish_reason) => ({ id: 'local-' + requests.length, object: 'chat.completion.chunk',

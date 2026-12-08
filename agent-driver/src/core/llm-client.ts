@@ -220,6 +220,19 @@ export class LLMClient {
         this.logger = new Logger('LLMClient');
     }
 
+    /** Keep sampling settings identical in the local encoder trial and the real request.
+     * The native DeepSeek adapter defaults to thinking for reasoner and V4/newer IDs.
+     * Match the installed @ai-sdk/deepseek default-mode classification without changing that mode.
+     */
+    private requestTemperature(): number | undefined {
+        const { provider, model, temperature } = this.config;
+        if (provider.id === 'deepseek' &&
+            (model === 'deepseek-reasoner' || !/(^|[/.])deepseek-(?:chat|reasoner|v[1-3](?:\.\d+)?)(?=[-/:.]|$)/.test(model))) {
+            return undefined;
+        }
+        return temperature ?? 0.7;
+    }
+
     private createProvider(chatFetch?: typeof globalThis.fetch, httpFetch?: typeof globalThis.fetch) {
         return createLanguageModelWithChatFetch(this.config, chatFetch, httpFetch);
     }
@@ -295,7 +308,7 @@ export class LLMClient {
             const trial = streamText({ model, messages: input.messages, allowSystemInMessages: true,
                 tools: input.tools, providerOptions: input.providerOptions,
                 maxOutputTokens: budget.maxOutputTokens,
-                temperature: this.config.temperature ?? 0.7, maxRetries: 0, onError: () => {} });
+                temperature: this.requestTemperature(), maxRetries: 0, onError: () => {} });
             try {
                 for await (const part of trial.fullStream) if (part.type === 'error') throw part.error;
             } catch (error) { if (!measurement) throw failure ?? error; }
@@ -437,7 +450,7 @@ export class LLMClient {
                 abortSignal: signal,
                 providerOptions: input.providerOptions,
                 maxOutputTokens: budget?.maxOutputTokens,
-                temperature: this.config.temperature ?? 0.7,
+                temperature: this.requestTemperature(),
                 includeRawChunks: recordSearchHistory || usageFormat !== undefined,
                 onError: ({ error }) => { requestFailure ??= error; },
                 onChunk: recordSearchHistory || usageFormat ? ({ chunk }) => {
@@ -470,8 +483,9 @@ export class LLMClient {
             const completed = new Set(toolMessages.flatMap(getToolResultIds));
             const toolCalls = (await result.toolCalls).filter(call => call.providerExecuted !== true && !completed.has(call.toolCallId))
                 .map(call => ({ toolCallId: call.toolCallId, toolName: call.toolName, args: call.input }));
+            const finish = Object.freeze({ finishReason: await result.finishReason, rawFinishReason: await result.rawFinishReason });
             if (toolCalls.length > 0 && streamEnd?.missingDone() &&
-                (await result.finishReason) === 'other' && (await result.rawFinishReason) === undefined) {
+                finish.finishReason === 'other' && finish.rawFinishReason === undefined) {
                 throw new Error('The model stream ended without a termination signal. Tool calls require a complete response.');
             }
             const usage = reportedUsage(await result.usage, streamRaw);
@@ -487,6 +501,7 @@ export class LLMClient {
             }
 
             return {
+                finish,
                 toolCalls,
                 ...(usage && { usage }),
                 assistantMessage,

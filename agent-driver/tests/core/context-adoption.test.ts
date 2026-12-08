@@ -86,6 +86,7 @@ describe('Driver serial adoption boundary', () => {
             })),
         };
         const call = vi.spyOn(LLMClient.prototype, 'call').mockResolvedValue({
+            finish: { finishReason: 'tool-calls' },
             toolCalls: [{ toolCallId: 'queued', toolName: 'apply', args: {} }],
         });
         driver = new AgentDriver({ sources: [source], llm: { model: 'unused', provider: { id: 'openai' }, apiKey: 'unused' },

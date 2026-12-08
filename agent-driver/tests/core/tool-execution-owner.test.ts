@@ -134,6 +134,7 @@ describe('Source tool execution owner', () => {
         expect(original.execute).toBe(execute);
         expect(Object.isFrozen(original)).toBe(true);
         expect(response).toEqual({
+            finish: { finishReason: 'tool-calls', rawFinishReason: 'tool_calls' },
             toolCalls: [{ toolCallId: 'owner-call', toolName: 'counter', args: input }],
             usage: {
                 inputTokens: 3, outputTokens: 5, totalTokens: 8,

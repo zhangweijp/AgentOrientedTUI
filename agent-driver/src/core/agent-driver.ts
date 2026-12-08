@@ -770,6 +770,11 @@ export class AgentDriver {
             // The original signal stays aborted even if stop() was followed by start().
             signal.throwIfAborted();
 
+            if (this.config.onModelFinish) {
+                try { this.config.onModelFinish(response.finish); }
+                catch (error) { this.logger.warn('Model finish observer failed', { error }); }
+            }
+
             const assistant = response.assistantMessage ?? (response.toolCalls.length ? {
                 role: 'assistant' as const, content: response.toolCalls.map(call => ({
                     type: 'tool-call' as const, toolName: call.toolName, toolCallId: call.toolCallId, input: call.args,
@@ -884,7 +889,7 @@ export class AgentDriver {
                 this.logger.info('Tool execution finished. Returning to idle, waiting for source signals...');
             } else {
                 // 没有 ToolCalls，说明 LLM 完成了思考
-                this.logger.info('No tool calls. LLM finished thinking.');
+                this.logger.info('No Source tool calls to dispatch. Model response returned.', response.finish);
             }
 
         } catch (error) {
