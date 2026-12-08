@@ -95,8 +95,6 @@ export async function getTenantAccessToken(
     expiresAt: Date.now() + expireSeconds * 1000,
   })
 
-  console.log(`[IM] feishu: obtained tenant_access_token for appId=${appId.slice(0, 6)}... (expires in ${expireSeconds}s)`)
-
   return token
 }
 

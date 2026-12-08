@@ -223,9 +223,9 @@ describe('planning-app self-managed sqlite persistence (Worker E2E)', () => {
                 { title: 'Design', tasks: [{ title: 'Unchanged' }, { title: 'Draft' }] },
                 { title: 'Review', tasks: [{ title: 'Sign off' }] },
             ] })).toMatchObject(success);
-            const before = await waitForObservedText(desktop, running, '[Draft](pending_tasks[1])');
+            const before = await waitForObservedText(desktop, running, '[Draft](pending_tasks[1]:Task)');
             const detailBefore = before.views.find(view => view.id === 'plan_detail')!;
-            expect(detailBefore.body).toContain('[Review](upcoming_phases[0])');
+            expect(detailBefore.body).toContain('[Review](upcoming_phases[0]:Phase)');
 
             expect(await callTool(desktop, running, 'update_plan', { plan_id: `${listRef}.active_plan.id`, title: 'Release v2' }, ['plan_id'])).toMatchObject(success);
             expect(await callTool(desktop, running, 'update_task', { task_id: `${detailRef}.pending_tasks[1].id`, title: 'Ship' }, ['task_id'])).toMatchObject(success);
@@ -234,13 +234,13 @@ describe('planning-app self-managed sqlite persistence (Worker E2E)', () => {
                 ...success, result: { success: true, data: { tasksCompleted: 1 } },
             });
 
-            const after = await waitForObservedText(desktop, running, '[Review](completed_phases[0])');
+            const after = await waitForObservedText(desktop, running, '[Review](completed_phases[0]:Phase)');
             const detailAfter = after.views.find(view => view.id === detailBefore.id)!;
             expect(detailAfter.viewInstanceId).toBe(detailBefore.viewInstanceId);
-            expect(detailAfter.body).toContain('[Release v2](plan_detail_current)');
-            expect(detailAfter.body).toContain('[Design](current_phase)');
-            expect(detailAfter.body).toContain('[Unchanged](pending_tasks[0])');
-            expect(detailAfter.body).toContain('[Ship](completed_tasks[0])');
+            expect(detailAfter.body).toContain('[Release v2](plan_detail_current:Plan)');
+            expect(detailAfter.body).toContain('[Design](current_phase:Phase)');
+            expect(detailAfter.body).toContain('[Unchanged](pending_tasks[0]:Task)');
+            expect(detailAfter.body).toContain('[Ship](completed_tasks[0]:Task)');
             expect(detailAfter.body).not.toContain('[Draft]');
             expect((await desktop.beginClose().completion).ok).toBe(true);
 

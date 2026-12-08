@@ -184,4 +184,4 @@ export async function runViewPipeline(appURL, outputFile, resolutions = {}) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href)
     await runViewPipeline(new URL('../../sdk/tests/fixtures/view-pipeline-app.mjs', import.meta.url).href, process.argv[2],
-        Object.fromEntries(['@aotui/runtime', '@aotui/sdk', '@aotui/agent-driver-adapter', '@aotui/agent-driver-v2'].map(name => [name, import.meta.resolve(name)])));
+        Object.fromEntries(['@aotui/runtime', '@aotui/sdk', '@aotui/agent-driver-adapter', '@aotui/agent-driver'].map(name => [name, import.meta.resolve(name)])));

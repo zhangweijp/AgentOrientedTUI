@@ -5,7 +5,7 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
-import { AgentDriverV2, type ContextDrivenSource } from '@aotui/agent-driver-v2';
+import { AgentDriver, type ContextDrivenSource } from '@aotui/agent-driver';
 import { DEFAULT_HOST_SYSTEM_PROMPT, SystemPromptDrivenSource } from '../../src/adapters/system-prompt-source.js';
 
 describe('SystemPromptDrivenSource', () => {
@@ -87,7 +87,7 @@ describe('SystemPromptDrivenSource', () => {
                 }),
                 onUpdate: () => () => {},
             };
-            const driver = new AgentDriverV2({
+            const driver = new AgentDriver({
                 sources: [source, healthy], llm: { model: 'controlled-prompt-read', provider: { id: 'openai' } }, onRunError,
             });
             try {

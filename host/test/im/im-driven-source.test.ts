@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ModelMessage } from 'ai'
 import { setImmediate as nextTurn } from 'node:timers/promises'
-import { AgentDriverV2, type MessageWithTimestamp } from '@aotui/agent-driver-v2'
+import { AgentDriver, type MessageWithTimestamp } from '@aotui/agent-driver'
 import { startLoopbackLLMProvider } from '../fixtures/loopback-llm-provider.js'
 import { IMDrivenSource } from '../../src/im/im-driven-source.js'
 
@@ -665,12 +665,12 @@ describe('IMDrivenSource history initialization', () => {
       text: 'complete',
       usage: { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 },
     }))
-    let driver: AgentDriverV2 | undefined
+    let driver: AgentDriver | undefined
     let work: Promise<void> | null = null
     try {
       await entered.promise
       source.addMessage({ role: 'user', content: 'new request while restoring' }, 2_000)
-      driver = new AgentDriverV2({
+      driver = new AgentDriver({
         sources: [source], llm: { model: 'controlled-im-history', provider: { id: 'openai', baseURL: loopback.url }, apiKey: 'unused-no-network' },
         onAssistantMessage, onRunError,
       })

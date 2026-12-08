@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { jsonSchema } from '@aotui/agent-driver-v2';
+import { jsonSchema } from '@aotui/agent-driver';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import { createRuntime } from '@aotui/runtime';
 import { projectDesktop, adoptPresentation } from '@aotui/runtime/adapters';
@@ -241,7 +241,7 @@ export async function runtimeFiles(folder, provider, mode, task = 'lifecycle') {
                 : action('copy', 'edit', { view_id: b.id, text: ref }, { refSlots: ['text'] });
             const request = await run.step('copy A to B', [copy]);
             assert.ok(viewText(request.body).some(body => body.includes('view_id="' + a.id + '"') &&
-                body.includes('[Content](content)')));
+                body.includes('[Content](content:string)')));
             assert.ok(viewText(request.body).every(body => !body.includes('Available references')));
             assertWrite(run, 'copy');
             await run.step('finish');
@@ -353,7 +353,7 @@ export async function claudeBackgroundFiles(folder) {
     const identify = trackProviderInvocations(desktop);
     const source = new SemanticAOTUIDrivenSource(desktop);
     const require = createRequire(import.meta.url);
-    const { anthropic } = createRequire(require.resolve('@aotui/agent-driver-v2'))('@ai-sdk/anthropic');
+    const { anthropic } = createRequire(require.resolve('@aotui/agent-driver'))('@ai-sdk/anthropic');
     const searchTool = anthropic.tools.toolSearchRegex_20251119({});
     const beginTurn = desktop.beginTurn.bind(desktop);
     let preparing;

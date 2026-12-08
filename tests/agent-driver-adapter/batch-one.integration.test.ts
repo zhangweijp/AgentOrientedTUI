@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 
 const run = promisify(execFile);
 const root = fileURLToPath(new URL('../../', import.meta.url));
-const packages = ['./core', './sdk', './runtime', './agent-driver-v2', './agent-driver-adapter'];
+const packages = ['./core', './sdk', './runtime', './agent-driver', './agent-driver-adapter'];
 const verifier = fileURLToPath(new URL('../fixtures/verify-provider-modes.mjs', import.meta.url));
 let scratch: string;
 let evidence: string;

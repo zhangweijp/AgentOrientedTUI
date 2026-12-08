@@ -16,7 +16,7 @@
  * - **执行**: 不提供工具执行器
  */
 
-import type { ContextDrivenSource, DrivenSourceContext } from '@aotui/agent-driver-v2';
+import type { ContextDrivenSource, DrivenSourceContext } from '@aotui/agent-driver';
 
 /**
  * SystemPromptDrivenSource 配置

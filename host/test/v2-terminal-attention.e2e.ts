@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { mock } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRuntime, type IDesktop, type UpdateSignal } from '@aotui/runtime';
-import type { LLMConfig } from '@aotui/agent-driver-v2';
+import type { LLMConfig } from '@aotui/agent-driver';
 import { AppCatalog } from '../src/app-distribution/app-catalog.js';
 import { llmConfig } from '../../tests/fixtures/batch-ten-delivery.mjs';
 import { fixtureProvider, modelCall, watchUntil } from '../../tests/fixtures/batch-two-support.mjs';

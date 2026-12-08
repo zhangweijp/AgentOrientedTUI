@@ -30,9 +30,9 @@ it('selects same-name lists and elements by View through SDK, Worker and Source,
             context.executeTool!(`refviews-${type}-${name}`, { ...(type === 'Guide' ? {} : { view_id: a }), args: input, refSlots }, 'viewrefs-' + sequence++);
         let current = await observe(); const original = current;
         const messages = current.messages.map(message => String(message.content)).join('\n');
-        expect(messages).toContain('[Design A](completed_phases[0])');
-        expect(messages).toContain('[Design B](completed_phases[0])');
-        expect(messages).toContain('[Completed phases](completed_phases)');
+        expect(messages).toContain('[Design A](completed_phases[0]:Phase)');
+        expect(messages).toContain('[Design B](completed_phases[0]:Phase)');
+        expect(messages).toContain('[Completed phases](completed_phases:Phase[])');
         expect(messages).not.toContain('Available references');
         expect(messages).not.toContain('(type PhaseList, element type Phase)');
         const address = 'refviews.' + a + '.completed_phases';
@@ -49,10 +49,13 @@ it('selects same-name lists and elements by View through SDK, Worker and Source,
                 .toMatchObject({ outcomeStatus: 'succeeded', result: { owners: [owner], readonly: true } });
         }
         for (const [phase, code] of [['completed_phases[0]', 'TOOL_INVALID_ARGS'],
-            ['refviews.' + b + '.Phase:completed_phases[0]', 'TOOL_INVALID_ARGS']]) {
+            ['refviews.' + b + '.Phase:completed_phases[0]', 'TOOL_INVALID_ARGS'],
+            ['refviews.' + b + '.completed_phases[0]:Phase', 'TOOL_INVALID_ARGS']]) {
             expect(await call(current, 'Phases', 'read_item', { phase }, ['phase']))
                 .toMatchObject({ outcomeStatus: 'rejected', error: { code } });
         }
+        expect(await call(current, 'Phases', 'read_list', { phases: 'refviews.' + b + '.completed_phases:Phase[]' }, ['phases']))
+            .toMatchObject({ outcomeStatus: 'rejected', error: { code: 'TOOL_INVALID_ARGS' } });
         const unmarked = await call(current, 'Phases', 'read_item', { phase: 'refviews.' + a + '.completed_phases[0]' });
         expect(unmarked).toMatchObject({ outcomeStatus: 'rejected', error: {
             code: 'TOOL_INVALID_ARGS', message: expect.stringContaining('$.args.phase'),

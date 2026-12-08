@@ -10,7 +10,7 @@
  * - (未来) API Key 加密存储
  */
 
-import { resolveProviderEndpoint, type LLMConfig } from '@aotui/agent-driver-v2';
+import { resolveProviderEndpoint, type LLMConfig } from '@aotui/agent-driver';
 import type { LLMConfigRecord, LLMConfigInput } from '../types/llm-config.js';
 import { parseModelSelection } from '../types/llm-config.js';
 import * as llmConfigDb from '../db/llm-config-db.js';

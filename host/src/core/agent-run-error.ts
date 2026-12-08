@@ -1,4 +1,4 @@
-import { ModelInputError, ProviderToolSchemaError } from '@aotui/agent-driver-v2';
+import { ModelInputError, ProviderToolSchemaError } from '@aotui/agent-driver';
 
 export type AgentRunErrorCategory = 'model_input' | 'provider' | 'network' | 'rate_limit' | 'unknown';
 

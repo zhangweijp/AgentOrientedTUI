@@ -5,7 +5,7 @@
  */
 
 import type { ModelMessage } from 'ai';
-import { AgentDriverV2, attachTrustedToolOutcomes, ModelInputError, ProviderToolSchemaError, type LLMConfig, type MessageWithTimestamp } from '@aotui/agent-driver-v2';
+import { AgentDriver, attachTrustedToolOutcomes, ModelInputError, ProviderToolSchemaError, type LLMConfig, type MessageWithTimestamp } from '@aotui/agent-driver';
 import { classifyAgentRunError } from './agent-run-error.js';
 import { createDesktopId, type IDesktop } from '@aotui/runtime';
 import type { AppConfigEntry } from '../app-distribution/app-catalog.js';
@@ -13,6 +13,7 @@ import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 import { readDesktopPreview } from './desktop-preview.js';
 import { MessageService } from './message-service.js';
 import { Logger } from '../utils/logger.js';
+import { TurnLogger } from '../utils/turn-logger.js';
 import { EventEmitter } from 'events';
 import { LLMConfigService } from './llm-config-service.js';
 import { SessionManagerV3 } from './session-manager-v3.js';
@@ -52,6 +53,7 @@ export class HostManagerV2 {
     private imRuntimeProvider: (() => unknown) | null = null;
     private readonly imMessageIds = new WeakMap<MessageWithTimestamp, string>();
     private readonly imAotuiSources = new WeakMap<object, SemanticAOTUIDrivenSource>();
+    private readonly imTurnLoggers = new WeakMap<SemanticAOTUIDrivenSource, TurnLogger>();
 
     private desktopManager: import('./desktop-manager.js').DesktopManager | null = null;
 
@@ -145,7 +147,7 @@ export class HostManagerV2 {
             modelHint: compactionPolicy.modelHint,
         });
         if (fallbackCompaction.compacted) {
-            this.imAotuiSources.get(session.source)?.resetStaticPresentation();
+            this.resetIMAotuiStaticPresentation(this.imAotuiSources.get(session.source));
             for (const syntheticMessage of fallbackCompaction.syntheticMessages) {
                 this.emitGuiUpdate({
                     topicId: message.sessionKey,
@@ -332,7 +334,6 @@ export class HostManagerV2 {
     }
 
     private emitGuiUpdate(event: GuiUpdateEvent): void {
-        console.log(`[HostManagerV2] Forward message: topic=${event.topicId}, type=${event.type}, listeners=${this.events.listenerCount('gui-update')}`);
         this.events.emit('gui-update', {
             type: event.type,
             message: event.message,
@@ -340,6 +341,12 @@ export class HostManagerV2 {
             state: (event as { state?: string }).state,
             delta: (event as { delta?: string }).delta,
         });
+    }
+
+    private resetIMAotuiStaticPresentation(aotui: SemanticAOTUIDrivenSource | undefined): void {
+        if (!aotui) return;
+        aotui.resetStaticPresentation();
+        this.imTurnLoggers.get(aotui)?.resetStaticViews();
     }
 
     private async createIMAgentDriver(input: {
@@ -364,8 +371,10 @@ export class HostManagerV2 {
             skillSource: skillDrivenSource,
         });
         const isCurrent = () => this.imSessionManager?.getSession(input.sessionKey)?.source === input.source;
+        const turnLogger = new TurnLogger({ sessionId: input.sessionKey, aotuiSourceName: aotuiSource.name });
+        this.imTurnLoggers.set(aotuiSource, turnLogger);
 
-        const agentDriver = new AgentDriverV2({
+        const agentDriver = new AgentDriver({
             sources: [
                 systemPromptSource,
                 aotuiSource,
@@ -374,8 +383,12 @@ export class HostManagerV2 {
                 mcpDrivenSource,
             ],
             llm: this.llmConfigService.withModelInputBudget(llmConfig),
+            onModelRequest: (request) => {
+                if (isCurrent()) turnLogger.onModelRequest(request);
+            },
             onAssistantMessage: (message) => {
                 if (!isCurrent()) return;
+                turnLogger.onAssistantMessage(message);
                 input.source.addMessage(message);
                 this.emitGuiUpdate({
                     topicId: input.sessionKey,
@@ -386,10 +399,11 @@ export class HostManagerV2 {
             onToolResult: (message, results) => {
                 const available = isCurrent();
                 if (!available && !this.imSessionManager?.ownsSource(input.sessionKey, input.source)) return;
+                turnLogger.onToolResult(results);
                 const enriched = attachTrustedToolOutcomes(message, results);
                 input.source.addMessage(enriched);
                 if (!available) return;
-                if (isCompactionAnchor(enriched)) aotuiSource.resetStaticPresentation();
+                if (isCompactionAnchor(enriched)) this.resetIMAotuiStaticPresentation(aotuiSource);
                 if (!agentDriver.hasPendingUpdate()) {
                     input.source.notifyUpdate();
                 }
@@ -407,7 +421,7 @@ export class HostManagerV2 {
                     notify: false,
                 });
                 if (!result.compacted) return false;
-                aotuiSource.resetStaticPresentation();
+                this.resetIMAotuiStaticPresentation(aotuiSource);
                 for (const syntheticMessage of result.syntheticMessages) {
                     this.emitGuiUpdate({
                         topicId: input.sessionKey,

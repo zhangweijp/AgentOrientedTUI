@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import type { JsonObject, Turn } from '@aotui/core';
 import type { MinimalViewType } from '@aotui/core';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
-import { AgentDriverV2, type AgentDriverV2Config, type MessageWithTimestamp, type ToolResult } from '@aotui/agent-driver-v2';
+import { AgentDriver, type AgentDriverConfig, type MessageWithTimestamp, type ToolResult } from '@aotui/agent-driver';
 import {
     createRuntime, type AppExecutionBackend, type AppExecutionEvent, type AppExecutionProjection, type RunningApp,
 } from '@aotui/runtime';
@@ -218,7 +218,7 @@ it('sends frozen page A when it changes during B sampling and rejects only revok
         const source = new SemanticAOTUIDrivenSource(desktop, { includeInstruction: false });
         const errors: Array<Error & { code?: string; cause?: { code?: string } }> = [];
         const results: ToolResult[] = [];
-        const driver = new AgentDriverV2({ sources: [source], llm: {
+        const driver = new AgentDriver({ sources: [source], llm: {
             model: 'atomic-fixture', provider: { id: 'atomic-fixture', baseURL: provider.url }, apiKey: 'test-only',
         }, onRunError: error => errors.push(error), onToolResult: (_message, batch) => { results.push(...batch); } });
         try {
@@ -302,9 +302,9 @@ it('executes and replays two legitimate Provider calls that reuse a request-loca
     const messages: MessageWithTimestamp[] = [];
     const results: ToolResult[] = [];
     const errors: Error[] = [];
-    const append = (message: Parameters<NonNullable<AgentDriverV2Config['onAssistantMessage']>>[0]) =>
+    const append = (message: Parameters<NonNullable<AgentDriverConfig['onAssistantMessage']>>[0]) =>
         messages.push({ ...message, timestamp: messages.length + 1 });
-    const driver = new AgentDriverV2({
+    const driver = new AgentDriver({
         sources: [source, { name: 'history', onUpdate: () => () => {},
             async getContext() { return { messages: messages.slice(), tools: {} }; } }],
         llm: { model: 'repeated-id', provider: { id: 'repeated-id', baseURL: provider.url }, apiKey: 'test-only' },
@@ -375,7 +375,7 @@ it('uses the configured Host directory limit and adopts more than 128 actual sou
             expect(desktop.listApps()).toHaveLength(directorySize);
             const errors: Error[] = [];
             const source = new SemanticAOTUIDrivenSource(desktop, { maxApps, includeInstruction: false });
-            const driver = new AgentDriverV2({ sources: [source], llm: {
+            const driver = new AgentDriver({ sources: [source], llm: {
                 model: 'capacity-fixture', provider: { id: 'capacity-fixture', baseURL: provider.url }, apiKey: 'test-only',
             }, onRunError: error => errors.push(error) });
             begin.mockClear();

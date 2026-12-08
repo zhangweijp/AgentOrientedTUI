@@ -275,7 +275,6 @@ export class FeishuChannelPlugin implements IChannelPlugin {
           text,
           rootId: ctx.rootId,
         })
-        console.log(`[IM] feishu plain text reply sent to ${receiveIdType}=${receiveId}`)
       } catch (err) {
         console.error('[IM] failed to send feishu reply:', err)
       }

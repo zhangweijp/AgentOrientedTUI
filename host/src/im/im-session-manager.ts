@@ -151,19 +151,7 @@ export class IMSessionManager extends EventEmitter {
       message.timestamp,
     )
     await this.persistSession(session)
-    console.log('[IM][SessionManager] dispatch', {
-      sessionKey,
-      messageId: message.messageId,
-      triggerAgent: message.triggerAgent !== false,
-      chatType: message.chatType,
-      accountId: message.accountId,
-      botIdentity: message.botIdentity,
-    })
     if (!session.closing && !session.desktop.isClosing && message.triggerAgent !== false) {
-      console.log('[IM][SessionManager] notifyUpdate', {
-        sessionKey,
-        messageId: message.messageId,
-      })
       session.source.notifyUpdate()
     }
 

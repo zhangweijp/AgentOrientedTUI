@@ -359,7 +359,8 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
         if (route.name === 'system-inspect_ref') {
             const address = capture.value.address as string;
             const mode = capture.value.mode as 'schema' | 'value';
-            const source = appRoutes.get(parseRefAddress(address)!.appId as AppID);
+            const parsed = parseRefAddress(address);
+            const source = parsed ? appRoutes.get(parsed.appId as AppID) : undefined;
             if (source) {
                 const entry = allowedEntry(source.installationId);
                 if ('kind' in entry) return entry;

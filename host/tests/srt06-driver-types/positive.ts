@@ -1,6 +1,6 @@
 import { tool, dynamicTool, jsonSchema, type ModelMessage, type ToolSet, type InferToolInput, type InferToolOutput } from 'ai';
 import { z } from 'zod';
-import { AgentDriverV2, createLanguageModel, type Tool, type DrivenSourceContext, type ContextDrivenSource, type AgentDriverV2Config } from '@aotui/agent-driver-v2';
+import { AgentDriver, createLanguageModel, type Tool, type DrivenSourceContext, type ContextDrivenSource, type AdoptedModelRequest, type AgentDriverConfig } from '@aotui/agent-driver';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
 
 type Expect<T extends true> = T;
@@ -44,12 +44,13 @@ export const context: DrivenSourceContext = {
   executeTool: async (toolName, args, toolCallId) => ({ toolName, toolCallId, outcomeStatus: 'succeeded', result: args }),
 };
 export const source: ContextDrivenSource = { name: 'public', getContext: async () => context, onUpdate: callback => { void callback; return () => {}; } };
-export const config: AgentDriverV2Config = {
+export const config: AgentDriverConfig = {
   sources: [source], llm: { provider: { id: 'openai' }, model: 'test', apiKey: 'LOCAL_TEST_ONLY' },
+  onModelRequest: (request: AdoptedModelRequest) => { void request; },
   onAssistantMessage: (message: ModelMessage) => { void message; },
   onToolResult: (message: ModelMessage) => { void message; },
 };
-export const createPublicDriver = () => new AgentDriverV2(config);
+export const createPublicDriver = () => new AgentDriver(config);
 export const createPublicModel = () => createLanguageModel(config.llm);
 export function rejectImplicitModelRouting() {
   // @ts-expect-error A model string alone does not identify the Provider.

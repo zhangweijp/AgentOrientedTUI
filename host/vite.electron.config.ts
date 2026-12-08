@@ -9,7 +9,7 @@ const commonExternal = [
   'electron-trpc/main',
   'electron-trpc/renderer',
   '@aotui/runtime',
-  '@aotui/agent-driver-v2',
+  '@aotui/agent-driver',
   '@aotui/agent-driver-adapter',
   'better-sqlite3',
   'ai',

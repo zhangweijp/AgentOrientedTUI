@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { AgentDriverV2 } from '@aotui/agent-driver-v2';
+import { AgentDriver } from '@aotui/agent-driver';
 import { fixtureProvider, watchUntil } from './batch-two-support.mjs';
 
 export const providerIds = ['openai', 'anthropic', 'deepseek'];
@@ -39,7 +39,7 @@ export async function localModel(id, sources, { strict = true, saveHistory = tru
     const config = providerConfig(id, provider.url, strict);
     if (inputBudget) config.inputBudget = inputBudget;
     const history = [], results = new Map(), errors = [];
-    const createDriver = () => new AgentDriverV2({ llm: config, sources: [...sources,
+    const createDriver = () => new AgentDriver({ llm: config, sources: [...sources,
         sourceContext('history', async () => ({ tools: {}, messages: history.slice() }))],
     onAssistantMessage(message) { if (saveHistory) history.push({ ...message, timestamp: Date.now() }); },
     onToolResult(message, delivered) {

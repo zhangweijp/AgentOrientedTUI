@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { AgentDriverV2 } from '@aotui/agent-driver-v2';
+import { AgentDriver } from '@aotui/agent-driver';
 import { startLoopbackLLMProvider } from './fixtures/loopback-llm-provider.js';
 import { Config } from '../src/config/config.js';
 import type { Mcp } from '../src/config/mcp-schema.js';
@@ -29,7 +29,7 @@ async function driverToolNames(source: McpDrivenSource): Promise<string[]> {
             tools: {},
         }),
     };
-    const driver = new AgentDriverV2({
+    const driver = new AgentDriver({
         llm: { model: 'local-probe', provider: { id: 'openai', baseURL: loopback.url }, apiKey: 'loopback-only' },
         sources: [promptSource, source],
     });

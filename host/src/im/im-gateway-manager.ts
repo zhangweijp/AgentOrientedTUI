@@ -85,7 +85,6 @@ export class IMGatewayManager extends EventEmitter {
         })
         this.activeChannelIds.add(channelId)
         this.emit('channel-started', { channelId })
-        console.log(`[IM] channel "${channelId}" started successfully`)
       } catch (error) {
         console.error(`[IM] channel "${channelId}" failed to start:`, error)
         this.emit('channel-start-failed', { channelId, error })

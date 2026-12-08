@@ -5,7 +5,7 @@ import type { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import type { Issue } from '@aotui/core';
 import type { ConsoleInputs } from './inputs.js';
-import type { ToolResult } from '@aotui/agent-driver-v2';
+import type { ToolResult } from '@aotui/agent-driver';
 import { clipText, frame, FRAME_BYTES, FrameLimitError, MAX_CALLS, MAX_LOGS, OUTPUT_BYTES, readFrames, record, VERSION, writeFrame } from './program-wire.js';
 
 interface ConsoleProgram {

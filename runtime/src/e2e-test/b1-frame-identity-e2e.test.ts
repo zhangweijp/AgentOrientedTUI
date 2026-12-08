@@ -150,7 +150,7 @@ it('opens a real Worker using the same fixed-tuple Ref declaration checked by th
         const { turn, snapshot } = await adopt(desktop, app);
         try {
             const page = snapshot.views[0]!;
-            expect(page.body).toContain('[Tuple](tuple)');
+            expect(page.body).toContain('[Tuple](tuple:[number,string])');
             expect(turn.inspectRef(app.appId + '.' + page.id + '.tuple', 'value')).toEqual({ status: 'ready', value: tuple });
         } finally { expect(turn.release()).toEqual([]); }
         // Negative check: omitting minItems on the fixed-tuple Ref rejects with exact author path.

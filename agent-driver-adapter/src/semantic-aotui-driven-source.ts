@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { jsonSchema, ProviderToolSchemaError, type ProviderToolSchemaPolicy, type Tool } from '@aotui/agent-driver-v2';
+import { jsonSchema, ProviderToolSchemaError, type ProviderToolSchemaPolicy, type Tool } from '@aotui/agent-driver';
 import { collapsedWindowText, escapeXmlText, DESKTOP_TOOL_NAMES as desktopToolNames, DEFAULT_AOTUI_SYSTEM_INSTRUCTION,
-    inspectRefSchema as inspectSchema, projectDesktop, adoptPresentation, captureSystemInput, diagnosticXmlText, type DesktopCapability, type NativeTool, type PresentationAdoption,
+    inspectRefSchema as inspectSchema, projectDesktop, adoptPresentation, captureSystemInput, diagnosticXmlText, type DesktopCapability, type ToolEntrance, type NativeTool, type PresentationAdoption,
     type ViewPresentation, type WindowPresentation } from '@aotui/runtime/adapters';
 import { isInstanceName, type Issue } from '@aotui/core';
-import type { ContextDrivenSource, DrivenSourceContext, MessageWithTimestamp, ToolResult } from '@aotui/agent-driver-v2';
+import type { ContextDrivenSource, DrivenSourceContext, MessageWithTimestamp, ToolResult } from '@aotui/agent-driver';
 import type {
     AppID, AppDiscoveryInfo, AppObservation, IDesktop, InvokeResult, RunningApp, Turn, UpdateSignal, ViewSnapshot,
 } from '@aotui/runtime';
@@ -20,6 +20,10 @@ export interface SemanticAOTUIDrivenSourceOptions {
     instructionPath?: string;
     /** Trusted Host override. The standard executor uses macOS Seatbelt. */
     consoleExecutor?: ScopedConsoleExecutor;
+    /** Trusted Host selection of business tool entrances. Defaults to both.
+     * Standard Desktop management tools remain Native.
+     */
+    toolEntrances?: readonly ToolEntrance[];
     maxApps?: number;
     /** Reports resource cleanup problems discovered during presentation or retirement. */
     onCleanupIssues?: (issues: readonly Issue[]) => void;
@@ -166,6 +170,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
     private subscribed = false;
     private readonly maxApps: number;
     private readonly consoleExecutor: ScopedConsoleExecutor;
+    private readonly toolEntrances: readonly ToolEntrance[];
     private readonly instruction: string | undefined;
     private presentations = new Map<string, PresentationEntry>();
     private presentationTime = 1;
@@ -173,6 +178,11 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
 
     constructor(private readonly desktop: IDesktop, private readonly options: SemanticAOTUIDrivenSourceOptions = {}) {
         this.maxApps = options.maxApps ?? 128;
+        const entrances = options.toolEntrances ?? ['native', 'ptc'];
+        if (!Array.isArray(entrances) || !entrances.length || new Set(entrances).size !== entrances.length ||
+            entrances.some(entrance => entrance !== 'native' && entrance !== 'ptc'))
+            throw new TypeError('Choose native, ptc, or both tool entrances once.');
+        this.toolEntrances = Object.freeze([...entrances]);
         const executor = options.consoleExecutor;
         if (executor !== undefined && (typeof executor !== 'function' || executor.mode !== 'scoped' || typeof executor.dispose !== 'function'))
             throw new TypeError('Provide a scoped Console executor with mode "scoped" and dispose().');
@@ -329,12 +339,16 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                 const error = new ProviderToolSchemaError(toolSchema!.label, name, rejected.path, rejected.reason);
                 return boundedIssue(error.code, error.message, error.path);
             };
-            const consoleIssue = toolCheck(RUN_CODE, consoleInputSchema());
+            const wantsConsole = this.toolEntrances.includes('ptc');
+            const consoleIssue = wantsConsole ? toolCheck(RUN_CODE, consoleInputSchema()) : undefined;
+            if (consoleIssue && !this.toolEntrances.includes('native'))
+                throw new AppProjectionError(consoleIssue.code, consoleIssue.message, consoleIssue.path);
+            const entrances = consoleIssue ? this.toolEntrances.filter(entrance => entrance !== 'ptc') : this.toolEntrances;
             const projectionFor = ({ hints, managementOnly }: WindowPresentation, capabilities: readonly DesktopCapability[],
                 notice?: BudgetNotice, desktopSuffix?: string, requiredCapabilities: readonly DesktopCapability[] = [],
                 excludedTools?: Parameters<typeof projectDesktop>[0]['excludedTools']) => projectDesktop({
                 turn,
-                entrances: managementOnly ? [] : consoleIssue ? ['native'] : ['native', 'ptc'],
+                entrances: managementOnly ? [] : entrances,
                 apps: [...catalog.values()].map(snapshot => ({
                     appId: snapshot.appId, instanceId: snapshot.instanceId,
                     layout: new Map(snapshot.views.map(view => {
@@ -406,7 +420,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                 let projected = present();
                 assertPlan(projected);
                 const inspectTool = projected.tools.find(tool => tool.name === INSPECT_REF);
-                const consoleTool = managementOnly || consoleIssue ? undefined : createConsoleTool([
+                const consoleTool = managementOnly || !wantsConsole || consoleIssue ? undefined : createConsoleTool([
                     ...projected.ptcTools,
                     ...(inspectTool ? [{ name: INSPECT_REF, businessSchema: inspectSchema, multiplicity: 'single' as const, system: true as const }] : []),
                 ], projected.refs, this.consoleExecutor, (id, slot) => binding!.deriveInvocationId(id, slot));

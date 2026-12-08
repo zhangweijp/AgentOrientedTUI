@@ -16,7 +16,6 @@ export async function createHostV2Core(modelRegistry: ModelRegistry): Promise<{
 }> {
     // 1. Wait for Runtime initialization
     await desktopManager.initialize();
-    console.log('[HostV2] DesktopManager initialized');
 
     // 2. Initialize database
     await db.initDatabase();
@@ -34,7 +33,6 @@ export async function createHostV2Core(modelRegistry: ModelRegistry): Promise<{
     });
     await imRuntimeBridge.start();
     hostManager.setIMRuntimeProvider(() => imRuntimeBridge.getRuntime());
-    console.log('[HostV2] IM Runtime Bridge initialized');
 
     return { hostManager, llmConfigService, imRuntimeBridge };
 }

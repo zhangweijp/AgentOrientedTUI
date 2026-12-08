@@ -267,7 +267,7 @@ export default createApp({ app_name: 'cross_sdk', initialize(app) {
         expect(await readFile(sideEffect, 'utf8')).toBe('registered');
         expect(await app.preview()).toMatchObject({ status: 'previewed', views: [
             { id: 'Guide', static: true, body: '# Shared declaration' },
-            { id: 'Selection', body: '[Shared item](item)' },
+            { id: 'Selection', body: '[Shared item](item:string)' },
         ] });
         expect(await inspectObservation(desktop, app)).toMatchObject({ status: 'observed', observation: {
             refs: [{ viewId: 'Selection', refId: 'item' }],

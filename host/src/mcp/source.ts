@@ -1,4 +1,4 @@
-import type { ContextDrivenSource, DrivenSourceContext } from "@aotui/agent-driver-v2";
+import type { ContextDrivenSource, DrivenSourceContext } from "@aotui/agent-driver";
 import { MCP, McpToolUnavailableError } from "./index.js";
 import { Log } from "./utils.js";
 import { isMcpToolItemKey } from "../shared/source-control-keys.js";

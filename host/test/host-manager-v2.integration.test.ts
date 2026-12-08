@@ -1,7 +1,7 @@
 /**
  * @aotui/host - HostManager V2 Integration Tests
  * 
- * 测试 Host 与 AgentDriver V2 的集成：
+ * 测试 Host 与 AgentDriver 的集成：
  * - 消息流完整闭环
  * - Assistant message 自动保存
  * - Tool message 自动保存

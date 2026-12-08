@@ -184,22 +184,6 @@ export function createFeishuBotHandler(deps: FeishuBotHandlerDependencies) {
 
       const triggerAgent = event.chatType === 'direct' ? true : wasMentioned || (config.requireMention ?? true) === false
 
-      console.log('[IM][FeishuBot] inbound decision', {
-        messageId: event.messageId,
-        accountId: event.accountId ?? 'default',
-        chatType: event.chatType,
-        requireMention: config.requireMention ?? true,
-        wasMentioned,
-        triggerAgent,
-        mentions: event.mentions?.map((mention) => ({
-          openId: mention.openId,
-          userId: mention.userId,
-          unionId: mention.unionId,
-          name: mention.name,
-        })) ?? [],
-        textPreview: body.slice(0, 120),
-      })
-
       await deps.dispatch({
         body,
         channel: 'feishu',

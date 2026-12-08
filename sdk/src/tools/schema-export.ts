@@ -34,9 +34,17 @@ const MAX_NODES = 5_000;
 const MAX_UTF8_BYTES = 64 * 1024;
 const MAX_DIAGNOSTIC_PATH = 240;
 const draft = 'https://json-schema.org/draft/2020-12/schema';
+const REF_TYPE_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 
 type Position = 'schema' | 'schema-map' | 'schema-array' | 'data';
 type NullableTargetType = 'string' | 'number' | 'integer' | 'object' | 'array' | 'boolean';
+type SpineTitles = WeakMap<object, string>;
+
+export interface ExportedRefSchema {
+    readonly valueSchema: Readonly<Record<string, JsonValue>>;
+    readonly rootType: string;
+    readonly itemType: (index: number) => string;
+}
 
 const NULLABLE_TYPE_RULES: Readonly<Record<NullableTargetType, readonly string[]>> = {
     string: ['minLength', 'maxLength'],
@@ -85,7 +93,12 @@ function joinAuthorPath(basePath: string, relativePath: string): string {
     return suffix ? `${basePath}${suffix}` : basePath;
 }
 
-function normalizeNullableType(output: Record<string, unknown>, path: string): Record<string, unknown> {
+function normalizeNullableType(
+    output: Record<string, unknown>,
+    path: string,
+    spineTitle?: string,
+    spineTitles?: SpineTitles,
+): Record<string, unknown> {
     const rawType = output.type;
     if (!Array.isArray(rawType) || rawType.length !== 2) return output;
     const [first, second] = rawType;
@@ -135,6 +148,9 @@ function normalizeNullableType(output: Record<string, unknown>, path: string): R
     }
     const nullBranch: Record<string, unknown> = {};
     defineOwnData(nullBranch, 'type', 'null');
+    if (spineTitles && spineTitle !== undefined) {
+        spineTitles.set(nonNullBranch, spineTitle);
+    }
     const branches = nullFirst ? [nullBranch, nonNullBranch] : [nonNullBranch, nullBranch];
 
     const rewritten: Record<string, unknown> = {};
@@ -210,7 +226,16 @@ function standardInput(schema: object & Record<'~standard', unknown>, path: stri
     }
 }
 
-function copyValue(value: unknown, position: Position, path: string, depth: number, budget: Budget, schemaRoot = false): unknown {
+function copyValue(
+    value: unknown,
+    position: Position,
+    path: string,
+    depth: number,
+    budget: Budget,
+    schemaRoot = false,
+    spineTitles?: SpineTitles,
+    onSpine = false,
+): unknown {
     addNode(budget, depth, path);
 
     const standard = schemaRoot && value !== null && typeof value === 'object' && '~standard' in value;
@@ -242,15 +267,23 @@ function copyValue(value: unknown, position: Position, path: string, depth: numb
     if (budget.active.has(value)) fail('TOOL_SCHEMA_INVALID', path, 'Cyclic Schema or data is not supported');
     budget.active.add(value);
     try {
-        if (Array.isArray(value)) return copyArray(value, position, path, depth, budget);
+        if (Array.isArray(value)) return copyArray(value, position, path, depth, budget, spineTitles, onSpine);
         if (!isPlainObject(value)) fail('TOOL_SCHEMA_INVALID', path, 'Only plain objects can be exported');
-        return copyObject(value, position, path, depth, budget, schemaRoot, standard);
+        return copyObject(value, position, path, depth, budget, schemaRoot, standard, spineTitles, onSpine);
     } finally {
         budget.active.delete(value);
     }
 }
 
-function copyArray(input: unknown[], position: Position, path: string, depth: number, budget: Budget): readonly unknown[] {
+function copyArray(
+    input: unknown[],
+    position: Position,
+    path: string,
+    depth: number,
+    budget: Budget,
+    spineTitles?: SpineTitles,
+    onSpine = false,
+): readonly unknown[] {
     if (Object.getPrototypeOf(input) !== Array.prototype) {
         fail('TOOL_SCHEMA_INVALID', path, 'Array subclasses and custom prototypes are not supported');
     }
@@ -277,16 +310,26 @@ function copyArray(input: unknown[], position: Position, path: string, depth: nu
 
     addBytes(budget, 2 + Math.max(0, length - 1), path);
     const result: unknown[] = [];
+    const nextPosition = position === 'schema-array' ? 'schema' : 'data';
+    const nextOnSpine = Boolean(spineTitles && onSpine && position === 'schema-array');
     for (let index = 0; index < length; index++) {
         const descriptor = descriptors[String(index)]!;
-        const nextPosition = position === 'schema-array' ? 'schema' : 'data';
-        result.push(copyValue(descriptor.value, nextPosition, `${path}[${index}]`, depth + 1, budget));
+        result.push(copyValue(descriptor.value, nextPosition, `${path}[${index}]`, depth + 1, budget, false, spineTitles, nextOnSpine));
     }
     return result;
 }
 
-function copyObject(input: object, position: Position, path: string, depth: number, budget: Budget, schemaRoot: boolean,
-    standard: boolean): Record<string, unknown> {
+function copyObject(
+    input: object,
+    position: Position,
+    path: string,
+    depth: number,
+    budget: Budget,
+    schemaRoot: boolean,
+    standard: boolean,
+    spineTitles?: SpineTitles,
+    onSpine = false,
+): Record<string, unknown> {
     const descriptors = Object.getOwnPropertyDescriptors(input);
     const keys = Reflect.ownKeys(descriptors);
     if (keys.some(key => typeof key === 'symbol')) fail('TOOL_SCHEMA_INVALID', path, 'Symbol properties are not supported');
@@ -304,6 +347,7 @@ function copyObject(input: object, position: Position, path: string, depth: numb
 
     addBytes(budget, 2 + Math.max(0, exportedKeys.length - 1), path);
     let output: Record<string, unknown> = {};
+    let spineTitle: string | undefined;
     for (const key of exportedKeys) {
         const descriptor = descriptors[key]!;
         const keyPath = propertyPath(path, key);
@@ -311,7 +355,9 @@ function copyObject(input: object, position: Position, path: string, depth: numb
         const nextPosition = position === 'schema'
             ? childPosition(position, key)
             : position === 'schema-map' ? 'schema' : 'data';
-        const value = copyValue(descriptor.value, nextPosition, keyPath, depth + 1, budget);
+        const nextOnSpine = Boolean(spineTitles && onSpine && position === 'schema' &&
+            (key === 'items' || key === 'prefixItems' || key === 'anyOf'));
+        const value = copyValue(descriptor.value, nextPosition, keyPath, depth + 1, budget, false, spineTitles, nextOnSpine);
         if (schemaRoot && key === '$schema') {
             if (value !== draft && value !== draft + '#') {
                 fail('TOOL_SCHEMA_UNSUPPORTED', keyPath, 'Use the JSON Schema draft 2020-12 dialect.');
@@ -322,6 +368,12 @@ function copyObject(input: object, position: Position, path: string, depth: numb
             if (key === 'title' || key === '$comment') {
                 if (typeof value !== 'string') {
                     fail('TOOL_SCHEMA_INVALID', keyPath, `Expected "${key}" annotation to be a string.`);
+                }
+                if (key === 'title' && spineTitles && onSpine) {
+                    if (!REF_TYPE_NAME.test(value)) {
+                        fail('TOOL_SCHEMA_INVALID', keyPath, 'Ref schema title must match [A-Za-z_][A-Za-z0-9_]{0,63}.');
+                    }
+                    spineTitle = value;
                 }
                 continue;
             }
@@ -342,7 +394,13 @@ function copyObject(input: object, position: Position, path: string, depth: numb
         }
     }
     if (position === 'schema' && Array.isArray(output.type)) {
-        output = normalizeNullableType(output, path);
+        const normalized = normalizeNullableType(output, path, spineTitle, spineTitles);
+        if (normalized !== output) {
+            return normalized;
+        }
+    }
+    if (spineTitles && onSpine && spineTitle !== undefined) {
+        spineTitles.set(output, spineTitle);
     }
 
     return output;
@@ -389,13 +447,179 @@ function verifyAndFreezeOutput(value: unknown, path: string, depth: number, budg
     fail('TOOL_SCHEMA_INVALID', path, `Unsupported value type: ${typeof value}`);
 }
 
-/** Export a deeply frozen declaration for the Core Schema compiler. */
-export function exportSchema(schema: unknown): Readonly<Record<string, JsonValue>> {
+function isSchemaObject(value: unknown): value is Readonly<Record<string, JsonValue>> {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function reduceTypeSet(types: readonly string[]): string {
+    if (types.length === 0) return 'unknown';
+    let hasNull = false;
+    const nonNull = new Set<string>();
+    for (const raw of types) {
+        if (raw === 'null') {
+            hasNull = true;
+            continue;
+        }
+        if (raw.endsWith('?')) {
+            hasNull = true;
+            nonNull.add(raw.slice(0, -1));
+        } else {
+            nonNull.add(raw);
+        }
+    }
+    if (nonNull.size === 0) return 'null';
+    if (nonNull.size === 1) {
+        const [only] = nonNull;
+        if (only === 'unknown') return 'unknown';
+        return hasNull ? `${only}?` : only!;
+    }
+    return 'unknown';
+}
+
+function literalValueType(value: JsonValue): string {
+    if (value === null) return 'null';
+    switch (typeof value) {
+        case 'string': return 'string';
+        case 'number': return 'number';
+        case 'boolean': return 'boolean';
+        default: {
+            if (Array.isArray(value)) {
+                if (value.length === 0) return 'unknown[]';
+                const elem = reduceTypeSet(value.map(literalValueType));
+                return elem.endsWith('?') ? 'unknown[]' : `${elem}[]`;
+            }
+            return 'object';
+        }
+    }
+}
+
+function formatRefType(
+    node: Readonly<Record<string, JsonValue>>,
+    spineTitles: SpineTitles,
+    inheritedType?: string,
+): string {
+    const title = spineTitles.get(node);
+    const effectiveType = typeof node.type === 'string' ? node.type : inheritedType;
+
+    if (effectiveType === 'array') {
+        if (isSchemaObject(node.items)) {
+            return `${formatRefType(node.items, spineTitles)}[]`;
+        }
+        if (node.items === false) {
+            if (title !== undefined) return title;
+            if (Array.isArray(node.prefixItems)) {
+                const members = node.prefixItems.map(item => isSchemaObject(item) ? formatRefType(item, spineTitles) : 'unknown');
+                return `[${members.join(',')}]`;
+            }
+            return '[]';
+        }
+        return 'unknown[]';
+    }
+
+    if (title !== undefined) return title;
+
+    if (Array.isArray(node.anyOf)) {
+        const branches = node.anyOf.map(branch => isSchemaObject(branch) ? formatRefType(branch, spineTitles, effectiveType) : 'unknown');
+        return reduceTypeSet(branches);
+    }
+
+    if (effectiveType !== undefined) {
+        switch (effectiveType) {
+            case 'string': return 'string';
+            case 'number':
+            case 'integer': return 'number';
+            case 'boolean': return 'boolean';
+            case 'null': return 'null';
+            case 'object': return 'object';
+            default: return 'unknown';
+        }
+    }
+
+    if (Object.hasOwn(node, 'const')) {
+        return literalValueType(node.const as JsonValue);
+    }
+    if (Array.isArray(node.enum)) {
+        return reduceTypeSet((node.enum as readonly JsonValue[]).map(literalValueType));
+    }
+    return 'unknown';
+}
+
+function resolveRefItemType(
+    node: Readonly<Record<string, JsonValue>>,
+    index: number,
+    spineTitles: SpineTitles,
+    inUnion: boolean,
+    inheritedType?: string,
+): string | undefined {
+    const effectiveType = typeof node.type === 'string' ? node.type : inheritedType;
+
+    if (effectiveType === 'array') {
+        if (isSchemaObject(node.items)) {
+            if (inUnion && typeof node.maxItems === 'number' && index >= node.maxItems) {
+                return undefined;
+            }
+            return formatRefType(node.items, spineTitles);
+        }
+        if (node.items === false) {
+            if (Array.isArray(node.prefixItems) && index < node.prefixItems.length) {
+                const slot = node.prefixItems[index];
+                return isSchemaObject(slot) ? formatRefType(slot, spineTitles) : 'unknown';
+            }
+            return undefined;
+        }
+        return 'unknown';
+    }
+
+    if (Array.isArray(node.anyOf)) {
+        const matched: string[] = [];
+        for (const branch of node.anyOf) {
+            if (!isSchemaObject(branch)) continue;
+            const resolved = resolveRefItemType(branch, index, spineTitles, true, effectiveType);
+            if (resolved !== undefined) matched.push(resolved);
+        }
+        return matched.length > 0 ? reduceTypeSet(matched) : undefined;
+    }
+
+    if (Object.hasOwn(node, 'const') && Array.isArray(node.const)) {
+        return index < node.const.length ? literalValueType(node.const[index] as JsonValue) : undefined;
+    }
+    if (Array.isArray(node.enum)) {
+        const matched: string[] = [];
+        for (const entry of node.enum as readonly JsonValue[]) {
+            if (Array.isArray(entry) && index < entry.length) {
+                matched.push(literalValueType(entry[index]!));
+            }
+        }
+        return matched.length > 0 ? reduceTypeSet(matched) : undefined;
+    }
+
+    return undefined;
+}
+
+function exportSchemaInternal(schema: unknown, spineTitles?: SpineTitles): Readonly<Record<string, JsonValue>> {
     const inputBudget: Budget = { nodes: 0, bytes: 0, active: new WeakSet() };
-    const exported = copyValue(schema, 'schema', '$', 0, inputBudget, true);
+    const exported = copyValue(schema, 'schema', '$', 0, inputBudget, true, spineTitles, Boolean(spineTitles));
     if (!exported || typeof exported !== 'object' || Array.isArray(exported)) {
         fail('TOOL_SCHEMA_INVALID', '$', 'Expected a JSON Schema object.');
     }
     const outputBudget: Budget = { nodes: 0, bytes: 0, active: new WeakSet() };
     return verifyAndFreezeOutput(exported, '$', 0, outputBudget) as Readonly<Record<string, JsonValue>>;
+}
+
+/** Export a deeply frozen declaration for the Core Schema compiler. */
+export function exportSchema(schema: unknown): Readonly<Record<string, JsonValue>> {
+    return exportSchemaInternal(schema);
+}
+
+/** Export a Ref value schema and derive its Markdown type annotations in a single pass. */
+export function exportRefSchema(schema: unknown): ExportedRefSchema {
+    const spineTitles: SpineTitles = new WeakMap();
+    const valueSchema = exportSchemaInternal(schema, spineTitles);
+    const rootType = formatRefType(valueSchema, spineTitles);
+    const homogeneousItemType = valueSchema.type === 'array' && isSchemaObject(valueSchema.items)
+        ? formatRefType(valueSchema.items, spineTitles)
+        : undefined;
+    const itemType = (index: number): string =>
+        homogeneousItemType ?? resolveRefItemType(valueSchema, index, spineTitles, false) ?? 'unknown';
+    return { valueSchema, rootType, itemType };
 }

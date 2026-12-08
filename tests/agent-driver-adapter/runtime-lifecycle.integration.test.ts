@@ -18,7 +18,7 @@ beforeAll(async () => {
     if (consumer) {
         expect(isAbsolute(consumer)).toBe(true);
         const modules = join(await realpath(consumer), 'node_modules');
-        for (const name of ['core', 'sdk', 'runtime', 'agent-driver-v2', 'agent-driver-adapter']) {
+        for (const name of ['core', 'sdk', 'runtime', 'agent-driver', 'agent-driver-adapter']) {
             const location = await realpath(join(modules, '@aotui', name));
             expect(location.startsWith(modules + sep)).toBe(true);
             facts.push({ package: name, location });

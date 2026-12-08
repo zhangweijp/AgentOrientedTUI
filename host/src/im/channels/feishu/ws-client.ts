@@ -92,8 +92,6 @@ export function createRealFeishuWsClient(options: CreateRealFeishuWsClientOption
     async start(): Promise<void> {
       if (wsClient) return
 
-      console.log(`[IM] ${label}: creating WebSocket connection (appId=${appId.slice(0, 6)}...)`)
-
       const eventDispatcher = new Lark.EventDispatcher({})
 
       eventDispatcher.register({
@@ -136,10 +134,6 @@ export function createRealFeishuWsClient(options: CreateRealFeishuWsClientOption
               timestamp: Date.now(),
             }
 
-            console.log(
-              `[IM] ${label}: received message ${msg.message_id} from ${senderId} in ${msg.chat_type} chat ${msg.chat_id}`,
-            )
-
             if (messageHandler) {
               await messageHandler(gatewayEvent)
             }
@@ -156,15 +150,12 @@ export function createRealFeishuWsClient(options: CreateRealFeishuWsClientOption
         loggerLevel: Lark.LoggerLevel.info,
       })
 
-      console.log(`[IM] ${label}: starting WebSocket client...`)
       wsClient.start({ eventDispatcher })
-      console.log(`[IM] ${label}: WebSocket client started`)
     },
 
     async stop(): Promise<void> {
       stopped = true
       if (wsClient) {
-        console.log(`[IM] ${label}: stopping WebSocket client`)
         // The SDK WSClient doesn't expose a public close() in all versions,
         // but we mark ourselves stopped so no more events are processed.
         try {

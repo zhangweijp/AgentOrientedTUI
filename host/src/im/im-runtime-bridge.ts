@@ -87,12 +87,10 @@ export class IMRuntimeBridge {
       return
     }
 
-    console.log('[IM] IMRuntimeBridge starting...')
     this.currentConfig = await this.getConfig()
 
     // Build the inbound dispatch function that wires IM → HostManager
     const dispatch = async (message: IMInboundMessage): Promise<void> => {
-      console.log(`[IM] dispatching inbound message: session=${message.sessionKey}, channel=${message.channel}, agentId=${message.agentId}`)
       this.sessionRouteContext.set(message.sessionKey, {
         channel: message.channel,
         chatType: message.chatType,
@@ -118,7 +116,6 @@ export class IMRuntimeBridge {
     })
 
     this.started = true
-    console.log('[IM] IMRuntimeBridge started')
   }
 
   async stop(): Promise<void> {
@@ -291,14 +288,11 @@ export class IMRuntimeBridge {
       const text = extractTextContent(event.message)
       if (!text.trim()) return
 
-      console.log(`[IM] outbound reply for session=${event.topicId}, channel=${context.channel}, chatType=${context.chatType}`)
-
       const handler = this.replyHandlers.get(event.topicId)
       if (handler) {
         // Streaming was active — close with final text
         try {
           await handler.onFinalReply(text)
-          console.log(`[IM] streaming reply finalized for ${event.topicId}`)
         } catch (err) {
           console.error(`[IM] failed to finalize streaming reply for ${event.topicId}:`, err)
         }
@@ -310,7 +304,6 @@ export class IMRuntimeBridge {
         const oneshot = plugin.createReplyHandler(replyContext)
         try {
           await oneshot.onFinalReply(text)
-          console.log(`[IM] one-shot reply sent for ${event.topicId}`)
         } catch (err) {
           console.error(`[IM] failed to send one-shot reply for ${event.topicId}:`, err)
         }

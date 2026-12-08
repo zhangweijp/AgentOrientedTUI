@@ -1,6 +1,7 @@
 import { createApp, defineViewType } from '@aotui/sdk';
 
 const Phase = {
+    title: 'Phase',
     type: 'object', properties: { owner: { type: 'string' }, title: { type: 'string' } },
     required: ['owner', 'title'], additionalProperties: false,
 };

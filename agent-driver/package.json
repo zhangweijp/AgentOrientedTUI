@@ -1,0 +1,62 @@
+{
+  "name": "@aotui/agent-driver",
+  "version": "0.3.2",
+  "description": "AOTUI Agent Driver - Multi-source message aggregator for LLM",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc",
+    "dev": "tsc --watch",
+    "test": "vitest",
+    "test:coverage": "vitest --coverage",
+    "prepublishOnly": "npm run build"
+  },
+  "dependencies": {
+    "@ai-sdk/anthropic": "^3.0.39",
+    "@ai-sdk/deepseek": "2.0.81",
+    "@ai-sdk/google": "^3.0.22",
+    "@ai-sdk/openai": "3.0.144",
+    "@ai-sdk/openai-compatible": "^2.0.28",
+    "@openrouter/ai-sdk-provider": "^2.2.3",
+    "ai": "6.0.326",
+    "eventsource-parser": "3.1.1",
+    "@ai-sdk/provider-utils": "4.0.65",
+    "@types/json-schema": "7.0.15"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "typescript": "7.0.2",
+    "vitest": "^4.1.12",
+    "zod": "4.6.7"
+  },
+  "overrides": {
+    "esbuild": "^0.25.11",
+    "rollup": "^4.60.1"
+  },
+  "pnpm": {
+    "overrides": {
+      "esbuild": "^0.25.11",
+      "rollup": "^4.60.1"
+    },
+    "patchedDependencies": {
+      "@ai-sdk/provider-utils@4.0.65": "patches/provider-utils-4.0.65.patch"
+    }
+  },
+  "files": [
+    "dist",
+    "patches",
+    "STRICT_TYPES.md"
+  ],
+  "keywords": [
+    "aotui",
+    "agent",
+    "llm",
+    "ai-sdk",
+    "tool-call"
+  ],
+  "license": "Apache-2.0",
+  "publishConfig": {
+    "access": "public"
+  }
+}

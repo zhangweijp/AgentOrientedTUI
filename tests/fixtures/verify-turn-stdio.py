@@ -206,7 +206,7 @@ def verify_files(example, executable, consumer, fixtures):
         assert set(a_view.attrib) == {"view_id", "view_type", "view_name", "app_id", "app_name", "tools"}
         assert a_view.attrib["view_name"] == "A.txt"
         assert a_view.attrib["tools"] == "edit,refresh"
-        assert a_view.text == "\n" + vectors["source"] + "\n[小梅](people[0])\n"
+        assert a_view.text == "\n" + vectors["source"] + "\n[小梅](people[0]:object)\n"
         assert all("value" not in ref for ref in snapshot["refs"])
         people, = [ref for ref in snapshot["refs"] if ref["viewId"] == a["id"] and ref["refId"] == "people"]
         assert people["valueSchema"]["type"] == "array"

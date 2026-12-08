@@ -24,7 +24,7 @@ const storeDir = options['store-dir'] ?? path.join(out, 'pnpm-store');
 const logs = path.join(out, 'logs');
 const artifacts = path.join(out, 'artifacts');
 for (const directory of [logs, artifacts]) fs.mkdirSync(directory);
-const packages = ['core', 'sdk', 'runtime', 'agent-driver-v2', 'agent-driver-adapter'];
+const packages = ['core', 'sdk', 'runtime', 'agent-driver', 'agent-driver-adapter'];
 const lifecycleSpec = 'tests/agent-driver-adapter/runtime-lifecycle.integration.test.ts';
 const lifecycleSupport = 'tests/fixtures/batch-two-support.mjs';
 const lifecycleCommand = ['runtime/src/e2e-test/fixtures/neutral-raw.py', 'runtime/examples/app-protocol-v9-vectors.json'];
@@ -117,7 +117,7 @@ function freeze() {
     }
     evidence.inputs = { head, dirtySha256: sha(dirty), ...recordInventory(inputs, path.join(out, 'input-files.json')),
         locks: Object.fromEntries(packages.map(pkg => [pkg, hashFile(path.join(inputs, pkg, 'pnpm-lock.yaml'))])),
-        driverPatchSha256: hashFile(path.join(inputs, 'agent-driver-v2', patchPath)), runnerSha256: hashFile(fileURLToPath(import.meta.url)) };
+        driverPatchSha256: hashFile(path.join(inputs, 'agent-driver', patchPath)), runnerSha256: hashFile(fileURLToPath(import.meta.url)) };
 }
 
 let pnpm = ['pnpm'];
@@ -146,7 +146,7 @@ function build(name) {
     copy(inputs, directory);
     fs.mkdirSync(output);
     const built = evidence.builds[name] = {};
-    const dependencies = { runtime: ['core'], sdk: ['core'], 'agent-driver-adapter': ['core', 'runtime', 'agent-driver-v2'] };
+    const dependencies = { runtime: ['core'], sdk: ['core'], 'agent-driver-adapter': ['core', 'runtime', 'agent-driver'] };
     for (const pkg of packages) {
         const cwd = path.join(directory, pkg);
         const label = `${name}-${pkg}`;
@@ -211,7 +211,7 @@ function selectArtifacts() {
     assert.deepEqual(a.sdk.dependencies, { [a.core.name]: a.core.version });
     assert.equal(a.sdk.peerDependencies, undefined);
     assert.deepEqual(a['agent-driver-adapter'].peerDependencies, {
-        [a.runtime.name]: a.runtime.version, [a['agent-driver-v2'].name]: a['agent-driver-v2'].version,
+        [a.runtime.name]: a.runtime.version, [a['agent-driver'].name]: a['agent-driver'].version,
     });
     for (const pkg of packages) {
         const one = a[pkg], two = b[pkg];
@@ -230,20 +230,20 @@ function consumerInputs(profile, folder) {
     const selected = (host ? packages : coreOnly ? ['core'] : ['core', 'sdk']).map(pkg => evidence.packages[pkg]);
     const local = Object.fromEntries(selected.map(pkg => [pkg.name, `file:../../${pkg.tar}`]));
     const sdk = packageJson(path.join(inputs, 'sdk'));
-    const driver = packageJson(path.join(inputs, 'agent-driver-v2'));
+    const driver = packageJson(path.join(inputs, 'agent-driver'));
     const nodeTypes = '24.11.0';
     const overrides = { ...local };
     if (host) {
         // Reproduce the existing Driver lock's direct Provider versions in this test graph.
         // Each Provider keeps its own compatible provider-utils dependency.
-        const driverModules = path.join(scratch, 'build-a/agent-driver-v2/node_modules');
+        const driverModules = path.join(scratch, 'build-a/agent-driver/node_modules');
         for (const name of Object.keys(driver.dependencies).filter(name => /^(?:@ai-sdk\/(?!provider-utils$)|@openrouter\/)/.test(name))) {
             overrides[`${driver.name}>${name}`] = packageJson(path.join(driverModules, name)).version;
         }
         const ai = fs.realpathSync(path.join(driverModules, 'ai'));
         overrides['ai>@ai-sdk/gateway'] = packageJson(path.join(ai, '../@ai-sdk/gateway')).version;
         fs.mkdirSync(path.join(folder, 'patches'));
-        const asset = run('extract-driver-patch', folder, 'tar', ['-xOf', path.join(out, evidence.packages['agent-driver-v2'].tar), `package/${patchPath}`]);
+        const asset = run('extract-driver-patch', folder, 'tar', ['-xOf', path.join(out, evidence.packages['agent-driver'].tar), `package/${patchPath}`]);
         fs.writeFileSync(path.join(folder, patchPath), asset);
         assert.equal(hashFile(path.join(folder, patchPath)), evidence.inputs.driverPatchSha256);
     }
@@ -287,7 +287,7 @@ function verifyResolution(label, folder, profile) {
     }
     const graph = JSON.parse(runPnpm(`${label}-dependency-graph`, folder, ['list', '--depth', 'Infinity', '--json']));
     const forbidden = ['preact', 'linkedom', 'better-sqlite3', ...(host ? [] : [
-        'ai', 'typebox', 'zod', names.runtime, names['agent-driver-v2'], names['agent-driver-adapter'],
+        'ai', 'typebox', 'zod', names.runtime, names['agent-driver'], names['agent-driver-adapter'],
     ]), ...(coreOnly ? [names.sdk] : [])];
     const resolve = `
       import { realpathSync } from 'node:fs';
@@ -309,7 +309,7 @@ function verifyResolution(label, folder, profile) {
     const entries = coreOnly ? { core: names.core } : { sdk: names.sdk, sdkCore: names.core };
     const parents = coreOnly ? {} : { sdkCore: path.join(packageRoots[names.sdk], 'dist/index.js') };
     if (host) {
-        const driver = names['agent-driver-v2'], adapter = names['agent-driver-adapter'];
+        const driver = names['agent-driver'], adapter = names['agent-driver-adapter'];
         Object.assign(entries, { core: names.core, runtime: names.runtime, runtimeCore: names.core,
             adapter, driver, adapterRuntime: names.runtime, adapterDriver: driver,
             driverAI: 'ai', driverUtils: '@ai-sdk/provider-utils', aiUtils: '@ai-sdk/provider-utils' });

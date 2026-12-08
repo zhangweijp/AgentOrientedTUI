@@ -16,7 +16,7 @@
 
 import { AOTUIError, createDesktopId, type CloseHandle } from '@aotui/runtime';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
-import { AgentDriverV2, attachTrustedToolOutcomes, ModelInputError, ProviderToolSchemaError, type LLMConfig } from '@aotui/agent-driver-v2';
+import { AgentDriver, attachTrustedToolOutcomes, ModelInputError, ProviderToolSchemaError, type LLMConfig } from '@aotui/agent-driver';
 import { classifyAgentRunError } from './agent-run-error.js';
 import type { ModelMessage } from 'ai';
 import { EventEmitter } from 'events';
@@ -28,6 +28,7 @@ import { McpDrivenSource } from '../mcp/source.js';
 import { SkillDrivenSource } from '../skills/skill-driven-source.js';
 import type { Session, SessionManagerConfig, GuiUpdateEvent, ModelUsageEvent } from '../types/session.js';
 import { Logger } from '../utils/logger.js';
+import { TurnLogger } from '../utils/turn-logger.js';
 import type { DesktopManager } from './desktop-manager.js';
 import * as db from '../db/index.js';
 import { projectService } from './project-service.js';
@@ -69,6 +70,7 @@ export class SessionManagerV3 extends EventEmitter {
         };
     } | null = null;
     private sourceControlsByTopic = new Map<string, TopicSourceControls>();
+    private readonly turnLoggers = new WeakMap<SemanticAOTUIDrivenSource, TurnLogger>();
 
     // 配置
     private config: Required<SessionManagerConfig>;
@@ -174,7 +176,7 @@ export class SessionManagerV3 extends EventEmitter {
         const desktop = await this.desktopManager.createDesktop(desktopId, appConfig);
         let sourceControls: TopicSourceControls | undefined;
         let aotuiSource: SemanticAOTUIDrivenSource | undefined;
-        let agentDriver: AgentDriverV2 | undefined;
+        let agentDriver: AgentDriver | undefined;
         let session: Session | undefined;
         try {
             sourceControls = await this.getOrInitSourceControls(topicId, config);
@@ -222,22 +224,37 @@ export class SessionManagerV3 extends EventEmitter {
         }
     }
 
-    private createAgentDriver(topicId: string, sources: Session['sources'], config: LLMConfig): AgentDriverV2 {
+    private resetAotuiStaticPresentation(aotui: SemanticAOTUIDrivenSource | undefined): void {
+        if (!aotui) return;
+        aotui.resetStaticPresentation();
+        this.turnLoggers.get(aotui)?.resetStaticViews();
+    }
+
+    private createAgentDriver(topicId: string, sources: Session['sources'], config: LLMConfig): AgentDriver {
         const isCurrent = () => {
             const session = this.sessions.get(topicId);
             return session?.sources === sources && !session.closing;
         };
         const { model: modelId, provider: { id: providerId } } = config;
-        return new AgentDriverV2({
+        const turnLogger = new TurnLogger({ sessionId: topicId, aotuiSourceName: sources.aotui.name });
+        this.turnLoggers.set(sources.aotui, turnLogger);
+        return new AgentDriver({
             sources: [sources.systemPrompt, sources.aotui, sources.host, sources.skill, sources.mcp],
             llm: config,
+            onModelRequest: (request) => {
+                if (isCurrent()) turnLogger.onModelRequest(request);
+            },
             onAssistantMessage: (message) => {
-                if (isCurrent()) this.handleMessage(topicId, 'assistant', message);
+                if (!isCurrent()) return;
+                turnLogger.onAssistantMessage(message);
+                this.handleMessage(topicId, 'assistant', message);
             },
             onToolResult: (message, results) => {
                 const session = this.sessions.get(topicId);
-                if (session?.sources === sources)
+                if (session?.sources === sources) {
+                    turnLogger.onToolResult(results);
                     this.handleMessage(topicId, 'tool', attachTrustedToolOutcomes(message, results), !session.closing);
+                }
             },
             onCompactHistory: (reason) => {
                 if (!isCurrent()) return false;
@@ -248,7 +265,7 @@ export class SessionManagerV3 extends EventEmitter {
                     notify: false,
                 });
                 if (!result.compacted) return false;
-                sources.aotui.resetStaticPresentation();
+                this.resetAotuiStaticPresentation(sources.aotui);
                 for (const syntheticMessage of result.syntheticMessages) {
                     const eventType = syntheticMessage.role === 'tool' ? 'tool' : 'assistant';
                     this.emit('message', {
@@ -544,7 +561,7 @@ export class SessionManagerV3 extends EventEmitter {
             modelHint: topicModelHint,
         });
         if (fallbackCompaction.compacted) {
-            session.sources.aotui.resetStaticPresentation();
+            this.resetAotuiStaticPresentation(session.sources.aotui);
             for (const syntheticMessage of fallbackCompaction.syntheticMessages) {
                 const eventType = syntheticMessage.role === 'tool' ? 'tool' : 'assistant';
                 const event: GuiUpdateEvent = {
@@ -679,7 +696,7 @@ export class SessionManagerV3 extends EventEmitter {
     }
 
     private async releaseSessionComponents(
-        agentDriver: AgentDriverV2 | undefined,
+        agentDriver: AgentDriver | undefined,
         aotuiSource: SemanticAOTUIDrivenSource | undefined,
     ): Promise<void> {
         const results = await Promise.allSettled([
@@ -800,7 +817,7 @@ export class SessionManagerV3 extends EventEmitter {
         // call did not change a View. Schedule observation of that result;
         // this does not replay the Tool call. Final assistant text is not a trigger.
         if (type === 'tool') {
-            if (isCompactionAnchor(message)) session?.sources.aotui.resetStaticPresentation();
+            if (isCompactionAnchor(message)) this.resetAotuiStaticPresentation(session?.sources.aotui);
             session?.sources.host.notifyNewMessage();
         }
 

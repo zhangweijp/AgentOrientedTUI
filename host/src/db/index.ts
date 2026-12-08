@@ -330,6 +330,5 @@ export function closeDatabase(): void {
     if (db) {
         db.close();
         db = null;
-        console.log('[DB] Database closed');
     }
 }

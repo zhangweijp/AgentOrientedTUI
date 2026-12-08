@@ -6,7 +6,7 @@ import { CallToolResultSchema, ListToolsRequestSchema } from '@modelcontextproto
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpDrivenSource } from '../src/mcp/source.js';
 import { MCP } from '../src/mcp/index.js';
-import { AgentDriverV2, jsonSchema, type Tool, type ContextDrivenSource, type DrivenSourceContext, type MessageWithTimestamp } from '@aotui/agent-driver-v2';
+import { AgentDriver, jsonSchema, type Tool, type ContextDrivenSource, type DrivenSourceContext, type MessageWithTimestamp } from '@aotui/agent-driver';
 import { startLoopbackLLMProvider } from './fixtures/loopback-llm-provider.js';
 
 // Mock MCP Manager
@@ -126,7 +126,7 @@ describe('McpDrivenSource through the current Driver and model SDK', () => {
             }),
         };
         const onAssistantMessage = vi.fn(), onToolResult = vi.fn(), onRunError = vi.fn();
-        const driver = new AgentDriverV2({
+        const driver = new AgentDriver({
             sources: [instructions, source],
             llm: { model: 'controlled-mcp-owner', provider: { id: 'openai', baseURL: loopback.url }, apiKey: 'unused-no-network' },
             onAssistantMessage, onToolResult, onRunError,
@@ -197,7 +197,7 @@ describe('MCP capture failure and live controls', () => {
             getContext: async () => ({ messages: [{ role: 'user', content: 'Invoke action.', timestamp: 1 }], tools: {} }),
         };
         const result = vi.fn();
-        const driver = new AgentDriverV2({
+        const driver = new AgentDriver({
             sources: [promptSource, source],
             llm: { model: 'controlled-mcp-identity', provider: { id: 'openai', baseURL: loopback.url }, apiKey: 'unused-no-network' },
             onToolResult: result,
@@ -274,7 +274,7 @@ describe('MCP capture failure and live controls', () => {
             getContext: async () => ({ messages: [{ role: 'user', content: 'Invoke gated tools.', timestamp: 1 }], tools: {} }),
         };
         const result = vi.fn(), error = vi.fn();
-        const driver = new AgentDriverV2({
+        const driver = new AgentDriver({
             sources: [promptSource, source],
             llm: { model: 'controlled-mcp-live', provider: { id: 'openai', baseURL: loopback.url }, apiKey: 'unused-no-network' },
             onToolResult: result, onRunError: error,
@@ -450,7 +450,7 @@ describe('MCP completion subscriber isolation candidate', () => {
             },
         };
         const runErrors = vi.fn();
-        const driver = new AgentDriverV2({
+        const driver = new AgentDriver({
             sources: [conversation, source],
             llm: { model: 'controlled-completion', provider: { id: 'openai', baseURL: loopback.url }, apiKey: 'unused-no-network' },
             onAssistantMessage: message => { history.push({ ...message, timestamp: history.length + 1, region: 'session' }); },

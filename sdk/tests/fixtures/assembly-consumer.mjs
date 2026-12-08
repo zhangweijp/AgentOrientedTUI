@@ -7,7 +7,7 @@ import { readAppFactory } from '@aotui/core';
 import { createDesktopId, createRuntime } from '@aotui/runtime';
 import { DEFAULT_AOTUI_SYSTEM_INSTRUCTION } from '@aotui/runtime/adapters';
 import { SemanticAOTUIDrivenSource } from '@aotui/agent-driver-adapter';
-import { AgentDriverV2 } from '@aotui/agent-driver-v2';
+import { AgentDriver } from '@aotui/agent-driver';
 import { invocationIdFor } from './scripted-provider-turn.mjs';
 import { otherViewId, selectedViewId } from './core-out/work-items.js';
 
@@ -48,11 +48,11 @@ const sdk = import.meta.resolve('@aotui/sdk', entry);
 const adapter = import.meta.resolve('@aotui/agent-driver-adapter');
 const resolutions = {
     sdk: await installed('@aotui/sdk', entry), runtime: await installed('@aotui/runtime'),
-    adapter: fileURLToPath(adapter), driver: await installed('@aotui/agent-driver-v2'),
+    adapter: fileURLToPath(adapter), driver: await installed('@aotui/agent-driver'),
 };
 assert.equal(await installed('@aotui/sdk'), resolutions.sdk);
 assert.equal(await installed('@aotui/runtime', adapter), resolutions.runtime);
-assert.equal(await installed('@aotui/agent-driver-v2', adapter), resolutions.driver);
+assert.equal(await installed('@aotui/agent-driver', adapter), resolutions.driver);
 const modules = await realpath('node_modules');
 for (const path of Object.values(resolutions)) assert.ok(path.startsWith(modules + sep), path);
 const factory = (await import(entry)).default;
@@ -105,7 +105,7 @@ try {
     const history = { name: 'history', onUpdate: () => () => {}, getContext: () => ({
         messages: [{ role: 'user', content: 'Compare the two workspaces. Turn ' + turn.label, timestamp: 2 }], tools: {},
     }) };
-    driver = new AgentDriverV2({ sources: [history, { name: source.name, onUpdate: () => () => {},
+    driver = new AgentDriver({ sources: [history, { name: source.name, onUpdate: () => () => {},
         async getContext(toolSchema, signal) {
             const run = turn;
             const context = await source.getContext(toolSchema, signal);
