@@ -249,7 +249,9 @@ describe('shared Desktop projection', () => {
             const restored = project('body');
             expect(restored.views[0]?.content).toContain('A&#13;\n&lt;original&gt;\n</view>');
             expect(restored.views[0]?.content).not.toContain('Available references');
-            expect(restored.instruction).toContain('[First contact](people[0])');
+            expect(restored.instruction).toContain('[Selected](selected:Person)');
+            expect(restored.instruction).toContain('[People](people:Person[])');
+            expect(restored.instruction).toContain('[First contact](people[0]:Person)');
             expect(restored.instruction).not.toContain('Available references');
             expect(restored.adoption.apps).toEqual([{
                 ...identityOf(snapshot), views: [{ viewId: 'a_1', toolIds: [toolId('notes')] }],
@@ -728,6 +730,24 @@ describe('LT-10 stable ViewType Tool definitions and shared per-page permissions
         });
     });
 
+    it('explains object selection and gives valid Native examples for a single object, selected items and a whole array', () => {
+        const instruction = DEFAULT_AOTUI_SYSTEM_INSTRUCTION;
+        expect(instruction).toContain('## References (Ref)');
+        expect(instruction).toContain('the label is for recognition');
+        expect(instruction).toContain('Never guess IDs');
+        expect(instruction).toContain('before validating the business parameters');
+        const examples = [...instruction.matchAll(/`(\{"args":.*?\})`/g)].map(match => JSON.parse(match[1]!));
+        expect(examples).toEqual([
+            { args: { person: 'contacts.list.people[0]' }, refSlots: ['person'] },
+            { args: { people: ['contacts.list.people[0]', 'contacts.list.people[1]'] }, refSlots: ['people[0]', 'people[1]'] },
+            { args: { people: 'contacts.list.people' }, refSlots: ['people'] },
+        ]);
+        expect(instruction).toContain('not an array containing the address');
+        expect(instruction).toContain('relative to `args`');
+        expect(instruction).toContain('repeat an unchanged invalid call');
+        expect(instruction).toContain('For an answer-only task');
+    });
+
     it('keeps default instruction generic without run_code or undelivered tool references while tool definitions own tool specifics', async () => {
         expect(DEFAULT_AOTUI_SYSTEM_INSTRUCTION).not.toMatch(/run_code|\bimports\b|refs\.|system-inspect_ref|system-collapse_|system-expand_|system-close_view|system-open_app|system-close_app|mode:\s*"schema"|mode:\s*"value"/);
         expect(DEFAULT_AOTUI_SYSTEM_INSTRUCTION).toContain('installation_id');
@@ -735,6 +755,11 @@ describe('LT-10 stable ViewType Tool definitions and shared per-page permissions
         expect(SYSTEM_TOOLS['system-inspect_ref'].description).toContain('schema');
         expect(SYSTEM_TOOLS['system-inspect_ref'].description).toContain('value');
         expect(SYSTEM_TOOLS['system-inspect_ref'].description).toContain('32 KiB');
+        expect(SYSTEM_TOOLS['system-inspect_ref'].description).toContain(':Type');
+        expect((SYSTEM_TOOLS['system-inspect_ref'].inputSchema.properties as Record<string, { description?: string }>).address?.description).toContain(':Type');
+        expect(DEFAULT_AOTUI_SYSTEM_INSTRUCTION).toContain('[Selected](selected:Person)');
+        expect(DEFAULT_AOTUI_SYSTEM_INSTRUCTION).toContain('[People](people:Person[])');
+        expect(DEFAULT_AOTUI_SYSTEM_INSTRUCTION).toContain('[First contact](people[0]:Person)');
         expect(SYSTEM_TOOLS['system-collapse_view'].inputSchema.properties).toHaveProperty('note');
         expect(SYSTEM_TOOLS['system-collapse_app'].inputSchema.properties).toHaveProperty('note');
 

@@ -119,7 +119,7 @@ export function projectNativeToolSchema(tool: Pick<ToolDescriptor, 'inputSchema'
                 ...(multiple ? { view_id: { type: 'string', description: 'Receiving ' + tool.viewType + ' page XML view_id.' } } : {}),
                 args: generationShape(input, '$.properties.args'),
                 refSlots: { type: 'array', items: { type: 'string' },
-                    description: 'Paths relative to args whose values are bare Ref addresses, e.g. ["invitation.person"]. Use [] when passing no Refs.' },
+                    description: 'Paths relative to args whose values are bare Ref addresses (without any :Type link suffix), e.g. ["invitation.person"]. Use [] when passing no Refs.' },
             },
             required: multiple ? ['view_id', 'args', 'refSlots'] : ['args', 'refSlots'],
             additionalProperties: false,

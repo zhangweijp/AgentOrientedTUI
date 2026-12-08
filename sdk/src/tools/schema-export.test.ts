@@ -731,16 +731,16 @@ it('checks Ref IDs and preserves the declared Schema while formatting simple loc
       expect(() => ref(id, payload, options)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref ' + id }));
     }
     const published = ref('_person2', payload, options);
-    expect(published.link('小梅')).toBe('[小梅](_person2)');
+    expect(published.link('小梅')).toBe('[小梅](_person2:object)');
     const list = ref('people', [payload], listOptions);
-    expect(list.link('People')).toBe('[People](people)');
+    expect(list.link('People')).toBe('[People](people:object[])');
     const typedRoot = ref('team', [payload], { ...listOptions });
-    expect(typedRoot.link('Team')).toBe('[Team](team)');
-    expect(typedRoot.link('小梅', 0)).toBe('[小梅](team[0])');
+    expect(typedRoot.link('Team')).toBe('[Team](team:object[])');
+    expect(typedRoot.link('小梅', 0)).toBe('[小梅](team[0]:object)');
     expect(() => ref('person', payload, { ...options, itemType: 'Person' } as typeof options))
       .toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref person.options' }));
-    expect(list.link('小梅', 0)).toBe('[小梅](people[0])');
-    expect(list.link('First [note]\nNext', 0)).toBe('[First \\[note\\]&#10;Next](people[0])');
+    expect(list.link('小梅', 0)).toBe('[小梅](people[0]:object)');
+    expect(list.link('First [note]\nNext', 0)).toBe('[First \\[note\\]&#10;Next](people[0]:object)');
     expect(() => list.link('Missing', 1)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID' }));
   }, createFrameCopier());
   expect(targets).toEqual(['draft-2020-12']);
@@ -751,4 +751,279 @@ it('checks Ref IDs and preserves the declared Schema while formatting simple loc
   expect(captured).not.toHaveProperty('refType');
   expect(array).toMatchObject({ id: 'people' });
   expect(typed).toMatchObject({ id: 'team' });
+});
+
+describe('Ref Markdown link type annotations', () => {
+  const SAFE_TYPE_EXPR = /^[A-Za-z0-9_?,\[\]]+$/;
+  const PersonSchema = {
+    title: 'Person',
+    type: 'object',
+    properties: {
+      email: { type: 'string', title: 'Primary Email (Display)' },
+      tags: { type: 'array', items: { type: 'string', title: 'Tag With Spaces' } },
+    },
+    required: ['email'],
+    additionalProperties: false,
+  } as const;
+  const OrgSchema = {
+    title: 'Org',
+    type: 'object',
+    properties: { name: { type: 'string' } },
+    required: ['name'],
+  } as const;
+
+  function assertSafeRefLink(link: string, expectedLocalPath: string, expectedType: string) {
+    const match = /^\[[^\]]*\]\(([^)]+)\)$/.exec(link);
+    expect(match).not.toBeNull();
+    const dest = match![1]!;
+    const colonParts = dest.split(':');
+    expect(colonParts).toHaveLength(2);
+    expect(colonParts[0]).toBe(expectedLocalPath);
+    expect(colonParts[1]).toBe(expectedType);
+    expect(colonParts[1]).toMatch(SAFE_TYPE_EXPR);
+    expect(dest).not.toMatch(/[\s|()<>]/);
+  }
+
+  it('derives named objects, scalars, 1D/2D homogeneous arrays, tuples, nullable, anyOf, and const/enum types', () => {
+    const personValue = { email: 'a@example.test' };
+    const orgValue = { name: 'Acme' };
+    const { refs } = collectFrameRefs(({ ref }) => {
+      // Named object + untitled scalars/object
+      const selected = ref('selected', personValue, { schema: PersonSchema });
+      assertSafeRefLink(selected.link('当前联系人'), 'selected', 'Person');
+
+      const strRef = ref('label', 'hi', { schema: { type: 'string' } });
+      assertSafeRefLink(strRef.link('L'), 'label', 'string');
+      const numRef = ref('count', 1.5, { schema: { type: 'number' } });
+      assertSafeRefLink(numRef.link('N'), 'count', 'number');
+      const intRef = ref('age', 10, { schema: { type: 'integer' } });
+      assertSafeRefLink(intRef.link('I'), 'age', 'number');
+      const boolRef = ref('flag', true, { schema: { type: 'boolean' } });
+      assertSafeRefLink(boolRef.link('B'), 'flag', 'boolean');
+      const nullRef = ref('empty_val', null, { schema: { type: 'null' } });
+      assertSafeRefLink(nullRef.link('Null'), 'empty_val', 'null');
+      const rawObjRef = ref('raw', { a: 1 }, { schema: { type: 'object' } });
+      assertSafeRefLink(rawObjRef.link('Raw'), 'raw', 'object');
+      const namedScalar = ref('memo_id', 'm-1', { schema: { title: 'MemoryId', type: 'string' } });
+      assertSafeRefLink(namedScalar.link('ID'), 'memo_id', 'MemoryId');
+
+      // Homogeneous 1D & 2D arrays (outer array title never swallows [])
+      const people = ref('people', [personValue], {
+        schema: { title: 'PeopleList', type: 'array', items: PersonSchema },
+      });
+      assertSafeRefLink(people.link('全部联系人'), 'people', 'Person[]');
+      assertSafeRefLink(people.link('第一项', 0), 'people[0]', 'Person');
+
+      const matrix = ref('groups', [[personValue]], {
+        schema: { type: 'array', items: { title: 'Group', type: 'array', items: PersonSchema } },
+      });
+      assertSafeRefLink(matrix.link('Groups'), 'groups', 'Person[][]');
+      assertSafeRefLink(matrix.link('Group 0', 0), 'groups[0]', 'Person[]');
+
+      const tags = ref('tags', ['a'], { schema: { type: 'array', items: { type: 'string' } } });
+      assertSafeRefLink(tags.link('Tags'), 'tags', 'string[]');
+      assertSafeRefLink(tags.link('First', 0), 'tags[0]', 'string');
+
+      // Fixed tuples (untitled, named, empty, and out-of-bounds element fallback)
+      const tuple = ref('pair', [personValue, 42], {
+        schema: { type: 'array', items: false, prefixItems: [PersonSchema, { type: 'integer' }], minItems: 2 },
+      });
+      assertSafeRefLink(tuple.link('Pair'), 'pair', '[Person,number]');
+      assertSafeRefLink(tuple.link('Who', 0), 'pair[0]', 'Person');
+      assertSafeRefLink(tuple.link('Score', 1), 'pair[1]', 'number');
+
+      const namedTuple = ref('named_pair', [personValue, 42], {
+        schema: { title: 'ScorePair', type: 'array', items: false, prefixItems: [PersonSchema, { type: 'number' }], minItems: 2 },
+      });
+      assertSafeRefLink(namedTuple.link('Named'), 'named_pair', 'ScorePair');
+      assertSafeRefLink(namedTuple.link('First', 0), 'named_pair[0]', 'Person');
+
+      const emptyTuple = ref('empty_tuple', [], {
+        schema: { type: 'array', items: false, minItems: 0 },
+      });
+      assertSafeRefLink(emptyTuple.link('Empty'), 'empty_tuple', '[]');
+
+      const oobTuple = ref('oob_tuple', [personValue, 'extra'], {
+        schema: { type: 'array', items: false, prefixItems: [PersonSchema], minItems: 1 },
+      });
+      assertSafeRefLink(oobTuple.link('Extra', 1), 'oob_tuple[1]', 'unknown');
+
+      // Nullable type: [T, 'null'] & ['null', T] & anyOf equivalence (no ??)
+      const nullablePersonA = ref('maybe_a', null, {
+        schema: { ...PersonSchema, type: ['object', 'null'] as const },
+      });
+      const nullablePersonB = ref('maybe_b', personValue, {
+        schema: { ...PersonSchema, type: ['null', 'object'] as const },
+      });
+      const nullablePersonC = ref('maybe_c', null, {
+        schema: { anyOf: [PersonSchema, { type: 'null' }] },
+      });
+      const nestedNullable = ref('maybe_d', null, {
+        schema: { anyOf: [{ anyOf: [PersonSchema, { type: 'null' }] }, { type: 'null' }] },
+      });
+      assertSafeRefLink(nullablePersonA.link('A'), 'maybe_a', 'Person?');
+      assertSafeRefLink(nullablePersonB.link('B'), 'maybe_b', 'Person?');
+      assertSafeRefLink(nullablePersonC.link('C'), 'maybe_c', 'Person?');
+      assertSafeRefLink(nestedNullable.link('D'), 'maybe_d', 'Person?');
+
+      const nullableList = ref('maybe_people', [personValue], {
+        schema: { title: 'PeopleOpt', type: ['array', 'null'] as const, items: PersonSchema },
+      });
+      assertSafeRefLink(nullableList.link('OptList'), 'maybe_people', 'Person[]?');
+      assertSafeRefLink(nullableList.link('OptItem', 0), 'maybe_people[0]', 'Person');
+
+      const nullableItems = ref('sparse_names', ['a', null], {
+        schema: { type: 'array', items: { type: ['string', 'null'] as const } },
+      });
+      assertSafeRefLink(nullableItems.link('Names'), 'sparse_names', 'string?[]');
+      assertSafeRefLink(nullableItems.link('Name 0', 0), 'sparse_names[0]', 'string?');
+
+      // anyOf unions: heterogeneous -> unknown, outer type inheritance, named anyOf, array branch reduction
+      const hetero = ref('actor', personValue, {
+        schema: { anyOf: [PersonSchema, OrgSchema] },
+      });
+      assertSafeRefLink(hetero.link('Actor'), 'actor', 'unknown');
+
+      const heteroNull = ref('actor_opt', null, {
+        schema: { anyOf: [PersonSchema, OrgSchema, { type: 'null' }] },
+      });
+      assertSafeRefLink(heteroNull.link('ActorOpt'), 'actor_opt', 'unknown');
+
+      const namedUnion = ref('named_actor', orgValue, {
+        schema: { title: 'Actor', anyOf: [PersonSchema, OrgSchema] },
+      });
+      assertSafeRefLink(namedUnion.link('NamedActor'), 'named_actor', 'Actor');
+
+      const allNullUnion = ref('only_null', null, {
+        schema: { anyOf: [{ type: 'null' }, { const: null }] },
+      });
+      assertSafeRefLink(allNullUnion.link('OnlyNull'), 'only_null', 'null');
+
+      const inheritedUnion = ref('constrained_str', 'abc', {
+        schema: { type: 'string', anyOf: [{ description: 'branch A' }, { description: 'branch B' }] },
+      });
+      assertSafeRefLink(inheritedUnion.link('Str'), 'constrained_str', 'string');
+
+      const knownArray = ref('known_arr', [1, 2], {
+        schema: { anyOf: [{ type: 'array', items: { type: 'number' } }, { type: 'string' }] },
+      });
+      assertSafeRefLink(knownArray.link('All'), 'known_arr', 'unknown');
+      assertSafeRefLink(knownArray.link('First', 0), 'known_arr[0]', 'number');
+
+      const narrowedUnionArr = ref('narrow_arr', [orgValue, orgValue], {
+        schema: {
+          anyOf: [
+            { type: 'array', items: PersonSchema, maxItems: 1 },
+            { type: 'array', items: OrgSchema },
+          ],
+        },
+      });
+      assertSafeRefLink(narrowedUnionArr.link('First', 0), 'narrow_arr[0]', 'unknown');
+      assertSafeRefLink(narrowedUnionArr.link('Second', 1), 'narrow_arr[1]', 'Org');
+
+      // Untyped enum & const
+      const strEnum = ref('status', 'pending', { schema: { enum: ['pending', 'completed'] } });
+      assertSafeRefLink(strEnum.link('Status'), 'status', 'string');
+      const nullableEnum = ref('opt_status', null, { schema: { enum: ['a', null] } });
+      assertSafeRefLink(nullableEnum.link('OptStatus'), 'opt_status', 'string?');
+      const mixedEnum = ref('mixed', 1, { schema: { enum: ['a', 1] } });
+      assertSafeRefLink(mixedEnum.link('Mixed'), 'mixed', 'unknown');
+      const constNum = ref('answer', 42, { schema: { const: 42 } });
+      assertSafeRefLink(constNum.link('Answer'), 'answer', 'number');
+      const constNull = ref('nothing', null, { schema: { const: null } });
+      assertSafeRefLink(constNull.link('Nothing'), 'nothing', 'null');
+      const constArr = ref('fixed_tags', ['a', 'b'], { schema: { const: ['a', 'b'] } });
+      assertSafeRefLink(constArr.link('FixedTags'), 'fixed_tags', 'string[]');
+      assertSafeRefLink(constArr.link('Tag 0', 0), 'fixed_tags[0]', 'string');
+
+      // GFM table cell safety: generated link contains zero `|` characters
+      const tableRow = `| Row | ${hetero.link('Actor')} | ${people.link('All')} | ${tuple.link('Pair')} |`;
+      expect(tableRow.split('|')).toHaveLength(6);
+    }, createFrameCopier());
+
+    // Exported wire schemas still strip title everywhere on spine & properties
+    const selectedRef = refs.find(entry => entry.id === 'selected')!;
+    expect(selectedRef.valueSchema).not.toHaveProperty('title');
+    expect((selectedRef.valueSchema.properties as Record<string, Record<string, unknown>>).email).not.toHaveProperty('title');
+  });
+
+  it('calls Standard Schema exporter strictly once while extracting spine titles and stripping them from valueSchema', () => {
+    const targets: string[] = [];
+    const standardPersonList = standard({
+      type: 'array',
+      items: {
+        title: 'Person',
+        type: 'object',
+        properties: { name: { type: 'string', title: 'Display Name' } },
+        required: ['name'],
+      },
+    }, targets);
+    const { refs: [entry] } = collectFrameRefs(({ ref }) => {
+      const people = ref('people', [{ name: 'Alice' }], { schema: standardPersonList });
+      expect(people.link('People')).toBe('[People](people:Person[])');
+      expect(people.link('Alice', 0)).toBe('[Alice](people[0]:Person)');
+    }, createFrameCopier());
+    expect(targets).toEqual(['draft-2020-12']);
+    expect(entry!.valueSchema).not.toHaveProperty('title');
+    expect(entry!.valueSchema.items).not.toHaveProperty('title');
+  });
+
+  it('rejects invalid titles only on the Ref type spine while keeping properties and Tool schemas unrestricted', () => {
+    const invalidTitles = [
+      '',
+      'Bad Name',
+      'Person:Other',
+      'Person[]',
+      'Fn()',
+      'Person|Org',
+      '1Person',
+      'A'.repeat(65),
+    ];
+
+    collectFrameRefs(({ ref }) => {
+      for (const bad of invalidTitles) {
+        expect(() => ref('root_bad', { a: 1 }, { schema: { title: bad, type: 'object' } }))
+          .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_INVALID', path: 'Ref root_bad.schema.title' }));
+        expect(() => ref('item_bad', [{ a: 1 }], { schema: { type: 'array', items: { title: bad, type: 'object' } } }))
+          .toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_INVALID', path: 'Ref item_bad.schema.items.title' }));
+        expect(() => ref('tuple_bad', ['x'], {
+          schema: { type: 'array', items: false, prefixItems: [{ title: bad, type: 'string' }], minItems: 1 },
+        })).toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_INVALID', path: 'Ref tuple_bad.schema.prefixItems[0].title' }));
+        expect(() => ref('union_bad', 'x', {
+          schema: { anyOf: [{ title: bad, type: 'string' }, { type: 'null' }] },
+        })).toThrow(expect.objectContaining({ code: 'TOOL_SCHEMA_INVALID', path: 'Ref union_bad.schema.anyOf[0].title' }));
+      }
+
+      // 64-character identifier boundary succeeds
+      const maxTitle = 'A' + 'b'.repeat(63);
+      const boundary = ref('max_ok', { a: 1 }, { schema: { title: maxTitle, type: 'object' } });
+      expect(boundary.link('Max')).toBe(`[Max](max_ok:${maxTitle})`);
+
+      // Properties subtree titles may contain spaces, colons, pipes, and parentheses
+      const okProps = ref('prop_titles', { label: 'x', list: ['y'] }, {
+        schema: {
+          title: 'Record',
+          type: 'object',
+          properties: {
+            label: { type: 'string', title: 'Full Label (A|B:C)' },
+            list: { type: 'array', items: { type: 'string', title: 'Nested Item Title' } },
+          },
+          required: ['label', 'list'],
+        },
+      });
+      expect(okProps.link('Rec')).toBe('[Rec](prop_titles:Record)');
+    }, createFrameCopier());
+
+    // Ordinary Tool inputSchema root title remains unrestricted
+    expect(exportSchema({
+      title: 'Save Input (v1|v2)',
+      type: 'object',
+      properties: { title: { type: 'string', title: 'Field Title' } },
+      required: ['title'],
+    })).toEqual({
+      type: 'object',
+      properties: { title: { type: 'string' } },
+      required: ['title'],
+    });
+  });
 });

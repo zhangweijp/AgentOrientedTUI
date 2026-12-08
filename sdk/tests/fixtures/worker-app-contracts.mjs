@@ -59,7 +59,7 @@ try {
  try {
   const first = await observe();
   const selectedView = first.views.find(view => view.id === selectedViewId);
-  for (const marker of ['(selected)', '(items)', '(items[0])']) {
+  for (const marker of ['(selected:unknown)', '(items:unknown[])', '(items[0]:unknown)']) {
    assert.ok(selectedView.body.includes(marker), marker);
   }
   assert.deepEqual(first.refs.filter(ref => ref.refId === 'items').map(ref => ref.valueSchema.type), ['array']);
@@ -152,7 +152,7 @@ const sdk = await import('@aotui/sdk');
      const current = observations[index];
      assert.equal(current.appId, appId);
      assert.deepEqual(current.views.map(view => [view.id, view.type]), [['detail', 'file']]);
-     assert.match(current.views[0].body, /\[Select\]\(value\)/);
+     assert.match(current.views[0].body, /\[Select\]\(value:string\)/);
      assert.match(current.views[0].body, /Selected none/);
      assert.ok(current.views[0].body.includes(appId));
      assert.deepEqual(current.refs.map(ref => [ref.refId, ref.valueSchema.type]), [['value', 'string']]);
@@ -275,7 +275,7 @@ const sdk = await import('@aotui/sdk');
    assert.equal((await context.executeTool('notes_example-Workspace-open_notes', { view_id: 'workspace_2', args: {} }, 'notes-open')).outcomeStatus, 'succeeded');
    await context.release();
    context = await observe(c => c.tools['notes_example-NoteDetail-inspect_note'] && c.tools['notes_example-NoteDetail-inspect_notes']);
-   for (const ref of ['(current)', '(notes)', '(notes[0])']) assert.ok(text(context).includes(ref), ref);
+   for (const ref of ['(current:Note)', '(notes:Note[])', '(notes[0]:Note)']) assert.ok(text(context).includes(ref), ref);
    assert.doesNotMatch(text(context), /Available references|private current: Note|element type Note/);
    for (const [tool, args, refSlots, expected] of [
     ['inspect_note', { note: 'notes_example.detail_3.current' }, ['note'], 'First note: First line'],
@@ -299,6 +299,7 @@ const sdk = await import('@aotui/sdk');
    for (const [tool, args, refSlots] of [
     ['inspect_notes', { notes: 'notes_example.detail_3.current' }, ['notes']],
     ['inspect_note', { note: 'Note:current' }],
+    ['inspect_note', { note: 'notes_example.detail_3.current:Note' }, ['note']],
     ['inspect_selection', { selected: [], primary: null }],
     ['inspect_selection', { selected: ['notes_example.detail_3.missing'] }, ['selected[0]']],
    ]) {
@@ -311,7 +312,7 @@ const sdk = await import('@aotui/sdk');
    await context.release();
    context = await observe(c => !c.tools['notes_example-NoteDetail-inspect_note']);
    assert.equal((await old.executeTool('notes_example-NoteDetail-inspect_note', { view_id: 'detail_3', args: { note: 'notes_example.detail_3.current' }, refSlots: ['note'] }, 'closed-note')).outcomeStatus, 'rejected');
-   assert.ok(!text(context).includes('(notes[0])'));
+   assert.ok(!text(context).includes('(notes[0]:Note)'));
    facts.refExample = true;
   } finally {
    await context?.release();

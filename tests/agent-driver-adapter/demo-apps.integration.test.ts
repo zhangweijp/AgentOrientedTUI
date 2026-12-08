@@ -107,7 +107,7 @@ it('creates a real persisted Planning record and presents its detail on the next
         const pages = views(after.body);
         expect(pages).toContainEqual(expect.stringMatching(/view_type="PlanDetail"[\s\S]*Stage five plan/));
         const list = pages.find((page: string) => page.includes('view_type="PlanList"'))!;
-        const marker = /\[Stage five plan\]\((unfinished_plans\[0\])\)/.exec(list);
+        const marker = /\[Stage five plan\]\((unfinished_plans\[0\]):Plan\)/.exec(list);
         expect(marker).toBeTruthy();
         expect(list).not.toContain('Available references');
         const viewId = /view_id="([^"]+)"/.exec(list)![1];

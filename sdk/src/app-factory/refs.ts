@@ -1,8 +1,8 @@
 import { canonicalJson, compileValueSchema, isRefId, isSnapshotDataError, SnapshotDataError } from '@aotui/core';
 import type { AppFrameRef } from '@aotui/core/producer';
 import type { FrameCopier } from './frames.js';
-import { exportSchema, schemaDeclarationError } from '../tools/schema-export.js';
-import type { AuthorSchema, JsonSchemaObject, SchemaInput } from '../tools/schema-types.js';
+import { exportRefSchema, schemaDeclarationError, type ExportedRefSchema } from '../tools/schema-export.js';
+import type { AuthorSchema, SchemaInput } from '../tools/schema-types.js';
 import type { DeepReadonly } from '../tools/view-type-tool.js';
 import { dataFields, invalid } from './data-fields.js';
 
@@ -26,17 +26,17 @@ export type FrameCallback<Output> = (this: void, scope: { readonly ref: FrameRef
 
 const optionFields = ['schema'];
 
-function publicationSchema(frame: { previousSchema?: string }, id: string, schema: unknown): JsonSchemaObject {
+function publicationSchema(frame: { previousSchema?: string }, id: string, schema: unknown): ExportedRefSchema {
     if (schema === undefined) invalid('Ref ' + id + '.schema', 'Declare a schema for every published Ref.');
     try {
-        const valueSchema = exportSchema(schema);
-        const key = canonicalJson(valueSchema);
+        const exported = exportRefSchema(schema);
+        const key = canonicalJson(exported.valueSchema);
         if (frame.previousSchema !== key) {
-            const compiled = compileValueSchema(valueSchema);
+            const compiled = compileValueSchema(exported.valueSchema);
             if (!compiled.ok) throw schemaDeclarationError(compiled.issue);
             frame.previousSchema = key;
         }
-        return valueSchema;
+        return exported;
     } catch (error) {
         if (isSnapshotDataError(error)) {
             const reason = Object.getOwnPropertyDescriptor(error, 'reason')?.value;
@@ -60,7 +60,7 @@ export function collectFrameRefs(build: FrameCallback<unknown>, copy: FrameCopie
         current = undefined;
     }
 
-    function refLink(id: string, slot: number) {
+    function refLink(id: string, slot: number, rootType: string, itemType: (index: number) => string) {
         return { link(label: string, index?: number): string {
             if (index !== undefined) {
                 if (current === undefined)
@@ -72,7 +72,7 @@ export function collectFrameRefs(build: FrameCallback<unknown>, copy: FrameCopie
                 }
             }
             const text = label.replace(/[\\[\]\\*_<>~`&!]/g, '\\$&').replace(/\r\n?|\n/g, '&#10;');
-            return index === undefined ? `[${text}](${id})` : `[${text}](${id}[${index}])`;
+            return index === undefined ? `[${text}](${id}:${rootType})` : `[${text}](${id}[${index}]:${itemType(index)})`;
         } };
     }
 
@@ -87,10 +87,10 @@ export function collectFrameRefs(build: FrameCallback<unknown>, copy: FrameCopie
         try {
             const { schema } = dataFields(options, optionFields, path + '.options');
             const captured = copy(value, path + '.value');
-            const valueSchema = publicationSchema(frame, id, schema);
+            const { valueSchema, rootType, itemType } = publicationSchema(frame, id, schema);
             const slot = frame.refs.length;
             frame.refs.push(Object.freeze({ id, valueSchema, value: captured }));
-            return refLink(id, slot);
+            return refLink(id, slot, rootType, itemType);
         } catch (error) {
             frame.ids.delete(id);
             throw error;

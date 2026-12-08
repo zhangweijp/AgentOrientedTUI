@@ -347,9 +347,9 @@ try {
     });
     planningFacts.createdView = await context(current => {
         const detail = planDetail(current);
-        assert.ok(detail.includes('[Plan tasks](plan_detail_current)'));
-        assert.ok(detail.includes('[Design tasks](current_phase)'));
-        assert.ok(detail.includes('[Accepted tasks](pending_tasks[0])'));
+        assert.ok(detail.includes('[Plan tasks](plan_detail_current:Plan)'));
+        assert.ok(detail.includes('[Design tasks](current_phase:Phase)'));
+        assert.ok(detail.includes('[Accepted tasks](pending_tasks[0]:Task)'));
         return detail;
     }, current => planDetail(current).includes('Plan tasks'));
     const beforeAdd = await database();
@@ -379,12 +379,12 @@ try {
         assert.equal(reply.outcomeStatus, 'succeeded');
     }, current => planDetail(current).includes('Added phase'));
     await context(async current => {
-        assert.match(planDetail(current), /\[Added task\]\(pending_tasks\[0\]\)/);
+        assert.match(planDetail(current), /\[Added task\]\(pending_tasks\[0\]:Task\)/);
         const reply = await invoke(current, planAppId + '-PlanDetail-complete_task', { refSlots: ['task_id'], args: { task_id: planAddress(current, 'pending_tasks[0]') } });
         assert.equal(reply.outcomeStatus, 'succeeded');
-    }, current => planDetail(current).includes('[Added phase](current_phase)'));
+    }, current => planDetail(current).includes('[Added phase](current_phase:Phase)'));
     planningFacts.refCalls = ['Plan', 'Phase', 'Task'];
-    planningFacts.final = await context(planDetail, current => planDetail(current).includes('[Added task](completed_tasks[0])'));
+    planningFacts.final = await context(planDetail, current => planDetail(current).includes('[Added task](completed_tasks[0]:Task)'));
 
     await manager.setSourceItemEnabled(topicId, 'apps', ideInstallation, true);
     const reopenedIde = await context(openIde);

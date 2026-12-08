@@ -43,13 +43,13 @@ describe('Planning View disclosures', () => {
         const { body: text, refs } = await publishView(ref => planListContent(ref, [currentPlan], currentPlan));
         expect(refs.map(item => item.id)).toEqual(['unfinished_plans', 'active_plan']);
 
-        expect(text).toContain('[Current plan](active_plan)');
+        expect(text).toContain('[Current plan](active_plan:Plan)');
         const { id, title, description } = currentPlan;
         expect(refs[0]!.value).toEqual([{ id, title, description }]);
         expect(refs[1]!.value).toEqual({ id, title, description });
         expect(JSON.stringify(refs)).not.toContain('Detail-only task description');
         expect(refs[1]!.valueSchema).toMatchObject({ required: ['id', 'title', 'description'], additionalProperties: false });
-        expect(text).toContain('[Current plan](unfinished_plans[0])');
+        expect(text).toContain('[Current plan](unfinished_plans[0]:Plan)');
         expect(text).toContain(currentPlan.description);
         expect(text).not.toContain(currentPlan.id);
     });
@@ -58,8 +58,8 @@ describe('Planning View disclosures', () => {
         const { body: text, refs } = await publishView(ref => planDetailContent(ref, currentPlan));
         const phase = currentPlan.phases[0]!;
 
-        expect(text).toContain('[Current plan](plan_detail_current)');
-        expect(text).toContain('[Current phase](current_phase)');
+        expect(text).toContain('[Current plan](plan_detail_current:Plan)');
+        expect(text).toContain('[Current phase](current_phase:Phase)');
         expect(refs.find(item => item.id === 'plan_detail_current')!.value).toEqual({
             id: currentPlan.id, title: currentPlan.title, description: currentPlan.description,
         });
@@ -67,7 +67,7 @@ describe('Planning View disclosures', () => {
             id: phase.id, title: phase.title, description: '', status: phase.status,
         });
         expect(refs.find(item => item.id === 'pending_tasks')!.value).toEqual(phase.tasks);
-        expect(text).toContain('[Current task](pending_tasks[0])');
+        expect(text).toContain('[Current task](pending_tasks[0]:Task)');
         expect(text).not.toContain(currentPlan.id);
         expect(text).not.toContain(phase.id);
         expect(text).not.toContain(phase.tasks[0]!.id);
@@ -77,10 +77,10 @@ describe('Planning View disclosures', () => {
         const list = await publishView(ref => planListContent(ref, [], null));
         const detail = await publishView(ref => planDetailContent(ref, { ...currentPlan, phases: [] }));
         expect(list.body).toContain('No active plan.');
-        expect(list.body).not.toContain('](active_plan)');
+        expect(list.body).not.toContain('](active_plan');
         expect(list.refs.map(item => item.id)).toEqual(['unfinished_plans']);
         expect(detail.body).toContain('No active phase.');
-        expect(detail.body).not.toContain('](current_phase)');
+        expect(detail.body).not.toContain('](current_phase');
         expect(detail.refs.map(item => item.id)).toEqual(['plan_detail_current', 'completed_phases', 'upcoming_phases']);
     });
 });

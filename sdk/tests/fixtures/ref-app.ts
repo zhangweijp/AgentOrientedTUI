@@ -1,7 +1,7 @@
 import { createApp, defineViewType, type ToolResult } from '@aotui/sdk';
 type Note = Readonly<{ id: string; title: string; text: string }>;
 
-const NoteSchema = { type: 'object', properties: { id: { type: 'string' }, title: { type: 'string' }, text: { type: 'string' } }, required: ['id', 'title', 'text'], additionalProperties: false } as const;
+const NoteSchema = { title: 'Note', type: 'object', properties: { id: { type: 'string' }, title: { type: 'string' }, text: { type: 'string' } }, required: ['id', 'title', 'text'], additionalProperties: false } as const;
 const noteRefOptions = { schema: NoteSchema } as const;
 const notesRefOptions = { schema: { type: 'array', items: NoteSchema } as const } as const;
 const RootType = defineViewType({ name: 'Root', staticText:

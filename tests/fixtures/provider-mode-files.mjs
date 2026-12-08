@@ -241,7 +241,7 @@ export async function runtimeFiles(folder, provider, mode, task = 'lifecycle') {
                 : action('copy', 'edit', { view_id: b.id, text: ref }, { refSlots: ['text'] });
             const request = await run.step('copy A to B', [copy]);
             assert.ok(viewText(request.body).some(body => body.includes('view_id="' + a.id + '"') &&
-                body.includes('[Content](content)')));
+                body.includes('[Content](content:string)')));
             assert.ok(viewText(request.body).every(body => !body.includes('Available references')));
             assertWrite(run, 'copy');
             await run.step('finish');

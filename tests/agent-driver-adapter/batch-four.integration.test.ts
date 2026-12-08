@@ -29,7 +29,7 @@ it('validates the actual budgeted Provider request and permits operations only f
             call('hidden-b', b.id, 'must never be written'), call('visible-a', a.id, 'A new text'),
             modelCall('inspect-hidden', 'system-inspect_ref', { address: fileAddress(b), mode: 'value' }),
         ]);
-        expect(page(edited.body, a.id)).toMatch(/Alpha[\s\S]*\[Current text\]\(text\)/);
+        expect(page(edited.body, a.id)).toMatch(/Alpha[\s\S]*\[Current text\]\(text:string\)/);
         expect(page(edited.body, a.id)).not.toContain('Available references');
         expect(page(edited.body, b.id)).toContain('body does not fit');
         expect(page(edited.body, b.id)).not.toMatch(/B-ORIGINAL|Available references/);
@@ -53,7 +53,7 @@ it('validates the actual budgeted Provider request and permits operations only f
         const over = await run.step('Record the large expansion for the next request', [
             action('expand-b', 'expand_view', b.id),
         ]);
-        expect(page(over.body, a.id)).toMatch(/A new text[\s\S]*\[Current text\]\(text\)/);
+        expect(page(over.body, a.id)).toMatch(/A new text[\s\S]*\[Current text\]\(text:string\)/);
         expect(page(over.body, b.id)).toContain('Return &lt;b&gt;');
         expect(run.results.get('expand-b')).toMatchObject({ outcomeStatus: 'succeeded' });
         expect((await filesPreview(running)).find(view => view.name === 'b.txt')).toMatchObject({ viewInstanceId: b.viewInstanceId });

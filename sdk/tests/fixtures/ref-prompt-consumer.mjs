@@ -160,17 +160,17 @@ try {
   const viewBlocksOf = messages => messages.flatMap(m => m.role === 'user' && typeof m.content === 'string'
     ? [...m.content.matchAll(/<view\b[^>]*>[\s\S]*?<\/view>/g)].map(match => match[0]) : []);
   const filesView = { content: viewBlocksOf(wire.messages).find(block => block.startsWith('<view view_id="files_1"')) };
-  assert.match(filesView.content, /\[label\]\(items\[0\]\)/);
+  assert.match(filesView.content, /\[label\]\(items\[0\]:object\)/);
   assert.doesNotMatch(filesView.content, /Available references|protected \$ref\.refs\.files_1\.items/);
   assert.ok(filesView.content.includes('\n- password\n'));
   if (checkListWords) {
     for (const line of ['- test.txt — View editor', '- FileDetail: edit, close', '- **Status:** ready',
-      '- Open [label](items[0]) &amp; ``  say ` hi  ``', '    1. password',
-      '    2. *Choose* [other file](items[1])']) {
+      '- Open [label](items[0]:object) &amp; ``  say ` hi  ``', '    1. password',
+      '    2. *Choose* [other file](items[1]:object)']) {
       assert.ok(filesView.content.includes(line + '\n'), 'Missing list line ' + line);
     }
     const rows = ['Open file', 'Open file', '**Status:** ready', 'password', 'Nested file', 'State *ready* now',
-      '*password*', '[Open](#editor) editor', 'Move ``  say ` hi  `` to [inline ref](items[0])'];
+      '*password*', '[Open](#editor) editor', 'Move ``  say ` hi  `` to [inline ref](items[0]:object)'];
     assert.ok(filesView.content.includes(rows.map(row => '- ' + row + '\n').join('')));
     assert.ok(filesView.content.includes('- Inline boundaries\n' +
       rows.map((row, index) => '    ' + (index + 1) + '. ' + row + '\n').join('')));

@@ -114,18 +114,18 @@ try {
     assert.deepEqual(provider.requests.map(item => item.label), steps.map(([label]) => label));
 
     assert.match(page('after-task', 'plan_list'), /0\/2/);
-    assert.match(currentPhase('after-task'), /\[Preparation\]\(current_phase\)/);
-    assert.match(currentPhase('after-task'), /\[Check terminal\]\(pending_tasks\[0\]\)/);
-    assert.match(currentPhase('after-task'), /\[Read workspace\]\(completed_tasks\[0\]\)/);
+    assert.match(currentPhase('after-task'), /\[Preparation\]\(current_phase:Phase\)/);
+    assert.match(currentPhase('after-task'), /\[Check terminal\]\(pending_tasks\[0\]:Task\)/);
+    assert.match(currentPhase('after-task'), /\[Read workspace\]\(completed_tasks\[0\]:Task\)/);
     assert.deepEqual(disk['after-task']!.rows.map(row => row.taskStatus), ['completed', 'pending', 'pending', 'pending']);
     assert.deepEqual(receipt('after-task', 'complete-task'), { message: `Task "${taskOne}" completed.` });
 
     assert.match(requestAt('after-task').tools.find((tool: { function: { name: string } }) =>
         tool.function.name === 'planning_app-PlanDetail-complete_phase')?.function.description, /all its remaining pending Tasks/);
     assert.match(page('after-current', 'plan_list'), /1\/2/);
-    assert.match(currentPhase('after-current'), /\[Verification\]\(current_phase\)/);
-    assert.match(currentPhase('after-current'), /\[Review plan\]\(pending_tasks\[0\]\)/);
-    assert.match(currentPhase('after-current'), /\[Review status\]\(pending_tasks\[1\]\)/);
+    assert.match(currentPhase('after-current'), /\[Verification\]\(current_phase:Phase\)/);
+    assert.match(currentPhase('after-current'), /\[Review plan\]\(pending_tasks\[0\]:Task\)/);
+    assert.match(currentPhase('after-current'), /\[Review status\]\(pending_tasks\[1\]:Task\)/);
     const completed = disk['after-current']!.rows;
     assert.deepEqual(completed.map(row => [row.phase, row.phaseStatus, row.taskStatus]), [
         [first, 'completed', 'completed'], [first, 'completed', 'completed'],
@@ -135,7 +135,7 @@ try {
         message: `Phase "${first}" completed. Completed 1 remaining task.`, tasksCompleted: 1,
     });
 
-    assert.match(page('after-add', 'plan_detail'), /\[Preparation\]\(completed_phases\[0\]\)/);
+    assert.match(page('after-add', 'plan_detail'), /\[Preparation\]\(completed_phases\[0\]:Phase\)/);
     const added = disk['after-add']!.rows.find(row => row.task === late);
     const repaired = disk['after-late']!.rows.find(row => row.task === late);
     assert.equal(added?.taskStatus, 'pending');

@@ -278,7 +278,7 @@ describe('TypeScript App factory', () => {
         const frame = page.frame(render);
         expect(render).toHaveBeenCalledOnce();
         expect(() => escaped('later', 'escaped', options)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID' }));
-        expect(link('Third')).toBe('[Third](entry)');
+        expect(link('Third')).toBe('[Third](entry:string)');
 
         const run = bind();
         try {
@@ -287,7 +287,7 @@ describe('TypeScript App factory', () => {
                 expect(app.publish(() => [frame]).ok).toBe(true);
             } }));
             const draft = draftOf(run);
-            expect(draft.views[0]?.body).toBe('[First \\[label\\]&#10;Line](entry)\n[Second](entry)\n[Handwritten](other)');
+            expect(draft.views[0]?.body).toBe('[First \\[label\\]&#10;Line](entry:string)\n[Second](entry:string)\n[Handwritten](other)');
             expect(Object.values(draft.refs)).toMatchObject([
                 { id: 'entry', value: 'selected' },
                 { id: 'unlinked', value: 'known address' },
@@ -341,8 +341,8 @@ describe('TypeScript App factory', () => {
             const after = draftOf(run);
             expect(after.sourceEpoch).toBe(before.sourceEpoch + 2);
             expect(after.views).toMatchObject([
-                { id: 'File_1', viewInstanceId: before.views[0]!.viewInstanceId, body: '[First](entry)' },
-                { id: 'File_2', viewInstanceId: 'm:2', body: '[Second](entry)' },
+                { id: 'File_1', viewInstanceId: before.views[0]!.viewInstanceId, body: '[First](entry:string)' },
+                { id: 'File_2', viewInstanceId: 'm:2', body: '[Second](entry:string)' },
             ]);
             expect(Object.values(after.refs).map(ref => [ref.ownerViewId, ref.id, ref.value])).toEqual([
                 ['File_1', 'entry', 'first'], ['File_2', 'entry', 'second'],
@@ -429,9 +429,9 @@ describe('TypeScript App factory', () => {
             const arrayOptions = { schema: { type: 'array', items: { type: 'string' } } } as const;
             const list = ref('entries', ['first', 'second'], arrayOptions);
             escaped = list.link;
-            expect(list.link('All')).toBe('[All](entries)');
-            expect(list.link('First', 0)).toBe('[First](entries[0])');
-            expect(list.link('Second', 1)).toBe('[Second](entries[1])');
+            expect(list.link('All')).toBe('[All](entries:string[])');
+            expect(list.link('First', 0)).toBe('[First](entries[0]:string)');
+            expect(list.link('Second', 1)).toBe('[Second](entries[1]:string)');
             for (const index of [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, 2, '0', null]) {
                 expect(() => Reflect.apply(list.link, undefined, ['Invalid', index]))
                     .toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref entries' }));
@@ -449,7 +449,7 @@ describe('TypeScript App factory', () => {
             expect(read).not.toHaveBeenCalled();
             return { body: list.link('First', 0) };
         });
-        expect(escaped('All')).toBe('[All](entries)');
+        expect(escaped('All')).toBe('[All](entries:string[])');
         expect(() => escaped('First', 0)).toThrow(expect.objectContaining({ code: 'SNAPSHOT_INVALID', path: 'Ref entries' }));
     });
 
@@ -899,7 +899,7 @@ describe('TypeScript App factory', () => {
                 expect(result.ok).toBe(true);
             } }));
             const draft = draftOf(run);
-            expect(draft.views.map(view => view.body)).toEqual(['[B](rows[1])', '[B](rows[0])', '[A](rows[0])']);
+            expect(draft.views.map(view => view.body)).toEqual(['[B](rows[1]:string)', '[B](rows[0]:string)', '[A](rows[0]:string)']);
             expect(Object.values(draft.refs).map(ref => ref.value)).toEqual([['A', 'B'], ['B', 'A'], ['A', 'B']]);
             const [view] = draft.views;
             expect(Object.values(draft.viewContexts ?? {})).toEqual([{ version: 'v1' }, { version: 'v2' }, { version: 'v3' }]);

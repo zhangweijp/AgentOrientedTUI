@@ -131,7 +131,7 @@ async function exercise(label: string, sessionId: string, run: RunTurn) {
     assert.ok(page(both, a.id).includes(originalA));
     assert.match(page(both, a.id), /view_name="a\.txt"/);
     assert.match(page(both, b.id), /view_name="b\.txt"/);
-    assert.match(page(both, b.id), /B-INITIAL[\s\S]*\[Current text\]\(text\)/);
+    assert.match(page(both, b.id), /B-INITIAL[\s\S]*\[Current text\]\(text:string\)/);
     assert.doesNotMatch(page(both, b.id), /Available references/);
     const written = output(saved, write);
     assert.deepEqual(written.result, { success: true });
@@ -146,11 +146,11 @@ async function exercise(label: string, sessionId: string, run: RunTurn) {
         modelCall(hiddenRef, 'system-inspect_ref', { address: ref(b.id), mode: 'schema' }),
         modelCall(label + '-fold-a', 'system-collapse_view', { app_id: appId, view_id: a.id, note: A_NOTE }),
     ]);
-    assert.match(page(hinted, a.id), /\[Current text\]\(text\)/);
+    assert.match(page(hinted, a.id), /\[Current text\]\(text:string\)/);
     const hint = page(hinted, b.id);
     assert.match(hint, /view_name="b\.txt"/);
     assert.match(hint, /body does not fit/);
-    assert.doesNotMatch(hint, /B-LATEST|Available references|\[Current text\]\(text\)/);
+    assert.doesNotMatch(hint, /B-LATEST|Available references|\[Current text\]\(text:string\)/);
     assert.ok(!hint.includes(ref(b.id)));
     const tools = hinted.body.tools.map((tool: { function: { name: string; parameters: {
         required: string[]; properties: { args?: { required: string[] } };
@@ -169,7 +169,7 @@ async function exercise(label: string, sessionId: string, run: RunTurn) {
 
     const { request: restored } = await run(label + ' restored');
     assert.match(page(restored, a.id), /Check A &lt;later&gt; &amp;/);
-    assert.match(page(restored, b.id), /B-LATEST[\s\S]*\[Current text\]\(text\)/);
+    assert.match(page(restored, b.id), /B-LATEST[\s\S]*\[Current text\]\(text:string\)/);
     assert.doesNotMatch(page(restored, b.id), /Available references/);
     assert.notEqual(lookup.invocationId, write);
     assert.ok(!inHistory.content.includes(lookup.invocationId));

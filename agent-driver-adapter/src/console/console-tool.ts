@@ -24,7 +24,7 @@ export function consoleInputSchema() {
             code: { type: 'string' as const, minLength: 1,
                 description: 'JavaScript for the current scoped session. Top-level await is available.' },
             imports: { type: 'array' as const, items: { type: 'string' as const }, maxItems: maxImports,
-                description: 'Bare addresses of selected Refs to load into refs for this run. Defaults to an empty list.' },
+                description: 'Bare addresses of selected Refs (without any :Type link suffix) to load into refs for this run. Defaults to an empty list.' },
             reset: { type: 'boolean' as const, description: 'Use false to keep the current scope or true to start an empty scope.' },
         },
     };

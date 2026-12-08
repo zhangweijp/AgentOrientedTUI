@@ -46,7 +46,7 @@ it('preserves authored Markdown and visibly escapes control characters on the ac
         expect(decoded.documentElement.getAttributeNames()).toEqual(['view_id', 'view_type', 'view_name', 'app_id', 'app_name', 'tools']);
         expect(decoded.documentElement.getAttribute('view_name')).toBe('b.txt');
         expect(decoded.documentElement.textContent).toContain('# b.txt\n\n' + file);
-        expect(decoded.documentElement.textContent).toContain('[Current text](text)');
+        expect(decoded.documentElement.textContent).toContain('[Current text](text:string)');
         expect(decoded.documentElement.textContent).not.toContain('Available references');
 
         expect(run.results.get('save-original')).toMatchObject({ outcomeStatus: 'succeeded' });
