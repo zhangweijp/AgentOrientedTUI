@@ -86,8 +86,6 @@
     "examples",
     "aoapp.json",
     "README.md",
-    "LSP_SETUP.md",
-    "SCOPED_IDE.md",
     "native-lsp",
     "toolchain",
     "scripts/build-native-lsp.mjs"
