@@ -93,7 +93,9 @@ try {
             await samples(round, 'boundaryObserve', async () => { round.snapshots.boundary = await observe(app); });
             await invoke(app, 'multi_open_file', { filePaths: [files[64]] }, { status: 'failed', changes: false }); assert.equal(latestObservation(app).views.filter(view => view.type === 'FileDetail').length, 64);
             stage('boundaryClose');
-            await invoke(app, 'multi_close_file', { filePaths: files.slice(0, 64) });
+            for (const view of latestObservation(app).views.filter(v => v.type === 'FileDetail')) {
+                await invoke(app, 'closeView', {}, { view: view.id });
+            }
             const loopRSS = [];
             for (let i = 0; i < 60; i++) {
                 stage('longRun-' + i);

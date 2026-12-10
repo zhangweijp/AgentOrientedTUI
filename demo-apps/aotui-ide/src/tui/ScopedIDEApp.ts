@@ -66,11 +66,11 @@ A text-based Integrated Development Environment for LLM Agents. Work across mult
 
 ### Workspace
 
-Workspace folders, expanded directory trees and open files. Folder, search, open, close and create actions belong here.
+Workspace folders, expanded directory trees and open files. Folder, search, open and create actions belong here.
 
 - add_folder_to_workspace requires an authorized absolute folder path. remove_folder_from_workspace requires a listed folder.
 - search_files_by_pattern and search_files_by_content require a workspace folder. Optional cwd must remain inside it.
-- multi_open_file requires absolute file paths inside the workspace. multi_close_file closes the current opening at each matching absolute path.
+- multi_open_file requires absolute file paths inside the workspace.
 - create_file creates a new file without overwriting an existing one. batch_edit operates on loaded files.
 - multi_open_dirs, multi_close_dirs and refresh_workspace require workspace folders.
 
@@ -80,7 +80,7 @@ One loaded file with line numbers, its visible range and language panels.
 
 - write_file, edit_file and delete_file operate on the receiving file. rename_file takes its new absolute path.
 - LSP tools use one-based lines and characters in the complete loaded document.
-- Use the host's page close action to close one FileDetail. Use multi_close_file in Workspace to close several.
+- Use the host's page close action to close a FileDetail View when finished with that file.
 
 ### SearchResult
 

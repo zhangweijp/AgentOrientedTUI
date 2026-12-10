@@ -4,7 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { repo, factsFile, facts, working, consumer, modules, apps, finish, start, capture, adopt, latestObservation, toolNames, viewText, fileView, invoke, close, eventuallyProjected, runCase } from './ide-test-harness.mjs';
 
-const workspaceTools = ['search_files_by_pattern', 'search_files_by_content', 'multi_open_file', 'multi_close_file', 'create_file',
+const workspaceTools = ['search_files_by_pattern', 'search_files_by_content', 'multi_open_file', 'create_file',
     'batch_edit', 'multi_open_dirs', 'multi_close_dirs', 'add_folder_to_workspace', 'remove_folder_from_workspace', 'refresh_workspace'];
 const fileMutations = ['write_file', 'edit_file', 'delete_file', 'rename_file'];
 const languageTools = ['lsp_hover', 'lsp_goto_definition', 'lsp_find_references', 'lsp_get_diagnostics', 'lsp_document_symbol', 'lsp_incoming_calls', 'lsp_outgoing_calls'];
@@ -106,7 +106,7 @@ try {
         assert.equal(Object.hasOwn(rejectedB, 'effects'), false);
         assert.equal(rejectedB.issue.code, 'TOOL_INVALID_ARGS', 'Runtime refuses a path override for the selected View');
         assert.equal(await fs.readFile(second, 'utf8'), secondBefore, 'the unopened b file is unchanged');
-        await invoke(a, 'multi_close_file', { filePaths: [file] });
+        await invoke(a, 'closeView', {}, { view: onlyA[0].id });
         assert.ok(!toolNames(a).includes('batch_edit'), 'batch_edit is withdrawn after the last loaded file closes');
         await invoke(a, 'multi_open_file', { filePaths: [file, second, file], offset: 1, limit: 1 });
         const details = latestObservation(a).views.filter(view => view.type === 'FileDetail');
@@ -262,7 +262,7 @@ try {
         const absent = path.join(root, 'create/file.ts'); await invoke(a, 'create_file', { filePath: absent, content: 'absent only' });
         assert.equal(await fs.readFile(absent, 'utf8'), 'absent only');
         await invoke(a, 'closeView', {}, { view: fileView(a, absent).id });
-        await invoke(a, 'multi_close_file', { filePaths: [second, second] });
+        await invoke(a, 'closeView', {}, { view: fileView(a, second).id });
     });
     await runCase('shutdown, actual resource release, fresh Worker and managed restoration', async () => {
         const oldView = fileView(a, file);

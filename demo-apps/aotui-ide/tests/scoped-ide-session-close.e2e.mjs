@@ -99,7 +99,7 @@ try {
         assert.ok(viewText(second, 'workspace').includes('a.txt'), 'expandedDirs must be restored on restart');
 
         await invoke(second, 'multi_close_dirs', { dirPaths: [root, sub] });
-        await invoke(second, 'multi_close_file', { filePaths: [file] });
+        await invoke(second, 'closeView', {}, { view: fileView(second, file).id });
         await close(second);
 
         const third = await start(root, 'restart-3', { data, sessionKey: 'restart-key', historyPath });

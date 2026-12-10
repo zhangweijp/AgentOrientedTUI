@@ -34,7 +34,7 @@ describe('IDE self-managed session storage', () => {
             await session.start();
             expect((await session.invoke('multi_open_file', { filePaths: [file] })).success).toBe(true);
             rejectClose = true;
-            expect(await session.invoke('multi_close_file', { filePaths: [file] })).toMatchObject({
+            expect(await session.closeFile(session.files.get(file)!.key)).toMatchObject({
                 success: false, error: { code: 'SNAPSHOT_CAPACITY' },
             });
             expect(session.files.has(file)).toBe(true);
@@ -72,7 +72,7 @@ describe('IDE self-managed session storage', () => {
 
         // 3. Explicitly collapse all dirs and close all files, then close cleanly.
         expect((await second.invoke('multi_close_dirs', { dirPaths: [root, sub] })).success).toBe(true);
-        expect((await second.invoke('multi_close_file', { filePaths: [file] })).success).toBe(true);
+        expect((await second.closeFile(second.files.get(file)!.key)).success).toBe(true);
         expect(second.expanded).toEqual([]);
         expect(second.files.size).toBe(0);
         await second.close();

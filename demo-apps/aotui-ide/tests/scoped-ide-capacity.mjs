@@ -46,10 +46,10 @@ try {
         assert.deepEqual(succeeds(await x.call('add_folder_to_workspace', { folderPath: directory })).data, { added: 0, unchanged: 1 });
         assert.equal(x.owner.workspaceVersion, version); assert.equal(x.owner.roots.length, 16);
         fails(await x.call('add_folder_to_workspace', { folderPath: await root('root17') }), 'IDE_ROOT_CAPACITY'); assert.equal(x.owner.workspaceVersion, version);
-        for (const n of [63, 64]) succeeds(await x.call('multi_close_file', { filePaths: Array(n).fill(path.join(directory, 'absent')) }));
-        version = x.owner.workspaceVersion; fails(await x.call('multi_close_file', { filePaths: Array(65).fill(path.join(directory, 'absent')) }), 'IDE_INPUT_CAPACITY'); assert.equal(x.owner.workspaceVersion, version);
-        for (const n of [4095, 4096]) succeeds(await x.call('multi_close_file', { filePaths: ['/' + 'x'.repeat(n - 1)] }));
-        fails(await x.call('multi_close_file', { filePaths: ['/' + 'x'.repeat(4096)] }), 'IDE_PATH_INVALID');
+        for (const n of [63, 64]) succeeds(await x.call('multi_open_dirs', { dirPaths: Array(n).fill(directory) }));
+        version = x.owner.workspaceVersion; fails(await x.call('multi_open_dirs', { dirPaths: Array(65).fill(directory) }), 'IDE_INPUT_CAPACITY'); assert.equal(x.owner.workspaceVersion, version);
+        for (const n of [4095, 4096]) fails(await x.call('multi_close_dirs', { dirPaths: ['/' + 'x'.repeat(n - 1)] }), 'IDE_OUTSIDE_WORKSPACE');
+        fails(await x.call('multi_close_dirs', { dirPaths: ['/' + 'x'.repeat(4096)] }), 'IDE_PATH_INVALID');
         await makeFiles(directory, 0, 65, 'x'); const files = Array.from({ length: 65 }, (_, i) => path.join(directory, 'f' + i));
         succeeds(await x.call('multi_open_file', { filePaths: files.slice(0, 63) })); assert.equal(x.owner.files.size, 63);
         succeeds(await x.call('multi_open_file', { filePaths: [files[63]] })); assert.equal(x.owner.files.size, 64);
