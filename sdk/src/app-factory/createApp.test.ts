@@ -128,7 +128,7 @@ describe('TypeScript App factory', () => {
         try {
             await run.open(factory);
             expect(Object.keys(author).sort()).toEqual([
-                'appId', 'defineViewTypes', 'desktopId', 'launchConfig', 'publish', 'readViewId',
+                'appId', 'capabilities', 'defineViewTypes', 'desktopId', 'launchConfig', 'publish', 'readViewId',
                 'registerLifecycle', 'requestAttention', 'signal',
             ]);
             expect(author.signal).toBeInstanceOf(AbortSignal);

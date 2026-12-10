@@ -35,6 +35,20 @@ export const RUNTIME_DEFAULTS: RuntimeConfig = Object.freeze({
     worker: Object.freeze({ ...WORKER_DEFAULTS }),
 });
 
+function captureExecutionHooks(source: unknown): NonNullable<RuntimeConfig['managedExecution']> {
+    if (!source || typeof source !== 'object') invalidConfiguration('managedExecution', 'provide the execution hooks');
+    const hooks = source as NonNullable<RuntimeConfig['managedExecution']>;
+    for (const key of ['armDispatch', 'armLifecyclePhase', 'recordExecutionFact', 'onAppResourcesReleased'] as const) {
+        if (key === 'onAppResourcesReleased' && hooks[key] === undefined) continue;
+        if (typeof hooks[key] !== 'function') invalidConfiguration('managedExecution.' + key, 'provide a synchronous function');
+    }
+    return Object.freeze({
+        armDispatch: hooks.armDispatch.bind(hooks), armLifecyclePhase: hooks.armLifecyclePhase.bind(hooks),
+        recordExecutionFact: hooks.recordExecutionFact.bind(hooks),
+        ...(hooks.onAppResourcesReleased ? { onAppResourcesReleased: hooks.onAppResourcesReleased.bind(hooks) } : {}),
+    });
+}
+
 function captureBackends(source: unknown): NonNullable<RuntimeConfig['executionBackends']> {
     const path = 'executionBackends';
     if (!isConfigRecord(source)) invalidConfiguration(path, 'must be a plain registry of named execution backends');
@@ -64,12 +78,14 @@ function mergeConfig<T extends object>(target: T, source: unknown, path = ''): T
         const keyPath = path ? `${path}.${keyText}` : keyText;
         const sourceValue = readOwnEnumerableConfigValue(source, key, path);
         if (typeof key !== 'string') invalidConfiguration(keyPath, 'configuration keys must be strings');
-        if (!Object.hasOwn(targetRecord, key) && keyPath !== 'executionBackends') invalidConfiguration(keyPath, 'unknown configuration key');
+        if (!Object.hasOwn(targetRecord, key) && keyPath !== 'executionBackends' && keyPath !== 'managedExecution') invalidConfiguration(keyPath, 'unknown configuration key');
 
         if (sourceValue === undefined) continue;
 
         const targetValue = targetRecord[key];
-        if (keyPath === 'executionBackends') {
+        if (keyPath === 'managedExecution') {
+            (result as Record<string, unknown>)[key] = captureExecutionHooks(sourceValue);
+        } else if (keyPath === 'executionBackends') {
             (result as Record<string, unknown>)[key] = captureBackends(sourceValue);
         } else if (isConfigRecord(targetValue)) {
             if (!isConfigRecord(sourceValue)) invalidConfiguration(keyPath, 'must be a plain object');

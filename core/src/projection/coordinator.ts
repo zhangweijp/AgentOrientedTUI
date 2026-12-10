@@ -9,6 +9,7 @@ import type {
     ToolDescriptor, ToolRoute, ViewSnapshot, ViewToolReceiver,
 } from '../snapshot/types.js';
 import { appWireFrame, checkAppWireProfile } from '../snapshot/app-wire-profile.js';
+import { captureVersionedStatic, type VersionedStaticSnapshot } from '../snapshot/versioned-static.js';
 import { validateCapturedSnapshot } from '../snapshot/validate-snapshot.js';
 import { createViewOwnedTools, ignoreNativePromiseRejection, prepareMountedFrame, ViewToolContractError,
     type AppViewTypeDefinition, type ViewOwnedToolsOptions } from '../tool/view-owned-tools.js';
@@ -25,9 +26,10 @@ export type AppFrameView = Readonly<{ type: string }> & (
     | Readonly<{ body: string; name?: string; key?: string; refs: readonly AppFrameRef[]; context?: JsonObject }>
 );
 export interface AppProjectionFrame {
+    readonly vstatic?: VersionedStaticSnapshot;
     readonly views: readonly AppFrameView[];
 }
-export type PublishResult = Readonly<{ ok: true; viewId(type: string, key?: string): string | undefined }> |
+export type PublishResult = Readonly<{ ok: true; sourceEpoch?: number; viewId(type: string, key?: string): string | undefined }> |
     Readonly<{ ok: false; issue: Issue; cause?: unknown }>;
 
 const stoppedInvocation: ViewToolInvocationTerminal = Object.freeze({
@@ -36,8 +38,8 @@ const stoppedInvocation: ViewToolInvocationTerminal = Object.freeze({
 
 type ViewIds = Map<string, Map<string | undefined, string>>;
 
-function success(ids: ViewIds): Extract<PublishResult, {ok: true}> {
-    return Object.freeze({ ok: true, viewId: (type: string, key?: string) => ids.get(type)?.get(key) });
+function success(ids: ViewIds, sourceEpoch: number): Extract<PublishResult, {ok: true}> {
+    return Object.freeze({ ok: true, sourceEpoch, viewId: (type: string, key?: string) => ids.get(type)?.get(key) });
 }
 
 function stoppedPublication(): Extract<PublishResult, {ok: false}> {
@@ -49,6 +51,7 @@ function exhaustedPublication(): Extract<PublishResult, {ok: false}> {
 export type AppProducerOptions = ViewOwnedToolsOptions & Readonly<{
     /** Bind this execution to the default App wire profile. Local Core retains its allocation guard. */
     wireProfile?: boolean;
+    versionedStatic?: 'disabled' | 'optional' | 'required';
 }>;
 
 type PublicationOptions = Readonly<{ includeViewTypes?: boolean }>;
@@ -57,6 +60,7 @@ type FrameCapture = (this: void, build: FrameBuilder, copy: ReturnType<typeof cr
 
 /** Complete candidate with prospective identities from the View registry. */
 interface MountedFrame {
+    readonly vstatic?: VersionedStaticSnapshot;
     readonly views: readonly ViewSnapshot[];
     readonly refs: readonly (AppFrameRef & { readonly viewId: string; readonly viewInstanceId: string })[];
     readonly tools: readonly ToolDescriptor[];
@@ -131,11 +135,15 @@ function prepareAppFrame(registry: ReturnType<typeof createViewOwnedTools>, buil
     const frame = capture && copiers ? capture(build, frameCopier(copiers.capture)) : build();
     const field = frame && Object.getOwnPropertyDescriptor(frame, 'views');
     if (!field?.enumerable || !('value' in field) || ![Object.prototype, null].includes(Object.getPrototypeOf(frame)) ||
-        Reflect.ownKeys(frame).length !== 1 || !Array.isArray(field.value)) {
+        Reflect.ownKeys(frame).some(key => key !== 'views' && key !== 'vstatic') || !Array.isArray(field.value)) {
         if (ignoreNativePromiseRejection(frame))
             throw new SnapshotDataError('SNAPSHOT_INVALID', '$.build', 'Projection builder must be synchronous');
         throw new SnapshotDataError('SNAPSHOT_INVALID', '$', 'Expected a complete View frame');
     }
+    const staticField = Object.getOwnPropertyDescriptor(frame, 'vstatic');
+    if (staticField && (!staticField.enumerable || !('value' in staticField)))
+        throw new SnapshotDataError('SNAPSHOT_INVALID', '$.vstatic', 'Expected an own Static data field.');
+    const vstatic = staticField && captureVersionedStatic(staticField.value);
     const views: readonly AppFrameView[] = field.value;
     if (Object.getPrototypeOf(views) !== Array.prototype ||
         views.length > LOCAL_JSON_LIMITS.maxNodes || Reflect.ownKeys(views).length !== views.length + 1)
@@ -197,7 +205,7 @@ function prepareAppFrame(registry: ReturnType<typeof createViewOwnedTools>, buil
     }
     return {
         ...(Object.keys(contexts).length === 0 ? {} : { viewContexts: Object.freeze(contexts) }),
-        ids,
+        ids, ...(vstatic ? { vstatic } : {}),
         views: data.map(({ type, name, body }, index) => {
             const { viewId: id, viewInstanceId, toolIds, canClose, staticText } = plan.instances[index]!;
             if (staticText !== undefined)
@@ -228,6 +236,7 @@ export class AppProducer {
     #registry: ReturnType<typeof createViewOwnedTools>;
     readonly #registryOptions: ViewOwnedToolsOptions;
     readonly #wireProfile: boolean;
+    readonly #staticMode: NonNullable<AppProducerOptions['versionedStatic']>;
     private defining = false;
     private defined = false;
     readonly #signal: AppProducerOptions['signal'];
@@ -243,7 +252,7 @@ export class AppProducer {
     private queuedNotice = false;
     private readonly listeners = new Set<ProjectionListener>();
 
-    constructor(appId: string, instanceId: string, { signal, onDiagnostic, wireProfile = false }: AppProducerOptions = {}) {
+    constructor(appId: string, instanceId: string, { signal, onDiagnostic, wireProfile = false, versionedStatic = 'optional' }: AppProducerOptions = {}) {
         this.#identity = Object.freeze({ appId, instanceId });
         this.#registryOptions = {
             ...(signal === undefined ? {} : { signal }), ...(onDiagnostic === undefined ? {} : { onDiagnostic }),
@@ -251,6 +260,7 @@ export class AppProducer {
         this.#registry = createViewOwnedTools(appId, instanceId, this.#registryOptions);
         if (typeof wireProfile !== 'boolean') throw new TypeError('Expected boolean wireProfile');
         this.#wireProfile = wireProfile;
+        this.#staticMode = versionedStatic;
         this.#signal = signal;
     }
 
@@ -333,7 +343,7 @@ export class AppProducer {
         }
     }
 
-    #prepare({ views, refs, tools, viewTypes, accept, ids, viewContexts }: MountedFrame): PublishResult {
+    #prepare({ views, refs, tools, viewTypes, accept, ids, viewContexts, vstatic }: MountedFrame): PublishResult {
         const values: Record<string, StoredRef> = Object.create(null);
         for (const { id, value, viewId, viewInstanceId, valueSchema } of refs) {
             const key = refKey(viewId, viewInstanceId, id);
@@ -347,7 +357,12 @@ export class AppProducer {
             if (Object.hasOwn(definitions, tool.id)) throw new Error('Duplicate Tool definition');
             definitions[tool.id] = tool;
         }
+        const previousStatic = this.#prepared?.vstatic;
+        const completeStatic = vstatic ? captureVersionedStatic(vstatic, previousStatic) : previousStatic;
+        if (this.#staticMode === 'disabled' && completeStatic || this.#staticMode === 'required' && !completeStatic)
+            throw new SnapshotDataError('SNAPSHOT_INVALID', '$.vstatic', 'The complete Static collection must match the negotiated capability.');
         const candidate = Object.freeze({
+            ...(completeStatic ? { vstatic: completeStatic } : {}),
             ...this.#identity,
             sourceEpoch: this.epoch + 1,
             views: Object.freeze(views.map(view => Object.freeze(view))),
@@ -365,7 +380,7 @@ export class AppProducer {
         const { draft } = checked;
         if (this.stopped) return stoppedPublication();
         if (this.commitIssue) return this.failureResult(this.commitIssue);
-        const result = success(ids);
+        const result = success(ids, draft.sourceEpoch);
         // From here only the Core-owned plan installs state; if that fails,
         // the inventory cannot be certified and this execution must fail closed.
         try { accept(); }

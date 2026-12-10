@@ -1,3 +1,4 @@
+import { checkStaticTransition } from './versioned-static.js';
 import type { Issue } from '../errors.js';
 import type {
     JsonObject, StoredSnapshot, CommitResult, HoldResult, SnapshotCommitter, SnapshotCore,
@@ -297,6 +298,10 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
             }
             // Opening identities advance only when a frame is actually accepted.
             const previous = current?.snapshot;
+            try { checkStaticTransition(previous?.vstatic, draft.vstatic); }
+            catch (error) {
+                return rejectDraft(isSnapshotDataError(error) ? error : issue('SNAPSHOT_INVALID', 'Invalid Static transition.', '$.vstatic'));
+            }
             let mounts = mountHighWater;
             const oldViews = new Map(previous?.views.map(view => [view.viewInstanceId, view]));
             for (const [i, view] of draft.views.entries()) {
@@ -333,6 +338,7 @@ export function createSnapshotCore(options: SnapshotStoreOptions): SnapshotCore 
                 appId: draft.appId,
                 instanceId: draft.instanceId,
                 revision,
+                ...(draft.vstatic ? { vstatic: draft.vstatic } : {}),
                 views: data.draft.views,
                 refs: data.draft.refs,
                 tools: data.draft.tools,

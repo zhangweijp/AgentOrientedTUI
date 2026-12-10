@@ -1,4 +1,5 @@
-import type { CloseFailure, CloseHandle, CloseReport, CloseTarget, CloseWaitResult } from '../../spi/runtime/close.interface.js';
+import type { WaitOptions } from '@aotui/core';
+import type { CloseFailure, CloseHandle, CloseReport, CloseTarget, CloseWaitResult, ReleaseWaitResult } from '../../spi/runtime/close.interface.js';
 
 export function closeError(code: string, message = code): Error & { readonly code: string } {
     return Object.assign(new Error(message), { code });
@@ -52,8 +53,47 @@ export function mergeCloseReports(
     });
 }
 
+export class ReleaseSignal {
+    private readonly listeners = new Set<() => void>();
+    notify() {
+        for (const listener of this.listeners) listener();
+    }
+    wait(inspect: () => CloseReport, options: WaitOptions = {}): Promise<ReleaseWaitResult> {
+        const timeout = closeTimeout({ timeoutMs: options.timeoutMs });
+        const signal = options.signal;
+        return new Promise((resolve, reject) => {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            let done = false;
+            const finish = (interrupt = false) => {
+                if (done) return;
+                try {
+                    const report = inspect();
+                    if (!report.resourcesReleased && !interrupt) return;
+                    done = true;
+                    resolve(report.resourcesReleased ? { status: 'released', report: report as CloseReport & { resourcesReleased: true } }
+                        : { status: 'unconfirmed', report, issue: { code: 'RELEASE_WAIT_ENDED', message: 'The wait ended before confirmed resource release.' } });
+                } catch (error) { done = true; reject(error); }
+                finally {
+                    if (done) {
+                        this.listeners.delete(check);
+                        clearTimeout(timer);
+                        signal?.removeEventListener('abort', interruptWait);
+                    }
+                }
+            };
+            const check = () => finish();
+            const interruptWait = () => finish(true);
+            this.listeners.add(check);
+            signal?.addEventListener('abort', interruptWait, { once: true });
+            finish(signal?.aborted === true || timeout === 0);
+            if (!done && timeout !== undefined) timer = setTimeout(interruptWait, timeout);
+        });
+    }
+}
+
 /** Each caller's deadline is independent of the owner and detaches when it ends. */
-export function createCloseHandle(inspect: () => CloseReport, completion: Promise<CloseReport>): CloseHandle {
+export function createCloseHandle(inspect: () => CloseReport, completion: Promise<CloseReport>, release = new ReleaseSignal()): CloseHandle {
+    const liveInspect = inspect;
     let final: CloseWaitResult | undefined;
     let failed = false;
     type Waiter = {
@@ -64,6 +104,7 @@ export function createCloseHandle(inspect: () => CloseReport, completion: Promis
     const waiters = new Set<Waiter>();
     const completed = completion.then(report => {
         final = Object.freeze({ status: 'settled', report });
+        release.notify();
         inspect = () => report;
         for (const waiter of waiters) {
             clearTimeout(waiter.timer);
@@ -83,6 +124,7 @@ export function createCloseHandle(inspect: () => CloseReport, completion: Promis
     void completed.catch(() => {});
     return Object.freeze({
         completion: completed,
+        waitForResourcesReleased: (options?: WaitOptions) => release.wait(() => final?.report.resourcesReleased ? final.report : liveInspect(), options),
         inspect: () => inspect(),
         async wait(options?: Readonly<{ timeoutMs?: number }>): Promise<CloseWaitResult> {
             const timeout = closeTimeout(options);

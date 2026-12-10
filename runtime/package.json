@@ -1,6 +1,6 @@
 {
   "name": "@aotui/runtime",
-  "version": "9.0.0-rc.1",
+  "version": "9.0.0-rc.2",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -55,7 +55,7 @@
     "vitest": "^4.1.12"
   },
   "dependencies": {
-    "@aotui/core": "0.2.0-rc.1"
+    "@aotui/core": "0.2.0-rc.2"
   },
   "overrides": {
     "picomatch@4.0.3": "4.0.4",

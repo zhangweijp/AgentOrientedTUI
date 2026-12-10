@@ -87,13 +87,15 @@ function readRefGrants(input: unknown) {
 
 const noTools = Object.freeze([]);
 
-export function describeSnapshot(source: StoredSnapshot, toolsEnabled: boolean): AppObservation {
+export function describeSnapshot(source: StoredSnapshot, toolsEnabled: boolean, sourceEpoch?: number): AppObservation {
     const views = toolsEnabled ? source.views : Object.freeze(source.views.map(view =>
         Object.freeze({ ...view, toolIds: noTools, canClose: false })));
     const refs = Object.values(source.refs).map(({ ownerViewId: viewId, id: refId, valueSchema }) =>
         Object.freeze({ viewId, refId, valueSchema }));
     return Object.freeze({
         appId: source.appId, instanceId: source.instanceId, views, refs: Object.freeze(refs),
+        ...(sourceEpoch === undefined ? {} : { sample: Object.freeze({ snapshotId: source.id, sourceEpoch }) }),
+        ...(source.vstatic ? { vstatic: source.vstatic } : {}),
         tools: toolsEnabled ? Object.freeze(Object.values(source.tools)) : noTools,
     });
 }

@@ -5,7 +5,7 @@ import * as host from './host.js';
 
 it('exposes shared validation, producer operations and trusted Host operations on their declared entries', () => {
     expect(Object.keys(core).sort()).toEqual([
-        'AOTUIError', 'APP_PROTOCOL', 'APP_PROTOCOL_MAJOR', 'MAX_SAFE_JSON_NUMBER', 'SnapshotDataError', 'readAppFactory', 'canonicalJson', 'captureAppMetadata',
+        'AOTUIError', 'APP_PROTOCOL', 'APP_PROTOCOL_MAJOR', 'MAX_SAFE_JSON_NUMBER', 'SnapshotDataError', 'readAppFactory', 'canonicalJson', 'captureAppMetadata', 'captureAppCapabilities', 'captureVersionedStatic',
         'checkJsonLimits', 'checkWireJson', 'compileToolParameters', 'compileValueSchema', 'copyJson', 'copyWireJson',
         'isInstanceName', 'isRefId', 'isSafeJsonNumber', 'isSnapshotDataError', 'isToolName', 'isToolResultData', 'isViewTypeName', 'sanitizeDiagnosticText', 'utf8Size',
     ].sort());
@@ -16,7 +16,7 @@ it('exposes shared validation, producer operations and trusted Host operations o
     ].sort());
     expect(Object.keys(host).sort()).toEqual([
         'APP_WIRE_FRAME_LIMITS', 'APP_WIRE_VIEW_TYPES_LIMITS', 'APP_WIRE_REPLY_ENVELOPE_LIMITS', 'checkAppWireProfile', 'INVOCATION_INPUT_LIMITS', 'publicFrameIssue', 'captureViewTypes', 'captureSnapshotDraftEnvelope', 'createAppInteraction',
-        'createHostedAppInteraction', 'createSnapshotCore', 'createTurnCoordinator', 'parseRefAddress',
+        'createHostedAppInteraction', 'createSnapshotCore', 'createTurnCoordinator', 'inspectRefAtEntry', 'parseRefAddress', 'previewSnapshot',
     ].sort());
 });
 
@@ -26,7 +26,7 @@ it('distinguishes stored metadata, terminal receipts, admission and waiting in t
     expectTypeOf<core.Turn['inspectRef']>().returns.toEqualTypeOf<core.InspectRefResult>();
     expectTypeOf<core.Turn['readRefs']>().returns.toEqualTypeOf<core.ReadRefsResult>();
     expectTypeOf<core.AppObservation['refs'][number]>().toEqualTypeOf<core.RefDescriptor>();
-    expectTypeOf<keyof core.AppObservation>().toEqualTypeOf<'appId' | 'instanceId' | 'views' | 'tools' | 'refs'>();
+    expectTypeOf<keyof core.AppObservation>().toEqualTypeOf<'appId' | 'instanceId' | 'views' | 'tools' | 'refs' | 'sample' | 'vstatic'>();
     expectTypeOf<keyof core.TurnSelection['apps'][number]>().toEqualTypeOf<
         'appId' | 'instanceId' | keyof core.AppSelection>();
     expectTypeOf<core.AppSelection['views'][number]>().toEqualTypeOf<core.ViewGrant>();

@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AOTUIError, captureAppMetadata, type AppID, type DesktopID, type Issue } from '@aotui/core';
+import { AOTUIError, captureAppMetadata, type AppID, type DesktopID, type Issue, type ExecutionOperationRef, type VersionedStaticSnapshot } from '@aotui/core';
 import type { AppDiscoveryInfo, RegisterAppOptions } from '../../spi/runtime/kernel.interface.js';
 import type { AppExecutionBackend } from '../../spi/runtime/execution-backend.js';
+import type { ExecutionJournal } from '../managed-execution.js';
 import type { UpdateSignal } from '../../spi/core/signals.js';
 import { RUNTIME_DEFAULTS, type RuntimeConfig } from '../../spi/config/index.js';
 import { createAppId } from '../../spi/core/id-factory.js';
@@ -17,6 +18,7 @@ interface Registration {
     readonly options: RegisterAppOptions;
     readonly backend?: AppExecutionBackend;
     run?: Run;
+    vstatic?: VersionedStaticSnapshot;
 }
 
 interface Run {
@@ -30,6 +32,7 @@ interface Run {
 }
 
 interface AppManagerOptions {
+    readonly journal?: ExecutionJournal;
     readonly runtimeConfig?: RuntimeConfig;
     readonly workerCapacity?: WorkerCapacity;
     readonly onRelease?: () => void;
@@ -114,13 +117,15 @@ export class AppManager {
         throw closeError('APP_ID_UNAVAILABLE');
     }
 
-    openApp(installationId: string, registrationId?: string): Promise<AppWorkerHost> {
+    openApp(installationId: string, registrationId?: string, operation?: ExecutionOperationRef): Promise<AppWorkerHost> {
         try {
             this.assertActive();
             const registration = this.registrations.get(installationId);
             if (registrationId !== undefined && registration?.registrationId !== registrationId)
                 throw closeError('APP_STATE_CHANGED');
             if (!registration) throw closeError('LIFECYCLE_CONFLICT');
+            if ((this.options.journal || registration.options.requires?.length) && registration.backend)
+                throw closeError('MANAGED_BACKEND_UNSUPPORTED', 'This backend has no verified lifecycle write and termination boundaries.');
             const current = registration.run;
             if (current) {
                 if (current.owner?.isClosing) throw closeError('LIFECYCLE_CONFLICT');
@@ -136,14 +141,14 @@ export class AppManager {
             const run: Run = { appId, opening };
             registration.run = run;
             this.runs.set(appId, run);
-            void this.start(registration, run).then(resolve, reject);
+            void this.start(registration, run, operation).then(resolve, reject);
             return opening;
         } catch (error) { return Promise.reject(error); }
     }
 
-    private async start(registration: Registration, run: Run): Promise<AppWorkerHost> {
+    private async start(registration: Registration, run: Run, operation?: ExecutionOperationRef): Promise<AppWorkerHost> {
         const { appId } = run;
-        const { installationId, name, modulePath, command, config, toolsEnabled } = registration.options;
+        const { installationId, name, modulePath, command, config, toolsEnabled, requires } = registration.options;
         const desktopId = this.desktop.id;
         const instanceId = randomUUID();
         const emit = (reason: UpdateSignal['reason']) => {
@@ -154,7 +159,9 @@ export class AppManager {
             if (this.registrations.get(installationId) !== registration || registration.run !== run || this.runs.get(appId) !== run)
                 throw closeError('APP_STATE_CHANGED');
             const owner = new AppWorkerHost({
-                appId, desktopId, instanceId, installationId, name,
+                appId, desktopId, instanceId, installationId, name, registrationId: registration.registrationId,
+                journal: this.options.journal, startupOperation: operation, requires,
+                staticBaseline: { read: () => registration.vstatic, accept: value => { registration.vstatic = value; } },
                 appModulePath: modulePath, command, config, toolsEnabled: toolsEnabled !== false,
                 backend: registration.backend, workerCapacity: this.workerCapacity, runtimeConfig: this.config,
                 emitUpdate: signal => emit(signal.reason),

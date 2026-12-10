@@ -1,9 +1,9 @@
-import { AOTUIError } from '@aotui/core';
+import { AOTUIError, captureAppCapabilities } from '@aotui/core';
 import { captureJsonOption, captureLaunchConfig, isRecord } from './launch-config.js';
 
 export const registerAppFields = {
     installationId: 'string', name: 'string', description: 'string', whatItIs: 'string', whenToUse: 'string',
-    modulePath: 'string', command: 'array', backend: 'string', config: 'object', toolsEnabled: 'boolean',
+    modulePath: 'string', command: 'array', requires: 'array', backend: 'string', config: 'object', toolsEnabled: 'boolean',
 } as const;
 
 function invalidToolsEnabled(): Error {
@@ -40,7 +40,8 @@ export function captureOptions<T extends object>(
         }
         const value = descriptor.value;
         captured[key] = key === 'config' ? captureLaunchConfig(value, fieldPath) :
-            key === 'command' && value !== undefined ? captureJsonOption(value, fieldPath) : value;
+            key === 'command' && value !== undefined ? captureJsonOption(value, fieldPath) :
+            key === 'requires' && value !== undefined ? captureAppCapabilities(value) : value;
     }
     return captured as T;
 }

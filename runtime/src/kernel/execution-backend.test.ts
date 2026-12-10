@@ -435,3 +435,24 @@ it('preserves a late confirmed business result when the grace expires before the
         await runtime.beginClose().completion;
     }
 });
+
+
+it('quarantines an uncertified terminate-only backend and resolves the original handle only after real exit', async () => {
+    const { backend, runs } = controlled();
+    const runtime = createRuntime({ executionBackends: {controlled:backend}, worker: {timeoutMs:1000} });
+    const desktop = await runtime.createDesktop();
+    const app = await desktop.openApp(register(desktop));
+    const run = runs[0]!;
+    try {
+        const closing = app.beginClose({terminateOnly:true});
+        const attempt = await closing.completion;
+        expect(attempt).toMatchObject({resourcesReleased:false, failures:[{code:'TERMINATION_UNVERIFIED'}]});
+        expect(run.terminate).not.toHaveBeenCalled();
+        expect(run.messages.map(message => message.kind)).toEqual(['initialize','open']);
+        expect(await closing.waitForResourcesReleased({timeoutMs:0})).toMatchObject({status:'unconfirmed'});
+        const physical = closing.waitForResourcesReleased();
+        run.exit();
+        expect(await physical).toMatchObject({status:'released', report:{resourcesReleased:true, failures:attempt.failures}});
+        expect(closing.inspect()).toBe(attempt);
+    } finally { run.exit(); await runtime.beginClose().waitForResourcesReleased(); }
+});

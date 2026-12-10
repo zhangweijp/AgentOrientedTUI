@@ -1,6 +1,6 @@
 import {
     APP_PROTOCOL, APP_PROTOCOL_MAJOR, checkJsonLimits, checkWireJson, copyJson, isInstanceName, isSnapshotDataError, isToolName, isViewTypeName, sanitizeDiagnosticText, SnapshotDataError,
-    type AppID, type AppLaunchConfig, type DesktopID, type Issue, type JsonObject, type JsonValue,
+    type AppCapability, type AppID, type AppLaunchConfig, type DesktopID, type Issue, type JsonObject, type JsonValue,
     type TUIAppFactory, type ViewToolInvocationTerminal,
 } from '@aotui/core';
 import {
@@ -14,14 +14,11 @@ import { ignoreNativePromiseRejection } from './frames.js';
 type Send = Parameters<TUIAppFactory['connect']>[0];
 type Identity = { appId: string; instanceId: string };
 export type AuthorServices = Pick<AppAuthorContext, 'appId' | 'desktopId' | 'launchConfig' | 'signal' |
-    'registerLifecycle' | 'requestAttention'> & { producer: AppProducer };
+    'capabilities' | 'registerLifecycle' | 'requestAttention'> & { producer: AppProducer };
 type Author = (services: AuthorServices) => Promise<void>;
 type Cleanup = { status: 'completed' | 'not-required' } | { status: 'failed'; issue: Issue };
 
 const limits = { maxDepth: 164, maxNodes: 1_048_576, nodeBytes: 48, maxApproxBytes: 48 * 1024 * 1024 };
-const capabilities = Object.freeze(['attention']);
-const hello = Object.freeze({ type: 'hello', protocol: APP_PROTOCOL, major: APP_PROTOCOL_MAJOR,
-    capabilities, requires: Object.freeze([]) });
 const invalidPacket = { code: 'APP_PROTOCOL_INVALID', message: 'The request does not match the App protocol.' };
 const stopped = { code: 'APP_STOPPED', message: 'The App is stopping.' };
 const unavailable = { code: 'TOOL_EXECUTION_UNAVAILABLE', message: 'The App is not accepting business operations.' };
@@ -35,7 +32,7 @@ const names = (value: JsonValue | undefined): value is readonly string[] =>
 const exact = (value: JsonObject, required: readonly string[], optional: readonly string[] = []): boolean =>
     required.every(key => Object.hasOwn(value, key)) && Object.keys(value).every(key => required.includes(key) || optional.includes(key));
 
-function handshake(packet: JsonObject): { agreed: readonly string[] } | { issue: Issue } {
+function handshake(packet: JsonObject, capabilities: readonly AppCapability[], requires: readonly AppCapability[]): { agreed: readonly AppCapability[]; requiresStatic: boolean } | { issue: Issue } {
     if (!exact(packet, ['type', 'protocol', 'major'], ['capabilities', 'requires']) ||
         !text(packet.protocol) || !Number.isSafeInteger(packet.major)) return { issue: invalidPacket };
     if (packet.protocol !== APP_PROTOCOL || packet.major !== APP_PROTOCOL_MAJOR)
@@ -44,9 +41,10 @@ function handshake(packet: JsonObject): { agreed: readonly string[] } | { issue:
     const required = packet.requires === undefined ? [] : packet.requires;
     if (!names(offered) || !names(required) || required.some(name => !offered.includes(name)))
         return { issue: invalidPacket };
-    if (required.some(name => !capabilities.includes(name)))
+    if (required.some(name => !capabilities.some(capability => capability === name)) || requires.some(name => !offered.includes(name)))
         return { issue: { code: 'CAPABILITY_REQUIRED', message: 'The App does not support a required capability.' } };
-    return { agreed: capabilities.filter(name => offered.includes(name)) };
+    return { agreed: Object.freeze(capabilities.filter(name => offered.includes(name))),
+        requiresStatic: [...required, ...requires].includes('versioned-static-view') };
 }
 
 function diagnostic(error: unknown): Issue {
@@ -74,7 +72,8 @@ function diagnostic(error: unknown): Issue {
     return fallback;
 }
 
-export function connectApp(appName: string, send: Send, runAuthor: Author): Send {
+export function connectApp(appName: string, send: Send, runAuthor: Author, capabilities: readonly AppCapability[], requires: readonly AppCapability[]): Send {
+    const hello = Object.freeze({ type: 'hello', protocol: APP_PROTOCOL, major: APP_PROTOCOL_MAJOR, capabilities, requires });
     let greeting: ReturnType<typeof handshake> | undefined;
     let initializeAttempted = false;
     let instance: ReturnType<typeof createInstance> | undefined;
@@ -87,7 +86,7 @@ export function connectApp(appName: string, send: Send, runAuthor: Author): Send
         if (!object(packet)) return;
         if (packet.type === 'hello') {
             if (greeting || initializeAttempted) return;
-            greeting = handshake(packet);
+            greeting = handshake(packet, capabilities, requires);
             send(hello);
             return;
         }
@@ -106,14 +105,14 @@ export function connectApp(appName: string, send: Send, runAuthor: Author): Send
             const { agreed } = greeting;
             if (!exact(packet, ['type', 'id', 'appId', 'instanceId', 'desktopId', 'name', 'toolsEnabled', 'capabilities'], ['config']) ||
                 !isInstanceName(appId) || !text(desktopId) || typeof toolsEnabled !== 'boolean' || !text(name) ||
-                !names(negotiated) || negotiated.length !== agreed.length || negotiated.some(name => !agreed.includes(name)))
+                !names(negotiated) || negotiated.length !== agreed.length || negotiated.some(name => !agreed.some(value => value === name)))
                 return fail(invalidPacket);
             if (appName !== name)
                 return fail({ code: 'APP_IDENTITY_MISMATCH', message: 'The registered name differs from the App name.', path: 'name' });
             if (config !== undefined && !validConfig(config))
                 return fail({ code: 'CONFIG_INVALID', message: 'Expected bounded JSON launch configuration.', path: 'config' });
             instance = createInstance(identity, desktopId as DesktopID, config as AppLaunchConfig | undefined,
-                toolsEnabled, negotiated.includes('attention'), send, runAuthor);
+                toolsEnabled, agreed, greeting.requiresStatic, send, runAuthor);
             send({ type: 'reply', id, ...identity, status: 'ready' });
             return;
         }
@@ -130,7 +129,8 @@ function validConfig(value: JsonValue): value is AppLaunchConfig {
 }
 
 function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: AppLaunchConfig | undefined,
-    toolsEnabled: boolean, attention: boolean, send: Send, runAuthor: Author) {
+    toolsEnabled: boolean, capabilities: readonly AppCapability[], requiresStatic: boolean, send: Send, runAuthor: Author) {
+    const attention = capabilities.includes('attention');
     const controller = new AbortController();
     const { signal } = controller;
     let lifecycle: { close?: () => void | Promise<void>; onDiagnostic?: (diagnostic: ExecutionDiagnostic) => void } | undefined;
@@ -154,6 +154,7 @@ function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: 
     const producer = new AppProducer(identity.appId, identity.instanceId, {
         signal,
         wireProfile: true,
+        versionedStatic: requiresStatic ? 'required' : capabilities.includes('versioned-static-view') ? 'optional' : 'disabled',
         onDiagnostic: diagnostic => {
             const observer = diagnosticObserver;
             if (!observer) return;
@@ -222,7 +223,7 @@ function createInstance(identity: Identity, desktopId: DesktopID, launchConfig: 
             if (signal.aborted) return fail(id, stopped);
             try {
                 await runAuthor({
-                    appId: identity.appId as AppID, desktopId, signal, producer,
+                    appId: identity.appId as AppID, desktopId, signal, capabilities, producer,
                     ...(launchConfig === undefined ? {} : { launchConfig }),
                     registerLifecycle(callbacks) {
                         const { close, onDiagnostic } = dataFields(callbacks, ['close', 'onDiagnostic'], '$.lifecycle');

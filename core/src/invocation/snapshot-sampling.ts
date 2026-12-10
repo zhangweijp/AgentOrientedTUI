@@ -1,6 +1,6 @@
 import { currentPublishedEpoch, currentPublishedSnapshot, isSnapshotSourceActive } from '../snapshot/store.js';
 import type { AppIdentityReader, SnapshotHold, SnapshotStore, StoredSnapshot } from '../snapshot/types.js';
-import type { AppObservation, CancellationSignal, ExecutionResolver, Issue, PreviewResult, RetainedExecution } from './app-interaction-types.js';
+import type { AppObservation, CancellationSignal, ExecutionResolver, Issue, PreviewResult, SampledPreview, RetainedExecution } from './app-interaction-types.js';
 import { describeSnapshot, snapshotFailure, SnapshotRequestError } from './snapshot-selection.js';
 
 export const noCleanupIssues: readonly Issue[] = Object.freeze([]);
@@ -32,15 +32,21 @@ function ready(store: SnapshotStore, appId: string, instanceId: string): StoredS
     return read.snapshot;
 }
 
+export function previewSnapshot(source: StoredSnapshot, sourceEpoch?: number): SampledPreview {
+    const views = source.views.map(({ toolIds: _, canClose: __, ...view }) => Object.freeze(view));
+    return Object.freeze({ status: 'previewed', appId: source.appId, instanceId: source.instanceId, views: Object.freeze(views),
+        ...(sourceEpoch === undefined ? {} : { sample: Object.freeze({ snapshotId: source.id, sourceEpoch }) }),
+        ...(source.vstatic ? { vstatic: source.vstatic } : {}) });
+}
+
 export function previewCommittedApp(store: SnapshotStore, appId: string, instanceId: string): PreviewResult {
     try {
         const source = ready(store, appId, instanceId);
-        const views = source.views.map(({ toolIds: _, canClose: __, ...view }) => Object.freeze(view));
-        return Object.freeze({ status: 'previewed', appId: source.appId, instanceId, views: Object.freeze(views) });
+        return previewSnapshot(source, source.vstatic ? currentPublishedEpoch(source) : undefined);
     } catch (error) { return rejected(error); }
 }
 
-type Sampled = Readonly<{ status: 'sampled'; hold: SnapshotHold; execution: ExecutionResolver }>;
+type Sampled = Readonly<{ status: 'sampled'; hold: SnapshotHold; sourceEpoch?: number; execution: ExecutionResolver }>;
 type CaptureExecution = (snapshot: StoredSnapshot, sourceEpoch: number) => RetainedExecution;
 interface RetainedSample {
     readonly hold: SnapshotHold;
@@ -205,7 +211,7 @@ export function createSnapshotOperations(store: SnapshotStore & AppIdentityReade
                 if (!stillAvailable) snapshotFailure('APP_STOPPED', 'The App stopped before returning the sample.');
                 if (typeof toolsEnabled !== 'boolean')
                     snapshotFailure('SNAPSHOT_PROJECT_INVALID', 'The Tool visibility callback must return a boolean.', '$');
-                const observation = describeSnapshot(source, toolsEnabled);
+                const observation = describeSnapshot(source, toolsEnabled, sample?.sourceEpoch ?? (source.vstatic ? epoch : undefined));
                 return Object.freeze({ status: 'observed', observation, owner });
             } catch (error) { return rejected(error, owner ? owner.release() : collectCleanup(releases)); }
         },

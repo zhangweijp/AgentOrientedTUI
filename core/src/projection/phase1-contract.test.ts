@@ -319,7 +319,8 @@ describe('phase 1: local committed data and fixed ViewType behavior', () => {
             const first = f.commit(tab(key));
             expect(first.ok).toBe(true);
             if (!first.ok) throw Error(first.issue.message);
-            expect(Object.keys(first).sort()).toEqual(['ok', 'viewId']);
+            expect(Object.keys(first).sort()).toEqual(['ok', 'sourceEpoch', 'viewId']);
+            expect(first.sourceEpoch).toBe(1);
             expect(first.viewId('Tab', key)).toBe('tab_2');
             expect(f.commit().ok).toBe(true);
             expect(f.projection.readViewId('Tab', key)).toBeUndefined();

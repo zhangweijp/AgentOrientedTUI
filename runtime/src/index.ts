@@ -12,12 +12,12 @@ export { createDesktopId } from './spi/core/id-factory.js';
 export { readAppManifest, type AppManifest } from './engine/app/manifest.js';
 export { AOTUIError } from '@aotui/core';
 export type {
-    AdoptTurnResult, AppID, AppLaunchConfig, AppObservation, AppObserveResult, AppSelection, DesktopID, ErrorCode, InspectRefMode, InspectRefResult,
-    Invocation, InvokeResult, Issue, JsonObject, JsonValue, ObserveResult, PreviewResult, RefValue, ReadRefsResult,
-    Receipt, ReceiptLocator, RefConsumer, RefDescriptor, RefGrant, RefIdentity, RefPath, ToolDescriptor,
+    AdoptTurnResult, AppCapability, AppID, AppLaunchConfig, AppObservation, AppObserveResult, AppSelection, DesktopID, ErrorCode, InspectRefMode, InspectRefResult,
+    ExecutionOperationRef, InvocationOptions, Invocation, InvokeResult, Issue, JsonObject, JsonValue, ObserveResult, PreviewResult, RefValue, ReadRefsResult,
+    Receipt, ReceiptLocator, RefConsumer, RefDescriptor, RefGrant, RefIdentity, RefPath, ToolDescriptor, SnapshotEvidence, SampledPreview, VersionedStaticEntry, VersionedStaticSnapshot,
     ToolError, ToolResult, Turn, TurnSelection, ViewGrant, ViewSnapshot, WaitOptions,
 } from '@aotui/core';
-export type { InvocationContext } from '@aotui/core/host';
+export type { ExecutionFact, InvocationContext } from '@aotui/core/host';
 export type { UpdateSignal } from './spi/core/signals.js';
 export type {
     AppDiscoveryInfo, CreateDesktopOptions, IDesktop, IKernel, OpenAppOptions,
@@ -27,4 +27,6 @@ export type {
     AppExecutionBackend, AppExecutionEvent, AppExecutionHandle, AppExecutionIssue, AppExecutionLaunch,
     AppExecutionProjection, AppExecutionRequest,
 } from './spi/runtime/execution-backend.js';
-export type { AppCleanup, CloseHandle, CloseReport, CloseWaitResult } from './spi/runtime/close.interface.js';
+export type { AppCleanup, CloseHandle, CloseOptions, CloseReport, CloseWaitResult, ReleaseWaitResult } from './spi/runtime/close.interface.js';
+
+export type * from './spi/runtime/managed-execution.js';

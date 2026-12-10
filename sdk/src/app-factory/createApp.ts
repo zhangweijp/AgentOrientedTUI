@@ -1,6 +1,6 @@
 import {
-    SnapshotDataError, captureAppMetadata,
-    type AppID, type AppLaunchConfig, type DesktopID, type JsonObject, type PublishResult as CorePublishResult, type TUIAppFactory,
+    SnapshotDataError, captureAppCapabilities, captureAppMetadata,
+    type AppCapability, type VersionedStaticSnapshot, type AppID, type AppLaunchConfig, type DesktopID, type JsonObject, type PublishResult as CorePublishResult, type TUIAppFactory,
 } from '@aotui/core';
 import type { AppFrameRef, AppProjectionFrame, ExecutionDiagnostic } from '@aotui/core/producer';
 import { captureViewTypes, type ViewIdQuery, type ViewType } from '../tools/view-type-tool.js';
@@ -8,7 +8,7 @@ import { connectApp, type AuthorServices } from './connect-app.js';
 import { dataFields, invalid } from './data-fields.js';
 import { capturePublication, checkKey, enterFrameCapture, ignoreNativePromiseRejection, isAsyncFunction, type ViewFrame } from './frames.js';
 
-export type PublishResult = Readonly<{ ok: true; viewId: ViewIdQuery }> | Extract<CorePublishResult, { ok: false }>;
+export type PublishResult = Readonly<{ ok: true; sourceEpoch?: number; viewId: ViewIdQuery }> | Extract<CorePublishResult, { ok: false }>;
 
 export type AppExecutionDiagnostic = ExecutionDiagnostic;
 
@@ -17,7 +17,12 @@ export interface AppLifecycleCallbacks {
     onDiagnostic?(this: void, diagnostic: AppExecutionDiagnostic): void;
 }
 
+export interface VersionedAppFrame {
+    readonly views: readonly ViewFrame[];
+    readonly vstatic?: VersionedStaticSnapshot;
+}
 export interface AppAuthorContext {
+    readonly capabilities: readonly AppCapability[];
     readonly appId: AppID;
     readonly desktopId: DesktopID;
     readonly launchConfig?: AppLaunchConfig;
@@ -26,12 +31,15 @@ export interface AppAuthorContext {
     registerLifecycle(callbacks: AppLifecycleCallbacks): void;
     /** Commit one complete local frame synchronously. */
     publish(build: (this: void) => readonly ViewFrame[]): PublishResult;
+    publish(build: (this: void) => VersionedAppFrame): PublishResult;
     /** Read the type and key's routing ID from the current healthy local frame. */
     readonly readViewId: ViewIdQuery;
     requestAttention(): void;
 }
 
 export interface CreateAppConfig {
+    readonly capabilities?: readonly AppCapability[];
+    readonly requires?: readonly AppCapability[];
     readonly app_name: string;
     initialize(this: void, app: AppAuthorContext): void | Promise<void>;
 }
@@ -58,12 +66,15 @@ function lookup(registered: RegisteredTypes | undefined, get: (type: string, key
     };
 }
 
-function buildFrame(builder: () => readonly ViewFrame[], registered: RegisteredTypes | undefined): AppProjectionFrame {
+function buildFrame(builder: () => readonly ViewFrame[] | VersionedAppFrame, registered: RegisteredTypes | undefined): AppProjectionFrame {
     if (registered === undefined)
         throw new SnapshotDataError('VIEW_TYPE_INVALID', 'viewTypes', 'Call app.defineViewTypes before publishing');
     if (typeof builder !== 'function' || isAsyncFunction(builder))
         invalid('$.build', 'Projection builder must be synchronous');
-    const frames = builder();
+    const result = builder();
+    if (ignoreNativePromiseRejection(result)) invalid('$.build', 'Projection builder must be synchronous');
+    const envelope = Array.isArray(result) ? undefined : dataFields(result, ['views', 'vstatic'], '$');
+    const frames = envelope ? envelope.views : result;
     if (!Array.isArray(frames) || Object.getPrototypeOf(frames) !== Array.prototype) {
         ignoreNativePromiseRejection(frames);
         invalid('$.views', 'Expected a dense synchronous array');
@@ -72,7 +83,8 @@ function buildFrame(builder: () => readonly ViewFrame[], registered: RegisteredT
     const length = Object.getOwnPropertyDescriptor(frames, 'length')?.value;
     if (!Number.isSafeInteger(length) || length < 0 || Reflect.ownKeys(descriptors).length !== length + 1)
         invalid('$.views', 'Expected only array elements');
-    return { views: Array.from({ length }, (_, index) => {
+    return { ...(envelope && Object.hasOwn(envelope, 'vstatic') ? { vstatic: envelope.vstatic as VersionedStaticSnapshot } : {}),
+        views: Array.from({ length }, (_, index) => {
         const path = '$.views[' + index + ']';
         const field = descriptors[String(index)];
         if (!field?.enumerable || !('value' in field)) invalid(path, 'Expected a ViewFrame data element');
@@ -99,13 +111,22 @@ export function createApp(config: CreateAppConfig): TUIAppFactory {
     if (!initializeField?.enumerable || !('value' in initializeField) || typeof initializeField.value !== 'function')
         throw Object.assign(new TypeError('App requires an initialize function'), { code: 'APP_INVALID_EXPORT', path: 'initialize' });
     for (const key of Reflect.ownKeys(config)) {
-        if (key !== 'app_name' && key !== 'initialize')
-            throw Object.assign(new TypeError('App configuration accepts app_name and initialize'), { code: 'APP_INVALID_EXPORT', path: String(key) });
+        if (!['app_name', 'initialize', 'capabilities', 'requires'].some(field => field === key))
+            throw Object.assign(new TypeError('Unknown App configuration field'), { code: 'APP_INVALID_EXPORT', path: String(key) });
     }
+    const capabilityField = (key: 'capabilities' | 'requires', fallback: readonly AppCapability[]) => {
+        const field = Object.getOwnPropertyDescriptor(config, key);
+        if (!field) return fallback;
+        if (!field.enumerable || !('value' in field)) invalid(key, 'Expected an own array of App capabilities.');
+        return field.value === undefined ? fallback : captureAppCapabilities(field.value);
+    };
+    const capabilities = capabilityField('capabilities', Object.freeze(['attention']));
+    const requires = capabilityField('requires', Object.freeze([]));
+    if (requires.some(name => !capabilities.includes(name))) invalid('requires', 'Every required capability must be offered by this App.');
     const initialize: CreateAppConfig['initialize'] = initializeField.value;
     return Object.freeze({
         app_name,
-        connect: send => connectApp(app_name, send, runAuthor),
+        connect: send => connectApp(app_name, send, runAuthor, capabilities, requires),
     } satisfies TUIAppFactory);
 
     async function runAuthor({ producer, ...services }: AuthorServices) {
@@ -138,7 +159,7 @@ export function createApp(config: CreateAppConfig): TUIAppFactory {
                     return buildFrame(builder, registered);
                 }, (build, copy) => capturePublication(captureScopes, build, copy));
                 if (!committed.ok) return committed;
-                return Object.freeze({ ok: true, viewId: lookup(registered, committed.viewId) });
+                return Object.freeze({ ok: true, sourceEpoch: committed.sourceEpoch, viewId: lookup(registered, committed.viewId) });
             },
             readViewId(viewType: ViewType, ...args: readonly unknown[]) {
                 const { name, key } = viewQuery(registered, viewType, args);

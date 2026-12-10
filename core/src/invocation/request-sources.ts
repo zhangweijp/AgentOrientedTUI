@@ -3,12 +3,12 @@ import { LOCAL_JSON_LIMITS } from '../snapshot/snapshot-support.js';
 import { isAppId, isInstanceName, type ViewToolReceiver } from '../snapshot/types.js';
 import type { RefArgumentSource } from '../tool/snapshot-value-arguments.js';
 import type {
-    AdoptTurnResult, AppObservation, AppObserveResult, CancellationSignal, ExecutionResolver, InspectRefMode, InstanceInteraction,
-    Invocation, InvocationSource, InvokeResult, Issue, ObserveResult, Turn, TurnSelection, WaitOptions,
+    AdoptTurnResult, AppObservation, AppObserveResult, CancellationSignal, ExecutionResolver, InspectRefMode, InspectRefResult, InstanceInteraction,
+    Invocation, InvocationSource, InvokeResult, Issue, ObserveResult, Turn, TurnSelection, InvocationOptions,
 } from './app-interaction-types.js';
 import { selectSnapshot, SnapshotRequestError } from './snapshot-selection.js';
 import { collectCleanup, noCleanupIssues, type SampleResult, type SnapshotOwner } from './snapshot-sampling.js';
-import { inspectTurnRef, readTurnRefs } from './read-refs.js';
+import { inspectTurnRef, readTurnRefs, type RefReadGate } from './read-refs.js';
 
 export interface SelectedApp extends RefArgumentSource {
     readonly receivers: ReadonlyMap<string, ReadonlyMap<string, ViewToolReceiver>>;
@@ -30,7 +30,7 @@ interface RequestSourceAuthority {
     readonly instanceId: string;
     observe(signal: CancellationSignal): Promise<SampleResult>;
     isLive(): boolean;
-    invoke(request: unknown, options: WaitOptions | undefined, turn: BoundTurn, app: SelectedApp): Promise<InvokeResult>;
+    invoke(request: unknown, options: InvocationOptions | undefined, turn: BoundTurn, app: SelectedApp): Promise<InvokeResult>;
     retireTurn(turnId: string): void;
 }
 
@@ -38,6 +38,12 @@ const authorities = new WeakMap<InstanceInteraction, RequestSourceAuthority>();
 
 export function registerRequestSource(interaction: InstanceInteraction, authority: RequestSourceAuthority): void {
     authorities.set(interaction, authority);
+}
+
+type GuardedRefReader = (address: string, mode: InspectRefMode, gate: RefReadGate) => InspectRefResult;
+const refReaders = new WeakMap<Turn<never>, GuardedRefReader>();
+export function inspectRefAtEntry(turn: Turn<never>, address: string, mode: InspectRefMode, gate: RefReadGate): InspectRefResult {
+    return refReaders.get(turn)?.(address, mode, gate) ?? reject(inactive);
 }
 
 const inactive: Issue = Object.freeze({ code: 'TURN_NOT_ACTIVE', message: 'Use the current adopted Desktop turn.' });
@@ -325,7 +331,7 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
             readObservations() {
                 return this === turn ? observations : undefined;
             },
-            invoke(request: Invocation, options?: WaitOptions): Promise<InvokeResult> {
+            invoke(request: Invocation, options?: InvocationOptions): Promise<InvokeResult> {
                 if (!binding.isCurrent()) return Promise.resolve(refuse(inactive));
                 try {
                     const appId = request && Object.getOwnPropertyDescriptor(request, 'appId');
@@ -364,6 +370,11 @@ export function createTurnCoordinator<App extends object>(resolve?: (app: App) =
                 return cleanup.length ? Object.freeze(cleanup) : noCleanupIssues;
             },
         });
+        refReaders.set(turn, (address, mode, gate) => binding.isCurrent()
+            ? inspectTurnRef(apps, address, mode, (receiver, context) => {
+                const issue = gate(receiver, context);
+                return binding.isCurrent() ? issue : inactive;
+            }) : reject(inactive));
         preparing = turn;
         return turn;
     }

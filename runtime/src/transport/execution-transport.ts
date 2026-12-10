@@ -6,7 +6,11 @@ export type TransportEvent = AppExecutionEvent
 export type TransportEvents = (event: TransportEvent) => void;
 export const startupControl = Symbol('execution startup control');
 
+export type ControlWrite = (phase: 'initialize' | 'open' | 'stop' | 'close', id: string) => void;
+export type StaticMode = 'disabled' | 'optional' | 'required';
 interface StartupControl {
+    readonly versionedStatic: StaticMode;
+    setControlGate(gate: ControlWrite): void;
     readonly cleanupRequired: boolean;
     sealStartup(): 'not-dispatched' | 'cleanup-required';
 }

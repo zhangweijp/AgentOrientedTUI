@@ -1,4 +1,4 @@
-import type { AppID, DesktopID, Issue, ReceiptLocator } from '@aotui/core';
+import type { AppID, DesktopID, Issue, ReceiptLocator, WaitOptions } from '@aotui/core';
 
 export type CloseTarget =
     | Readonly<{ scope: 'runtime' }>
@@ -31,7 +31,13 @@ export type CloseReport = CloseTarget & Readonly<{
 export type CloseWaitResult = Readonly<{ status: 'settled'; report: CloseReport }> |
     Readonly<{ status: 'deadline'; report: CloseReport }>;
 
+export interface CloseOptions {
+    readonly terminateOnly?: true;
+}
+export type ReleaseWaitResult = Readonly<{ status: 'released'; report: CloseReport & { resourcesReleased: true } }>
+    | Readonly<{ status: 'unconfirmed'; report: CloseReport; issue?: Issue }>;
 export interface CloseHandle {
+    waitForResourcesReleased(options?: WaitOptions): Promise<ReleaseWaitResult>;
     readonly completion: Promise<CloseReport>;
     inspect(): CloseReport;
     wait(options?: Readonly<{ timeoutMs?: number }>): Promise<CloseWaitResult>;

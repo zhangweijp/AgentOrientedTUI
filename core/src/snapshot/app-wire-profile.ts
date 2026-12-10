@@ -9,9 +9,10 @@ export const APP_WIRE_REPLY_ENVELOPE_LIMITS = Object.freeze({ maxDepth: 53, maxN
 export const APP_WIRE_VIEW_TYPES_LIMITS = Object.freeze({ maxDepth: 32, maxNodes: 20_000, maxCanonicalBytes: 2 * 1024 * 1024 });
 
 /** The exact same projection used at the Producer's commit and SDK's send boundary. */
-export function appWireFrame(draft: Pick<PreparedAppSnapshotDraft, 'sourceEpoch' | 'views' | 'refs' | 'tools' | 'viewContexts'>): JsonObject {
+export function appWireFrame(draft: Pick<PreparedAppSnapshotDraft, 'sourceEpoch' | 'views' | 'refs' | 'tools' | 'viewContexts' | 'vstatic'>): JsonObject {
     return {
         sourceEpoch: draft.sourceEpoch,
+        ...(draft.vstatic ? { vstatic: draft.vstatic } : {}),
         views: draft.views.map(view => {
             const { id, type, viewInstanceId, name, body, toolIds, canClose } = view;
             const opening = { id, type, viewInstanceId };

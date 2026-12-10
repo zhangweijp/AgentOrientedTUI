@@ -1,16 +1,20 @@
 import { AOTUIError, type DesktopID } from '@aotui/core';
 import type { CreateDesktopOptions, IKernel, IDesktop } from '../spi/runtime/kernel.interface.js';
-import type { CloseFailure, CloseHandle, CloseReport } from '../spi/runtime/close.interface.js';
+import type { ReconcileBackendReceipt } from '../spi/runtime/managed-execution.js';
+import { ExecutionJournal } from '../engine/managed-execution.js';
+import type { CloseOptions, CloseFailure, CloseHandle, CloseReport } from '../spi/runtime/close.interface.js';
 import { RUNTIME_DEFAULTS, type RuntimeConfig } from '../spi/config/index.js';
 import { createDesktopId } from '../spi/core/id-factory.js';
 import { Desktop } from '../engine/core/desktop.js';
-import { closeError, createCloseHandle, mergeCloseReports } from '../engine/core/close-handle.js';
+import { closeError, createCloseHandle, mergeCloseReports, ReleaseSignal } from '../engine/core/close-handle.js';
 import { WorkerCapacity } from '../engine/app/worker-capacity.js';
 import { captureOptions } from '../engine/app/interaction-config.js';
 
 export class Kernel implements IKernel {
     private readonly desktops = new Map<DesktopID, Desktop>();
     private readonly workerCapacity: WorkerCapacity;
+    private readonly physicalRelease = new ReleaseSignal();
+    private readonly journal?: ExecutionJournal;
     private closeHandle?: CloseHandle;
     private closeState: CloseReport['state'] = 'closing';
     private readonly closingDesktops = new Map<Desktop, CloseHandle | undefined>();
@@ -18,8 +22,11 @@ export class Kernel implements IKernel {
     private readonly closeFailures = new Map<DesktopID, CloseFailure>();
 
     constructor(private readonly config: RuntimeConfig = RUNTIME_DEFAULTS) {
+        if (config.managedExecution) this.journal = new ExecutionJournal(config.managedExecution);
         this.workerCapacity = new WorkerCapacity(config.worker.maxWorkers);
     }
+
+    retryExecutionFacts(reconcile?: ReconcileBackendReceipt) { return this.journal?.retry(reconcile) ?? { status: 'ready' as const }; }
 
     private assertActive(): void {
         if (this.closeHandle) throw new AOTUIError('RUNTIME_SHUTDOWN');
@@ -33,9 +40,10 @@ export class Kernel implements IKernel {
         if (this.desktops.has(id)) throw closeError('DESKTOP_ALREADY_EXISTS');
 
         const desktop = new Desktop(id, {
-            runtimeConfig: this.config, workerCapacity: this.workerCapacity,
+            runtimeConfig: this.config, journal: this.journal, workerCapacity: this.workerCapacity,
             onResourcesReleased: released => {
                 if (this.desktops.get(id) === released) this.desktops.delete(id);
+                queueMicrotask(() => this.physicalRelease.notify());
             },
         });
         this.desktops.set(id, desktop);
@@ -63,20 +71,23 @@ export class Kernel implements IKernel {
             [...this.releasedDesktops, ...outstanding], [...this.closeFailures.values()]);
     }
 
-    beginClose(): CloseHandle {
+    beginClose(options?: CloseOptions): CloseHandle {
         const previous = this.closeHandle;
-        if (previous && (this.closeState === 'closing' || previous.inspect().resourcesReleased)) return previous;
+        if (previous && (this.closeState === 'closing' || previous.inspect().resourcesReleased)) {
+            if (options?.terminateOnly) for (const desktop of this.closingDesktops.keys()) desktop.beginClose(options);
+            return previous;
+        }
         this.closeState = 'closing';
         let finish!: (report: CloseReport) => void;
         let fail!: (reason: unknown) => void;
         const completion = new Promise<CloseReport>((resolve, reject) => { finish = resolve; fail = reject; });
-        const handle = createCloseHandle(() => this.report(), completion);
+        const handle = createCloseHandle(() => this.report(), completion, this.physicalRelease);
         this.closeHandle = handle;
 
         void this.workerCapacity.close();
         const desktops = previous ? this.closingDesktops.keys() : this.desktops.values();
         for (const desktop of [...desktops]) {
-            try { this.closingDesktops.set(desktop, desktop.beginClose()); }
+            try { this.closingDesktops.set(desktop, desktop.beginClose(options)); }
             catch {
                 this.closingDesktops.set(desktop, undefined);
                 this.recordCloseFailure(desktop);

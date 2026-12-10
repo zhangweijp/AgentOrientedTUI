@@ -17,7 +17,9 @@ export { isToolResultData, type ToolError, type ToolResult } from './tool/tool-r
 export type { RefPath } from './tool/ref-path.js';
 export type { PublishResult } from './projection/coordinator.js';
 export type {
-    AdoptTurnResult, AppObservation, AppObserveResult, AppSelection, CancellationSignal, InspectRefMode, InspectRefResult, Invocation, InvokeResult,
+    AdoptTurnResult, AppObservation, AppObserveResult, AppSelection, CancellationSignal, SampledPreview, InspectRefMode, InspectRefResult, ExecutionOperationRef, Invocation, InvocationOptions, InvokeResult,
     ObserveResult, PreviewResult, RefValue, ReadRefsResult, Receipt, ReceiptLocator,
     RefConsumer, RefDescriptor, RefGrant, RefIdentity, Turn, TurnSelection, ViewGrant, WaitOptions,
 } from './invocation/app-interaction-types.js';
+
+export { captureVersionedStatic, captureAppCapabilities, type AppCapability, type VersionedStaticEntry, type VersionedStaticSnapshot, type SnapshotEvidence } from './snapshot/versioned-static.js';

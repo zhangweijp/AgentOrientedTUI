@@ -2,11 +2,11 @@ import { APP_PROTOCOL as protocol, APP_PROTOCOL_MAJOR as major, checkJsonLimits,
 import {
     captureExecutionUpdate, exact, EXECUTION_MESSAGE_LIMITS, invocationObject, isSourceEpoch, readExecutionReply, text, WORKER_MESSAGE_LIMITS,
 } from './worker-message-capture.js';
-import type { TransportEvents } from './execution-transport.js';
+import type { ControlWrite, StaticMode, TransportEvents } from './execution-transport.js';
 import { runtimeProtocolError } from './initialization-error.js';
 import type { AppExecutionLaunch, AppExecutionRequest } from '../spi/runtime/execution-backend.js';
 
-const supported = ['attention'] as const;
+const supported = ['attention', 'versioned-static-view'] as const;
 const names = (value: JsonValue | undefined): value is readonly string[] =>
     Array.isArray(value) && value.every(text) && new Set(value).size === value.length;
 
@@ -30,7 +30,7 @@ function validRequest(packet: JsonObject): boolean {
 
 /** Both transports speak the App protocol. The execution owner correlates replies. */
 export function externalAppProtocol(
-    launch: Pick<AppExecutionLaunch, 'appId' | 'instanceId' | 'desktopId' | 'name' | 'config' | 'toolsEnabled'>,
+    launch: Pick<AppExecutionLaunch, 'appId' | 'instanceId' | 'desktopId' | 'name' | 'config' | 'toolsEnabled' | 'requires'>,
     write: (packet: JsonObject) => void, emit: TransportEvents, maxLineBytes?: number,
 ) {
     const { appId, instanceId, desktopId, name, config, toolsEnabled } = launch;
@@ -38,6 +38,8 @@ export function externalAppProtocol(
     const lineLimits = maxLineBytes === undefined ? undefined : { ...EXECUTION_MESSAGE_LIMITS, maxCanonicalBytes: maxLineBytes };
     let greeting: string | undefined;
     let capabilities: readonly string[] = [];
+    let versionedStatic: StaticMode = 'disabled';
+    let beforeControlWrite: ControlWrite | undefined;
     let initializeAttempted = false;
     let startupSealed = false;
 
@@ -74,7 +76,7 @@ export function externalAppProtocol(
                 startupSealed || greeting !== undefined || initializeAttempted)
                 throw new Error('The external App cannot start another handshake.');
             greeting = id;
-            write({ type: 'hello', protocol, major, capabilities: supported, requires: [] });
+            write({ type: 'hello', protocol, major, capabilities: supported, requires: launch.requires ?? [] });
             return;
         }
         const packet = { type: kind, id, ...(kind === 'invoke' ? identity : {}), ...details };
@@ -100,6 +102,7 @@ export function externalAppProtocol(
             } });
             return;
         }
+        if (kind === 'open' || kind === 'stop' || kind === 'close') beforeControlWrite?.(kind, id);
         write(packet);
     }
 
@@ -135,12 +138,21 @@ export function externalAppProtocol(
             return;
         }
         capabilities = supported.filter(name => offered.includes(name));
+        const missingHostRequirement = launch.requires?.find(name => !capabilities.includes(name));
+        if (missingHostRequirement) {
+            fail('CAPABILITY_REQUIRED', 'The App does not offer required capability ' + missingHostRequirement + '.', '$.capabilities');
+            return;
+        }
+        if (capabilities.includes('versioned-static-view'))
+            versionedStatic = required.includes('versioned-static-view') || launch.requires?.includes('versioned-static-view') ? 'required' : 'optional';
         const packetForInitialize = { type: 'initialize', id, ...identity, desktopId, name, toolsEnabled, capabilities,
             ...(config === undefined ? {} : { config }) };
         try {
             checkPacket(packetForInitialize);
             if (startupSealed) return;
             // Even a thrown write can precede delivery of the initialize packet.
+            beforeControlWrite?.('initialize', id);
+            if (startupSealed) return;
             initializeAttempted = true;
             write(packetForInitialize);
         } catch (error) {
@@ -183,6 +195,7 @@ export function externalAppProtocol(
         throw new Error('Unknown external App protocol packet.');
     }
 
-    return { send, receive, sealStartup, startupFailed, requestDeliveryFailed, replyDeliveryFailed,
+    return { send, receive, sealStartup, setControlGate(gate: ControlWrite) { beforeControlWrite = gate; }, startupFailed, requestDeliveryFailed, replyDeliveryFailed,
+        get versionedStatic() { return versionedStatic; },
         get cleanupRequired() { return initializeAttempted; } };
 }

@@ -1,6 +1,7 @@
 import { checkWireJson, JsonCopyLimitError } from '../snapshot/json.js';
 import { REF_READ_ADDRESS_LIMITS, REF_READ_RESULT_LIMITS } from '../snapshot/snapshot-support.js';
-import type { StoredRef } from '../snapshot/types.js';
+import { originalViewContext } from '../snapshot/store.js';
+import type { JsonObject, StoredRef } from '../snapshot/types.js';
 import { parseRefAddress } from '../tool/ref-parameters.js';
 import { readRefPath, type RefAddress, type RefPath } from '../tool/ref-path.js';
 import { grantedRefDescriptor, refSelectionKey, type RefArgumentSource } from '../tool/snapshot-value-arguments.js';
@@ -41,14 +42,22 @@ function readValue(original: StoredRef, path: RefPath) {
     return value.found ? Object.freeze({ status: 'ready' as const, value: value.value }) : rejected(hidden);
 }
 
-export function inspectTurnRef(sources: Sources, address: string, mode: InspectRefMode): InspectRefResult {
+export type RefReadGate = (receiver: Readonly<{ appId: string; instanceId: string; viewId: string;
+    viewInstanceId: string; refId: string; path: RefPath }>, context?: JsonObject) => Issue | undefined;
+
+export function inspectTurnRef(sources: Sources, address: string, mode: InspectRefMode, beforeRead?: RefReadGate): InspectRefResult {
     const parsed = parseRefAddress(address);
     if (!parsed || (mode !== 'schema' && mode !== 'value')) return rejected({
         code: 'REF_INSPECTION_INVALID', message: 'Supply a bare app_id.view_id.ref_id address and schema or value mode.',
     });
     const source = sources.get(parsed.appId);
     const original = source && selectedRef(source, parsed);
-    if (!original) return rejected(hidden);
+    if (!source || !original) return rejected(hidden);
+    if (beforeRead) {
+        const issue = beforeRead({ ...parsed, instanceId: source.snapshot.instanceId, viewInstanceId: original.ownerViewInstanceId },
+            originalViewContext(source.snapshot, parsed.viewId));
+        if (issue) return rejected(issue);
+    }
     if (mode === 'value') return readValue(original, parsed.path);
     return Object.freeze({ status: 'ready' as const, schema: original.valueSchema, path: parsed.path });
 }

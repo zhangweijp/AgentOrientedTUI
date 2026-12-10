@@ -1,3 +1,4 @@
+import { captureVersionedStatic } from './versioned-static.js';
 import type { Issue } from '../errors.js';
 import { isInstanceName, isRefId, isToolName, isViewTypeName } from './types.js';
 import { canonicalJson, sameJson, copyJson, createJsonCopier, isSnapshotDataError, JsonCopyLimitError, measureWireJson, SnapshotDataError, type JsonCopyLimits } from './json.js';
@@ -191,7 +192,7 @@ export function validateCapturedSnapshot(
 ): CapturedDraft {
     try {
         const root = obj(copied, '$');
-        exact(root, ['appId', 'instanceId', 'sourceEpoch', 'views', 'refs', 'tools'], '$', ['viewContexts']);
+        exact(root, ['appId', 'instanceId', 'sourceEpoch', 'views', 'refs', 'tools'], '$', ['viewContexts', 'vstatic']);
         const contexts = Object.hasOwn(root, 'viewContexts') ? obj(root.viewContexts!, '$.viewContexts') : undefined;
         const appId = str(root.appId, '$.appId');
         if (!isInstanceName(appId)) fail('$.appId', 'Invalid App ID');
@@ -345,7 +346,8 @@ export function validateCapturedSnapshot(
             }
             if (!activeTools.has(id)) fail(path, 'Tool requires at least one enabled View binding');
         }
-        return Object.freeze({ ok: true, draft: copied as unknown as PreparedAppSnapshotDraft });
+        const verified = Object.hasOwn(root, 'vstatic') ? Object.freeze({ ...root, vstatic: captureVersionedStatic(root.vstatic) }) : copied;
+        return Object.freeze({ ok: true, draft: verified as unknown as PreparedAppSnapshotDraft });
     } catch (error) {
         return rejected(error, captureSnapshotDraftEnvelope(copied));
     }
@@ -372,7 +374,7 @@ export function prepareSnapshotContent(
     const { draft } = captured;
     try {
         const { views, refs, tools } = draft;
-        const content = { views, refs, tools };
+        const content = { views, refs, tools, ...(draft.vstatic ? { vstatic: draft.vstatic } : {}) };
         const canonicalBudget = Math.max(0, Math.floor((retainedBudget - bytesOwned) / 2));
         const wireLimits = { ...SNAPSHOT_RECEIVE_LIMITS,
             maxCanonicalBytes: Math.min(canonicalBudget, SNAPSHOT_RECEIVE_LIMITS.maxApproxBytes), capacityLabel: 'Snapshot canonical content' };

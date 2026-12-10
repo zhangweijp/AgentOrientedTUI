@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
-import { canonicalJson, copyJson, copyWireJson, isSnapshotDataError, SnapshotDataError, type AppID, type AppObservation, type InspectRefResult,
+import { canonicalJson, copyJson, copyWireJson, isSnapshotDataError, SnapshotDataError, type AppID, type AppObservation, type ExecutionOperationRef, type InvocationOptions, type JsonObject, type InspectRefResult,
     type InvokeResult, type Issue, type Turn, type TurnSelection, type WaitOptions } from '@aotui/core';
-import { parseRefAddress } from '@aotui/core/host';
+import { inspectRefAtEntry, parseRefAddress, type ExecutionFact } from '@aotui/core/host';
+import { desktopJournals, lifecycleOptions, managedUnavailable, type ManagedCall } from '../engine/managed-execution.js';
+import type { AppExecutionIdentity, NativeDispatchTarget, NativeLocalKind, RuntimeFactCommit } from '../spi/runtime/managed-execution.js';
 import type { AppDiscoveryInfo, CloseWaitResult, IDesktop, RunningApp } from '../index.js';
 import { captureSystemInput, PRESENTATION_WIRE_LIMITS, SYSTEM_TOOLS, toolReceivers, type AppTarget,
     type PresentationAdoption, type PresentationPlan, type SystemRoute, type ToolEntrance, type ViewTarget } from './desktop-presentation.js';
@@ -24,18 +26,34 @@ export type NativeInvocationOptions = WaitOptions & Readonly<{
     consoleAvailable?: boolean;
 }>;
 
-type Rejected = Readonly<{ kind: 'rejected'; issue: Issue }>;
+type Rejected = Readonly<{ kind: 'rejected'; issue: Issue; outcomeStatus?: 'failed' | 'unknown' }>;
 type BusinessResult = Readonly<{ kind: 'invocation'; result: InvokeResult; removal?: 'unconfirmed' }> | Rejected;
 export type StandardInvocationResult = BusinessResult | WindowTransition |
     Readonly<{ kind: 'inspectRef'; result: InspectRefResult }> |
     Readonly<{ kind: 'openApp'; result: RunningApp }> |
     Readonly<{ kind: 'closeApp'; result: CloseWaitResult }>;
 
+export type ManagedNativeInvocationOptions = NativeInvocationOptions & Readonly<{ operation: ExecutionOperationRef }>;
+export type ManagedNativeInvocationResult =
+    | Readonly<{ status: 'recorded'; result: StandardInvocationResult; executionRecordRef: string }>
+    | Readonly<{ status: 'needs-local-apply'; transition: WindowTransition }>
+    | Readonly<{ status: 'unconfirmed'; issue: Issue }>;
+export type ManagedLocalResult<T> =
+    | Readonly<{ status: 'recorded'; value: T; executionRecordRef: string }>
+    | Readonly<{ status: 'rejected'; issue: Issue; outcomeStatus?: 'unknown'; executionRecordRef: string }>
+    | Readonly<{ status: 'unconfirmed'; issue: Issue }>;
+export type LocalExecutionOptions = ManagedNativeInvocationOptions & Readonly<{ isCurrent?: () => boolean }>;
+export type LocalExecutionAction = WindowTransition | Readonly<{ kind: 'read_window_budget'; effectiveArgs: JsonObject }>;
+
 export interface BoundPresentation {
     readonly status: 'adopted';
     readonly cleanupIssues: readonly Issue[];
     readonly turnId: string;
     deriveInvocationId(callId: string, consoleSlot?: number): string;
+    rejectManagedNative(callId: string, operation: ExecutionOperationRef, issue: Issue): RuntimeFactCommit;
+    executeManagedLocal<T>(callId: string, options: LocalExecutionOptions, action: LocalExecutionAction,
+        execute: () => Readonly<{ value: T; result: ExecutionFact }>): ManagedLocalResult<T>;
+    invokeNative(name: string, args: unknown, callId: string, options: ManagedNativeInvocationOptions): Promise<ManagedNativeInvocationResult>;
     invokeNative(name: string, args: unknown, callId: string, options?: NativeInvocationOptions): Promise<StandardInvocationResult>;
     invokePtc(name: string, args: unknown, callId: string, consoleSlot: number,
         options?: WaitOptions): Promise<BusinessResult>;
@@ -306,8 +324,8 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
             opened : appStateChanged();
     }
 
-    async function ensureOpen(installationId: string, registrationId: string): Promise<StandardInvocationResult> {
-        try { return { kind: 'openApp', result: await desktop.openApp(installationId, { registrationId }) }; }
+    async function ensureOpen(installationId: string, registrationId: string, operation?: ExecutionOperationRef): Promise<StandardInvocationResult> {
+        try { return { kind: 'openApp', result: await desktop.openApp(installationId, lifecycleOptions({ registrationId }, operation)) }; }
         catch (cause) {
             const code = cause instanceof Error && 'code' in cause ? cause.code : undefined;
             if (code === 'APP_STATE_CHANGED' || code === 'APP_ALREADY_EXISTS' || code === 'LIFECYCLE_CONFLICT' ||
@@ -318,7 +336,7 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
     }
 
     async function invokeBusiness(route: BusinessReceivers | undefined, input: unknown, invocationId: string,
-        encoding: Parameters<typeof routeBusinessInvocation>[3], wait?: WaitOptions): Promise<BusinessResult> {
+        encoding: Parameters<typeof routeBusinessInvocation>[3], wait?: InvocationOptions): Promise<BusinessResult> {
         const resolution = routeBusinessInvocation(route, input, invocationId, encoding);
         if (resolution.status === 'rejected') return { kind: 'rejected', issue: resolution.issue };
         const target = appRoutes.get(resolution.invocation.appId)!;
@@ -340,10 +358,31 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
         return { kind: 'invocation', result };
     }
 
-    async function invokeNative(name: string, input: unknown, callId: string, options?: NativeInvocationOptions): Promise<StandardInvocationResult> {
+    const journal = desktopJournals.get(desktop);
+    const transitions = new WeakMap<WindowTransition, { owner: ManagedCall; kind: NativeLocalKind; target: NativeDispatchTarget; input: JsonObject }>();
+
+    function appIdentity(target: AppTarget): AppExecutionIdentity {
+        return Object.freeze({ desktopId, installationId: target.installationId, registrationId: registrations.get(target.installationId)!,
+            appId: target.appId, instanceId: target.instanceId });
+    }
+
+    function current(owner: ManagedCall, signal?: WaitOptions['signal']) {
+        return owner.call.desktopId === desktopId && owner.call.turnId === turnId && turn.isCurrent && !desktop.isClosing && !signal?.aborted;
+    }
+
+    function arm(owner: ManagedCall, evidence: Parameters<ManagedCall['arm']>[0], check: () => boolean): Issue | undefined {
+        if (!check()) return inactive;
+        const issue = owner.arm(evidence);
+        if (issue) return issue;
+        if (!check()) return inactive;
+        owner.attempted = true;
+    }
+
+    async function invokeStandard(name: string, input: unknown, callId: string, options?: NativeInvocationOptions,
+        owner?: ManagedCall): Promise<StandardInvocationResult> {
         if (!turn.isCurrent) return inactiveCall();
         if (!nonEmpty(callId)) return reject('INVOCATION_INVALID', 'Supply the model’s original non-empty callId.', '$.callId');
-        const wait = options && { timeoutMs: options.timeoutMs, signal: options.signal };
+        const wait = options && { timeoutMs: options.timeoutMs, signal: options.signal, ...(owner ? { operation: owner.call.operation } : {}) };
         const route = systems.get(name as SystemRoute['name']);
         const isWindow = route?.name === 'system-collapse_app' || route?.name === 'system-expand_app' ||
             route?.name === 'system-collapse_view' || route?.name === 'system-expand_view';
@@ -365,7 +404,17 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
                 const entry = allowedEntry(source.installationId);
                 if ('kind' in entry) return entry;
             }
-            const raw = turn.inspectRef(address, mode);
+            const raw = owner ? inspectRefAtEntry(turn, address, mode, (receiver, context) => {
+                if (!source || receiver.appId !== source.appId || receiver.instanceId !== source.instanceId) return managedUnavailable;
+                const check = () => {
+                    const entry = allowedEntry(source.installationId);
+                    return !('kind' in entry) && sameInstance(entry, source) && current(owner, options?.signal);
+                };
+                return arm(owner, { ...owner.call, entry: 'native-local', kind: 'inspect_ref',
+                    target: { scope: 'ref', app: appIdentity(source), viewId: receiver.viewId, viewInstanceId: receiver.viewInstanceId,
+                        refId: receiver.refId, path: receiver.path }, effectiveArgs: capture.value,
+                    ...(context ? { originalViewContext: context } : {}) }, check);
+            }) : turn.inspectRef(address, mode);
             const result = options?.inspectRefAudience === 'program'
                 ? raw
                 : guardModelInspectRef(turn, address, mode, raw, { consoleAvailable: options?.consoleAvailable === true });
@@ -375,22 +424,29 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
             const target = route.targets.find(item => item.installationId === installationId);
             if (!target) return reject('INVALID_APP_TARGET', 'Choose an installation_id published as registered in the original request.', '$.installation_id');
             const earlier = openCalls.get(callId);
-            if (earlier) return originalOpen(earlier, target.installationId);
+            if (earlier) return owner ? reject('INVOCATION_ALREADY_ADMITTED', 'The original open call has already been processed.') : originalOpen(earlier, target.installationId);
             const entry = allowedEntry(target.installationId);
             if (!turn.isCurrent) return inactiveCall();
             const reentered = openCalls.get(callId);
-            if (reentered) return originalOpen(reentered, target.installationId);
+            if (reentered) return owner ? reject('INVOCATION_ALREADY_ADMITTED', 'The original open call has already been processed.') : originalOpen(reentered, target.installationId);
             if ('kind' in entry) return entry;
             if (entry.status === 'closing') return appStateChanged();
             if (openCalls.size >= Math.max(128, route.targets.length))
                 return reject('APP_LIFECYCLE_CAPACITY', 'Prepare a new Turn to start another application.');
+            if (owner) {
+                const issue = arm(owner, { ...owner.call, entry: 'app-lifecycle-tool', kind: 'open_app', ...target, effectiveArgs: capture.value }, () => {
+                    const entry = allowedEntry(target.installationId);
+                    return !('kind' in entry) && entry.status !== 'closing' && !openCalls.has(callId) && current(owner, options?.signal);
+                });
+                if (issue) return { kind: 'rejected', issue };
+            }
             let complete!: (outcome: StandardInvocationResult) => void;
             let failed!: (cause: unknown) => void;
             const result = new Promise<StandardInvocationResult>((resolve, reject) => { complete = resolve; failed = reject; });
             const call = { installationId: target.installationId, result };
             openCalls.set(callId, call);
-            void ensureOpen(target.installationId, target.registrationId).then(complete, failed);
-            return originalOpen(call, target.installationId);
+            void ensureOpen(target.installationId, target.registrationId, owner?.call.operation).then(complete, failed);
+            return owner ? result : originalOpen(call, target.installationId);
         }
         if (route.name === 'system-close_view') {
             const target = typeof appId === 'string' ? appRoutes.get(appId as AppID) : undefined;
@@ -400,6 +456,7 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
             if ('kind' in entry) return entry;
             if (!sameInstance(entry, target)) return reject('APP_INSTANCE_CHANGED', 'The selected application instance changed.');
             if (!turn.isCurrent) return inactiveCall();
+            if (owner) owner.nativeCloseViewInput = capture.value;
             const result = await turn.invoke({ kind: 'closeView', appId: target.appId, viewId, invocationId: deriveInvocationId(callId) }, wait);
             return { kind: 'invocation', result, ...(result.status === 'completed' && result.result.success ? { removal: 'unconfirmed' } : {}) };
         }
@@ -410,8 +467,22 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
             if ('kind' in entry) return entry;
             if (!sameInstance(entry, target)) return reject('APP_INSTANCE_CHANGED', 'The selected application instance changed.');
             if (!turn.isCurrent) return inactiveCall();
-            return { kind: 'closeApp', result: await desktop.beginCloseApp(target.appId, target.instanceId)
-                .wait(options && { timeoutMs: options.timeoutMs }) };
+            if (owner) {
+                const issue = arm(owner, { ...owner.call, entry: 'app-lifecycle-tool', kind: 'close_app', target: appIdentity(target),
+                    effectiveArgs: capture.value }, () => {
+                    const entry = allowedEntry(target.installationId);
+                    return !('kind' in entry) && sameInstance(entry, target) && current(owner, options?.signal);
+                });
+                if (issue) return { kind: 'rejected', issue };
+            }
+            const handle = desktop.beginCloseApp(target.appId, target.instanceId, owner ? lifecycleOptions({}, owner.call.operation) : undefined);
+            const result = await handle.wait(options && { timeoutMs: options.timeoutMs });
+            if (owner && result.status === 'deadline') {
+                owner.delivery = owner.record({ kind: 'pending', dispatch: 'attempted', admitted: true });
+                void handle.completion.then(report => owner.terminal(closeFact({ status: 'settled', report })), () =>
+                    owner.record({ kind: 'result-unavailable', admitted: true, dispatch: 'uncertain', issue: managedUnavailable }));
+            }
+            return { kind: 'closeApp', result };
         }
 
         const isView = route.name === 'system-collapse_view' || route.name === 'system-expand_view';
@@ -436,16 +507,112 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
         const problem = checkTarget();
         if (problem) return problem;
         const collapseNote = typeof note === 'string' ? note : '';
-        if (isViewTarget(target)) {
-            return expand ? { kind: 'windowTransition', action: 'expandView', target } :
-                { kind: 'windowTransition', action: 'collapseView', target, note: collapseNote };
+        const transition: WindowTransition = isViewTarget(target)
+            ? expand ? { kind: 'windowTransition', action: 'expandView', target } : { kind: 'windowTransition', action: 'collapseView', target, note: collapseNote }
+            : expand ? { kind: 'windowTransition', action: 'expandApp', target } : { kind: 'windowTransition', action: 'collapseApp', target, note: collapseNote };
+        if (owner) transitions.set(transition, { owner, kind: isViewTarget(target) ? expand ? 'expand_view' : 'collapse_view' : expand ? 'expand_app' : 'collapse_app',
+            target: isViewTarget(target) ? { scope: 'view', app: appIdentity(target), viewId: target.viewId, viewInstanceId: target.viewInstanceId }
+                : { scope: 'app', app: appIdentity(target) }, input: capture.value });
+        return transition;
+    }
+
+    function beginOperation(operation: ExecutionOperationRef, callId: string, publicToolName?: string) {
+        if (!journal || !operation || typeof operation !== 'object' || !nonEmpty(callId)) return;
+        return journal.begin({ desktopId, turnId, invocationId: deriveInvocationId(callId), operation },
+            publicToolName ? { callId, publicToolName } : undefined);
+    }
+
+    function closeFact(outcome: CloseWaitResult): ExecutionFact {
+        const { report } = outcome;
+        const data = { ...(report.scope === 'app' ? { app_id: report.appId } : {}), resources_released: report.resourcesReleased };
+        return report.ok && report.resourcesReleased ? { status: 'completed', result: { success: true, data } } :
+            { status: 'completed', result: { success: false, data, error: {
+                code: 'APP_CLOSE_FAILED', message: report.failures[0]?.message ?? 'App resources have not been released.',
+            } } };
+    }
+
+    function rejectManagedNative(callId: string, operation: ExecutionOperationRef, issue: Issue): RuntimeFactCommit {
+        const owner = journal?.find(operation) ?? beginOperation(operation, callId);
+        if (!owner || owner.call.turnId !== turnId || owner.call.invocationId !== deriveInvocationId(callId) || owner.attempted)
+            return { status: 'unconfirmed', issue: managedUnavailable };
+        return owner.rejected(issue).commit;
+    }
+
+    function executeManagedLocal<T>(callId: string, options: LocalExecutionOptions, action: LocalExecutionAction,
+        execute: () => Readonly<{ value: T; result: ExecutionFact }>): ManagedLocalResult<T> {
+        const budget = action.kind === 'read_window_budget';
+        const owner = budget ? beginOperation(options.operation, callId, 'system-read_window_budget') : journal?.find(options.operation);
+        if (!owner || owner.call.desktopId !== desktopId || owner.call.turnId !== turnId || owner.call.invocationId !== deriveInvocationId(callId))
+            return { status: 'unconfirmed', issue: managedUnavailable };
+        const rejected = (issue: Issue): ManagedLocalResult<T> => {
+            const proof = owner.rejected(issue).commit;
+            return proof.status === 'committed' ? { status: 'rejected', executionRecordRef: proof.recordRef, issue } : proof;
+        };
+        const transition = budget ? undefined : transitions.get(action);
+        if (!budget && transition?.owner !== owner) return { status: 'unconfirmed', issue: managedUnavailable };
+        if (!budget) transitions.delete(action);
+        const check = () => {
+            if (transition && transition.target.scope !== 'desktop') {
+                const target = transition.target.app;
+                const entry = allowedEntry(target.installationId);
+                if ('kind' in entry || entry.status !== 'running' || !sameInstance(entry, target)) return false;
+            }
+            return (!options.isCurrent || options.isCurrent()) && current(owner, options.signal);
+        };
+        const issue = arm(owner, { ...owner.call, entry: 'native-local', kind: budget ? 'read_window_budget' : transition!.kind,
+            target: transition?.target ?? { scope: 'desktop', desktopId }, effectiveArgs: budget ? action.effectiveArgs : transition!.input }, check);
+        if (issue) return rejected(issue);
+        try {
+            const actual = execute();
+            const proof = owner.terminal(actual.result).commit;
+            return proof.status === 'committed' ? { status: 'recorded', value: actual.value, executionRecordRef: proof.recordRef } : proof;
+        } catch {
+            const issue = { code: 'LOCAL_EXECUTION_UNKNOWN', message: 'The local action did not return a confirmed result.' };
+            const proof = owner.terminal({ status: 'unknown', issue }).commit;
+            return proof.status === 'committed' ? { status: 'rejected', issue, outcomeStatus: 'unknown', executionRecordRef: proof.recordRef } : proof;
         }
-        return expand ? { kind: 'windowTransition', action: 'expandApp', target } :
-            { kind: 'windowTransition', action: 'collapseApp', target, note: collapseNote };
+    }
+
+    function invokeNative(name: string, input: unknown, callId: string, options: ManagedNativeInvocationOptions): Promise<ManagedNativeInvocationResult>;
+    function invokeNative(name: string, input: unknown, callId: string, options?: NativeInvocationOptions): Promise<StandardInvocationResult>;
+    async function invokeNative(name: string, input: unknown, callId: string, options?: NativeInvocationOptions | ManagedNativeInvocationOptions):
+        Promise<StandardInvocationResult | ManagedNativeInvocationResult> {
+        if (!options || !('operation' in options))
+            return journal ? { kind: 'rejected', issue: managedUnavailable } : invokeStandard(name, input, callId, options);
+        const owner = beginOperation(options.operation, callId, name);
+        if (!owner) return { status: 'unconfirmed', issue: managedUnavailable };
+        let result: StandardInvocationResult;
+        try { result = await invokeStandard(name, input, callId, options, owner); }
+        catch (error) {
+            const failed = error instanceof Error && 'code' in error && error.code === 'INSTALL_FAILED';
+            const issue: Issue = { code: failed ? 'INSTALL_FAILED' : 'EXECUTION_FAILED',
+                message: error instanceof Error ? error.message : 'The executor did not return a result.' };
+            result = { kind: 'rejected', issue, ...(owner.attempted ? { outcomeStatus: failed ? 'failed' : 'unknown' } : {}) };
+            if (owner.attempted) owner.delivery = owner.terminal(failed ? { status: 'completed',
+                result: { success: false, error: { code: issue.code, message: issue.message } } } : { status: 'unknown', issue });
+        }
+        if (result.kind === 'windowTransition') return { status: 'needs-local-apply', transition: result };
+        let record = owner.delivery;
+        if (result.kind === 'invocation') record = owner.firstDelivery(result.result);
+        else if (!record && result.kind === 'rejected') record = owner.attempted
+            ? owner.terminal({ status: 'rejected', issue: result.issue }) : owner.rejected(result.issue);
+        else if (result.kind === 'inspectRef') {
+            const actual = result.result;
+            if (actual.status === 'rejected') record = owner.attempted ? owner.terminal(actual) : owner.rejected(actual.issue);
+            else record = owner.terminal({ status: 'completed', result: { success: true, data:
+                'schema' in actual ? { schema: actual.schema, path: actual.path } : { value: actual.value } } });
+        } else if (result.kind === 'openApp') record = owner.terminal({ status: 'completed', result: {
+            success: true, data: { app_id: result.result.appId, instance_id: result.result.instanceId },
+        } });
+        else if (!record && result.kind === 'closeApp') record = owner.terminal(closeFact(result.result));
+        const proof = record?.commit;
+        return proof?.status === 'committed' ? { status: 'recorded', result, executionRecordRef: proof.recordRef }
+            : { status: 'unconfirmed', issue: proof?.issue ?? managedUnavailable };
     }
 
     async function invokePtc(name: string, args: unknown, callId: string, consoleSlot: number,
         wait?: WaitOptions): Promise<BusinessResult> {
+        if (journal) return { kind: 'rejected', issue: managedUnavailable };
         if (!turn.isCurrent) return inactiveCall();
         if (!nonEmpty(callId) || !Number.isSafeInteger(consoleSlot) || consoleSlot < 1)
             return reject('INVOCATION_INVALID', 'Supply the parent callId and a positive Console child slot.');
@@ -455,5 +622,5 @@ export function adoptPresentation(desktop: IDesktop, turn: Turn<never>, plan: Pr
 
     const adopted = turn.adopt(prepared.selection);
     if (adopted.status === 'rejected') return adopted;
-    return Object.freeze({ ...adopted, turnId, deriveInvocationId, invokeNative, invokePtc });
+    return Object.freeze({ ...adopted, turnId, deriveInvocationId, invokeNative, invokePtc, executeManagedLocal, rejectManagedNative });
 }

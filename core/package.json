@@ -1,6 +1,6 @@
 {
   "name": "@aotui/core",
-  "version": "0.2.0-rc.1",
+  "version": "0.2.0-rc.2",
   "description": "Portable AOTUI projection, snapshot, turn and invocation contracts",
   "type": "module",
   "main": "dist/index.js",

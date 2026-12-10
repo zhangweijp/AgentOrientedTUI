@@ -1,6 +1,6 @@
 {
   "name": "@aotui/sdk",
-  "version": "0.11.0-rc.1",
+  "version": "0.11.0-rc.2",
   "description": "Build Agent-Oriented TUI Apps with TypeScript",
   "type": "module",
   "main": "dist/index.js",
@@ -22,7 +22,7 @@
     "typecheck:static": "node ./node_modules/@typescript/native/bin/tsc -p tsconfig.static-tools.json"
   },
   "dependencies": {
-    "@aotui/core": "0.2.0-rc.1"
+    "@aotui/core": "0.2.0-rc.2"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

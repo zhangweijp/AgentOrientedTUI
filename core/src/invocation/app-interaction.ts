@@ -12,7 +12,7 @@ import { captureOperation, registerRequestSource, type BoundTurn, type SelectedA
 import { exactFields, jsonObject, mapExecutionFact, unknownOutcome, type ExecutionMapping } from './invocation-outcome.js';
 import type {
     AppInteractionSource, CancellationSignal, ExecutionBinding, ExecutionResolver, InstanceInteraction,
-    Invocation, InvocationContext, InvokeResult, Issue, Receipt, ReceiptLocator, WaitOptions,
+    Invocation, InvocationContext, InvokeResult, Issue, Receipt, ReceiptLocator, InvocationOptions, ExecutionOperationRef,
 } from './app-interaction-types.js';
 
 type CapturedInvocation = Extract<Invocation, { kind: 'closeView' }> |
@@ -108,7 +108,7 @@ function capturedRequest(envelope: ReturnType<typeof captureEnvelope>, admittedB
 
 const monotonicMs = (): number => globalThis.performance.now();
 
-type Wait = { readonly deadline?: number; readonly signal?: CancellationSignal };
+type Wait = { readonly operation?: ExecutionOperationRef; readonly deadline?: number; readonly signal?: CancellationSignal };
 function isCancellationSignal(value: unknown): value is CancellationSignal {
     return !!value && typeof value === 'object' &&
         'aborted' in value && typeof value.aborted === 'boolean' &&
@@ -116,16 +116,20 @@ function isCancellationSignal(value: unknown): value is CancellationSignal {
         'removeEventListener' in value && typeof value.removeEventListener === 'function';
 }
 
-function captureWait(raw: WaitOptions | undefined): Wait {
+function captureWait(raw: InvocationOptions | undefined): Wait {
     if (raw === undefined) return {};
     const invalid = issue('INVOCATION_INVALID', 'Supply a valid wait deadline or cancellation signal.');
     let fields: Record<string, unknown>;
-    try { fields = dataProperties(raw, [], ['timeoutMs', 'signal']); } catch { return fail(invalid); }
-    const { timeoutMs, signal } = fields;
+    try { fields = dataProperties(raw, [], ['timeoutMs', 'signal', 'operation']); } catch { return fail(invalid); }
+    const { timeoutMs, signal, operation } = fields;
+    if (operation !== undefined) {
+        const id = typeof operation === 'object' && operation && Object.getOwnPropertyDescriptor(operation, 'operationId')?.value;
+        if (typeof id !== 'string' || !id.length || id.length > 1024) return fail(invalid);
+    }
     if (timeoutMs !== undefined && (typeof timeoutMs !== 'number' || !Number.isSafeInteger(timeoutMs) ||
         timeoutMs < 0 || timeoutMs > 2_147_483_647)) return fail(invalid);
     if (signal !== undefined && !isCancellationSignal(signal)) return fail(invalid);
-    return { ...(timeoutMs === undefined ? {} : { deadline: monotonicMs() + timeoutMs }),
+    return { ...(operation === undefined ? {} : { operation: operation as ExecutionOperationRef }), ...(timeoutMs === undefined ? {} : { deadline: monotonicMs() + timeoutMs }),
         ...(signal === undefined ? {} : { signal }) };
 }
 
@@ -142,7 +146,7 @@ const admittedUnavailable = (locator: ReceiptLocator) => Object.freeze({ ...loca
  * occurs first between wait termination (`pending`) and a bounded terminal `Receipt` (including synchronous
  * execution that finishes before the macrotask timer fires).
  */
-function prepareFirstDelivery(wait: Wait, locator: ReceiptLocator) {
+function prepareFirstDelivery(wait: Wait, locator: ReceiptLocator, onDelivery?: CommonConfig['onDelivery']) {
     let resolve!: (result: InvokeResult) => void;
     const outcome = new Promise<InvokeResult>(done => { resolve = done; });
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -161,6 +165,8 @@ function prepareFirstDelivery(wait: Wait, locator: ReceiptLocator) {
         if (!unregister) return;
         detach = undefined;
         unregister();
+        try { if (wait.operation) onDelivery?.(wait.operation, result); }
+        catch { /* Recording failures cannot strand the original public wait or its execution owner. */ }
         resolve(result);
         dispose();
     }
@@ -210,10 +216,13 @@ const markerCharge = (invocationId: string) => 96 + 2 * invocationId.length;
 const bucketCharge = (turnId: string) => 128 + 2 * turnId.length;
 
 type LocalRetention = AppInteractionSource['execution'];
-type SampleProjection = (signal: CancellationSignal) => Promise<(Readonly<{ status: 'sampled'; hold: SnapshotHold; execution: ExecutionResolver }>) |
+type SampleProjection = (signal: CancellationSignal) => Promise<(Readonly<{ status: 'sampled'; hold: SnapshotHold; sourceEpoch?: number; execution: ExecutionResolver }>) |
     Readonly<{ status: 'rejected'; issue: Issue }>>;
 type CommonConfig = Readonly<Omit<AppInteractionSource, 'execution'> & {
     canExposeTools?: () => boolean;
+    onDelivery?: (operation: ExecutionOperationRef, result: InvokeResult) => void;
+    onRejectedInput?: (operation: ExecutionOperationRef, source: InvocationContext['source'],
+        rawArgs: JsonObject, refSlots: readonly string[], originalViewContext: JsonObject | undefined, locator: ReceiptLocator, issue: Issue) => void;
     checkDispatch?: (source: InvocationContext['source'], input: JsonObject | undefined, context: JsonObject | undefined) => void;
 }>;
 type LocalConfig = CommonConfig & { readonly execution: LocalRetention; readonly sampleProjection?: never };
@@ -221,11 +230,13 @@ type HostedConfig = LocalConfig |
     (CommonConfig & { readonly execution?: never; readonly sampleProjection: SampleProjection });
 
 function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, options: HostedConfig) {
-    const { appId, instanceId, retain, sampleProjection, canExposeTools, checkDispatch } = (() => {
+    const { appId, instanceId, retain, sampleProjection, canExposeTools, checkDispatch, onRejectedInput, onDelivery } = (() => {
         try {
-            const config = dataProperties(options, ['appId', 'instanceId'], ['execution', 'sampleProjection', 'canExposeTools', 'checkDispatch']);
+            const config = dataProperties(options, ['appId', 'instanceId'], ['execution', 'sampleProjection', 'canExposeTools', 'checkDispatch', 'onRejectedInput', 'onDelivery']);
             if (typeof store?.readAppIdentity !== 'function' || !isAppId(config.appId) || !nonEmpty(config.instanceId) ||
                 (config.canExposeTools !== undefined && typeof config.canExposeTools !== 'function') ||
+                (config.onDelivery !== undefined && typeof config.onDelivery !== 'function') ||
+                (config.onRejectedInput !== undefined && typeof config.onRejectedInput !== 'function') ||
                 (config.checkDispatch !== undefined && typeof config.checkDispatch !== 'function') ||
                 Object.hasOwn(config, 'execution') === Object.hasOwn(config, 'sampleProjection')) throw new TypeError();
             let retain: LocalRetention['retain'] | undefined, sampleProjection: SampleProjection | undefined;
@@ -238,7 +249,7 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
                 sampleProjection = config.sampleProjection.bind(options);
             }
             return { appId: config.appId, instanceId: config.instanceId, retain, sampleProjection,
-                canExposeTools: config.canExposeTools?.bind(options), checkDispatch: config.checkDispatch?.bind(options) };
+                onDelivery: config.onDelivery?.bind(options), onRejectedInput: config.onRejectedInput?.bind(options), canExposeTools: config.canExposeTools?.bind(options), checkDispatch: config.checkDispatch?.bind(options) };
         } catch { throw new TypeError('Invalid App interaction configuration'); }
     })();
 
@@ -312,7 +323,7 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
         }
     }
 
-    async function invoke(raw: unknown, options: WaitOptions | undefined, turn: BoundTurn, app: SelectedApp): Promise<InvokeResult> {
+    async function invoke(raw: unknown, options: InvocationOptions | undefined, turn: BoundTurn, app: SelectedApp): Promise<InvokeResult> {
         let invocationId: string | undefined;
         let release: (() => void) | undefined, releaseRequest: (() => void) | undefined;
         let unboundDelivery: ReturnType<typeof prepareFirstDelivery> | undefined;
@@ -398,10 +409,20 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
                 if (!contract) return rejected(issue('TOOL_SCHEMA_UNAVAILABLE', 'The original Tool schema is unavailable.'), invocationId);
                 const receiver = { appId, instanceId, ...source.receiver };
                 const prepared = prepareViewTypeParameters(turn.apps, receiver, contract, request.args, request.refSlots, checkOperation);
-                if (prepared.status === 'rejected') fail(prepared.issue);
+                if (prepared.status === 'rejected') {
+                    recheck(wait);
+                    if (wait.operation && captured.kind === 'tool')
+                        onRejectedInput?.(wait.operation, source, captured.args, captured.refSlots ?? [], viewContext,
+                            Object.freeze({appId, instanceId, turnId, invocationId: id}), prepared.issue);
+                    fail(prepared.issue);
+                }
                 effectiveArgs = prepared.effectiveArgs;
             } else checkOperation();
-            const context = { turnId, invocationId: id, source, effectiveArgs };
+            const context = { turnId, invocationId: id, source, effectiveArgs, ...(wait.operation ? {
+                operation: wait.operation,
+                isDispatchCurrent: () => !closed && !dispatchIssue && !waitEnded(wait) && turn.isCurrent() &&
+                    turn.apps.get(appId) === app && app.isExecutable(),
+            } : {}) };
             recheck(wait);
             const retained = app.retainExecution();
             if (!retained) fail(appUnavailable);
@@ -417,7 +438,7 @@ function assembleAppInteraction(store: SnapshotStore & AppIdentityReader, option
             } catch { return rejected(issue('EXECUTION_BINDING_FAILED', 'The original execution binding is invalid.'), invocationId); }
 
             const locator: ReceiptLocator = Object.freeze({ appId, instanceId, turnId, invocationId: id });
-            const delivery = unboundDelivery = prepareFirstDelivery(wait, locator);
+            const delivery = unboundDelivery = prepareFirstDelivery(wait, locator, onDelivery);
             const available = app.isExecutable();
             // Everything that can reenter has returned. Verify the original slot before installing any admission state.
             recheck(wait);

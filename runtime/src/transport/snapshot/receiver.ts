@@ -1,7 +1,8 @@
-import { checkJsonLimits, checkWireJson, isSnapshotDataError, SnapshotDataError, type AppID, type Issue, type JsonObject, type JsonValue, type ToolDescriptor, type ViewSnapshot } from '@aotui/core';
-import { captureSnapshotDraftEnvelope, captureViewTypes, checkAppWireProfile, publicFrameIssue, createHostedAppInteraction, createSnapshotCore,
+import { captureVersionedStatic, checkJsonLimits, checkWireJson, isSnapshotDataError, SnapshotDataError, type AppID, type Issue, type JsonObject, type JsonValue, type ToolDescriptor, type SnapshotEvidence, type VersionedStaticSnapshot, type ViewSnapshot } from '@aotui/core';
+import { captureSnapshotDraftEnvelope, captureViewTypes, checkAppWireProfile, publicFrameIssue, previewSnapshot, createHostedAppInteraction, createSnapshotCore,
     type CommitResult, type SnapshotDraftEnvelope, type SnapshotHold } from '@aotui/core/host';
 import { exact, invocationObject, isSourceEpoch, text, EXECUTION_MESSAGE_LIMITS, WORKER_MESSAGE_LIMITS } from '../worker-message-capture.js';
+import type { StaticMode } from '../execution-transport.js';
 import type { ExecutionViewType } from '../../spi/runtime/execution-backend.js';
 
 type HostOptions = Parameters<typeof createHostedAppInteraction>[1];
@@ -23,10 +24,13 @@ function requiredText(value: JsonValue | undefined, path: string): string {
     return value;
 }
 
-function frameData(raw: unknown, types: ReadonlyMap<string, ExecutionViewType>, appId: AppID) {
+function frameData(raw: unknown, types: ReadonlyMap<string, ExecutionViewType>, appId: AppID, mode: StaticMode, prior?: VersionedStaticSnapshot) {
     checkAppWireProfile(raw, 'frame');
     checkJsonLimits(raw, { ...WORKER_MESSAGE_LIMITS, capacityLabel: 'Receiver frame allocation' });
-    const frame = record(raw, ['sourceEpoch', 'views', 'refs'], '$.frame');
+    const frame = record(raw, ['sourceEpoch', 'views', 'refs'], '$.frame', mode === 'disabled' ? [] : ['vstatic']);
+    if (!Object.hasOwn(frame, 'vstatic') && (mode === 'required' || prior))
+        throw new SnapshotDataError('VSTATIC_VERSION_CONFLICT', '$.frame.vstatic', 'The complete frame omitted the required or previously active Static collection.');
+    const vstatic = Object.hasOwn(frame, 'vstatic') ? captureVersionedStatic(frame.vstatic, prior) : undefined;
     const { sourceEpoch } = frame;
     if (!isSourceEpoch(sourceEpoch))
         invalid('$.frame.sourceEpoch', 'Expected a positive commit epoch');
@@ -118,7 +122,7 @@ function frameData(raw: unknown, types: ReadonlyMap<string, ExecutionViewType>, 
         refs[key] = { id, ownerViewId: viewId, ownerViewInstanceId: owner.viewInstanceId, valueSchema,
             value };
     }
-    return { sourceEpoch, views, refs, tools, ...(Object.keys(viewContexts).length ? { viewContexts } : {}) };
+    return { sourceEpoch, views, refs, tools, ...(vstatic ? { vstatic } : {}), ...(Object.keys(viewContexts).length ? { viewContexts } : {}) };
 }
 
 /** Accepts only correlated replies supplied by the execution owner. */
@@ -127,16 +131,17 @@ export class SemanticSnapshotReceiver {
     private types?: ReadonlyMap<string, ExecutionViewType>;
     private attached = false;
 
-    constructor(private readonly appId: AppID, private readonly instanceId: string) {
+    constructor(private readonly appId: AppID, private readonly instanceId: string,
+        private readonly staticBaseline?: { read(): VersionedStaticSnapshot | undefined; accept(value: VersionedStaticSnapshot): void }) {
         this.core = createSnapshotCore({ appId, instanceId });
     }
 
     interaction(sampleProjection: SampleProjection, toolsEnabled: boolean,
-        checkDispatch: NonNullable<HostOptions['checkDispatch']>) {
+        checkDispatch: NonNullable<HostOptions['checkDispatch']>, hooks?: Pick<HostOptions, 'onRejectedInput' | 'onDelivery'>) {
         if (this.attached) throw new Error('The App already owns an interaction source.');
         const hosted = createHostedAppInteraction(this.core.store, {
             appId: this.appId, instanceId: this.instanceId,
-            sampleProjection, checkDispatch, canExposeTools: () => toolsEnabled,
+            sampleProjection, checkDispatch, ...hooks, canExposeTools: () => toolsEnabled,
         });
         this.attached = true;
         return hosted;
@@ -147,6 +152,16 @@ export class SemanticSnapshotReceiver {
     get issue(): Issue | undefined {
         const current = this.core.store.readLatest(this.appId);
         return current.status === 'degraded' ? current.issue : undefined;
+    }
+
+    previewAt(sourceEpoch: number) {
+        const latest = this.core.store.readLatest(this.appId);
+        return latest.status === 'ready' && latest.sourceEpoch === sourceEpoch ? previewSnapshot(latest.snapshot, sourceEpoch) : undefined;
+    }
+
+    isSampleCurrent(sample: SnapshotEvidence): boolean {
+        const latest = this.core.store.readLatest(this.appId);
+        return latest.status === 'ready' && latest.sourceEpoch === sample.sourceEpoch && latest.snapshot.id === sample.snapshotId;
     }
 
     knownHealthyEpoch(): number | undefined {
@@ -195,7 +210,7 @@ export class SemanticSnapshotReceiver {
         return this.core.committer.reportPrepareFailure({ appId: this.appId, instanceId: this.instanceId, sourceEpoch, issue });
     }
 
-    accept(frame: unknown, declaration?: unknown): CommitResult {
+    accept(frame: unknown, declaration?: unknown, mode: StaticMode = 'disabled'): CommitResult {
         let envelope: SnapshotDraftEnvelope | undefined;
         try {
             const epoch = invocationObject(frame) ? Object.getOwnPropertyDescriptor(frame, 'sourceEpoch') : undefined;
@@ -204,11 +219,14 @@ export class SemanticSnapshotReceiver {
             if (this.types && declaration !== undefined) invalid('$.viewTypes', 'Open already sealed ViewTypes');
             const first = this.types ? undefined : captureViewTypes(declaration, EXECUTION_MESSAGE_LIMITS, true);
             const types = this.types ?? new Map(first!.map(type => [type.name, type]));
-            const data = frameData(frame, types, this.appId);
+            const data = frameData(frame, types, this.appId, mode, this.staticBaseline?.read());
             const draft = { ...data, appId: this.appId, instanceId: this.instanceId };
             checkAppWireProfile(draft, 'draft');
             const result = this.core.committer.accept(draft, first);
-            if (result.status !== 'rejected') this.types = types;
+            if (result.status !== 'rejected') {
+                this.types = types;
+                if (result.snapshot.vstatic) this.staticBaseline?.accept(result.snapshot.vstatic);
+            }
             return result;
         } catch (error) {
             const contextIndex = isSnapshotDataError(error)

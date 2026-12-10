@@ -3,6 +3,7 @@
  * 
  */
 
+import type { ManagedRuntimeExecution } from '../runtime/managed-execution.js';
 import type { WorkerConfig } from './domains/worker.config.js';
 import type { AppExecutionBackend } from '../runtime/execution-backend.js';
 
@@ -12,6 +13,7 @@ import type { AppExecutionBackend } from '../runtime/execution-backend.js';
  * 这是合并后的最终配置类型。
  */
 export interface RuntimeConfig {
+    readonly managedExecution?: ManagedRuntimeExecution;
     readonly worker: WorkerConfig;
     readonly executionBackends?: Readonly<Record<string, AppExecutionBackend>>;
 }
@@ -21,7 +23,7 @@ export interface RuntimeConfig {
  * 
  * 使用 DeepPartial 允许嵌套部分覆盖。
  */
-export type RuntimeConfigInput = DeepPartial<Omit<RuntimeConfig, 'executionBackends'>> & Pick<RuntimeConfig, 'executionBackends'>;
+export type RuntimeConfigInput = DeepPartial<Omit<RuntimeConfig, 'executionBackends' | 'managedExecution'>> & Pick<RuntimeConfig, 'executionBackends' | 'managedExecution'>;
 
 /**
  * DeepPartial 工具类型

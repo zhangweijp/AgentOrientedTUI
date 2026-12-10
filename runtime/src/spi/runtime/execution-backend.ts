@@ -1,4 +1,4 @@
-import type { AppID, AppLaunchConfig, DesktopID, Issue, JsonObject, JsonValue, MinimalViewType, ViewToolInvocationTerminal } from '@aotui/core';
+import type { AppCapability, VersionedStaticSnapshot, AppID, AppLaunchConfig, DesktopID, Issue, JsonObject, JsonValue, MinimalViewType, ViewToolInvocationTerminal } from '@aotui/core';
 
 export type ExecutionViewType = MinimalViewType;
 type Opening = Readonly<{ id: string; type: string; viewInstanceId: string }>;
@@ -11,12 +11,14 @@ type ExecutionRef = Readonly<{
 
 /** One complete App sample. Only open carries the shared declarations. */
 export interface AppExecutionProjection {
+    readonly vstatic?: VersionedStaticSnapshot;
     readonly sourceEpoch: number;
     readonly views: readonly ExecutionView[];
     readonly refs: readonly ExecutionRef[];
 }
 
 export interface AppExecutionLaunch {
+    readonly requires?: readonly AppCapability[];
     readonly appId: AppID;
     readonly desktopId: DesktopID;
     readonly instanceId: string;

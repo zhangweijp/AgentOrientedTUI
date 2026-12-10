@@ -1,11 +1,13 @@
 import type {
-    AppID, AppLaunchConfig, DesktopID, Issue, PreviewResult,
+    AppCapability, CancellationSignal, AppID, AppLaunchConfig, DesktopID, Issue, PreviewResult, SnapshotEvidence,
     Turn,
 } from '@aotui/core';
 import type { UpdateSignal } from '../core/signals.js';
-import type { CloseHandle } from './close.interface.js';
+import type { ExecutionRecoveryResult, ReconcileBackendReceipt } from './managed-execution.js';
+import type { CloseHandle, CloseOptions } from './close.interface.js';
 
 interface RegisterAppMetadata {
+    readonly requires?: readonly AppCapability[];
     readonly installationId: string;
     readonly name: string;
     readonly description?: string;
@@ -35,8 +37,10 @@ interface AppIdentity {
 }
 
 export interface RunningApp extends AppIdentity {
-    preview(): Promise<PreviewResult>;
-    beginClose(): CloseHandle;
+    /** Checks this original instance's currently accepted, healthy projection without sampling or acquiring a grant. */
+    isSampleCurrent?(sample: SnapshotEvidence): boolean;
+    preview(options?: Readonly<{ signal?: CancellationSignal }>): Promise<PreviewResult>;
+    beginClose(options?: CloseOptions): CloseHandle;
 }
 
 export type RunningAppResult = Readonly<{ status: 'ready'; app: RunningApp }> |
@@ -67,8 +71,8 @@ export interface IDesktop {
     beginTurn(): Turn<RunningApp>;
     /** Check the original object identity of a Turn created by this Desktop. */
     ownsTurn(turn: Turn<never>): boolean;
-    beginCloseApp(appId: AppID, instanceId: string): CloseHandle;
-    beginClose(): CloseHandle;
+    beginCloseApp(appId: AppID, instanceId: string, options?: CloseOptions): CloseHandle;
+    beginClose(options?: CloseOptions): CloseHandle;
     readonly output: Readonly<{
         subscribe(listener: (signal: UpdateSignal) => void): void;
         unsubscribe(listener: (signal: UpdateSignal) => void): void;
@@ -76,7 +80,9 @@ export interface IDesktop {
 }
 
 export interface IKernel {
+    /** Host-initiated reconciliation after storage and any uncertain arm have been checked. */
+    retryExecutionFacts(reconcile?: ReconcileBackendReceipt): ExecutionRecoveryResult;
     createDesktop(options?: CreateDesktopOptions): Promise<IDesktop>;
     getDesktop(id: DesktopID): IDesktop;
-    beginClose(): CloseHandle;
+    beginClose(options?: CloseOptions): CloseHandle;
 }

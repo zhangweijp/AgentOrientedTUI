@@ -1,3 +1,4 @@
+import type { SnapshotEvidence, VersionedStaticSnapshot } from '../snapshot/versioned-static.js';
 import type { AppID } from '../app/identity.js';
 import type { JsonObject, JsonValue, StoredSnapshot, ToolDescriptor, ViewSnapshot, ViewToolReceiver } from '../snapshot/types.js';
 import type { RefPath } from '../tool/ref-path.js';
@@ -13,6 +14,10 @@ export interface CancellationSignal {
     removeEventListener(type: 'abort', listener: () => void): void;
 }
 export type WaitOptions = Readonly<{ timeoutMs?: number; signal?: CancellationSignal }>;
+export type ExecutionOperationRef = Readonly<{ operationId: string }>;
+export interface InvocationOptions extends WaitOptions {
+    readonly operation?: ExecutionOperationRef;
+}
 type AppIdentity = Readonly<{ appId: AppID; instanceId: string }>;
 export type RefIdentity = Readonly<{ viewId: string; refId: string }>;
 export type RefConsumer = AppIdentity & Readonly<{ viewId: string; viewInstanceId: string }>;
@@ -23,6 +28,8 @@ export interface RefDescriptor extends RefIdentity {
 
 /** Read-only metadata from the original sample owned by its Turn. */
 export interface AppObservation extends AppIdentity {
+    readonly sample?: SnapshotEvidence;
+    readonly vstatic?: VersionedStaticSnapshot;
     readonly views: readonly ViewSnapshot[];
     readonly tools: readonly ToolDescriptor[];
     readonly refs: readonly RefDescriptor[];
@@ -31,9 +38,10 @@ export type AppObserveResult = Readonly<{ status: 'observed'; observation: AppOb
     | Readonly<AppIdentity & { status: 'rejected'; issue: Issue; cleanupIssues?: readonly Issue[] }>;
 export type ObserveResult = Readonly<{ status: 'observed'; apps: readonly AppObserveResult[] }>
     | Readonly<{ status: 'rejected'; issue: Issue; cleanupIssues?: readonly Issue[] }>;
-export type PreviewResult = Readonly<AppIdentity & { status: 'previewed';
-    views: readonly Pick<ViewSnapshot, 'id' | 'type' | 'name' | 'viewInstanceId' | 'static' | 'body'>[] }>
-    | Readonly<{ status: 'rejected'; issue: Issue }>;
+export type SampledPreview = Readonly<AppIdentity & { status: 'previewed';
+    sample?: SnapshotEvidence; vstatic?: VersionedStaticSnapshot;
+    views: readonly Pick<ViewSnapshot, 'id' | 'type' | 'name' | 'viewInstanceId' | 'static' | 'body'>[] }>;
+export type PreviewResult = SampledPreview | Readonly<{ status: 'rejected'; issue: Issue }>;
 export type ViewGrant = Readonly<{ viewId: string; toolIds: readonly string[] }>;
 export type AppSelection = Readonly<{
     views: readonly ViewGrant[];
@@ -63,7 +71,7 @@ export interface Turn<App = InstanceInteraction> {
     /** Original observations, available after observe settles and before adoption or release. */
     readObservations(): readonly AppObserveResult[] | undefined;
     adopt(selection: TurnSelection): AdoptTurnResult;
-    invoke(request: Invocation, options?: WaitOptions): Promise<InvokeResult>;
+    invoke(request: Invocation, options?: InvocationOptions): Promise<InvokeResult>;
     inspectRef(address: string, mode: InspectRefMode): InspectRefResult;
     readRefs(addresses?: readonly string[]): ReadRefsResult;
     release(): readonly Issue[];
@@ -81,6 +89,9 @@ export type InvocationSource = AppIdentity & Readonly<{ snapshotId: string }> & 
     | Readonly<{ kind: 'closeView'; viewType: string; receiver: ViewToolReceiver }>
 );
 export interface InvocationContext {
+    readonly operation?: ExecutionOperationRef;
+    /** Synchronous final validation at the actual backend boundary. */
+    readonly isDispatchCurrent?: () => boolean;
     readonly turnId: string;
     readonly invocationId: string;
     readonly source: InvocationSource;

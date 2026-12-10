@@ -6,23 +6,26 @@ import type { UpdateSignal } from '../../spi/core/signals.js';
 import type {
     AppDiscoveryInfo, IDesktop, OpenAppOptions, RegisterAppOptions, RunningApp, RunningAppResult,
 } from '../../spi/runtime/kernel.interface.js';
-import type { CloseFailure, CloseHandle, CloseReport } from '../../spi/runtime/close.interface.js';
+import { ExecutionJournal, desktopJournals, lifecycleOrigin } from '../managed-execution.js';
+import type { CloseOptions, CloseFailure, CloseHandle, CloseReport } from '../../spi/runtime/close.interface.js';
 import { appInteractionUnavailable } from '../../spi/runtime/app-interaction.interface.js';
 import { RUNTIME_DEFAULTS, type RuntimeConfig } from '../../spi/config/index.js';
 import { AppManager } from '../app/manager.js';
 import type { AppWorkerHost } from '../app/worker-host.js';
 import type { WorkerCapacity } from '../app/worker-capacity.js';
 import { captureOptions } from '../app/interaction-config.js';
-import { closeError, createCloseHandle, mergeCloseReports } from './close-handle.js';
+import { closeError, createCloseHandle, mergeCloseReports, ReleaseSignal } from './close-handle.js';
 import { SignalBus, type SignalListener } from './signal-bus.js';
 
 interface DesktopOptions {
+    readonly journal?: ExecutionJournal;
     readonly workerCapacity?: WorkerCapacity;
     readonly onResourcesReleased?: (desktop: Desktop) => void;
     readonly runtimeConfig?: RuntimeConfig;
 }
 
 export class Desktop implements IDesktop {
+    private readonly physicalRelease = new ReleaseSignal();
     private closeHandle?: CloseHandle;
     private closeState: CloseReport['state'] = 'closing';
     private onResourcesReleased?: DesktopOptions['onResourcesReleased'];
@@ -47,10 +50,12 @@ export class Desktop implements IDesktop {
 
     constructor(readonly id: DesktopID, options?: DesktopOptions) {
         const runtimeConfig = options?.runtimeConfig ?? RUNTIME_DEFAULTS;
+        const journal = options?.journal ?? (runtimeConfig.managedExecution ? new ExecutionJournal(runtimeConfig.managedExecution) : undefined);
+        if (journal) desktopJournals.set(this, journal);
         this.onResourcesReleased = options?.onResourcesReleased;
         this.appManager = new AppManager(this, {
             workerCapacity: options?.workerCapacity,
-            runtimeConfig, onRelease: () => this.confirmRelease(),
+            runtimeConfig, journal, onRelease: () => this.confirmRelease(),
         });
     }
 
@@ -85,7 +90,7 @@ export class Desktop implements IDesktop {
     async openApp(installationId: string, options?: OpenAppOptions): Promise<RunningApp> {
         this.assertActive();
         const input = captureOptions(options, { registrationId: 'string' });
-        const owner = await this.appManager.openApp(installationId, input?.registrationId);
+        const owner = await this.appManager.openApp(installationId, input?.registrationId, lifecycleOrigin(options));
         const result = this.getRunningApp(owner.appId, owner.appInstanceId);
         if (result.status === 'rejected') throw closeError(result.issue.code);
         return result.app;
@@ -106,19 +111,20 @@ export class Desktop implements IDesktop {
         if (!app) {
             app = Object.freeze({
                 appId, instanceId,
-                preview: () => current() ? owner.preview() : Promise.resolve(appInteractionUnavailable()),
-                beginClose: () => owner.beginClose(),
+                isSampleCurrent: (sample: Parameters<NonNullable<RunningApp['isSampleCurrent']>>[0]) => current() && owner.isSampleCurrent(sample),
+                preview: (options?: Parameters<RunningApp['preview']>[0]) => current() ? owner.preview(options) : Promise.resolve(appInteractionUnavailable()),
+                beginClose: (options?: CloseOptions) => owner.beginClose(options),
             });
             this.runningApps.set(owner, app);
         }
         return Object.freeze({ status: 'ready', app });
     }
 
-    beginCloseApp(appId: AppID, instanceId: string): CloseHandle {
+    beginCloseApp(appId: AppID, instanceId: string, options?: CloseOptions): CloseHandle {
         const owner = this.appManager.getOwner(appId);
         if (!owner) throw closeError('APP_INTERACTION_UNAVAILABLE');
         if (owner.appInstanceId !== instanceId) throw closeError('APP_INSTANCE_MISMATCH');
-        return owner.beginClose();
+        return owner.beginClose(options);
     }
 
     beginTurn() {
@@ -148,14 +154,17 @@ export class Desktop implements IDesktop {
             [...this.releasedApps, ...outstanding], [...this.closeFailures.values()]);
     }
 
-    beginClose(): CloseHandle {
+    beginClose(options?: CloseOptions): CloseHandle {
         const previous = this.closeHandle;
-        if (previous && (this.closeState === 'closing' || previous.inspect().resourcesReleased)) return previous;
+        if (previous && (this.closeState === 'closing' || previous.inspect().resourcesReleased)) {
+            if (options?.terminateOnly) for (const app of this.closingApps.keys()) app.beginClose(options);
+            return previous;
+        }
         this.closeState = 'closing';
         let finish!: (report: CloseReport) => void;
         let fail!: (reason: unknown) => void;
         const completion = new Promise<CloseReport>((resolve, reject) => { finish = resolve; fail = reject; });
-        const handle = createCloseHandle(() => this.inspectClose(), completion);
+        const handle = createCloseHandle(() => this.inspectClose(), completion, this.physicalRelease);
         this.closeHandle = handle;
 
         const apps = previous ? [...this.closingApps.keys()] : this.appManager.stopAdmission();
@@ -165,7 +174,7 @@ export class Desktop implements IDesktop {
             }
         }
         for (const app of apps) {
-            try { this.closingApps.set(app, app.beginClose()); }
+            try { this.closingApps.set(app, app.beginClose(options)); }
             catch {
                 this.closingApps.set(app, undefined);
                 this.recordAppCloseFailure(app);
@@ -214,6 +223,7 @@ export class Desktop implements IDesktop {
         if (!this.isClosing) return;
         this.appManager.clearInactiveRegistrations();
         if (!this.resourcesReleased) return;
+        queueMicrotask(() => this.physicalRelease.notify());
         const notify = this.onResourcesReleased;
         notify?.(this);
         this.onResourcesReleased = undefined;

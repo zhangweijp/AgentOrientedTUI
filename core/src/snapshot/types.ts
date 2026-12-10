@@ -1,3 +1,4 @@
+import type { VersionedStaticSnapshot } from './versioned-static.js';
 import type { Issue } from '../errors.js';
 import type { AppID } from '../app/identity.js';
 
@@ -72,6 +73,7 @@ export interface ToolDescriptor {
 
 export type ToolRoute = Pick<ToolDescriptor, 'id' | 'name' | 'viewType'>;
 export interface PreparedAppSnapshotDraft {
+    readonly vstatic?: VersionedStaticSnapshot;
     readonly appId: AppID;
     readonly instanceId: string;
     readonly sourceEpoch: number;
@@ -82,6 +84,7 @@ export interface PreparedAppSnapshotDraft {
     readonly viewContexts?: Readonly<Record<string, JsonObject>>;
 }
 export interface StoredSnapshot {
+    readonly vstatic?: VersionedStaticSnapshot;
     readonly id: string;
     readonly appId: AppID;
     readonly instanceId: string;
@@ -99,7 +102,7 @@ export type SnapshotDraftEnvelope = Readonly<{
 export type SnapshotHealth = 'unready' | 'ready' | 'degraded' | 'stopped';
 
 export const SNAPSHOT_PREPARE_ISSUE_CODES = Object.freeze([
-    'SNAPSHOT_INVALID', 'SNAPSHOT_SERIALIZATION_ERROR', 'SNAPSHOT_CAPACITY', 'TOOL_BINDING_INVALID', 'VIEW_TYPE_INVALID',
+    'VSTATIC_VERSION_CONFLICT', 'SNAPSHOT_INVALID', 'SNAPSHOT_SERIALIZATION_ERROR', 'SNAPSHOT_CAPACITY', 'TOOL_BINDING_INVALID', 'VIEW_TYPE_INVALID',
     'TOOL_SCHEMA_INVALID', 'TOOL_SCHEMA_UNSUPPORTED', 'TOOL_SCHEMA_CAPACITY',
 ] as const);
 type SnapshotPrepareIssueCode = typeof SNAPSHOT_PREPARE_ISSUE_CODES[number];
