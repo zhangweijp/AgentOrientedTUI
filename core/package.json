@@ -27,11 +27,24 @@
     "test:run": "vitest run",
     "prepack": "npm run build 1>&2"
   },
-  "files": ["dist", "examples/public-core.ts", "patches/typebox-1.4.3.patch", "REF-ADDRESS.md", "src/tool/schema-contract-vectors.json", "src/tool/ref-conformance-vectors.json"],
+  "files": [
+    "dist",
+    "examples/public-core.ts",
+    "patches/typebox-1.4.3.patch",
+    "REF-ADDRESS.md",
+    "src/tool/schema-contract-vectors.json",
+    "src/tool/ref-conformance-vectors.json"
+  ],
   "license": "Apache-2.0",
-  "publishConfig": { "access": "public" },
-  "dependencies": { "typebox": "1.4.3" },
-  "bundleDependencies": ["typebox"],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "typebox": "1.4.3"
+  },
+  "bundleDependencies": [
+    "typebox"
+  ],
   "devDependencies": {
     "typescript": "7.0.2",
     "vitest": "^4.1.12"
@@ -44,5 +57,14 @@
     "patchedDependencies": {
       "typebox@1.4.3": "patches/typebox-1.4.3.patch"
     }
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zhangweijp/AgentOrientedTUI.git",
+    "directory": "core"
+  },
+  "bugs": {
+    "url": "https://github.com/zhangweijp/AgentOrientedTUI/issues"
+  },
+  "homepage": "https://github.com/zhangweijp/AgentOrientedTUI/tree/main/core"
 }

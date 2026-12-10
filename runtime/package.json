@@ -67,5 +67,14 @@
       "picomatch@4.0.3": "4.0.4",
       "rollup": "^4.60.1"
     }
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zhangweijp/AgentOrientedTUI.git",
+    "directory": "runtime"
+  },
+  "bugs": {
+    "url": "https://github.com/zhangweijp/AgentOrientedTUI/issues"
+  },
+  "homepage": "https://github.com/zhangweijp/AgentOrientedTUI/tree/main/runtime"
 }

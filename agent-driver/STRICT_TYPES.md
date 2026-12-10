@@ -9,7 +9,15 @@ mkdir -p patches
 tar -xOf ../../artifacts/aotui-agent-driver-0.3.2.tgz package/patches/provider-utils-4.0.65.patch > patches/provider-utils-4.0.65.patch
 ```
 
-Add the exact dependencies and `patchedDependencies` to your consumer manifest. The paths below use the local delivery layout. The Driver itself also declares `@types/json-schema` as a direct dependency for its public types.
+For a published release, download the exact Driver tarball from the npm registry before applying the same patch (replace the version only when upgrading the verified release set):
+
+```sh
+npm pack @aotui/agent-driver@0.3.2 --ignore-scripts
+mkdir -p patches
+tar -xOf aotui-agent-driver-0.3.2.tgz package/patches/provider-utils-4.0.65.patch > patches/provider-utils-4.0.65.patch
+```
+
+Add the exact dependencies and `patchedDependencies` to your consumer manifest. The paths below use the local delivery layout; for a registry consumer set `"@aotui/agent-driver": "0.3.2"` instead. Do not use a moving dist-tag as a substitute for the verified version matrix. The Driver itself also declares `@types/json-schema` as a direct dependency for its public types.
 
 ```json
 {
