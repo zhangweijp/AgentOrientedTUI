@@ -21,7 +21,7 @@ it('B02/B06 cross-search retention, failed search, clear and removal',()=>{
  const before=t.view;
  failCode(t.run('search',{limit:0}),'MEMORY_INVALID_INPUT');expect(t.view).toBe(before);
  run('clear',{},t.view.search!.evidence);expect(search()).toBeUndefined();expect(recall()).toEqual([a]);
- run('remove',{ids:[a]},t.view.recall.evidence);expect(recall()).toEqual([]);expect(t.f.repo.get(a)).toBeDefined();
+ run('close_recall',{},t.view.recall.evidence);expect(recall()).toEqual([]);expect(t.f.repo.get(a)).toBeDefined();
  run('search',{ids:[a]});run('read',{ids:[a]},t.view.search!.evidence);expect(recall()).toEqual([a]);
  run('search',{query:'impossible'});expect(search()).toEqual([]);expect(t.view.search?.hasMore).toBe(false);
 });
@@ -87,8 +87,9 @@ it('B10 guards original revision, membership and search generation',()=>{
  run('search',{ids:[a,b]});run('read',{ids:[a,b]},t.view.search!.evidence);const old=t.view.recall.evidence;
  run('update',{id:a,patch:{content:'changed'}},old);failCode(t.run('update',{id:a,patch:{content:'stale'}},old),'MEMORY_TARGET_STALE');
  run('update',{id:b,patch:{content:'valid'}},old);
- run('remove',{ids:[a]},t.view.recall.evidence);run('read',{ids:[a]},t.view.search!.evidence);
- failCode(t.run('remove',{ids:[a]},old),'MEMORY_TARGET_STALE');
+ run('close_recall',{},t.view.recall.evidence);run('read',{ids:[a]},t.view.search!.evidence);
+ failCode(t.run('close_recall',{},old),'MEMORY_TARGET_STALE');
+ failCode(t.run('close_recall',{},t.view.resident.evidence),'MEMORY_TARGET_STALE');
  run('search',{query:'topic'});const searchOld=t.view.search!.evidence;run('search',{query:'x'});
  failCode(t.run('clear',{},searchOld),'MEMORY_SEARCH_STALE');
 });

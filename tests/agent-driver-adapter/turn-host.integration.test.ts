@@ -96,16 +96,17 @@ it('uses layout only for future adoption, preserves independent close and never 
         expect(await folded.executeTool!(operations.edit, { view_id: right.id, args: { expected: fileAddress(right), text: 'Sibling remains editable' }, refSlots: ['expected'] }, 'right'))
             .toMatchObject({ outcomeStatus: 'succeeded' });
 
-        const closed = await folded.executeTool!('system-close_view', currentAddress, 'close-old');
+        const closeAddress = { ...currentAddress, retained_note: 'Saved edits to a.txt' };
+        const closed = await folded.executeTool!('system-close_view', closeAddress, 'close-old');
         expect(closed).toMatchObject({ outcomeStatus: 'succeeded', result: { removal: 'unconfirmed' } });
-        expect(await folded.executeTool!('system-close_view', currentAddress, 'close-old'))
+        expect(await folded.executeTool!('system-close_view', closeAddress, 'close-old'))
             .toMatchObject({ outcomeStatus: 'rejected', error: { code: 'INVOCATION_ALREADY_ADMITTED' } });
         expect(await folded.executeTool!(operations.open, { args: { name: a } }, 'open-replacement'))
             .toMatchObject({ outcomeStatus: 'succeeded' });
         const newLeft = (await filesPreview(running)).find(view => view.name === a)!;
         expect(newLeft.viewInstanceId).not.toBe(left.viewInstanceId);
         expect(newLeft.id).not.toBe(left.id);
-        expect(await folded.executeTool!('system-close_view', currentAddress, 'replay-old-route'))
+        expect(await folded.executeTool!('system-close_view', closeAddress, 'replay-old-route'))
             .toMatchObject({ outcomeStatus: 'rejected', error: { code: 'VIEW_INSTANCE_REVOKED' } });
         await folded.release?.();
         const latest = await observe();

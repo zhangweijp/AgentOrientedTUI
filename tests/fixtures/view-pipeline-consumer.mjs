@@ -158,7 +158,9 @@ export async function runViewPipeline(appURL, outputFile, resolutions = {}) {
         assert.equal(message(current, 'guide').content, guide.content);
         assert.equal((await call(current, 'FileDetail', 'inspect', selectFile(replacement))).result.matches, true);
 
-        assert.equal((await call(current, 'system', 'close_view', { app_id: running.appId, view_id: replacement.id })).outcomeStatus, 'succeeded');
+        assert.equal((await call(current, 'system', 'close_view', {
+            app_id: running.appId, view_id: replacement.id, retained_note: 'Verified updated text before reopening',
+        })).outcomeStatus, 'succeeded');
         current = await observe();
         assert.equal(message(current, replacement.id), undefined);
         assert.equal(current.tools['pipeline-FileDetail-inspect'], undefined);

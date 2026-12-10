@@ -22,8 +22,10 @@ it('validates the actual budgeted Provider request and permits operations only f
                 .find((block: string) => block.includes('view_id="' + id + '"'));
         const call = (id: string, viewId: string, text: string) =>
             modelCall(id, operations.edit, { view_id: viewId, args: { expected: fileAddress({ id: viewId }), text }, refSlots: ['expected'] });
-        const action = (id: string, name: string, viewId: string, note?: string) =>
-            modelCall(id, 'system-' + name, { app_id: filesApp, view_id: viewId, ...(note ? { note } : {}) });
+        const action = (id: string, name: string, viewId: string, note?: string) => modelCall(id, 'system-' + name, {
+            app_id: filesApp, view_id: viewId,
+            ...(name === 'close_view' ? { retained_note: note ?? 'Closing view to free budget' } : note ? { note } : {}),
+        });
 
         const edited = await run.step('Only a.txt is in the budget', [
             call('hidden-b', b.id, 'must never be written'), call('visible-a', a.id, 'A new text'),
@@ -43,7 +45,7 @@ it('validates the actual budgeted Provider request and permits operations only f
         ]);
         const restored = await run.step('Expand only the small page', [
             action('expand-a', 'expand_view', a.id),
-            modelCall('not-yet-a', 'system-close_view', { app_id: filesApp, view_id: 'unknown' }),
+            modelCall('not-yet-a', 'system-close_view', { app_id: filesApp, view_id: 'unknown', retained_note: 'Closing unknown view' }),
         ]);
         expect(page(restored.body, a.id)).toContain('Return &lt;a&gt;');
         expect(page(restored.body, b.id)).toContain('Return &lt;b&gt;');

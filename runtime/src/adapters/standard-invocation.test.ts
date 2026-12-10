@@ -428,7 +428,14 @@ it('returns a pure local window transition with zero preview or new-turn calls w
             kind: 'rejected', issue: { code: 'APP_DISABLED' },
         });
         allowed = true;
-        expect(await shown.invokeNative('system-close_view', input, 'close')).toMatchObject({
+        expect(await shown.invokeNative('system-close_view', input, 'missing-note')).toMatchObject({
+            kind: 'rejected', issue: { code: 'INVALID_SYSTEM_INPUT', path: '$.retained_note' },
+        });
+        expect(await shown.invokeNative('system-close_view', { ...input, retained_note: '   ' }, 'blank-note')).toMatchObject({
+            kind: 'rejected', issue: { code: 'INVALID_SYSTEM_INPUT', path: '$.retained_note' },
+        });
+        const closeInput = { ...input, retained_note: 'Done with A.txt' };
+        expect(await shown.invokeNative('system-close_view', closeInput, 'close')).toMatchObject({
             kind: 'invocation', result: { status: 'completed' }, removal: 'unconfirmed',
         });
         completed(await shown.invokeNative(`${app.appId}-directory-open_file`, { args: { name: 'A.txt' } }, 'reopen'));
@@ -442,7 +449,7 @@ it('returns a pure local window transition with zero preview or new-turn calls w
         expect(getRunningAppCalls).toBe(0);
         expect(beginTurnCalls).toBe(0);
         // Business closeView on the old opening still rejects with VIEW_INSTANCE_REVOKED.
-        expect(await shown.invokeNative('system-close_view', input, 'close-stale')).toMatchObject({
+        expect(await shown.invokeNative('system-close_view', closeInput, 'close-stale')).toMatchObject({
             kind: 'invocation', result: { status: 'rejected', admitted: true, issue: { code: 'VIEW_INSTANCE_REVOKED' } },
         });
     });

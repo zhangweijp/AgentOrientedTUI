@@ -357,10 +357,11 @@ def native_result(response):
     return response["result"] if "result" in response else response
 
 
-def apply_window_tool(client, prepared, tool_name, *, app_id, invocation_id, view_id=None, note=""):
+def apply_window_tool(client, prepared, tool_name, *, app_id, invocation_id, view_id=None, note="", retained_note=None):
     turn, snapshot, _, _ = prepared
     args = {"app_id": app_id, **({"view_id": view_id} if view_id is not None else {})}
     if tool_name == "system-close_view":
+        args["retained_note"] = "Closed view; no further details needed." if retained_note is None else retained_note
         return invoke(client, prepared, tool_name, invocation_id, **args)
     if tool_name.startswith("system-collapse_"):
         args["note"] = note

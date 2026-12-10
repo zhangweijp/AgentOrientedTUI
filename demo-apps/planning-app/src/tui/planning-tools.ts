@@ -232,32 +232,29 @@ export function definePlanningViews(actions: PlanningActions) {
                 }
             },
         },
-        close_plan: { description: 'Close the active plan.',
-            enabled: ({ context }) => context.activePlanId !== null,
-            async execute({ context: { activePlanId } }) {
-                if (activePlanId === null) return { success: false, error: { code: 'PLAN_NOT_FOUND', message: 'There is no active plan to close.' } };
-                try {
-                    const saved = await actions.closePlan(activePlanId);
-                    if (!saved) {
-                        return { success: false, error: { code: 'PLAN_NOT_ACTIVE', message: 'The active plan changed. Observe PlanList again before closing.' } };
-                    }
-                    return { success: true, data: { message: 'Active plan closed.', ...saved } };
-                } catch (error) {
-                    const failure = dbToolFailure(error);
-                    if (failure) return failure;
-                    return {
-                        success: false,
-                        error: {
-                            code: 'PLAN_SELECTION_SAVE_FAILED',
-                            message: error instanceof Error ? error.message : String(error),
-                        },
-                    };
-                }
-            },
-        },
     } });
 
-    const PlanDetailType = defineViewType<{ planId: string }>()({ name: 'PlanDetail', multiplicity: 'single', id: 'plan_detail', tools: {
+    const PlanDetailType = defineViewType<{ planId: string }>()({ name: 'PlanDetail', multiplicity: 'single', id: 'plan_detail', onClose: {
+        async execute({ context: { planId } }) {
+            try {
+                const saved = await actions.closePlan(planId);
+                if (!saved) {
+                    return { success: false, error: { code: 'PLAN_NOT_ACTIVE', message: 'The active plan changed. Observe PlanList again before closing.' } };
+                }
+                return { success: true, data: { message: 'Active plan closed.', ...saved } };
+            } catch (error) {
+                const failure = dbToolFailure(error);
+                if (failure) return failure;
+                return {
+                    success: false,
+                    error: {
+                        code: 'PLAN_SELECTION_SAVE_FAILED',
+                        message: error instanceof Error ? error.message : String(error),
+                    },
+                };
+            }
+        },
+    }, tools: {
         add_phase: { description: 'Add a phase to the active Plan identified by plan_id, optionally with initial tasks.',
             inputSchema: addPhaseInput,
             async execute({ input: args, context: { planId } }) {

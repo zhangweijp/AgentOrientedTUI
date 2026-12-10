@@ -16,7 +16,7 @@ export type RenderSnapshot={
   recall:{entries:readonly ActiveView[];evidence:CollectionEvidence};
   search:null|{options:EffectiveSearchOptions;entries:readonly CandidateView[];hasMore:boolean;truncated:boolean;evidence:SearchEvidence};
 };
-export type Command='search'|'load_more'|'clear'|'read'|'write'|'update'|'remove'|'forget'|'pin'|'unpin';
+export type Command='search'|'load_more'|'clear'|'read'|'write'|'update'|'close_recall'|'forget'|'pin'|'unpin';
 type Data=Record<string,string|number|boolean|string[]>;
 export type Receipt={success:true;data:Data}|{success:false;error:{code:string;message:string};data?:Data};
 export type Publication={ok:true}|{ok:false;issue:string};
@@ -73,7 +73,7 @@ export class MemoryService {
   private checkBudget(s:RenderSnapshot){
     const base=s.resident.entries.map(({metadata,...m})=>m);
     if(base.length>limits.resident||bytes(base)>limits.residentBytes||bytes(s.resident.entries)>limits.residentFullBytes)fail('MEMORY_CAPACITY','Resident capacity exceeded; unpin or reduce disclosure first.');
-    if(s.recall.entries.length>limits.recall||bytes(s.recall.entries)>limits.recallBytes)fail('MEMORY_CAPACITY','Recall capacity exceeded; remove or reduce disclosure first.');
+    if(s.recall.entries.length>limits.recall||bytes(s.recall.entries)>limits.recallBytes)fail('MEMORY_CAPACITY','Recall capacity exceeded; close RecalledMemories or reduce disclosure first.');
     if(this.measure(s)>limits.frameBytes)fail('MEMORY_CAPACITY','Memory projection capacity exceeded; clear results or release memories first.');
   }
   private searchEvidence(s:SessionState,evidence:Evidence|undefined):SearchState{
@@ -144,10 +144,13 @@ export class MemoryService {
         if(old.revision!==next.revision)this.changedSearch(s,id);
         return {id,changed:old.revision!==next.revision};
       }
-      case 'remove':{
-        const ids=memoryIds(object(input,['ids']).ids);
-        const releasedIds=ids.filter(id=>this.target(s,evidence,id,'recall',false,true)!==undefined);
-        s.recalled=s.recalled.filter(x=>!releasedIds.includes(x.id));return {releasedIds,storageChanged:false};
+      case 'close_recall':{
+        object(input,[]);
+        if(!evidence||!('area'in evidence)||evidence.area!=='recall')fail('MEMORY_TARGET_STALE','Use the currently adopted memory view.');
+        const observed=new Map(evidence.items.map(item=>[item.id,item.membership]));
+        if(s.recalled.some(item=>observed.get(item.id)!==item.membership))fail('MEMORY_TARGET_STALE','Recalled memories changed; observe the current view before closing.');
+        const releasedIds=s.recalled.map(x=>x.id);
+        s.recalled=[];return {releasedIds,storageChanged:false};
       }
       case 'forget':{
         const id=memoryId(object(input,['id']).id);

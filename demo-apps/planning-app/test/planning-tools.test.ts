@@ -51,6 +51,36 @@ async function pageTools(kind: 'list' | 'detail', { activePlan, plans, detailPla
     }]));
 }
 
+async function closeDetail({ activePlan, plans, detailPlanId, ...actions }: FixtureActions) {
+    const run = bindAuthor({ appId: 'planning_app' });
+    closeFixtures.push(run.close);
+    const app = createApp({
+        app_name: 'planning_app',
+        initialize(author) {
+            const { PlanListType, PlanDetailType } = definePlanningViews({
+                getPlans: () => plans ?? [],
+                getActivePlan: id => activePlan?.id === id ? activePlan : null,
+                ...actions,
+            } as PlanningActions);
+            author.defineViewTypes([PlanListType, PlanDetailType]);
+            const published = author.publish(() => [
+                PlanDetailType.frame({ body: 'Plan Detail', context: { planId: detailPlanId ?? activePlan!.id } }),
+            ]);
+            expect(published.ok).toBe(true);
+        },
+    });
+    await run.open(app);
+    const published = run.sample();
+    if (!('draft' in published)) throw new Error(published.failure.issue.message);
+    const [view] = published.draft.views;
+    expect(view.canClose).toBe(true);
+    return async () => {
+        const receipt = await run.closeView('PlanDetail', { viewId: view.id, viewInstanceId: view.viewInstanceId }, published.draft.viewContexts?.[view.id]);
+        if (receipt.status !== 'completed') throw new Error(JSON.stringify(receipt));
+        return receipt.result;
+    };
+}
+
 describe('planning app type-level tool handlers', () => {
     it('passes the sampled plan ID to live operations after the selection changes', async () => {
         const activePlan = plan('plan-a', 'phase-a', 'task-a');
@@ -59,10 +89,12 @@ describe('planning app type-level tool handlers', () => {
         const getActivePlan = vi.fn((id: string) => id === selected ? activePlan : null);
         const addPhase = vi.fn(async () => ({}));
         const list = await pageTools('list', { activePlan, closePlan });
+        const closeDetailView = await closeDetail({ activePlan, closePlan });
         const detail = await pageTools('detail', { activePlan, addPhase, getActivePlan });
         selected = 'plan-b';
 
-        expect(await list.close_plan.execute({})).toMatchObject({ success: false, error: { code: 'PLAN_NOT_ACTIVE' } });
+        expect(list.close_plan).toBeUndefined();
+        expect(await closeDetailView()).toMatchObject({ success: false, error: { code: 'PLAN_NOT_ACTIVE' } });
         expect(closePlan).toHaveBeenCalledWith('plan-a');
         expect(await detail.add_phase.execute({ plan_id: activePlan.id, title: 'Next' })).toMatchObject({ success: false });
         expect(getActivePlan).toHaveBeenCalledWith('plan-a');
@@ -256,7 +288,11 @@ describe('planning app type-level tool handlers', () => {
         const openReceipt = await tools.open_plan.execute({ plan_id: target.id });
         expect(openReceipt).toMatchObject({ success: false, error: { code: 'PLAN_SELECTION_SAVE_FAILED' } });
 
-        const closeReceipt = await tools.close_plan.execute({});
+        const closeDetailView = await closeDetail({
+            activePlan: target,
+            closePlan: async () => { throw new Error('Database busy during close'); },
+        });
+        const closeReceipt = await closeDetailView();
         expect(closeReceipt).toMatchObject({ success: false, error: { code: 'PLAN_SELECTION_SAVE_FAILED' } });
     });
 
@@ -272,6 +308,10 @@ describe('planning app type-level tool handlers', () => {
             openPlan: async () => { throw busyError(); },
             closePlan: async () => { throw busyError(); },
         });
+        const closeDetailView = await closeDetail({
+            activePlan: target,
+            closePlan: async () => { throw busyError(); },
+        });
         const detailTools = await pageTools('detail', {
             activePlan: target,
             addPhase: async () => { throw busyError(); },
@@ -285,7 +325,7 @@ describe('planning app type-level tool handlers', () => {
 
         expect(await listTools.create_plan.execute({ title: 'Blocked' })).toMatchObject({ success: false, error: { code: 'PLANNING_DB_BUSY' } });
         expect(await listTools.open_plan.execute({ plan_id: target.id })).toMatchObject({ success: false, error: { code: 'PLANNING_DB_BUSY' } });
-        expect(await listTools.close_plan.execute({})).toMatchObject({ success: false, error: { code: 'PLANNING_DB_BUSY' } });
+        expect(await closeDetailView()).toMatchObject({ success: false, error: { code: 'PLANNING_DB_BUSY' } });
         expect(await detailTools.complete_phase.execute({ phase_id: target.phases[0]!.id })).toMatchObject({ success: false, error: { code: 'PLANNING_DB_BUSY' } });
         expect(await detailTools.complete_task.execute({ task_id: target.phases[0]!.tasks[0]!.id })).toMatchObject({ success: false, error: { code: 'PLANNING_DB_BUSY' } });
     });

@@ -76,7 +76,7 @@ export default createApp({ app_name: 'b2receipt', initialize(app) {
                 const controller = new AbortController(), id = 'model-' + kind;
                 const toolName = kind === 'native' ? name : kind === 'close' ? 'system-close_view' : 'run_code';
                 const args = kind === 'native' ? { args: { name: kind } }
-                    : kind === 'close' ? { app_id: app.appId, view_id: 'Work' }
+                    : kind === 'close' ? { app_id: app.appId, view_id: 'Work', retained_note: 'Closing Work after check' }
                         : { code: `await tools[${JSON.stringify(name)}]({args:{name:"console"}});` };
                 const action = ctx.executeTool!(toolName, args, id, controller.signal);
                 const entered = vi.waitFor(() => expect(existsSync(join(root, 'entered-' + kind))).toBe(true), { interval: 10, timeout: 2000 });

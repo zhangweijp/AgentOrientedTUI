@@ -474,10 +474,6 @@ export class IDESession {
             }
             return success({ opened, reloaded: records.length - opened, duplicateInputs: files.length - records.length, warnings: [...this.warnings] });
         }
-        if (name === 'multi_close_file') {
-            const files = list(args.filePaths), closing = [...new Set(files)].filter(file => this.files.has(file)); guard();
-            return success({ ...await this.closeFiles(closing), unchanged: files.length - closing.length });
-        }
         if (name.startsWith('search_files_by_')) {
             requireIDE(typeof args.pattern === 'string' && args.pattern.length > 0 && (!('include' in args) || typeof args.include === 'string' && args.include.length > 0), 'SEARCH_PATTERN_INVALID');
             const directories = args.cwd === undefined ? this.roots.map(root => root.path) : [textPath(args.cwd)];

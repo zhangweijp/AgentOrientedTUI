@@ -204,11 +204,18 @@ function extractToolsObjectSlice(viewConfigText) {
     return null;
 }
 
+const EXCLUDED_MD_ROOTS = new Set(['docs', '.trae', '.kiro', '.claude', '.vscode', '.agents']);
+
 function listMarkdownFiles(rootDir) {
     if (fs.existsSync(path.join(rootDir, '.git'))) {
         try {
             const out = execFileSync('git', ['ls-files', '*.md'], { cwd: rootDir, encoding: 'utf8' });
-            return out.split(/\r?\n/).filter(Boolean).map(rel => path.join(rootDir, rel)).filter(f => fs.existsSync(f));
+            return out
+                .split(/\r?\n/)
+                .filter(Boolean)
+                .filter(rel => !EXCLUDED_MD_ROOTS.has(rel.split('/')[0]))
+                .map(rel => path.join(rootDir, rel))
+                .filter(f => fs.existsSync(f));
         } catch {
             // Fall through to directory walk
         }
@@ -216,7 +223,7 @@ function listMarkdownFiles(rootDir) {
     return walkFiles(rootDir, file => {
         if (!file.endsWith('.md')) return false;
         const rel = path.relative(rootDir, file).split(path.sep);
-        return !['docs', '.trae', '.kiro', '.claude', '.vscode'].includes(rel[0]);
+        return !EXCLUDED_MD_ROOTS.has(rel[0]);
     });
 }
 

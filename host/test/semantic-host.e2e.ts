@@ -32,7 +32,7 @@ const { AppCatalog } = await import('../src/app-distribution/app-catalog.js');
 const { SemanticAOTUIDrivenSource } = await import('@aotui/agent-driver-adapter');
 const { DesktopManager } = await import('../src/core/desktop-manager.js');
 const filesInstallation = 'files_installation';
-const ideTool = (name: string) => 'system_ide-' + (['multi_open_file', 'multi_open_dirs', 'multi_close_file'].includes(name) ? 'Workspace' : 'FileDetail') + '-' + name;
+const ideTool = (name: string) => 'system_ide-' + (['multi_open_file', 'multi_open_dirs'].includes(name) ? 'Workspace' : 'FileDetail') + '-' + name;
 const terminalTool = (name: string) => 'terminal-' + (name === 'new_terminal_and_send_command' ? 'TerminalConsole' : 'Terminal') + '-' + name;
 const runtime = createRuntime();
 const registry = new AppCatalog({ configPath: path.join(work, 'registry.json') });
@@ -245,7 +245,7 @@ try {
     assert.equal(fileDetail(afterOtherEdit, file).markup, fileDetail(twoFiles, file).markup,
         'The unrelated FileDetail XML-decoded Markdown is byte-for-byte unchanged');
     assert.ok(fileDetail(afterOtherEdit, otherFile).markup.includes('export const other = 200;'));
-    await invoke(afterOtherEdit, ideTool('multi_close_file'), { args: { filePaths: [otherFile] } });
+    await invoke(afterOtherEdit, 'system-close_view', { app_id: 'system_ide', view_id: otherViewId, retained_note: 'other.ts updated to 200' });
     const closedFile = await invoke(afterOtherEdit, ideTool('edit_file'),
         { view_id: otherViewId, args: { oldString: 'other = 200', newString: 'other = 300' } }, 'rejected');
     assert.equal(closedFile.error?.code, 'VIEW_INSTANCE_REVOKED');
@@ -254,7 +254,7 @@ try {
     pass('one readable Tool routes two FileDetails correctly and rejects a closed target without retargeting');
 
     const lastOpen = await observe();
-    await invoke(lastOpen, ideTool('multi_close_file'), { args: { filePaths: [file] } });
+    await invoke(lastOpen, 'system-close_view', { app_id: 'system_ide', view_id: firstDetail, retained_note: 'main.ts updated to 43' });
     const revokedAfterClose = await invoke(lastOpen, ideTool('read_loaded_diagnostics'), { view_id: firstDetail, args: {} }, 'rejected');
     assert.equal(revokedAfterClose.error?.code, 'VIEW_INSTANCE_REVOKED');
     release(lastOpen);
@@ -287,7 +287,7 @@ try {
     assert.deepEqual(twoTerminals.tools[loadMore].inputSchema.jsonSchema, terminal.tools[loadMore].inputSchema.jsonSchema);
     assert.ok(modelViews(twoTerminals.messages).some(page => page.appId === 'terminal' && page.type === 'Terminal' && page.id === secondId));
     await invoke(twoTerminals, loadMore, { view_id: secondId, args: { tail_lines: 10 } });
-    await invoke(twoTerminals, 'system-close_view', { app_id: 'terminal', view_id: secondId });
+    await invoke(twoTerminals, 'system-close_view', { app_id: 'terminal', view_id: secondId, retained_note: 'SECOND_TERMINAL_OK observed' });
     const closedTerminal = await invoke(twoTerminals, loadMore, { view_id: secondId, args: { tail_lines: 10 } }, 'rejected');
     assert.equal(closedTerminal.error?.code, 'VIEW_INSTANCE_REVOKED');
     release(twoTerminals);
@@ -295,7 +295,7 @@ try {
         !modelViews(context.messages).some(page => page.appId === 'terminal' && page.type === 'Terminal' && page.id === secondId),
         'second Terminal View removed');
     await invoke(remainingTerminal, loadMore, { view_id: terminalId, args: { tail_lines: 10 } });
-    await invoke(remainingTerminal, 'system-close_view', { app_id: 'terminal', view_id: terminalId });
+    await invoke(remainingTerminal, 'system-close_view', { app_id: 'terminal', view_id: terminalId, retained_note: 'SEMANTIC_TERMINAL_OK observed' });
     release(remainingTerminal);
     const terminalsClosed = await eventually(context => !context.tools[loadMore], 'last Terminal closed');
     assert.equal(instruction(terminalsClosed, 'terminal'), terminalInstruction);
@@ -324,7 +324,7 @@ try {
     const filesPreview = (await preview()).find(app => app.installationId === filesInstallation);
     assert.equal(filesPreview?.status, 'running');
     assert.ok(filesPreview?.views.some(view => view.content.includes('Current document fixture.')));
-    const shortRoute = { app_id: filesId, view_id: pageView.id };
+    const shortRoute = { app_id: filesId, view_id: pageView.id, retained_note: 'Inspected short.txt fixture' };
     await invoke(page, 'system-close_view', shortRoute);
     const stalePage = await invoke(page, 'system-close_view', shortRoute, 'rejected');
     assert.equal(stalePage.error?.code, 'VIEW_INSTANCE_REVOKED');

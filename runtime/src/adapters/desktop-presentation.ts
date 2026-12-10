@@ -495,6 +495,10 @@ function systemTool(key: DesktopCapability, description: string, properties: Jso
 const appFields = { app_id: { type: 'string' } };
 const viewFields = { ...appFields, view_id: { type: 'string' } };
 const noteField = { type: 'string', description: 'Note to show in place of the content. Use an empty string for no note.' };
+const retainedNoteField = {
+    type: 'string',
+    description: 'Required non-empty note extracting key facts, decisions, paths, IDs, or details from this View that remain useful for later work before closing removes it from context. If nothing needs to be kept, briefly state why (empty or whitespace-only strings are rejected).',
+};
 
 export const SYSTEM_TOOLS = Object.freeze({
     'system-open_app': systemTool('open', 'Start an application using its installation_id from the Desktop.', { installation_id: { type: 'string' } }),
@@ -503,7 +507,11 @@ export const SYSTEM_TOOLS = Object.freeze({
     'system-expand_app': systemTool('expand', 'Expand a collapsed application. The next request shows what fits its budget.', appFields),
     'system-collapse_view': systemTool('collapseView', 'Collapse an open ordinary View and optionally leave a note.', { ...viewFields, note: noteField }, ['app_id', 'view_id']),
     'system-expand_view': systemTool('expandView', 'Expand a collapsed ordinary View. The next request shows what fits its budget.', viewFields),
-    'system-close_view': systemTool('closeView', 'Ask an independently closable View to close, including when collapsed.', viewFields),
+    'system-close_view': systemTool(
+        'closeView',
+        'Ask an independently closable View to close, including when collapsed. Because closing removes the View from context, extract any information needed for later work into retained_note first.',
+        { ...viewFields, retained_note: retainedNoteField },
+    ),
     'system-inspect_ref': Object.freeze({ name: DESKTOP_TOOL_NAMES.inspectRef,
         description: 'Inspect a selected Ref using its bare address (app_id.view_id.ref_id with an optional field or index path, without any :Type link suffix). Use mode "schema" to return the Ref’s root schema and requested path, or mode "value" to read the frozen JSON value at that address. Direct model reads over 32 KiB return a bounded hint instead of the full payload.',
         inputSchema: inspectRefSchema }),
@@ -514,8 +522,8 @@ export const SYSTEM_TOOLS = Object.freeze({
 /** Capture exact system input from the selected fixed standard, before any Host action. */
 export function captureSystemInput(tool: Pick<NativeTool, 'inputSchema'>, input: unknown):
     { status: 'ready'; value: JsonObject } | { status: 'rejected'; issue: Issue } {
-    const invalid = (path: string): { status: 'rejected'; issue: Issue } =>
-        ({ status: 'rejected', issue: { code: 'INVALID_SYSTEM_INPUT', path, message: 'Input does not match the original system Tool schema.' } });
+    const invalid = (path: string, message = 'Input does not match the original system Tool schema.'): { status: 'rejected'; issue: Issue } =>
+        ({ status: 'rejected', issue: { code: 'INVALID_SYSTEM_INPUT', path, message } });
     let value: JsonValue;
     try { value = copyJson(input, INVOCATION_INPUT_LIMITS); } catch { return invalid('$'); }
     if (value === null || typeof value !== 'object' || Array.isArray(value)) return invalid('$');
@@ -529,6 +537,8 @@ export function captureSystemInput(tool: Pick<NativeTool, 'inputSchema'>, input:
             (rule.type === 'integer' && (typeof field !== 'number' || !Number.isSafeInteger(field) || typeof rule.minimum === 'number' && field < rule.minimum)) ||
             (Array.isArray(rule.enum) && !rule.enum.includes(field))) return invalid('$.' + name);
         if (name === 'address' && (typeof field !== 'string' || !parseRefAddress(field))) return invalid('$.address');
+        if (name === 'retained_note' && (typeof field !== 'string' || field.trim().length === 0))
+            return invalid('$.retained_note', 'Provide a non-empty retained_note extracting useful information from this View before closing (or briefly state why nothing needs to be kept).');
     }
     return { status: 'ready', value: fields };
 }

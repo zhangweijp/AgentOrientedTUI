@@ -54,7 +54,12 @@ it('W01/W02/W03 read is local to observed SearchResults and stale routes retain 
         try{
             expect(initial.tools).not.toHaveProperty('memory-MemoryHome-read');
             expect(initial.tools).not.toHaveProperty('memory-SearchResults-read');
+            expect(initial.tools).not.toHaveProperty('memory-RecalledMemories-remove');
             expect(initial.tools).toHaveProperty('memory-ResidentMemories-read');
+            const unpinSchema = initial.tools['memory-ResidentMemories-unpin']?.inputSchema.jsonSchema as {
+                properties?: { args?: { properties?: { keepRecalled?: { description?: string } } } };
+            };
+            expect(unpinSchema.properties?.args?.properties?.keepRecalled?.description).toContain('Defaults to true');
         }finally{await initial.release?.();}
         expect(await f.invoke('MemoryHome','search',{query:'firstcue',limit:1,sort:'oldest'})).toMatchObject({outcomeStatus:'succeeded'});
         const first=await f.context();
@@ -126,13 +131,14 @@ it('V05/W02 typed collection and element Refs preserve identity and allow whole-
                 expect(body).not.toContain(id.slice(0,8));
             }
             expect(body).not.toContain('](memo[');
+            expect(current.tools).not.toHaveProperty('memory-RecalledMemories-remove');
             expect(await current.executeTool!('memory-RecalledMemories-update',{args:{memory:'memory.recall.recalledMemo[0]',patch:{content:'REFSELECTEDV2'}},refSlots:['memory']},'ref-update')).toMatchObject({outcomeStatus:'succeeded',result:{id:a}});
-            expect(await current.executeTool!('memory-RecalledMemories-remove',{args:{memories:['memory.recall.recalledMemo[0]']},refSlots:['memories[0]']},'ref-remove-first')).toMatchObject({outcomeStatus:'succeeded',result:{releasedIds:[a]}});
-            // An index in an adopted array stays bound to the original object.
-            expect(await current.executeTool!('memory-RecalledMemories-remove',{args:{memories:['memory.recall.recalledMemo[1]']},refSlots:['memories[0]']},'ref-remove-second')).toMatchObject({outcomeStatus:'succeeded',result:{releasedIds:[b]}});
+            expect(await current.executeTool!('system-close_view',{app_id:'memory',view_id:'recall',retained_note:''},'blank-close-recall')).toMatchObject({outcomeStatus:'rejected',error:{code:'INVALID_SYSTEM_INPUT'}});
+            expect(await current.executeTool!('system-close_view',{app_id:'memory',view_id:'recall',retained_note:'Keep A=REFSELECTEDV2 and B for follow-up'},'close-recall')).toMatchObject({outcomeStatus:'succeeded',result:{removal:'unconfirmed',data:{releasedIds:[a,b],storageChanged:false}}});
         }finally{await current.release?.();}
         const empty=await f.context();
         try{
+            expect(empty.tools).not.toHaveProperty('memory-RecalledMemories-pin');
             expect(empty.tools).not.toHaveProperty('memory-RecalledMemories-remove');
             expect((await empty.executeTool!('system-inspect_ref',{address:'memory.recall.recalledMemo',mode:'value'},'missing'))?.outcomeStatus).not.toBe('succeeded');
         }finally{await empty.release?.();}
@@ -143,7 +149,10 @@ it('V05/W02 typed collection and element Refs preserve identity and allow whole-
         expect(await ids('resident')).toEqual([p,a]);
         expect(await f.invoke('ResidentMemories','unpin',{memories:['memory.resident.residentMemo[1]']},['memories[0]'])).toMatchObject({outcomeStatus:'succeeded',result:{unpinnedIds:[a],keptRecalled:true}});
         expect(await ids('recall')).toEqual([b,a]);
-        expect(await f.invoke('RecalledMemories','remove',{memories:'memory.recall.recalledMemo'},['memories'])).toMatchObject({outcomeStatus:'succeeded',result:{releasedIds:[b,a],storageChanged:false}});
+        const closeAgain=await f.context();
+        try{
+            expect(await closeAgain.executeTool!('system-close_view',{app_id:'memory',view_id:'recall',retained_note:'Released recalled memories B and A'},'close-recall-again')).toMatchObject({outcomeStatus:'succeeded',result:{removal:'unconfirmed',data:{releasedIds:[b,a],storageChanged:false}}});
+        }finally{await closeAgain.release?.();}
         expect(await ids('resident')).toEqual([p]);
         expect(await f.invoke('SearchResults','read',{memories:'memory.search.results'},['memories'])).toMatchObject({outcomeStatus:'succeeded'});
         expect(await ids('recall')).toEqual([a,b]);
@@ -175,10 +184,11 @@ it('E04/E14 PTC uses real object arrays, refuses out-of-scope input, and clears 
         try{
             const body=appBody(current.messages);
             expect(body).toContain('RECALLA');expect(body).toContain('CANDIDATEB');
-            const r=await current.executeTool!('run_code',{imports:['memory.recall.recalledMemo'],code:'const r = await tools["memory-RecalledMemories-remove"]({args:{memories:refs.memory.recall.recalledMemo}}); inspect(r);'},'ptc-release');
+            const r=await current.executeTool!('run_code',{imports:['memory.recall.recalledMemo'],code:'const r = await tools["memory-RecalledMemories-read"]({args:{memories:refs.memory.recall.recalledMemo,detail:"full"}}); inspect(r);'},'ptc-read-recall');
             expect(r,JSON.stringify(r)).toMatchObject({outcomeStatus:'succeeded'});
+            expect(await current.executeTool!('system-close_view',{app_id:'memory',view_id:'recall',retained_note:'Finished inspecting A and B in PTC'},'ptc-close-recall')).toMatchObject({outcomeStatus:'succeeded',result:{removal:'unconfirmed'}});
         }finally{await current.release?.();}
-        const empty=await f.context();try{expect(empty.tools).not.toHaveProperty('memory-RecalledMemories-remove');}finally{await empty.release?.();}
+        const empty=await f.context();try{expect(empty.tools).not.toHaveProperty('memory-RecalledMemories-pin');expect(empty.tools).not.toHaveProperty('memory-RecalledMemories-remove');}finally{await empty.release?.();}
         expect(await f.invoke('MemoryHome','search',{ids:['00000000-0000-0000-0000-000000000000']})).toMatchObject({outcomeStatus:'succeeded',result:{loadedCount:0,hasMore:false}});
         const noResults=await f.context();
         try{
@@ -224,12 +234,17 @@ it('C01–C07/C10 captures real Driver Provider requests for progressive disclos
         const cleared=await step('reduce C metadata',[call('r3','RecalledMemories','read',{memories:['memory.recall.recalledMemo[1]'],detail:'content'},['memories[0]'])]);
         check(cleared.text,['RECALLA','RECALLC','METACONLY','RESIDENTPV1'],['CANDIDATED','CANDIDATEB']);
         expect(cleared.tools).not.toContain('memory-SearchResults-clear');
-        check((await step('release A',[call('rm1','RecalledMemories','remove',{memories:['memory.recall.recalledMemo[0]']},['memories[0]'])])).text,['RECALLA','RECALLC','RESIDENTPV1'],['METACONLY','SOURCECONLY']);
-        check((await step('pin C',[call('pin1','RecalledMemories','pin',{memories:'memory.recall.recalledMemo'},['memories'])])).text,['RECALLC','RESIDENTPV1'],['RECALLA','METACONLY']);
+        expect(cleared.tools).not.toContain('memory-RecalledMemories-remove');
+        check((await step('pin C',[call('pin1','RecalledMemories','pin',{memories:['memory.recall.recalledMemo[1]']},['memories[0]'])])).text,['RECALLA','RECALLC','RESIDENTPV1'],['METACONLY','SOURCECONLY']);
+        check((await step('close recall to release A',[modelCall('close-r1','system-close_view',{app_id:'memory',view_id:'recall',retained_note:'A reviewed; C pinned to Resident'})])).text,['RECALLA','RESIDENTPV1'],['METACONLY']);
         const pinned=await step('unpin P keeping recall',[call('up1','ResidentMemories','unpin',{memories:['memory.resident.residentMemo[0]']},['memories[0]'])]);
+        check(pinned.text,['RECALLC','RESIDENTPV1'],['RECALLA']);
         expect(pinned.text.match(/RECALLC/g)).toHaveLength(1);
+        expect(pinned.tools).not.toContain('memory-RecalledMemories-pin');
         expect(pinned.tools).not.toContain('memory-RecalledMemories-remove');
-        check((await step('release P',[call('rm2','RecalledMemories','remove',{memories:'memory.recall.recalledMemo'},['memories'])])).text,['RESIDENTPV1','RECALLC'],['RECALLA']);
+        const withUnpinned=await step('close recall to release P',[modelCall('close-r2','system-close_view',{app_id:'memory',view_id:'recall',retained_note:'P unpinned and dismissed from active context'})]);
+        check(withUnpinned.text,['RESIDENTPV1','RECALLC'],['RECALLA']);
+        expect(withUnpinned.tools).toContain('memory-RecalledMemories-pin');
         const released=await step('delete C',[call('f1','ResidentMemories','forget',{memory:'memory.resident.residentMemo[0]'},['memory'])]);
         check(released.text,['RECALLC'],['RESIDENTPV1','RECALLA']);
         const done=await step('after deletion');

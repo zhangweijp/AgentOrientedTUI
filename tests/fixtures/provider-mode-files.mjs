@@ -213,7 +213,9 @@ export async function runtimeFiles(folder, provider, mode, task = 'lifecycle') {
     const action = (id, name, args, options = {}) => mode === 'console' ? program(id, statement(name, args))
         : mode === 'dispatch' ? modelCall(id, entry, { operation: name, target: args.view_id ?? args.name, text: args.text ?? '', refSlots: options.refSlots ?? [] })
             : modelCall(id, actionName(name), { ...wrap(name, args), refSlots: options.refSlots ?? [] });
-    const close = (id, view) => modelCall(id, 'system-close_view', { app_id: appName, view_id: view.id });
+    const close = (id, view) => modelCall(id, 'system-close_view', {
+        app_id: appName, view_id: view.id, retained_note: 'Finished inspecting ' + view.name,
+    });
     const page = async name => (await running.preview()).views.find(view => view.name === name);
     const background = (token, previous) => signalBackgroundB(folder, running, token, previous);
     const available = request => mode === 'native' ? wireTools(request.body).filter(tool => tool.name === edit).length

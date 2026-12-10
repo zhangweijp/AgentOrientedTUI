@@ -104,8 +104,8 @@ test('real IDE publishes mutable Root, shared tools and concise receipts', async
     assert.equal((await call(app, 'multi_open_file', { filePaths: [file] })).success, true);
     const view = fileView(app, file);
     assert.ok(app.sample().tools.some(tool => tool.name === 'read_loaded_diagnostics'));
-    assert.ok(app.sample().tools.some(tool => tool.name === 'multi_close_file'));
-    assert.ok(app.sample().tools.every(tool => !['close_file_detail', 'close_search_view'].includes(tool.name)));
+    assert.ok(app.sample().tools.some(tool => tool.name === 'multi_open_file'));
+    assert.ok(app.sample().tools.every(tool => !['multi_close_file', 'close_file_detail', 'close_search_view'].includes(tool.name)));
 
     const pattern = await call(app, 'search_files_by_pattern', { pattern: '*.txt' });
     assert.deepEqual({ ...pattern.data }, {
@@ -247,9 +247,11 @@ test('an adopted Workspace bulk close targets the current file at a reopened pat
         } finally { opening.turn.release(); }
 
         const { turn, tools, views } = await adopt();
+        let reopened;
+        let untouched;
         try {
             const original = views.find(view => view.name === 'File: ' + file);
-            const untouched = views.find(view => view.name === 'File: ' + other);
+            untouched = views.find(view => view.name === 'File: ' + other);
             assert.ok(original && untouched);
             const closeDetail = invocationId => turn.invoke({ kind: 'closeView', appId: running.appId, invocationId, viewId: original.id });
             function workspaceTool(name) {
@@ -264,7 +266,7 @@ test('an adopted Workspace bulk close targets the current file at a reopened pat
             assert.equal((await completed(closeDetail('close-original'))).data.closed, 1);
             assert.equal(await fileAt(), undefined);
             assert.equal((await workspaceTool('multi_open_file')).data.opened, 1);
-            const reopened = await fileAt();
+            reopened = await fileAt();
             assert.ok(reopened);
             assert.notEqual(reopened.id, original.id);
             assert.notEqual(reopened.viewInstanceId, original.viewInstanceId);
@@ -275,13 +277,17 @@ test('an adopted Workspace bulk close targets the current file at a reopened pat
             assert.equal(rejected.admitted, true);
             assert.equal(rejected.issue.code, 'VIEW_INSTANCE_REVOKED');
             assert.equal((await fileAt()).viewInstanceId, reopened.viewInstanceId);
+        } finally { turn.release(); }
 
-            const closed = await workspaceTool('multi_close_file');
-            assert.equal(closed.success, true);
+        const next = await adopt();
+        try {
+            const closed = await completed(next.turn.invoke({
+                kind: 'closeView', appId: running.appId, invocationId: 'close-reopened', viewId: reopened.id,
+            }));
             assert.equal(closed.data.closed, 1);
             const remaining = (await preview()).views.filter(view => view.type === 'FileDetail');
             assert.deepEqual(remaining.map(view => view.viewInstanceId), [untouched.viewInstanceId]);
-        } finally { turn.release(); }
+        } finally { next.turn.release(); }
     } finally {
         const closed = await runtime.beginClose().completion;
         assert.equal(closed.resourcesReleased, true, JSON.stringify(closed));

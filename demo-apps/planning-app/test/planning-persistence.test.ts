@@ -143,6 +143,27 @@ async function callTool(desktop: IDesktop, running: RunningApp, toolName: string
     }
 }
 
+async function closeView(desktop: IDesktop, running: RunningApp, viewId: string) {
+    const turn = desktop.beginTurn();
+    try {
+        const batch = await turn.observe([running]);
+        const observed = batch.status === 'observed' ? batch.apps[0] : batch;
+        if (observed?.status !== 'observed') throw new Error(JSON.stringify(observed));
+        const { appId, instanceId, views } = observed.observation;
+        if (!views.some(view => view.id === viewId && view.canClose)) {
+            throw new Error(`View ${viewId} is not closable`);
+        }
+        const adopted = turn.adopt({ turn, apps: [{ appId, instanceId, views: [], refs: [], closeViewIds: [viewId] }] });
+        if (adopted.status !== 'adopted') throw new Error(adopted.issue.code + ' ' + adopted.issue.message);
+        expect(adopted.cleanupIssues).toEqual([]);
+        return await turn.invoke({
+            kind: 'closeView', appId: running.appId, invocationId: randomUUID(), viewId,
+        });
+    } finally {
+        expect(turn.release()).toEqual([]);
+    }
+}
+
 describe('planning-app self-managed sqlite persistence (Worker E2E)', () => {
     afterAll(() => {
         for (const dir of tempDirs) {
@@ -184,11 +205,11 @@ describe('planning-app self-managed sqlite persistence (Worker E2E)', () => {
                 planningDbPath: dbPath,
             });
             const restored = await waitForObservedText(secondDesktop, secondApp, 'Legacy Task 1');
-            expect(restored.views.some((v: { id: string }) => v.id === 'plan_detail')).toBe(true);
-            expect(restored.tools.some((t: { name: string }) => t.name === 'close_plan')).toBe(true);
+            expect(restored.views.find((v: { id: string }) => v.id === 'plan_detail')?.canClose).toBe(true);
+            expect(restored.tools.some((t: { name: string }) => t.name === 'close_plan')).toBe(false);
 
-            // Explicit close_plan persists null and remains closed after restart.
-            const closePlanReceipt = await callTool(secondDesktop, secondApp, 'close_plan', {});
+            // Explicit closeView persists null and remains closed after restart.
+            const closePlanReceipt = await closeView(secondDesktop, secondApp, 'plan_detail');
             expect(closePlanReceipt).toMatchObject({ status: 'completed', admitted: true, result: { success: true } });
             await secondDesktop.beginClose().completion;
 
