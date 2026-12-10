@@ -46,6 +46,13 @@ import {
 const REQUEST_SKIPPED = Symbol('model request skipped');
 const TOOL_TURN_CLOSED = Symbol('tool turn closed');
 
+function modelRunIssue(error: unknown, fallback: string): DriverIssue {
+    if (error instanceof ModelInputError && error.code === 'MODEL_INPUT_BUDGET_EXCEEDED') {
+        return { code: error.code, message: 'The model input exceeds the available budget.' };
+    }
+    return asIssue(error, fallback);
+}
+
 interface CapturedSourceContext {
     source: ContextDrivenSource;
     context: DrivenSourceContext;
@@ -1333,7 +1340,7 @@ export class AgentDriver {
             turn?.failed(error);
             if (error === REQUEST_SKIPPED) { if (managed) managed.kind = 'input-skipped'; return; }
             if (managed) {
-                managed.issue = asIssue(error, 'E_RUN_INCOMPLETE');
+                managed.issue = modelRunIssue(error, 'E_RUN_INCOMPLETE');
                 managed.kind = signal.aborted || !managed.permit.isCurrent() || managed.attempts.at(-1)?.transport === 'not-dispatched'
                     ? 'denied-or-cancelled' : 'incomplete-or-failed';
             }
@@ -1387,7 +1394,7 @@ export class AgentDriver {
             await request.accept(response, signal);
             owner.check(signal);
             return { status: 'ready', attempt: request.attempt, text };
-        } catch (error) { return { status: 'rejected', issue: asIssue(error, 'E_SUMMARY_FAILED') }; }
+        } catch (error) { return { status: 'rejected', issue: modelRunIssue(error, 'E_SUMMARY_FAILED') }; }
     }
 
     /**
