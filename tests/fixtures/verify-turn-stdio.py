@@ -328,11 +328,15 @@ def verify_files(example, executable, consumer, fixtures):
                                          view_id=a["id"], invocation_id="fold-a-before-close", note="stale-a") == {"status": "succeeded"}
         assert example.apply_window_tool(client, full, "system-collapse_view", app_id=app["appId"],
                                          view_id=b["id"], invocation_id="fold-b-survive", note="keep-b") == {"status": "succeeded"}
+        rejected_blank = example.apply_window_tool(client, full, "system-close_view", app_id=app["appId"],
+                                                   view_id=a["id"], invocation_id="close-a-blank", retained_note="   ")
+        assert rejected_blank["status"] == "rejected" and rejected_blank["issue"]["code"] == "INVALID_SYSTEM_INPUT"
         closed = example.completed(example.apply_window_tool(client, full, "system-close_view", app_id=app["appId"],
-                                                              view_id=a["id"], invocation_id="close-a"))
+                                                              view_id=a["id"], invocation_id="close-a",
+                                                              retained_note="Keep literal text from A.txt"))
         assert closed["result"]["data"]["closed"] == "A.txt" and closed["removal"] == "unconfirmed"
         assert_duplicate(example.apply_window_tool(client, full, "system-close_view", app_id=app["appId"], view_id=a["id"],
-                                                  invocation_id="close-a"))
+                                                  invocation_id="close-a", retained_note="Keep literal text from A.txt"))
         assert closed["turnId"] == full[0]
         assert client.call("inspectRef", turnId=full[0], address=a_address, mode="value")["value"] == vectors["literal"]
         revoked = example.invoke(client, full, tool_name, "stale", view_id=a["id"], args={"text": "forbidden"})
@@ -656,7 +660,8 @@ def verify_command(example, executable, examples):
         a, b = [next(view for view in plan[1]["views"] if view["name"] == name) for name in ("A.txt", "B.txt")]
         address = f"{app['appId']}.{a['id']}.content"
         example.completed(example.apply_window_tool(client, plan, "system-close_view", app_id=app["appId"],
-                                                    view_id=a["id"], invocation_id="close-a"))
+                                                    view_id=a["id"], invocation_id="close-a",
+                                                    retained_note="A.txt content is Alpha"))
         assert client.call("inspectRef", turnId=plan[0], address=address, mode="value")["value"] == "Alpha"
         receipt = example.completed(example.invoke(client, plan, f"{app['appId']}-file-edit", "copy", view_id=b["id"], args={"text": address}, refSlots=["text"]))
         assert (folder / "A.txt").read_text() == (folder / "B.txt").read_text() == "Alpha"

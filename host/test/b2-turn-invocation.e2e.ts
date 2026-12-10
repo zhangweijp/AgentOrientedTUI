@@ -125,7 +125,7 @@ export default createApp({app_name:'b2receipt',initialize(a){
             };
             try {
                 const name=kind==='native'?'b2receipt-Work-write':kind==='console'?'run_code':'system-close_view';
-                const args=kind==='native'?{args:{name:kind}}:kind==='console'?{code:'await tools["b2receipt-Work-write"]({args:{name:"console"}});'}:{app_id:'b2receipt',view_id:'Work'};
+                const args=kind==='native'?{args:{name:kind}}:kind==='console'?{code:'await tools["b2receipt-Work-write"]({args:{name:"console"}});'}:{app_id:'b2receipt',view_id:'Work',retained_note:'Closing Work view'};
                 const entered=marker(join(data,'entered-'+kind));
                 provider.replyNext({label:id,calls:[{id,type:'function',function:{name,arguments:JSON.stringify(args)}}]});
                 driver.start();driver.resume();

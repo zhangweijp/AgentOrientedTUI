@@ -180,7 +180,7 @@ it('presents real Terminal output and routes tail updates to the selected openin
         const live = await watchUntil(async () => (await preview(app.running)).find(view => view.type === 'Terminal' &&
             view.body.includes('live-terminal.pid') && view.body.includes('Status:** running')));
         await app.run.step('Stop the running child by closing its Terminal', [
-            modelCall('cancel-terminal', 'system-close_view', { app_id: app.appId, view_id: live.id }),
+            modelCall('cancel-terminal', 'system-close_view', { app_id: app.appId, view_id: live.id, retained_note: 'Stopping long-running sleep terminal' }),
         ]);
         expect(app.run.results.get('cancel-terminal')).toMatchObject({ outcomeStatus: 'succeeded' });
         expect((await preview(app.running)).some(view => view.id === live.id)).toBe(false);

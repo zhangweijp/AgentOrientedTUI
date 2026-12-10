@@ -463,7 +463,14 @@ describe('SemanticAOTUIDrivenSource', () => {
             expect(h.adopt.mock.calls.at(-1)?.[0].apps[0]).toMatchObject({
                 views: [], refs: [], closeViewIds: ['workspace'],
             });
-            expect(await folded.executeTool!('system-close_view', target, 'independent-close')).toMatchObject({ outcomeStatus: 'succeeded' });
+            expect(await folded.executeTool!('system-close_view', target, 'missing-note')).toMatchObject({
+                outcomeStatus: 'rejected', error: { code: 'INVALID_SYSTEM_INPUT' },
+            });
+            expect(await folded.executeTool!('system-close_view', { ...target, retained_note: '   ' }, 'blank-note')).toMatchObject({
+                outcomeStatus: 'rejected', error: { code: 'INVALID_SYSTEM_INPUT' },
+            });
+            expect(await folded.executeTool!('system-close_view', { ...target, retained_note: 'Done with workspace' }, 'independent-close'))
+                .toMatchObject({ outcomeStatus: 'succeeded' });
             const close = h.clients[0]!.client.invoke.mock.calls.at(-1)?.[0];
             expect(close).toEqual({ kind: 'closeView', appId: 'one', viewId: 'workspace', invocationId: expect.any(String) });
             expect(close?.invocationId).not.toBe('independent-close');

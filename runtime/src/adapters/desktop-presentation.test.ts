@@ -5,7 +5,7 @@ import type { MinimalViewType, PreparedAppSnapshotDraft } from '@aotui/core';
 import { createAppId } from '../spi/core/id-factory.js';
 import type { AppDiscoveryInfo } from '../spi/runtime/kernel.interface.js';
 import { DEFAULT_AOTUI_SYSTEM_INSTRUCTION, DESKTOP_TOOL_NAMES, projectDesktop, type ViewPresentation } from './index.js';
-import { SYSTEM_TOOLS } from './desktop-presentation.js';
+import { captureSystemInput, SYSTEM_TOOLS } from './desktop-presentation.js';
 import { routeBusinessInvocation } from './native-invocation.js';
 import { projectToolNames } from './public-tool-name.js';
 
@@ -762,6 +762,20 @@ describe('LT-10 stable ViewType Tool definitions and shared per-page permissions
         expect(DEFAULT_AOTUI_SYSTEM_INSTRUCTION).toContain('[First contact](people[0]:Person)');
         expect(SYSTEM_TOOLS['system-collapse_view'].inputSchema.properties).toHaveProperty('note');
         expect(SYSTEM_TOOLS['system-collapse_app'].inputSchema.properties).toHaveProperty('note');
+        const closeSchema = SYSTEM_TOOLS['system-close_view'].inputSchema;
+        const closeProps = closeSchema.properties as Record<string, Record<string, unknown>>;
+        expect(SYSTEM_TOOLS['system-close_view'].description).toContain('retained_note');
+        expect(closeProps.retained_note).toMatchObject({ type: 'string', description: expect.stringContaining('useful') });
+        expect(closeProps.retained_note).not.toHaveProperty('minLength');
+        expect(closeSchema.required).toEqual(['app_id', 'view_id', 'retained_note']);
+        expect(captureSystemInput(SYSTEM_TOOLS['system-close_view'], { app_id: 'notes', view_id: 'doc' }))
+            .toMatchObject({ status: 'rejected', issue: { code: 'INVALID_SYSTEM_INPUT', path: '$.retained_note' } });
+        expect(captureSystemInput(SYSTEM_TOOLS['system-close_view'], { app_id: 'notes', view_id: 'doc', retained_note: '' }))
+            .toMatchObject({ status: 'rejected', issue: { code: 'INVALID_SYSTEM_INPUT', path: '$.retained_note' } });
+        expect(captureSystemInput(SYSTEM_TOOLS['system-close_view'], { app_id: 'notes', view_id: 'doc', retained_note: '   \n\t ' }))
+            .toMatchObject({ status: 'rejected', issue: { code: 'INVALID_SYSTEM_INPUT', path: '$.retained_note' } });
+        expect(captureSystemInput(SYSTEM_TOOLS['system-close_view'], { app_id: 'notes', view_id: 'doc', retained_note: 'Keep decision X' }))
+            .toEqual({ status: 'ready', value: { app_id: 'notes', view_id: 'doc', retained_note: 'Keep decision X' } });
 
         const coordinator = createTurnCoordinator();
         try {
