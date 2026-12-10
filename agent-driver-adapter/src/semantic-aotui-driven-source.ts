@@ -2,19 +2,51 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { jsonSchema, ProviderToolSchemaError, type ProviderToolSchemaPolicy, type Tool } from '@aotui/agent-driver';
 import { collapsedWindowText, escapeXmlText, DESKTOP_TOOL_NAMES as desktopToolNames, DEFAULT_AOTUI_SYSTEM_INSTRUCTION,
-    inspectRefSchema as inspectSchema, projectDesktop, adoptPresentation, captureSystemInput, diagnosticXmlText, type DesktopCapability, type ToolEntrance, type NativeTool, type PresentationAdoption,
+    inspectRefSchema as inspectSchema, projectDesktop, adoptPresentation, captureSystemInput, diagnosticXmlText, type StandardInvocationResult, type DesktopCapability, type ToolEntrance, type NativeTool, type PresentationAdoption,
     type ViewPresentation, type WindowPresentation } from '@aotui/runtime/adapters';
-import { isInstanceName, type Issue } from '@aotui/core';
-import type { ContextDrivenSource, DrivenSourceContext, MessageWithTimestamp, ToolResult } from '@aotui/agent-driver';
+import { isInstanceName, type Issue, type JsonObject, type SnapshotEvidence, type SampledPreview } from '@aotui/core';
+import { VersionedPresentation } from './versioned-presentation.js';
+import type { AcceptedToolIntent, ManagedToolExecution, SourceContribution, ContextDrivenSource, DrivenSourceContext, MessageWithTimestamp, ToolResult } from '@aotui/agent-driver';
 import type {
-    AppID, AppDiscoveryInfo, AppObservation, IDesktop, InvokeResult, RunningApp, Turn, UpdateSignal, ViewSnapshot,
+    AppID, AppDiscoveryInfo, AppExecutionIdentity, AppObservation, IDesktop, ManagedRuntimeExecution, InvokeResult, RunningApp, Turn, UpdateSignal, ViewSnapshot,
 } from '@aotui/runtime';
 import { BUDGET_TOOL, budgetHint, budgetPage, fitModelWindows, type BudgetNotice, type RenderedWindows,
     type WindowBudgetContent, type WindowBudgetReport, type WindowCost } from './window-budget.js';
 import { createConsoleTool, consoleInputSchema, RUN_CODE, type ConsoleRoutedCall } from './console/console-tool.js';
 import { createNodeScopedConsoleExecutor, type ScopedConsoleExecutor } from './console/node-process.js';
 
+export interface AotuiSourceBinding {
+    readonly sourceRef: string;
+    readonly authorizationProof: object;
+}
+export interface ManagedAotuiSource {
+    resolveSourceBinding(app: AppDiscoveryInfo): AotuiSourceBinding | undefined;
+    readonly localExecution: Pick<ManagedRuntimeExecution, 'armDispatch' | 'recordExecutionFact'>;
+}
+export interface AttentionTargetPreparation {
+    readonly target: AppExecutionIdentity;
+    readonly source: AotuiSourceBinding;
+    readonly permitId: string;
+}
+export type AttentionTargetResult = Readonly<{status:'ready'; changed:boolean}> | Readonly<{status:'blocked'; issue:Issue}>;
+export interface RenderedViewEvidence {
+    readonly viewId: string;
+    readonly viewInstanceId: string;
+    readonly viewType: string;
+    readonly presentation: 'body' | 'hint' | 'collapsed' | 'omitted';
+    readonly hasBusinessBody: boolean;
+    readonly toolNames: readonly string[];
+    readonly refIds: readonly string[];
+}
+export interface AotuiSampleEvidence {
+    readonly target: AppExecutionIdentity;
+    readonly source: AotuiSourceBinding;
+    readonly status: 'observed' | 'preview';
+    readonly sample: SnapshotEvidence;
+    readonly views: readonly RenderedViewEvidence[];
+}
 export interface SemanticAOTUIDrivenSourceOptions {
+    readonly managed?: ManagedAotuiSource;
     includeInstruction?: boolean;
     instruction?: string;
     instructionPath?: string;
@@ -153,6 +185,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
     private readonly windowNotes = new Map<string, Map<string, string>>();
     private windowRevision = Symbol();
     private staticRevision = Symbol();
+    private readonly versionedPresentation = new VersionedPresentation();
     private staticMessages = new Map<string, { installationId: string; message: MessageWithTimestamp }>();
     private readonly contexts = new Set<ContextOwner>();
     private readonly listeners = new Set<() => void>();
@@ -168,6 +201,12 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
         this.update();
     };
     private subscribed = false;
+    private readonly sourceProofs = new WeakMap<object, { captureRef: object; inspect: () => Readonly<{
+        region: string; samples: readonly AotuiSampleEvidence[]; toolBindings: ReadonlyMap<string,AotuiSourceBinding>;
+        staticEntry?: { sourceRef: string; installationId: string; key: string; namespace: string; digest: string; kind: string;
+            version?: number; observedRevision?: number; origin: { registrationId: string; appId: string; instanceId: string; sample: SnapshotEvidence } };
+        reducibleStaticBytes: number
+    }> | undefined }>();
     private readonly maxApps: number;
     private readonly consoleExecutor: ScopedConsoleExecutor;
     private readonly toolEntrances: readonly ToolEntrance[];
@@ -178,10 +217,12 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
 
     constructor(private readonly desktop: IDesktop, private readonly options: SemanticAOTUIDrivenSourceOptions = {}) {
         this.maxApps = options.maxApps ?? 128;
-        const entrances = options.toolEntrances ?? ['native', 'ptc'];
+        const entrances = options.toolEntrances ?? (options.managed ? ['native'] : ['native', 'ptc']);
         if (!Array.isArray(entrances) || !entrances.length || new Set(entrances).size !== entrances.length ||
             entrances.some(entrance => entrance !== 'native' && entrance !== 'ptc'))
             throw new TypeError('Choose native, ptc, or both tool entrances once.');
+        if (options.managed && (entrances.length !== 1 || entrances[0] !== 'native'))
+            throw new TypeError('Managed AOTUI requires the Native tool entrance.');
         this.toolEntrances = Object.freeze([...entrances]);
         const executor = options.consoleExecutor;
         if (executor !== undefined && (typeof executor !== 'function' || executor.mode !== 'scoped' || typeof executor.dispose !== 'function'))
@@ -216,11 +257,36 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
     }
 
     private allowed(app: Pick<AppDiscoveryInfo, 'installationId'>): boolean {
-        return this.isAppEnabled(app.installationId);
+        if (!this.isAppEnabled(app.installationId)) return false;
+        if (!this.options.managed) return true;
+        const current = this.currentApp(app.installationId);
+        return current !== undefined && this.bindingFor(current) !== undefined;
     }
 
     isAppEnabled(installationId: string): boolean {
         return this.appsEnabled && !this.disposed && !this.disabledApps.has(installationId);
+    }
+
+    private bindingFor(app: AppDiscoveryInfo) { return this.options.managed?.resolveSourceBinding(app); }
+
+    inspectContribution(input: SourceContribution) {
+        const proof = this.sourceProofs.get(input.proof);
+        return proof?.captureRef === input.captureRef ? proof.inspect() : undefined;
+    }
+
+    prepareAttentionTarget(input: AttentionTargetPreparation, signal: AbortSignal): Promise<AttentionTargetResult> {
+        const target = input.target;
+        const app = this.currentApp(target.installationId);
+        const binding = app && this.bindingFor(app);
+        if (signal.aborted || !input.permitId || this.desktop.id !== target.desktopId || app?.status !== 'running' ||
+            app.registrationId !== target.registrationId || app.appId !== target.appId || app.instanceId !== target.instanceId ||
+            !this.isAppEnabled(target.installationId) || !binding || input.source.sourceRef !== binding.sourceRef ||
+            input.source.authorizationProof !== binding.authorizationProof) {
+            return Promise.resolve({ status: 'blocked', issue: { code: 'ATTENTION_TARGET_CHANGED', message: 'The original authorized target is unavailable.' } });
+        }
+        const changed = this.windowNotes.delete(target.instanceId);
+        if (changed) this.windowRevision = Symbol();
+        return Promise.resolve({ status: 'ready', changed });
     }
 
     private routedResult(name: string, id: string, invoked: InvokeResult): ConsoleRoutedCall {
@@ -275,10 +341,18 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
             const issues = new Map<string, AppIssue>();
             const requests: RunningApp[] = [];
             const observing = new Map<AppID, AppDiscoveryInfo>();
+            const collapsedPreviews = new Map<string, SampledPreview>();
             for (const app of apps) {
                 if (released || this.generation !== generation) break;
                 if (app.status !== 'running') continue;
-                if (this.windowNotes.get(app.instanceId)?.has('')) continue;
+                if (this.windowNotes.get(app.instanceId)?.has('')) {
+                    if (this.options.managed) {
+                        const result = await this.runningApp(app).preview({ signal });
+                        if (result.status === 'previewed' && result.instanceId === app.instanceId && result.appId === app.appId) collapsedPreviews.set(app.installationId, result);
+                        else if (result.status === 'rejected') issues.set(app.installationId, boundedIssue(result.issue.code, result.issue.message));
+                    }
+                    continue;
+                }
                 try {
                     if (!isInstanceName(app.name) || !isInstanceName(app.appId))
                         throw new AppProjectionError('AOTUI_APP_IDENTITY_INVALID',
@@ -387,6 +461,14 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
             for (const [id, stored] of this.reports) if (!this.budgetReportReadable(stored)) this.reports.delete(id);
             const hasReports = this.reports.size > 0;
             const locate = (report: WindowBudgetContent) => this.locateBudgetReport(report, scope, generation);
+            const versionedCapture = this.options.managed && this.versionedPresentation.capture(this.desktop.id, apps.map(original => {
+                const current = this.currentApp(original.installationId);
+                const source = current && this.bindingFor(current);
+                if (!source || !current || original.registrationId !== current.registrationId || original.status !== current.status ||
+                    original.instanceId !== current.instanceId)
+                    throw new AppProjectionError('STATIC_SOURCE_UNAVAILABLE', 'The original authorized App changed during sampling.');
+                return { app: current, ...source, observation: original.appId ? catalog.get(original.appId) ?? collapsedPreviews.get(original.installationId) : undefined };
+            }));
             const render = ({ hints, managementOnly }: WindowPresentation, notice?: BudgetNotice, includeReportTool = false): RenderedWindows => {
                 const messages: MessageWithTimestamp[] = [];
                 const tools: Record<string, Tool> = Object.create(null);
@@ -400,11 +482,11 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                     const prior = previous.get(id)?.displayed;
                     const displayed = { digest, timestamp: prior?.digest === digest ? prior.timestamp : ++nextTimestamp };
                     presentations.set(id, { displayed, ...(bodyBytes === undefined ? {} : { bodyBytes }) });
-                    return displayed.timestamp;
+                    return displayed;
                 };
                 if (appsEnabled && this.instruction !== undefined && !managementOnly)
                     messages.push({ role: 'user', content: this.instruction, timestamp: 1, region: 'static' });
-                if (appsEnabled && !managementOnly)
+                if (appsEnabled && !managementOnly && !versionedCapture)
                     for (const { message } of staticMessages.values()) messages.push(message);
                 const capabilities = appsEnabled
                     ? (Object.keys(desktopToolNames) as DesktopCapability[]).filter(key =>
@@ -442,13 +524,15 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                     }));
                     assertPlan(projected);
                 }
-                const projectionViews: Array<{ content: string; timestamp: number; index: number }> = [];
+                const projectionViews: Array<{ appId: string; instanceId: string; viewInstanceId: string; mode: 'body' | 'hint' | 'collapsed';
+                    content: string; digest: string; timestamp: number; index: number }> = [];
                 const metadataBlocks: string[] = [];
                 for (const tool of projected.tools) {
                     tools[tool.name] = { description: tool.description, inputSchema: jsonSchema(tool.inputSchema) };
                 }
                 for (const view of projected.views) {
                     const isStaticBody = view.static === true && view.kind === 'body';
+                    if (versionedCapture && catalog.get(view.appId)?.views.some(raw => raw.viewInstanceId === view.viewInstanceId && raw.static)) continue;
                     if (isStaticBody && staticMessages.has(view.content)) continue;
                     const key = windowKey(view.appId, view.viewInstanceId);
                     const bytes = Buffer.byteLength(view.content, 'utf8');
@@ -456,14 +540,15 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                         presentation: view.kind === 'collapsed' ? 'note' : view.kind, bytes });
                     if (isStaticBody) {
                         const message: MessageWithTimestamp = { role: 'user', region: 'static',
-                            timestamp: timestamp(key, 'static\0' + view.content, bytes),
+                            timestamp: timestamp(key, 'static\0' + view.content, bytes).timestamp,
                             content: view.content };
                         const installationId = catalogApps.get(view.appId)?.installationId;
                         if (installationId !== undefined) staticMessages.set(view.content, { installationId, message });
                         messages.push(message);
                     } else {
-                        const ts = timestamp(key, 'projection\0' + view.content, view.kind === 'body' ? bytes : undefined);
-                        projectionViews.push({ content: view.content, timestamp: ts, index: projectionViews.length });
+                        const entry = timestamp(key, 'projection\0' + view.content, view.kind === 'body' ? bytes : undefined);
+                        projectionViews.push({ appId: view.appId, instanceId: catalog.get(view.appId)!.instanceId, viewInstanceId: view.viewInstanceId,
+                            mode: view.kind, content: view.content, digest: entry.digest, timestamp: entry.timestamp, index: projectionViews.length });
                     }
                 }
                 if (appsEnabled) {
@@ -499,7 +584,9 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                     metadataBlocks.push(`<aotui_attention app_id="${id}" source="host">\n${noticeText}\n</aotui_attention>`);
                 }
                 projectionViews.sort((left, right) => left.timestamp - right.timestamp || left.index - right.index);
-                const projectionBlocks = [...metadataBlocks, ...projectionViews.map(view => view.content)];
+                const versionedCandidate = versionedCapture?.(projectionViews, () => ++nextTimestamp, managementOnly);
+                if (versionedCandidate) messages.push(...versionedCandidate.staticBlocks.map(block => block.message));
+                const projectionBlocks = [...metadataBlocks, ...(versionedCandidate?.dynamic ?? projectionViews.map(view => view.content))];
                 if (projectionBlocks.length) {
                     const projectionTimestamp = projectionViews.reduce((latest, view) => Math.max(latest, view.timestamp), 0);
                     messages.push({
@@ -509,7 +596,56 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                         content: '<aotui_projection>\n' + projectionBlocks.join('\n\n') + '\n</aotui_projection>',
                     });
                 }
+                const captureRef = Object.freeze({});
+                const originals = apps.map(app => ({ app, binding: this.bindingFor(app) }));
+                const isAuthorized = () => !released && !this.disposed && this.generation === generation && originals.every(({app,binding}) => {
+                    const current = this.currentApp(app.installationId);
+                    const live = current && this.bindingFor(current);
+                    return !!binding && !!live && current?.registrationId === app.registrationId && current?.instanceId === app.instanceId &&
+                        live.sourceRef === binding.sourceRef && live.authorizationProof === binding.authorizationProof;
+                });
+                const samples: AotuiSampleEvidence[] = [];
+                const toolBindings = new Map<string,AotuiSourceBinding>();
+                for (const {app,binding: source} of originals) {
+                    if (!source || app.status !== 'running') continue;
+                    const observed = catalog.get(app.appId);
+                    const preview = collapsedPreviews.get(app.installationId);
+                    const sample = observed?.sample ?? preview?.sample;
+                    if (!sample) continue;
+                    const target = {desktopId:this.desktop.id, installationId:app.installationId, registrationId:app.registrationId, appId:app.appId, instanceId:app.instanceId};
+                    const selected = projected.adoption.apps.find(a => a.appId === app.appId && a.instanceId === app.instanceId);
+                    const views = (observed?.views ?? []).map((view): RenderedViewEvidence => {
+                        const rendered = projected.views.find(v => v.appId === app.appId && v.viewInstanceId === view.viewInstanceId);
+                        const actualTools = selected?.views.find(v => v.viewId === view.id)?.toolIds ?? [];
+                        const toolNames = projected.tools.filter(t => t.route?.appId === app.appId && actualTools.includes(t.route.toolId)).map(t => t.name);
+                        for (const tool of toolNames) toolBindings.set(tool, source);
+                        return {viewId:view.id, viewInstanceId:view.viewInstanceId, viewType:view.type, presentation:rendered?.kind ?? 'omitted',
+                            hasBusinessBody: !managementOnly && rendered?.kind === 'body' && !view.static && Boolean(view.body?.trim()),
+                            toolNames, refIds:selected?.refs.filter(r=>r.viewId===view.id).map(r=>r.refId) ?? []};
+                    });
+                    samples.push({target,source,status:observed ? 'observed' : 'preview',sample,views});
+                }
+                const sampleCurrent = () => isAuthorized() && samples.every(s => {
+                    const access = this.desktop.getRunningApp(s.target.appId,s.target.instanceId);
+                    return access.status === 'ready' && access.app.isSampleCurrent?.(s.sample) === true;
+                });
+                const sendable = () => sampleCurrent() && (versionedCandidate?.canSend() ?? true);
+                const sidecar = this.options.managed ? {captureRef, isCurrent:sendable, messages:messages.map((message,index) => {
+                    const proof = Object.freeze({});
+                    const region = message.region ?? 'session';
+                    const block = region === 'static' ? versionedCandidate?.staticBlocks.find(entry => entry.message === message) : undefined;
+                    const staticEntry = block && { sourceRef:block.sourceRef, installationId:block.installationId, key:block.key, namespace:block.namespace,
+                        digest:block.digest, kind:block.kind, version:block.version, observedRevision:block.observedRevision, origin:block.origin };
+                    this.sourceProofs.set(proof, {captureRef, inspect: () => sampleCurrent() && (versionedCandidate?.isCurrent() ?? true) ?
+                        {region,samples:region === 'projection' && !managementOnly ? samples : [],toolBindings,staticEntry,
+                            reducibleStaticBytes:versionedCandidate?.staticHighWaterBytes ?? 0} : undefined});
+                    return {index,proof,retention:'protected' as const};
+                })} : undefined;
                 const context: DrivenSourceContext = {
+                    ...(sidecar && { sidecar, requiresPresentationRebuild:versionedCandidate?.requiresRebuild === true, confirmAcceptedPresentation: confirmed => {
+                        if (confirmed.captureRef === captureRef && confirmed.batchRef && confirmed.finalWireProof &&
+                            confirmed.attempt.purpose === 'business' && confirmed.attempt.mode === 'normal' && isAuthorized()) versionedCandidate?.confirm();
+                    }}),
                     messages, tools, preserveTools: true, toolsSettlingOnAbort,
                     release: () => {
                         const issues = owner.release();
@@ -542,7 +678,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                         }
                         if (!managementOnly) {
                             this.presentations = presentations;
-                            this.staticMessages = staticMessages;
+                            if (!versionedCapture) this.staticMessages = staticMessages;
                             this.presentationTime = nextTimestamp;
                         }
                         for (const [installationId, signal] of attention) {
@@ -552,7 +688,16 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
                         adopted = context;
                         this.reportCleanupIssues(cleanup);
                     },
+                    ...(this.options.managed && {executeManagedTool: async (intent, args, signal) => {
+                        const name = intent.publicToolName;
+                        if (!binding || adopted !== context || !turn.isCurrent || !isAuthorized() || !Object.hasOwn(tools,name))
+                            return this.rejectManaged(binding, intent, {code:'TURN_NOT_ACTIVE',message:'The original authorized Turn or Tool is unavailable.'});
+                        const tool = projected.tools.find(t => t.name === name);
+                        if (!tool) return this.rejectManaged(binding, intent, { code:'TOOL_NOT_AVAILABLE',message:'The original Tool was unavailable.' });
+                        return this.managedNative(binding, projected.adoption, turn, tool, args, intent, signal);
+                    }}),
                     executeTool: async (name, args, callId, signal) => {
+                        if (this.options.managed) return unavailable(name,callId,'MANAGED_EXECUTION_REQUIRED','Use the original committed Tool intent.');
                         if (released || this.disposed) return name in tools ? unavailable(name, callId, 'SEMANTIC_CONTEXT_RELEASED', 'This context was released. Obtain a new context.') : undefined;
                         if (adopted !== context) return name in tools ? unavailable(name, callId, 'SEMANTIC_CONTEXT_NOT_ADOPTED', 'Adopt this prepared context before invoking its tools.') : undefined;
                         const active = turn;
@@ -665,6 +810,57 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
         return { toolName: BUDGET_TOOL, toolCallId: callId, outcomeStatus: 'succeeded', result };
     }
 
+    private rejectManaged(bound: StandardBinding | undefined, intent: AcceptedToolIntent, issue: Issue): ManagedToolExecution {
+        if (!bound) return {status:'needs-recording', result:unavailable(intent.publicToolName,intent.toolCallId,issue.code,issue.message),
+            fact:{kind:'not-dispatched',issue}};
+        const record = bound.rejectManagedNative(intent.toolCallId,intent,issue);
+        return record.status === 'committed' ? {status:'recorded',executionRecordRef:record.recordRef,
+            result:unavailable(intent.publicToolName,intent.toolCallId,issue.code,issue.message)} : record;
+    }
+
+    private async managedNative(bound: StandardBinding, adoption: PresentationAdoption, turn: Turn<never>, tool: NativeTool,
+        input: unknown, intent: AcceptedToolIntent, signal: AbortSignal): Promise<ManagedToolExecution> {
+        const name = tool.name, id = intent.toolCallId;
+        const revision = this.windowRevision;
+        const current = () => this.windowRevision === revision && turn.isCurrent && !signal.aborted && !this.disposed;
+        const route = adoption.systemRoutes.find(r => r.name === name);
+        const captured = route ? captureSystemInput(tool,input) : undefined;
+        if (captured?.status === 'rejected') return this.rejectManaged(bound,intent,captured.issue);
+        const args = captured?.value ?? input;
+        const guarded = {operation:intent, signal, isCurrent:current};
+        const recordLocal = (action: Parameters<StandardBinding['executeManagedLocal']>[2], execute:()=>ToolResult, isCurrent = current): ManagedToolExecution => {
+            const local = bound.executeManagedLocal(id,{...guarded,isCurrent},action,() => {
+                const value = execute();
+                return {value,result: value.error ? {status:'rejected' as const,issue:value.error} :
+                    {status:'completed' as const,result:{success:true as const,data:value.result as JsonObject}}};
+            });
+            if (local.status === 'unconfirmed') return local;
+            if (local.status === 'rejected') return {status:'recorded', executionRecordRef:local.executionRecordRef,
+                result:{...unavailable(name,id,local.issue.code,local.issue.message),outcomeStatus:local.outcomeStatus ?? 'rejected'}};
+            return {status:'recorded',executionRecordRef:local.executionRecordRef,result:local.value};
+        };
+        if (name === BUDGET_TOOL) {
+            const parsed = captureSystemInput(tool,input);
+            if (parsed.status === 'rejected') return this.rejectManaged(bound,intent,parsed.issue);
+            const key = parsed.value.report_id;
+            const report = typeof key === 'string' ? this.reports.get(key) : undefined;
+            if (!report || !this.budgetReportReadable(report)) return this.rejectManaged(bound,intent,{code:'WINDOW_BUDGET_REPORT_UNAVAILABLE',message:'Use the current report.'});
+            return recordLocal({kind:'read_window_budget',effectiveArgs:parsed.value},()=>this.readBudget(tool,args,id),
+                () => current() && this.budgetReportReadable(report));
+        }
+        const target = route && 'targets' in route && object(args) ? route.targets.find(candidate =>
+            'appId' in candidate && candidate.appId === args.app_id && (!('viewId' in candidate) || candidate.viewId === args.view_id)) : undefined;
+        const notes = target && 'instanceId' in target ? this.windowNotes.get(target.instanceId) : undefined;
+        const windowState = target ? {appCollapsed:notes?.has('') ?? false,...('viewInstanceId' in target ?
+            {viewCollapsed:notes?.has(String(target.viewInstanceId)) ?? false} : {})} : undefined;
+        const answer = await bound.invokeNative(name,args,id,{operation:intent,signal,windowState,inspectRefAudience:'model',consoleAvailable:false});
+        if (answer.status === 'unconfirmed') return answer;
+        if (answer.status === 'needs-local-apply') return recordLocal(answer.transition,
+            ()=>this.presentNativeResult(answer.transition,name,id,args,revision,turn,signal));
+        return {status:'recorded',executionRecordRef:answer.executionRecordRef,
+            result:this.presentNativeResult(answer.result,name,id,args,revision,turn,signal)};
+    }
+
     private async nativeResult(bound: StandardBinding, adoption: PresentationAdoption, turn: Turn<never>, tool: NativeTool, input: unknown,
         callId: string, signal?: AbortSignal, inspectOptions?: { inspectRefAudience?: 'model' | 'program'; consoleAvailable?: boolean }): Promise<ToolResult> {
         const name = tool.name;
@@ -688,10 +884,17 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
             });
         };
         const revision = this.windowRevision;
-        const answer = await invoke();
+        return this.presentNativeResult(await invoke(),name,callId,args,revision,turn,signal);
+    }
+
+    private presentNativeResult(answer: StandardInvocationResult, name: string, callId: string, args: unknown,
+        revision: symbol, turn: Turn<never>, signal?: AbortSignal): ToolResult {
         const success = (result: unknown): ToolResult => ({ toolName: name, toolCallId: callId, outcomeStatus: 'succeeded', result });
         switch (answer.kind) {
-            case 'rejected': return unavailable(name, callId, answer.issue.code, answer.issue.message);
+            case 'rejected':
+                return {toolName:name,toolCallId:callId,outcomeStatus: 'outcomeStatus' in answer && answer.outcomeStatus === 'failed' ? 'failed' :
+                    'outcomeStatus' in answer && answer.outcomeStatus === 'unknown' ? 'unknown' : 'rejected',
+                    error:{code:answer.issue.code,message:answer.issue.message}};
             case 'invocation': {
                 const called = this.routedResult(name, callId, answer.result);
                 if (answer.removal && called.result.outcomeStatus === 'succeeded') {
@@ -738,7 +941,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
     setAppsEnabled(enabled: boolean): void {
         if (this.disposed || this.appsEnabled === enabled) return;
         this.appsEnabled = enabled;
-        if (!enabled) { this.pendingAttention.clear(); this.resetStaticPresentation(); }
+        if (!enabled) { this.pendingAttention.clear(); this.versionedPresentation.clear(); this.resetStaticPresentation(); }
         this.invalidateContexts();
     }
     private invalidateContexts(): void {
@@ -751,6 +954,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
     /** Rebuild the next request's Static prefix after the Host compacts its history. */
     resetStaticPresentation(): void {
         this.staticMessages.clear();
+        this.versionedPresentation.reset();
         this.staticRevision = Symbol();
     }
     setAppEnabled(installationId: string, enabled: boolean): void {
@@ -758,6 +962,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
         if (enabled) this.disabledApps.delete(installationId);
         else {
             this.disabledApps.add(installationId);
+            this.versionedPresentation.purge(installationId);
             this.pendingAttention.delete(installationId);
             for (const [content, entry] of this.staticMessages) {
                 if (entry.installationId === installationId) this.staticMessages.delete(content);
@@ -777,7 +982,7 @@ export class SemanticAOTUIDrivenSource implements ContextDrivenSource {
     dispose(): Promise<void> {
         if (this.closing) return this.closing;
         this.closing = Promise.resolve().then(() => this.consoleExecutor.dispose());
-        this.disposed = true; this.generation++; this.presentations.clear();
+        this.disposed = true; this.generation++; this.presentations.clear(); this.versionedPresentation.clear();
         this.resetStaticPresentation();
         const cleanup = [...this.contexts].flatMap(owner => owner.release());
         this.pendingAttention.clear();

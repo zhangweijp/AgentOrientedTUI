@@ -1,2 +1,2 @@
-export { SemanticAOTUIDrivenSource, type SemanticAOTUIDrivenSourceOptions } from './semantic-aotui-driven-source.js';
+export { SemanticAOTUIDrivenSource, type SemanticAOTUIDrivenSourceOptions, type AotuiSourceBinding, type ManagedAotuiSource, type AttentionTargetPreparation, type AttentionTargetResult, type RenderedViewEvidence, type AotuiSampleEvidence } from './semantic-aotui-driven-source.js';
 export { createNodeScopedConsoleExecutor, type ScopedConsoleExecutor, type NodeConsoleOptions } from './console/node-process.js';
