@@ -1,9 +1,14 @@
 
 # Valid entries
 **/node_modules/
-docs/
+demo-apps/*/docs/
 packages
 .DS_Store
+
+# Environment
+.env
+.env.*
+!.env.example
 
 # Python
 **/__pycache__/
@@ -30,6 +35,7 @@ packages
 
 # agent
 .agent
+.agents
 .claude
 .gemini
 .trae
