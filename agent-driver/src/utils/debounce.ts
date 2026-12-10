@@ -1,30 +1,16 @@
-/**
- * @aotui/agent-driver - Debounce Utility
- * 
- * 信号防抖工具，避免短时间内多次触发 LLM 调用
- */
-
-/**
- * 创建防抖函数
- * 
- * @param fn - 要防抖的函数
- * @param delayMs - 延迟时间 (ms)
- * @returns 防抖后的函数
- */
-export function debounce<T extends (...args: any[]) => void>(
-    fn: T,
-    delayMs: number
-): T & { cancel(): void } {
-    let timeoutId: NodeJS.Timeout | null = null;
+/** Coalesce updates at the trailing edge, optionally bounded by the first update's deadline. */
+export function debounce<T extends (...args: any[]) => void>(fn: T, delayMs: number, maxWaitMs?: number) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let deadline: number | undefined;
     const cancel = () => {
-        if (timeoutId !== null) clearTimeout(timeoutId);
-        timeoutId = null;
+        clearTimeout(timer);
+        timer = undefined;
+        deadline = undefined;
     };
     return Object.assign((...args: Parameters<T>) => {
-        cancel();
-        timeoutId = setTimeout(() => {
-            timeoutId = null;
-            fn(...args);
-        }, delayMs);
-    }, { cancel }) as T & { cancel(): void };
+        if (maxWaitMs !== undefined) deadline ??= performance.now() + maxWaitMs;
+        clearTimeout(timer);
+        const delay = deadline === undefined ? delayMs : Math.min(delayMs, Math.max(0, deadline - performance.now()));
+        timer = setTimeout(() => { cancel(); fn(...args); }, delay);
+    }, { cancel, armed: () => timer !== undefined });
 }

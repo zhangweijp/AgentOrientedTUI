@@ -5,6 +5,7 @@ import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { createOpenRouter } from '@openrouter/ai-sdk-provider';
 import { loadOptionalSetting, type FetchFunction } from '@ai-sdk/provider-utils';
+import { isDeepStrictEqual } from 'node:util';
 import { createParser } from 'eventsource-parser';
 import type { LanguageModel } from 'ai';
 import type { LLMConfig } from './interfaces.js';
@@ -34,6 +35,15 @@ export function validateModelConfig(config: LLMConfig): void {
     if (typeof config.model !== 'string' || !config.model.trim()) {
         throw new Error('A nonempty model ID is required.');
     }
+    if (config.credentialMode === 'explicit') {
+        if (typeof config.apiKey !== 'string' || !config.apiKey.trim() || typeof config.provider.baseURL !== 'string' || !config.provider.baseURL.trim())
+            throw new Error('Explicit model configuration requires both an API key and an endpoint.');
+        new URL(config.provider.baseURL);
+    }
+    if (config.provider.openRouterFreeOnly && (id !== 'openrouter' || !/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+:free$/.test(config.model)))
+        throw new Error('OpenRouter zero-cost routing requires an exact provider/model:free selection.');
+    if (config.provider.openRouterFreeOnly && resolveProviderEndpoint(id, config.provider.baseURL).baseURL?.replace(/\/$/, '') !== PROVIDER_BASE_URLS.get('openrouter'))
+        throw new Error('OpenRouter zero-cost routing requires the official OpenRouter endpoint.');
     const tools = config.provider.openaiResponsesTools;
     if (tools !== undefined) {
         const { baseURL } = resolveProviderEndpoint(id, config.provider.baseURL);
@@ -63,7 +73,7 @@ export function createLanguageModelWithChatFetch(config: LLMConfig, chatFetch?: 
     requestFetch?: FetchFunction): Extract<LanguageModel, { specificationVersion: 'v3' }> {
     validateModelConfig(config);
     const { id: providerId, baseURL, headers } = config.provider;
-    const apiKey = config.apiKey || getApiKeyFromEnv(providerId);
+    const apiKey = config.credentialMode === 'explicit' ? config.apiKey : config.apiKey || getApiKeyFromEnv(providerId);
     if (!apiKey) {
         throw new Error(
             `API key not found for provider: ${providerId}. ` +
@@ -71,7 +81,17 @@ export function createLanguageModelWithChatFetch(config: LLMConfig, chatFetch?: 
         );
     }
 
-    return buildProvider(providerId, apiKey, baseURL, headers, chatFetch ?? requestFetch, requestFetch).languageModel(config.model);
+    const checkedFetch = (next?: FetchFunction): FetchFunction | undefined => config.provider.openRouterFreeOnly
+        ? async (url, init) => {
+            const endpoint = url instanceof Request ? url.url : String(url);
+            if (endpoint !== PROVIDER_BASE_URLS.get('openrouter') + '/chat/completions')
+                throw new Error('The OpenRouter zero-cost request targets an unverified endpoint.');
+            if (typeof init?.body !== 'string') throw new Error('OpenRouter zero-cost routing requires a verifiable JSON body.');
+            verifyOpenRouterFreeRequest(config, JSON.parse(init.body));
+            return (next ?? globalThis.fetch)(url, { ...init, redirect: 'error' });
+        } : next;
+    return buildProvider(providerId, apiKey, baseURL, headers, checkedFetch(chatFetch ?? requestFetch), checkedFetch(requestFetch),
+        config.provider.openRouterFreeOnly).languageModel(config.model);
 }
 
 export function observeChatStreamEnd() {
@@ -111,6 +131,7 @@ function buildProvider(
     headers: Record<string, string> | undefined,
     chatFetch?: FetchFunction,
     requestFetch?: FetchFunction,
+    freeOnly = false,
 ) {
     const { baseURL } = resolveProviderEndpoint(providerId, customBaseURL);
     switch (providerId) {
@@ -139,6 +160,7 @@ function buildProvider(
                 baseURL,
                 headers,
                 compatibility: 'strict',
+                ...(freeOnly && { extraBody: { provider: freeRoutingPolicy(), modalities: ['text'] } }),
                 fetch: requestFetch,
             });
         default: {
@@ -158,6 +180,20 @@ function buildProvider(
             });
         }
     }
+}
+
+function freeRoutingPolicy() {
+    return { allow_fallbacks: false, require_parameters: true, max_price: { prompt: 0, completion: 0, request: 0, image: 0 } };
+}
+
+export function verifyOpenRouterFreeRequest(config: LLMConfig, body: Record<string, unknown>): void {
+    if (!config.provider.openRouterFreeOnly) return;
+    if (body.model !== config.model || !isDeepStrictEqual(body.provider, freeRoutingPolicy()) ||
+        !isDeepStrictEqual(body.modalities, ['text']) || ['models','route','plugins','web_search_options','transforms','audio','image_config']
+            .some(field => body[field] !== undefined) || !Array.isArray(body.messages) ||
+        body.messages.some(message => Array.isArray(message?.content) && message.content.some((part: { type?: string }) => part?.type !== 'text')) ||
+        (body.tools !== undefined && (!Array.isArray(body.tools) || body.tools.some(tool => tool?.type !== 'function'))))
+        throw new Error('The encoded OpenRouter request exceeds the selected zero-cost text routing policy.');
 }
 
 export function isOpenAIResponsesEndpoint(baseURL: string): boolean {

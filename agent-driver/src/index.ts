@@ -35,3 +35,5 @@ export type {
     MeasureModelRequest,
     FittedModelRequest,
 } from './core/interfaces.js';
+
+export type * from './core/managed-contracts.js';

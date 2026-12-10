@@ -13,17 +13,23 @@
  * - **可扩展**: 易于添加新的 ContextDrivenSource
  */
 
-import { asSchema, type ModelMessage, type Tool } from 'ai';
+import { randomUUID } from 'node:crypto';
+import { asSchema, type ModelMessage, type ToolModelMessage, type Tool } from 'ai';
 import type {
     ContextDrivenSource,
     DrivenSourceContext,
     MessageWithTimestamp,
     FittedModelRequest,
+    ModelInputMeasurement,
     ToolResult,
     ToolOutcomeStatus,
     AgentDriverConfig,
     AgentState,
 } from './interfaces.js';
+import type { AcceptedToolIntent, DriverCleanupEvidence, DriverDrainOptions, DriverIssue, DriverQuiescence, DriverWorkState,
+    ManagedToolExecution } from './managed-contracts.js';
+import type { SourceSidecar, SourceContribution, RunPermit } from './managed-contracts.js';
+import { committed, validateManagedConfig, ManagedRunExecution, ManagedRequest, ManagedFailure, fail, asIssue, rejectedTool, type CommittedResponse } from './managed-execution.js';
 import { debounce } from '../utils/debounce.js';
 import { Logger } from '../utils/logger.js';
 import { LLMClient, inputBudgetExceeded, isConfirmedContextOverflowError, ModelInputError } from './llm-client.js';
@@ -44,12 +50,19 @@ interface CapturedSourceContext {
     source: ContextDrivenSource;
     context: DrivenSourceContext;
     release?: DrivenSourceContext['release'];
+    version?: number;
+    resourceRef?: string;
+    waitForRelease?: DrivenSourceContext['waitForRelease'];
 }
 
 interface ToolExecutionRoute {
     source: ContextDrivenSource;
     executeTool?: DrivenSourceContext['executeTool'];
     settlesOnAbort: boolean;
+    executeManagedTool?: DrivenSourceContext['executeManagedTool'];
+    executor: DrivenSourceContext;
+    driverArmed: boolean;
+    version?: number;
 }
 type InputMeasure = NonNullable<Awaited<ReturnType<LLMClient['createInputMeasurement']>>>;
 type ToolBatch = { assistant: ModelMessage; results: readonly ToolResult[]; feedbackSource?: ContextDrivenSource; routes: ReadonlyMap<string, ToolExecutionRoute> };
@@ -74,7 +87,7 @@ function createToolTurn() {
 
 type ToolTurn = ReturnType<typeof createToolTurn>;
 
-function recoveryHistory(messages: readonly MessageWithTimestamp[]): MessageWithTimestamp[] {
+function recoveryHistory(messages: readonly MessageWithTimestamp[], onPair?: (copy: MessageWithTimestamp, source: MessageWithTimestamp) => void): MessageWithTimestamp[] {
     const allowed = messages.filter(message =>
         message.region === undefined || message.region === 'session' ||
         (message.role === 'system' && message.region === 'static'));
@@ -82,7 +95,7 @@ function recoveryHistory(messages: readonly MessageWithTimestamp[]): MessageWith
     const session = allowed
         .filter(message => message.region === undefined || message.region === 'session')
         .sort((a, b) => a.timestamp - b.timestamp);
-    const paired = pairHistoryToolMessages(session);
+    const paired = pairHistoryToolMessages(session, undefined, onPair);
     let latestUser: MessageWithTimestamp | undefined;
     for (let index = paired.length - 1; index >= 0; index -= 1) {
         if (paired[index]?.role === 'user') { latestUser = paired[index]; break; }
@@ -115,11 +128,24 @@ export class AgentDriver {
     private readonly driverId: number;
     private sources: ContextDrivenSource[];
     private unsubscribers: (() => void)[] = [];
-    private updateDebounced: (() => void) & { cancel(): void };
+    private updateDebounced: ReturnType<typeof debounce<() => void>>;
     private logger: Logger;
     private config: AgentDriverConfig;
     private llmClient: LLMClient;
     private sourceEnabledMap = new Map<string, boolean>();
+    private readonly sourceVersions = new Map<string, number>();
+    private admission?: AbortController;
+    private preparing = false;
+    private parked = false;
+    private acceptingUpdates = true;
+    private activeManaged?: ManagedRunExecution;
+    private settling = false;
+    private held?: { owner: ManagedRunExecution; issue: DriverIssue; committed: boolean };
+    private lastCleanup: DriverCleanupEvidence[] = [];
+    private readonly reconciledCleanup: DriverCleanupEvidence[] = [];
+    private readonly cleanupFailures: DriverCleanupEvidence[] = [];
+    private readonly workListeners = new Set<() => void>();
+    private readonly outstanding = new Set<Promise<unknown>>();
 
     // 状态机
     private state: AgentState = 'idle';
@@ -137,6 +163,7 @@ export class AgentDriver {
     private disposed = false;
 
     constructor(config: AgentDriverConfig) {
+        if (config.managed) validateManagedConfig(config.managed);
         this.config = config;
         this.sources = config.sources;
         this.logger = new Logger('AgentDriver');
@@ -151,11 +178,11 @@ export class AgentDriver {
             this.handleUpdate().catch((error) => {
                 this.logger.error('Error in debounced handleUpdate:', error);
             });
-        }, debounceMs);
+        }, debounceMs, config.managed?.maxWaitMs);
 
         try {
             this.setupUpdateListeners();
-            this.start();
+            if (!config.managed) this.start();
         } catch (error) {
             this.running = false;
             try { this.dispose(); }
@@ -188,9 +215,10 @@ export class AgentDriver {
     }
 
     setSourceEnabled(sourceName: string, enabled: boolean): void {
+        if (this.sourceEnabledMap.get(sourceName) !== enabled) this.sourceVersions.set(sourceName, (this.sourceVersions.get(sourceName) ?? 0) + 1);
         this.sourceEnabledMap.set(sourceName, enabled);
         if (!enabled && this.runningTool?.source === sourceName) this.runningTool.controller.abort();
-        if (this.running) this.updateDebounced();
+        if (this.running || this.config.managed && this.acceptingUpdates) this.signalUpdate();
     }
 
     private getActiveSources(): ContextDrivenSource[] {
@@ -208,7 +236,7 @@ export class AgentDriver {
         this.sources.forEach((source) => {
             const unsubscribe = source.onUpdate(() => {
                 this.logger.debug(`Update signal from source: ${source.name}`);
-                if (!this.disposed && (subscribing || this.running)) this.updateDebounced();
+                if (!this.disposed && (subscribing || this.running || this.config.managed && this.acceptingUpdates)) this.signalUpdate();
             });
             this.unsubscribers.push(unsubscribe);
         });
@@ -219,11 +247,20 @@ export class AgentDriver {
 
     private async collectMessages(captured: readonly CapturedSourceContext[], management: CapturedSourceContext | undefined,
         batch?: ToolBatch, feedback?: object, notices: readonly string[] = []) {
-        const history = captured.flatMap(item => item === management ? [] : item.context.messages);
+        const origins = new Map<MessageWithTimestamp, { sidecar: SourceSidecar; index: number }>();
+        const read = ({ context }: CapturedSourceContext) => context.messages.map((message, index) => {
+            if (!this.config.managed || !context.sidecar) return message;
+            const metadata = context.sidecar.messages.filter(entry => entry.index === index);
+            const copy = { ...message, ...(message.role === 'user' && (message.region ?? 'session') === 'session' &&
+                metadata.length > 0 && metadata.every(entry => entry.retention === 'settled') && { settledPrefix: true as const }) };
+            origins.set(copy, { sidecar: context.sidecar, index });
+            return copy;
+        });
+        const history = captured.flatMap(item => item === management ? [] : read(item));
         if (batch) {
             const { assistant, results, feedbackSource, routes } = batch;
             const identical = JSON.stringify(assistant.content);
-            for (let index = history.length - 1; index >= 0; index--) {
+            for (let index = this.config.managed ? -1 : history.length - 1; index >= 0; index--) {
                 const message = history[index]!;
                 if (message.role === 'assistant' && JSON.stringify(message.content) === identical) { history.splice(index, 1); break; }
             }
@@ -232,7 +269,10 @@ export class AgentDriver {
             history.push({ ...assistant, timestamp: time },
                 { ...attachTrustedToolOutcomes(toolMessage, results), timestamp: time + 1 });
         }
-        const allMessages = management ? [...management.context.messages, ...recoveryHistory(history)] : [...history];
+        const allMessages = management ? [...read(management), ...recoveryHistory(history, (copy, original) => {
+            const origin = origins.get(original);
+            if (origin) origins.set(copy, origin);
+        })] : [...history];
         if (notices.length) allMessages.unshift({ role: 'user', region: 'projection', timestamp: 0,
             content: 'Optional tools unavailable for this request.\n' + notices.join('\n') });
         for (const message of allMessages) validateContextMessage(message);
@@ -240,16 +280,35 @@ export class AgentDriver {
         const normalizedTimedMessages = allMessages.filter(message => message.role !== 'assistant' ||
             (typeof message.content === 'string' ? message.content.trim().length > 0 : message.content.length > 0));
 
-        return assembleContextRegions(normalizedTimedMessages, management ? [] : this.stableOrder, warning => this.logger.warn(warning));
+        const result = assembleContextRegions(normalizedTimedMessages, management ? [] : this.stableOrder,
+            warning => this.logger.warn(warning), Boolean(this.config.managed));
+        const contributions: SourceContribution[] = [];
+        const settled = new Set<number>();
+        const protectedIndices = new Set<number>();
+        for (const { original, messageIndex, textRange } of result.positions) {
+            const origin = origins.get(original);
+            if (!origin) continue;
+            for (const entry of origin.sidecar.messages) {
+                if (entry.index !== origin.index) continue;
+                contributions.push({ captureRef: origin.sidecar.captureRef, proof: entry.proof, messageIndex, ...(textRange && { textRange }) });
+                if (entry.retention === 'settled' && messageIndex < result.activeTailStart) settled.add(messageIndex);
+                else protectedIndices.add(messageIndex);
+            }
+        }
+        for (const index of protectedIndices) settled.delete(index);
+        return { ...result, contributions, settled };
     }
 
     /** Capture once per source; never silently replace a failed atomic capture. */
-    private async captureContexts(retained: CapturedSourceContext[], signal?: AbortSignal): Promise<void> {
+    private async captureContexts(retained: CapturedSourceContext[], signal?: AbortSignal, business = true): Promise<void> {
         for (const source of this.getActiveSources()) {
             signal?.throwIfAborted();
             try {
+                const version = this.sourceVersions.get(source.name);
                 const context = await this.captureSource(source, signal);
-                retained.push({ source, context, release: context.release?.bind(context) });
+                if (business && this.activeManaged) for (const entry of context.sidecar?.messages ?? []) this.activeManaged.candidates.add(entry.proof);
+                retained.push({ source, context, version, resourceRef: this.config.managed ? randomUUID() : undefined,
+                    release: context.release?.bind(context), waitForRelease: context.waitForRelease?.bind(context) });
             } catch (error) {
                 this.logger.error(`Failed to capture context from ${source.name}:`, error);
                 // An atomic source is part of the current working state. A failed
@@ -293,13 +352,18 @@ export class AgentDriver {
             owners.delete(name);
         }
         const assembled = await this.collectMessages(captured, management, batch, feedback, notices);
-        const messages = applyToolResultBudget(
+        const limit = budgetOptions?.singleResultLimitBytes ?? MAX_MODEL_TOOL_RESULT_BYTES;
+        const messages = this.config.managed && budgetOptions?.omitAllToolPayloads
+            ? assembled.messages.map((message, index) => applyToolResultBudget([message], limit,
+                { omitAllPayloads: assembled.settled.has(index) })[0]!)
+            : applyToolResultBudget(
             assembled.messages,
             budgetOptions?.singleResultLimitBytes ?? MAX_MODEL_TOOL_RESULT_BYTES,
             { omitAllPayloads: budgetOptions?.omitAllToolPayloads },
         );
         return { selected, tools, routes, owners, preserveTools, managementOnly: Boolean(management),
-            order: assembled.order, messages };
+            order: assembled.order, messages, projection: assembled.projection,
+            sources: assembled.contributions.filter(entry => messages[entry.messageIndex] === assembled.messages[entry.messageIndex]) };
     }
 
     private collectTools(selected: readonly CapturedSourceContext[]) {
@@ -324,7 +388,8 @@ export class AgentDriver {
                 owners.set(name, owner);
                 // Provider-executed capabilities and history registrations are never Source executors.
                 if (tool.type === 'provider') routes.delete(name);
-                else routes.set(name, { source, executeTool, settlesOnAbort: context.toolsSettlingOnAbort?.has(name) === true });
+                else routes.set(name, { source, executeTool, executor: context, executeManagedTool: context.executeManagedTool?.bind(context),
+                    version: owner.version, driverArmed: context.driverArmedTools?.has(name) === true, settlesOnAbort: context.toolsSettlingOnAbort?.has(name) === true });
             }
         }
         return { tools, routes, owners, preserveTools: selected.some(({ context }) => context.preserveTools) };
@@ -347,29 +412,151 @@ export class AgentDriver {
         batch?: ToolBatch,
         sealedFeedback?: object,
         budgetOptions?: { omitAllToolPayloads?: boolean },
-    ): Promise<FittedModelRequest | undefined> {
+    ): Promise<(FittedModelRequest & { normalMeasurement?: ModelInputMeasurement }) | undefined> {
         const owner = captured.find(item => item.context.fitModelBudget && (!batch?.feedbackSource || batch.feedbackSource === item.source));
         if (!owner) return;
-        const fit = await owner.context.fitModelBudget!(async (candidate, feedback) =>
-            this.measureContexts(measure, captured.map(item => item === owner ? { source: owner.source, context: candidate } : item),
-                batch, sealedFeedback ?? feedback, budgetOptions), !!batch && !sealedFeedback);
+        let normalMeasurement: ModelInputMeasurement | undefined;
+        const fit = await owner.context.fitModelBudget!(async (candidate, feedback) => {
+            const measured = await this.measureContexts(measure, captured.map(item => item === owner ? { source: owner.source, context: candidate } : item),
+                batch, sealedFeedback ?? feedback, budgetOptions);
+            if (!candidate.managementOnly && measured.estimated > measured.inputLimit &&
+                (!normalMeasurement || measured.estimated < normalMeasurement.estimated)) normalMeasurement = measured;
+            return measured;
+        }, !!batch && !sealedFeedback);
         if (fit.context) {
             owner.release ??= owner.context.release?.bind(owner.context);
             owner.context = fit.context;
         }
-        return fit;
+        return { ...fit, normalMeasurement };
     }
 
     private async releaseContexts(retained: CapturedSourceContext[]): Promise<boolean> {
         let failed = false;
-        for (const { source, context, release } of retained.reverse()) {
+        const owner = this.activeManaged;
+        for (const entry of retained.reverse()) {
+            const { source, context, release } = entry;
+            const ref = entry.resourceRef ?? source.name;
+            let released = true;
             try { await (release ?? context.release?.bind(context))?.(); }
             catch (error) {
-                failed = true;
+                released = false;
+                const issue = asIssue(error, 'E_CONTEXT_RELEASE');
+                if (owner) owner.observeCleanup({ stage: 'context', state: 'failed', issue }, ref);
+                else this.cleanupFailures.push({ stage: 'context', state: 'failed', resourceRef: ref, issue });
                 this.logger.error(`Failed to release context from ${source.name}:`, error);
             }
+            if (owner && entry.waitForRelease) {
+                const observeRelease = async () => {
+                    const facts = await entry.waitForRelease!();
+                    const latest = new Map<string, DriverCleanupEvidence>();
+                    for (const fact of facts) {
+                        const key = fact.resourceRef ?? ref;
+                        owner.observeCleanup(fact, key);
+                        latest.set(key, fact);
+                    }
+                    if (latest.size && [...latest.values()].every(fact => fact.state === 'released')) {
+                        owner.observeCleanup({ stage: 'context', state: 'released' }, ref);
+                        owner.releaseObservers.delete(ref);
+                        return true;
+                    }
+                    return latest.size ? false : released;
+                };
+                try { released = await observeRelease(); }
+                catch (error) {
+                    owner.observeCleanup({ stage: 'context', state: 'unconfirmed', issue: asIssue(error, 'E_RELEASE_UNCONFIRMED') }, ref);
+                    released = false;
+                }
+                if (!released) owner.releaseObservers.set(ref, observeRelease);
+            }
+            if (released) owner?.observeCleanup({ stage: 'context', state: 'released' }, ref);
+            else if (owner && !owner.unconfirmedResources.has(ref))
+                owner.observeCleanup({ stage: 'context', state: 'unconfirmed', issue: { code: 'E_RELEASE_UNCONFIRMED', message: 'Source resources remain held.' } }, ref);
+            failed ||= !released;
         }
         return failed;
+    }
+
+    private checkCaptured(contexts: readonly CapturedSourceContext[]): void {
+        if (contexts.some(item => this.sourceEnabledMap.get(item.source.name) === false ||
+            this.sourceVersions.get(item.source.name) !== item.version || item.context.sidecar?.isCurrent?.() === false)) {
+            fail('E_SOURCE_REVOKED', 'An input source changed eligibility after capture.');
+        }
+    }
+
+    private async executeCommittedTools(owner: ManagedRunExecution, accepted: CommittedResponse,
+        calls: readonly {args: unknown}[], routes: ReadonlyMap<string, ToolExecutionRoute>, turn: ToolTurn, signal: AbortSignal) {
+        const results: ToolResult[] = [], records: string[] = [];
+        for (const [index, intent] of accepted.intents.entries()) {
+            const route = routes.get(intent.publicToolName);
+            const issue = (): DriverIssue | undefined => {
+                if (turn.closing || signal.aborted || !this.running || !owner.permit.isCurrent())
+                    return { code: 'E_TOOL_NOT_DISPATCHED', message: 'The original Run no longer permits this call.' };
+                if (!route?.executeManagedTool || this.sourceEnabledMap.get(route.source.name) === false || this.sourceVersions.get(route.source.name) !== route.version)
+                    return { code: 'E_SOURCE_UNAVAILABLE', message: 'No current managed executor is available for this call.' };
+            };
+            let rejection = issue();
+            let execution: ManagedToolExecution | undefined;
+            if (!rejection && route?.executeManagedTool) {
+                const controller = new AbortController();
+                this.runningTool = { source: route.source.name, controller };
+                const toolSignal = AbortSignal.any([signal, controller.signal]);
+                try {
+                    if (route.driverArmed) {
+                        try {
+                            const arm = owner.config.execution.armToolDispatch({ intent, executor: route.executor });
+                            if (arm.status !== 'armed') rejection = arm.issue;
+                            else if (!arm.authorizationRef) rejection = { code: 'E_ARM_UNCONFIRMED', message: 'The tool authorization is unconfirmed.' };
+                        } catch (error) { rejection = asIssue(error, 'E_ARM_UNCONFIRMED'); }
+                    }
+                    rejection ??= issue();
+                    if (!rejection && !toolSignal.aborted) {
+                        try {
+                            execution = await route.executeManagedTool(intent, calls[index]!.args, toolSignal);
+                            if (!execution) throw new Error('The executor returned no original result.');
+                        }
+                        catch (error) {
+                            const problem = asIssue(error, 'E_EXECUTION_UNCONFIRMED');
+                            execution = { status: 'needs-recording', result: { toolCallId: intent.toolCallId, toolName: intent.publicToolName,
+                                outcomeStatus: 'unknown', error: problem }, fact: { kind: 'source-result', dispatch: 'uncertain',
+                                proof: { kind: 'executor-threw', issue: problem } } };
+                        }
+                    }
+                } finally { this.runningTool = undefined; }
+            }
+            if (!execution) {
+                const problem = rejection ?? { code: 'E_TOOL_NOT_DISPATCHED', message: 'The call lost admission before dispatch.' };
+                execution = { status: 'needs-recording', result: rejectedTool(intent, problem), fact: { kind: 'not-dispatched', issue: problem } };
+            }
+            if (execution.status === 'unconfirmed') throw new ManagedFailure(execution.issue);
+            const result = execution.result;
+            if (result.toolCallId !== intent.toolCallId || result.toolName !== intent.publicToolName)
+                fail('E_TOOL_RESULT_MISMATCH', 'The returned result does not belong to its committed operation.');
+            const recordRef = execution.status === 'recorded' ? execution.executionRecordRef :
+                committed(await owner.config.execution.recordToolOutcome({ phase: 'execution', intent, result, fact: execution.fact }));
+            if (!recordRef) fail('E_TOOL_RECORD_UNCONFIRMED', 'The actual execution has no durable record reference.');
+            if (result.outcomeStatus !== 'accepted' && result.outcomeStatus !== 'unknown') owner.unresolved.delete(intent.operationId);
+            results.push(result);
+            records.push(recordRef);
+        }
+        return { results, records };
+    }
+
+    private async publishCommittedTools(owner: ManagedRunExecution, accepted: CommittedResponse, attempt: ManagedRequest,
+        rawMessage: ModelMessage, results: readonly ToolResult[], records: readonly string[]): Promise<ToolModelMessage> {
+        const message = applyToolResultBudget([attachTrustedToolOutcomes(rawMessage, results)])[0]!;
+        if (message.role !== 'tool' || message.content.length !== accepted.intents.length)
+            fail('E_TOOL_DELIVERY_MISMATCH', 'The normalized delivery is incomplete.');
+        const deliveryRecordRefs: string[] = [];
+        for (const [index, intent] of accepted.intents.entries()) {
+            const part = message.content[index]!;
+            if (part.type !== 'tool-result' || part.toolCallId !== intent.toolCallId || part.toolName !== intent.publicToolName)
+                fail('E_TOOL_DELIVERY_MISMATCH', 'A delivery part does not match its original operation.');
+            deliveryRecordRefs.push(committed(await owner.config.execution.recordToolOutcome({
+                phase: 'delivery', intent, executionRecordRef: records[index]!, part })));
+        }
+        committed(await owner.config.execution.publishToolBatch({ attempt: attempt.attempt,
+            batchRef: accepted.batchRef, toolMessage: message, deliveryRecordRefs }));
+        return message;
     }
 
     private outcomeStatus(result: ToolResult): ToolOutcomeStatus {
@@ -427,7 +614,7 @@ export class AgentDriver {
                 const controller = new AbortController();
                 this.runningTool = { source: source.name, controller };
                 try {
-                    const execution = execute(toolCall.toolName, toolCall.args, toolCall.toolCallId, controller.signal);
+                    const execution = this.trackLocal(execute(toolCall.toolName, toolCall.args, toolCall.toolCallId, controller.signal));
                     const result = await (route.settlesOnAbort ? execution : Promise.race([execution, turn.interrupted]));
 
                     if (result === TOOL_TURN_CLOSED) {
@@ -531,44 +718,188 @@ export class AgentDriver {
      * 
      * 语义：多次更新信号合并为一次 run
      */
-    private requestRun(explicit = false): void {
-        if (!this.running) {
-            return;
-        }
-
-        if (explicit || !this.pending) this.pending = explicit ? 'explicit' : 'update';
-
-        // When paused, keep the pending flag but don't drain —
-        // resume() will kick off drainPendingRuns()
-        if (this.paused) {
-            return;
-        }
-
-        void this.drainPendingRuns();
+    private signalUpdate(): void {
+        if (this.config.managed) {
+            this.pending ||= 'update';
+            this.parked = false;
+            if (!this.admission && this.pending !== 'explicit') this.updateDebounced();
+            this.workChanged();
+            if (this.pending === 'explicit') this.drainPendingRuns();
+        } else this.updateDebounced();
     }
 
-    /**
-     * 单飞行 drain：保证 run 非重入，且合并连续更新
-     */
-    private drainPendingRuns(): void {
-        if (this.runInFlight) return;
+    private requestRun(explicit = false): void {
+        if (this.disposed || (!this.running && !(this.config.managed && this.acceptingUpdates))) return;
+        if (explicit || !this.pending) this.pending = explicit ? 'explicit' : 'update';
+        if (explicit) {
+            this.parked = false;
+            if (this.config.managed) this.updateDebounced.cancel();
+        }
+        this.workChanged();
+        this.drainPendingRuns();
+    }
 
-        // Register the owner before any Source or state callback can reenter trigger().
+    private canDrain(): boolean {
+        return Boolean(this.pending && this.running && !this.paused && !this.disposed && !this.held && !this.parked &&
+            (!this.config.managed || !this.updateDebounced.armed()));
+    }
+
+    private drainPendingRuns(): void {
+        if (this.runInFlight || !this.canDrain()) return;
         this.runInFlight = Promise.resolve().then(async () => {
-            try {
-                while (this.pending && this.running && !this.paused) {
+            while (this.canDrain()) {
+                if (this.config.managed) await this.admitRun(this.config.managed);
+                else {
                     const explicit = this.pending === 'explicit';
                     this.pending = false;
-                    try { await this.run(explicit); }
-                    catch (error) {
-                        this.lastRunFailed = true;
-                        this.logger.error('Driver run cleanup failed:', error);
-                    }
+                    await this.run(explicit);
                 }
-            } finally {
-                this.runInFlight = null;
             }
-        }).catch(error => this.logger.error('Driver drain failed:', error));
+        }).catch(error => {
+            this.lastRunFailed = true;
+            this.logger.error('Driver drain failed:', error);
+        }).finally(() => {
+            this.runInFlight = null;
+            this.workChanged();
+            if (this.canDrain()) this.drainPendingRuns();
+        });
+        this.workChanged();
+    }
+
+    private async admitRun(config: NonNullable<AgentDriverConfig['managed']>): Promise<void> {
+        const controller = this.admission = new AbortController();
+        const { signal } = controller;
+        let unused: RunPermit | undefined;
+        try {
+            this.workChanged();
+            if (signal.aborted) return;
+            const admission = await config.acquireRunPermit(signal);
+            if (admission.status === 'parked') { if (!signal.aborted) this.parked = true; return; }
+            unused = admission.permit;
+            if (!this.canUsePermit(signal, unused)) { if (!signal.aborted) this.parked = true; return; }
+            this.preparing = true;
+            const owner = new ManagedRunExecution(config, unused);
+            this.workChanged();
+            if (!this.canUsePermit(signal, unused)) { if (!signal.aborted) this.parked = true; return; }
+            const preparation = await config.prepareRun(owner.run, signal);
+            if (preparation.status !== 'ready' || !this.canUsePermit(signal, unused)) {
+                if (!signal.aborted) this.parked = true;
+                return;
+            }
+            const explicit = this.pending === 'explicit';
+            this.pending = false;
+            this.updateDebounced.cancel();
+            this.admission = undefined;
+            this.preparing = false;
+            this.activeManaged = owner;
+            unused = undefined;
+            try { await this.run(explicit, owner); }
+            finally {
+                this.activeManaged = undefined;
+                await this.settleManaged(owner);
+            }
+        } catch (error) {
+            if (!signal.aborted) this.parked = true;
+            this.logger.warn('Run admission or preparation failed', { error });
+        } finally {
+            if (this.admission === controller) this.admission = undefined;
+            this.preparing = false;
+            if (unused) {
+                controller.abort();
+                try { unused.release(); } catch (error) {
+                    this.parked = true;
+                    this.cleanupFailures.push({ stage: 'runtime', resourceRef: unused.permitId, state: 'failed', issue: asIssue(error, 'E_PERMIT_RELEASE') });
+                }
+            }
+            this.workChanged();
+        }
+    }
+
+    private canUsePermit(signal: AbortSignal, permit: RunPermit): boolean {
+        return !signal.aborted && !this.paused && !this.disposed && this.running && !!this.pending && permit.isCurrent();
+    }
+
+    private async settleManaged(owner: ManagedRunExecution): Promise<void> {
+        this.settling = true;
+        this.workChanged();
+        let saved = this.held?.owner === owner && this.held.committed;
+        try {
+            if (saved && owner.unconfirmedResources.size && owner.releaseObservers.size) {
+                const previous = owner.cleanup.length;
+                for (const observe of [...owner.releaseObservers.values()]) await observe();
+                if (owner.cleanup.length !== previous) saved = false;
+            }
+            if (!saved) {
+                committed(await owner.config.execution.settleRun(owner.settlement()));
+                saved = true;
+            }
+            if (owner.unconfirmedResources.size) fail('E_CLEANUP_UNCONFIRMED', 'Release of resources belonging to this Run remains unconfirmed.');
+            owner.permit.release();
+            const incidents = new Set(owner.cleanup.filter(fact => fact.state !== 'released').map(fact => fact.resourceRef));
+            this.reconciledCleanup.push(...owner.cleanup.filter(fact => incidents.has(fact.resourceRef)));
+            this.held = undefined;
+        } catch (error) {
+            this.held = { owner, committed: saved, issue: asIssue(error, 'E_SETTLEMENT_UNCONFIRMED') };
+        } finally {
+            this.lastCleanup = [...owner.cleanup];
+            this.settling = false;
+            this.workChanged();
+        }
+    }
+
+    getWorkState(): DriverWorkState {
+        return Object.freeze({ running: this.running, paused: this.paused, sealed: this.disposed, debounceArmed: this.updateDebounced.armed(),
+            pending: Boolean(this.pending), demand: this.pending || null, waitingAdmission: !!this.admission && !this.preparing,
+            preparing: this.preparing, runInFlight: Boolean(this.runController || this.activeManaged), settling: this.settling || !!this.held });
+    }
+
+    private workChanged(): void {
+        for (const wake of this.workListeners) wake();
+        try { this.config.managed?.onWorkChanged?.(this.getWorkState()); }
+        catch (error) { this.logger.warn('Work-state observer failed', { error }); }
+    }
+
+    private trackLocal<T>(work: Promise<T>): Promise<T> {
+        this.outstanding.add(work);
+        const finished = () => { this.outstanding.delete(work); this.workChanged(); };
+        void work.then(finished, finished);
+        return work;
+    }
+
+    async waitForQuiescence(options: DriverDrainOptions = {}): Promise<DriverQuiescence> {
+        const evidence = () => [...new Set([...this.cleanupFailures, ...this.reconciledCleanup, ...(this.activeManaged?.cleanup ?? this.lastCleanup)])];
+        const unconfirmed = (issue: DriverIssue): DriverQuiescence => ({ status: 'unconfirmed', sealed: this.disposed, issue, evidence: evidence() });
+        const timeout = options.timeoutMs === undefined ? undefined : AbortSignal.timeout(options.timeoutMs);
+        const signals = [options.signal, timeout].filter((s): s is AbortSignal => s !== undefined);
+        const stop = AbortSignal.any(signals);
+        let retried = false;
+        while (true) {
+            if (stop.aborted) return unconfirmed(asIssue(stop.reason, 'E_DRAIN_INTERRUPTED'));
+            if (this.held && !this.settling && !this.runInFlight) {
+                if (!retried && (!this.held.committed || !this.held.owner.unconfirmedResources.size || this.held.owner.releaseObservers.size)) {
+                    retried = true;
+                    void this.settleManaged(this.held.owner).then(() => this.drainPendingRuns());
+                } else return unconfirmed(this.held.issue);
+            }
+            if (!this.outstanding.size && !this.runInFlight && !this.settling && !this.admission &&
+                !(this.running && !this.paused && !this.disposed && (this.updateDebounced.armed() || this.canDrain()))) {
+                const failure = this.cleanupFailures.at(-1)?.issue;
+                if (failure) return unconfirmed(failure);
+                return { status: 'quiescent', sealed: this.disposed, evidence: evidence() };
+            }
+            await new Promise<void>(resolve => {
+                const wake = () => { this.workListeners.delete(wake); stop.removeEventListener('abort', wake); resolve(); };
+                this.workListeners.add(wake);
+                stop.addEventListener('abort', wake, { once: true });
+            });
+        }
+    }
+
+    closeAndDrain(options?: DriverDrainOptions): Promise<DriverQuiescence> {
+        if (!this.disposed) {
+            try { this.dispose(); } catch (error) { this.logger.error('Driver close failed:', error); }
+        }
+        return this.waitForQuiescence(options);
     }
 
     /**
@@ -582,11 +913,12 @@ export class AgentDriver {
      *    - 等待 Source 发送新信号 (Tool 执行完成后)
      * 4. 回到 idle 状态
      */
-    private async run(explicit = false): Promise<void> {
+    private async run(explicit = false, managed?: ManagedRunExecution): Promise<void> {
         if (!this.running || this.runController) return;
         const controller = new AbortController();
         this.runController = controller;
         const { signal } = controller;
+        this.workChanged();
         const retained: CapturedSourceContext[] = [];
         let turn: ToolTurn | undefined;
         let feedbackWork: Promise<FittedModelRequest | undefined> | undefined;
@@ -594,10 +926,52 @@ export class AgentDriver {
         try {
             await this.setState('thinking');
             signal.throwIfAborted();
-            const measure = this.config.llm.inputBudget ? await this.llmClient.createInputMeasurement() : undefined;
+            const measure = this.config.llm.inputBudget ? await this.llmClient.createInputMeasurement(managed ? 'business' : undefined) : undefined;
             signal.throwIfAborted();
 
             let response!: Awaited<ReturnType<LLMClient['call']>>;
+            let request: ManagedRequest | undefined;
+            let accepted: CommittedResponse | undefined;
+            let signatureToCommit: string | undefined;
+            let stableOrderToCommit: readonly string[] | undefined;
+            let recoveryUsed = false;
+
+            const recover = async (reason: import('./managed-contracts.js').BudgetRecoveryInput['reason'], normalAttempt?: ModelInputMeasurement, allowManagement = false) => {
+                if (!managed || recoveryUsed) return false;
+                recoveryUsed = true;
+                managed.check(signal);
+                const candidateEvidence = retained.flatMap(({ context }) => context.sidecar?.messages.map(entry => entry.proof) ?? []);
+                const recovery = managed.config.recovery;
+                const decision = recovery.choose({ run: managed.run, reason, normalAttempt, candidateEvidence });
+                if (decision.kind === 'no_progress') {
+                    if (allowManagement) return false;
+                    throw new ManagedFailure(decision.issue);
+                }
+                if (reason === 'source-presentation-rebuild' && decision.kind !== 'presentation_rebuild')
+                    fail('E_PRESENTATION_REBUILD_REQUIRED', 'The original source requires a new presentation.');
+                if (await this.releaseContexts(retained.splice(0))) fail('E_CLEANUP_UNCONFIRMED', 'Recovery requires the original contexts to be released.');
+                managed.check(signal);
+                if (decision.kind === 'presentation_rebuild') {
+                    const result = await recovery.rebuildPresentation(managed.run, decision.hint, signal);
+                    if (result.status !== 'rebuilt') throw new ManagedFailure(result.issue);
+                } else {
+                    let used = false, open = true;
+                    let work: Promise<import('./managed-contracts.js').ManagedSummaryResult> | undefined;
+                    try {
+                        const result = await recovery.compactHistory({ run: managed.run, hint: decision.hint, signal,
+                            runSummary: input => {
+                                if (used || !open) return Promise.resolve({ status: 'rejected', issue: { code: 'E_SUMMARY_CLOSED', message: 'The summary opportunity has ended.' } });
+                                used = true;
+                                return work = this.runSummary(managed, input, signal);
+                            } });
+                        if (result.status !== 'checkpoint-committed') throw new ManagedFailure(result.issue);
+                        if (!result.checkpointRef) fail('E_CHECKPOINT_UNCONFIRMED', 'History compaction has no committed checkpoint.');
+                    } finally { open = false; await work; }
+                }
+                managed.check(signal);
+                this.stableOrder = [];
+                return true;
+            };
             let selected!: readonly CapturedSourceContext[];
             let routes!: Map<string, ToolExecutionRoute>;
             let forceOmitToolPayloads = false;
@@ -610,7 +984,14 @@ export class AgentDriver {
                 let omitAllToolPayloads = forceOmitToolPayloads;
                 let compacted = false;
 
+                const rebuildIfRequired = async () => {
+                    if (!managed || !retained.some(({ context }) => context.requiresPresentationRebuild)) return false;
+                    if (!await recover('source-presentation-rebuild')) fail('E_PRESENTATION_REBUILD_REQUIRED', 'The fresh source still requires a presentation rebuild.');
+                    await this.captureContexts(retained, signal);
+                    return true;
+                };
                 while (true) {
+                    if (await rebuildIfRequired()) continue;
                     const hasWindowPlanner = retained.some(({ context }) => context.fitModelBudget);
                     let prepared = await this.prepareRequest(retained, undefined, undefined, { omitAllToolPayloads });
                     signal.throwIfAborted();
@@ -619,7 +1000,7 @@ export class AgentDriver {
                         m.role === 'tool' ||
                         (m.role === 'assistant' && Array.isArray(m.content) && m.content.some(p => p.type === 'tool-result')),
                     );
-                    const canConvergeBeforeSend = hasWindowPlanner || hasToolResults || (allowCompaction && !compacted && Boolean(this.config.onCompactHistory));
+                    const canConvergeBeforeSend = hasWindowPlanner || hasToolResults || (allowCompaction && !compacted && Boolean(managed || this.config.onCompactHistory));
                     if (!measure || !canConvergeBeforeSend) {
                         return { prepared };
                     }
@@ -649,6 +1030,15 @@ export class AgentDriver {
                         signal.throwIfAborted();
                         if (fit) {
                             measurement = fit.measurement;
+                            if (await rebuildIfRequired()) continue;
+                            if (managed && fit.context?.managementOnly && fit.normalMeasurement) {
+                                managed.omitted.add({ kind: 'normal-budget', measurement: fit.normalMeasurement });
+                                if (allowCompaction && !compacted && await recover('pre-send-budget', fit.normalMeasurement, true)) {
+                                    compacted = true;
+                                    await this.captureContexts(retained, signal);
+                                    continue;
+                                }
+                            }
                             if (fit.context || flippedOmit) {
                                 prepared = await this.prepareRequest(retained, undefined, undefined, { omitAllToolPayloads });
                                 signal.throwIfAborted();
@@ -669,7 +1059,13 @@ export class AgentDriver {
                     }
 
                     // Step 4: Host history compaction + fresh Turn re-capture + re-budget.
-                    if (allowCompaction && !compacted && this.config.onCompactHistory) {
+                    if (managed && allowCompaction && !compacted) {
+                        compacted = true;
+                        if (await recover('pre-send-budget', measurement)) {
+                            await this.captureContexts(retained, signal);
+                            continue;
+                        }
+                    } else if (!managed && allowCompaction && !compacted && this.config.onCompactHistory) {
                         compacted = true;
                         const didCompact = await this.config.onCompactHistory('Model input budget exceeded');
                         signal.throwIfAborted();
@@ -693,6 +1089,15 @@ export class AgentDriver {
 
                 const { prepared } = await prepareConverged(attempt === 0);
                 const { messages, tools, owners, preserveTools, order, managementOnly } = prepared;
+                if (managed) {
+                    const captured = [...retained];
+                    const visibleProofs = new Set(prepared.sources.map(entry => entry.proof));
+                    for (const item of captured) for (const entry of item.context.sidecar?.messages ?? [])
+                        if (!visibleProofs.has(entry.proof)) managed.omitted.add(entry.proof);
+                    request = managed.request(managementOnly ? 'managementOnly' : 'normal', 'business',
+                        prepared.sources, prepared.projection, () => this.checkCaptured(captured),
+                        captured.flatMap(item => item.context.sidecar ? [item.context.sidecar.captureRef] : []));
+                }
                 selected = prepared.selected;
                 routes = prepared.routes;
                 signal.throwIfAborted();
@@ -707,7 +1112,7 @@ export class AgentDriver {
                 let sentBytes: number | undefined;
                 try {
                     response = await this.llmClient.call(messages, tools, {
-                        preserveTools, signal,
+                        preserveTools, signal, managed: request,
                         onRequestEncoded: bytes => { sentBytes = bytes; },
                         ...(attempt > 0 && previousSentBytes !== undefined ? { maxEncodedBytesExclusive: previousSentBytes } : {}),
                         beforeRequest: async (signature, offered) => {
@@ -720,15 +1125,20 @@ export class AgentDriver {
                                 routes.delete(name);
                             }
                             // Retain successful-input deduplication; a new explicit intent or overflow rebuild may retry.
-                            if (attempt === 0 && signature === this.lastInputSignature && !(explicit && this.lastRunFailed)) throw REQUEST_SKIPPED;
+                            if (attempt === 0 && signature === this.lastInputSignature && (managed || !(explicit && this.lastRunFailed))) throw REQUEST_SKIPPED;
                             for (const { context } of selected) {
                                 signal.throwIfAborted();
                                 await context.adopt?.();
                             }
                             signal.throwIfAborted();
-                            if (!managementOnly) this.stableOrder = order;
-                            this.lastInputSignature = signature;
-                            this.lastRunFailed = false;
+                            if (managed) {
+                                signatureToCommit = signature;
+                                stableOrderToCommit = managementOnly ? undefined : order;
+                            } else {
+                                if (!managementOnly) this.stableOrder = order;
+                                this.lastInputSignature = signature;
+                                this.lastRunFailed = false;
+                            }
                             if (this.config.onModelRequest) {
                                 try {
                                     this.config.onModelRequest({
@@ -758,9 +1168,13 @@ export class AgentDriver {
                         overflowRebuildUsed = true;
                         previousSentBytes = sentBytes;
                         forceOmitToolPayloads = true;
-                        if (await this.releaseContexts(retained.splice(0))) this.lastRunFailed = true;
-                        signal.throwIfAborted();
-                        await this.config.onCompactHistory?.('Confirmed provider context overflow');
+                        if (managed) {
+                            if (!await recover('confirmed-provider-overflow')) throw error;
+                        } else {
+                            if (await this.releaseContexts(retained.splice(0))) this.lastRunFailed = true;
+                            signal.throwIfAborted();
+                            await this.config.onCompactHistory?.('Confirmed provider context overflow');
+                        }
                         signal.throwIfAborted();
                         continue;
                     }
@@ -773,6 +1187,15 @@ export class AgentDriver {
             if (this.config.onModelFinish) {
                 try { this.config.onModelFinish(response.finish); }
                 catch (error) { this.logger.warn('Model finish observer failed', { error }); }
+            }
+
+            if (managed && request) {
+                accepted = await request.accept(response, signal);
+                this.lastInputSignature = signatureToCommit ?? null;
+                this.lastRunFailed = false;
+                if (stableOrderToCommit) this.stableOrder = stableOrderToCommit;
+                try { request.confirm(accepted, retained.map(item => item.context)); }
+                catch (error) { this.logger.warn('Accepted presentation observer failed', { error }); }
             }
 
             const assistant = response.assistantMessage ?? (response.toolCalls.length ? {
@@ -789,9 +1212,11 @@ export class AgentDriver {
                 usage: usage && { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, totalTokens: usage.totalTokens },
             });
             if (response.toolCalls.length || response.toolMessages?.length) this.toolTurn = turn = createToolTurn();
-            if (assistant && this.config.onAssistantMessage) {
+            if (assistant && this.config.onAssistantMessage && (!managed || !response.toolCalls.length)) {
                 this.logger.debug('Emitting onAssistantMessage event');
-                this.config.onAssistantMessage(assistant);
+                if (managed) {
+                    try { this.config.onAssistantMessage(assistant); } catch (error) { this.logger.warn('Published response observer failed', { error }); }
+                } else this.config.onAssistantMessage(assistant);
             }
 
             if (usage && this.config.onLLMUsage) {
@@ -814,7 +1239,8 @@ export class AgentDriver {
 
                 this.logger.info(`Executing ${response.toolCalls.length} tool calls...`);
 
-                const results = await this.executeToolCalls(response.toolCalls, routes, turn, signal);
+                const managedResults = managed && accepted ? await this.executeCommittedTools(managed, accepted, response.toolCalls, routes, turn, signal) : undefined;
+                const results = managedResults?.results ?? await this.executeToolCalls(response.toolCalls, routes, turn, signal);
                 const feedbackSource = selected.find(({ source, context }) => context.fitModelBudget &&
                     results.some(result => routes.get(result.toolName)?.source === source))?.source;
                 const counts = { succeeded: 0, rejected: 0, failed: 0, accepted: 0, unknown: 0 };
@@ -833,17 +1259,20 @@ export class AgentDriver {
 
                 // ✅ 新增: 发射 toolresult message 事件
                 let budgetFailure: unknown;
-                if (this.config.onToolResult) {
+                if (this.config.onToolResult || managed) {
                     let feedback: object | undefined;
                     if (measure && feedbackSource && !signal.aborted && !turn.closing) {
                         try {
                             const deliveredTurn = turn;
                             feedbackWork = (async () => {
-                                if (await this.releaseContexts(retained.splice(0))) this.lastRunFailed = true;
+                                if (await this.releaseContexts(retained.splice(0))) {
+                                    this.lastRunFailed = true;
+                                    if (managed) fail('E_CLEANUP_UNCONFIRMED', 'Feedback requires release of the original capture.');
+                                }
                                 if (deliveredTurn.closing || signal.aborted) return;
                                 const next: CapturedSourceContext[] = [];
                                 try {
-                                    await this.captureContexts(next, signal);
+                                    await this.captureContexts(next, signal, false);
                                     signal.throwIfAborted();
                                     let fit = await this.fitContexts(measure, next, { assistant, results, routes, feedbackSource });
                                     if (fit && fit.measurement.estimated > fit.measurement.inputLimit) {
@@ -869,7 +1298,13 @@ export class AgentDriver {
                     }
                     const toolMessage = this.createToolMessage(results, feedback, result => routes.get(result.toolName)?.source === feedbackSource);
                     this.logger.debug('Emitting onToolResult event');
-                    await this.config.onToolResult(toolMessage, results);
+                    if (managed && accepted && request && managedResults) {
+                        const delivered = await this.publishCommittedTools(managed, accepted, request, toolMessage, results, managedResults.records);
+                        try {
+                            this.config.onAssistantMessage?.(assistant);
+                            await this.config.onToolResult?.(delivered, results);
+                        } catch (error) { this.logger.warn('Published batch observer failed', { error }); }
+                    } else await this.config.onToolResult?.(toolMessage, results);
                 }
                 turn.delivered();
                 this.toolTurn = undefined;
@@ -886,15 +1321,22 @@ export class AgentDriver {
                 // - Tool 执行完成后，Source 需要更新当前状态与投影
                 // - Source 更新后会发送新信号，AgentDriver 再次进入循环
                 // - 这样可以确保 LLM 看到最新的状态
+                if (managed) managed.kind = 'tool-round';
                 this.logger.info('Tool execution finished. Returning to idle, waiting for source signals...');
             } else {
                 // 没有 ToolCalls，说明 LLM 完成了思考
+                if (managed) managed.kind = 'normal-final';
                 this.logger.info('No Source tool calls to dispatch. Model response returned.', response.finish);
             }
 
         } catch (error) {
             turn?.failed(error);
-            if (error === REQUEST_SKIPPED) return;
+            if (error === REQUEST_SKIPPED) { if (managed) managed.kind = 'input-skipped'; return; }
+            if (managed) {
+                managed.issue = asIssue(error, 'E_RUN_INCOMPLETE');
+                managed.kind = signal.aborted || !managed.permit.isCurrent() || managed.attempts.at(-1)?.transport === 'not-dispatched'
+                    ? 'denied-or-cancelled' : 'incomplete-or-failed';
+            }
             this.lastRunFailed = true;
             // Cancellation of unpublished model work is not a failed business delivery.
             if (signal.aborted && !turn) return;
@@ -913,10 +1355,39 @@ export class AgentDriver {
                 await feedbackWork?.catch(() => {});
                 if (await this.releaseContexts(retained.splice(0))) this.lastRunFailed = true;
             } finally {
+                if (managed && this.toolTurn === turn) this.toolTurn = undefined;
                 this.runController = undefined;
                 await this.setState('idle');
+                this.workChanged();
             }
         }
+    }
+
+    private async runSummary(owner: ManagedRunExecution, input: import('./managed-contracts.js').ManagedSummaryInput, signal: AbortSignal):
+        Promise<import('./managed-contracts.js').ManagedSummaryResult> {
+        try {
+            owner.check(signal);
+            if (typeof input.excerpt !== 'string' || !input.excerpt.trim() || Buffer.byteLength(input.excerpt) > 256 * 1024)
+                fail('E_SUMMARY_INPUT', 'The summary requires a nonempty, bounded plain-text excerpt.');
+            const captureRef = Object.freeze({});
+            const sources = input.sourceEvidence.map(proof => ({ captureRef, proof, messageIndex: 0 }));
+            const request = owner.request('normal', 'compaction', sources, undefined, () => {});
+            const messages: ModelMessage[] = [{ role: 'user', content: input.excerpt }];
+            const measure = this.config.llm.inputBudget ? await this.llmClient.createInputMeasurement('compaction') : undefined;
+            if (measure) {
+                const measurement = await measure(messages, {}, true);
+                if (measurement.estimated > measurement.inputLimit) throw inputBudgetExceeded(measurement);
+            }
+            const response = await this.llmClient.call(messages, {}, { managed: request, signal, preserveTools: true });
+            const content = response.assistantMessage?.content;
+            const text = typeof content === 'string' ? content : Array.isArray(content) && content.every(p => p.type === 'text')
+                ? content.map(p => p.type === 'text' ? p.text : '').join('') : '';
+            if (!text.trim() || Buffer.byteLength(text) > 32 * 1024)
+                response.protocolIssue ??= { code: 'E_SUMMARY_OUTPUT', message: 'The response is not a bounded text summary.' };
+            await request.accept(response, signal);
+            owner.check(signal);
+            return { status: 'ready', attempt: request.attempt, text };
+        } catch (error) { return { status: 'rejected', issue: asIssue(error, 'E_SUMMARY_FAILED') }; }
     }
 
     /**
@@ -994,6 +1465,10 @@ export class AgentDriver {
         }
 
         this.running = true;
+        this.acceptingUpdates = true;
+        this.parked = false;
+        this.workChanged();
+        if (this.config.managed) this.drainPendingRuns();
         this.logger.info('AgentDriver started');
     }
 
@@ -1001,7 +1476,9 @@ export class AgentDriver {
      * 停止 AgentDriver
      */
     stop(): void {
+        this.acceptingUpdates = false;
         this.running = false;
+        this.admission?.abort();
         this.pending = false;
         this.updateDebounced.cancel();
         if (this.runController) {
@@ -1009,6 +1486,7 @@ export class AgentDriver {
             this.runController.abort();
         }
         this.runningTool?.controller.abort();
+        this.workChanged();
         this.logger.info('AgentDriver stopped');
     }
 
@@ -1042,6 +1520,8 @@ export class AgentDriver {
     pause(): void {
         if (this.paused) return;
         this.paused = true;
+        this.admission?.abort();
+        this.workChanged();
         this.logger.info('AgentDriver paused');
     }
 
@@ -1053,6 +1533,8 @@ export class AgentDriver {
     resume(): void {
         if (!this.paused) return;
         this.paused = false;
+        this.parked = false;
+        this.workChanged();
         this.logger.info('AgentDriver resumed');
         if (this.pending && this.running) {
             void this.drainPendingRuns();
@@ -1072,11 +1554,15 @@ export class AgentDriver {
     dispose(): void {
         this.disposed = true;
         this.stop();
+        this.toolTurn?.close();
         this.stableOrder = [];
         const errors: unknown[] = [];
         for (const unsubscribe of this.unsubscribers.splice(0)) {
             try { unsubscribe(); }
-            catch (error) { errors.push(error); }
+            catch (error) {
+                errors.push(error);
+                this.cleanupFailures.push({ stage: 'context', state: 'failed', issue: asIssue(error, 'E_SOURCE_UNSUBSCRIBE') });
+            }
         }
         if (errors.length === 1) throw errors[0];
         if (errors.length > 1) throw new AggregateError(errors, 'Failed to unsubscribe Driver sources');

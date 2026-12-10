@@ -21,7 +21,7 @@ export function validateContextMessage(message: MessageWithTimestamp): ContextRe
 }
 
 function stripTiming(message: MessageWithTimestamp): ModelMessage {
-  const { timestamp: _timestamp, region: _region, ...modelMessage } = message;
+  const { timestamp: _timestamp, region: _region, settledPrefix: _settledPrefix, ...modelMessage } = message;
   return modelMessage as ModelMessage;
 }
 
@@ -89,6 +89,9 @@ export function splitActiveTail<T extends ModelMessage>(messages: readonly T[]):
 
   let tailStart = lastIndex;
 
+  if (lastMessage.role === 'user' && 'settledPrefix' in lastMessage && lastMessage.settledPrefix === true) {
+    return { sessionMessages: [...messages], activeTailMessages: [] };
+  }
   if (lastMessage.role === 'tool') {
     const assistantIndex = findMatchingAssistantIndex(messages, lastIndex);
     if (assistantIndex === null) {
@@ -127,6 +130,7 @@ type ToolGroup = {
 export function pairHistoryToolMessages(
   messages: readonly MessageWithTimestamp[],
   onWarn?: (message: string) => void,
+  onWholeToolMessage?: (paired: MessageWithTimestamp, original: MessageWithTimestamp) => void,
 ): MessageWithTimestamp[] {
   const groups = new Map<number, ToolGroup>();
   const firstCall = new Map<string, ToolGroup>();
@@ -164,7 +168,10 @@ export function pairHistoryToolMessages(
       continue;
     }
     for (const [owner, content] of matched) {
-      owner.messages.push({ ...message, region: owner.region, content } as ToolMessageWithTimestamp);
+      const paired = { ...message, region: owner.region, content } as ToolMessageWithTimestamp;
+      owner.messages.push(paired);
+      if (content.length === message.content.length && content.every((part, i) => part === message.content[i]))
+        onWholeToolMessage?.(paired, message);
     }
   }
 
@@ -178,19 +185,19 @@ interface StableUnit {
   readonly messages: readonly ModelMessage[];
 }
 
-function groupContiguousToolUnits(messages: readonly MessageWithTimestamp[]): StableUnit[] {
+function groupContiguousToolUnits(messages: readonly MessageWithTimestamp[], strip: typeof stripTiming): StableUnit[] {
   const units: StableUnit[] = [];
   for (let index = 0; index < messages.length; index += 1) {
     const message = messages[index]!;
     if (message.role === 'assistant' && getClientToolCallIds(message).length > 0) {
-      const grouped: ModelMessage[] = [stripTiming(message)];
+      const grouped: ModelMessage[] = [strip(message)];
       while (index + 1 < messages.length && messages[index + 1]?.role === 'tool') {
         index += 1;
-        grouped.push(stripTiming(messages[index]!));
+        grouped.push(strip(messages[index]!));
       }
       units.push({ timestamp: message.timestamp, region: normalizeRegion(message.region), messages: grouped });
     } else {
-      units.push({ timestamp: message.timestamp, region: normalizeRegion(message.region), messages: [stripTiming(message)] });
+      units.push({ timestamp: message.timestamp, region: normalizeRegion(message.region), messages: [strip(message)] });
     }
   }
   return units;
@@ -200,7 +207,15 @@ export function assembleContextRegions(
   messages: readonly MessageWithTimestamp[],
   previous: readonly string[] = [],
   onWarn?: (message: string) => void,
+  withOrigins = false,
 ) {
+  const original = new Map<ModelMessage, MessageWithTimestamp>();
+  const strip = (message: MessageWithTimestamp) => {
+    const model = stripTiming(message);
+    if (withOrigins) original.set(model, original.get(message) ?? message);
+    return model;
+  };
+  const projectionOrigins: MessageWithTimestamp[] = [];
   const byTime = (left: { timestamp: number }, right: { timestamp: number }) => left.timestamp - right.timestamp;
   const historyMessages: MessageWithTimestamp[] = [];
   const projectionParts: string[] = [];
@@ -210,6 +225,7 @@ export function assembleContextRegions(
     if (region === 'projection') {
       if (typeof message.content === 'string' && message.content.length > 0) {
         projectionParts.push(message.content);
+        if (withOrigins) projectionOrigins.push(message);
       }
     } else {
       historyMessages.push(message);
@@ -217,7 +233,7 @@ export function assembleContextRegions(
   }
 
   historyMessages.sort(byTime);
-  const pairedHistory = pairHistoryToolMessages(historyMessages, onWarn);
+  const pairedHistory = pairHistoryToolMessages(historyMessages, onWarn, withOrigins ? (paired, source) => original.set(paired, source) : undefined);
 
   const staticMessages: MessageWithTimestamp[] = [];
   const sessionMessages: MessageWithTimestamp[] = [];
@@ -234,9 +250,9 @@ export function assembleContextRegions(
     : [{ role: 'user', content: projectionParts.length === 1 ? projectionParts[0]! : projectionParts.join('\n\n') }];
 
   const { sessionMessages: compactedSessionMessages, activeTailMessages } = splitActiveTail(sessionMessages);
-  const instructions = staticMessages.filter(message => message.role === 'system').map(stripTiming);
-  const staticUnits = groupContiguousToolUnits(staticMessages.filter(message => message.role !== 'system'));
-  const stableUnits = [...staticUnits, ...groupContiguousToolUnits(compactedSessionMessages)].sort(byTime);
+  const instructions = staticMessages.filter(message => message.role === 'system').map(strip);
+  const staticUnits = groupContiguousToolUnits(staticMessages.filter(message => message.role !== 'system'), strip);
+  const stableUnits = [...staticUnits, ...groupContiguousToolUnits(compactedSessionMessages, strip)].sort(byTime);
   const repeats = new Map<string, number>();
   const entries = new Map(stableUnits.map(unit => {
     const payload = unit.messages.length === 1
@@ -253,8 +269,21 @@ export function assembleContextRegions(
     ? [...new Set([...previous, ...entries.keys()])]
     : [...entries.keys()];
 
-  return { order, messages: [
-    ...instructions, ...order.flatMap(key => entries.get(key)!), ...projectionMessages,
-    ...activeTailMessages.map(stripTiming),
-  ] };
+  const result = [...instructions, ...order.flatMap(key => entries.get(key)!), ...projectionMessages, ...activeTailMessages.map(strip)];
+  const activeTailStart = result.length - activeTailMessages.length;
+  const positions: { original: MessageWithTimestamp; messageIndex: number; textRange?: { startUtf8: number; endUtf8: number } }[] = [];
+  if (withOrigins) {
+    result.forEach((message, messageIndex) => {
+      const source = original.get(message);
+      if (source) positions.push({ original: source, messageIndex });
+    });
+    const messageIndex = activeTailStart - 1;
+    let startUtf8 = 0;
+    for (const source of projectionOrigins) {
+      const endUtf8 = startUtf8 + Buffer.byteLength(source.content as string);
+      positions.push({ original: source, messageIndex, textRange: { startUtf8, endUtf8 } });
+      startUtf8 = endUtf8 + 2;
+    }
+  }
+  return { order, messages: result, positions, activeTailStart, projection: projectionMessages[0]?.content as string | undefined };
 }

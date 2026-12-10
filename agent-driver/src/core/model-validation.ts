@@ -1,0 +1,51 @@
+/** Driver-owned conditions only. No Provider payload or exception enters these reasons. */
+const descriptions = {
+    duplicate_done: 'Duplicate stream termination.',
+    frame_out_of_order: 'Malformed frame or data after termination.',
+    malformed_sse_json: 'Malformed Provider response frame.',
+    stream_size_limit: 'The response exceeded the verified stream limit.',
+    response_id_mismatch: 'Missing or mismatched response ID.',
+    invalid_choices: 'Multiple or malformed response choices.',
+    empty_choice: 'Empty response choice.',
+    invalid_choice: 'Invalid response choice.',
+    post_finish_output: 'The Provider sent an unverified frame after the original finish.',
+    invalid_assistant_role: 'Invalid assistant response header.',
+    legacy_tool_call: 'Legacy or unverified tool declaration.',
+    invalid_tool_fragments: 'Invalid tool-call fragments.',
+    invalid_tool_position: 'Invalid tool-call position.',
+    missing_tool_declaration: 'Missing original function declaration.',
+    conflicting_tool_declaration: 'Repeated tool-call declaration.',
+    response_creation_invalid: 'Invalid Responses creation frame.',
+    response_creation_missing: 'Missing Responses creation frame.',
+    response_progress_mismatch: 'Mismatched in-progress response.',
+    response_completion_invalid: 'Incomplete or mismatched Responses termination.',
+    response_item_invalid: 'Unverified Responses output item.',
+    response_item_duplicate: 'Duplicate output item.',
+    response_item_mismatch: 'Mismatched output item.',
+    response_function_incomplete: 'Incomplete function-call item.',
+    response_event_unbound: 'Unverified or unbound response event.',
+    response_event_unsupported: 'Unverified response protocol.',
+    duplicate_tool_id: 'Duplicate tool call ID in one response.',
+    invalid_tool_arguments: 'Malformed original tool arguments.',
+    missing_assistant_header: 'Missing assistant header.',
+    missing_done: 'Missing stream termination.',
+    missing_finish_reason: 'Missing native finish reason.',
+    normalized_calls_mismatch: 'The SDK-normalized calls differ from the original ordered response.',
+    normalized_text_mismatch: 'The normalized assistant text differs from the original response.',
+    invalid_tool_finish: 'Invalid function-call termination.',
+    invalid_final_finish: 'Invalid final termination.',
+    empty_final_text: 'A final response requires nonempty text.',
+    length_limit: 'The response ended at an output limit.',
+    content_filter: 'The Provider stopped the response for a content filter.',
+    provider_error_frame: 'The Provider emitted an error in an HTTP-success stream.',
+    summary_contains_tool: 'A summary cannot include tool calls.',
+    sdk_step_mismatch: 'The response has no uniquely bound single model step.',
+    sdk_normalization_failed: 'The Provider response could not be normalized.',
+    stream_read_failed: 'The original response body stopped unexpectedly.',
+} as const;
+
+export type ModelResponseValidationReason = keyof typeof descriptions;
+
+export function modelResponseIssue(validationReason: ModelResponseValidationReason) {
+    return { code: 'E_MODEL_RESPONSE_INVALID', validationReason, message: descriptions[validationReason] } as const;
+}

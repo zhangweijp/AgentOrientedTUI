@@ -10,7 +10,11 @@
  * 基于 Vercel AI SDK v6
  */
 
-import type { FinishReason, LanguageModelUsage, ModelMessage, Tool, ToolModelMessage } from 'ai';
+import type { AcceptedToolIntent, ConfirmedPresentation, DriverCleanupEvidence, ManagedToolExecution,
+    ManagedWorkLoop, SourceSidecar } from './managed-contracts.js';
+import type { ModelFinish, ModelInputMeasurement, ToolResult } from './model-execution-types.js';
+export type { ModelFinish, ModelInputMeasurement, ToolConsoleScope, ToolOutcomeStatus, ToolResult, ToolSubcallFact } from './model-execution-types.js';
+import type { LanguageModelUsage, ModelMessage, Tool, ToolModelMessage } from 'ai';
 
 /**
  * AgentState - AgentDriver 状态
@@ -39,50 +43,9 @@ export type MessageWithTimestamp = ModelMessage & {
     timestamp: number;
     /** Logical region for Driver assembly: frozen static prefix, session history/tail, or current text projection. */
     region?: ContextRegion;
+    /** A trusted, settled history summary belongs before the current Projection. */
+    settledPrefix?: true;
 };
-
-/**
- * ToolResult - 工具执行结果
- */
-export type ToolOutcomeStatus = 'succeeded' | 'rejected' | 'failed' | 'accepted' | 'unknown';
-export type ToolConsoleScope = 'retained' | 'reset' | 'lost';
-
-export interface ToolSubcallFact {
-    readonly invocationId: string;
-    readonly toolName: string;
-    readonly status: string;
-    readonly admitted?: boolean;
-    readonly code?: string;
-}
-
-export interface ToolResult {
-    /** Tool Call ID，用于匹配 ToolCall */
-    toolCallId: string;
-    /** 工具名称 */
-    toolName: string;
-    /** Internal execution classification for metrics; never a model-facing result envelope. */
-    outcomeStatus?: ToolOutcomeStatus;
-    /** Tool output or recovery details. Core receipts belong to the source. */
-    result?: unknown;
-    /** 受控错误信息；配合 outcomeStatus 区分拒绝、失败和未知。 */
-    error?: {
-        code: string;
-        message: string;
-    };
-    /** Trusted Console scope state produced by `run_code` execution; never inferred from business JSON. */
-    scope?: ToolConsoleScope;
-    /** Trusted child call execution facts recorded by `run_code` dispatch; never inferred from business JSON. */
-    subcalls?: readonly ToolSubcallFact[];
-}
-
-export interface ModelInputMeasurement {
-    readonly method: 'utf8-bytes';
-    readonly inputBytes: number;
-    readonly safety: number;
-    readonly estimated: number;
-    readonly inputLimit: number;
-    readonly outputReserved: number;
-}
 
 export type MeasureModelRequest = (candidate: DrivenSourceContext, feedback?: object) => Promise<ModelInputMeasurement>;
 
@@ -97,6 +60,15 @@ export interface FittedModelRequest {
 
 /** One source's messages, tools and invocation route captured for one model turn. */
 export interface DrivenSourceContext {
+    readonly sidecar?: SourceSidecar;
+    /** The captured presentation must be rebuilt and freshly captured before a managed send. */
+    readonly requiresPresentationRebuild?: boolean;
+    confirmAcceptedPresentation?(confirmation: ConfirmedPresentation): void;
+    /** Tools whose managed executor itself is the local side-effect boundary. Other managed executors arm their actual underlying dispatch. */
+    readonly driverArmedTools?: ReadonlySet<string>;
+    executeManagedTool?(intent: AcceptedToolIntent, args: unknown, signal: AbortSignal): Promise<ManagedToolExecution>;
+    /** Observe actual release of this capture, including resources whose original release was uncertain. */
+    waitForRelease?(): Promise<readonly DriverCleanupEvidence[]>;
     messages: MessageWithTimestamp[];
     tools: Record<string, Tool>;
     /** Adopt this prepared context for a model turn; diagnostic reads do not call it. */
@@ -139,16 +111,11 @@ export interface AdoptedModelRequest {
     }>>;
 }
 
-/** Actual SDK-normalized and Provider-reported termination of a returned model response. */
-export interface ModelFinish {
-    readonly finishReason: FinishReason;
-    readonly rawFinishReason?: string;
-}
-
 /**
  * AgentDriverConfig - 配置接口
  */
 export interface AgentDriverConfig {
+    readonly managed?: ManagedWorkLoop;
     /** Driven Sources 列表 */
     sources: ContextDrivenSource[];
 
@@ -274,6 +241,8 @@ export interface AgentDriverConfig {
  * };
  */
 export interface ProviderConfig {
+    /** Restrict every OpenRouter request to this exact :free text model with zero-priced routing. */
+    openRouterFreeOnly?: boolean;
     /** The selected Provider identifier. */
     id: string;
 
@@ -309,6 +278,8 @@ export interface ModelInputLimits {
 }
 
 export interface LLMConfig {
+    /** Require the caller's key and endpoint. No environment credential or endpoint discovery. */
+    credentialMode?: 'explicit';
     /** Nonempty model ID sent to the selected Provider verbatim. */
     model: string;
 
@@ -349,6 +320,7 @@ export interface LLMConfig {
  * LLMResponse - LLM 响应
  */
 export interface LLMResponse {
+    protocolIssue?: import('./managed-contracts.js').DriverIssue;
     finish: ModelFinish;
     /** Calls the Driver must dispatch to a Source. */
     toolCalls: Array<{

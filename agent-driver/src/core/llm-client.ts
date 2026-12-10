@@ -16,11 +16,14 @@ import { OpenAICompatibleChatLanguageModel } from '@ai-sdk/openai-compatible';
 import { APICallError, asSchema, streamText, wrapLanguageModel, type LanguageModelUsage, type Tool, type ModelMessage } from 'ai';
 import type { LLMConfig, LLMResponse, ModelInputLimits, ModelInputMeasurement } from './interfaces.js';
 import { Logger } from '../utils/logger.js';
-import { createLanguageModelWithChatFetch, observeChatStreamEnd, validateModelConfig } from './provider-factory.js';
+import { createLanguageModelWithChatFetch, observeChatStreamEnd, validateModelConfig, verifyOpenRouterFreeRequest } from './provider-factory.js';
 import { createProviderToolSchemaPolicy, ProviderToolSchemaError, type ProviderToolSchemaPolicy } from './provider-tool-schema.js';
 import { captureAnthropicSearchError, includeAnthropicHistoryTools, isAnthropicSearchTool,
     prepareAnthropicSearchErrorReplay, recordAnthropicSearchTools, withoutAnthropicSearchHistory,
     type AnthropicSearchError } from './anthropic-tool-history.js';
+import { ManagedFailure, ManagedRequest, fail } from './managed-execution.js';
+import { modelResponseIssue } from './model-validation.js';
+import { ManagedResponseWire, verifyManagedInput, type ManagedWireFormat } from './managed-wire.js';
 import { getToolResultIds } from './context-regions.js';
 import { ModelInputError } from './model-input-error.js';
 import { prepareOpenAIResponsesInput, recordOpenAIResponsesToolLoad } from './openai-responses-tools.js';
@@ -33,6 +36,7 @@ export { ModelInputError };
  * Explicitly excludes local guards, network errors, rate limits, auth failures, stream errors, and 5xx errors.
  */
 export function isConfirmedContextOverflowError(error: unknown): boolean {
+    if (error instanceof ManagedFailure) return error.issue.code === 'E_PROVIDER_CONTEXT_OVERFLOW' && error.issue.httpStatus === 400;
     if (!error || error instanceof ModelInputError || error instanceof ProviderToolSchemaError) {
         return false;
     }
@@ -242,7 +246,17 @@ export class LLMClient {
     }
 
     private async prepareInput(messages: ModelMessage[], tools: Record<string, Tool>, budget: ModelInputLimits | undefined,
-        preserveTools: boolean): Promise<Awaited<ReturnType<typeof prepareOpenAIResponsesInput>> & { sourceTools: ReadonlySet<string> }> {
+        preserveTools: boolean, managed?: 'business' | 'compaction'): Promise<Awaited<ReturnType<typeof prepareOpenAIResponsesInput>> & { sourceTools: ReadonlySet<string> }> {
+        if (managed === 'compaction') {
+            if (messages.length !== 1 || messages[0]?.role !== 'user' || typeof messages[0].content !== 'string' ||
+                messages[0].providerOptions || Object.keys(tools).length) fail('E_SUMMARY_INPUT', 'A summary requires one plain-text excerpt and zero tools.');
+            return { messages, tools: {}, sourceTools: new Set() };
+        }
+        if (managed && hasUnmeasurableParts(messages)) fail('E_MANAGED_CAPABILITY', 'The verified managed profile accepts native text input only.');
+        if (managed && (this.config.provider.openaiResponsesTools || Object.values(tools).some(tool => tool.type === 'provider') ||
+            messages.some(m => Array.isArray(m.content) && m.content.some(part => part.type === 'tool-result' && m.role === 'assistant' ||
+                part.type === 'tool-call' && part.providerExecuted))))
+            fail('E_MANAGED_CAPABILITY', 'Provider-executed tools and replay registrations require a verified managed profile.');
         const sourceTools = new Set(Object.keys(tools));
         messages = stripInternalProviderOptions(applyToolResultBudget(messages, MAX_MODEL_TOOL_RESULT_BYTES));
         const capabilities = budget?.capabilities ?? this.config.modelCapabilities;
@@ -275,11 +289,11 @@ export class LLMClient {
     }
 
     /** Run the real Provider encoder with a local fetch that cannot send. */
-    async createInputMeasurement() {
+    async createInputMeasurement(managed?: 'business' | 'compaction') {
         const budget = await this.inputLimits();
         if (!budget) return;
         return async (messages: ModelMessage[], tools: Record<string, Tool>, preserveTools: boolean): Promise<ModelInputMeasurement> => {
-            const input = await this.prepareInput(messages, tools, budget, preserveTools);
+            const input = await this.prepareInput(messages, tools, budget, preserveTools, managed);
             let params: StreamParams | undefined;
             let checkTools: Awaited<ReturnType<typeof createRequestToolCheck>>;
             let measurement: ModelInputMeasurement | undefined;
@@ -291,6 +305,8 @@ export class LLMClient {
                     const body = input.rewriteRequestBody?.(encoded) ?? encoded;
                     const logical = parseEncodedRequest(body);
                     checkTools(logical);
+                    verifyOpenRouterFreeRequest(this.config, logical);
+                    if (managed) verifyManagedInput(this.managedFormat(logical), logical, messages, managed === 'compaction');
                     measurement = measureInput(budget, body, params, logical);
                 } catch (error) { failure = error; }
                 throw new Error('Local model input measurement completed');
@@ -337,9 +353,14 @@ export class LLMClient {
             maxEncodedBytesExclusive?: number;
             preserveTools?: boolean;
             signal?: AbortSignal;
+            managed?: ManagedRequest;
         }
     ): Promise<LLMResponse> {
+        const managed = callbacks?.managed;
+        const capturedMessages = messages;
+        let wire: ManagedResponseWire | undefined;
         let requestFailure: unknown;
+        let rejectedBeforeTransport = false;
         let admitted: Promise<void> | undefined;
         const signal = callbacks?.signal;
         const openRouter = this.config.provider.id === 'openrouter';
@@ -347,7 +368,7 @@ export class LLMClient {
             signal?.throwIfAborted();
             const budget = await this.inputLimits();
             signal?.throwIfAborted();
-            const input = await this.prepareInput(messages, tools, budget, !!callbacks?.preserveTools);
+            const input = await this.prepareInput(messages, tools, budget, !!callbacks?.preserveTools, managed?.ref.purpose);
             signal?.throwIfAborted();
             messages = input.messages;
             const effectiveTools = input.tools;
@@ -360,7 +381,7 @@ export class LLMClient {
             });
 
             const hasTools = Object.keys(effectiveTools).length > 0;
-            const streamEnd = hasTools ? observeChatStreamEnd() : undefined;
+            const streamEnd = hasTools && !managed ? observeChatStreamEnd() : undefined;
             const recordSearchHistory = this.config.provider.id === 'anthropic' && Object.values(effectiveTools).some(isAnthropicSearchTool);
             let paramsForFetch: StreamParams | undefined;
             let checkTools: Awaited<ReturnType<typeof createRequestToolCheck>>;
@@ -379,6 +400,7 @@ export class LLMClient {
             };
             const guard = (send: typeof fetch): typeof fetch => async (url, init) => {
                 let body: string;
+                let format: ManagedWireFormat | undefined;
                 try {
                     signal?.throwIfAborted();
                     if (!paramsForFetch) throw new ModelInputError('MODEL_INPUT_UNMEASURABLE', 'No encoded Provider input to adopt.');
@@ -386,6 +408,11 @@ export class LLMClient {
                     body = input.rewriteRequestBody?.(encoded) ?? encoded;
                     const logical = parseEncodedRequest(body);
                     checkTools(logical);
+                    verifyOpenRouterFreeRequest(this.config, logical);
+                    if (managed) {
+                        format = this.managedFormat(logical);
+                        verifyManagedInput(format, logical, capturedMessages, managed.ref.purpose === 'compaction');
+                    }
                     const endpoint = url instanceof Request ? url.url : String(url);
                     if (firstRequest) {
                         if (firstRequest.url !== endpoint || !isDeepStrictEqual(firstRequest.logical, logical))
@@ -410,9 +437,15 @@ export class LLMClient {
                     await admit(body, paramsForFetch.maxOutputTokens);
                     signal?.throwIfAborted();
                     callbacks?.onRequestEncoded?.(encodedBytes);
-                } catch (error) { requestFailure ??= error; throw error; }
+                } catch (error) { rejectedBeforeTransport = true; requestFailure ??= error; throw error; }
                 // The checked string is the one actually sent, not a mutable pre-adoption body.
-                return send(url, { ...init, body });
+                if (!managed) return send(url, { ...init, body });
+                if (!signal || !format) fail('E_MANAGED_TRANSPORT', 'Managed transport requires the original Run and profile.');
+                if (wire) { await wire.close(); wire = undefined; }
+                const response = await managed.send(body, signal, () => send(url, { ...init, body, redirect: 'error' }));
+                if (!response.ok) return response;
+                wire = new ManagedResponseWire(format, openRouter);
+                return wire.wrap(response, signal);
             };
             const provider = this.createProvider(guard(streamEnd?.fetch ?? globalThis.fetch), guard(globalThis.fetch));
             checkTools = await createRequestToolCheck(input, provider.provider, this.config.model, (await this.toolSchemaPolicy()).label);
@@ -500,16 +533,31 @@ export class LLMClient {
                     assistantMessage = onlyPart.text.trim() ? { ...assistantMessage, content: onlyPart.text } : undefined;
             }
 
-            return {
+            const normalized: LLMResponse = {
                 finish,
                 toolCalls,
                 ...(usage && { usage }),
                 assistantMessage,
                 ...(toolMessages.length && { toolMessages }),
             };
+            if (managed && (!wire || history.filter(m => m.role === 'assistant').length > 1 || (await result.steps).length !== 1)) {
+                return { ...normalized, protocolIssue: modelResponseIssue('sdk_step_mismatch') };
+            }
+            return wire ? wire.classify(normalized, managed?.ref.purpose === 'compaction') : normalized;
 
         } catch (error) {
+            if (managed && wire && !signal?.aborted) {
+                const validation = wire.unreadable();
+                const response = wire.classify({ toolCalls: [], finish: { finishReason: 'error' } }, managed.ref.purpose === 'compaction');
+                return { ...response, protocolIssue: validation };
+            }
             const failure = requestFailure === undefined ? error : requestFailure;
+            if (managed && !rejectedBeforeTransport && managed.transportIssue && !signal?.aborted) {
+                const issue = managed.transportIssue;
+                if (issue.code === 'E_PROVIDER_HTTP' && issue.httpStatus === 400 && isConfirmedContextOverflowError(failure))
+                    throw new ManagedFailure({ code: 'E_PROVIDER_CONTEXT_OVERFLOW', httpStatus: 400, message: 'The Provider confirmed that the input exceeded its context window.' });
+                throw new ManagedFailure(issue);
+            }
             // The OpenRouter adapter emits bare error objects for failures inside an SSE response.
             const normalized = openRouter && !(failure instanceof Error) ? openRouterRateLimitError(failure) : failure;
             if (requestFailure === undefined) this.logger.error('LLM call failed', {
@@ -520,8 +568,16 @@ export class LLMClient {
         } finally {
             // A transport abort cannot settle an already-started Source adoption.
             // The run still owns its contexts until that callback has finished.
+            await managed?.closeTransport();
+            await wire?.close();
             await admitted?.catch(() => {});
         }
+    }
+
+    private managedFormat(request: Record<string, unknown>): ManagedWireFormat {
+        if (Array.isArray(request.messages) && !['google','anthropic'].includes(this.config.provider.id)) return 'chat';
+        if (Array.isArray(request.input) && ['openai','xai'].includes(this.config.provider.id)) return 'responses';
+        return fail('E_MANAGED_PROFILE', 'This Provider wire format has no verified managed request/response binding.');
     }
 
     private async inputLimits(): Promise<ModelInputLimits | undefined> {
