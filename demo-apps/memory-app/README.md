@@ -94,7 +94,7 @@ is renamed, copied, deleted or auto-migrated into the default Desktop store.
 | --- | --- | --- |
 | MemoryHome | search, write | — |
 | SearchResults | read, load_more, clear | results |
-| RecalledMemories | read, update, remove, forget, pin | recalledMemo |
+| RecalledMemories | read, update, forget, pin (close via `system-close_view`) | recalledMemo |
 | ResidentMemories | read, update, forget, unpin | residentMemo |
 
 - MemoryHome explains when, why, and what to remember; Tool descriptions
@@ -109,8 +109,9 @@ is renamed, copied, deleted or auto-migrated into the default Desktop store.
 - Select objects with the ordinary AOTUI interaction contract; consult the
   `sdk/README.md` and `runtime/README.md` package guides.
   The App does not reimplement or repeat generic Ref instructions.
-- **Public Tool contract changed:** read/remove/pin/unpin accept
+- **Public Tool contract changed:** read/pin/unpin accept
   `memories: Memory[]`; update/forget accept `memory: Memory`.
+  RecalledMemories releases recalled entries on View close (`onClose` / `system-close_view`) instead of a `remove` tool.
   Handlers use only selected object IDs; storage is not overwritten by
   fields on a selection. `patch`, `detail`, and `keepRecalled` retain
   their semantics. Old `memo` Ref and Home-read routes are not compatible.
@@ -122,9 +123,9 @@ is renamed, copied, deleted or auto-migrated into the default Desktop store.
   disclosure depth, even after SearchResults closes. New recalls default to
   content; omitting detail preserves existing disclosure. Search changes and
   clear do not remove recalls. Full metadata is temporary.
-- Remove releases recall without deleting durable storage. Pin moves a recall to
-  resident memory; unpin keeps recall by default, or releases it with
-  keepRecalled=false. Reopening the same space restores resident content, not
+- Closing `RecalledMemories` via `system-close_view` releases recall without deleting durable storage. Pin moves a recall to
+  resident memory; unpin moves it back to recall by default (`keepRecalled=true`), or drops it from active context immediately with
+  `keepRecalled=false`. Reopening the same space restores resident content, not
   temporary search, recall, or full metadata.
 - Forget deletes the record and its logical indexes. It cannot remove information
   independently present in conversation history, another view or backups.

@@ -40,16 +40,16 @@ export default createApp({
       tools:{
         read:{description:readDescription,inputSchema:ReadSchema,execute:({input,context})=>read(input,context)},
         update:{description:updateDescription,inputSchema:UpdateSchema,execute:({input,context})=>run('update',{id:input.memory.id,patch:input.patch},context)},
-        unpin:{description:'Remove selected memories from persistent resident membership. By default, move them into Recall and preserve their current disclosure depth. Set keepRecalled=false to release their active content instead. The stored records remain.',inputSchema:UnpinSchema,execute:({input,context})=>run('unpin',{ids:selectedIds(input.memories),...(input.keepRecalled===undefined?{}:{keepRecalled:input.keepRecalled})},context)},
+        unpin:{description:'Remove selected memories from persistent resident membership without deleting stored records. By default (keepRecalled=true), moves them into RecalledMemories with their current disclosure depth so they remain visible for the current task. Set keepRecalled=false only to immediately drop them from active context without keeping them in RecalledMemories.',inputSchema:UnpinSchema,execute:({input,context})=>run('unpin',{ids:selectedIds(input.memories),...(input.keepRecalled===undefined?{}:{keepRecalled:input.keepRecalled})},context)},
         forget:{description:forgetDescription,inputSchema:MemorySelectionSchema,execute:({input,context})=>run('forget',{id:input.memory.id},context)}
       }
     });
     const Recall=defineViewType<CollectionEvidence>()({
       name:'RecalledMemories',id:'recall',multiplicity:'single',
+      onClose:{execute:({context})=>run('close_recall',{},context)},
       tools:{
         read:{description:readDescription,inputSchema:ReadSchema,execute:({input,context})=>read(input,context)},
         update:{description:updateDescription,inputSchema:UpdateSchema,execute:({input,context})=>run('update',{id:input.memory.id,patch:input.patch},context)},
-        remove:{description:'Release selected members of the current Recall collection without deleting them from storage. Select only memories in this View. The Recall View and its tools disappear when empty.',inputSchema:MemoriesSelectionSchema,execute:({input,context})=>run('remove',{ids:selectedIds(input.memories)},context)},
         forget:{description:forgetDescription,inputSchema:MemorySelectionSchema,execute:({input,context})=>run('forget',{id:input.memory.id},context)},
         pin:{description:'Move selected recalled memories into persistent resident membership. Preserves their current disclosure depth.',inputSchema:MemoriesSelectionSchema,execute:({input,context})=>run('pin',{ids:selectedIds(input.memories)},context)}
       }

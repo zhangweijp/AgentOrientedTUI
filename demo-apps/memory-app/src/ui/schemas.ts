@@ -31,4 +31,4 @@ export const UpdateSchema={type:'object',properties:{memory:PublishedMemorySchem
 },additionalProperties:false}},required:['memory','patch'],additionalProperties:false} as const;
 export const MemorySelectionSchema={type:'object',properties:{memory:PublishedMemorySchema},required:['memory'],additionalProperties:false} as const;
 export const MemoriesSelectionSchema={type:'object',properties:{memories},required:['memories'],additionalProperties:false} as const;
-export const UnpinSchema={type:'object',properties:{memories,keepRecalled:{type:'boolean'}},required:['memories'],additionalProperties:false} as const;
+export const UnpinSchema={type:'object',properties:{memories,keepRecalled:{type:'boolean',description:'Controls what happens to unpinned memories in active context (stored records are never deleted). Defaults to true: moves them into RecalledMemories so they remain visible for the current task. Set to false only to drop them from active context immediately without moving them to RecalledMemories.'}},required:['memories'],additionalProperties:false} as const;
