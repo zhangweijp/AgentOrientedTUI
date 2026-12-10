@@ -1,6 +1,6 @@
 {
   "name": "@aotui/agent-driver-adapter",
-  "version": "0.6.0-rc.2",
+  "version": "0.6.0-rc.3",
   "description": "Connect AOTUI Runtime snapshots and turns to Agent Driver contexts.",
   "type": "module",
   "main": "./dist/index.js",
@@ -26,7 +26,7 @@
     "prepublishOnly": "npm run build"
   },
   "peerDependencies": {
-    "@aotui/agent-driver": "0.4.0-rc.1",
+    "@aotui/agent-driver": "0.4.0-rc.2",
     "@aotui/runtime": "9.0.0-rc.2"
   },
   "dependencies": {
