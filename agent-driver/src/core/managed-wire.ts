@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { createParser } from 'eventsource-parser';
 import type { ModelMessage } from 'ai';
 import type { LLMResponse } from './interfaces.js';
+import type { ModelAttemptUsage } from './managed-contracts.js';
 import { modelResponseIssue, type ModelResponseValidationReason } from './model-validation.js';
 import { fail } from './managed-execution.js';
 
@@ -106,6 +107,8 @@ interface RawCall { id: string; name: string; args: string }
 export class ManagedResponseWire {
     private invalid?: ModelResponseValidationReason;
     private terminalUsage = false;
+    private usage?: Partial<Record<keyof ModelAttemptUsage, number>>;
+    private usageConflict = false;
     private header = false;
     private done = false;
     private finish?: string;
@@ -118,9 +121,30 @@ export class ManagedResponseWire {
     private closed: Promise<void> = Promise.resolve();
     private cancel?: () => Promise<void>;
 
-    constructor(readonly format: ManagedWireFormat, private readonly openRouter = false) {}
+    constructor(readonly format: ManagedWireFormat, private readonly openRouter: boolean,
+        private readonly reportUsage: (usage: ModelAttemptUsage) => void) {}
 
     private bad(reason: ModelResponseValidationReason) { this.invalid ??= reason; }
+
+    private captureTerminalUsage(raw: unknown): void {
+        const counters = record(raw);
+        if (!counters || this.usageConflict) return;
+        const fields = {
+            inputTokens: counters[this.format === 'chat' ? 'prompt_tokens' : 'input_tokens'],
+            outputTokens: counters[this.format === 'chat' ? 'completion_tokens' : 'output_tokens'],
+            totalTokens: counters.total_tokens,
+        };
+        for (const key of ['inputTokens', 'outputTokens', 'totalTokens'] as const) {
+            const value = fields[key];
+            if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) continue;
+            if (this.usage?.[key] !== undefined && this.usage[key] !== value) {
+                this.usageConflict = true;
+                this.usage = undefined;
+                return;
+            }
+            (this.usage ??= {})[key] = value;
+        }
+    }
 
     wrap(response: Response, signal: AbortSignal): Response {
         if (!response.ok || !response.body) return response;
@@ -135,13 +159,16 @@ export class ManagedResponseWire {
             try {
                 const value = record(JSON.parse(data));
                 if (!value || this.done) return this.bad('frame_out_of_order');
-                if (this.format === 'chat') this.chat(value);
-                else this.responses(value);
+                if (this.format === 'chat') {
+                    this.chat(value);
+                    if (this.finish && !this.invalid) this.captureTerminalUsage(value.usage);
+                } else this.responses(value);
             } catch { this.bad('malformed_sse_json'); }
         } });
         let released!: () => void;
         this.closed = new Promise(resolve => { released = resolve; });
         let ended = false;
+        let cancelled = false;
         const release = () => {
             if (ended) return;
             ended = true;
@@ -151,6 +178,7 @@ export class ManagedResponseWire {
         };
         const cancel = this.cancel = async () => {
             if (ended) return;
+            cancelled = true;
             try { await reader.cancel(); } finally { release(); }
         };
         const abort = () => { void cancel().catch(() => {}); };
@@ -163,6 +191,8 @@ export class ManagedResponseWire {
                     const chunk = await reader.read();
                     if (chunk.done) {
                         parser.feed(decoder.decode() + (lastCR ? '\n' : ''));
+                        if (!cancelled && !signal.aborted && this.header && this.finish && this.done && !this.invalid && this.usage)
+                            this.reportUsage(Object.freeze(this.usage));
                         controller.close(); release(); return;
                     }
                     this.totalBytes += chunk.value.byteLength;
@@ -267,6 +297,7 @@ export class ManagedResponseWire {
                 return this.bad('response_completion_invalid');
             this.done = true;
             this.finish = this.calls.size ? 'tool_calls' : 'stop';
+            this.captureTerminalUsage(response.usage);
             return;
         }
         if (type === 'response.output_item.added' || type === 'response.output_item.done') {

@@ -156,11 +156,19 @@ export interface CompleteToolBatch {
   readonly deliveryRecordRefs: readonly string[];
 }
 
+export interface ModelAttemptUsage {
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+  readonly totalTokens?: number;
+}
+
 export interface ModelAttemptSettlement {
   readonly attempt: ModelAttempt;
   readonly transport: 'not-dispatched' | 'attempted' | 'uncertain';
   /** Actual HTTP response status, present only when its headers reached this transport attempt. */
   readonly httpStatus?: number;
+  /** Counters reported by this attempt's original completed provider stream. Missing counters are omitted. */
+  readonly usage?: ModelAttemptUsage;
   readonly acceptance: 'committed' | 'not-accepted' | 'unconfirmed' | 'not-applicable';
   readonly issue?: DriverIssue;
 }

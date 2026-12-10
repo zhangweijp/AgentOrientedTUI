@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { LLMResponse, DrivenSourceContext, ToolResult } from './interfaces.js';
 import type {
     AcceptedToolIntent, DriverCleanupEvidence, DriverIssue, FinalWireAttempt, JournalCommit, ManagedRun,
-    ManagedWorkLoop, ModelAttempt, ModelAttemptSettlement, ModelRequestRef, ResponseAcceptance,
+    ManagedWorkLoop, ModelAttempt, ModelAttemptSettlement, ModelAttemptUsage, ModelRequestRef, ResponseAcceptance,
     ResponseCandidate, RunPermit, RunSettlement, SourceContribution,
 } from './managed-contracts.js';
 
@@ -37,6 +37,7 @@ export function validateManagedConfig(config: ManagedWorkLoop): void {
 }
 
 type AttemptState = { -readonly [K in keyof ModelAttemptSettlement]: ModelAttemptSettlement[K] };
+type ObserveResponse = (original: Response, reportUsage: (usage: ModelAttemptUsage) => void) => Response;
 
 export class ManagedRunExecution {
     readonly run: ManagedRun;
@@ -98,16 +99,16 @@ export class ManagedRequest {
         private readonly checkSources: () => void, readonly inputCaptures: readonly object[]) {}
 
     /** Guards are owned even if the SDK races an abort against an in-flight fetch or preparation. */
-    send(body: string, signal: AbortSignal, send: () => Promise<Response>): Promise<Response> {
+    send(body: string, signal: AbortSignal, send: () => Promise<Response>, observe: ObserveResponse): Promise<Response> {
         if (this.closed || this.denied) return Promise.reject(new ManagedFailure(this.denied ??
             { code: 'E_REQUEST_CLOSED', message: 'The original model request has closed.' }));
-        const work = this.dispatch(body, signal, send);
+        const work = this.dispatch(body, signal, send, observe);
         this.work.add(work);
         void work.then(() => this.work.delete(work), () => this.work.delete(work));
         return work;
     }
 
-    private async dispatch(body: string, signal: AbortSignal, send: () => Promise<Response>): Promise<Response> {
+    private async dispatch(body: string, signal: AbortSignal, send: () => Promise<Response>, observe: ObserveResponse): Promise<Response> {
         const attempt: ModelAttempt = Object.freeze({ ...this.ref, attemptOrdinal: ++this.ordinal,
             inputDigest: createHash('sha256').update(body, 'utf8').digest('hex') });
         const state: AttemptState = { attempt, transport: 'not-dispatched', acceptance: 'not-applicable' };
@@ -138,8 +139,11 @@ export class ManagedRequest {
                 await response.body?.cancel();
                 signal.throwIfAborted();
             }
-            if (response.ok) this.received = state;
-            else state.issue = { code: 'E_PROVIDER_HTTP', httpStatus: state.httpStatus, message: 'The Provider returned an unsuccessful HTTP response.' };
+            if (response.ok) {
+                this.received = state;
+                return observe(response, usage => { state.usage = usage; });
+            }
+            state.issue = { code: 'E_PROVIDER_HTTP', httpStatus: state.httpStatus, message: 'The Provider returned an unsuccessful HTTP response.' };
             return response;
         } catch (error) {
             state.issue = state.transport === 'uncertain'

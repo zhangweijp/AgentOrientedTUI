@@ -442,10 +442,10 @@ export class LLMClient {
                 if (!managed) return send(url, { ...init, body });
                 if (!signal || !format) fail('E_MANAGED_TRANSPORT', 'Managed transport requires the original Run and profile.');
                 if (wire) { await wire.close(); wire = undefined; }
-                const response = await managed.send(body, signal, () => send(url, { ...init, body, redirect: 'error' }));
-                if (!response.ok) return response;
-                wire = new ManagedResponseWire(format, openRouter);
-                return wire.wrap(response, signal);
+                return managed.send(body, signal, () => send(url, { ...init, body, redirect: 'error' }), (response, reportUsage) => {
+                    wire = new ManagedResponseWire(format, openRouter, reportUsage);
+                    return wire.wrap(response, signal);
+                });
             };
             const provider = this.createProvider(guard(streamEnd?.fetch ?? globalThis.fetch), guard(globalThis.fetch));
             checkTools = await createRequestToolCheck(input, provider.provider, this.config.model, (await this.toolSchemaPolicy()).label);

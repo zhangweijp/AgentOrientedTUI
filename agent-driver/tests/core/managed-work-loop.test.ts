@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
+import { fixtureProvider } from '../../../tests/fixtures/batch-two-support.mjs';
 import {
     AgentDriver, jsonSchema, type AgentDriverConfig, type ContextDrivenSource, type DriverWorkState, type DrivenSourceContext,
     type FinalWireAttempt, type ManagedWorkLoop, type ResponseCandidate, type RunPermit, type RunSettlement,
@@ -335,8 +336,10 @@ describe('observed OpenRouter usage trailers and safe transport diagnostics', ()
         expect(attempt?.httpStatus).toBe(200);
         if (!mode) {
             expect(f.settlements[0]?.kind).toBe('tool-round');expect(f.events.filter(e=>e==='execute0')).toHaveLength(1);
+            expect(attempt?.usage).toEqual({ inputTokens: 40, outputTokens: 10, totalTokens: 50 });
         } else {
             expect(f.settlements[0]?.kind).toBe('incomplete-or-failed');expect(f.events).not.toContain('execute0');
+            expect(attempt).not.toHaveProperty('usage');
             expect(attempt?.issue).toMatchObject({code:'E_MODEL_RESPONSE_INVALID',validationReason:
                 mode==='different-id'?'response_id_mismatch':mode==='different-index'?'invalid_choice':'post_finish_output'});
             expect(JSON.stringify(attempt?.issue)).not.toContain('private');
@@ -354,5 +357,140 @@ describe('observed OpenRouter usage trailers and safe transport diagnostics', ()
             attempts:[{httpStatus:401,transport:'attempted',issue:{code:'E_PROVIDER_HTTP'}}]});
         expect(JSON.stringify(f.settlements[0])).not.toContain('private-provider-payload');
         await f.driver.closeAndDrain();
+    });
+});
+
+describe('provider-reported usage on the original transport attempt', () => {
+    // Reuse the provider ID on different physical responses. It cannot identify a request or attempt by itself.
+    const chunk = (choices: object[], usage?: object, id = 'shared-provider-id') => ({
+        id, object: 'chat.completion.chunk', created: 1, model: 'fixture', choices, ...(usage && { usage }),
+    });
+    const start = [{ index: 0, delta: { role: 'assistant', content: 'Ready.' }, finish_reason: null }];
+    const end = [{ index: 0, delta: {}, finish_reason: 'stop' }];
+
+    it('journals the tool-free summary, the failed HTTP attempt and its successful business retry separately', async () => {
+        const provider = await fixtureProvider();
+        let compacted = false;
+        const f = fixture({}, { llm: { ...llm, provider: { id: 'compatible', baseURL: provider.url },
+            inputBudget: () => ({ contextWindow: 4200, maxOutputTokens: 500 }) } });
+        f.getContext.mockImplementation(async () => ({
+            messages: [{ role: 'user', region: 'projection', timestamp: 1, content: compacted ? 'Short.' : 'large '.repeat(1500) }],
+            tools: { apply: fixtureTool },
+        }));
+        f.config.recovery.choose = () => ({ kind: 'history_compaction', hint: {} });
+        f.config.recovery.compactHistory = async ctx => {
+            const summary = await ctx.runSummary({ excerpt: 'Summarize.', sourceEvidence: [] });
+            expect(summary).toMatchObject({ status: 'ready', text: 'Ready.' });
+            compacted = true;
+            return { status: 'checkpoint-committed', checkpointRef: 'short' };
+        };
+        const summary = { prompt_tokens: 101, completion_tokens: 7, total_tokens: 108, private_detail: 'excluded' };
+        const business = { prompt_tokens: 202, completion_tokens: 11 };
+        provider.replyNext({ label: 'summary', frames: [chunk(start), chunk(end, summary), chunk([], summary)], beforeReply() {
+            provider.replyNext({ label: 'business-failure', errorStatus: 503, beforeReply() {
+                provider.replyNext({ label: 'business-retry', frames: [chunk(start), chunk(end), chunk([], business)] });
+            } });
+        } });
+        try {
+            f.driver.start(); await f.driver.trigger(); await drained(f.driver);
+            expect(provider.failures).toEqual([]);
+            expect(provider.requests.map((request: {label: string}) => request.label)).toEqual(['summary', 'business-failure', 'business-retry']);
+            expect(provider.requests[0].body.tools ?? []).toHaveLength(0);
+            expect(f.settlements).toHaveLength(1);
+            const [summaryAttempt, failedAttempt, retryAttempt] = f.settlements[0]!.attempts;
+            expect(f.settlements[0]?.kind).toBe('normal-final');
+            expect(summaryAttempt).toMatchObject({ attempt: { purpose: 'compaction', attemptOrdinal: 1 }, acceptance: 'committed' });
+            expect(summaryAttempt?.usage).toEqual({ inputTokens: 101, outputTokens: 7, totalTokens: 108 });
+            expect(failedAttempt).toMatchObject({ attempt: { purpose: 'business', attemptOrdinal: 1 }, httpStatus: 503 });
+            expect(failedAttempt).not.toHaveProperty('usage');
+            expect(retryAttempt).toMatchObject({ attempt: { purpose: 'business', attemptOrdinal: 2 }, acceptance: 'committed' });
+            expect(retryAttempt?.usage).toEqual({ inputTokens: 202, outputTokens: 11 });
+            expect(retryAttempt?.attempt.requestCorrelation).toBe(failedAttempt?.attempt.requestCorrelation);
+            expect(retryAttempt?.attempt.requestCorrelation).not.toBe(summaryAttempt?.attempt.requestCorrelation);
+        } finally { await f.driver.closeAndDrain(); await provider.close(); }
+    }, 15_000);
+
+    it('takes only exact nonnegative original terminal counters and keeps a completed response linked after a rejected D', async () => {
+        const provider = await fixtureProvider();
+        const f = fixture({}, { llm: { ...llm, provider: { id: 'compatible', baseURL: provider.url } } });
+        const measured = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 7 };
+        const cases = [
+            { frames: [chunk(start), chunk(end, measured)], expected: { inputTokens: 0, outputTokens: 0, totalTokens: 7 } },
+            { frames: [chunk(start), chunk(end)], expected: undefined },
+            { frames: [chunk(start, measured), chunk(end)], expected: undefined },
+            { frames: [chunk(start), chunk(end, { prompt_tokens: -4, completion_tokens: 1.5, total_tokens: 2 ** 54 })], expected: undefined },
+            { frames: [chunk(start), chunk(end, { input_tokens: 9, output_tokens: 4, total_tokens: 0 })], expected: { totalTokens: 0 } },
+            { frames: [chunk(start), chunk(end, measured), chunk([], { ...measured, total_tokens: 8 })], expected: undefined },
+            { frames: [chunk(start), chunk(end, measured), chunk([], measured, 'another-response')], expected: undefined },
+        ];
+        try {
+            f.config.execution.acceptResponse = () => ({ status: 'not-accepted', issue: problem });
+            f.driver.start();
+            for (const [index, entry] of cases.entries()) {
+                provider.replyNext({ frames: entry.frames });
+                await f.driver.trigger(); await drained(f.driver);
+                const attempt = f.settlements[index]?.attempts[0];
+                expect(attempt).toMatchObject({ transport: 'attempted', httpStatus: 200, acceptance: 'not-accepted' });
+                if (entry.expected) expect(attempt?.usage).toEqual(entry.expected);
+                else expect(attempt).not.toHaveProperty('usage');
+            }
+            expect(provider.requests).toHaveLength(cases.length);
+            expect(provider.failures).toEqual([]);
+        } finally { await f.driver.closeAndDrain(); await provider.close(); }
+    });
+
+    it('reads the native Responses completed envelope under its original response ID', async () => {
+        const provider = await fixtureProvider();
+        const f = fixture({}, { llm: { ...llm, provider: { id: 'xai', baseURL: provider.url } } });
+        let turn = 0;
+        f.getContext.mockImplementation(async () => ({
+            messages: [{ role: 'user', region: 'projection', timestamp: 1, content: 'Native request ' + ++turn }], tools: {},
+        }));
+        const id = 'native-id', item = { type: 'message', id: 'original-item', role: 'assistant', content: [] };
+        const usage = { input_tokens: 17, output_tokens: 5, total_tokens: 29, prompt_tokens: 99, extra: 'discard' };
+        const frames = [
+            { type: 'response.created', response: { id, created_at: 1, model: 'fixture' } },
+            { type: 'response.output_item.added', output_index: 0, item: { ...item, status: 'in_progress' } },
+            { type: 'response.output_text.delta', item_id: item.id, output_index: 0, content_index: 0, delta: 'Ready.' },
+            { type: 'response.output_item.done', output_index: 0, item: { ...item, status: 'completed', content: [{ type: 'output_text', text: 'Ready.' }] } },
+        ];
+        try {
+            f.driver.start();
+            for (const [index, terminalId] of [id, 'other-native-id'].entries()) {
+                provider.replyNext({ path: '/v1/responses', frames: [...frames, {
+                    type: 'response.completed', response: { id: terminalId, model: 'fixture', status: 'completed', usage },
+                }] });
+                await f.driver.trigger(); await drained(f.driver);
+                const attempt = f.settlements[index]?.attempts[0];
+                if (terminalId === id) {
+                    expect(attempt?.acceptance).toBe('committed');
+                    expect(attempt?.usage).toEqual({ inputTokens: 17, outputTokens: 5, totalTokens: 29 });
+                } else {
+                    expect(attempt?.acceptance).toBe('not-accepted');
+                    expect(attempt).not.toHaveProperty('usage');
+                }
+            }
+            expect(provider.failures).toEqual([]);
+        } finally { await f.driver.closeAndDrain(); await provider.close(); }
+    });
+
+    it('omits a cancelled partial stream even when a frame already included provider counts', async () => {
+        const f = fixture(), waiting = deferred<void>(), cancelled = vi.fn();
+        const prefix = [chunk(start), chunk(end, { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 })]
+            .map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join('') + 'data: [DONE]\n\n';
+        vi.stubGlobal('fetch', vi.fn(async () => new Response(new ReadableStream<Uint8Array>({
+            start(controller) { controller.enqueue(new TextEncoder().encode(prefix)); },
+            pull() { waiting.resolve(); },
+            cancel: cancelled,
+        }), { headers: { 'content-type': 'text/event-stream' } })));
+        try {
+            f.driver.start(); await f.driver.trigger(); await waiting.promise;
+            f.driver.stop();
+            expect((await drained(f.driver)).status).toBe('quiescent');
+            expect(cancelled).toHaveBeenCalledOnce();
+            const attempt = f.settlements[0]?.attempts[0];
+            expect(attempt).toMatchObject({ httpStatus: 200, transport: 'attempted' });
+            expect(attempt).not.toHaveProperty('usage');
+        } finally { await f.driver.closeAndDrain(); }
     });
 });
