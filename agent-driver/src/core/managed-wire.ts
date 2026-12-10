@@ -12,6 +12,20 @@ const record = (value: unknown): ObjectValue | undefined =>
 
 const wireMismatch = () => fail('E_WIRE_UNVERIFIED', 'The encoded input does not match the captured message roles, order and content.');
 
+function matchesToolInput(encoded: unknown, input: unknown): boolean {
+    const original = JSON.stringify(input);
+    if (typeof encoded !== 'string' || original === undefined) return false;
+    if (encoded === original) return true;
+    // Some SDKs sort object properties when replaying a client call. Require an
+    // unambiguous JSON encoding before comparing values; duplicate keys must fail.
+    try {
+        const decoded: unknown = JSON.parse(encoded);
+        return JSON.stringify(decoded) === encoded && isDeepStrictEqual(decoded, JSON.parse(original));
+    } catch {
+        return false;
+    }
+}
+
 function resultText(output: Extract<ModelMessage, {role: 'tool'}>['content'][number]) {
     if (output.type !== 'tool-result') return wireMismatch();
     switch (output.output.type) {
@@ -55,16 +69,20 @@ export function verifyManagedInput(format: ManagedWireFormat, body: ObjectValue,
                 const actual = next();
                 if (actual.role !== 'assistant' || (actual.content ?? '') !== narrative ||
                     (actual.reasoning_content !== undefined && actual.reasoning_content !== '' && actual.reasoning_content !== reasoning)) return wireMismatch();
-                const expected = clientCalls.map(call => ({ type: 'function', id: call.toolCallId,
-                    function: { name: call.toolName, arguments: JSON.stringify(call.input) } }));
-                if (!isDeepStrictEqual(actual.tool_calls ?? [], expected)) return wireMismatch();
+                const encodedCalls = actual.tool_calls ?? [];
+                if (!Array.isArray(encodedCalls) || encodedCalls.length !== clientCalls.length) return wireMismatch();
+                for (const [index, call] of clientCalls.entries()) {
+                    const encodedCall = encodedCalls[index], args = record(record(encodedCall)?.function)?.arguments;
+                    if (!matchesToolInput(args, call.input) || !isDeepStrictEqual(encodedCall, { type: 'function',
+                        id: call.toolCallId, function: { name: call.toolName, arguments: args } })) return wireMismatch();
+                }
             } else {
                 // Responses can group text into message items and serialize each tool separately.
                 for (const part of message.content) {
                     const actual = next();
                     if (part.type === 'text' && actual.role === 'assistant' && responsesText(actual.content) === part.text) continue;
                     if (part.type === 'tool-call' && actual.type === 'function_call' && actual.call_id === part.toolCallId &&
-                        actual.name === part.toolName && actual.arguments === JSON.stringify(part.input)) continue;
+                        actual.name === part.toolName && matchesToolInput(actual.arguments, part.input)) continue;
                     return wireMismatch();
                 }
             }
