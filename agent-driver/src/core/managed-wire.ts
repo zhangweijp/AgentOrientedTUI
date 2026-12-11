@@ -234,13 +234,16 @@ export class ManagedResponseWire {
         const choice = record(frame.choices[0]), delta = record(choice?.delta);
         if (!choice || choice.index !== 0 || !delta) return this.bad('invalid_choice');
         if (this.finish !== undefined) {
-            // OpenRouter repeats its terminal choice with final token usage before [DONE].
+            // OpenRouter and other OpenAI-compatible gateways may emit one empty-delta terminal usage frame before [DONE].
             const usage = record(frame.usage);
             const usageOnly = usage && ['prompt_tokens', 'completion_tokens', 'total_tokens'].every(key =>
                 Number.isSafeInteger(usage[key]) && Number(usage[key]) >= 0);
             const emptyDelta = Object.entries(delta).every(([key, value]) =>
-                key === 'role' ? value === 'assistant' : ['content', 'reasoning', 'reasoning_content'].includes(key) && (value === '' || value === null));
-            if (!this.openRouter || this.terminalUsage || !usageOnly || choice.finish_reason !== this.finish || !emptyDelta ||
+                key === 'role' ? value === 'assistant'
+                : key === 'reasoning_details' ? value === null || (Array.isArray(value) && value.length === 0)
+                : ['content', 'reasoning', 'reasoning_content', 'refusal'].includes(key) && (value === '' || value === null));
+            const validFinish = choice.finish_reason === this.finish || choice.finish_reason === null || choice.finish_reason === undefined;
+            if (this.terminalUsage || !usageOnly || !validFinish || !emptyDelta ||
                 (choice.native_finish_reason != null && choice.native_finish_reason !== this.nativeFinish) || choice.logprobs != null ||
                 Object.keys(choice).some(key => !['index', 'delta', 'finish_reason', 'native_finish_reason', 'logprobs'].includes(key)))
                 return this.bad('post_finish_output');
@@ -266,7 +269,8 @@ export class ManagedResponseWire {
                         return this.bad('missing_tool_declaration');
                     this.calls.set(Number(index), { id: part.id, name: fn.name, args: typeof fn.arguments === 'string' ? fn.arguments : '' });
                 } else {
-                    if (part.id || fn.name) return this.bad('conflicting_tool_declaration');
+                    if ((part.id && part.id !== previous.id) || (fn.name && fn.name !== previous.name))
+                        return this.bad('conflicting_tool_declaration');
                     if (typeof fn.arguments === 'string') previous.args += fn.arguments;
                 }
             }
@@ -348,10 +352,41 @@ export class ManagedResponseWire {
             return { toolCallId: call.id, toolName: call.name, args };
         });
         this.checkTermination();
-        if (response.toolMessages?.length || !isDeepStrictEqual(response.toolCalls, calls))
+        let assistantMessage = response.assistantMessage;
+        const hasProviderExecutedCall = assistantMessage?.role === 'assistant' && Array.isArray(assistantMessage.content) &&
+            assistantMessage.content.some(part => part.type === 'tool-call' && part.providerExecuted === true);
+        if (response.toolMessages?.length || hasProviderExecutedCall) {
             this.bad('normalized_calls_mismatch');
-        const normalizedText = typeof response.assistantMessage?.content === 'string' ? response.assistantMessage.content :
-            response.assistantMessage?.content.map(part => part.type === 'text' ? part.text : '').join('') ?? '';
+        } else if (!isDeepStrictEqual(response.toolCalls, calls)) {
+            // Some providers emit parallel tool calls in completion order instead of wire index order.
+            // Accept only a strict 1-to-1 bijection preserving exact call ID, name and arguments,
+            // and align assistantMessage tool-call parts back to wire index order.
+            const byId = new Map(response.toolCalls.map(call => [call.toolCallId, call]));
+            const reorderedBijection = response.toolCalls.length === calls.length && byId.size === calls.length &&
+                calls.every(wireCall => {
+                    const matched = byId.get(wireCall.toolCallId);
+                    return matched !== undefined && matched.toolName === wireCall.toolName && isDeepStrictEqual(matched.args, wireCall.args);
+                });
+            if (!reorderedBijection) {
+                this.bad('normalized_calls_mismatch');
+            } else if (assistantMessage?.role === 'assistant' && Array.isArray(assistantMessage.content)) {
+                const partById = new Map<string, (typeof assistantMessage.content)[number]>();
+                for (const part of assistantMessage.content) {
+                    if (part.type === 'tool-call') partById.set(part.toolCallId, part);
+                }
+                if (partById.size === calls.length && calls.every(wireCall => partById.has(wireCall.toolCallId))) {
+                    let cursor = 0;
+                    const reordered = assistantMessage.content.map(part =>
+                        part.type === 'tool-call' ? partById.get(calls[cursor++]!.toolCallId)! : part
+                    );
+                    assistantMessage = { ...assistantMessage, content: reordered };
+                } else {
+                    this.bad('normalized_calls_mismatch');
+                }
+            }
+        }
+        const normalizedText = typeof assistantMessage?.content === 'string' ? assistantMessage.content :
+            assistantMessage?.content.map(part => part.type === 'text' ? part.text : '').join('') ?? '';
         if (this.text !== normalizedText) this.bad('normalized_text_mismatch');
         if (this.finish === 'length') this.bad('length_limit');
         if (this.finish === 'content_filter') this.bad('content_filter');
@@ -361,6 +396,6 @@ export class ManagedResponseWire {
         } else if (!this.text.trim()) this.bad('empty_final_text');
         else if (this.finish !== 'stop' || response.finish.finishReason !== 'stop') this.bad('invalid_final_finish');
         const protocolIssue = this.invalid && modelResponseIssue(this.invalid);
-        return { ...response, toolCalls: calls, protocolIssue };
+        return { ...response, ...(assistantMessage !== undefined && { assistantMessage }), toolCalls: calls, protocolIssue };
     }
 }

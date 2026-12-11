@@ -334,4 +334,6 @@ export interface LLMResponse {
     assistantMessage?: ModelMessage;
     /** Protocol results already produced by the model SDK. */
     toolMessages?: ToolModelMessage[];
+    /** Client-side SDK validation rejections (undeclared tool or invalid schema args) keyed by toolCallId. */
+    invalidToolCalls?: ReadonlyMap<string, import('./managed-contracts.js').DriverIssue>;
 }

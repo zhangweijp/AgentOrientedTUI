@@ -21,6 +21,7 @@ import { createProviderToolSchemaPolicy, ProviderToolSchemaError, type ProviderT
 import { captureAnthropicSearchError, includeAnthropicHistoryTools, isAnthropicSearchTool,
     prepareAnthropicSearchErrorReplay, recordAnthropicSearchTools, withoutAnthropicSearchHistory,
     type AnthropicSearchError } from './anthropic-tool-history.js';
+import type { DriverIssue } from './managed-contracts.js';
 import { ManagedFailure, ManagedRequest, fail } from './managed-execution.js';
 import { modelResponseIssue } from './model-validation.js';
 import { ManagedResponseWire, verifyManagedInput, type ManagedWireFormat } from './managed-wire.js';
@@ -513,8 +514,48 @@ export class LLMClient {
             signal?.throwIfAborted();
 
             const toolMessages = history.filter(message => message.role === 'tool');
-            const completed = new Set(toolMessages.flatMap(getToolResultIds));
-            const toolCalls = (await result.toolCalls).filter(call => call.providerExecuted !== true && !completed.has(call.toolCallId))
+            const rawToolCalls = await result.toolCalls;
+            const invalidToolCalls = new Map<string, DriverIssue>();
+            const consumedToolResults = new Set<string>();
+            if (managed) {
+                const errorOutputs = new Map<string, { toolName: string; message: string }>();
+                for (const message of toolMessages) {
+                    for (const part of message.content) {
+                        if (part.type !== 'tool-result' || (part as { providerExecuted?: unknown }).providerExecuted === true) continue;
+                        if (part.output.type !== 'error-text' && part.output.type !== 'error-json') continue;
+                        const text = part.output.type === 'error-text' ? part.output.value : JSON.stringify(part.output.value);
+                        if (typeof text === 'string' && !errorOutputs.has(part.toolCallId)) {
+                            errorOutputs.set(part.toolCallId, { toolName: part.toolName, message: text.slice(0, 2048) });
+                        }
+                    }
+                }
+                for (const call of rawToolCalls) {
+                    if (call.providerExecuted === true || (call as { invalid?: unknown }).invalid !== true) continue;
+                    const errOut = errorOutputs.get(call.toolCallId);
+                    if (!errOut || errOut.toolName !== call.toolName) continue;
+                    const errName = (call as { error?: { name?: unknown } }).error?.name;
+                    const code = typeof errName === 'string' && /NoSuchTool/i.test(errName)
+                        ? 'E_TOOL_NOT_FOUND'
+                        : 'E_TOOL_INVALID_ARGS';
+                    invalidToolCalls.set(call.toolCallId, {
+                        code,
+                        message: errOut.message || (code === 'E_TOOL_NOT_FOUND'
+                            ? `Tool "${call.toolName}" is not available on this turn.`
+                            : `Invalid arguments for tool "${call.toolName}".`),
+                    });
+                    consumedToolResults.add(call.toolCallId);
+                }
+            }
+            const remainingToolMessages = managed && consumedToolResults.size
+                ? toolMessages
+                    .map(message => ({
+                        ...message,
+                        content: message.content.filter(part => !(part.type === 'tool-result' && consumedToolResults.has(part.toolCallId))),
+                    }))
+                    .filter(message => message.content.length > 0)
+                : toolMessages;
+            const completed = new Set(remainingToolMessages.flatMap(getToolResultIds));
+            const toolCalls = rawToolCalls.filter(call => call.providerExecuted !== true && !completed.has(call.toolCallId))
                 .map(call => ({ toolCallId: call.toolCallId, toolName: call.toolName, args: call.input }));
             const finish = Object.freeze({ finishReason: await result.finishReason, rawFinishReason: await result.rawFinishReason });
             if (toolCalls.length > 0 && streamEnd?.missingDone() &&
@@ -538,7 +579,8 @@ export class LLMClient {
                 toolCalls,
                 ...(usage && { usage }),
                 assistantMessage,
-                ...(toolMessages.length && { toolMessages }),
+                ...(remainingToolMessages.length && { toolMessages: remainingToolMessages }),
+                ...(invalidToolCalls.size && { invalidToolCalls }),
             };
             if (managed && (!wire || history.filter(m => m.role === 'assistant').length > 1 || (await result.steps).length !== 1)) {
                 return { ...normalized, protocolIssue: modelResponseIssue('sdk_step_mismatch') };

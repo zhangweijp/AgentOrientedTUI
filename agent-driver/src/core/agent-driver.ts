@@ -491,14 +491,19 @@ export class AgentDriver {
     }
 
     private async executeCommittedTools(owner: ManagedRunExecution, accepted: CommittedResponse,
-        calls: readonly {args: unknown}[], routes: ReadonlyMap<string, ToolExecutionRoute>, turn: ToolTurn, signal: AbortSignal) {
+        calls: readonly {args: unknown}[], routes: ReadonlyMap<string, ToolExecutionRoute>, turn: ToolTurn, signal: AbortSignal,
+        invalidToolCalls?: ReadonlyMap<string, DriverIssue>) {
         const results: ToolResult[] = [], records: string[] = [];
         for (const [index, intent] of accepted.intents.entries()) {
-            const route = routes.get(intent.publicToolName);
+            const sdkRejection = invalidToolCalls?.get(intent.toolCallId);
+            const route = sdkRejection ? undefined : routes.get(intent.publicToolName);
             const issue = (): DriverIssue | undefined => {
+                if (sdkRejection) return sdkRejection;
                 if (turn.closing || signal.aborted || !this.running || !owner.permit.isCurrent())
                     return { code: 'E_TOOL_NOT_DISPATCHED', message: 'The original Run no longer permits this call.' };
-                if (!route?.executeManagedTool || this.sourceEnabledMap.get(route.source.name) === false || this.sourceVersions.get(route.source.name) !== route.version)
+                if (!route)
+                    return { code: 'E_TOOL_NOT_FOUND', message: `Tool "${intent.publicToolName}" is not available on this turn.` };
+                if (!route.executeManagedTool || this.sourceEnabledMap.get(route.source.name) === false || this.sourceVersions.get(route.source.name) !== route.version)
                     return { code: 'E_SOURCE_UNAVAILABLE', message: 'No current managed executor is available for this call.' };
             };
             let rejection = issue();
@@ -1246,7 +1251,7 @@ export class AgentDriver {
 
                 this.logger.info(`Executing ${response.toolCalls.length} tool calls...`);
 
-                const managedResults = managed && accepted ? await this.executeCommittedTools(managed, accepted, response.toolCalls, routes, turn, signal) : undefined;
+                const managedResults = managed && accepted ? await this.executeCommittedTools(managed, accepted, response.toolCalls, routes, turn, signal, response.invalidToolCalls) : undefined;
                 const results = managedResults?.results ?? await this.executeToolCalls(response.toolCalls, routes, turn, signal);
                 const feedbackSource = selected.find(({ source, context }) => context.fitModelBudget &&
                     results.some(result => routes.get(result.toolName)?.source === source))?.source;

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
+import { z } from 'zod';
 import { fixtureProvider } from '../../../tests/fixtures/batch-two-support.mjs';
 import {
     AgentDriver, jsonSchema, type AgentDriverConfig, type ContextDrivenSource, type DriverWorkState, type DrivenSourceContext,
@@ -491,6 +492,204 @@ describe('provider-reported usage on the original transport attempt', () => {
             const attempt = f.settlements[0]?.attempts[0];
             expect(attempt).toMatchObject({ httpStatus: 200, transport: 'attempted' });
             expect(attempt).not.toHaveProperty('usage');
+        } finally { await f.driver.closeAndDrain(); }
+    });
+});
+
+describe('managed client tool error feedback and vendor SSE tolerance', () => {
+    const sse = (frames: object[]) => new Response(
+        frames.map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join('') + 'data: [DONE]\n\n',
+        { headers: { 'content-type': 'text/event-stream' } },
+    );
+    const openRouterProfile: AgentDriverConfig['llm'] = {
+        ...llm,
+        model: 'fixture/model:free',
+        provider: { id: 'openrouter', baseURL: 'https://openrouter.ai/api/v1', openRouterFreeOnly: true },
+    };
+
+    it('feeds back E_TOOL_NOT_FOUND for an undeclared tool without dispatching it, then replays cleanly so the model self-corrects', async () => {
+        const history: import('ai').ModelMessage[] = [];
+        const f = fixture({}, { llm: openRouterProfile });
+        f.getContext.mockImplementation(async () => ({
+            ...f.context,
+            messages: [
+                { role: 'user', region: 'projection', content: 'Run apply', timestamp: 1 },
+                ...history.map((m, i) => ({ ...m, region: 'session' as const, timestamp: i + 2 })),
+            ],
+            sidecar: {
+                captureRef: f.context.sidecar!.captureRef,
+                messages: [
+                    { index: 0, proof: { origin: 'u' } },
+                    ...history.map((_, i) => ({ index: i + 1, proof: { origin: 'h' + i } })),
+                ],
+            },
+        }));
+        f.config.execution.publishToolBatch = batch => {
+            const assistant = f.candidates.at(-1)?.assistant;
+            if (assistant) history.push(assistant);
+            history.push(batch.toolMessage);
+            f.events.push('G');
+            return committed;
+        };
+        const streams = [
+            // Turn 1: model hallucinates an undeclared tool name
+            sse([
+                { id: 'r1', object: 'chat.completion.chunk', created: 1, model: openRouterProfile.model, choices: [{
+                    index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'tc_ghost', type: 'function', function: { name: 'ghost_tool', arguments: '{"x":1}' } }] },
+                    finish_reason: null,
+                }] },
+                { id: 'r1', object: 'chat.completion.chunk', created: 1, model: openRouterProfile.model, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+            ]),
+            // Turn 2: model sees E_TOOL_NOT_FOUND + available tools and calls the declared tool
+            sse([
+                { id: 'r2', object: 'chat.completion.chunk', created: 1, model: openRouterProfile.model, choices: [{
+                    index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'tc_ok', type: 'function', function: { name: 'apply', arguments: '{}' } }] },
+                    finish_reason: null,
+                }] },
+                { id: 'r2', object: 'chat.completion.chunk', created: 1, model: openRouterProfile.model, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+            ]),
+            // Turn 3: final answer
+            chat(),
+        ];
+        const requestBodies: Array<{ messages: Array<Record<string, unknown>> }> = [];
+        vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+            requestBodies.push(JSON.parse(String(init.body)));
+            return streams.shift()!;
+        }));
+        try {
+            f.driver.start();
+            await f.driver.trigger();
+            await drained(f.driver);
+            expect(f.settlements[0]?.kind).toBe('tool-round');
+            expect(f.events).not.toContain('E0');
+            expect(f.events).not.toContain('execute0');
+            const execOutcome = f.outcomes.find(o => o.phase === 'execution');
+            expect(execOutcome?.phase === 'execution' && execOutcome.fact.kind).toBe('not-dispatched');
+            expect(execOutcome?.phase === 'execution' && execOutcome.result).toMatchObject({
+                toolCallId: 'tc_ghost',
+                toolName: 'ghost_tool',
+                outcomeStatus: 'rejected',
+                error: { code: 'E_TOOL_NOT_FOUND', message: expect.stringContaining('apply') },
+            });
+            // Turn 2 replays Turn 1's assistant call + error tool result cleanly through verifyManagedInput
+            await f.driver.trigger();
+            await drained(f.driver);
+            expect(f.settlements[1]?.kind).toBe('tool-round');
+            expect(f.events).toContain('execute0');
+            const replayMessages = requestBodies[1]!.messages;
+            const toolReplay = replayMessages.find(m => m.role === 'tool' && m.tool_call_id === 'tc_ghost');
+            expect(toolReplay).toBeDefined();
+            expect(String(toolReplay?.content)).toContain('E_TOOL_NOT_FOUND');
+            expect(String(toolReplay?.content)).toContain('apply');
+            // Turn 3 finishes cleanly
+            await f.driver.trigger();
+            await drained(f.driver);
+            expect(f.settlements[2]?.kind).toBe('normal-final');
+        } finally { await f.driver.closeAndDrain(); }
+    });
+
+    it('feeds back E_TOOL_INVALID_ARGS for invalid outer schema args and executes only the valid call in a mixed batch', async () => {
+        const strictTool = { inputSchema: z.object({ n: z.number() }) };
+        const f = fixture({}, { llm: openRouterProfile });
+        f.getContext.mockImplementation(async () => ({ ...f.context, tools: { apply: strictTool } }));
+        vi.stubGlobal('fetch', vi.fn(async () => sse([
+            { id: 'rmix', object: 'chat.completion.chunk', created: 1, model: openRouterProfile.model, choices: [{
+                index: 0, delta: { role: 'assistant', tool_calls: [
+                    { index: 0, id: 'tc_valid', type: 'function', function: { name: 'apply', arguments: '{"n":42}' } },
+                    { index: 1, id: 'tc_bad_args', type: 'function', function: { name: 'apply', arguments: '{"n":"wrong"}' } },
+                    { index: 2, id: 'tc_missing', type: 'function', function: { name: 'missing_tool', arguments: '{}' } },
+                ] }, finish_reason: null,
+            }] },
+            { id: 'rmix', object: 'chat.completion.chunk', created: 1, model: openRouterProfile.model, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+        ])));
+        try {
+            f.driver.start(); await f.driver.trigger(); await drained(f.driver);
+            expect(f.settlements[0]?.kind).toBe('tool-round');
+            expect(f.events.filter(e => e.startsWith('execute'))).toEqual(['execute0']);
+            const execs = f.outcomes.filter(o => o.phase === 'execution');
+            expect(execs).toHaveLength(3);
+            expect(execs[0]?.phase === 'execution' && execs[0].result.outcomeStatus).toBe('succeeded');
+            expect(execs[1]?.phase === 'execution' && execs[1].fact.kind).toBe('not-dispatched');
+            expect(execs[1]?.phase === 'execution' && execs[1].result.error?.code).toBe('E_TOOL_INVALID_ARGS');
+            expect(execs[2]?.phase === 'execution' && execs[2].fact.kind).toBe('not-dispatched');
+            expect(execs[2]?.phase === 'execution' && execs[2].result.error?.code).toBe('E_TOOL_NOT_FOUND');
+        } finally { await f.driver.closeAndDrain(); }
+    });
+
+    it('canonicalizes interleaved parallel tool calls back to wire index order', async () => {
+        const f = fixture({}, { llm: openRouterProfile });
+        vi.stubGlobal('fetch', vi.fn(async () => sse([
+            { id: 'rpar', object: 'chat.completion.chunk', created: 1, model: openRouterProfile.model, choices: [{
+                index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'tc_first', type: 'function', function: { name: 'apply', arguments: '{' } }] },
+                finish_reason: null,
+            }] },
+            { id: 'rpar', object: 'chat.completion.chunk', created: 1, model: openRouterProfile.model, choices: [{
+                index: 0, delta: { tool_calls: [{ index: 1, id: 'tc_second', type: 'function', function: { name: 'apply', arguments: '{}' } }] },
+                finish_reason: null,
+            }] },
+            { id: 'rpar', object: 'chat.completion.chunk', created: 1, model: openRouterProfile.model, choices: [{
+                index: 0, delta: { tool_calls: [{ index: 0, id: 'tc_first', function: { name: 'apply', arguments: '}' } }] },
+                finish_reason: 'tool_calls',
+            }] },
+        ])));
+        try {
+            f.driver.start(); await f.driver.trigger(); await drained(f.driver);
+            expect(f.settlements[0]?.kind).toBe('tool-round');
+            expect(f.candidates[0]?.calls.map(c => c.toolCallId)).toEqual(['tc_first', 'tc_second']);
+            const assistant = f.candidates[0]?.assistant;
+            const callParts = Array.isArray(assistant?.content) ? assistant.content.filter(p => p.type === 'tool-call') : [];
+            expect(callParts.map(p => p.toolCallId)).toEqual(['tc_first', 'tc_second']);
+            expect(f.events.filter(e => e.startsWith('execute'))).toEqual(['execute0', 'execute1']);
+        } finally { await f.driver.closeAndDrain(); }
+    });
+
+    it('accepts a non-OpenRouter empty-delta usage trailer and still rejects malformed JSON arguments or conflicting tool declarations', async () => {
+        const f = fixture();
+        let turn = 0;
+        f.getContext.mockImplementation(async () => ({
+            ...f.context,
+            messages: [{ role: 'user', region: 'projection', content: 'Turn ' + ++turn, timestamp: turn }],
+            sidecar: { captureRef: f.context.sidecar!.captureRef, messages: [{ index: 0, proof: { origin: turn } }] },
+        }));
+        const cases = [
+            // Non-OpenRouter compatible provider sending empty-delta usage trailer with refusal:null / reasoning_details:[]
+            sse([
+                { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'fixture', choices: [{ index: 0, delta: { role: 'assistant', content: 'Done.' }, finish_reason: null }] },
+                { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'fixture', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+                { id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'fixture', choices: [{ index: 0, delta: { content: '', refusal: null, reasoning_details: [] }, finish_reason: null }],
+                    usage: { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 } },
+            ]),
+            // Malformed JSON arguments must still be rejected
+            sse([
+                { id: 'c2', object: 'chat.completion.chunk', created: 1, model: 'fixture', choices: [{
+                    index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'tc_malformed', type: 'function', function: { name: 'apply', arguments: '{bad' } }] },
+                    finish_reason: 'tool_calls',
+                }] },
+            ]),
+            // Conflicting tool name on continuation chunk must still be rejected
+            sse([
+                { id: 'c3', object: 'chat.completion.chunk', created: 1, model: 'fixture', choices: [{
+                    index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'tc_conflict', type: 'function', function: { name: 'apply', arguments: '{' } }] },
+                    finish_reason: null,
+                }] },
+                { id: 'c3', object: 'chat.completion.chunk', created: 1, model: 'fixture', choices: [{
+                    index: 0, delta: { tool_calls: [{ index: 0, function: { name: 'other_tool', arguments: '}' } }] },
+                    finish_reason: 'tool_calls',
+                }] },
+            ]),
+        ];
+        vi.stubGlobal('fetch', vi.fn(async () => cases.shift()!));
+        try {
+            f.driver.start();
+            await f.driver.trigger(); await drained(f.driver);
+            expect(f.settlements[0]?.kind).toBe('normal-final');
+            expect(f.settlements[0]?.attempts[0]?.usage).toEqual({ inputTokens: 12, outputTokens: 3, totalTokens: 15 });
+            await f.driver.trigger(); await drained(f.driver);
+            expect(f.settlements[1]?.kind).toBe('incomplete-or-failed');
+            expect(f.settlements[1]?.attempts[0]?.issue).toMatchObject({ code: 'E_MODEL_RESPONSE_INVALID', validationReason: 'invalid_tool_arguments' });
+            await f.driver.trigger(); await drained(f.driver);
+            expect(f.settlements[2]?.kind).toBe('incomplete-or-failed');
+            expect(f.settlements[2]?.attempts[0]?.issue).toMatchObject({ code: 'E_MODEL_RESPONSE_INVALID', validationReason: 'conflicting_tool_declaration' });
         } finally { await f.driver.closeAndDrain(); }
     });
 });
